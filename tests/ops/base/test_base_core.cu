@@ -487,6 +487,50 @@ TEST_CASE("normalization: rmsnorm (warp/cta/generic, unit_offset, FP32 weight, r
         }
     }
 
+    // Direct BF16 gains, with the rounded residual published in place.
+    for (int d : {1152, 1536, 4096}) {
+        CAPTURE(d);
+        constexpr int rows  = 7;
+        const std::size_t n = d * rows;
+        const auto x        = make_host_bf16(n, 1301, 1.5F);
+        const auto r        = make_host_bf16(n, 1302, 1.0F);
+        const auto w        = make_host_bf16(d, 1303, 1.2F);
+        const auto b        = make_host_bf16(d, 1304, 0.2F);
+        DeviceBuffer dx(dev0, n * 2), dr(dev0, n * 2), dw(dev0, d * 2), db(dev0, d * 2);
+        CanaryDeviceBuffer out(dev0, n * 2);
+        h2d_sync(dx.data(), x.data(), n * 2);
+        h2d_sync(dr.data(), r.data(), n * 2);
+        h2d_sync(dw.data(), w.data(), d * 2);
+        h2d_sync(db.data(), b.data(), d * 2);
+        Tensor tx(dx.span(), DType::BF16, {d, rows}), tr(dr.span(), DType::BF16, {d, rows}),
+            tw(dw.span(), DType::BF16, {d}), tb(db.span(), DType::BF16, {d}),
+            tout(out.span(), DType::BF16, {d, rows});
+        std::vector<double> wd(d), bd(d), ref, ref_res;
+        for (int i = 0; i < d; ++i) {
+            wd[i] = bf16_bits_to_float(w[i]);
+            bd[i] = bf16_bits_to_float(b[i]);
+        }
+        std::vector<std::uint16_t> got(n);
+        capture_and_replay_graph(cuda_stream_of(exec), [&]() {
+            rmsnorm(tx, tw, tout, exec, {.residual = &tr, .residual_out = &tr});
+        });
+        reference_rmsnorm_f64(x, wd, d, rows, 1e-6F, false, r, {}, false, NormGateKind::SiLU, ref,
+                              &ref_res);
+        CUDA_CHECK(cudaMemcpy(got.data(), tr.data, n * 2, cudaMemcpyDeviceToHost));
+        CHECK(compare_bf16_vs_f64(got, ref_res).max_abs < 1e-5);
+        CUDA_CHECK(cudaMemcpy(got.data(), tout.data, n * 2, cudaMemcpyDeviceToHost));
+        CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 0.003);
+        CHECK(out.verify_guards());
+
+        capture_and_replay_graph(cuda_stream_of(exec), [&]() {
+            layer_norm(tx, tw, &tb, tout, exec, {.epsilon = 1e-6F});
+        });
+        reference_layer_norm_f64(x, wd, bd, d, rows, 1e-6F, {}, {}, ref);
+        CUDA_CHECK(cudaMemcpy(got.data(), tout.data, n * 2, cudaMemcpyDeviceToHost));
+        CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 0.003);
+        CHECK(out.verify_guards());
+    }
+
     // LayerNorm (+ scaled_residual_add) & L2Norm
     for (auto [d, rows] : {std::pair{256, 9}, std::pair{4097, 5}}) {
         const std::size_t n = d * rows;

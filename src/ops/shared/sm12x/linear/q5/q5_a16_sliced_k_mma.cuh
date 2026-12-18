@@ -1,12 +1,20 @@
 #pragma once
 #include "shared/sm12x/primitives/pipeline.cuh"
 
+#include "pdl.cuh"
 #include "shared/cuda/primitives/memory.cuh"
+#include "shared/sm12x/linear/core/tile_scheduler.cuh"
+#include "shared/sm12x/linear/q5/q5_operands.cuh"
+#include "shared/sm12x/linear/q5/q5_schedule.cuh"
 #include "shared/sm12x/primitives/mma.cuh"
 
-#include "shared/sm12x/linear/q5/q5_schedule.cuh"
-
 namespace ninfer::ops::sm12x::q5 {
+
+enum class Q5SlicedSplitMode : int {
+    None     = 0,
+    Uniform  = 1,
+    TailWave = 2,
+};
 
 template <int BlockRows>
 struct Q5IdentityRows {
@@ -19,21 +27,19 @@ struct Q5IdentityRows {
     }
 };
 
-// Q5 integers are exactly representable in BF16. Scaling each 64-element
-// contraction in FP32 avoids a scaled-weight BF16 materialization.
+// Bit-exact I2F-free BF16 integer unpack for Q5_G64_FP16:
+// Flipping the 5th (sign) bit maps q in [-16, 15] to u in [0, 31].
+// In BF16, 0x4300 | u == 128.0 + u exactly; subtracting 0x4310 (144.0) via native
+// sub.rn.bf16x2 produces exact bf16x2(q0, q1) with zero I2F/F2FP ALU stalls.
 __device__ __forceinline__ unsigned q5_sliced_k_integer_pair(std::uint8_t code, std::uint8_t high,
                                                              int pair) {
-    const int shift = pair * 2;
-    const int q0    = ((int(code & 15) | (((high >> shift) & 1) << 4)) ^ 16) - 16;
-    const int q1    = ((int(code >> 4) | (((high >> (shift + 1)) & 1) << 4)) ^ 16) - 16;
-
-    union {
-        __nv_bfloat162 value;
-        unsigned bits;
-    } result;
-
-    result.value = __floats2bfloat162_rn(float(q0), float(q1));
-    return result.bits;
+    const unsigned nh  = (static_cast<unsigned>(high) ^ 0xffu) >> (pair * 2);
+    const unsigned u0  = (static_cast<unsigned>(code) & 0x0fu) | ((nh & 1u) << 4);
+    const unsigned u1  = (static_cast<unsigned>(code) >> 4) | ((nh & 2u) << 3);
+    const unsigned raw = 0x43004300u | u0 | (u1 << 16);
+    unsigned out;
+    asm("sub.rn.bf16x2 %0, %1, %2;" : "=r"(out) : "r"(raw), "r"(0x43104310u));
+    return out;
 }
 
 __device__ __forceinline__ int q5_sliced_k_swizzle(int row, int col) {
@@ -41,19 +47,24 @@ __device__ __forceinline__ int q5_sliced_k_swizzle(int row, int col) {
 }
 
 template <class Schedule, bool Full, bool FullTokens, class Output, class Epilogue, class RowPolicy,
-          bool SplitK = false>
+          Q5SlicedSplitMode SplitMode = Q5SlicedSplitMode::None>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q5_a16_sliced_k_mma_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
-    const std::uint8_t* __restrict__ high, const std::uint8_t* __restrict__ scales, Output output,
-    Epilogue epilogue, int rows, int k, int tokens, int padded_k, int token_begin,
-    RowPolicy row_policy, float* __restrict__ split_partials = nullptr, int total_tokens = 0) {
-    constexpr int R  = Schedule::kBlockRows;
-    constexpr int T  = Schedule::kBlockTokens;
-    constexpr int W  = Schedule::kKWarps;
-    constexpr int S  = Schedule::kStages;
-    constexpr int MT = Schedule::kMmaRows;
-    constexpr int NT = Schedule::kMmaTokens;
+    const std::uint8_t* __restrict__ high, const std::uint8_t* __restrict__ scales,
+    const __grid_constant__ Output output, Epilogue epilogue, int rows, int k, int tokens,
+    int padded_k, int token_begin, RowPolicy row_policy, RuntimeTileSchedule sched,
+    float* __restrict__ split_partials = nullptr, int total_tokens = 0) {
+    constexpr int R     = Schedule::kBlockRows;
+    constexpr int T     = Schedule::kBlockTokens;
+    constexpr int T_cap = Schedule::kTokenCapacity;
+    constexpr int W     = Schedule::kKWarps;
+    constexpr int S     = Schedule::kStages;
+    constexpr int MT    = Schedule::kMmaRows;
+    constexpr int NT    = Schedule::kMmaTokens;
+
+    const TileWork tw = decode_tile_work(sched, static_cast<std::int32_t>(blockIdx.x));
+    if (!tw.valid) { return; }
 
     union SharedStorage {
         struct {
@@ -73,22 +84,13 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q5_a16_sli
     const int lane       = tid & 31;
     const int gid        = lane >> 2;
     const int lid        = lane & 3;
-    const int row_begin  = static_cast<int>(blockIdx.x) * RowPolicy::kOutputRowsPerCta;
-    const int token0     = static_cast<int>(blockIdx.y) * Schedule::kTokenCapacity;
+    const int row_begin  = tw.tile_m * RowPolicy::kOutputRowsPerCta;
+    const int token0     = tw.tile_n * T_cap;
     const int logical_k  = Schedule::kStaticK ? Schedule::kStaticK : k;
     const int groups     = (logical_k + 63) / 64;
     const int row_groups = (Schedule::kStaticK ? Schedule::kStaticK : padded_k) / 64;
-    const int tiles      = (groups + W - 1) / W;
-    int tile_begin       = 0;
-    int tile_end         = tiles;
-    if constexpr (SplitK) {
-        const int split_idx = static_cast<int>(blockIdx.z);
-        const int splits    = static_cast<int>(gridDim.z);
-        const int per       = tiles / splits;
-        const int rem       = tiles - per * splits;
-        tile_begin          = split_idx * per + (split_idx < rem ? split_idx : rem);
-        tile_end            = tile_begin + per + (split_idx < rem ? 1 : 0);
-    }
+    const int tile_begin = tw.k_tile_begin;
+    const int tile_end   = tw.k_tile_end;
 
     const auto stage_inputs = [&](int slot, int tile) {
         const int first_group = tile * W;
@@ -139,7 +141,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q5_a16_sli
                                           scales + index * 2, valid ? 4 : 0);
             }
         }
-        for (int item = lane; item < Schedule::kTokenCapacity * 8; item += 32) {
+        for (int item = lane; item < T_cap * 8; item += 32) {
             const int token  = item / 8;
             const int k8     = (item % 8) * 8;
             const bool valid = (FullTokens || token0 + token < tokens) &&
@@ -162,7 +164,10 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q5_a16_sli
         else
             common::cp_commit();
     }
-    constexpr int kUnroll = (!SplitK && Schedule::kStaticK) ? (Schedule::kStaticK / 64 + W - 1) / W : 1;
+    constexpr int kUnroll =
+        (SplitMode == Q5SlicedSplitMode::None && Schedule::kStaticK)
+            ? (Schedule::kStaticK / 64 + W - 1) / W
+            : 1;
 #pragma unroll kUnroll
     for (int tile = tile_begin; tile < tile_end; ++tile) {
         const int slot = (tile - tile_begin) % S;
@@ -242,8 +247,6 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q5_a16_sli
     }
     __syncthreads();
     if constexpr (kPairwise) {
-        // Pair neighboring K warps before the final owner loads shared partials.
-        // This trades one CTA barrier for half as many loads by the owner warp.
         if ((warp & 1) == 0) {
 #pragma unroll
             for (int mi = 0; mi < MT; ++mi) {
@@ -265,6 +268,17 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q5_a16_sli
         __syncthreads();
     }
     if (warp == 0) {
+        constexpr bool kRowPaired = []() constexpr {
+            if constexpr (requires { RowPolicy::kPaired; }) return RowPolicy::kPaired;
+            else return false;
+        }();
+        auto out_tile = [&]() {
+            if constexpr (SplitMode == Q5SlicedSplitMode::Uniform || kRowPaired) {
+                return output;
+            } else {
+                return bind_q5_shifted_output(output, row_begin);
+            }
+        }();
 #pragma unroll
         for (int mi = 0; mi < MT; ++mi) {
 #pragma unroll
@@ -284,40 +298,66 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q5_a16_sli
                     sum.z += value.z;
                     sum.w += value.w;
                 }
-                constexpr bool kRowPaired = []() constexpr {
-                    if constexpr (requires { RowPolicy::kPaired; }) return RowPolicy::kPaired;
-                    else return false;
-                }();
-                const int r0        = row_begin + mi * (kRowPaired ? 8 : 16) + gid;
-                const int t0        = token0 + ni * 8 + 2 * lid;
-                const int token_end = token_begin + min(tokens, token0 + Schedule::kTokenCapacity);
-                if constexpr (SplitK) {
+                const int lr0       = mi * (kRowPaired ? 8 : 16) + gid;
+                const int r0        = row_begin + lr0;
+                const int lt0       = ni * 8 + 2 * lid;
+                const int t0        = token0 + lt0;
+                const int token_end = token_begin + min(tokens, token0 + T_cap);
+                if constexpr (SplitMode == Q5SlicedSplitMode::Uniform) {
                     const std::int64_t split_base =
-                        static_cast<std::int64_t>(blockIdx.z) * static_cast<std::int64_t>(rows) * total_tokens;
+                        static_cast<std::int64_t>(tw.partial_slot) *
+                        static_cast<std::int64_t>(rows) * total_tokens;
                     const auto store_part = [&](int row, int token, float value) {
-                        if (token - token0 < Schedule::kTokenCapacity && (Full || row < rows) &&
+                        if (token - token0 < T_cap && (Full || row < rows) &&
                             (FullTokens || token < tokens)) {
-                            split_partials[split_base + static_cast<std::int64_t>(token_begin + token) * rows + row] = value;
+                            split_partials[split_base +
+                                           static_cast<std::int64_t>(token_begin + token) * rows +
+                                           row] = value;
                         }
                     };
                     store_part(r0, t0, sum.x);
                     store_part(r0, t0 + 1, sum.y);
                     store_part(r0 + 8, t0, sum.z);
                     store_part(r0 + 8, t0 + 1, sum.w);
+                } else if constexpr (SplitMode == Q5SlicedSplitMode::TailWave) {
+                    if (tw.is_split_partial) {
+                        const std::int64_t slot_base =
+                            static_cast<std::int64_t>(tw.partial_slot) *
+                            static_cast<std::int64_t>(R) * T_cap;
+                        if (lt0 < T_cap) {
+                            split_partials[slot_base + lt0 * R + lr0]       = sum.x;
+                            split_partials[slot_base + lt0 * R + (lr0 + 8)] = sum.z;
+                        }
+                        if (lt0 + 1 < T_cap) {
+                            split_partials[slot_base + (lt0 + 1) * R + lr0]       = sum.y;
+                            split_partials[slot_base + (lt0 + 1) * R + (lr0 + 8)] = sum.w;
+                        }
+                    } else {
+                        const auto store = [&](int row, int token, float value) {
+                            if (token - token0 < T_cap && (Full || row < rows) &&
+                                (FullTokens || token < tokens)) {
+                                const int global_token = token_begin + token;
+                                out_tile.store(row, global_token,
+                                               epilogue.apply(row, global_token, value));
+                            }
+                        };
+                        store(r0, t0, sum.x);
+                        store(r0, t0 + 1, sum.y);
+                        store(r0 + 8, t0, sum.z);
+                        store(r0 + 8, t0 + 1, sum.w);
+                    }
                 } else if constexpr (requires {
-                                  epilogue.store_fragment(output, r0, token_begin + t0, sum, rows,
-                                                          token_end);
-                              }) {
-                    // Fully reduced m16n8 fragment: x/y belong to r0, z/w to
-                    // r0+8. The owning Op receives absolute bounds for its store.
+                                         epilogue.store_fragment(output, r0, token_begin + t0, sum,
+                                                                 rows, token_end);
+                                     }) {
                     epilogue.store_fragment(output, r0, token_begin + t0, sum, rows, token_end);
                 } else {
                     const auto store = [&](int row, int token, float value) {
-                        if (token - token0 < Schedule::kTokenCapacity && (Full || row < rows) &&
+                        if (token - token0 < T_cap && (Full || row < rows) &&
                             (FullTokens || token < tokens)) {
                             const int global_token = token_begin + token;
-                            output.store(row, global_token,
-                                         epilogue.apply(row, global_token, value));
+                            out_tile.store(row, global_token,
+                                           epilogue.apply(row, global_token, value));
                         }
                     };
                     store(r0, t0, sum.x);
@@ -325,6 +365,13 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q5_a16_sli
                     store(r0 + 8, t0, sum.z);
                     store(r0 + 8, t0 + 1, sum.w);
                 }
+            }
+        }
+        if (lane == 0) {
+            if constexpr (SplitMode == Q5SlicedSplitMode::Uniform) {
+                pdl::trigger_dependents();
+            } else if constexpr (SplitMode == Q5SlicedSplitMode::TailWave) {
+                if (tw.is_split_partial) { pdl::trigger_dependents(); }
             }
         }
     }

@@ -7,6 +7,7 @@
 
 #include "pdl.cuh"
 #include "shared/sm12x/linear/epilogue/compat.cuh"
+#include "shared/sm12x/linear/q5/q5_operands.cuh"
 #include "shared/sm12x/linear/q5/q5_schedule.cuh"
 
 namespace ninfer::ops::sm12x::q5 {
@@ -17,8 +18,8 @@ template <class Schedule, bool WideScales, class Output, class Epilogue, bool Tr
           bool JoinPdl = false, bool Paired = false>
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q5_a16_gemv_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
-    const std::uint8_t* __restrict__ high, const std::uint8_t* __restrict__ scales, Output output,
-    Epilogue epilogue, int rows, int k, int padded_k) {
+    const std::uint8_t* __restrict__ high, const std::uint8_t* __restrict__ scales,
+    const __grid_constant__ Output output, Epilogue epilogue, int rows, int k, int padded_k) {
     constexpr int R  = Schedule::kBlockRows;
     constexpr int W  = Schedule::kWarpsPerRow;
     constexpr int G  = Schedule::kGroupsPerWarpTile;
@@ -149,8 +150,9 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
             }
         }
         if (split == 0 && lane == 0 && row < rows) {
+            const auto out_tile = bind_q5_shifted_output(output, int(blockIdx.x) * R);
             const float values[1]{acc};
-            linear_finish_row(output, epilogue, row, 0, values, 1);
+            linear_finish_row(out_tile, epilogue, row, 0, values, 1);
         }
     }
     if constexpr (JoinPdl) pdl::wait_for_dependencies();

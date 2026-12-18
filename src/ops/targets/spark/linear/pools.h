@@ -12,6 +12,16 @@ namespace ninfer::ops::target_linear {
 
 // Per-format cold schedules. Each branch tests one of the physical dimensions
 // in cold_features. A leaf contains a descriptor ID, split mode and partition count.
+inline constexpr ColdNode kBF16_0_Linear_3072_4096[] = {
+    branch(0, 160, 1, 2),
+    leaf(1029, 0, 1),
+    leaf(1036, 2, 96),
+};
+inline constexpr ColdNode kBF16_0_Linear_4096_2048[] = {
+    branch(0, 640, 1, 2),
+    leaf(1072, 0, 1),
+    leaf(1052, 0, 1),
+};
 inline constexpr ColdNode kBF16_0[] = {
     branch(0, 97, 1, 274),
     branch(0, 31, 2, 167),
@@ -1675,6 +1685,13 @@ inline constexpr ColdNode kNVFP4_2[] = {
     leaf(2052, 0, 1),
     leaf(2051, 0, 1),
 };
+inline constexpr ColdNode kNVFP4_MUL_0_Linear_4096_4096[] = {
+    branch(0, 112, 1, 2),
+    leaf(2038, 0, 1),
+    branch(0, 224, 3, 4),
+    leaf(2034, 0, 1),
+    leaf(2039, 0, 1),
+};
 inline constexpr ColdNode kNVFP4_MUL_0[] = {
     branch(5, 1441792, 1, 58),
     branch(5, 45056, 2, 13),
@@ -1895,7 +1912,7 @@ inline constexpr ColdNode kQ8_0[] = {
     branch(2, 5632, 4, 23),
     branch(2, 4608, 5, 22),
     branch(4, 1536, 6, 7),
-    leaf(3022, 0, 1),
+    branch(0, 8, 187, 188),
     branch(5, 1792, 8, 9),
     leaf(3003, 0, 1),
     branch(5, 59136, 10, 21),
@@ -1906,34 +1923,34 @@ inline constexpr ColdNode kQ8_0[] = {
     branch(1, 3584, 15, 16),
     leaf(3003, 0, 1),
     leaf(3022, 0, 1),
-    leaf(3022, 0, 1),
-    leaf(3021, 0, 1),
-    leaf(3022, 0, 1),
+    branch(0, 8, 189, 190),
+    branch(0, 8, 191, 192),
+    branch(0, 8, 193, 194),
     leaf(3013, 0, 1),
-    leaf(3022, 0, 1),
-    leaf(3021, 0, 1),
+    branch(0, 8, 195, 196),
+    branch(0, 8, 197, 198),
     leaf(3026, 0, 1),
     branch(5, 4608, 25, 26),
     leaf(3005, 0, 1),
     branch(2, 12288, 27, 40),
     branch(4, 57344, 28, 39),
     branch(5, 6656, 29, 30),
-    leaf(3023, 0, 1),
+    branch(0, 8, 199, 200),
     branch(2, 3584, 31, 32),
-    leaf(3023, 0, 1),
+    branch(0, 8, 201, 202),
     branch(5, 114688, 33, 38),
     branch(0, 5, 34, 37),
     branch(0, 1, 35, 36),
     leaf(3023, 0, 1),
     leaf(3012, 0, 1),
-    leaf(3023, 0, 1),
-    leaf(3023, 0, 1),
-    leaf(3023, 0, 1),
-    leaf(3023, 0, 1),
+    branch(0, 8, 203, 204),
+    branch(0, 8, 205, 206),
+    branch(0, 8, 207, 208),
+    branch(0, 8, 209, 210),
     branch(1, 1280, 42, 43),
-    leaf(3024, 0, 1),
+    branch(0, 16, 211, 212),
     branch(5, 43008, 44, 45),
-    leaf(3021, 0, 1),
+    branch(0, 16, 217, 218),
     branch(3, 5242880, 46, 47),
     leaf(3041, 0, 1),
     branch(3, 8912896, 48, 57),
@@ -1943,16 +1960,16 @@ inline constexpr ColdNode kQ8_0[] = {
     branch(0, 14, 52, 53),
     leaf(3032, 0, 1),
     branch(5, 57344, 54, 55),
-    leaf(3026, 0, 1),
-    leaf(3032, 0, 1),
+    branch(0, 24, 223, 224),
+    branch(0, 16, 227, 228),
     leaf(3041, 0, 1),
     branch(0, 28, 58, 67),
     branch(1, 2560, 59, 60),
-    leaf(3026, 0, 1),
+    branch(0, 24, 233, 234),
     branch(3, 13107200, 61, 62),
-    leaf(3025, 0, 1),
+    branch(0, 16, 235, 236),
     branch(1, 3328, 63, 64),
-    leaf(3026, 0, 1),
+    branch(0, 24, 239, 240),
     branch(1, 3840, 65, 66),
     leaf(3033, 0, 1),
     leaf(3029, 0, 1),
@@ -2076,6 +2093,60 @@ inline constexpr ColdNode kQ8_0[] = {
     leaf(3067, 0, 1),
     leaf(3064, 1, 3),
     leaf(3067, 0, 1),
+    leaf(3022, 0, 1),
+    leaf(3025, 0, 1),
+    leaf(3022, 0, 1),
+    leaf(3025, 0, 1),
+    leaf(3021, 0, 1),
+    leaf(3025, 0, 1),
+    leaf(3022, 0, 1),
+    leaf(3025, 0, 1),
+    leaf(3022, 0, 1),
+    leaf(3025, 0, 1),
+    leaf(3021, 0, 1),
+    leaf(3025, 0, 1),
+    leaf(3023, 0, 1),
+    leaf(3025, 0, 1),
+    leaf(3023, 0, 1),
+    leaf(3025, 0, 1),
+    leaf(3023, 0, 1),
+    leaf(3025, 0, 1),
+    leaf(3023, 0, 1),
+    leaf(3025, 0, 1),
+    leaf(3023, 0, 1),
+    leaf(3025, 0, 1),
+    leaf(3023, 0, 1),
+    leaf(3025, 0, 1),
+    leaf(3024, 0, 1),
+    branch(0, 24, 213, 214),
+    leaf(3029, 0, 1),
+    branch(0, 32, 215, 216),
+    leaf(3029, 0, 1),
+    leaf(3024, 0, 1),
+    leaf(3025, 0, 1),
+    branch(0, 24, 219, 220),
+    leaf(3029, 0, 1),
+    branch(0, 32, 221, 222),
+    leaf(3029, 0, 1),
+    leaf(3021, 0, 1),
+    leaf(3026, 0, 1),
+    branch(0, 32, 225, 226),
+    leaf(3029, 0, 1),
+    leaf(3026, 0, 1),
+    leaf(3032, 0, 1),
+    branch(0, 24, 229, 230),
+    leaf(3029, 0, 1),
+    branch(0, 32, 231, 232),
+    leaf(3029, 0, 1),
+    leaf(3032, 0, 1),
+    leaf(3026, 0, 1),
+    leaf(3029, 0, 1),
+    leaf(3025, 0, 1),
+    branch(0, 24, 237, 238),
+    leaf(3029, 0, 1),
+    leaf(3029, 0, 1),
+    leaf(3026, 0, 1),
+    leaf(3029, 0, 1),
 };
 inline constexpr ColdNode kQ8_0_SwiGlu_12_13[] = {
     branch(0, 40, 1, 4),
@@ -2096,6 +2167,8 @@ inline constexpr ColdNode kQ8_0_SwiGlu_13_13[] = {
     leaf(3066, 0, 1),
 };
 inline constexpr ColdTable kColdTables[] = {
+    {QType::BF16, ActivationPolicy::A16Only, 3072, 3072, 96, 192, 4096, 4096, kBF16_0_Linear_3072_4096, common::ProjectionKind::Linear},
+    {QType::BF16, ActivationPolicy::A16Only, 4096, 4096, 384, 768, 2048, 2048, kBF16_0_Linear_4096_2048, common::ProjectionKind::Linear},
     {QType::BF16, ActivationPolicy::A16Only, 128, 154880, 1, 4096, 128, 20480, kBF16_0, common::ProjectionKind::Linear},
     {QType::BF16, ActivationPolicy::A16Only, 288, 288, 768, 4096, 4096, 4096, kBF16_0_Split_9_13, common::ProjectionKind::Split},
     {QType::BF16, ActivationPolicy::A16Only, 3072, 3072, 32, 384, 4096, 4096, kBF16_0_Split_12_13, common::ProjectionKind::Split},
@@ -2115,6 +2188,7 @@ inline constexpr ColdTable kColdTables[] = {
     {QType::MXFP8, ActivationPolicy::AllowA8, 2048, 2048, 8, 256, 4096, 4096, kMXFP8_1_SwiGlu_12_13, common::ProjectionKind::SwiGlu},
     {QType::MXFP8, ActivationPolicy::AllowA8, 12288, 12288, 192, 384, 4096, 4096, kMXFP8_1_SwiGlu_14_13, common::ProjectionKind::SwiGlu},
     {QType::NVFP4, ActivationPolicy::AllowA4, 512, 32768, 1, 4096, 1536, 16384, kNVFP4_2, common::ProjectionKind::Linear},
+    {QType::NVFP4_MUL, ActivationPolicy::A16Only, 4096, 4096, 96, 256, 4096, 4096, kNVFP4_MUL_0_Linear_4096_4096, common::ProjectionKind::Linear},
     {QType::NVFP4_MUL, ActivationPolicy::A16Only, 1024, 20480, 1, 4096, 1024, 10240, kNVFP4_MUL_0, common::ProjectionKind::Linear},
     {QType::NVFP4_MUL, ActivationPolicy::A16Only, 20480, 20480, 24, 48, 4096, 4096, kNVFP4_MUL_0_SwiGlu_15_13, common::ProjectionKind::SwiGlu},
     {QType::Q4_G64_FP16, ActivationPolicy::A16Only, 768, 262144, 1, 4096, 2048, 8192, kQ4_0, common::ProjectionKind::Linear},
@@ -2145,52 +2219,53 @@ inline constexpr std::array kCalibrations = std::to_array<KernelCalibration>({
     {1016U, 0.9950, 0.0780, 4.530, 3, 0.150, 0.0000}, // BF16 bf16_simt_r1_t8_kw8
     {1020U, 0.6963, 0.1500, 1.160, 1, 0.550, 0.0000}, // BF16 bf16_sliced_16x8_kw16
     {1021U, 0.8363, 0.1500, 2.556, 2, 0.950, 0.0000}, // BF16 bf16_sliced_16x8_kw8
-    {1022U, 0.6160, 0.1550, 0.000, 1, 0.550, 0.0000}, // BF16 bf16_sliced_16x16_kw8
+    {1022U, 0.6337, 0.1500, 0.641, 1, 0.550, 0.0000}, // BF16 bf16_sliced_16x16_kw8
     {1023U, 0.9563, 0.1528, 4.124, 1, 0.550, 0.0000}, // BF16 bf16_sliced_16x32_kw8
     {1024U, 0.8407, 0.1500, 1.697, 2, 0.150, 0.0000}, // BF16 bf16_sliced_32x8_kw4
     {1025U, 0.9023, 0.1647, 1.897, 2, 0.501, 0.0000}, // BF16 bf16_sliced_32x16_kw4
     {1027U, 0.8837, 0.2747, 3.501, 1, 0.550, 0.0000}, // BF16 bf16_sliced_64x32_kw8
-    {1028U, 0.6337, 0.1500, 0.108, 1, 0.550, 0.0000}, // BF16 bf16_sliced_16x16_kw4
+    {1028U, 0.6500, 0.1500, 0.653, 1, 0.550, 0.0000}, // BF16 bf16_sliced_16x16_kw4
+    {1029U, 0.9587, 0.2803, 4.471, 1, 0.550, 0.0000}, // BF16 bf16_sliced_32x64_kw8
     {1031U, 0.8200, 0.8303, 4.280, 5, 0.150, 0.0000}, // BF16 bf16_cpasync_32x16_k64
     {1032U, 0.8363, 0.6170, 3.459, 2, 0.150, 0.0000}, // BF16 bf16_cpasync_32x32_k128
     {1034U, 0.9000, 0.3025, 2.126, 1, 0.550, 0.0000}, // BF16 bf16_cpasync_32x64_k256
-    {1035U, 0.8200, 0.3472, 2.253, 2, 0.360, 0.0000}, // BF16 bf16_cpasync_64x32_k64
-    {1036U, 0.8110, 0.5201, 2.886, 2, 0.601, 0.0000}, // BF16 bf16_cpasync_64x64_k64
+    {1035U, 0.8200, 0.3485, 2.269, 2, 0.348, 0.0000}, // BF16 bf16_cpasync_64x32_k64
+    {1036U, 0.8110, 0.5184, 2.876, 2, 0.613, 0.0000}, // BF16 bf16_cpasync_64x64_k64
     {1042U, 0.8297, 0.3500, 1.516, 2, 0.415, 0.0000}, // BF16 bf16_tma_64x32_k64
-    {1043U, 0.8563, 0.5147, 1.606, 2, 0.713, 0.0000}, // BF16 bf16_tma_64x64_k64
+    {1043U, 0.8600, 0.5152, 1.823, 2, 0.726, 0.0000}, // BF16 bf16_tma_64x64_k64
     {1044U, 0.8897, 0.4161, 2.981, 1, 0.550, 0.0000}, // BF16 bf16_tma_64x64_k128
     {1045U, 0.8049, 0.5458, 1.685, 2, 0.339, 0.0000}, // BF16 bf16_tma_64x80_k64
-    {1046U, 0.8330, 0.5697, 2.264, 2, 0.471, 0.0000}, // BF16 bf16_tma_64x96_k64
+    {1046U, 0.8330, 0.5682, 2.226, 2, 0.465, 0.0000}, // BF16 bf16_tma_64x96_k64
     {1047U, 0.8363, 0.6323, 1.676, 2, 0.443, 0.0000}, // BF16 bf16_tma_64x128_k64
     {1049U, 0.8423, 0.5000, 1.510, 1, 0.550, 0.0000}, // BF16 bf16_tma_128x64_k128
-    {1050U, 0.8600, 0.7364, 0.488, 1, 0.550, 0.0000}, // BF16 bf16_tma_128x128_k64
-    {1051U, 0.8145, 0.8094, 0.000, 1, 0.550, 0.0000}, // BF16 bf16_tma_256x128_k64
+    {1050U, 0.8600, 0.7369, 0.439, 1, 0.550, 0.0000}, // BF16 bf16_tma_128x128_k64
+    {1051U, 0.8148, 0.8101, 0.000, 1, 0.550, 0.0000}, // BF16 bf16_tma_256x128_k64
     {1052U, 0.8570, 0.8075, 0.291, 1, 0.550, 0.0000}, // BF16 bf16_tma_128x256_k64
     {1053U, 0.8363, 0.5248, 2.225, 3, 0.423, 0.0000}, // BF16 bf16_tma_64x64_k64_s2
-    {1055U, 0.8363, 0.4473, 1.796, 3, 0.469, 0.0000}, // BF16 bf16_tma_48x64_k64
+    {1055U, 0.8363, 0.4531, 1.886, 3, 0.463, 0.0000}, // BF16 bf16_tma_48x64_k64
     {1062U, 0.8253, 0.6302, 3.293, 3, 0.550, 0.0000}, // BF16 bf16_tma_regb_64x128_k64
-    {1064U, 0.8550, 0.7950, 2.322, 2, 0.883, 0.0000}, // BF16 bf16_tma_regb_128x128_k64
+    {1064U, 0.8550, 0.7950, 2.267, 2, 0.883, 0.0000}, // BF16 bf16_tma_regb_128x128_k64
     {1071U, 0.8363, 0.6500, 8.307, 2, 0.150, 0.0000}, // BF16 bf16_persist_tma_64x128_k64
-    {1072U, 0.8363, 0.7198, 5.670, 1, 0.550, 0.0000}, // BF16 bf16_persist_tma_128x128_k64
+    {1072U, 0.8363, 0.7198, 5.340, 1, 0.550, 0.0000}, // BF16 bf16_persist_tma_128x128_k64
     {2001U, 0.8660, 0.2500, 3.932, 8, 0.150, 1.4269}, // NVFP4 nvfp4_a16_gemv_w4r2_v16
     {2002U, 0.9061, 0.0325, 4.549, 4, 0.150, 0.0000}, // NVFP4 nvfp4_a16_gemv_w8r2_v16
     {2005U, 0.8060, 0.0352, 2.461, 9, 0.150, 2.1331}, // NVFP4 nvfp4_a16_gemv_w4r2_v8_direct
     {2006U, 0.9090, 0.0242, 4.192, 4, 0.150, 0.0000}, // NVFP4 nvfp4_a16_gemv_w8r2_v16_stream
     {2011U, 0.9260, 0.0520, 5.490, 2, 0.950, 0.0000}, // NVFP4 nvfp4_a16_simt_t2_w8r2
     {2015U, 0.9200, 0.0305, 4.859, 4, 0.150, 0.0000}, // NVFP4 nvfp4_a16_simt_t2_r4w2_staged
-    {2021U, 0.9950, 0.1500, 12.300, 1, 0.550, 0.0000}, // NVFP4 nvfp4_a16_sliced_t8_kw16
-    {2022U, 0.9950, 0.1500, 8.600, 1, 0.550, 0.0000}, // NVFP4 nvfp4_a16_sliced_t8_kw8
-    {2024U, 0.9260, 0.6500, 7.350, 1, 0.550, 0.0000}, // NVFP4 nvfp4_a16_sliced_t16_kw8
-    {2026U, 0.9800, 0.3500, 11.100, 1, 0.550, 0.0000}, // NVFP4 nvfp4_a16_sliced_t32_kw4
-    {2028U, 0.9950, 0.1814, 5.944, 1, 0.550, 0.0000}, // NVFP4 nvfp4_a16_sliced_t8_kw8_vec
-    {2029U, 0.9599, 0.2167, 8.570, 2, 0.950, 0.0000}, // NVFP4 nvfp4_a16_sliced_t16_kw4
-    {2032U, 0.8660, 0.3252, 5.593, 4, 0.289, 0.0000}, // NVFP4 nvfp4_a16_mma_32x32_k128_rw
-    {2034U, 0.9950, 0.5600, 5.420, 4, 0.150, 0.0000}, // NVFP4 nvfp4_a16_mma_64x64_k64_rw
-    {2035U, 0.9950, 0.4985, 6.191, 2, 0.950, 0.0000}, // NVFP4 nvfp4_a16_mma_64x64_k128_rw
-    {2036U, 0.5500, 0.5697, 5.630, 2, 0.839, 0.0000}, // NVFP4 nvfp4_a16_mma_64x128_k64_rw
-    {2037U, 0.9950, 0.6803, 4.415, 2, 0.621, 0.0000}, // NVFP4 nvfp4_a16_mma_128x128_k64_rw8
-    {2038U, 0.9950, 0.5050, 10.080, 3, 0.550, 0.0000}, // NVFP4 nvfp4_a16_mma_64x32_k128_rw
-    {2039U, 0.9950, 0.6266, 4.811, 3, 0.150, 0.0000}, // NVFP4 nvfp4_a16_mma_64x96_k64_rw
+    {2021U, 0.9950, 0.1500, 12.300, 1, 0.550, 0.0000}, // NVFP4_MUL nvfp4_a16_sliced_t8_kw16
+    {2022U, 0.9950, 0.1500, 8.600, 1, 0.550, 0.0000}, // NVFP4_MUL nvfp4_a16_sliced_t8_kw8
+    {2024U, 0.9260, 0.6500, 7.350, 1, 0.550, 0.0000}, // NVFP4_MUL nvfp4_a16_sliced_t16_kw8
+    {2026U, 0.9800, 0.3500, 11.100, 1, 0.550, 0.0000}, // NVFP4_MUL nvfp4_a16_sliced_t32_kw4
+    {2028U, 0.9950, 0.1814, 5.944, 1, 0.550, 0.0000}, // NVFP4_MUL nvfp4_a16_sliced_t8_kw8_vec
+    {2029U, 0.9599, 0.2167, 8.570, 2, 0.950, 0.0000}, // NVFP4_MUL nvfp4_a16_sliced_t16_kw4
+    {2032U, 0.8660, 0.3252, 5.593, 4, 0.289, 0.0000}, // NVFP4_MUL nvfp4_a16_mma_32x32_k128_rw
+    {2034U, 0.9950, 0.5600, 5.420, 4, 0.150, 0.0000}, // NVFP4_MUL nvfp4_a16_mma_64x64_k64_rw
+    {2035U, 0.9950, 0.4985, 6.200, 2, 0.950, 0.0000}, // NVFP4_MUL nvfp4_a16_mma_64x64_k128_rw
+    {2036U, 0.5500, 0.5697, 5.630, 2, 0.784, 0.0000}, // NVFP4_MUL nvfp4_a16_mma_64x128_k64_rw
+    {2037U, 0.9950, 0.6803, 4.415, 2, 0.621, 0.0000}, // NVFP4_MUL nvfp4_a16_mma_128x128_k64_rw8
+    {2038U, 0.9950, 0.5050, 10.080, 3, 0.550, 0.0000}, // NVFP4_MUL nvfp4_a16_mma_64x32_k128_rw
+    {2039U, 0.9950, 0.6266, 4.811, 3, 0.150, 0.0000}, // NVFP4_MUL nvfp4_a16_mma_64x96_k64_rw
     {2042U, 0.8837, 0.2711, 3.564, 1, 0.550, 0.0000}, // NVFP4 nvfp4_a4_mma_t32_r128_k256
     {2043U, 0.8660, 0.3666, 4.360, 1, 0.550, 0.0000}, // NVFP4 nvfp4_a4_mma_t64_r128_k256
     {2044U, 0.8660, 0.4919, 3.536, 1, 0.550, 0.0000}, // NVFP4 nvfp4_a4_mma_t128_r128_k256_s2
@@ -2201,7 +2276,7 @@ inline constexpr std::array kCalibrations = std::to_array<KernelCalibration>({
     {2050U, 0.9437, 0.2784, 2.948, 1, 0.550, 0.0000}, // NVFP4 nvfp4_a4_mma_t64_r64_k256
     {2051U, 0.8460, 0.6500, 3.519, 1, 0.550, 0.0000}, // NVFP4 nvfp4_a4_tma_t128_r128_k256
     {2052U, 0.8460, 0.7252, 4.247, 1, 0.550, 0.0000}, // NVFP4 nvfp4_a4_tma_t256_r128_k256
-    {2056U, 0.8200, 0.4197, 3.588, 4, 0.329, 0.0000}, // NVFP4 nvfp4_a16_mma_64x24_k128_rw
+    {2056U, 0.8200, 0.4197, 3.488, 4, 0.329, 0.0000}, // NVFP4_MUL nvfp4_a16_mma_64x24_k128_rw
     {3002U, 0.8860, 0.2500, 4.118, 6, 0.730, 0.0000}, // Q8 q8_gemv_r4_w2
     {3003U, 0.9260, 0.0300, 4.140, 3, 0.910, 0.0000}, // Q8 q8_gemv_r4_w4
     {3004U, 0.8660, 0.1620, 4.430, 6, 0.154, 0.0000}, // Q8 q8_gemv_r8_w1

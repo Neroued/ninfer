@@ -1,5 +1,6 @@
 #include "cuda_bridge.h"
 #include "shared/sm12x/moe/nvfp4/launch.h"
+#include "shared/sm12x/moe/nvfp4/bf16_dot.cuh"
 
 #include "common/quant/nvfp4.h"
 #include "shared/cuda/primitives/launch.h"
@@ -383,10 +384,10 @@ __device__ __forceinline__ void contract(Tile<S>& tile, int row0, Matrix weight,
     common::cp_wait<0>();
 }
 
-template <class S, bool Compressed>
+template <class S, bool Compressed, int Subtiles>
 __global__
 __launch_bounds__(S::threads,
-                  S::fp16_product && S::columns == 64 && S::k_step == 128 && S::stages == 1
+                  S::fp16_product&& S::columns == 64 && S::k_step == 128 && S::stages == 1
                       ? 3
                       : 0) void grouped(const __nv_bfloat16* x, ExpertMatrixDeviceView bank,
                                         GroupedRoutingBuffers groups, Product product, float* sum,
@@ -398,17 +399,27 @@ __launch_bounds__(S::threads,
     // workloads where revisiting weights for each window is expensive.
     const bool mixed = (groups.meta[3] - 1) * groups.meta[2] > groups.meta[1];
     const int window = Gate || (mixed && S::k_step == 128 && product.width >= hidden / 2)
-                           ? row_tiles : min(row_tiles, row_window);
-    const int tasks     = jobs * ((row_tiles + window - 1) / window) * window;
-    auto& tile          = *reinterpret_cast<Tile<S>*>(common::shared_storage<sizeof(Tile<S>)>());
+                           ? row_tiles
+                           : min(row_tiles, row_window);
+    const int tasks  = jobs * ((row_tiles + window - 1) / window) * window * Subtiles;
+    auto& tile       = *reinterpret_cast<Tile<S>*>(common::shared_storage<sizeof(Tile<S>)>());
     const int lane = threadIdx.x % 32, wm = threadIdx.x / 32;
     for (int task = blockIdx.x; task < tasks; task += gridDim.x) {
-        const int row_tile = task % window + task / (window * jobs) * window;
+        // Keep the two halves of a wide job next to one another on Down.
+        // Adjacent CTAs can share a panel of weights through L2.
+        const int stripe = task / (window * Subtiles);
+        const int row_tile =
+            stripe / jobs * window + (Gate ? task % window : task / Subtiles % window);
         if (row_tile >= row_tiles) continue;
-        const int job   = task / window % jobs;
-        const int begin = groups.job_starts[job], count = groups.job_counts[job],
-                  end  = begin + count;
-        const int row0 = row_tile * S::feature_rows;
+        const int job    = stripe % jobs;
+        const int offset = (Gate ? task / window % Subtiles : task % Subtiles) * S::columns;
+        const int begin  = groups.job_starts[job] + offset;
+        const int count  = min(S::columns, groups.job_counts[job] - offset);
+        if constexpr (Subtiles > 1 && S::k_step == 64) {
+            if (count <= 0) continue;
+        }
+        const int end    = begin + count;
+        const int row0   = row_tile * S::feature_rows;
         auto weight =
             matrix(bank, groups.job_experts[job], Gate ? hidden : product.width, product.width);
         if (!weight.codes) {
@@ -464,25 +475,6 @@ __device__ std::uint8_t read_scale(Matrix mat, int row, int group) {
 }
 
 template <bool Compressed>
-__device__ __forceinline__ void decode_group(Matrix matrix, int row, int group, int k,
-                                             float (&values)[16]) {
-    const auto decoded =
-        common::nvfp4_dequant_f16x16(matrix.codes + std::int64_t(row) * (k / 2) + group * 8,
-                                     read_scale<Compressed>(matrix, row, group));
-    const unsigned words[8]{
-        static_cast<unsigned>(decoded.lo.x), static_cast<unsigned>(decoded.lo.y),
-        static_cast<unsigned>(decoded.lo.z), static_cast<unsigned>(decoded.lo.w),
-        static_cast<unsigned>(decoded.hi.x), static_cast<unsigned>(decoded.hi.y),
-        static_cast<unsigned>(decoded.hi.z), static_cast<unsigned>(decoded.hi.w)};
-#pragma unroll
-    for (int pair = 0; pair < 8; ++pair) {
-        const auto value     = __half22float2(*reinterpret_cast<const __half2*>(&words[pair]));
-        values[pair * 2]     = value.x;
-        values[pair * 2 + 1] = value.y;
-    }
-}
-
-template <bool Compressed>
 __global__ __launch_bounds__(128) void vector_gate(const __nv_bfloat16* x,
                                                    ExpertMatrixDeviceView bank,
                                                    GroupedRoutingBuffers groups, Product product,
@@ -502,36 +494,34 @@ __global__ __launch_bounds__(128) void vector_gate(const __nv_bfloat16* x,
                 for (int col = begin; col < end; ++col) product.store<true>(col, row, 0.F);
             continue;
         }
-        float gate[MaxColumns]{}, up[MaxColumns]{};
+        const auto* first = x + std::int64_t(groups.sorted_tokens[begin]) * Hidden;
+        const auto* second_token =
+            begin + 1 < end ? x + std::int64_t(groups.sorted_tokens[begin + 1]) * Hidden : first;
+        float gate[MaxColumns]{}, up[MaxColumns]{}, gate_odd[MaxColumns]{}, up_odd[MaxColumns]{};
         for (int group = lane; group < Hidden / 16; group += 32) {
-            float g[16], u[16];
-            decode_group<Compressed>(weight, row, group, Hidden, g);
-            decode_group<Compressed>(weight, row + Intermediate, group, Hidden, u);
+            const auto* gc = weight.codes + std::int64_t(row) * (Hidden / 2) + group * 8;
+            const auto* uc = gc + std::int64_t(Intermediate) * (Hidden / 2);
+            unsigned g[8], u[8];
+            decode_nvfp4_group_bf16(common::load_vec<int2>(gc),
+                                    read_scale<Compressed>(weight, row, group), g);
+            decode_nvfp4_group_bf16(common::load_vec<int2>(uc),
+                                    read_scale<Compressed>(weight, row + Intermediate, group), u);
 #pragma unroll
             for (int col = 0; col < MaxColumns; ++col) {
                 if (begin + col >= end) continue;
-                const int token = groups.sorted_tokens[begin + col];
-                const auto first =
-                    common::load_vec<uint4>(x + std::int64_t(token) * Hidden + group * 16);
-                const auto second =
-                    common::load_vec<uint4>(x + std::int64_t(token) * Hidden + group * 16 + 8);
-                const unsigned words[8]{first.x,  first.y,  first.z,  first.w,
-                                        second.x, second.y, second.z, second.w};
-#pragma unroll
-                for (int pair = 0; pair < 8; ++pair) {
-                    const auto value = common::bf16x2_bits_to_float2(words[pair]);
-                    gate[col]        = fmaf(g[pair * 2], value.x, gate[col]);
-                    gate[col]        = fmaf(g[pair * 2 + 1], value.y, gate[col]);
-                    up[col]          = fmaf(u[pair * 2], value.x, up[col]);
-                    up[col]          = fmaf(u[pair * 2 + 1], value.y, up[col]);
-                }
+                const auto* ptr = (col ? second_token : first) + group * 16;
+                const auto low  = common::load_vec<uint4>(ptr);
+                const auto high = common::load_vec<uint4>(ptr + 8);
+                dot_nvfp4_bf16_dual(g, low, high, gate[col], gate_odd[col]);
+                dot_nvfp4_bf16_dual(u, low, high, up[col], up_odd[col]);
             }
         }
 #pragma unroll
         for (int col = 0; col < MaxColumns; ++col) {
-            const float g = common::warp_reduce_sum(gate[col]) * weight.multiplier;
-            const float u = common::warp_reduce_sum(up[col]) * weight.multiplier;
-            if (!lane && begin + col < end) product.store<true>(begin + col, row, gated_product(activation, g, u));
+            const float g = common::warp_reduce_sum(gate[col] + gate_odd[col]) * weight.multiplier;
+            const float u = common::warp_reduce_sum(up[col] + up_odd[col]) * weight.multiplier;
+            if (!lane && begin + col < end)
+                product.store<true>(begin + col, row, gated_product(activation, g, u));
         }
     }
 }
@@ -637,7 +627,17 @@ void launch_nvfp4_grouped_a16(const __nv_bfloat16* x, int tokens, const RoutedMo
     const ClampedSwiGluAct activation{spec.ffn.activation.clamp_limit};
     const bool csf  = bank.gate_up.layout == QuantLayout::Csf32;
     const bool half = !csf && activation.limit <= 10.F;
-    constexpr ExpertTiles tiles{{2, 8, 32, 128, 192}, {2, 8, 32, 64, 64, 64}};
+    constexpr ExpertTiles ordinary{{2, 8, 32, 128, 192}, {2, 8, 32, 64, 64, 64}};
+    auto tiles      = ordinary;
+    const bool wide = half && i >= h / 2;
+    if (wide) {
+        // Only the wide path has a bucket whose every job contains
+        // two nonempty halves. Keep both in one descriptor.
+        tiles.upper[2] = tiles.columns[2] = 64;
+        tiles.columns[3]                  = 128;
+    } else if (half) {
+        tiles.columns[5] = 128;
+    }
     launch_moe_grouping(ids, coeff, tokens, spec.experts, spec.top_k, tokens <= 2 ? 2 : 0, subset,
                         validity, hits, grp, stream, wait_route_pdl);
     if (tokens > 2) launch_expert_tiles(grp, spec.experts, tiles, stream);
@@ -651,36 +651,42 @@ void launch_nvfp4_grouped_a16(const __nv_bfloat16* x, int tokens, const RoutedMo
         else
             vector_down<Compressed><<<6 * sms, 128, 0, stream>>>(weights, grp, product, h, sum);
         CUDA_CHECK(cudaGetLastError());
-        auto run = [&]<int B, int Rows, int KStep, int Stages, bool Reg = false>() {
+        auto run = [&]<int B, int Rows, int KStep, int Stages, int Columns = 0, int Subtiles = 1,
+                       bool Reg = false>() {
             if (tokens <= tiles.upper[B - 1]) return;
-            using S = Schedule<Gate, Rows, tiles.columns[B], KStep, Stages, Fp16, Reg>;
-            constexpr auto kernel = grouped<S, Compressed>;
+            constexpr int width   = Columns ? Columns : ordinary.columns[B];
+            using S               = Schedule<Gate, Rows, width, KStep, Stages, Fp16, Reg>;
+            constexpr auto kernel = grouped<S, Compressed, Subtiles>;
             const int shared      = common::prepare_shared<sizeof(Tile<S>), kernel>(dev);
             grp.bucket            = B;
             // Keep related column tiles close in L2. Rotate partial jobs
             // across CTAs when the number of columns is not a tile multiple.
-            const int queue = B >= 4 || (B == 3 && i < h / 2) ? 3 : 6;
+            const int queue = Subtiles == 2 ? 6 : B >= 4 || (B == 3 && i < h / 2) ? 3 : 6;
+            constexpr int window = B == 3 && Subtiles == 2 ? 8 : 4;
             kernel<<<queue * sms - (B >= 3), S::threads, shared, stream>>>(x, weights, grp, product,
-                                                                           sum, h, activation, 4);
+                                                                           sum, h, activation, window);
             CUDA_CHECK(cudaGetLastError());
         };
         if (tokens <= 8 && h >= 256 && i >= 256)
             run.template operator()<1, 64, 128, 2>();
         else
             run.template operator()<1, 128, 128, 1>();
-        run.template operator()<2, 128, 128, 1>();
-        if constexpr (Gate && Fp16) {
-            if (i >= h / 2)
-                run.template operator()<3, 128, 128, 1, true>();
-            else
+        if constexpr (Fp16) {
+            if (wide) {
+                run.template operator()<2, 128, 128, 1, 64>();
+                run.template operator()<3, 128, 128, 1, 64, 2, Gate>();
+            } else {
+                run.template operator()<2, 128, 128, 1>();
                 run.template operator()<3, 128, 128, 1>();
-        } else
+            }
+        } else {
+            run.template operator()<2, 128, 128, 1>();
             run.template operator()<3, 128, 128, 1>();
-        // Three 64-column tiles cover 129–192 without the accumulator
-        // pressure of a second, at-most-half-full 128-column tile.
+        }
+        // Three full 64-column tiles avoid a half-empty final 128-column tile.
         run.template operator()<4, 128, 64, 1>();
-        if (Fp16 && i < h / 2)
-            run.template operator()<5, 128, 64, 2>();
+        if (Fp16 && !wide)
+            run.template operator()<5, 128, 64, 2, 64, 2>();
         else
             run.template operator()<5, 128, 64, 1>();
     };

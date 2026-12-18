@@ -166,17 +166,31 @@ std::size_t plan_routed_moe_workspace_bytes(const RoutedMoeSpec& spec,
     validate_moe_output_epilogue(output_dtype, epilogue);
     validate_moe_token_interval(min_tokens, max_tokens);
 
-    const auto sh = shared_ffn_scratch_budget(shared, max_tokens);
-    if (subset == ExpertSubsetKind::None) {
-        return sh.output_bytes + sh.temp_bytes;
-    }
-
     const auto T = static_cast<std::size_t>(max_tokens);
     const auto H = static_cast<std::size_t>(spec.ffn.hidden);
     const auto I = static_cast<std::size_t>(spec.ffn.intermediate);
     const auto E = static_cast<std::size_t>(spec.experts);
     const auto K = static_cast<std::size_t>(spec.top_k);
     const auto A = T * K; // max active assignments
+
+    const auto sh = shared_ffn_scratch_budget(shared, max_tokens);
+    if (subset == ExpertSubsetKind::None) {
+        // MoeTokenPacket unpack staging remains live while shared expert executes.
+        WorkspaceAccumulator pkt_acc;
+        pkt_acc.add(A * sizeof(std::int32_t));
+        pkt_acc.add(A * sizeof(float));
+        pkt_acc.add(T * H * sizeof(std::uint16_t));
+        const bool gu_a8_quant = is_moe_fp8_family_qtype(spec.ffn.gate_up_qtype) ||
+                                 is_moe_fp4_g256_qtype(spec.ffn.gate_up_qtype) ||
+                                 is_moe_int4_row_qtype(spec.ffn.gate_up_qtype);
+        if (is_moe_nvfp4_qtype(spec.ffn.gate_up_qtype) || gu_a8_quant) {
+            const std::size_t code_b =
+                is_moe_nvfp4_qtype(spec.ffn.gate_up_qtype) ? (T * (H / 2)) : (T * H);
+            pkt_acc.add(code_b);
+            pkt_acc.add(T * ((H + 15) / 16) * sizeof(float));
+        }
+        return pkt_acc.bytes + sh.output_bytes + sh.temp_bytes;
+    }
 
     WorkspaceAccumulator routed_acc;
 

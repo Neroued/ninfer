@@ -774,7 +774,10 @@ void launch_causal_conv_direct(const void* x, const void* weight, const void* st
     const int kThr          = compact && v.width < 256 ? 64 : 128;
     const int c_blocks      = vec2 ? common::div_up(v.channels / 2, kThr)
                                    : common::div_up(v.channels, kThr);
-    const int tile = vec2 && compact ? 4 : select_conv_time_tile(c_blocks, v.width, policy.hw.sm_count);
+    const int base_tile =
+        vec2 && compact ? 4 : select_conv_time_tile(c_blocks, v.width, policy.hw.sm_count);
+    // Keep grid.y within CUDA's 65,535 limit for long-context prefills (>= 256K tokens).
+    const int tile          = std::max(base_tile, common::div_up(v.width, 65535));
     const int t_blocks      = common::div_up(v.width, tile);
     const dim3 grid(static_cast<unsigned>(c_blocks), static_cast<unsigned>(t_blocks));
     const bool in_place_multi = (state_in == state_out) && (t_blocks > 1);

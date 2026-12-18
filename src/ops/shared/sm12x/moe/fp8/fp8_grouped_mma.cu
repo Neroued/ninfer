@@ -199,6 +199,8 @@ __device__ __forceinline__ void stage_fp8_tile(
             std::int64_t s_off = 0;
             if (x_scale_group_k == 0) {
                 s_off = src;
+            } else if (x_scale_group_k < 0) {
+                s_off = static_cast<std::int64_t>(k64 >> 1) * static_cast<std::int64_t>(-x_scale_group_k) + src;
             } else if (x_scale_group_k == 128) {
                 s_off = static_cast<std::int64_t>(src) * ((k_dim + 127) >> 7) + (k64 >> 1);
             } else {

@@ -617,3 +617,163 @@ TEST_CASE("MoE poisoned validity and route domain - fp8") {
         for (int t : {2, 4, 28, 128}) { check_poisoned_routes(ctx, ffn, ffn, t, t - 1); }
     }
 }
+
+TEST_CASE("MoE FP8 block ActivationPacket scale layout and shared-only MXFP8 token packet workspace") {
+    DeviceContext ctx(0);
+    auto exec = ctx.compute_view();
+
+    // 1. Distinct per-token / per-block magnitudes verify block-major [K/128, T] Fp8BlockA8 scales
+    //    on both grouped (T=16) and TMA (T=64) routed MoE paths without shared expert.
+    if (common::target_capabilities().supports_moe(QType::FP8_E4M3FN_BLOCK128X128_FP32,
+                                                   QuantLayout::BlockScaleM128K128)) {
+        constexpr int E = 4, K = 2, H = 512, I = 256;
+        auto gu_bank = DeviceSyntheticBank::create(ctx, QType::FP8_E4M3FN_BLOCK128X128_FP32,
+                                                   QuantLayout::BlockScaleM128K128, E, 2 * I, H, 911, 0.25F);
+        auto dn_bank = DeviceSyntheticBank::create(ctx, QType::FP8_E4M3FN_BLOCK128X128_FP32,
+                                                   QuantLayout::BlockScaleM128K128, E, H, I, 912, 0.25F);
+        auto ctrl = DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, 1, E, H, 913, 0.2F);
+
+        for (const int T : {16, 64}) {
+            std::uint64_t seq = 0;
+            std::vector<std::uint16_t> h_x(static_cast<std::size_t>(T) * H);
+            for (int tok = 0; tok < T; ++tok) {
+                for (int blk = 0; blk < H / 128; ++blk) {
+                    const float mag = (((tok + blk) & 1) == 0) ? 0.05F : 4.0F;
+                    for (int i = 0; i < 128; ++i) {
+                        const float v = test_util::uniform_f32(seq++, 914 + T, -mag, mag);
+                        h_x[static_cast<std::size_t>(tok) * H + blk * 128 + i] = float_to_bf16_bits_rn(v);
+                    }
+                }
+            }
+            DeviceBuffer d_x(ctx.device_id(), h_x.size() * 2);
+            DeviceBuffer d_ref(ctx.device_id(), h_x.size() * 2);
+            DeviceBuffer d_act(ctx.device_id(), h_x.size() * 2);
+            DeviceBuffer d_ids(ctx.device_id(), static_cast<std::size_t>(T) * K * 4);
+            DeviceBuffer d_wts(ctx.device_id(), static_cast<std::size_t>(T) * K * 4);
+            CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), d_x.size(), cudaMemcpyHostToDevice));
+            Tensor t_x   = make_dev_tensor(d_x, DType::BF16, {H, T});
+            Tensor t_ref = make_dev_tensor(d_ref, DType::BF16, {H, T});
+            Tensor t_act = make_dev_tensor(d_act, DType::BF16, {H, T});
+            ExpertRoutes routes{make_dev_tensor(d_ids, DType::I32, {K, T}),
+                                make_dev_tensor(d_wts, DType::FP32, {K, T})};
+
+            MoeRoutingSpec rspec{};
+            rspec.kind = MoeRoutingKind::TopKSoftmax; rspec.hidden = H; rspec.experts = E; rspec.top_k = K;
+            RoutedMoeSpec mspec{};
+            mspec.experts = E; mspec.top_k = K;
+            mspec.ffn.hidden = H; mspec.ffn.intermediate = I;
+            mspec.ffn.gate_up_qtype = QType::FP8_E4M3FN_BLOCK128X128_FP32;
+            mspec.ffn.down_qtype    = QType::FP8_E4M3FN_BLOCK128X128_FP32;
+            mspec.ffn.gate_up_layout = QuantLayout::BlockScaleM128K128;
+            mspec.ffn.down_layout    = QuantLayout::BlockScaleM128K128;
+            mspec.ffn.gate_up_policy = ActivationPolicy::AllowA8;
+            mspec.ffn.down_policy    = ActivationPolicy::AllowA8;
+
+            MoeExpertsView experts{};
+            experts.bank.gate_up = gu_bank.dev_matrix_view;
+            experts.bank.down    = dn_bank.dev_matrix_view;
+            experts.bank.count   = static_cast<std::uint32_t>(E);
+            experts.bank.memory_kind = MemoryKind::Device;
+            experts.bank.device_id   = ctx.device_id();
+
+            const std::size_t ws_cap = std::max(
+                route_tokens_workspace_capacity_bytes(rspec, 1, T),
+                routed_moe_workspace_capacity_bytes(mspec, {}, ExpertSubsetKind::All, DType::BF16,
+                                                    MoeEpilogue::Write, 1, T));
+            DeviceBuffer d_ws(ctx.device_id(), std::max<std::size_t>(ws_cap, 4096));
+            WorkspaceArena ws(d_ws.span());
+            MoeRoutingInputs r_in{ctrl.dev_single_weight, Tensor{}};
+            route_tokens(t_x, rspec, r_in, routes, nullptr, ws, exec);
+            routed_moe(t_x, mspec, experts, routes, ExpertSubset{}, SharedExpertTerm{},
+                       MoeEpilogue::Write, t_ref, ws, exec);
+
+            ActivationConsumerDesc cdesc{QType::FP8_E4M3FN_BLOCK128X128_FP32,
+                                         QuantLayout::BlockScaleM128K128, ActivationPolicy::AllowA8,
+                                         H, 1.0F, 2 * I};
+            const auto aplan = plan_activation_packet(std::span<const ActivationConsumerDesc>(&cdesc, 1),
+                                                      T, T, ActivationPacketPlanOptions{false, false});
+            DeviceBuffer d_apkt(ctx.device_id(), std::max<std::size_t>(aplan.packet_bytes, 256));
+            ActivationPacket apkt{};
+            apkt.opaque_storage = d_apkt.span();
+            prepare_activation_packet(t_x, aplan, apkt, ws, exec);
+            apkt.bf16_view = Tensor{};
+            routed_moe(apkt, mspec, experts, routes, ExpertSubset{}, SharedExpertTerm{},
+                       MoeEpilogue::Write, t_act, ws, exec);
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+
+            std::vector<std::uint16_t> h_ref(h_x.size()), h_act(h_x.size());
+            CUDA_CHECK(cudaMemcpy(h_ref.data(), d_ref.data(), d_ref.size(), cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(h_act.data(), d_act.data(), d_act.size(), cudaMemcpyDeviceToHost));
+            std::vector<double> ref_d(h_ref.size());
+            for (std::size_t i = 0; i < h_ref.size(); ++i) ref_d[i] = static_cast<double>(bf16_bits_to_float(h_ref[i]));
+            const auto m = compare_f64_vs_bf16(ref_d, h_act);
+            CHECK(m.nonfinite == 0);
+            CHECK(m.cosine > 0.998);
+            CHECK(m.rel_l2 < 0.06);
+        }
+    }
+
+    // 2. Shared-only MXFP8 MoeTokenPacket execution must fit within exact planned workspace.
+    if (common::target_capabilities().supports_moe(QType::MXFP8, QuantLayout::RowGroupScale)) {
+        constexpr int E = 8, K = 8, T = 8, H = 512, I = 512;
+        auto gu_bank = DeviceSyntheticBank::create(ctx, QType::MXFP8, QuantLayout::RowGroupScale, E, 2 * I, H, 921, 0.25F);
+        auto dn_bank = DeviceSyntheticBank::create(ctx, QType::MXFP8, QuantLayout::RowGroupScale, E, H, I, 922, 0.25F);
+        auto sh_gu   = DeviceSyntheticBank::create(ctx, QType::MXFP8, QuantLayout::RowGroupScale, 1, 2 * I, H, 923, 0.25F);
+        auto sh_dn   = DeviceSyntheticBank::create(ctx, QType::MXFP8, QuantLayout::RowGroupScale, 1, H, I, 924, 0.25F);
+        auto ctrl    = DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, 1, E, H, 925, 0.2F);
+
+        std::uint64_t seq = 0;
+        std::vector<std::uint16_t> h_x(static_cast<std::size_t>(T) * H);
+        for (auto& v : h_x) v = float_to_bf16_bits_rn(test_util::uniform_f32(seq++, 926, -0.5F, 0.5F));
+        DeviceBuffer d_x(ctx.device_id(), h_x.size() * 2);
+        DeviceBuffer d_out(ctx.device_id(), h_x.size() * 2);
+        CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), d_x.size(), cudaMemcpyHostToDevice));
+        Tensor t_x   = make_dev_tensor(d_x, DType::BF16, {H, T});
+        Tensor t_out = make_dev_tensor(d_out, DType::BF16, {H, T});
+
+        MoeRoutingSpec rspec{};
+        rspec.kind = MoeRoutingKind::TopKSoftmax; rspec.hidden = H; rspec.experts = E; rspec.top_k = K;
+        RoutedMoeSpec mspec{};
+        mspec.experts = E; mspec.top_k = K;
+        mspec.ffn.hidden = H; mspec.ffn.intermediate = I;
+        mspec.ffn.gate_up_qtype = QType::MXFP8; mspec.ffn.down_qtype = QType::MXFP8;
+        mspec.ffn.gate_up_layout = QuantLayout::RowGroupScale; mspec.ffn.down_layout = QuantLayout::RowGroupScale;
+        mspec.ffn.gate_up_policy = ActivationPolicy::AllowA8; mspec.ffn.down_policy = ActivationPolicy::AllowA8;
+
+        SharedExpertSpec sspec{};
+        sspec.kind = SharedExpertKind::Unscaled;
+        sspec.ffn  = mspec.ffn;
+
+        MoeExpertsView experts{};
+        experts.bank.gate_up = gu_bank.dev_matrix_view;
+        experts.bank.down    = dn_bank.dev_matrix_view;
+        experts.bank.count   = static_cast<std::uint32_t>(E);
+        experts.bank.memory_kind = MemoryKind::Device;
+        experts.bank.device_id   = ctx.device_id();
+
+        SharedExpertTerm sterm{};
+        sterm.kind            = SharedExpertKind::Unscaled;
+        sterm.weights.gate_up = sh_gu.dev_single_weight;
+        sterm.weights.down    = sh_dn.dev_single_weight;
+
+        const auto tplan = plan_moe_token_packet(rspec, mspec, T, T);
+        DeviceBuffer d_prep_ws(ctx.device_id(), std::max<std::size_t>(tplan.prepare_scratch_bytes, 256));
+        WorkspaceArena prep_ws(d_prep_ws.span());
+        DeviceBuffer d_tpkt(ctx.device_id(), tplan.bytes_per_token * static_cast<std::size_t>(T));
+        MoeTokenPacket tpkt{};
+        tpkt.opaque_storage = d_tpkt.span();
+        MoeRoutingInputs r_in{ctrl.dev_single_weight, Tensor{}};
+        route_and_pack_tokens(t_x, rspec, r_in, tplan, tpkt, nullptr, prep_ws, exec);
+
+        // Allocate EXACT planned bytes (no multiplier) for ExpertSubsetKind::None.
+        const std::size_t exact_ws = routed_moe_workspace_capacity_bytes(
+            mspec, sspec, ExpertSubsetKind::None, DType::BF16, MoeEpilogue::Write, T, T);
+        DeviceBuffer d_exact_ws(ctx.device_id(), exact_ws);
+        WorkspaceArena exact_arena(d_exact_ws.span());
+        ExpertSubset empty_subset{};
+        empty_subset.kind = ExpertSubsetKind::None;
+        CHECK_NOTHROW(routed_moe(tpkt, mspec, experts, empty_subset, sterm, MoeEpilogue::Write,
+                                 t_out, exact_arena, exec));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+    }
+}

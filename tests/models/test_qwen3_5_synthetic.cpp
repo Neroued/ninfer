@@ -1029,15 +1029,6 @@ TEST_CASE("Qwen3.5 rejects incompatible collectives and capture before attemptin
     opt.parallel.pcp_size = 2;
     CHECK_THROWS_WITH_AS(static_cast<void>(create_qwen3_5_instance(opt)),
                          doctest::Contains("full-attention DFlash"), std::invalid_argument);
-
-    opt                            = load_options(file);
-    opt.parallel.tp_size           = 2;
-    opt.parallel.adp_size          = 2;
-    opt.enable_graph               = true;
-    opt.memory.expert_cache_budget = 4U << 20;
-    CHECK_THROWS_WITH_AS(static_cast<void>(create_qwen3_5_instance(opt)),
-                         doctest::Contains("ADP"),
-                         std::invalid_argument);
 }
 
 TEST_CASE("Qwen3.5 pipeline stages share the tied vocabulary shard without repeating embedding") {
@@ -2351,7 +2342,7 @@ void run_pair(Qwen35InstanceState& a, Qwen35InstanceState& b, const model::StepC
 }
 } // namespace
 
-TEST_CASE("Qwen3.5 PP and ADP replay commits count every licensed token across restores") {
+TEST_CASE("Qwen3.5 PP replay commits count every licensed token across restores") {
     const SyntheticArtifact file{build_synthetic_qwen35(
         false, false, {.padded_logits = true, .layers = 3, .first_capture = 1})};
     {
@@ -2385,77 +2376,67 @@ TEST_CASE("Qwen3.5 PP and ADP replay commits count every licensed token across r
             }
         }
     }
-    for (bool adp : {false, true}) {
-        auto opt                  = parallel_options(file);
-        opt.parallel.pp_size      = 2;
-        opt.parallel.stage_layers = {{0, 1}, {1, 3}};
-        opt.parallel.tp_size = opt.parallel.adp_size = adp ? 2 : 1;
-        opt.rank                                     = opt.parallel.tp_size;
-        opt.enable_graph                             = true;
-        opt.draft_tokens                             = 2;
-        opt.speculative                              = model::SpeculativeKind::DFlash;
-        Qwen35InstanceState st(opt);
-        bind_pages(st);
-        auto& steps     = *st.step_executor;
-        const auto exec = st.dev_ctx.compute_view();
-        for (bool penalties_first : {false, true}) {
-            CAPTURE(adp);
-            CAPTURE(penalties_first);
-            st.graph_suite.invalidate_all();
-            zero_device_bytes_kernel_async(st.token_counts_dev.span(), exec);
-            std::vector<int> expected(st.weights.token_domain());
-            std::vector<TokenId> history{13, 13, 17};
-            bool multiple = false;
-            int counted   = 0;
-            for (int i = 0; i < 7; ++i) {
-                const bool penalty =
-                    i == 0 ? penalties_first : (i == 1 ? !penalties_first : i != 4);
-                model::StepCommand cmd{};
-                cmd.mode                     = model::StepMode::SpeculativeVerify;
-                cmd.verify_width             = 3;
-                cmd.use_graph                = true;
-                auto& w                      = cmd.work.emplace_back(prompt_row(0, 3 * i, 1));
-                w.kind                       = model::SequenceWorkKind::SpecVerify;
-                w.draft_budget               = i == 3 ? 0 : 2;
-                w.sampling.frequency_penalty = penalty ? 1.F : 0.F;
-                w.reset_penalties            = penalty && (counted == 0 || i == 5);
-                if (w.reset_penalties) {
-                    if (i == 5) { history = {9, 9, 9, 25}; }
-                    w.own_generated_tokens(std::vector<TokenId>(history));
-                    std::ranges::fill(expected, 0);
-                    for (auto tok : history) { ++expected.at(tok); }
-                }
-                auto scope   = st.ws_arena.scope();
-                auto ctx     = step_context(st, cmd);
-                const auto b = adp ? steps.pack_adp_batched_step(ctx, {}, true)
-                                   : steps.pack_batched_step(ctx, {}, true);
-                REQUIRE(b.use_graph);
-                const std::array<int, 3> positions{3 * i, 3 * i + 1, 3 * i + 2};
-                copy_bytes(
-                    steps.g_verify_pos.memory_span().subspan(0, sizeof(positions)),
-                    {reinterpret_cast<const std::byte*>(positions.data()), sizeof(positions)},
-                    exec);
-                if (adp) {
-                    steps.run_adp_spec_decision(b, st.ws_arena, exec);
-                } else {
-                    steps.run_spec_decision_stage(b, st.ws_arena, exec);
-                }
-                const int n = download<int>(steps.g_licensed_counts.const_memory_span(), exec)[0];
-                REQUIRE(n >= 1);
-                REQUIRE(n <= 3);
-                const auto tokens =
-                    download<int>(steps.g_licensed_tokens.const_memory_span(), exec);
-                if (penalty) {
-                    for (int j = 0; j < n; ++j) { ++expected.at(tokens[j]); }
-                    multiple |= n > 1;
-                    ++counted;
-                }
-                const auto actual =
-                    download<int>(st.token_counts_dev.span().subspan(0, expected.size() * 4), exec);
-                CHECK(actual == expected);
+    auto opt                  = parallel_options(file);
+    opt.parallel.pp_size      = 2;
+    opt.parallel.stage_layers = {{0, 1}, {1, 3}};
+    opt.parallel.tp_size      = 1;
+    opt.rank                  = 1;
+    opt.enable_graph          = true;
+    opt.draft_tokens          = 2;
+    opt.speculative           = model::SpeculativeKind::DFlash;
+    Qwen35InstanceState st(opt);
+    bind_pages(st);
+    auto& steps     = *st.step_executor;
+    const auto exec = st.dev_ctx.compute_view();
+    for (bool penalties_first : {false, true}) {
+        CAPTURE(penalties_first);
+        st.graph_suite.invalidate_all();
+        zero_device_bytes_kernel_async(st.token_counts_dev.span(), exec);
+        std::vector<int> expected(st.weights.token_domain());
+        std::vector<TokenId> history{13, 13, 17};
+        bool multiple = false;
+        int counted   = 0;
+        for (int i = 0; i < 7; ++i) {
+            const bool penalty =
+                i == 0 ? penalties_first : (i == 1 ? !penalties_first : i != 4);
+            model::StepCommand cmd{};
+            cmd.mode                     = model::StepMode::SpeculativeVerify;
+            cmd.verify_width             = 3;
+            cmd.use_graph                = true;
+            auto& w                      = cmd.work.emplace_back(prompt_row(0, 3 * i, 1));
+            w.kind                       = model::SequenceWorkKind::SpecVerify;
+            w.draft_budget               = i == 3 ? 0 : 2;
+            w.sampling.frequency_penalty = penalty ? 1.F : 0.F;
+            w.reset_penalties            = penalty && (counted == 0 || i == 5);
+            if (w.reset_penalties) {
+                if (i == 5) { history = {9, 9, 9, 25}; }
+                w.own_generated_tokens(std::vector<TokenId>(history));
+                std::ranges::fill(expected, 0);
+                for (auto tok : history) { ++expected.at(tok); }
             }
-            CHECK(multiple);
+            auto scope   = st.ws_arena.scope();
+            auto ctx     = step_context(st, cmd);
+            const auto b = steps.pack_batched_step(ctx, {}, true);
+            REQUIRE(b.use_graph);
+            const std::array<int, 3> positions{3 * i, 3 * i + 1, 3 * i + 2};
+            copy_bytes(steps.g_verify_pos.memory_span().subspan(0, sizeof(positions)),
+                       {reinterpret_cast<const std::byte*>(positions.data()), sizeof(positions)},
+                       exec);
+            steps.run_spec_decision_stage(b, st.ws_arena, exec);
+            const int n = download<int>(steps.g_licensed_counts.const_memory_span(), exec)[0];
+            REQUIRE(n >= 1);
+            REQUIRE(n <= 3);
+            const auto tokens = download<int>(steps.g_licensed_tokens.const_memory_span(), exec);
+            if (penalty) {
+                for (int j = 0; j < n; ++j) { ++expected.at(tokens[j]); }
+                multiple |= n > 1;
+                ++counted;
+            }
+            const auto actual =
+                download<int>(st.token_counts_dev.span().subspan(0, expected.size() * 4), exec);
+            CHECK(actual == expected);
         }
+        CHECK(multiple);
     }
 }
 
@@ -2548,7 +2529,9 @@ void coordinate_keys(SynthBuilder& b) {
     b.fill_bf16("mtp/input_projection")[512] = f32_to_bf16(1);
     for (auto name : {"text/layers/1/attention/key", "mtp/layers/0/attention/key"}) {
         auto k = b.fill_bf16(name);
-        for (auto i : axis_pairs) { k[i * 512] = f32_to_bf16(1); }
+        for (int h = 0; h < 2; ++h) {
+            for (auto i : axis_pairs) { k[(h * 256 + i) * 512] = f32_to_bf16(1); }
+        }
     }
 }
 
@@ -2708,38 +2691,16 @@ float continuation(Qwen35InstanceState& st, int row, int channel) {
 } // namespace
 
 TEST_CASE(
-    "Qwen3.5 ADP routes unequal cached and uncached media and coordinates to their own rows") {
+    "Qwen3.5 TP routes unequal cached and uncached media and coordinates to their own rows") {
     const SyntheticArtifact file{
         build_synthetic_qwen35(false, false, {.theta = "1.0", .edit = coordinate_keys})};
     auto opt             = parallel_options(file);
-    opt.parallel.tp_size = opt.parallel.adp_size = 2;
+    opt.parallel.tp_size = 2;
     Qwen35InstanceState a(opt);
     opt.rank = 1;
     Qwen35InstanceState b(opt);
     bind_pages(a);
     bind_pages(b);
-
-    // Drive one full slot with the other lane empty before attaching vision.
-    // No sampled, draft or visual outputs share this trunk-only bound.
-    {
-        model::StepCommand full{};
-        full.mode = model::StepMode::Prefill;
-        full.work.push_back(prompt_row(1, 0, 63));
-        const auto run = [&](Qwen35InstanceState& st) {
-            auto step        = step_context(st, full);
-            const auto bytes = st.text_exec->workspace_bytes(63, 1);
-            WorkspaceArena exact(st.ws_dev.span().subspan(0, bytes));
-            auto ctx = GpuStepContext{
-                full, 0, step.compute_stream, step.device_arena, nullptr, step.aux_pool, exact,
-                {},   {}};
-            st.step_executor->execute_ragged(ctx, {});
-            st.dev_ctx.synchronize(StreamDomain::Compute);
-        };
-        auto first  = std::async(std::launch::async, [&] { run(a); });
-        auto second = std::async(std::launch::async, [&] { run(b); });
-        first.get();
-        second.get();
-    }
 
     std::array<std::vector<Coordinates>, 2> coords{
         {{{0, 0, 0}, {1, 3, 4}, {2, 2, 2}}, {{0, 0, 0}, {2, 5, 1}, {2, 5, 2}, {3, 3, 3}}}};
@@ -2762,10 +2723,11 @@ TEST_CASE(
             CAPTURE(pass);
             run_pair(a, b, cmd);
             for (int row = 1; row >= (both ? 0 : 1); --row) {
-                auto& st = row ? b : a;
-                for (int t = 0; t < static_cast<int>(coords[row].size()); ++t) {
-                    check_key(st, st.ctx_layout.main_kv_track_id, row, t, coords[row][t],
-                              row == 1 && t == 1 ? -1 : 1);
+                for (auto* st : {&a, &b}) {
+                    for (int t = 0; t < static_cast<int>(coords[row].size()); ++t) {
+                        check_key(*st, st->ctx_layout.main_kv_track_id, row, t, coords[row][t],
+                                  row == 1 && t == 1 ? -1 : 1);
+                    }
                 }
             }
         }
@@ -2812,9 +2774,10 @@ TEST_CASE("Qwen3.5 four ranks sum all projection shards and broadcast only from 
     }
     const SyntheticArtifact file{
         build_synthetic_qwen35(false, false, {.theta = "1.0", .edit = coordinate_keys})};
-    auto opt             = parallel_options(file);
-    opt.parallel.tp_size = opt.parallel.adp_size = opt.parallel.pcp_size = 2;
-    opt.rank                                                             = ranks.rank;
+    auto opt              = parallel_options(file);
+    opt.parallel.tp_size  = 2;
+    opt.parallel.pcp_size = 2;
+    opt.rank              = ranks.rank;
     Qwen35InstanceState state(opt);
     bind_pages(state);
     const VisionCoordinates coords{{{{0, 0, 0}}, {{0, 0, 0}, {1, 1, 1}, {1, 1, 2}}}};
@@ -2828,7 +2791,7 @@ TEST_CASE("Qwen3.5 four ranks sum all projection shards and broadcast only from 
     for (int pass = 0; pass < 2; ++pass) {
         fill_bytes_async(state.ws_dev.span(), 0xff, state.dev_ctx.compute_view());
         run_ragged(state, cmd);
-        if (state.topo.rank(opt.rank).adp.rank == 1) { CHECK(continuation(state, 1, 0) < 0); }
+        CHECK(continuation(state, 1, 0) < 0);
     }
     if (ranks.rank == 0) {
         CHECK(state.vision_output_pool->stats().misses == 1);
@@ -3068,44 +3031,6 @@ void signed_experts(SynthBuilder& b) {
     }
 }
 
-// MTP history only publishes KV (before the FFN). Exercise the raw draft
-// output as well, with unequal valid prefixes and a completely empty peer.
-void check_mtp_experts(Qwen35InstanceState& st, bool empty_peer) {
-    auto& ws          = st.ws_arena;
-    auto scope        = ws.scope();
-    const auto exec   = st.dev_ctx.compute_view();
-    const int row     = st.config.rank;
-    const auto upload = [&](std::initializer_list<int> values) {
-        Tensor t = ws.alloc_tensor(DType::I32, {static_cast<int>(values.size())});
-        copy_bytes(t.memory_span(), {reinterpret_cast<const std::byte*>(values.begin()), t.bytes()},
-                   exec);
-        return t;
-    };
-    MtpStepInput in{};
-    in.slot_tokens  = 2;
-    in.zero_source  = row == 0 && empty_peer;
-    in.token_ids    = upload({10 + row, 11 + row}).view({2, 1});
-    in.conditioning = ws.alloc_tensor(DType::BF16, {512, 2});
-    zero_device_bytes_kernel_async(in.conditioning.memory_span(), exec);
-    in.embedding_enabled = upload({1, 1});
-    in.positions         = upload({0, 1}).view({2, 1});
-    in.valid_columns     = upload({1 + row});
-    in.table_rows        = upload({row});
-    in.mtp_kv            = st.ctx_layout.bind_paged_track(st.ctx_layout.mtp_kv_track_id,
-                                                          st.zone3_device_arena.span(), st.aux_pool);
-    Tensor norm{};
-    auto raw     = ws.alloc_tensor(DType::BF16, {512, 2});
-    auto scratch = ws.sub_arena(st.mtp_exec->workspace_bytes(2, 1));
-    st.mtp_exec->forward_batched(in, norm, &raw, scratch, exec);
-    if (in.zero_source) return;
-    const auto output = download<std::uint16_t>(raw.const_memory_span(), exec);
-    for (int col = 0; col <= row; ++col) {
-        const double delta = ((row + col) % 2 ? -1.5 : 1.5) / (1 + std::exp(-1.));
-        CHECK(as_float(output[col * 512 + 6]) == doctest::Approx(1 + delta).epsilon(.01));
-        CHECK(as_float(output[col * 512 + 7]) == doctest::Approx(1 + delta / 2).epsilon(.01));
-    }
-}
-
 void check_experts(Qwen35InstanceState& st, int row, int token) {
     const double sign = token % 2 ? -1. : 1.;
     double sum_sq     = 512;
@@ -3307,62 +3232,50 @@ TEST_CASE("Qwen3.5 dispatches same-format expert layers with their own policies 
     }
 }
 
-TEST_CASE("Qwen3.5 rejects incompatible shared-expert reductions and replica slot widths") {
+TEST_CASE("Qwen3.5 rejects incompatible shared-expert reductions") {
     const SyntheticArtifact file{build_synthetic_qwen35(true, false)};
-    auto opt             = parallel_options(file);
-    opt.parallel.tp_size = opt.parallel.adp_size = 2;
-    opt.parallel.etp_size                        = 1;
+    auto opt              = parallel_options(file);
+    opt.parallel.tp_size  = 2;
+    opt.parallel.etp_size = 1;
     CHECK_THROWS_WITH_AS(Qwen35InstanceState{opt}, doctest::Contains("ETP = TP"),
-                         std::invalid_argument);
-    opt.parallel.etp_size = opt.parallel.dp_size = opt.parallel.ep_size = 2;
-    CHECK_THROWS_WITH_AS(Qwen35InstanceState{opt}, doctest::Contains("cross-replica"),
                          std::invalid_argument);
 }
 
-TEST_CASE("Qwen3.5 expert reductions keep ADP lanes and SP slices aligned in prefill and decode") {
+TEST_CASE("Qwen3.5 expert reductions keep SP slices aligned in prefill and decode") {
     const SyntheticArtifact file{build_synthetic_qwen35(true, false, {.edit = signed_experts})};
-    for (bool adp : {true, false}) {
-        CAPTURE(adp);
-        auto opt             = parallel_options(file);
-        opt.parallel.tp_size = 2;
-        if (adp)
-            opt.parallel.adp_size = 2;
-        else
-            opt.parallel.sp_size = 2;
-        opt.speculative = model::SpeculativeKind::Mtp;
-        Qwen35InstanceState a(opt);
-        opt.rank = 1;
-        Qwen35InstanceState b(opt);
-        bind_pages(a);
-        bind_pages(b);
-        for (bool single : {true, false}) {
-            if (adp) on_pair(a, b, [&](auto& st) { check_mtp_experts(st, single); });
-            model::StepCommand cmd{};
-            cmd.mode = model::StepMode::Prefill;
-            cmd.work.push_back(prompt_row(1, 0, 3));
-            if (!single) cmd.work.push_back(prompt_row(0, 0, 2));
-            run_pair(a, b, cmd);
-            for (auto& w : cmd.work) {
-                for (auto* st : {&a, &b}) {
-                    if (!adp || st->config.rank == w.seq_id)
-                        check_experts(*st, w.table_row, w.input_tokens.back());
-                }
-                w.token_offset    = w.input_tokens.size();
-                w.kind            = model::SequenceWorkKind::Decode;
-                w.input_tokens    = {static_cast<int>(20 + w.seq_id)};
-                w.token_count     = 1;
-                w.zero_init_state = false;
-                w.sample          = true;
-            }
-            cmd.mode    = model::StepMode::Decode;
-            cmd.step_id = single ? 1 : 2;
-            on_pair(a, b, [&](auto& st) { submit_step(st, cmd); });
+    auto opt             = parallel_options(file);
+    opt.parallel.tp_size = 2;
+    opt.parallel.sp_size = 2;
+    opt.speculative      = model::SpeculativeKind::Mtp;
+    Qwen35InstanceState a(opt);
+    opt.rank = 1;
+    Qwen35InstanceState b(opt);
+    bind_pages(a);
+    bind_pages(b);
+    for (bool single : {true, false}) {
+        model::StepCommand cmd{};
+        cmd.mode = model::StepMode::Prefill;
+        cmd.work.push_back(prompt_row(1, 0, 3));
+        if (!single) cmd.work.push_back(prompt_row(0, 0, 2));
+        run_pair(a, b, cmd);
+        for (auto& w : cmd.work) {
             for (auto* st : {&a, &b}) {
-                (void)finish_step(*st);
-                for (const auto& w : cmd.work) {
-                    if (!adp || st->config.rank == w.seq_id)
-                        check_experts(*st, w.table_row, w.input_tokens.back());
-                }
+                check_experts(*st, w.table_row, w.input_tokens.back());
+            }
+            w.token_offset    = w.input_tokens.size();
+            w.kind            = model::SequenceWorkKind::Decode;
+            w.input_tokens    = {static_cast<int>(20 + w.seq_id)};
+            w.token_count     = 1;
+            w.zero_init_state = false;
+            w.sample          = true;
+        }
+        cmd.mode    = model::StepMode::Decode;
+        cmd.step_id = single ? 1 : 2;
+        on_pair(a, b, [&](auto& st) { submit_step(st, cmd); });
+        for (auto* st : {&a, &b}) {
+            (void)finish_step(*st);
+            for (const auto& w : cmd.work) {
+                check_experts(*st, w.table_row, w.input_tokens.back());
             }
         }
     }
@@ -3379,11 +3292,11 @@ void check_token_counts(Qwen35InstanceState& state, int row, std::span<const Tok
 }
 } // namespace
 
-TEST_CASE("Qwen3.5 ADP grammar commits follow sequence IDs across reordered rows and slots") {
+TEST_CASE("Qwen3.5 TP grammar commits follow sequence IDs across reordered rows") {
     const SyntheticArtifact file{build_synthetic_qwen35(false, false)};
-    auto opt             = parallel_options(file);
-    opt.parallel.tp_size = opt.parallel.adp_size = 2;
-    opt.parallel.vocab_tp_size                   = 1;
+    auto opt                   = parallel_options(file);
+    opt.parallel.tp_size       = 2;
+    opt.parallel.vocab_tp_size = 1;
     opt.speculative                              = model::SpeculativeKind::Mtp;
     opt.draft_tokens                             = 2;
     Qwen35InstanceState a(opt);
@@ -3467,16 +3380,16 @@ TEST_CASE("Qwen3.5 ADP grammar commits follow sequence IDs across reordered rows
     }
 }
 
-TEST_CASE("Qwen3.5 DFlash2 sparse grammar rejection uses the original proposal across ADP slots") {
+TEST_CASE("Qwen3.5 DFlash2 sparse grammar rejection uses the original proposal across TP ranks") {
     // Zero logits and selector projections give Q uniform on IDs 0..15. Each
     // terminal mask exchanges the rejected ID for 16, so only 16 has P > Q.
     const SyntheticArtifact file{build_synthetic_qwen35(
         false, true, {.padded_logits = true, .edit = [](SynthBuilder& b) {
                           b.fill_bf16("dflash2/candidate_selector/hidden_projection");
                       }})};
-    auto opt             = parallel_options(file);
-    opt.parallel.tp_size = opt.parallel.adp_size = 2;
-    opt.parallel.vocab_tp_size                   = 1;
+    auto opt                   = parallel_options(file);
+    opt.parallel.tp_size       = 2;
+    opt.parallel.vocab_tp_size = 1;
     opt.speculative                              = model::SpeculativeKind::DFlash;
     opt.proposal_head                            = model::ProposalHeadMode::Main;
     opt.draft_tokens                             = 2;
@@ -3805,7 +3718,7 @@ TEST_CASE("Qwen3.5 SP with ETP=1 slices valid_columns for whole-row and mid-row 
     run_masked({1, 2, 1}, 2);
 }
 
-TEST_CASE("Qwen3.5 cross-replica EP aligns SP and ADP slots across four ranks") {
+TEST_CASE("Qwen3.5 cross-replica EP aligns SP and TP slots across four ranks") {
     ProcessRanks ranks("Qwen3.5 cross-replica EP aligns*");
     CAPTURE(ranks.rank);
     const SyntheticArtifact file{build_synthetic_qwen35(true, false, {.edit = signed_experts})};
@@ -3878,13 +3791,12 @@ TEST_CASE("Qwen3.5 cross-replica EP aligns SP and ADP slots across four ranks") 
         return outputs;
     };
 
-    // 2. ADP + cross-replica EP (DP=TP=ADP=2, EP=4, ETP=1):
-    //    active replica with 1+1 balanced ADP lanes vs ZeroSource in both Prefill (+MTP) and Decode.
+    // 2. TP + cross-replica EP (DP=TP=2, EP=4, ETP=1):
+    //    active replica vs ZeroSource in Prefill (+MTP), Decode, and SpecVerify graph capture/replay.
     {
         auto opt                   = parallel_options(file);
         opt.parallel.dp_size       = 2;
         opt.parallel.tp_size       = 2;
-        opt.parallel.adp_size      = 2;
         opt.parallel.ep_size       = 4;
         opt.parallel.etp_size      = 1;
         opt.parallel.vocab_tp_size = 1;
@@ -3916,11 +3828,12 @@ TEST_CASE("Qwen3.5 cross-replica EP aligns SP and ADP slots across four ranks") 
         state.gpu_backend->submit_envelope(env);
         (void)finish_step(state);
         if (replica == 0U) {
-            const auto row = static_cast<int>(rid.adp.rank);
-            check_experts(state, row, pre0.work[static_cast<std::size_t>(row)].input_tokens.back());
+            for (int row : {0, 1}) {
+                check_experts(state, row,
+                              pre0.work[static_cast<std::size_t>(row)].input_tokens.back());
+            }
         }
 
-        // The busiest lane has one row on this two-row replica.
         model::StepCommand dec0{};
         dec0.step_id        = 21U;
         dec0.replica_id     = 0U;
@@ -3946,8 +3859,10 @@ TEST_CASE("Qwen3.5 cross-replica EP aligns SP and ADP slots across four ranks") 
         state.gpu_backend->submit_envelope(env);
         (void)finish_step(state);
         if (replica == 0U) {
-            const auto row = static_cast<int>(rid.adp.rank);
-            check_experts(state, row, dec0.work[static_cast<std::size_t>(row)].input_tokens.back());
+            for (int row : {0, 1}) {
+                check_experts(state, row,
+                              dec0.work[static_cast<std::size_t>(row)].input_tokens.back());
+            }
         }
 
         dec0.mode         = model::StepMode::SpeculativeVerify;
@@ -3975,7 +3890,7 @@ TEST_CASE("Qwen3.5 cross-replica EP aligns SP and ADP slots across four ranks") 
     ranks.exchanges.clear();
     ranks.cursor = 0;
 
-    // 3. Coupled ADP decode with 9 odd-seq_id rows (eager B_slot=9 vs graph bucket 10) and
+    // 3. Coupled TP decode with 9 rows (eager B=9 vs graph bucket 10) and
     //    distinct per-row grammar masks -> decode_outputs must return exact per-request tokens.
     {
         auto opt                   = parallel_options(file);
@@ -3983,7 +3898,6 @@ TEST_CASE("Qwen3.5 cross-replica EP aligns SP and ADP slots across four ranks") 
         opt.enable_graph           = true;
         opt.parallel.dp_size       = 2;
         opt.parallel.tp_size       = 2;
-        opt.parallel.adp_size      = 2;
         opt.parallel.ep_size       = 4;
         opt.parallel.etp_size      = 1;
         opt.parallel.vocab_tp_size = 1;
@@ -4015,7 +3929,7 @@ TEST_CASE("Qwen3.5 cross-replica EP aligns SP and ADP slots across four ranks") 
         for (int i = 0; i < 10; ++i) {
             model::SequenceStepWork w{};
             w.request_id       = static_cast<std::uint64_t>(2 * i + 1);
-            w.seq_id           = static_cast<std::uint64_t>(2 * i + 1); // all on adp_rank = 1
+            w.seq_id           = static_cast<std::uint64_t>(2 * i + 1);
             w.table_row        = static_cast<std::uint32_t>(i);
             w.kind             = model::SequenceWorkKind::Decode;
             w.token_offset     = 0U;

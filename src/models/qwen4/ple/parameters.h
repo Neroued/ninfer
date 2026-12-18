@@ -81,8 +81,7 @@ void validate_ngram_override_artifact(const artifact::Reader& base_reader,
                                                       std::span<const std::byte> controls);
 
 // Physical-storage-boundary grouping for Device PLE sharding on the PP stage owning `ple_layer`.
-// Under ADP > 1: shards across attn_tp (each ADP lane has distinct batches).
-// Under ADP == 1: shards across all ranks in this PP stage (replicated input tokens at ple_layer),
+// Shards across all ranks in this (dp, pp) stage (replicated input tokens at ple_layer),
 // dividing Device PLE HBM footprint across TP/EP/PCP with one group_all_reduce_sum.
 struct PleDeviceShardAssignment {
     bool owns_ple_layer       = false;

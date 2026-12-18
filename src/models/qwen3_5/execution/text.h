@@ -70,7 +70,7 @@ inline void group_broadcast(comm::CollectiveGroup* group, Tensor& tensor, std::u
 // Unified VTP-aware token embedding supporting:
 // - single-rank (vtp_size == 1): direct ops::embedding
 // - replicated tokens across VTP (vtp_size > 1 && !distinct_across_vtp): local embed + AllReduce
-// - distinct tokens across VTP (DP2 x VTP2 or ADP2 x VTP2): AllGather(ids) + embed + ReduceScatter
+// - distinct tokens across VTP (DP2 x VTP2): AllGather(ids) + embed + ReduceScatter
 inline void vtp_embed_tokens(const Tensor& tok_ids_1d, const Weight& emb_weight,
                              std::int32_t vocab_shard_begin, Tensor& out_h_t,
                              std::uint32_t vtp_size, bool distinct_across_vtp,
@@ -101,8 +101,6 @@ inline void vtp_embed_tokens(const Tensor& tok_ids_1d, const Weight& emb_weight,
 
 struct ParallelCommBindings {
     comm::CollectiveGroup* tp_group      = nullptr;
-    comm::CollectiveGroup* attn_tp_group = nullptr;
-    comm::CollectiveGroup* adp_group     = nullptr;
     comm::CollectiveGroup* pcp_group     = nullptr;
     comm::CollectiveGroup* dcp_group     = nullptr;
     comm::CollectiveGroup* kv_cp_group   = nullptr;
@@ -216,7 +214,7 @@ std::size_t attention_projection_workspace_bytes(const FullAttnLayerWeights& att
                                                  int kv_width, int max_tokens, bool add_residual);
 
 struct RaggedTextStepInput {
-    Tensor token_ids;       // Device I32 [N] (or [embed_pad_tokens] when padded for DP2/ADP2 VTP)
+    Tensor token_ids;       // Device I32 [N] (or [embed_pad_tokens] when padded for DP2 VTP)
     Tensor positions;       // Device I32 [N] or 3D M-RoPE [N, 3]
     Tensor previous_rope;   // Device I32 [3, S] for the continuation at the final PP stage
     ops::RaggedBatchView batch{};
@@ -228,7 +226,7 @@ struct RaggedTextStepInput {
     // Optional DFlash target-layer feature capture (Device BF16 [NT * H, N]):
     Tensor dflash_captures;
     std::uint64_t microbatch_id = 0;
-    std::int32_t slot_tokens    = 0; // Cross-rank padded token count for DP2/ADP2 collectives (0 = N)
+    std::int32_t slot_tokens    = 0; // Cross-rank padded token count for DP2 collectives (0 = N)
     comm::MoeRegime moe_regime  = comm::MoeRegime::Prefill;
     bool zero_source            = false;
 };
@@ -252,7 +250,7 @@ struct BatchedTextStepInput {
     // Optional pre-norm final residual output (BF16 [H, W * B], for MTP/DFlash conditioning):
     Tensor residual_out;
     std::uint64_t microbatch_id = 0;
-    std::int32_t slot_tokens    = 0; // Cross-rank padded token count for DP2/ADP2 collectives (0 = W*B)
+    std::int32_t slot_tokens    = 0; // Cross-rank padded token count for DP2 collectives (0 = W*B)
     comm::MoeRegime moe_regime  = comm::MoeRegime::Decode;
     bool graph_capture_mode     = false;
     bool zero_source            = false;
@@ -293,7 +291,7 @@ public:
                                      std::int32_t record_row_begin) const;
 
     [[nodiscard]] std::int32_t local_attn_q_heads() const noexcept {
-        return static_cast<std::int32_t>(cfg_.text.num_attention_heads / attn_tp_);
+        return static_cast<std::int32_t>(cfg_.text.num_attention_heads / tp_size_);
     }
     [[nodiscard]] std::int32_t local_attn_kv_heads() const noexcept {
         return static_cast<std::int32_t>(ctx_.local_attn_kv_heads);
@@ -341,7 +339,6 @@ private:
     model::RankId rank_ = 0;
     ParallelCommBindings comm_{};
 
-    std::uint32_t attn_tp_      = 1;
     std::uint32_t tp_size_      = 1;
     std::uint32_t vtp_size_     = 1;
     std::uint32_t vtp_replicas_ = 1;
@@ -355,8 +352,6 @@ private:
     std::uint32_t ep_size_      = 1;
     EpInputSharing ep_sharing_{};
     std::uint32_t etp_size_     = 1;
-    std::uint32_t adp_size_     = 1;
-    std::uint32_t adp_rank_     = 0;
     std::uint32_t gdn_shard_sz_ = 1;
     comm::CollectiveGroup* gdn_group_ = nullptr;
     std::size_t moe_ws_bytes_   = 0;

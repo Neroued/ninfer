@@ -53,10 +53,8 @@ inline constexpr common::GraphCapturePolicy kGraphPolicy{
     .zero_source_ep_mtp_head = true,
 };
 
-using common::AdpSlotPlan;
 using common::align_up;
 using common::analyze_envelope_sync;
-using common::compute_adp_slot_plan;
 using common::EnvelopeSyncInfo;
 using common::is_ragged_step;
 using common::kMaxGraphWidth;
@@ -80,7 +78,6 @@ struct MoeTokenLayout {
 private:
     const model::RankIdentity& rank_;
     const ParallelCommBindings& comm_;
-    bool gather_adp_;
     bool gather_sp_;
 };
 
@@ -123,15 +120,13 @@ struct BatchedStepBinding {
     bool split_head_decision    = false;
     bool use_graph              = false;
     std::int32_t B_act          = 0;
-    std::int32_t B              = 1; // Non-ADP: padded batch; ADP: B_all_pad (= A * B_slot)
-    std::int32_t B_slot         = 1; // Non-ADP: B; ADP: per-lane bucket
+    std::int32_t B              = 1;
     std::int32_t W              = 1;
     std::int32_t H              = 0;
     std::int32_t T              = 1; // W * B
     std::int32_t collective_slot_tokens = 0;
     comm::MoeRegime moe_regime  = comm::MoeRegime::Decode;
     common::SamplingPathKind spath = common::SamplingPathKind::FastGreedy;
-    const AdpSlotPlan* adp_plan         = nullptr; // borrowed from slot_adp_plan[flight_slot]
 
     Tensor d_host_tok;
     Tensor d_pos;
@@ -153,22 +148,6 @@ struct BatchedStepBinding {
     std::optional<ops::PagedKvTrackView> df_full_kv;
     Tensor ltok_t;
     Tensor tcnt_t;
-
-    // ADP local-lane zero-copy subviews ([adp_rank * B_slot .. +B_slot]):
-    Tensor d_ltok;
-    Tensor d_lpos;
-    Tensor d_lppos;
-    Tensor d_lrpos;
-    Tensor d_lprpos;
-    Tensor d_lrows;
-    Tensor d_llive;
-    Tensor d_lgpuprev;
-    Tensor d_lext;
-    Tensor d_lvcol;
-    Tensor d_lsst;
-    Tensor d_ldst;
-    Tensor d_lemben;
-    ops::StateImageBatchView state_view_loc{};
     std::span<const model::SpecCaptureTarget> spec_capture_targets{};
 };
 
@@ -187,9 +166,6 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     Tensor g_norm_h;
     Tensor g_raw_h;
     Tensor g_dflash_cap;
-    Tensor g_dflash_cap_loc;
-    Tensor g_adp_norm_loc;
-    Tensor g_adp_mtp_norm_loc;
     Tensor g_pp_in;
     Tensor g_pp_out;
     Tensor g_out_tokens;
@@ -223,25 +199,15 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     CompletionEvent pp_ctrl_ev_b;
     std::vector<bool> slot_had_output;
     std::vector<OutputStagingLayout> slot_output_layout;
-    std::vector<AdpSlotPlan> slot_adp_plan;
-    std::vector<std::int32_t> adp_lane_counts;
     std::vector<PendingDecisionState> pending_decisions;
     std::unordered_map<common::DecodeGraphKey, comm::MoeBackend::OffloadStageState,
                        common::DecodeGraphKeyHash>
         offload_stages;
     bool warmup_capture_extra_heads  = false;
-    std::uint32_t forced_adp_b_slot  = 0U;
 
     // P1-1: Reusable host scratch buffers for execute_ragged (0 heap allocs per steady-state step).
     struct RaggedHostScratch {
         std::vector<std::size_t> active_indices;
-        std::vector<std::int32_t> adp_per_lane_n;
-        std::vector<std::int32_t> per_lane_s;
-        std::vector<std::int32_t> per_lane_mtp;
-        std::vector<std::size_t> global_samp_work_idx;
-        std::vector<std::int32_t> global_samp_owner;
-        std::vector<std::int32_t> global_samp_local_ord;
-        std::vector<std::int32_t> adp_gather_src_cols;
         std::vector<std::int32_t> h_tokens;
         std::vector<std::int32_t> h_pos_1d;
         std::vector<std::int32_t> h_cu;
@@ -258,22 +224,14 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
         std::vector<std::int32_t> h_pair_cu;
         std::vector<std::int32_t> h_mtp_ones;
         std::vector<MtpVisionEmbeddings> mtp_vision;
-        std::vector<std::int32_t> g_rows;
-        std::vector<std::int32_t> g_pos;
-        std::vector<std::int32_t> g_live;
-        std::vector<std::int32_t> l_cu;
-        std::vector<std::int32_t> l_rows;
-        std::vector<std::int32_t> l_pos;
-        std::vector<std::int64_t> l_sst;
-        std::vector<std::int64_t> l_dst;
     } ragged_scratch;
 
     explicit Qwen35StepExecutor(Qwen35InstanceState& state);
 
     [[nodiscard]] static std::size_t
     required_graph_scratch_bytes(const Qwen35Config& cfg, std::int32_t max_graph_b,
-                                 std::int32_t max_local_b, std::int32_t max_w, bool enable_mtp,
-                                 bool enable_dflash, bool enable_pp, bool enable_adp);
+                                 std::int32_t max_w, bool enable_mtp, bool enable_dflash,
+                                 bool enable_pp);
 
     void bind_graph_scratch();
     [[nodiscard]] MemorySpan arena_span(const ArenaBacking& a) const noexcept;
@@ -281,8 +239,6 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
                                      std::initializer_list<std::int32_t> dims) const;
     [[nodiscard]] bool is_token_authority() const noexcept;
     [[nodiscard]] EnvelopeSyncInfo analyze_envelope(const GpuStepContext& ctx) noexcept;
-    [[nodiscard]] const AdpSlotPlan& plan_adp_step(const model::StepCommand& cmd,
-                                                   const EnvelopeSyncInfo& si);
     void pp_ctrl_broadcast_backward(Tensor& t, const ExecutionView& compute_exec);
 
     void prepare_penalty_rows(std::span<const model::SequenceStepWork> rows,
@@ -313,7 +269,7 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     [[nodiscard]] VisionPrefillArtifacts prepare_vision_and_mrope(
         const GpuStepContext& ctx, const std::vector<std::size_t>& active_indices,
         const std::vector<std::int32_t>& h_cu, std::int32_t S, std::int32_t N, std::int32_t H,
-        bool any_mrope, bool adp_zero_local, bool use_adp);
+        bool any_mrope);
     StepSubmitStatus execute_ragged(const GpuStepContext& ctx, const EnvelopeSyncInfo& si);
 
     void pack_draft_valid(std::byte* pin, const std::int32_t* extents, int rows, int width) const;
@@ -343,24 +299,6 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
                                                const EnvelopeSyncInfo& si,
                                                const BatchedStepBinding& b);
     StepSubmitStatus execute_batched_step(const GpuStepContext& ctx, const EnvelopeSyncInfo& si);
-
-    // Slot-aligned zero-alloc ADP > 1 execution (Decode, SplitHead, MTP, DFlash, 4-stage Grammar, Graph).
-    [[nodiscard]] BatchedStepBinding pack_adp_batched_step(const GpuStepContext& ctx,
-                                                           const EnvelopeSyncInfo& si,
-                                                           bool is_spec);
-    void run_adp_decode_body(const model::StepCommand& cmd, const EnvelopeSyncInfo& si,
-                             const BatchedStepBinding& b, WorkspaceArena& ws,
-                             const ExecutionView& exec);
-    void run_adp_decode_head(const BatchedStepBinding& b, WorkspaceArena& ws,
-                             const ExecutionView& exec);
-    void run_adp_spec_proposal(const BatchedStepBinding& b, WorkspaceArena& ws,
-                               const ExecutionView& exec);
-    void run_adp_spec_target(const model::StepCommand& cmd, const BatchedStepBinding& b,
-                             WorkspaceArena& ws, const ExecutionView& exec);
-    void run_adp_spec_decision(const BatchedStepBinding& b, WorkspaceArena& ws,
-                               const ExecutionView& exec, bool capture_verify_head_only = false);
-    StepSubmitStatus execute_adp_batched_step(const GpuStepContext& ctx, const EnvelopeSyncInfo& si,
-                                              bool is_spec);
 
     mutable GpuStepFailure comm_failure{UINT32_MAX, {}};
     [[nodiscard]] const GpuStepFailure* unrecoverable_error() const noexcept override;

@@ -125,7 +125,7 @@ model::ModelWarmupReport Qwen4InstanceState::warmup_once(const model::ModelWarmu
     };
 
     const auto& rid                = topo.rank(config.rank);
-    const std::uint32_t warm_seqs  = std::max<std::uint32_t>(1U, rid.adp.size);
+    const std::uint32_t warm_seqs  = 1U;
     const std::size_t state_stride = align_up(ctx_layout.compiled.device_state_bytes, 256U);
     const std::uint32_t blk_toks   = std::max<std::uint32_t>(1U, ctx_layout.compiled.block_tokens);
     const std::uint32_t max_warm_prefill =

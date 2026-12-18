@@ -29,13 +29,12 @@ enum class GraphPhaseKind : std::uint8_t {
 };
 
 struct DecodeGraphKey {
-    std::uint32_t batch_bucket     = 1; // Batched decode/verify bucket (ADP: per-lane B_slot)
+    std::uint32_t batch_bucket     = 1;
     std::uint32_t verify_width     = 1;
     SamplingPathKind sampling_path = SamplingPathKind::FastGreedy;
     GraphPhaseKind phase           = GraphPhaseKind::SplitBody;
-    bool adp_enabled               = false;
-    std::int32_t segment_index = -1; // -1 = full phase, >= 0 = per-layer offload or PP sub-phase
-    bool zero_source           = false;
+    std::int32_t segment_index     = -1; // -1 = full phase, >= 0 = per-layer offload or PP sub-phase
+    bool zero_source               = false;
 
     friend bool operator==(const DecodeGraphKey&, const DecodeGraphKey&) noexcept = default;
 };
@@ -46,7 +45,6 @@ struct DecodeGraphKeyHash {
         h             = (h * 1315423911ULL) ^ static_cast<std::size_t>(k.verify_width);
         h             = (h * 2654435761ULL) ^ static_cast<std::size_t>(k.sampling_path);
         h             = (h * 2246822519ULL) ^ static_cast<std::size_t>(k.phase);
-        h             = (h * 3266489917ULL) ^ static_cast<std::size_t>(k.adp_enabled ? 1U : 0U);
         h             = (h * 668265263ULL) ^ static_cast<std::size_t>(k.segment_index);
         h             = (h * 2246822519ULL) ^ static_cast<std::size_t>(k.zero_source ? 1U : 0U);
         return h;

@@ -112,13 +112,6 @@ private:
     std::size_t next_slot_ = 0;
 };
 
-struct AdpSlotPlan {
-    std::int32_t adp_rank = 0;
-    std::int32_t B_slot   = 1;
-    bool use_graph        = false;
-    std::vector<std::int32_t> work_to_slot{};
-};
-
 struct EnvelopeSyncInfo {
     bool coupled               = false;
     bool domain_use_graph      = true;
@@ -136,14 +129,8 @@ struct EnvelopeSyncInfo {
 
 [[nodiscard]] bool is_ragged_step(const model::StepCommand& cmd) noexcept;
 
-// Lane counts are executor scratch. The mapping lives through retirement of its flight.
-void compute_adp_slot_plan(const model::StepCommand& cmd, std::span<std::int32_t> lane_counts,
-                           std::int32_t min_slot, std::span<const std::uint32_t> graph_buckets,
-                           AdpSlotPlan& plan);
-
 [[nodiscard]] EnvelopeSyncInfo analyze_envelope_sync(const model::CollectiveEnvelope* envelope,
-                                                     bool is_coupled_dp,
-                                                     std::span<std::int32_t> adp_counts = {}) noexcept;
+                                                     bool is_coupled_dp) noexcept;
 
 // G-02: Compact shard-local grammar mask packer.
 // Slices active columns (cols_per_row) of constrained rows to [shard_word_begin, shard_word_end)

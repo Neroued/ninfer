@@ -23,8 +23,7 @@ const GpuStepFailure* Qwen35StepExecutor::unrecoverable_error() const noexcept {
 
 bool Qwen35StepExecutor::is_token_authority() const noexcept {
     const auto& rid = st.topo.rank(st.config.rank);
-    return st.weights.owns_lm_head && rid.tp.rank == 0U && rid.pcp.rank == 0U &&
-           rid.adp.rank == 0U;
+    return st.weights.owns_lm_head && rid.tp.rank == 0U && rid.pcp.rank == 0U;
 }
 
 EnvelopeSyncInfo Qwen35StepExecutor::analyze_envelope(const GpuStepContext& ctx) noexcept {
@@ -32,7 +31,7 @@ EnvelopeSyncInfo Qwen35StepExecutor::analyze_envelope(const GpuStepContext& ctx)
     const bool is_coupled_dp =
         (ctx.envelope != nullptr && ctx.envelope->replica_commands.size() > 1U &&
          (vtp_replicas > 1U || rid.ep.size > 1U));
-    return analyze_envelope_sync(ctx.envelope, is_coupled_dp, adp_lane_counts);
+    return analyze_envelope_sync(ctx.envelope, is_coupled_dp);
 }
 
 void Qwen35StepExecutor::pp_ctrl_broadcast_backward(Tensor& t, const ExecutionView& compute_exec) {
@@ -64,21 +63,13 @@ Qwen35StepExecutor::Qwen35StepExecutor(Qwen35InstanceState& state)
     vtp_replicas    = std::max(1U, rid.vocab_tp.size / (rid.tp.size * rid.pcp.size));
     slot_had_output.assign(st.max_flight_slots, false);
     slot_output_layout.assign(st.max_flight_slots, OutputStagingLayout{});
-    slot_adp_plan.resize(st.max_flight_slots);
-    if (rid.adp.size > 1U) {
-        adp_lane_counts.resize(rid.adp.size);
-        for (auto& plan : slot_adp_plan) {
-            plan.adp_rank = static_cast<std::int32_t>(rid.adp.rank);
-            plan.work_to_slot.reserve(std::max(st.config.max_batch_size, rid.adp.size));
-        }
-    }
     pending_decisions.resize(st.max_flight_slots);
     bind_graph_scratch();
 }
 
 std::size_t Qwen35StepExecutor::required_graph_scratch_bytes(
-    const Qwen35Config& cfg, std::int32_t max_graph_b, std::int32_t max_local_b,
-    std::int32_t max_w, bool enable_mtp, bool enable_dflash, bool enable_pp, bool enable_adp) {
+    const Qwen35Config& cfg, std::int32_t max_graph_b, std::int32_t max_w, bool enable_mtp,
+    bool enable_dflash, bool enable_pp) {
     const std::int32_t H = static_cast<std::int32_t>(cfg.text.hidden_size);
     const std::int32_t T = max_graph_b * max_w;
     SizingArena s;
@@ -92,12 +83,6 @@ std::size_t Qwen35StepExecutor::required_graph_scratch_bytes(
     if (enable_pp) {
         (void)s.alloc_tensor(DType::BF16, {H, T}); // pp_in
         (void)s.alloc_tensor(DType::BF16, {H, T}); // pp_out
-    }
-    if (enable_adp) {
-        (void)s.alloc_tensor(DType::BF16, {H, max_local_b * max_w}); // adp_norm_loc
-        if (enable_mtp) {
-            (void)s.alloc_tensor(DType::BF16, {H, max_local_b}); // adp_mtp_norm_loc
-        }
     }
     if (max_w > 1) {
         const std::int32_t K = max_w - 1;
@@ -122,9 +107,6 @@ std::size_t Qwen35StepExecutor::required_graph_scratch_bytes(
     if (enable_dflash && cfg.dflash.present) {
         const std::int32_t nt = static_cast<std::int32_t>(cfg.dflash.target_layer_ids.size());
         (void)s.alloc_tensor(DType::BF16, {nt * H, T}); // dflash_cap
-        if (enable_adp) {
-            (void)s.alloc_tensor(DType::BF16, {nt * H, max_local_b * max_w}); // dflash_cap_loc
-        }
         if (cfg.dflash.is_v2 && max_w > 1) {
             const std::int32_t topk = static_cast<std::int32_t>(cfg.dflash.selector_top_k);
             const std::int32_t K    = max_w - 1;
@@ -140,12 +122,9 @@ void Qwen35StepExecutor::bind_graph_scratch() {
     const auto& rid                = st.topo.rank(st.config.rank);
     const std::int32_t H           = static_cast<std::int32_t>(st.model_cfg.text.hidden_size);
     const std::int32_t max_graph_b = st.meta_layout.max_batch;
-    const std::int32_t max_local_b =
-        std::max<std::int32_t>(1, static_cast<std::int32_t>(st.config.max_batch_size));
-    const std::int32_t max_w = st.meta_layout.max_w;
-    const std::int32_t T     = max_graph_b * max_w;
-    const bool enable_pp     = (rid.pp.size > 1U);
-    const bool enable_adp    = (rid.adp.size > 1U);
+    const std::int32_t max_w       = st.meta_layout.max_w;
+    const std::int32_t T           = max_graph_b * max_w;
+    const bool enable_pp           = (rid.pp.size > 1U);
 
     WorkspaceArena a(st.graph_scratch_dev.span());
     g_resolved_tok     = a.alloc_tensor(DType::I32, {max_graph_b});
@@ -158,12 +137,6 @@ void Qwen35StepExecutor::bind_graph_scratch() {
     if (enable_pp) {
         g_pp_in  = a.alloc_tensor(DType::BF16, {H, T});
         g_pp_out = a.alloc_tensor(DType::BF16, {H, T});
-    }
-    if (enable_adp) {
-        g_adp_norm_loc = a.alloc_tensor(DType::BF16, {H, max_local_b * max_w});
-        if (st.mtp_exec != nullptr) {
-            g_adp_mtp_norm_loc = a.alloc_tensor(DType::BF16, {H, max_local_b});
-        }
     }
     if (max_w > 1) {
         const std::int32_t K = max_w - 1;
@@ -189,9 +162,6 @@ void Qwen35StepExecutor::bind_graph_scratch() {
         const std::int32_t nt =
             static_cast<std::int32_t>(st.model_cfg.dflash.target_layer_ids.size());
         g_dflash_cap = a.alloc_tensor(DType::BF16, {nt * H, T});
-        if (enable_adp) {
-            g_dflash_cap_loc = a.alloc_tensor(DType::BF16, {nt * H, max_local_b * max_w});
-        }
         if (st.model_cfg.dflash.is_v2 && max_w > 1) {
             const std::int32_t topk =
                 static_cast<std::int32_t>(st.model_cfg.dflash.selector_top_k);
@@ -316,7 +286,7 @@ ops::LogprobOutputs Qwen35StepExecutor::make_batched_logprob_outputs(std::int32_
 void Qwen35StepExecutor::enqueue_batched_output_d2h(std::uint32_t flight_slot,
                                                     const BatchedStepBinding& b, MemorySpan staging,
                                                     const ExecutionView& exec) {
-    const std::int32_t rows = b.adp_plan ? b.B : b.B_act;
+    const std::int32_t rows = b.B_act;
     if (!st.weights.owns_lm_head || rows <= 0) {
         slot_output_layout[flight_slot] = OutputStagingLayout{};
         return;
@@ -443,9 +413,8 @@ Qwen35StepExecutor::poll_decision(const model::StepCommand& command, std::uint64
         req.request_id = w.request_id;
         req.seq_id     = w.seq_id;
         if (pd.stage == model::DecisionStage::DraftProposal && K > 0) {
-            const std::int32_t slot_b =
-                b.adp_plan ? b.adp_plan->work_to_slot[i] : static_cast<std::int32_t>(i);
-            const std::int32_t k_bud =
+            const std::int32_t slot_b = static_cast<std::int32_t>(i);
+            const std::int32_t k_bud  =
                 std::min<std::int32_t>(static_cast<std::int32_t>(w.draft_budget), K);
             req.proposed_drafts.resize(static_cast<std::size_t>(k_bud));
             for (std::int32_t d = 0; d < k_bud; ++d) {
@@ -510,8 +479,7 @@ StepSubmitStatus Qwen35StepExecutor::on_decision_batch(const GpuDecisionContext&
     std::size_t compact_words = 0;
     for (std::int32_t i = 0; i < b.B_act; ++i) {
         const auto& w             = cmd.work[static_cast<std::size_t>(i)];
-        const std::int32_t slot_b =
-            b.adp_plan ? b.adp_plan->work_to_slot[static_cast<std::size_t>(i)] : i;
+        const std::int32_t slot_b = i;
         const auto* dec           = find_decision(w.seq_id);
         if (dec != nullptr && dec->dead_end) {
             h_live[slot_b] = 0;
@@ -564,17 +532,9 @@ StepSubmitStatus Qwen35StepExecutor::on_decision_batch(const GpuDecisionContext&
                      exec);
 
     if (pd.stage == model::DecisionStage::HeadSampling) {
-        if (b.adp_plan) {
-            run_adp_decode_head(b, ws, exec);
-        } else {
-            run_decode_split_head(si, b, ws, exec);
-        }
+        run_decode_split_head(si, b, ws, exec);
     } else {
-        if (b.adp_plan) {
-            run_adp_spec_decision(b, ws, exec);
-        } else {
-            run_spec_decision_stage(b, ws, exec);
-        }
+        run_spec_decision_stage(b, ws, exec);
     }
 
     slot_had_output[ctx.flight_slot] = (st.weights.owns_lm_head && b.B_act > 0);
@@ -628,27 +588,18 @@ Qwen35StepExecutor::decode_outputs(const model::StepCommand& cmd, ConstMemorySpa
         return out;
     }
 
-    const auto& rid              = st.topo.rank(st.config.rank);
-    const AdpSlotPlan& adp_plan  = slot_adp_plan[cmd.flight_slot];
-    const bool use_adp           = !adp_plan.work_to_slot.empty();
-    if (rid.adp.size > 1U && st.comm_bindings.adp_group != nullptr &&
-        adp_plan.work_to_slot.size() != cmd.work.size()) {
-        throw std::logic_error("Qwen35: ADP slot plan missing or mismatched during decode_outputs");
-    }
-
     if (cmd.mode == model::StepMode::Decode) {
         const auto* toks = reinterpret_cast<const std::int32_t*>(staging.data + sl.tok_off);
         out.reserve(cmd.work.size());
         for (std::size_t i = 0; i < cmd.work.size(); ++i) {
-            const auto& w          = cmd.work[i];
-            const std::size_t slot = use_adp ? static_cast<std::size_t>(adp_plan.work_to_slot[i]) : i;
-            const TokenId tok_id   = static_cast<TokenId>(toks[slot]);
+            const auto& w        = cmd.work[i];
+            const TokenId tok_id = static_cast<TokenId>(toks[i]);
             model::SequenceStepOutput o{};
             o.request_id = w.request_id;
             o.seq_id     = w.seq_id;
             o.generated_tokens.push_back(tok_id);
             if (w.sampling.return_logprobs && sl.has_logprobs) {
-                o.token_logprobs.push_back(unpack_token_lp(w, sl, slot, tok_id));
+                o.token_logprobs.push_back(unpack_token_lp(w, sl, i, tok_id));
             }
             out.push_back(std::move(o));
         }
@@ -662,8 +613,7 @@ Qwen35StepExecutor::decode_outputs(const model::StepCommand& cmd, ConstMemorySpa
         out.reserve(cmd.work.size());
         for (std::size_t i = 0; i < cmd.work.size(); ++i) {
             const auto& w            = cmd.work[i];
-            const std::size_t slot   = use_adp ? static_cast<std::size_t>(adp_plan.work_to_slot[i]) : i;
-            const std::int32_t rcnt  = lcnts[slot];
+            const std::int32_t rcnt  = lcnts[i];
             const std::uint32_t k_pr = std::min<std::uint32_t>(
                 w.draft_budget, static_cast<std::uint32_t>(std::max<std::int32_t>(0, W - 1)));
             model::SequenceStepOutput o{};
@@ -674,7 +624,7 @@ Qwen35StepExecutor::decode_outputs(const model::StepCommand& cmd, ConstMemorySpa
                 const std::int32_t cnt = std::clamp(rcnt, 1, W);
                 o.accepted_drafts      = static_cast<std::uint32_t>(cnt - 1);
                 for (std::int32_t j = 0; j < cnt; ++j) {
-                    const std::size_t flat = slot * static_cast<std::size_t>(W) + static_cast<std::size_t>(j);
+                    const std::size_t flat = i * static_cast<std::size_t>(W) + static_cast<std::size_t>(j);
                     const TokenId tok_id   = static_cast<TokenId>(ltoks[flat]);
                     o.generated_tokens.push_back(tok_id);
                     if (w.sampling.return_logprobs && sl.has_logprobs) {

@@ -104,7 +104,6 @@ struct EngineConfig {
     SchedulerPolicy scheduler{};
     std::uint64_t stall_timeout_ns           = 30'000'000'000ULL;
     bool enable_prefix_cache                 = true;
-    std::uint32_t adp_size                   = 1;
     std::uint64_t pd_export_lease_ttl_ms     = 30000;
     bool enable_decode_overlap               = true;
     // 0 = smart HybridCachePolicyConfig (recommended); >0 overrides sparse stride explicitly.

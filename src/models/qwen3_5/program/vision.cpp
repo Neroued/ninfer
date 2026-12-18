@@ -16,7 +16,7 @@ namespace ninfer::models::qwen3_5 {
 VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
     const GpuStepContext& ctx, const std::vector<std::size_t>& active_indices,
     const std::vector<std::int32_t>& h_cu, std::int32_t S, std::int32_t N, std::int32_t H,
-    bool any_mrope, bool adp_zero_local, bool use_adp) {
+    bool any_mrope) {
     const auto& cmd  = ctx.command;
     const auto& exec = ctx.compute_stream;
     auto& ws         = ctx.workspace;
@@ -24,20 +24,7 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
 
     if (!any_mrope) { return {}; }
 
-    // Pack in lane order, retaining command order within each lane. Both the feature
-    // columns and the [N,3] + [3,S] coordinate tables then have contiguous local views.
-    const auto lanes = use_adp ? rid.adp.size : 1U;
-    const auto local = use_adp ? rid.adp.rank : 0U;
-    std::vector<std::vector<std::size_t>> rows(lanes);
-    if (use_adp) {
-        for (std::size_t i = 0; i < cmd.work.size(); ++i) {
-            rows[cmd.work[i].seq_id % lanes].push_back(i);
-        }
-    } else {
-        rows[0] = active_indices;
-    }
-    if (rows[local].size() != static_cast<std::size_t>(S) || h_cu.back() != N ||
-        (adp_zero_local && N != 0)) {
+    if (active_indices.size() != static_cast<std::size_t>(S) || h_cu.back() != N) {
         throw std::invalid_argument("Qwen35: inconsistent ragged vision batch");
     }
     const bool producer = st.weights.owns_embedding && rid.tp.rank == 0U && rid.pcp.rank == 0U;
@@ -46,15 +33,12 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
         const auto length = [](const model::SequenceStepWork& w) {
             return w.kind == model::SequenceWorkKind::Prefill ? w.input_tokens.size() : 1U;
         };
-        for (const auto& lane : rows) {
-            std::size_t n = 0;
-            for (auto idx : lane) { n += length(cmd.work[idx]); }
-            const auto base = h_pos_3d.size();
-            h_pos_3d.resize(base + 3 * (n + lane.size()));
-            if (!producer) { continue; }
+        const std::size_t n = static_cast<std::size_t>(N);
+        h_pos_3d.resize(3U * (n + active_indices.size()));
+        if (producer) {
             std::size_t col = 0;
-            for (std::size_t s = 0; s < lane.size(); ++s) {
-                const auto& w = cmd.work[lane[s]];
+            for (std::size_t s = 0; s < active_indices.size(); ++s) {
+                const auto& w = cmd.work[active_indices[s]];
                 const auto& m = w.mrope;
                 auto source   = m.host_positions_handle ? st.vision_store.find(m.host_positions_handle)
                                                         : nullptr;
@@ -82,9 +66,9 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
                         return static_cast<std::int32_t>(p) + (m.enabled ? delta[a] : 0);
                     };
                     for (std::size_t i = 0; i < length(w); ++i) {
-                        h_pos_3d[base + a * n + col + i] = position(w.token_offset + i);
+                        h_pos_3d[a * n + col + i] = position(w.token_offset + i);
                     }
-                    h_pos_3d[base + 3 * (n + s) + a] =
+                    h_pos_3d[3U * (n + s) + a] =
                         w.token_offset ? position(w.token_offset - 1U) : 0;
                 }
                 col += length(w);
@@ -98,38 +82,30 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
         rid.pp.size > 1U && st.config.speculative == model::SpeculativeKind::Mtp;
     if ((st.weights.owns_embedding || forward_vision) && st.model_cfg.vision.has_value()) {
         std::int32_t total = 0;
-        std::int32_t first = 0;
         std::vector<qwen::vision::VisionSlice> slices;
-        for (std::uint32_t lane = 0; lane < lanes; ++lane) {
-            if (lane == local) { first = total; }
-            for (std::size_t s = 0; s < rows[lane].size(); ++s) {
-                const auto& w             = cmd.work[rows[lane][s]];
-                const std::uint32_t c_beg = w.token_offset;
-                const std::uint32_t c_end =
-                    w.token_offset + static_cast<std::uint32_t>(w.input_tokens.size());
-                for (const auto& sl : w.multimodal_slices) {
-                    const std::uint32_t ov_beg = std::max(c_beg, sl.token_position);
-                    const std::uint32_t ov_end =
-                        std::min(c_end, sl.token_position + sl.token_count);
-                    if (ov_end <= ov_beg) { continue; }
-                    const std::uint32_t cnt = ov_end - ov_beg;
-                    total += static_cast<std::int32_t>(cnt);
-                    if (lane == local) {
-                        for (std::uint32_t k = 0; k < cnt; ++k) {
-                            h_vis_cols.push_back(h_cu[s] +
-                                                 static_cast<std::int32_t>(ov_beg - c_beg + k));
-                        }
-                    }
-                    if (producer) slices.push_back({&sl, ov_beg - sl.token_position, cnt});
+        for (std::size_t s = 0; s < active_indices.size(); ++s) {
+            const auto& w             = cmd.work[active_indices[s]];
+            const std::uint32_t c_beg = w.token_offset;
+            const std::uint32_t c_end =
+                w.token_offset + static_cast<std::uint32_t>(w.input_tokens.size());
+            for (const auto& sl : w.multimodal_slices) {
+                const std::uint32_t ov_beg = std::max(c_beg, sl.token_position);
+                const std::uint32_t ov_end =
+                    std::min(c_end, sl.token_position + sl.token_count);
+                if (ov_end <= ov_beg) { continue; }
+                const std::uint32_t cnt = ov_end - ov_beg;
+                total += static_cast<std::int32_t>(cnt);
+                for (std::uint32_t k = 0; k < cnt; ++k) {
+                    h_vis_cols.push_back(h_cu[s] +
+                                         static_cast<std::int32_t>(ov_beg - c_beg + k));
                 }
+                if (producer) slices.push_back({&sl, ov_beg - sl.token_position, cnt});
             }
         }
 
-        // Broadcast the same extent on every TP/PCP rank, including lanes with no rows.
         Tensor features{};
-        const auto count = st.weights.owns_embedding ? total : static_cast<int>(h_vis_cols.size());
-        if (count > 0) {
-            features = ws.alloc_tensor(DType::BF16, {H, count});
+        if (total > 0) {
+            features = ws.alloc_tensor(DType::BF16, {H, total});
         }
         if (st.weights.owns_embedding && total > 0) {
             Tensor all_vis_feats = features.slice(1, 0, total);
@@ -144,15 +120,12 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
                 group_broadcast(st.comm_bindings.tp_group, all_vis_feats, 0U, exec);
             }
             group_broadcast(st.comm_bindings.pcp_group, all_vis_feats, 0U, exec);
-            if (!h_vis_cols.empty()) {
-                vis_feats_t =
-                    all_vis_feats.slice(1, first, static_cast<std::int32_t>(h_vis_cols.size()));
-            }
+            vis_feats_t = all_vis_feats;
         }
         if (forward_vision && !h_vis_cols.empty()) {
-            // The target stem is on the first stage, the MTP stem on the last. Relay only
-            // this lane's encoder columns, in the same order as the replicated work rows.
-            if (!st.weights.owns_embedding) vis_feats_t = features.slice(1, 0, count);
+            // The target stem is on the first stage, the MTP stem on the last. Relay
+            // the encoder columns in the same order as the replicated work rows.
+            if (!st.weights.owns_embedding) vis_feats_t = features.slice(1, 0, total);
             const auto& pipeline = *st.comm_bindings.pipeline_exec;
             pp_ctrl_ev_a.record(exec);
             pp_ctrl_ev_a.wait(pipeline);

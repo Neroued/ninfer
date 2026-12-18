@@ -313,9 +313,9 @@ Qwen35Weights load_weights(const artifact::Reader& reader, const Qwen35Config& c
     }
 
     // 2. Local Stage Layers
-    const std::uint32_t attn_tp = topo.config.resolved_attn_tp();
-    const bool shard_attn       = (attn_tp > 1U);
-    const std::uint32_t kv_tp   = attn_tp / topo.config.dcp_size;
+    const std::uint32_t tp_sz = topo.config.tp_size;
+    const bool shard_attn     = (tp_sz > 1U);
+    const std::uint32_t kv_tp = tp_sz / topo.config.dcp_size;
     const bool kv_needs_rep     = (shard_attn && (tc.num_key_value_heads < kv_tp)) ||
                                   (topo.config.dcp_size > 1U);
 

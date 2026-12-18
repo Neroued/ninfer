@@ -21,7 +21,7 @@ namespace ninfer::models::qwen4::ple {
 class HostTable;
 class DiskTable;
 
-// Shared production Device PLE lookup + optional stage/attn_tp AllReduce(Sum).
+// Shared production Device PLE lookup + optional stage AllReduce(Sum).
 void run_device_ple_lookup_batched(const PleLayerWeights& weights,
                                    const ops::NgramHashParameters& hash, TokenId eos,
                                    comm::CollectiveGroup* ple_group, const Tensor& token_ids,

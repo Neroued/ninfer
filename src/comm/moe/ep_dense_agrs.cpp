@@ -539,7 +539,7 @@ private:
         Tensor local_routed = alloc_2d(arena, DType::BF16, spec_.hidden_size, chunk_slot);
 
         if (input.ep_input_replicated) {
-            // Replicated input (single-replica TP x EP without SP/ADP): 0 AllGather, 1 AllReduce!
+            // Replicated input (single-replica TP x EP without SP): 0 AllGather, 1 AllReduce!
             if (input.routing_weights.has_value()) {
                 const std::size_t pkt_bytes =
                     static_cast<std::size_t>(chunk_slot) * packet_plan.bytes_per_token;
@@ -733,7 +733,7 @@ public:
     [[nodiscard]] int priority(const MoeTopologySpec& spec) const noexcept override {
 #if NINFER_HAS_GPU
         if (spec.ep_size > 1U && spec.ep_group != nullptr && spec.num_global_experts > 0U) {
-            // Replicated input (single-replica TP x EP without SP/ADP): 0-AG + 1-AR strictly wins.
+            // Replicated input (single-replica TP x EP without SP): 0-AG + 1-AR strictly wins.
             return spec.ep_input_replicated ? (default_priority_ + 200) : default_priority_;
         }
 #else

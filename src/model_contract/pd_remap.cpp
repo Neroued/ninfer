@@ -241,27 +241,22 @@ PdRemapPlan compile_pd_remap(const PdInstanceLayout& src, const PdInstanceLayout
         opts.dst_replica_id >= dst.topology.config.dp_size) {
         throw std::invalid_argument("compile_pd_remap: replica_id out of range");
     }
-    if (opts.src_adp_lane >= src.topology.config.adp_size ||
-        opts.dst_adp_lane >= dst.topology.config.adp_size) {
-        throw std::invalid_argument("compile_pd_remap: adp_lane out of range");
-    }
-
     const std::uint32_t src_cp = std::max<std::uint32_t>(1U, src.topology.config.resolved_kv_cp());
     const std::uint32_t dst_cp = std::max<std::uint32_t>(1U, dst.topology.config.resolved_kv_cp());
     const std::uint32_t period = std::lcm(src_cp, dst_cp);
 
-    // Filter participating ranks by (replica_id, adp_lane).
+    // Filter participating ranks by replica_id.
     std::vector<RankId> src_ranks;
     for (RankId r = 0; r < src.topology.world_size(); ++r) {
         const auto& id = src.topology.rank(r);
-        if (id.dp.rank == opts.src_replica_id && id.adp.rank == opts.src_adp_lane) {
+        if (id.dp.rank == opts.src_replica_id) {
             src_ranks.push_back(r);
         }
     }
     std::vector<RankId> dst_ranks;
     for (RankId r = 0; r < dst.topology.world_size(); ++r) {
         const auto& id = dst.topology.rank(r);
-        if (id.dp.rank == opts.dst_replica_id && id.adp.rank == opts.dst_adp_lane) {
+        if (id.dp.rank == opts.dst_replica_id) {
             dst_ranks.push_back(r);
         }
     }
@@ -605,8 +600,8 @@ materialize_pd_transfers(const PdRemapPlan& plan, const PdContextManifest& src_m
 // Binary Codecs for PdInstanceLayout & PdContextManifest (RLE compressed)
 // =============================================================================
 namespace {
-constexpr std::uint32_t kPdLayoutMagic   = 0x50444C31U; // "PDL1"
-constexpr std::uint32_t kPdManifestMagic = 0x50444D31U; // "PDM1"
+constexpr std::uint32_t kPdLayoutMagic   = 0x50444C32U; // "PDL2"
+constexpr std::uint32_t kPdManifestMagic = 0x50444D32U; // "PDM2"
 } // namespace
 
 std::vector<std::byte> encode_pd_instance_layout(const PdInstanceLayout& l) {
@@ -621,7 +616,6 @@ std::vector<std::byte> encode_pd_instance_layout(const PdInstanceLayout& l) {
     w.u32(pc.pp_size);
     w.u32(pc.pcp_size);
     w.u32(pc.tp_size);
-    w.u32(pc.adp_size);
     w.u32(pc.dcp_size);
     w.u32(pc.sp_size);
     w.u32(pc.ep_size);
@@ -715,7 +709,6 @@ PdInstanceLayout decode_pd_instance_layout(std::span<const std::byte> bytes) {
     pc.pp_size          = r.u32();
     pc.pcp_size         = r.u32();
     pc.tp_size          = r.u32();
-    pc.adp_size         = r.u32();
     pc.dcp_size         = r.u32();
     pc.sp_size          = r.u32();
     pc.ep_size          = r.u32();
@@ -813,7 +806,6 @@ std::vector<std::byte> encode_pd_context_manifest(const PdContextManifest& mf) {
     w.u32(kPdManifestMagic);
     w.u32(mf.prompt_tokens_covered);
     w.u32(mf.src_replica_id);
-    w.u32(mf.src_adp_lane);
     w.u32(mf.src_kv_cp_size);
     w.u8(mf.has_draft_context ? 1U : 0U);
     w.hash128(mf.logical_abi_hash);
@@ -887,7 +879,6 @@ PdContextManifest decode_pd_context_manifest(std::span<const std::byte> bytes) {
     PdContextManifest mf;
     mf.prompt_tokens_covered = r.u32();
     mf.src_replica_id        = r.u32();
-    mf.src_adp_lane          = r.u32();
     mf.src_kv_cp_size        = r.u32();
     mf.has_draft_context     = (r.u8() != 0U);
     mf.logical_abi_hash      = r.hash128();

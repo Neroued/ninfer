@@ -94,20 +94,17 @@ private:
     model::RankId rank_ = 0;
     ParallelCommBindings comm_{};
 
-    std::uint32_t attn_tp_  = 1;
-    std::uint32_t tp_size_  = 1;
+    std::uint32_t tp_size_      = 1;
     std::uint32_t vtp_size_     = 1;
     std::uint32_t vtp_replicas_ = 1;
     std::uint32_t dcp_size_     = 1;
     std::uint32_t dcp_rank_     = 0;
     std::uint32_t kv_cp_        = 1;
-    std::uint32_t ep_size_  = 1;
+    std::uint32_t ep_size_      = 1;
     EpInputSharing ep_sharing_{};
-    std::uint32_t etp_size_ = 1;
-    std::uint32_t adp_size_ = 1;
-    std::uint32_t adp_rank_ = 0;
-    std::uint32_t sp_size_  = 1;
-    std::size_t moe_ws_bytes_ = 0;
+    std::uint32_t etp_size_     = 1;
+    std::uint32_t sp_size_      = 1;
+    std::size_t moe_ws_bytes_   = 0;
 };
 
 } // namespace ninfer::models::qwen3_5

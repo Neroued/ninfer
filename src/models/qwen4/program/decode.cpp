@@ -264,7 +264,7 @@ void Qwen4StepExecutor::enqueue_batched_output_d2h(std::uint32_t flight_slot,
         slot_output_layout[flight_slot] = OutputStagingLayout{};
         return;
     }
-    const std::int32_t rows         = b.is_adp ? b.B : b.B_act;
+    const std::int32_t rows         = b.B_act;
     const std::int32_t staged_top_k = (b.any_lp && b.max_top_lp_k > 0) ? kMaxTopLogprobs : 0;
     const auto sl = OutputStagingLayout::compute(rows, b.W, b.is_spec, b.any_lp, staged_top_k);
     slot_output_layout[flight_slot] = sl;
@@ -297,14 +297,16 @@ BatchedStepBinding Qwen4StepExecutor::pack_batched_step(const GpuStepContext& ct
     std::int32_t W =
         is_spec ? std::max<std::int32_t>(static_cast<std::int32_t>(cmd.verify_width), si.verify_w)
                 : 1;
+    const bool allow_graph =
+        cmd.use_graph && st.config.enable_graph && (!si.coupled || si.domain_use_graph);
     const std::int32_t B_act = is_zero_src ? 0 : static_cast<std::int32_t>(cmd.work.size());
     std::int32_t B           = B_act;
-    if (cmd.use_graph && st.config.enable_graph && cmd.graph_bucket_rows > 0U) {
+    if (allow_graph && cmd.graph_bucket_rows > 0U) {
         B = std::max(B, static_cast<std::int32_t>(cmd.graph_bucket_rows));
     }
     if (si.coupled && si.max_batch > 0) { B = std::max(B, si.max_batch); }
     if (B <= 0) { B = 1; }
-    if (is_spec && cmd.use_graph && st.config.enable_graph && !si.domain_any_ragged) {
+    if (is_spec && allow_graph && !si.domain_any_ragged) {
         W = static_cast<std::int32_t>(
             common::select_graph_verify_width(W, B, st.config.draft_tokens));
     }
@@ -355,9 +357,9 @@ BatchedStepBinding Qwen4StepExecutor::pack_batched_step(const GpuStepContext& ct
                : (any_ms ? common::SamplingPathKind::CandidateMasked
                          : common::SamplingPathKind::FastGreedy);
 
-    const bool use_graph = cmd.use_graph && st.config.enable_graph &&
-                           !(si.coupled && (si.domain_any_ragged || si.max_tokens > T ||
-                                            si.max_samp > B));
+    const bool use_graph =
+        allow_graph &&
+        !(si.coupled && (si.domain_any_ragged || si.max_tokens > T || si.max_samp > B));
     const auto moe_regime = (si.coupled && si.domain_any_ragged) ? comm::MoeRegime::Prefill
                                                                  : comm::MoeRegime::Decode;
 
@@ -371,7 +373,6 @@ BatchedStepBinding Qwen4StepExecutor::pack_batched_step(const GpuStepContext& ct
     out.any_spec_grammar    = any_spec_grammar;
     out.split_head_decision = split_head_decision;
     out.use_graph           = use_graph;
-    out.is_adp              = false;
     out.B_act               = B_act;
     out.B                   = B;
     out.B_slot              = B;
@@ -429,7 +430,6 @@ void Qwen4StepExecutor::run_decode_split_head(const EnvelopeSyncInfo& si,
         1U,
         b.spath,
         common::GraphPhaseKind::SplitHead,
-        false,
         -1,
         b.is_zero_src,
     };
@@ -616,7 +616,7 @@ StepSubmitStatus Qwen4StepExecutor::execute_batched_step(const GpuStepContext& c
         if (b.is_zero_src) {
             const common::DecodeGraphKey z_key{static_cast<std::uint32_t>(B), 1U,
                                                common::SamplingPathKind::FastGreedy,
-                                               common::GraphPhaseKind::SplitBody, false, -1, true};
+                                               common::GraphPhaseKind::SplitBody, -1, true};
             auto z_fn = [&]() {
                 auto sc  = ws.scope();
                 auto bin = make_bin(use_trunk_graph);
@@ -695,7 +695,6 @@ StepSubmitStatus Qwen4StepExecutor::execute_batched_step(const GpuStepContext& c
                                                           1U,
                                                           common::SamplingPathKind::FastGreedy,
                                                           common::GraphPhaseKind::SplitBody,
-                                                          false,
                                                           -2,
                                                           false};
                     auto unified_body = [&]() {
@@ -758,7 +757,7 @@ StepSubmitStatus Qwen4StepExecutor::execute_batched_step(const GpuStepContext& c
             auto cont = bind_ple_continuation(B);
             const common::DecodeGraphKey pre_key{
                 static_cast<std::uint32_t>(B), 1U, common::SamplingPathKind::FastGreedy,
-                common::GraphPhaseKind::SplitBody, false, 0, false};
+                common::GraphPhaseKind::SplitBody, 0, false};
             auto pre_fn = [&]() {
                 auto sc  = ws.scope();
                 auto bin = make_bin(use_trunk_graph);
@@ -782,7 +781,7 @@ StepSubmitStatus Qwen4StepExecutor::execute_batched_step(const GpuStepContext& c
 
         const common::DecodeGraphKey body_key{
             static_cast<std::uint32_t>(B), 1U, common::SamplingPathKind::FastGreedy,
-            common::GraphPhaseKind::SplitBody, false, -1, false};
+            common::GraphPhaseKind::SplitBody, -1, false};
         auto body_fn = [&]() {
             auto sc = ws.scope();
             ops::resolve_prev_tokens(b.view.anchors, b.ltok_t, b.view.table_rows,
@@ -805,7 +804,7 @@ StepSubmitStatus Qwen4StepExecutor::execute_batched_step(const GpuStepContext& c
     // 4-Stage Speculative Verify (MTP or Causal DFlash2)
     run_spec_proposal_stage(cmd, b, ws, exec);
 
-    const std::int32_t readback_rows = b.is_adp ? b.B : b.B_act;
+    const std::int32_t readback_rows = b.B_act;
     if (b.any_spec_grammar && is_token_authority() && readback_rows > 0 && b.W > 1) {
         const std::size_t draft_bytes = static_cast<std::size_t>(b.W - 1) *
                                         static_cast<std::size_t>(readback_rows) *
@@ -972,7 +971,7 @@ StepSubmitStatus Qwen4StepExecutor::poll_step_progress(const GpuStepContext& ctx
         auto cont = bind_ple_continuation(b.B);
         const common::DecodeGraphKey pre_key{
             static_cast<std::uint32_t>(b.B), 1U, common::SamplingPathKind::FastGreedy,
-            common::GraphPhaseKind::SplitBody, false, 0, false};
+            common::GraphPhaseKind::SplitBody, 0, false};
         auto pre_fn = [&]() {
             auto sc = ws.scope();
             BatchedTextStepInput bin{};
@@ -1052,7 +1051,7 @@ StepSubmitStatus Qwen4StepExecutor::poll_step_progress(const GpuStepContext& ctx
         // Demand DMA is already ordered before the suffix. Start the next lookup on
         // the worker even for short Host windows, including after slot backpressure.
         for (const auto& row : cmd.work) {
-            if (row.ngram_lookahead.token_count && row.seq_id % rid.adp.size == rid.adp.rank) {
+            if (row.ngram_lookahead.token_count) {
                 st.ple_driver->prefetch(ctx.flight_slot, row.ngram_lookahead);
                 break;
             }
@@ -1124,7 +1123,6 @@ StepSubmitStatus Qwen4StepExecutor::poll_step_progress(const GpuStepContext& ctx
             1U,
             common::SamplingPathKind::FastGreedy,
             common::GraphPhaseKind::SplitBody,
-            false,
             1,
             false,
         };
@@ -1214,8 +1212,7 @@ Qwen4StepExecutor::poll_decision(const model::StepCommand& command, std::uint64_
         req.request_id = w.request_id;
         req.seq_id     = w.seq_id;
         if (pd.stage == model::DecisionStage::DraftProposal && K > 0) {
-            const std::int32_t slot_b =
-                b.is_adp ? b.adp_plan.work_to_slot[i] : static_cast<std::int32_t>(i);
+            const std::int32_t slot_b = static_cast<std::int32_t>(i);
             const std::int32_t k_bud =
                 std::min<std::int32_t>(static_cast<std::int32_t>(w.draft_budget), K);
             req.proposed_drafts.resize(static_cast<std::size_t>(k_bud));

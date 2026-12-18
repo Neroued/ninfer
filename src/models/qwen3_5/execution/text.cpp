@@ -100,33 +100,25 @@ std::size_t attention_projection_workspace_bytes(const FullAttnLayerWeights& att
 namespace {
 bool full_sp(const model::RankIdentity& rank) {
     // A lone ReduceScatter has to include every attention and FFN projection shard.
-    return rank.sp.size > 1 && rank.sp.size == rank.tp.size && rank.sp.size == rank.attn_tp.size;
+    return rank.sp.size > 1 && rank.sp.size == rank.tp.size;
 }
 
 } // namespace
 
 MoeTokenLayout::MoeTokenLayout(const model::RankIdentity& rank, const ParallelCommBindings& comm)
-    : rank_(rank), comm_(comm), gather_adp_(rank.attn_tp.size % rank.etp.size != 0),
+    : rank_(rank), comm_(comm),
       gather_sp_(full_sp(rank) && rank.etp.size > 1 && comm.sp_group) {
     // EP=1 fuses the TP-sharded shared expert with the routed ETP shards.
     if (rank.ep.size == 1 && rank.etp.size != rank.tp.size) {
         throw std::invalid_argument("Qwen35: local shared and routed experts require ETP = TP");
     }
-    // ADP slots are padded to the busiest lane of this replica. A cross-replica
-    // collective would also need a shared slot width across replica commands.
-    const auto replica = rank.tp.size * rank.pcp.size;
-    if (gather_adp_ && (rank.ep.size * rank.etp.size > replica || rank.vocab_tp.size > replica)) {
-        throw std::invalid_argument(
-            "Qwen35: ADP expert gathering lacks cross-replica slot alignment");
-    }
-    if ((gather_adp_ && !comm.adp_group) || (rank.etp.size > 1 && !comm.etp_group)) {
+    if (rank.etp.size > 1 && !comm.etp_group) {
         throw std::invalid_argument(
             "Qwen35: missing group for expert token alignment or reduction");
     }
 }
 
 int MoeTokenLayout::capacity(int max_tokens) const {
-    if (gather_adp_) return max_tokens * static_cast<int>(rank_.adp.size);
     return gather_sp_ ? align_up_i32(max_tokens, rank_.sp.size) : max_tokens;
 }
 
@@ -134,14 +126,10 @@ std::size_t MoeTokenLayout::workspace_bytes(int hidden, int max_tokens,
                                             std::size_t backend_bytes) const {
     SizingArena plan;
     const int cols = capacity(max_tokens);
-    if (gather_adp_) {
-        (void)plan.alloc_tensor(DType::BF16, {hidden, max_tokens}); // padded lane
-        (void)plan.alloc_tensor(DType::I32, {max_tokens});          // masked row indices
-    }
-    if (!gather_adp_ && !gather_sp_ && full_sp(rank_)) {
+    if (!gather_sp_ && full_sp(rank_)) {
         (void)plan.alloc_tensor(DType::I32, {max_tokens}); // sliced per-token SP validity mask
     }
-    if (gather_adp_ || gather_sp_ || rank_.ep.size > 1) {
+    if (gather_sp_ || rank_.ep.size > 1) {
         (void)plan.alloc_tensor(DType::BF16, {hidden, cols}); // gathered or empty residual
     }
     (void)plan.alloc_tensor(DType::BF16, {hidden, cols}); // normalized input
@@ -155,7 +143,7 @@ void MoeTokenLayout::forward(const MoeFfnWeights& weights, ExpertBankId bank, co
                              ops::TokenValidity validity, bool sp_active, bool replicated,
                              bool graph_capture, WorkspaceArena& ws,
                              const ExecutionView& exec) const {
-    if (!tokens && !gather_adp_ && rank_.ep.size == 1) return;
+    if (!tokens && rank_.ep.size == 1) return;
     auto scope       = ws.scope();
     const int hidden = norm.ne[0];
     int slots        = std::max({1, tokens, slot_tokens});
@@ -166,34 +154,8 @@ void MoeTokenLayout::forward(const MoeFfnWeights& weights, ExpertBankId bank, co
         // aligned communication width from the domain slot count.
         slots = align_up_i32(slots, rank_.sp.size);
     }
-    Tensor output    = residual;
-    Tensor rows{};
-    // For a masked batch, copy only valid tokens in both directions. Empty and padded
-    // columns enter the router as zeros and never replace a local residual.
-    const auto copy_local = [&](Tensor src, Tensor dst) {
-        if (rows.data) {
-            const int width = validity.stride_per_row;
-            auto target     = dst.view({hidden, width, rows.ne[0]});
-            ops::scatter_batch(src.view({hidden, width, rows.ne[0]}), rows, validity.valid_columns,
-                               target, exec);
-        } else {
-            copy_bytes_async(dst.memory_span(), src.const_memory_span(), exec);
-        }
-    };
-    if (gather_adp_) {
-        auto lane = ws.alloc_tensor(DType::BF16, {hidden, slots});
-        if (tokens && validity.valid_columns.data) {
-            rows = ws.alloc_tensor(DType::I32, {validity.valid_columns.ne[0]});
-            ops::fill_i32_positions(rows, 0, exec);
-        }
-        zero_tail_cols(lane, rows.data ? 0 : tokens, slots, exec);
-        if (tokens) copy_local(residual, lane.slice(1, 0, tokens));
-        offset = slots * static_cast<int>(rank_.adp.rank);
-        slots *= static_cast<int>(rank_.adp.size);
-        active = slots;
-        output = ws.alloc_tensor(DType::BF16, {hidden, active});
-        group_all_gather(comm_.adp_group, lane, output, exec);
-    } else if (gather_sp_ && sp_active) {
+    Tensor output = residual;
+    if (gather_sp_ && sp_active) {
         offset = tokens * static_cast<int>(rank_.sp.rank);
         active = tokens * static_cast<int>(rank_.sp.size);
         slots  = std::max(slots, active);
@@ -217,7 +179,7 @@ void MoeTokenLayout::forward(const MoeFfnWeights& weights, ExpertBankId bank, co
         ops::SharedExpertWeights{weights.shared_gate_up.weight, weights.shared_down.weight};
     din.calibration = weights.calibration;
     din.epilogue    = ops::MoeEpilogue::AddResidual;
-    if (active && !gather_adp_) {
+    if (active) {
         if (!gather_sp_ && sp_active && !validity.empty()) {
             din.exec_options.validity = ops::slice_token_validity(
                 validity, static_cast<std::uint32_t>(tokens * static_cast<int>(rank_.sp.rank)),
@@ -235,8 +197,9 @@ void MoeTokenLayout::forward(const MoeFfnWeights& weights, ExpertBankId bank, co
     din.graph_capture_mode  = graph_capture;
     auto scratch            = ws.alloc_bytes(std::max<std::size_t>(256, backend_bytes));
     (void)backend.dispatch_and_compute(din, weights.device_experts, output, scratch, exec);
-    if (tokens && (gather_adp_ || (gather_sp_ && sp_active))) {
-        copy_local(output.slice(1, offset, tokens), residual);
+    if (tokens && gather_sp_ && sp_active) {
+        copy_bytes_async(residual.memory_span(), output.slice(1, offset, tokens).const_memory_span(),
+                         exec);
     }
 }
 
@@ -248,7 +211,6 @@ Qwen35TextExecutor::Qwen35TextExecutor(const Qwen35Config& cfg,
                                        std::int32_t max_batch)
     : cfg_(cfg), ctx_(ctx_layout), w_(weights), topo_(topo), rank_(rank), comm_(comm) {
     const auto& rid = topo.rank(rank);
-    attn_tp_        = rid.attn_tp.size;
     tp_size_        = rid.tp.size;
     vtp_size_       = rid.vocab_tp.size;
     pcp_size_       = rid.pcp.size;
@@ -265,20 +227,14 @@ Qwen35TextExecutor::Qwen35TextExecutor(const Qwen35Config& cfg,
         (etp_size_ > 1U || comm_.tp_group == nullptr || ep_sharing_.shared_lanes != tp_size_)) {
         throw std::invalid_argument(
             "Qwen35TextExecutor: partially-replicated DP x TP x EP with ETP > 1 requires "
-            "explicit SP or ADP partitioning across TP lanes");
+            "explicit SP partitioning across TP lanes");
     }
-    adp_size_       = rid.adp.size;
-    adp_rank_       = rid.adp.rank;
 
     const std::uint32_t rep_stage = std::max(1U, tp_size_ * pcp_size_);
     vtp_replicas_                 = (vtp_size_ > rep_stage) ? (vtp_size_ / rep_stage) : 1U;
-    if (adp_size_ > 1U && vtp_replicas_ > 1U) {
-        throw std::invalid_argument(
-            "Qwen35TextExecutor: cross-replica VTP with ADP lacks slot alignment");
-    }
-    if (attn_tp_ > 1U) {
-        gdn_shard_sz_ = attn_tp_;
-        gdn_group_    = comm_.attn_tp_group;
+    if (tp_size_ > 1U) {
+        gdn_shard_sz_ = tp_size_;
+        gdn_group_    = comm_.tp_group;
     } else if (pcp_size_ > 1U) {
         gdn_shard_sz_ = pcp_size_;
         gdn_group_    = comm_.pcp_group;
@@ -346,7 +302,7 @@ std::size_t Qwen35TextExecutor::workspace_bytes(std::int32_t max_tokens,
 
     const auto max_t_pad =
         std::max(align_up_i32(max_tokens, pcp_size_), align_up_i32(max_tokens, sp_size_));
-    const auto ffn_cols = adp_size_ > 1U ? max_tokens * static_cast<int>(adp_size_) : max_t_pad;
+    const auto ffn_cols = max_t_pad;
 
     SizingArena s;
     (void)s.alloc_tensor(DType::BF16, {H, max_t_pad}); // outer residual
@@ -361,7 +317,7 @@ std::size_t Qwen35TextExecutor::workspace_bytes(std::int32_t max_tokens,
         auto gather = s.scope();
         (void)s.alloc_tensor(DType::BF16, {H, max_t_pad}); // target capture or final gather
     }
-    if (vtp_size_ > 1U && (vtp_replicas_ > 1U || adp_size_ > 1U)) {
+    if (vtp_size_ > 1U && vtp_replicas_ > 1U) {
         auto embed = s.scope();
         (void)s.alloc_tensor(DType::I32, {max_tokens});
         (void)s.alloc_tensor(DType::BF16, {H, max_tokens});
@@ -384,7 +340,7 @@ std::size_t Qwen35TextExecutor::workspace_bytes(std::int32_t max_tokens,
         } else {
             attn_linear =
                 std::max(attn_linear, attention_projection_workspace_bytes(
-                                          lw.attn, Hq * D, Hk * D, max_tokens, attn_tp_ == 1U));
+                                          lw.attn, Hq * D, Hk * D, max_tokens, tp_size_ == 1U));
         }
         if (!tc.is_moe) {
             const auto& gu = lw.dense.gate_up;
@@ -429,7 +385,7 @@ std::size_t Qwen35TextExecutor::workspace_bytes(std::int32_t max_tokens,
             (void)s.alloc_tensor(DType::BF16, {H, max_t_pad});            // x_pad
             (void)s.alloc_tensor(DType::BF16, {H, local_cols(sp_size_)}); // proj_loc
         }
-        if (pcp_size_ > 1U && attn_tp_ == 1U) {
+        if (pcp_size_ > 1U && tp_size_ == 1U) {
             const auto cols = local_cols(pcp_size_);
             (void)s.alloc_tensor(DType::BF16, {Hq * D, cols}); // q_loc
             (void)s.alloc_tensor(DType::BF16, {Hk * D, cols}); // k_loc
@@ -469,10 +425,7 @@ std::size_t Qwen35TextExecutor::workspace_bytes(std::int32_t max_tokens,
         if (!tc.is_moe) {
             const auto local_I = static_cast<std::int32_t>(tc.intermediate_size / tp_size_);
             const auto cols    = ffn_cols;
-            if (adp_size_ > 1U) {
-                (void)s.alloc_tensor(DType::BF16, {H, max_tokens}); // res_slot
-            }
-            if (adp_size_ > 1U || sp_size_ > 1U) {
+            if (sp_size_ > 1U) {
                 (void)s.alloc_tensor(DType::BF16, {H, cols}); // gathered residual
             }
             if (tp_size_ > 1U || sp_size_ > 1U) {
@@ -959,15 +912,15 @@ void Qwen35TextExecutor::run_layer_attn_ragged(std::size_t local_idx, std::uint3
         Tensor proj_loc = ws.alloc_tensor(DType::BF16, {H, residual.ne[1]});
         common::TokenPartition::reduce_scatter_uniform(proj_pad, proj_loc, *comm_.sp_group, exec);
         ops::residual_add(proj_loc, residual, exec);
-    } else if (attn_tp_ == 1U) {
+    } else if (tp_size_ == 1U) {
         ops::linear(attn_out.view({Hq * D, N}), lw.attn.output.weight, residual,
                     lw.attn.output.policy, ws, exec, ops::LinearEpilogue{.residual = &residual});
     } else {
         Tensor proj_out = ws.alloc_tensor(DType::BF16, {H, N});
         ops::linear(attn_out.view({Hq * D, N}), lw.attn.output.weight, proj_out,
                     lw.attn.output.policy, ws, exec);
-        if (comm_.attn_tp_group != nullptr) {
-            group_all_reduce_sum(comm_.attn_tp_group, proj_out, exec);
+        if (comm_.tp_group != nullptr) {
+            group_all_reduce_sum(comm_.tp_group, proj_out, exec);
         }
         ops::residual_add(proj_out, residual, exec);
     }
@@ -1096,15 +1049,15 @@ void Qwen35TextExecutor::run_layer_attn_batched(std::size_t local_idx, std::uint
         Tensor proj_loc = ws.alloc_tensor(DType::BF16, {H, residual.ne[1]});
         common::TokenPartition::reduce_scatter_uniform(proj_out, proj_loc, *comm_.sp_group, exec);
         ops::residual_add(proj_loc, residual, exec);
-    } else if (attn_tp_ == 1U) {
+    } else if (tp_size_ == 1U) {
         ops::linear(attn_out.view({Hq * D, T}), lw.attn.output.weight, residual,
                     lw.attn.output.policy, ws, exec, ops::LinearEpilogue{.residual = &residual});
     } else {
         Tensor proj_out = ws.alloc_tensor(DType::BF16, {H, T});
         ops::linear(attn_out.view({Hq * D, T}), lw.attn.output.weight, proj_out,
                     lw.attn.output.policy, ws, exec);
-        if (comm_.attn_tp_group != nullptr) {
-            group_all_reduce_sum(comm_.attn_tp_group, proj_out, exec);
+        if (comm_.tp_group != nullptr) {
+            group_all_reduce_sum(comm_.tp_group, proj_out, exec);
         }
         ops::residual_add(proj_out, residual, exec);
     }
@@ -1137,36 +1090,6 @@ void Qwen35TextExecutor::run_layer_ffn(std::size_t local_idx, Tensor& residual, 
             ops::linear(mid, lw.dense.down.weight, down_dst, lw.dense.down.policy, ws, exec,
                                 ops::LinearEpilogue{.residual = inline_res});
         };
-
-        // ADP2 Dense FFN: gather per-ADP tokens -> TP2 Dense FFN -> slice own ADP lane back!
-        if (adp_size_ > 1U && comm_.adp_group != nullptr) {
-            const std::int32_t T_slot = std::max(1, slot_tokens > 0 ? slot_tokens : tokens);
-            const std::int32_t adp    = static_cast<std::int32_t>(adp_size_);
-            const std::int32_t T_all  = T_slot * adp;
-            Tensor res_slot = ws.alloc_tensor(DType::BF16, {H, T_slot});
-            if (!zero_source && tokens > 0) {
-                const std::size_t copy_b = static_cast<std::size_t>(H) * tokens * 2U;
-                copy_bytes_async(res_slot.memory_span().subspan(0, copy_b),
-                                 residual.const_memory_span().subspan(0, copy_b), exec);
-                zero_tail_cols(res_slot, tokens, T_slot, exec);
-            } else {
-                zero_device_bytes_kernel_async(res_slot.memory_span(), exec);
-            }
-            Tensor res_all = ws.alloc_tensor(DType::BF16, {H, T_all});
-            group_all_gather(comm_.adp_group, res_slot, res_all, exec);
-
-            Tensor proj_all = ws.alloc_tensor(DType::BF16, {H, T_all});
-            run_dense_mlp(res_all, T_all, proj_all, nullptr);
-            if (comm_.tp_group != nullptr) { group_all_reduce_sum(comm_.tp_group, proj_all, exec); }
-            if (!zero_source && tokens > 0) {
-                const std::size_t my_off =
-                    static_cast<std::size_t>(adp_rank_) * static_cast<std::size_t>(T_slot) * H * 2U;
-                Tensor proj_mine(proj_all.memory_span().subspan(my_off, static_cast<std::size_t>(H) * tokens * 2U),
-                                 DType::BF16, {H, tokens});
-                ops::residual_add(proj_mine, residual, exec);
-            }
-            return;
-        }
 
         if (zero_source) { return; }
 
@@ -1297,10 +1220,10 @@ void Qwen35TextExecutor::forward_ragged(const RaggedTextStepInput& in, Tensor& n
 
     auto outer = workspace.scope();
 
-    // ZeroSource path (coupled DP2 or ADP2 rank with 0 owned tokens): participate in VTP/EP/ADP collectives!
+    // ZeroSource path (coupled DP2 rank with 0 owned tokens): participate in VTP/EP collectives!
     if (in.zero_source) {
         const std::int32_t pad = std::max(1, T_slot);
-        if (w_.owns_embedding && vtp_size_ > 1U && (vtp_replicas_ > 1U || adp_size_ > 1U) &&
+        if (w_.owns_embedding && vtp_size_ > 1U && vtp_replicas_ > 1U &&
             comm_.vtp_group != nullptr) {
             auto embedding = workspace.scope();
             Tensor z_ids = workspace.alloc_tensor(DType::I32, {pad});
@@ -1317,10 +1240,10 @@ void Qwen35TextExecutor::forward_ragged(const RaggedTextStepInput& in, Tensor& n
         return;
     }
 
-    const bool pcp_split_active = (pcp_size_ > 1U && attn_tp_ == 1U && comm_.pcp_group != nullptr &&
+    const bool pcp_split_active = (pcp_size_ > 1U && tp_size_ == 1U && comm_.pcp_group != nullptr &&
                                    N >= static_cast<std::int32_t>(pcp_size_));
     const bool sp_active = (!pcp_split_active && sp_size_ > 1U && comm_.sp_group != nullptr &&
-                            adp_size_ == 1U && N >= static_cast<std::int32_t>(sp_size_));
+                            N >= static_cast<std::int32_t>(sp_size_));
     const std::uint32_t part_sz = pcp_split_active ? pcp_size_ : (sp_active ? sp_size_ : 1U);
     const std::uint32_t part_rk = pcp_split_active ? pcp_rank_ : (sp_active ? sp_rank_ : 0U);
     const std::int32_t n_pad    = align_up_i32(N, part_sz);
@@ -1333,7 +1256,7 @@ void Qwen35TextExecutor::forward_ragged(const RaggedTextStepInput& in, Tensor& n
     // Stage 0: Embedding (+ VTP + optional Vision feature column scatter) or PP recv
     if (w_.owns_embedding) {
         auto embedding          = workspace.scope();
-        const bool distinct_vtp = (vtp_replicas_ > 1U || adp_size_ > 1U);
+        const bool distinct_vtp = (vtp_replicas_ > 1U);
         if (distinct_vtp && vtp_size_ > 1U && comm_.vtp_group != nullptr && T_slot > N) {
             Tensor pad_ids = workspace.alloc_tensor(DType::I32, {T_slot});
             copy_bytes_async(pad_ids.memory_span().subspan(0, static_cast<std::size_t>(N) * 4U),
@@ -1442,10 +1365,10 @@ void Qwen35TextExecutor::forward_batched(const BatchedTextStepInput& in, Tensor&
 
     auto outer = workspace.scope();
 
-    // ZeroSource path (coupled DP2 or ADP2 rank with 0 owned sequences)
+    // ZeroSource path (coupled DP2 rank with 0 owned sequences)
     if (in.zero_source) {
         const std::int32_t pad = std::max(1, T_slot);
-        if (w_.owns_embedding && vtp_size_ > 1U && (vtp_replicas_ > 1U || adp_size_ > 1U) &&
+        if (w_.owns_embedding && vtp_size_ > 1U && vtp_replicas_ > 1U &&
             comm_.vtp_group != nullptr) {
             auto embedding = workspace.scope();
             Tensor z_ids = workspace.alloc_tensor(DType::I32, {pad});
@@ -1462,7 +1385,7 @@ void Qwen35TextExecutor::forward_batched(const BatchedTextStepInput& in, Tensor&
         return;
     }
 
-    const bool sp_active = (sp_size_ > 1U && comm_.sp_group != nullptr && adp_size_ == 1U &&
+    const bool sp_active = (sp_size_ > 1U && comm_.sp_group != nullptr &&
                             T >= static_cast<std::int32_t>(sp_size_) &&
                             (T % static_cast<std::int32_t>(sp_size_)) == 0);
 
@@ -1472,7 +1395,7 @@ void Qwen35TextExecutor::forward_batched(const BatchedTextStepInput& in, Tensor&
 
     if (w_.owns_embedding) {
         auto embedding          = workspace.scope();
-        const bool distinct_vtp = (vtp_replicas_ > 1U || adp_size_ > 1U);
+        const bool distinct_vtp = (vtp_replicas_ > 1U);
         if (distinct_vtp && vtp_size_ > 1U && comm_.vtp_group != nullptr && T_slot > T) {
             Tensor pad_ids = workspace.alloc_tensor(DType::I32, {T_slot});
             copy_bytes_async(pad_ids.memory_span().subspan(0, static_cast<std::size_t>(T) * 4U),
@@ -1547,7 +1470,7 @@ void Qwen35TextExecutor::forward_batched_offload_segmented(
     std::unordered_map<common::DecodeGraphKey, comm::MoeBackend::OffloadStageState,
                        common::DecodeGraphKeyHash>& offload_stages,
     WorkspaceArena& workspace, const ExecutionView& exec) const {
-    if (!cfg_.text.is_moe || ep_size_ > 1U || adp_size_ > 1U || sp_size_ > 1U || in.zero_source) {
+    if (!cfg_.text.is_moe || ep_size_ > 1U || sp_size_ > 1U || in.zero_source) {
         BatchedTextStepInput eager_in = in;
         eager_in.graph_capture_mode   = false;
         forward_batched(eager_in, norm_hidden_out, workspace, exec);

@@ -193,36 +193,15 @@ bool is_ragged_step(const model::StepCommand& cmd) noexcept {
     return false;
 }
 
-void compute_adp_slot_plan(const model::StepCommand& cmd, std::span<std::int32_t> lane_counts,
-                           std::int32_t min_slot, std::span<const std::uint32_t> graph_buckets,
-                           AdpSlotPlan& plan) {
-    std::ranges::fill(lane_counts, 0);
-    plan.work_to_slot.clear();
-    for (const auto& w : cmd.work) {
-        const auto lane = w.seq_id % lane_counts.size();
-        plan.work_to_slot.push_back(static_cast<std::int32_t>(lane));
-        ++lane_counts[lane];
-    }
-    plan.B_slot = std::max(min_slot, std::ranges::max(lane_counts));
-    const auto bucket =
-        std::ranges::lower_bound(graph_buckets, static_cast<std::uint32_t>(plan.B_slot));
-    plan.use_graph = bucket != graph_buckets.end();
-    if (plan.use_graph) plan.B_slot = static_cast<std::int32_t>(*bucket);
-
-    // Assign ordinals backwards so the histogram doubles as the remaining counts.
-    for (auto& lane : std::views::reverse(plan.work_to_slot)) {
-        lane = lane * plan.B_slot + --lane_counts[lane];
-    }
-}
-
 EnvelopeSyncInfo analyze_envelope_sync(const model::CollectiveEnvelope* envelope,
-                                       bool is_coupled_dp,
-                                       std::span<std::int32_t> adp_counts) noexcept {
+                                       bool is_coupled_dp) noexcept {
     EnvelopeSyncInfo si{};
     if (!is_coupled_dp || envelope == nullptr) { return si; }
     si.coupled = true;
     for (const auto& rc : envelope->replica_commands) {
         if (rc.mode != model::StepMode::Idle && !rc.use_graph) si.domain_use_graph = false;
+    }
+    for (const auto& rc : envelope->replica_commands) {
         if (rc.split_head_decision) { si.domain_any_split_head = true; }
         if (rc.mode == model::StepMode::ZeroSource || rc.mode == model::StepMode::Idle ||
             rc.work.empty()) {
@@ -239,12 +218,7 @@ EnvelopeSyncInfo analyze_envelope_sync(const model::CollectiveEnvelope* envelope
             (rc.mode == model::StepMode::SpeculativeVerify)
                 ? static_cast<std::int32_t>(rc.verify_width)
                 : 1;
-        // The scheduler bucket covers the entire replica. ADP collectives instead
-        // need the busiest single lane across all replicas, including skewed IDs.
-        const bool count_lanes = !rc_ragged && !adp_counts.empty();
-        if (count_lanes) std::ranges::fill(adp_counts, 0);
         for (const auto& w : rc.work) {
-            if (count_lanes) ++adp_counts[w.seq_id % adp_counts.size()];
             if (w.sampling.return_logprobs) {
                 si.domain_any_lp = true;
                 si.domain_any_ms = true;
@@ -264,12 +238,12 @@ EnvelopeSyncInfo analyze_envelope_sync(const model::CollectiveEnvelope* envelope
             }
         }
         if (!rc_ragged) {
-            const auto rows =
-                rc.use_graph && rc.graph_bucket_rows ? rc.graph_bucket_rows : rc.work.size();
-            const auto rc_b =
-                count_lanes ? std::ranges::max(adp_counts) : static_cast<std::int32_t>(rows);
-            si.max_batch = std::max(si.max_batch, rc_b);
-            rc_toks      = rc_b * rc_w;
+            const auto rows = (si.domain_use_graph && rc.use_graph && rc.graph_bucket_rows)
+                                  ? rc.graph_bucket_rows
+                                  : rc.work.size();
+            const auto rc_b = static_cast<std::int32_t>(rows);
+            si.max_batch    = std::max(si.max_batch, rc_b);
+            rc_toks         = rc_b * rc_w;
             if (rc.mode == model::StepMode::Decode) {
                 rc_samp  = rc_b;
                 rc_pairs = rc_b;

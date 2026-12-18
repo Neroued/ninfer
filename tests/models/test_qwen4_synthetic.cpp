@@ -601,17 +601,17 @@ TEST_CASE("Qwen4 PLE placement policy follows physical memory boundaries across 
     const auto res        = load_embedded_resources(reader);
     const auto ple_params = ple::load_lookup_parameters(reader, cfg.text, res.ple_hash_controls);
 
-    // 8-GPU single-node discrete topology (e.g. 8x ivcore30 or 8x H200 with ADP=4, AttnTP=2)
+    // 8-GPU single-node discrete topology (e.g. 8x ivcore30 or 8x H200 with DP=2, TP=4)
     model::ParallelConfig pcfg{};
-    pcfg.tp_size        = 8U;
-    pcfg.adp_size       = 4U;
+    pcfg.dp_size        = 2U;
+    pcfg.tp_size        = 4U;
     pcfg.ranks_per_node = 8U;
     const auto topo     = model::build_topology(pcfg);
     const auto dev_sh   = ple::compute_device_shard_assignment(cfg.text, topo, 0, 4U);
     const auto node_sh  = ple::compute_node_sharing_info(cfg.text, topo, 0);
 
-    // Under ADP=4, AttnTP=2: Device PLE shards across AttnTP (size 2), while Host PLE shares 1x across all 8 ranks on node!
-    CHECK(dev_sh.group_size == 2U);
+    // Under DP=2, TP=4: Device PLE shards across TP (size 4), while Host PLE shares 1x across all 8 ranks on node!
+    CHECK(dev_sh.group_size == 4U);
     CHECK(node_sh.node_ple_ranks == 8U);
     CHECK(node_sh.is_node_ple_loader);
 
@@ -3879,7 +3879,7 @@ TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead 
                         std::invalid_argument);
     }
 
-    // Check explicit fail-fast contracts: missing MTP/DFlash (P1-08) and unsupported PCP/ADP (P0-03/04).
+    // Check explicit fail-fast contracts: missing MTP/DFlash (P1-08) and unsupported PCP (P0-03).
     {
         model::ModelLoadOptions bad{};
         bad.artifact_path          = f.path.string();
@@ -3895,10 +3895,6 @@ TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead 
 
         bad.speculative          = model::SpeculativeKind::None;
         bad.parallel.pcp_size    = 2U;
-        CHECK_THROWS_AS(static_cast<void>(create_qwen4_instance(bad)), std::invalid_argument);
-        bad.parallel.pcp_size    = 1U;
-        bad.parallel.tp_size     = 2U;
-        bad.parallel.adp_size    = 2U;
         CHECK_THROWS_AS(static_cast<void>(create_qwen4_instance(bad)), std::invalid_argument);
     }
 

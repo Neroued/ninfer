@@ -60,7 +60,7 @@ void Qwen35InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
         (config.speculative != model::SpeculativeKind::None && config.draft_tokens > 0U);
     runtime_desc.draft_tokens        = config.draft_tokens;
     runtime_desc.enable_prefix_cache = config.enable_prefix_cache;
-    // P-02: Native multi-GPU Overlap=1 across all single-stage topologies (TP/EP/ADP/DCP/VTP/coupled DPxEP).
+    // P-02: Native multi-GPU Overlap=1 across all single-stage topologies (TP/EP/DCP/VTP/coupled DPxEP).
     runtime_desc.enable_decode_overlap =
         config.enable_decode_overlap && (config.speculative == model::SpeculativeKind::None) &&
         (rid.pp.size == 1U);
@@ -115,7 +115,7 @@ model::ModelWarmupReport Qwen35InstanceState::warmup_once(const model::ModelWarm
     };
 
     const auto& rid                = topo.rank(config.rank);
-    const std::uint32_t warm_seqs  = std::max<std::uint32_t>(1U, rid.adp.size);
+    const std::uint32_t warm_seqs  = 1U;
     const std::size_t state_stride = align_up(ctx_layout.compiled.device_state_bytes, 256U);
     const std::uint32_t blk_toks   = std::max<std::uint32_t>(1U, ctx_layout.compiled.block_tokens);
     // Cover eager prefill warmup lengths (4 / 64 / 256) so device modules initialize outside capture.
@@ -283,7 +283,6 @@ model::ModelWarmupReport Qwen35InstanceState::warmup_once(const model::ModelWarm
         step_executor->warmup_capture_extra_heads = graphs.warmup_extra_heads;
         for (const auto& batch : graphs.batches) {
             if (batch.verify_width > 1U && !warm_spec) continue;
-            step_executor->forced_adp_b_slot = rid.adp.size > 1U ? batch.bucket : 0U;
             auto cmd = make_batched(batch.verify_width, batch.bucket, false);
             if (batch.zero_source) {
                 cmd.mode = model::StepMode::ZeroSource;
@@ -294,7 +293,6 @@ model::ModelWarmupReport Qwen35InstanceState::warmup_once(const model::ModelWarm
             }
             run_step(std::move(cmd));
         }
-        step_executor->forced_adp_b_slot          = 0U;
         step_executor->warmup_capture_extra_heads = false;
         report.decode_graph_ms = ms_since(t0);
     }

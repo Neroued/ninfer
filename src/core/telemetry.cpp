@@ -67,7 +67,6 @@ std::string format_rate_commas(double value, int decimals = 1) {
 std::string format_topology(const BootReport& r) {
     std::string out = "TP=" + std::to_string(r.tp_size) + " PP=" + std::to_string(r.pp_size) +
                       " DP=" + std::to_string(r.dp_size) + " EP=" + std::to_string(r.ep_size);
-    if (r.adp_size > 1U) out += " ADP=" + std::to_string(r.adp_size);
     if (r.cp_size > 1U) out += " CP=" + std::to_string(r.cp_size);
     if (r.etp_size > 1U) out += " ETP=" + std::to_string(r.etp_size);
     if (r.world_size > 1U) out += " (world=" + std::to_string(r.world_size) + ")";
@@ -294,8 +293,6 @@ void write_boot_report_json(json::Writer& w, const BootReport& r) {
     w.val_u64(r.pp_size);
     w.key("dp_size");
     w.val_u64(r.dp_size);
-    w.key("adp_size");
-    w.val_u64(r.adp_size);
     w.key("cp_size");
     w.val_u64(r.cp_size);
     w.key("ep_size");

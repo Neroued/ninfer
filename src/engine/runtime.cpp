@@ -238,9 +238,7 @@ struct EngineRuntime::Impl {
         std::uint64_t peer_instance = 0;
         std::uint64_t peer_epoch    = 0;
         std::uint32_t src_replica   = 0;
-        std::uint32_t src_adp       = 0;
         std::uint32_t dst_replica   = 0;
-        std::uint32_t dst_adp       = 0;
         bool include_draft          = false;
         auto operator<=>(const RemapCacheKey&) const = default;
     };
@@ -809,24 +807,15 @@ struct EngineRuntime::Impl {
                 }
             }
 
-            const std::uint32_t dst_adp_lane =
-                (config.engine.adp_size > 1U)
-                    ? static_cast<std::uint32_t>(alloc0.seq_id % config.engine.adp_size)
-                    : 0U;
-            const std::uint32_t dst_replica_id =
-                ridx;
+            const std::uint32_t dst_replica_id = ridx;
 
             const RemapCacheKey rkey{cmd.peer.instance_id, cmd.peer.incarnation_epoch,
-                                     mf.src_replica_id,    mf.src_adp_lane,
-                                     dst_replica_id,       dst_adp_lane,
-                                     include_draft};
+                                     mf.src_replica_id, dst_replica_id, include_draft};
             auto rit = remap_plan_cache.find(rkey);
             if (rit == remap_plan_cache.end()) {
                 model::PdRemapCompileOptions copts{};
                 copts.src_replica_id = mf.src_replica_id;
-                copts.src_adp_lane   = mf.src_adp_lane;
                 copts.dst_replica_id = dst_replica_id;
-                copts.dst_adp_lane   = dst_adp_lane;
                 copts.include_draft  = include_draft;
                 auto plan            = model::compile_pd_remap(src_inst, dst_inst, copts);
                 rit                  = remap_plan_cache.emplace(rkey, std::move(plan)).first;

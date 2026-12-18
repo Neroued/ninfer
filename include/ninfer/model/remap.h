@@ -121,9 +121,7 @@ struct PdRemapOp {
 
 struct PdRemapCompileOptions {
     std::uint32_t src_replica_id = 0;
-    std::uint32_t src_adp_lane   = 0;
     std::uint32_t dst_replica_id = 0;
-    std::uint32_t dst_adp_lane   = 0;
     bool include_draft           = false;
 };
 
@@ -133,7 +131,7 @@ struct PdRemapPlan {
     std::uint32_t dst_kv_cp_size = 1;
     std::uint32_t cp_period      = 1;
     bool includes_draft          = false;
-    // Participating destination ranks belonging to (dst_replica_id, dst_adp_lane).
+    // Participating destination ranks belonging to dst_replica_id.
     std::vector<RankId> dst_ranks;
     // Indexed by [dst_rank_idx * cp_period + (logical_block % cp_period)].
     std::vector<std::vector<PdRemapOp>> paged_ops;
@@ -173,7 +171,6 @@ struct PdManifestTrackBlocks {
 struct PdContextManifest {
     std::uint32_t prompt_tokens_covered = 0;
     std::uint32_t src_replica_id        = 0;
-    std::uint32_t src_adp_lane          = 0;
     std::uint32_t src_kv_cp_size        = 1;
     bool has_draft_context              = false;
     Hash128 logical_abi_hash{};
@@ -183,7 +180,7 @@ struct PdContextManifest {
     std::vector<std::uint64_t> state_byte_offsets;
 };
 
-// Compiles a validated 1D/2D heterogeneous PD remap plan across arbitrary PP/TP/DP/CP/ADP.
+// Compiles a validated 1D/2D heterogeneous PD remap plan across arbitrary PP/TP/DP/CP.
 [[nodiscard]] PdRemapPlan compile_pd_remap(const PdInstanceLayout& src,
                                            const PdInstanceLayout& dst,
                                            PdRemapCompileOptions opts = {});

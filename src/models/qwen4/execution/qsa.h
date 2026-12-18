@@ -17,7 +17,7 @@ struct QsaCache {
 // Supplying records writes only KV and replay data. Otherwise publish the new tail.
 // History only computes K/V/index K, without selection, attention or output projection.
 void run_qsa(const TextConfig&, const QsaLayerWeights&, const Tensor& input, const TextBatch&,
-             const QsaCache&, ops::QsaRawRecordWriteView records, comm::CollectiveGroup* attn_tp,
+             const QsaCache&, ops::QsaRawRecordWriteView records, comm::CollectiveGroup* tp,
              Tensor output, WorkspaceArena&, const ExecutionView&);
 void run_qsa_history(const TextConfig&, const QsaLayerWeights&, const Tensor& input,
                      const TextBatch&, const QsaCache&, ops::QsaRawRecordWriteView records,

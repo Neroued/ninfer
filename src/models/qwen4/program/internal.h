@@ -47,10 +47,8 @@
 
 namespace ninfer::models::qwen4 {
 
-using common::AdpSlotPlan;
 using common::align_up;
 using common::analyze_envelope_sync;
-using common::compute_adp_slot_plan;
 using common::EnvelopeSyncInfo;
 using common::is_ragged_step;
 using common::kMaxGraphWidth;
@@ -69,7 +67,6 @@ struct BatchedStepBinding {
     bool any_spec_grammar       = false;
     bool split_head_decision    = false;
     bool use_graph              = false;
-    bool is_adp                 = false;
     std::int32_t B_act          = 0;
     std::int32_t B              = 1;
     std::int32_t B_slot         = 1;
@@ -79,7 +76,6 @@ struct BatchedStepBinding {
     std::int32_t collective_slot_tokens = 0;
     comm::MoeRegime moe_regime  = comm::MoeRegime::Decode;
     common::SamplingPathKind spath = common::SamplingPathKind::FastGreedy;
-    AdpSlotPlan adp_plan{};
 
     Qwen4StepView view{};
     Qwen4ContextViews ctx_views{};
@@ -178,7 +174,6 @@ struct Qwen4StepExecutor final : public GpuStepExecutor {
     std::vector<PinnedHostBuffer> slot_ragged_samp_pinned;
     std::vector<CompletionEvent> proposal_ready_events;
     bool warmup_capture_extra_heads = false;
-    std::uint32_t forced_adp_b_slot = 0U;
 
     explicit Qwen4StepExecutor(Qwen4InstanceState& state);
 

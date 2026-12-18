@@ -254,11 +254,11 @@ std::vector<std::pair<std::string, std::string>> NodeLaunchSpec::effective_env()
 }
 
 void parse_parallel_table(const config::ConfigNode& pt, model::ParallelConfig& parallel) {
-    constexpr std::array<std::string_view, 14> kAllowedParallelKeys = {
-        "dp",  "pp",       "pcp",           "tp",
-        "adp", "dcp",      "sp",            "ep",
-        "etp", "vocab_tp", "ranks_per_node", "ranks_per_clique",
-        "stage_layers",    "stage_layer_counts",
+    constexpr std::array<std::string_view, 13> kAllowedParallelKeys = {
+        "dp",       "pp",             "pcp",              "tp",
+        "dcp",      "sp",             "ep",               "etp",
+        "vocab_tp", "ranks_per_node", "ranks_per_clique", "stage_layers",
+        "stage_layer_counts",
     };
     pt.reject_unknown_keys(kAllowedParallelKeys);
 
@@ -266,7 +266,6 @@ void parse_parallel_table(const config::ConfigNode& pt, model::ParallelConfig& p
     parallel.pp_size          = pt.u32_or("pp", parallel.pp_size);
     parallel.pcp_size         = pt.u32_or("pcp", parallel.pcp_size);
     parallel.tp_size          = pt.u32_or("tp", parallel.tp_size);
-    parallel.adp_size         = pt.u32_or("adp", parallel.adp_size);
     parallel.dcp_size         = pt.u32_or("dcp", parallel.dcp_size);
     parallel.sp_size          = pt.u32_or("sp", parallel.sp_size);
     parallel.ep_size          = pt.u32_or("ep", parallel.ep_size);

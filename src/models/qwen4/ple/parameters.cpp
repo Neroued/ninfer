@@ -327,15 +327,10 @@ PleDeviceShardAssignment compute_device_shard_assignment(const TextConfig& text_
     out.owns_ple_layer = true;
 
     const auto& self = topo.rank(rank);
-    // Under ADP > 1, each ADP lane runs an independent batch -> shard Device PLE across attn_tp only.
-    // Under ADP == 1, all ranks in the same (dp, pp) stage see identical tokens at ple_layer ->
+    // All ranks in the same (dp, pp) stage see identical tokens at ple_layer ->
     // shard Device PLE across the entire stage (tp * pcp) to minimize per-GPU HBM footprint!
     for (const auto& peer : topo.ranks) {
         if (peer.dp.rank != self.dp.rank || peer.pp.rank != self.pp.rank) { continue; }
-        if (topo.config.adp_size > 1U &&
-            (peer.pcp.rank != self.pcp.rank || peer.adp.rank != self.adp.rank)) {
-            continue;
-        }
         if (peer.rank == self.rank) {
             out.group_rank = static_cast<std::uint32_t>(out.group_members.size());
         }

@@ -190,10 +190,10 @@ void register_full_attn_block(const artifact::Reader& reader, const TextConfig& 
     const std::uint64_t HqD = tc.attn_q_width();
     const std::uint64_t HkD = tc.attn_kv_width();
     const std::uint64_t D   = tc.head_dim;
-    const std::uint32_t attn_tp = topo.config.resolved_attn_tp();
-    const std::uint32_t dcp_sz  = topo.config.dcp_size;
-    const model::ParallelAxis attn_axis = model::ParallelAxis::AttnTp;
-    const bool shard_attn       = (attn_tp > 1U);
+    const std::uint32_t tp_sz          = topo.config.tp_size;
+    const std::uint32_t dcp_sz         = topo.config.dcp_size;
+    const model::ParallelAxis attn_axis = model::ParallelAxis::Tp;
+    const bool shard_attn              = (tp_sz > 1U);
 
     const std::string q_s = prefix + "attention/query";
     const std::string k_s = prefix + "attention/key";
@@ -201,9 +201,9 @@ void register_full_attn_block(const artifact::Reader& reader, const TextConfig& 
     const std::string v_s = prefix + "attention/value";
     layout.attn_single_parent = same_physical_object(reader, q_s, g_s);
 
-    // Split 4 projections individually when GQA heads replicate across attn_tp OR when DCP > 1
-    // replicates KV heads across the dcp subgroup while sharding Q/G/O across full attn_tp!
-    const std::uint32_t kv_head_tp = attn_tp / dcp_sz;
+    // Split 4 projections individually when GQA heads replicate across TP OR when DCP > 1
+    // replicates KV heads across the dcp subgroup while sharding Q/G/O across full TP!
+    const std::uint32_t kv_head_tp = tp_sz / dcp_sz;
     const bool kv_needs_rep        = shard_attn && (tc.num_key_value_heads < kv_head_tp);
     const bool split_4             = kv_needs_rep || (dcp_sz > 1U);
 
@@ -230,7 +230,7 @@ void register_full_attn_block(const artifact::Reader& reader, const TextConfig& 
                                                       const model::ExecutionTopology& tp,
                                                       model::RankId rid) {
                 const auto& c   = tp.rank(rid);
-                const auto lane = c.attn_tp.rank / dcp_sz;
+                const auto lane = c.tp.rank / dcp_sz;
                 const auto l_hk = (hkv >= kv_head_tp) ? (HkD / kv_head_tp) : (HkD / hkv);
                 const auto grp  = (hkv >= kv_head_tp) ? lane : (lane * hkv / kv_head_tp);
                 model::RankWeightAssignment a{};
@@ -286,11 +286,11 @@ Qwen35ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwe
     const std::uint64_t H = tc.hidden_size;
     const std::uint64_t V = tc.vocab_size;
 
-    const std::uint32_t attn_tp = topo.config.resolved_attn_tp();
-    const bool shard_attn       = (attn_tp > 1U);
-    const bool shard_gdn_pcp    = (!shard_attn && topo.config.pcp_size > 1U);
-    const bool shard_gdn        = shard_attn || shard_gdn_pcp;
-    const auto gdn_axis         = shard_attn ? model::ParallelAxis::AttnTp : model::ParallelAxis::Pcp;
+    const std::uint32_t tp_sz = topo.config.tp_size;
+    const bool shard_attn     = (tp_sz > 1U);
+    const bool shard_gdn_pcp  = (!shard_attn && topo.config.pcp_size > 1U);
+    const bool shard_gdn      = shard_attn || shard_gdn_pcp;
+    const auto gdn_axis       = shard_attn ? model::ParallelAxis::Tp : model::ParallelAxis::Pcp;
     const bool shard_vtp        = (topo.config.resolved_vocab_tp() > 1U);
     const auto vtp_axis         = model::ParallelAxis::VocabTp;
 
@@ -388,7 +388,7 @@ Qwen35ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwe
                                : stage_replicated(model::StageRole::Layer, l));
 
             // gdn/convolution has physical shape [4, C_conv] (last axis = C_conv = Q|K|V channels).
-            // Under attn_tp > 1 or pcp > 1, we shard Q, K, V blocks identically along axis 1!
+            // Under tp > 1 or pcp > 1, we shard Q, K, V blocks identically along axis 1!
             if (shard_gdn) {
                 model::ShardingRule conv_rule{};
                 conv_rule.kind       = model::ShardingKind::StageOwned;
@@ -400,7 +400,7 @@ Qwen35ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwe
                                                                 const model::ExecutionTopology& tp,
                                                                 model::RankId rid) {
                     const auto& c   = tp.rank(rid);
-                    const auto crd  = shard_attn ? c.attn_tp : c.pcp;
+                    const auto crd  = shard_attn ? c.tp : c.pcp;
                     const auto tpsz = crd.size;
                     const auto tpr  = crd.rank;
                     const auto l_kq = Kq / tpsz;

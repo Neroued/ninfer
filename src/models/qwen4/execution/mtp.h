@@ -22,9 +22,7 @@ inline constexpr std::size_t mtp_tail_rope_bytes = 3 * sizeof(std::int32_t);
 inline constexpr std::size_t mtp_tail_stride     = mtp_tail_key_bytes + mtp_tail_rope_bytes;
 
 struct MtpCommBindings {
-    comm::CollectiveGroup* attn_tp       = nullptr;
     comm::CollectiveGroup* tp            = nullptr;
-    comm::CollectiveGroup* adp           = nullptr;
     comm::CollectiveGroup* vocab_tp      = nullptr;
     comm::CollectiveGroup* ep            = nullptr;
     comm::CollectiveGroup* etp           = nullptr;

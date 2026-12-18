@@ -45,7 +45,7 @@ std::string from_bytes(std::span<const std::byte> b) {
 
 } // namespace
 
-TEST_CASE("DeploymentConfig TOML parsing, 9-axis topology build, and digest sensitivity") {
+TEST_CASE("DeploymentConfig TOML parsing, 8-axis topology build, and digest sensitivity") {
     const std::string toml = R"(
 master_host = "192.168.100.50"
 bootstrap_port = 29500
@@ -57,7 +57,6 @@ dp = 1
 pp = 1
 pcp = 1
 tp = 2
-adp = 1
 dcp = 2
 sp = 1
 ep = 2
@@ -913,8 +912,8 @@ TEST_CASE("WorkerRuntimeSpec and worker CLI preserve draft and ngram policies") 
     std::uint32_t version = 0;
     REQUIRE(bytes.size() >= 2 * sizeof(version));
     std::memcpy(&version, bytes.data() + sizeof(version), sizeof(version));
-    REQUIRE(version == 9U);
-    version = 8U;
+    REQUIRE(version == 10U);
+    version = 9U;
     std::memcpy(bytes.data() + sizeof(version), &version, sizeof(version));
     CHECK_THROWS_AS((void)decode_worker_runtime_spec(bytes), std::runtime_error);
 

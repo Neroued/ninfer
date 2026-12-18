@@ -429,6 +429,11 @@ void launch_kda_replay_record(const KdaKernelArgs& args, void* key_record, float
             launch.template operator()<8, 4, float>();
         } else if (args.width <= 4 && args.state_dtype == DType::BF16 && total_heads >= 2048) {
             launch.template operator()<8, 4, __nv_bfloat16>();
+        } else if (args.width <= 4 && args.state_dtype == DType::BF16 &&
+                   args.value_heads <= 32 && total_heads >= 512) {
+            // Pair stripes to reuse token columns while leaving two tile planes
+            // for the smaller 32-head grids.
+            launch.template operator()<8, 2, __nv_bfloat16>();
         } else if (args.width <= 4 && args.state_dtype == DType::FP32 && args.batch > 1 &&
                    total_heads >= 64) {
             launch.template operator()<4, 2, float>();

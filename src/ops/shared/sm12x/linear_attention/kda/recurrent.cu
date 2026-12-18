@@ -35,7 +35,8 @@ __global__ __launch_bounds__(Warps * 32, 3) void kda_recurrent_kernel(
     }
 
     constexpr bool Streaming = Load != StateLoadPolicy::Cached;
-    static_assert(Lanes == 16 || (Lanes == 32 && Mode == KdaRecMode::Decode));
+    static_assert(Lanes == 16 || (Lanes == 32 && (Mode == KdaRecMode::Decode ||
+                                                   Mode == KdaRecMode::RaggedShort)));
     constexpr int kBlockDv = Warps * (32 / Lanes) * RowsPerSub;
     constexpr int kCols    = 128 / Lanes;
 
@@ -134,12 +135,16 @@ __global__ __launch_bounds__(Warps * 32, 3) void kda_recurrent_kernel(
             // Empty compact segments still publish the unchanged history on CoW.
             if (valid_tokens <= 0) {
                 if (valid_src && args.state_in == args.state_out && soff == doff) { return; }
-                float st[8]{};
+                float st[kCols]{};
                 for (int r = 0; r < RowsPerSub; ++r) {
-                    if (valid_src) {
-                        load_state_8_pol<Load>(st, src_ptr + (dv_row + r) * 128 + col);
+                    const auto idx = (dv_row + r) * 128 + col;
+                    if constexpr (kCols == 4) {
+                        if (valid_src) { load_state_4<Load>(st, src_ptr + idx); }
+                        store_state_4<Streaming>(dst_ptr + idx, st);
+                    } else {
+                        if (valid_src) { load_state_8_pol<Load>(st, src_ptr + idx); }
+                        store_state_8<Streaming>(dst_ptr + idx, st);
                     }
-                    store_state_8<Streaming>(dst_ptr + (dv_row + r) * 128 + col, st);
                 }
                 return;
             }
@@ -322,7 +327,7 @@ void dispatch_kda_recurrent(const KdaKernelArgs& args, int max_items,
 
     // Once cached FP32 state exposes enough independent rows, assign
     // a whole warp to each row to issue one vector transaction per lane.
-    if constexpr (Mode == KdaRecMode::Decode) {
+    if constexpr (Mode == KdaRecMode::Decode || Mode == KdaRecMode::RaggedShort) {
         if (sm <= 64 && args.state_dtype == DType::FP32 && args.normalize_qk &&
             state_bytes > policy.hw.l2_bytes) {
             // Keep all stripes of a head adjacent while each warp issues
@@ -330,6 +335,8 @@ void dispatch_kda_recurrent(const KdaKernelArgs& args, int max_items,
             submit.template operator()<2, true, StateLoadPolicy::Cached, float, 32, true>();
             return;
         }
+    }
+    if constexpr (Mode == KdaRecMode::Decode) {
         // Eight CTAs per head give four per SM even at half as many heads as SMs.
         if (sm <= 64 && !streaming && total_heads * 2 >= sm && args.state_dtype == DType::FP32) {
             if (args.normalize_qk) {

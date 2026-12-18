@@ -196,10 +196,10 @@ void eval_shared_expert_body(const __nv_bfloat16* x_bf16, std::int32_t tokens,
             return;
         }
         const int sh_fp8_lim = is_row ? 4 : pol.fp8_small_t_limit;
-        if (tokens > 8 && common::moe_requires_a16(spec.ffn) &&
+        if (tokens > (pol.compact_sm_schedule ? 2 : 8) && common::moe_requires_a16(spec.ffn) &&
             spec.ffn.gate_up_layout == QuantLayout::BlockScaleM128K128 &&
-            spec.ffn.down_layout == QuantLayout::BlockScaleM128K128 &&
-            H % 128 == 0 && I % 128 == 0 &&
+            spec.ffn.down_layout == QuantLayout::BlockScaleM128K128 && H % 128 == 0 &&
+            I % 128 == 0 &&
             (spec.ffn.activation.kind == MoeActivationKind::ClampedSwiGlu ||
              spec.ffn.activation.kind == MoeActivationKind::SwiGlu)) {
             auto* mid = reinterpret_cast<__nv_bfloat16*>(ws.alloc_bytes(T * I * sizeof(std::uint16_t)).data);
@@ -231,6 +231,16 @@ void eval_shared_expert_body(const __nv_bfloat16* x_bf16, std::int32_t tokens,
         const auto& pol     = sm12x::moe::target_moe_policy();
         const std::size_t T = static_cast<std::size_t>(tokens);
         const std::size_t I = static_cast<std::size_t>(spec.ffn.intermediate);
+        if (tokens > 2 && tokens <= 16 && pol.compact_sm_schedule &&
+            spec.ffn.gate_up_qtype == QType::Q8_G32_FP16 &&
+            spec.ffn.down_qtype == QType::Q8_G32_FP16 &&
+            spec.ffn.activation.kind == MoeActivationKind::ClampedSwiGlu &&
+            spec.ffn.hidden % 512 == 0 && I % 512 == 0 && !validity.active_limit &&
+            !validity.valid_columns) {
+            sm12x::moe::launch_shared_tma(x_bf16, tokens, spec.ffn, term.weights, validity,
+                                          shared_out, ws, device_id, stream, {});
+            return;
+        }
         if (tokens <= pol.int_small_t_limit) {
             auto* mid_fp32 = reinterpret_cast<float*>(ws.alloc_bytes(T * I * sizeof(float)).data);
             sm12x::moe::launch_int_shared_expert(x_bf16, tokens, spec.ffn, term.weights, validity,

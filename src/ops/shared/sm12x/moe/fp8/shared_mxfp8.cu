@@ -5,6 +5,7 @@
 #include "shared/sm12x/linear/epilogue/swiglu_epilogue.cuh"
 #include "shared/sm12x/linear/fp8_common/native_a16_sliced_k.cuh"
 #include "shared/sm12x/linear/mxfp8/mxfp8_a8_tma.cuh"
+#include "shared/sm12x/linear/q8/q8_a16_sliced_k_mma.cuh"
 #include "shared/sm12x/linear/q8/q8_a16_tma.cuh"
 #include "common/target_hardware.h"
 
@@ -333,6 +334,27 @@ void shared_q8(const __nv_bfloat16* x, int tokens, const MoeFfnSpec& spec,
         return Q8LinearOperands{
             a, codes(m), static_cast<const std::uint8_t*>(m.scales), rows, k, tokens, k};
     };
+    if (tokens <= 16) {
+        // One weight panel serves the whole batch. Split K across warps
+        // to keep enough work in flight even with a single token tile.
+        using S = Q8A16SlicedKMmaSchedule<16, 8, 2, 1, Q8ScaleAccess::Shared, Cache::ca, Cache::cg,
+                                          Q8ActivationStage::PaddedZero>;
+        auto project_short = [&](Q8LinearOperands p, ContiguousBf16Output dst, auto act,
+                                 auto rows) {
+            constexpr auto kernel = q8_a16_sliced_k_mma_kernel<S, true, ContiguousBf16Output,
+                                                               decltype(act), decltype(rows)>;
+            const int bytes       = common::prepare_shared<S::kSharedBytes, kernel>(dev);
+            kernel<<<dst.ld / rows.kOutputRowsPerCta, S::kThreads, bytes, stream>>>(p, dst, act,
+                                                                                    rows, 0);
+            CUDA_CHECK(cudaGetLastError());
+        };
+        const SwiGluSlicedKFragmentEpilogue<SwiGluGeneralProduct> act{
+            {nullptr, i, spec.activation.clamp_limit}};
+        project_short(operands(x, w.gate_up, 2 * i, h), {mid, i}, act, SwiGluSlicedK8Rows{i});
+        project_short(operands(mid, w.down, h, i), {out, h}, IdentityEpilogue{},
+                      Q8SlicedKIdentityRows{});
+        return;
+    }
     const auto gate = [&]<class G>() {
         const SwiGluRowMajorMmaEpilogue<SwiGluGeneralProduct> act{
             {nullptr, i, spec.activation.clamp_limit}};

@@ -55,12 +55,17 @@ __device__ std::uint16_t* tail_words(const Tail& t, int kind, int b, unsigned la
                                             t.stride[kind] * layer);
 }
 
+// Resolve page metadata independently of the projected features. The table
+// carries 256-byte units so the offset can stay compact until publication.
+__device__ unsigned record(const Track& t, int row, int token) {
+    return t.pages[std::int64_t(row) * t.stride + (token >> t.page_shift)];
+}
+
 // One warp owns one scale group, four adjacent features per lane.
-__device__ void publish(const Track& t, int row, int position, int pool, int groups, int group,
-                        float (&x)[4]) {
-    const int page    = (position * pool) >> t.page_shift;
+__device__ void publish(const Track& t, unsigned page, int position, int pool, int groups,
+                        int group, float (&x)[4]) {
     const int slot    = position & (((1 << t.page_shift) / pool) - 1);
-    const auto offset = std::uint64_t(t.pages[std::int64_t(row) * t.stride + page]) << 8;
+    const auto offset = std::uint64_t(page) << 8;
     const int g = slot * groups + group, lane = threadIdx.x & 31;
     const int d = g * 128 + lane * 4;
     if (t.scales) {
@@ -98,6 +103,8 @@ __device__ void rms(const Prepare& a, int m, int b, bool live) {
     }
     // Static gain loads can overlap the producer. Each 128-wide group is
     // owned by one warp so its FP8 scale needs no cross-warp communication.
+    const int position  = Q ? 0 : a.b.positions[m];
+    const unsigned page = Q ? 0 : record(a.latent, a.b.rows[b], position);
     float gain[Packs][4];
 #pragma unroll
     for (int i = 0; i < Packs; ++i) (Q ? a.qn : a.cn).load(tid * 4 + 512 * i, gain[i]);
@@ -130,7 +137,7 @@ __device__ void rms(const Prepare& a, int m, int b, bool live) {
                               make_uint2(common::pack_bf16x2(x[i][0], x[i][1]),
                                          common::pack_bf16x2(x[i][2], x[i][3])));
         else
-            publish(a.latent, a.b.rows[b], a.b.positions[m], 1, 4, tid / 32, x[i]);
+            publish(a.latent, page, position, 1, 4, tid / 32, x[i]);
     }
 }
 
@@ -164,11 +171,11 @@ struct alignas(8) Raw {
 // Warp r owns one token in this pool. Normalization rounds once, before
 // publication to either the pool, the verifier records or the next tail.
 template <int Pool>
-__device__ void raw(const Prepare& a, Raw& s, int b, int first, int frontier, int end, int start) {
+__device__ void raw(const Prepare& a, Raw* s, int b, int first, int frontier, int end, int start) {
     const int r = threadIdx.x / 32, lane = threadIdx.x & 31;
     if (r >= Pool) return;
     const int p    = start + r;
-    const bool old = p < frontier && a.before.offsets && a.before.offsets[b] >= 0;
+    const bool old = p < frontier && (s || !a.keys) && a.before.offsets && a.before.offsets[b] >= 0;
     const int m    = first + p - frontier;
     const int d    = lane * 4;
     Four keys{}, gates{};
@@ -207,8 +214,20 @@ __device__ void raw(const Prepare& a, Raw& s, int b, int first, int frontier, in
             gates.v[j] = __ushort_as_bfloat16(tail_words(a.before, 1, b)[r * 128 + d + j]);
         }
     }
-    common::store_vec(s.k[r] + d, keys);
-    common::store_vec(s.g[r] + d, gates);
+    if (s) {
+        common::store_vec(s->k[r] + d, keys);
+        common::store_vec(s->g[r] + d, gates);
+    } else if (!a.keys && r < 3) {
+        // With no completed pool every warp keeps its own column, including
+        // a surviving old column on an in-place update.
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            tail_words(a.after, 0, b)[r * 128 + d + j] =
+                p < end ? __bfloat16_as_ushort(keys.v[j]) : 0;
+            tail_words(a.after, 1, b)[r * 128 + d + j] =
+                p < end ? __bfloat16_as_ushort(gates.v[j]) : 0;
+        }
+    }
 }
 
 template <int Pool, bool Dependent>
@@ -221,11 +240,19 @@ __device__ void pool_job(const Prepare& a, int m, int b, int first, int count) {
     // of the final partial pool too, so exact aliasing needs no grid barrier.
     if (!full && !a.keys && m != first) return;
     __shared__ Raw s;
-    if constexpr (Dependent) pdl::wait_for_dependencies();
-    raw<Pool>(a, s, b, first, f, end, start);
-    __syncthreads();
     const int tid = threadIdx.x;
+    unsigned page = 0;
+    Four ape[Pool];
     if (full && tid < 32) {
+        page = record(a.index, a.b.rows[b], start);
+#pragma unroll
+        for (int r = 0; r < Pool; ++r) ape[r] = common::load_vec<Four>(a.ape + r * 128 + tid * 4);
+    }
+    if constexpr (Dependent) pdl::wait_for_dependencies();
+    raw<Pool>(a, full ? &s : nullptr, b, first, f, end, start);
+    if (!full) return;
+    __syncthreads();
+    if (tid < 32) {
         float x[4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -233,7 +260,7 @@ __device__ void pool_job(const Prepare& a, int m, int b, int first, int count) {
             float logits[Pool], mx = -CUDART_INF_F;
 #pragma unroll
             for (int r = 0; r < Pool; ++r) {
-                logits[r] = __bfloat162float(s.g[r][d]) + __bfloat162float(a.ape[r * 128 + d]);
+                logits[r] = __bfloat162float(s.g[r][d]) + __bfloat162float(ape[r].v[i]);
                 mx        = fmaxf(mx, logits[r]);
             }
             float den = 0, num = 0;
@@ -246,22 +273,12 @@ __device__ void pool_job(const Prepare& a, int m, int b, int first, int count) {
             x[i] = num / den;
         }
         if (a.rotate) rotate128(x, tid);
-        publish(a.index, a.b.rows[b], start / Pool, Pool, 1, 0, x);
+        publish(a.index, page, start / Pool, Pool, 1, 0, x);
     }
     if constexpr (Pool == 4) {
         if (!a.keys && m == first) {
-            if (full && end % 4) {
-                __syncthreads();
-                raw<4>(a, s, b, first, f, end, end - end % 4);
-                __syncthreads();
-            }
-#pragma unroll
-            for (int r = 0; r < 3; ++r) {
-                tail_words(a.after, 0, b)[r * 128 + tid] =
-                    r < end % 4 ? __bfloat16_as_ushort(s.k[r][tid]) : 0;
-                tail_words(a.after, 1, b)[r * 128 + tid] =
-                    r < end % 4 ? __bfloat16_as_ushort(s.g[r][tid]) : 0;
-            }
+            // All old words were consumed before the shared-memory barrier.
+            raw<4>(a, nullptr, b, first, f, end, end - end % 4);
         }
     }
 }

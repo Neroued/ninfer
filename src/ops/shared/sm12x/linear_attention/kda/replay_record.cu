@@ -18,12 +18,13 @@ namespace {
 
 // Produce each normalized key, query and gate once per CTA. A warp owns a
 // token during preparation and a stripe of value rows during recurrence.
-template <int Rows, class StateT>
+template <int Rows, int AdjacentTiles, class StateT>
 __global__ __launch_bounds__(128, 2) void kda_record_four_kernel(
     const __grid_constant__ KdaKernelArgs a, __nv_bfloat16* keys, float* deltas, float* alphas,
     common::FastDivisorU31 group, int batch_begin) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int head = blockIdx.x, tile = blockIdx.z;
+    const int head = blockIdx.x / AdjacentTiles;
+    const int tile = blockIdx.z * AdjacentTiles + blockIdx.x % AdjacentTiles;
     const int b      = batch_begin + blockIdx.y;
     const int qh     = group.divide(head);
     const int dk     = lane * 4;
@@ -398,10 +399,12 @@ void launch_kda_replay_record(const KdaKernelArgs& args, void* key_record, float
     if (policy.hw.sm_count <= 64 && args.normalize_qk && args.width >= 2 &&
         (args.width <= 4 || args.value_heads <= 32 || (args.width <= 8 && total_heads <= 256))) {
         const auto div = common::FastDivisorU31::make(static_cast<std::uint32_t>(group));
-        auto launch    = [&]<int Rows, class StateT>() {
+        auto launch    = [&]<int Rows, int AdjacentTiles, class StateT>() {
+            static_assert(32 % (Rows * AdjacentTiles) == 0);
             for (int b0 = 0; b0 < args.batch; b0 += 65535) {
-                const dim3 grid(args.value_heads, std::min(65535, args.batch - b0), 32 / Rows);
-                kda_record_four_kernel<Rows, StateT>
+                const dim3 grid(args.value_heads * AdjacentTiles, std::min(65535, args.batch - b0),
+                                32 / (Rows * AdjacentTiles));
+                kda_record_four_kernel<Rows, AdjacentTiles, StateT>
                     <<<grid, 128, 0, stream>>>(args, static_cast<__nv_bfloat16*>(key_record),
                                                   delta_record, alpha_record, div, b0);
                 CUDA_CHECK(cudaGetLastError());
@@ -409,12 +412,22 @@ void launch_kda_replay_record(const KdaKernelArgs& args, void* key_record, float
         };
         auto dispatch = [&]<int Rows>() {
             if (args.state_dtype == DType::BF16) {
-                launch.template operator()<Rows, __nv_bfloat16>();
+                launch.template operator()<Rows, 1, __nv_bfloat16>();
             } else {
-                launch.template operator()<Rows, float>();
+                launch.template operator()<Rows, 1, float>();
             }
         };
-        if (args.value_heads <= 32 && args.batch > 1 && args.width <= 4) {
+        // Group the four stripes of each head when a broad sweep would evict
+        // its Q/K, gate and value columns before the next stripe uses them.
+        // Smaller FP32 grids trade some reuse for independent state reads.
+        if (args.width <= 4 && args.state_dtype == DType::FP32 && total_heads >= 512) {
+            launch.template operator()<8, 4, float>();
+        } else if (args.width <= 4 && args.state_dtype == DType::BF16 && total_heads >= 4096) {
+            launch.template operator()<8, 4, __nv_bfloat16>();
+        } else if (args.width <= 4 && args.state_dtype == DType::FP32 && args.batch > 1 &&
+                   total_heads >= 64) {
+            launch.template operator()<4, 2, float>();
+        } else if (args.value_heads <= 32 && args.batch > 1 && args.width <= 4) {
             dispatch.template operator()<2>();
         } else if (args.value_heads <= 32 &&
                    (args.width >= 12 || (args.batch == 1 && args.width > 4))) {

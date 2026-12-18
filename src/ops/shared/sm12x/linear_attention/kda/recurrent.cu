@@ -25,7 +25,7 @@ enum class KdaRecMode : int {
 };
 
 template <int Warps, int RowsPerSub, bool Normalize, StateLoadPolicy Load, KdaRecMode Mode,
-          class StateT, int Lanes = 16>
+          class StateT, int Lanes = 16, bool Adjacent = false>
 __global__ __launch_bounds__(Warps * 32, 3) void kda_recurrent_kernel(
     const __grid_constant__ KdaKernelArgs args, common::FastDivisorU31 group_div, int batch_begin,
     const std::int32_t* __restrict__ cu_seqlens, const common::RaggedChunkHeader* ragged_header,
@@ -47,12 +47,10 @@ __global__ __launch_bounds__(Warps * 32, 3) void kda_recurrent_kernel(
     const int col   = slane * kCols;
 
     // Stream contiguous state tiles of each head together to reuse token inputs.
-    constexpr bool kAdjacent =
-        (Mode == KdaRecMode::Decode || Mode == KdaRecMode::RaggedShort) && Streaming;
     constexpr int kTiles     = 128 / kBlockDv;
-    const int head         = static_cast<int>(blockIdx.x) / (kAdjacent ? kTiles : 1);
+    const int head         = static_cast<int>(blockIdx.x) / (Adjacent ? kTiles : 1);
     const int item_idx     = batch_begin + static_cast<int>(blockIdx.y);
-    const int tile         = kAdjacent ? static_cast<int>(blockIdx.x) % kTiles
+    const int tile         = Adjacent ? static_cast<int>(blockIdx.x) % kTiles
                                        : static_cast<int>(blockIdx.z);
     const int qh           = static_cast<int>(group_div.divide(static_cast<std::uint32_t>(head)));
     const int warp_dv_base   = tile * kBlockDv + warp * ((32 / Lanes) * RowsPerSub);
@@ -290,7 +288,7 @@ void dispatch_kda_recurrent(const KdaKernelArgs& args, int max_items,
     const auto group_div = common::FastDivisorU31::make(static_cast<std::uint32_t>(group));
 
     const auto submit = [&]<int RowsPerSub, bool Norm, StateLoadPolicy Load, class StateT,
-                            int Lanes = 16>() {
+                            int Lanes = 16, bool GroupTiles = false>() {
         constexpr bool Stream  = Load != StateLoadPolicy::Cached;
         constexpr int kWarps   = 4;
         constexpr int kBlockDv = kWarps * (32 / Lanes) * RowsPerSub;
@@ -298,23 +296,23 @@ void dispatch_kda_recurrent(const KdaKernelArgs& args, int max_items,
         for (int b0 = 0; b0 < max_items; b0 += 65535) {
             const int nb = std::min(65535, max_items - b0);
             constexpr bool kAdjacent =
-                (Mode == KdaRecMode::Decode || Mode == KdaRecMode::RaggedShort) && Stream;
+                GroupTiles || ((Mode == KdaRecMode::Decode || Mode == KdaRecMode::RaggedShort) && Stream);
             const dim3 grid(static_cast<unsigned>(args.value_heads) * (kAdjacent ? kTiles : 1),
                             static_cast<unsigned>(nb), kAdjacent ? 1 : kTiles);
             if constexpr (Mode == KdaRecMode::RaggedShort) {
                 if (header != nullptr) {
                     CUDA_CHECK(pdl::launch_dependent(
                         {grid, dim3(kWarps * 32), 0, stream},
-                        kda_recurrent_kernel<kWarps, RowsPerSub, Norm, Load, Mode, StateT, Lanes>,
+                        kda_recurrent_kernel<kWarps, RowsPerSub, Norm, Load, Mode, StateT, Lanes, kAdjacent>,
                         args, group_div, b0, cu_seqlens, header, short_segments));
                 } else {
-                    kda_recurrent_kernel<kWarps, RowsPerSub, Norm, Load, Mode, StateT, Lanes>
+                    kda_recurrent_kernel<kWarps, RowsPerSub, Norm, Load, Mode, StateT, Lanes, kAdjacent>
                         <<<grid, kWarps * 32, 0, stream>>>(args, group_div, b0, cu_seqlens, nullptr,
                                                            nullptr);
                     CUDA_CHECK(cudaGetLastError());
                 }
             } else {
-                kda_recurrent_kernel<kWarps, RowsPerSub, Norm, Load, Mode, StateT, Lanes>
+                kda_recurrent_kernel<kWarps, RowsPerSub, Norm, Load, Mode, StateT, Lanes, kAdjacent>
                     <<<grid, kWarps * 32, 0, stream>>>(args, group_div, b0, cu_seqlens, header,
                                                        short_segments);
                 CUDA_CHECK(cudaGetLastError());
@@ -325,6 +323,13 @@ void dispatch_kda_recurrent(const KdaKernelArgs& args, int max_items,
     // Once cached FP32 state exposes enough independent rows, assign
     // a whole warp to each row to issue one vector transaction per lane.
     if constexpr (Mode == KdaRecMode::Decode) {
+        if (sm <= 64 && args.state_dtype == DType::FP32 && args.normalize_qk &&
+            state_bytes > policy.hw.l2_bytes) {
+            // Keep all eight stripes of a head adjacent while the warp issues
+            // full-width vector loads and ordinary write-back stores.
+            submit.template operator()<4, true, StateLoadPolicy::Cached, float, 32, true>();
+            return;
+        }
         if (sm <= 64 && !streaming && total_heads >= sm && args.state_dtype == DType::FP32) {
             if (args.normalize_qk) {
                 submit.template operator()<4, true, StateLoadPolicy::Cached, float, 32>();

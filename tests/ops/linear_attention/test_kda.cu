@@ -363,6 +363,7 @@ TEST_CASE("KDA ReplaySSM: multi-layer record + device/host fold, conv tail3, com
         {DType::BF16, 20, 128, true, false},
         {DType::FP32, 20, 128, true, false},
         {DType::FP32, 4, 256, true, false, 32, 1},
+        {DType::FP32, 4, 256, true, true, 128, 1},
         {DType::BF16, 8, 256, true, true, 32, 2},
         // Check complete eight- and sixteen-column folds against the FP64 recurrence.
         {DType::FP32, 9, 256, true, false, 64, 2},

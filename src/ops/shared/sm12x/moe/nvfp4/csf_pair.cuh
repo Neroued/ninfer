@@ -99,27 +99,64 @@ __device__ void restore(unsigned* scales, const Csf32ScaleView& src, int row0, i
     const unsigned rows[2] = {unsigned(row0), unsigned(row0 + (Gate ? intermediate : 32))};
     const int quads        = groups / 4;
     __shared__ unsigned bounds[64][4];
-    __shared__ unsigned page_starts[64][2];
+    // Each 32-row half spans at most two exception pages. Stage sparse
+    // pages once for all eight warps. Densely patched pages use the
+    // original records, with no dependency on the cache capacity.
+    constexpr int capacity = 256, slots = 4, vectors = capacity / 8 + 1;
+    __shared__ unsigned starts[slots], ends[slots];
+    __shared__ __align__(16) std::uint16_t exceptions[slots][vectors * 8];
+    __shared__ __align__(16) std::uint8_t bases[2][32];
+    if (tid < 4) {
+        const auto row = tid < 2 ? rows[0] : rows[1];
+        const auto off = (tid & 1) * 16;
+        common::cp_async<16>(bases[tid / 2] + off, src.bases + src.row_begin + row + off);
+    }
     auto* packed = reinterpret_cast<std::uint8_t*>(scales);
     for (int i = tid; i < quads * 8; i += 256) {
-        const auto loc = common::csf32_dev::locate_block(src, rows[(i / 4) % 2],
+        const auto loc = common::csf32_dev::locate_block(src, (i & 4) ? rows[1] : rows[0],
                                                          (i / 8) * 4 + ((i / 2) & 1) * 2);
         common::cp_async<16>(packed + i * 16, src.nibbles + loc.nibbles + (i & 1) * 16);
     }
     common::cp_commit();
-    const unsigned base = src.bases[src.row_begin + rows[warp % 2] + lane];
+
     if (int(tid) < quads * 4) {
-        const auto loc =
-            common::csf32_dev::locate_block(src, rows[(tid / 2) % 2], tid / 4 * 4 + (tid & 1) * 2);
+        const auto loc = common::csf32_dev::locate_block(src, (tid & 2) ? rows[1] : rows[0],
+                                                         tid / 4 * 4 + (tid & 1) * 2);
         bounds[tid / 4][tid % 4] =
             unsigned(src.offsets[loc.offset]) | (unsigned(src.offsets[loc.offset + 1]) << 16);
-        if (!(tid & 1)) page_starts[tid / 4][tid / 2 % 2] = src.page_bases[loc.page] / 2;
     }
+    if (tid < slots) {
+        const auto row  = tid < 2 ? rows[0] : rows[1];
+        const auto skew = ((src.row_begin + row) / 128 * quads) & 31;
+        const int first = (tid & 1) ? 32 - int(skew) : 0;
+        ends[tid]       = 0;
+        if (first < quads) {
+            const int last = min(quads - 1, int(32 * (1 + (tid & 1)) - skew - 1));
+            const auto loc = common::csf32_dev::locate_block(src, row, last * 4 + 2);
+            starts[tid]    = src.page_bases[loc.page] / 2;
+            ends[tid]      = src.offsets[loc.offset + 1];
+        }
+    }
+    __syncthreads();
+    if (tid < slots * vectors) {
+        const int slot     = tid / vectors;
+        const unsigned off = (tid % vectors) * 8;
+        const auto count   = ends[slot];
+        if (count && count <= capacity && off < count + (starts[slot] & 7)) {
+            const auto pos   = (starts[slot] & ~7U) + off;
+            const auto bytes = min(std::uint64_t(16), (src.exception_count - pos) * 2);
+            common::cp_async_zfill<16>(exceptions[slot] + off, src.exceptions + pos, int(bytes));
+        }
+    }
+    common::cp_commit();
     common::cp_wait<0>();
     __syncthreads();
+    const int part      = warp % 2;
+    const unsigned base = bases[part][lane];
+    const int skew      = int(((src.row_begin + (part ? rows[1] : rows[0])) / 128 * quads) & 31);
     for (int high = quads - 1; high >= 0; high -= 4) {
         const int g             = high - warp / 2;
-        const int part          = warp % 2;
+        const int slot          = part * 2 + (skew + g) / 32;
         const auto lo           = packed[g * 128 + part * 64 + lane],
                    hi           = packed[g * 128 + part * 64 + 32 + lane];
         const unsigned repeated = __byte_perm(lo | (unsigned(hi) << 8), 0, 0x1100);
@@ -133,8 +170,11 @@ __device__ void restore(unsigned* scales, const Csf32ScaleView& src, int row0, i
             const unsigned interval = bounds[g][part * 2 + j];
             const unsigned start = interval & 65535, stop = interval >> 16;
             for (unsigned index = start + lane; index < stop; index += 32) {
-                const unsigned rec = src.exceptions[std::uint64_t(page_starts[g][part]) + index];
-                const unsigned r   = part * 32 + (rec & 255) / 2;
+                const unsigned page                              = starts[slot];
+                const unsigned rec                               = ends[slot] <= capacity
+                                                                       ? exceptions[slot][(page & 7) + index]
+                                                                       : src.exceptions[std::uint64_t(page) + index];
+                const unsigned r                                 = part * 32 + (rec & 255) / 2;
                 packed[4 * scale_word(r, g) + 2 * j + (rec & 1)] = rec >> 8;
             }
         }

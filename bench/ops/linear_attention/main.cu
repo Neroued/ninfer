@@ -70,6 +70,10 @@ MeasureConfig make_la_measure_cfg(const BenchCfg& cfg) {
 template <class LaunchFn, class RestoreFn = NoopRestore>
 TimingStats time_op(const DeviceContext& dev, const BenchCfg& cfg, const L2FlushContext& flush,
                     LaunchFn&& fn, RestoreFn&& restore = {}) {
+    // Fixture fills use the default stream. Finish them before restoring the
+    // first image on the non-blocking compute stream for the uncaptured prime.
+    CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    restore();
     return measure_op(dev, make_la_measure_cfg(cfg), flush, std::forward<LaunchFn>(fn),
                       std::forward<RestoreFn>(restore));
 }
@@ -828,7 +832,6 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
             fill_bf16(w, static_cast<std::size_t>(C) * 4, 82);
             DeviceBuffer initial(dev.device_id(), s.size());
             fill_bf16(initial, initial.size() / 2, 83);
-            restore_history(s, initial);
             Tensor tx(x.span(), DType::BF16, {C, T});
             Tensor tw(w.span(), DType::BF16, {C, 4});
             Tensor ts(s.span(), DType::BF16, {C, 3});
@@ -986,7 +989,6 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
         DeviceBuffer initial(dev.device_id(), cs.size());
         fill_bf16(initial, initial.size() / 2, 103);
         auto restore = [&] { restore_history(cs, initial); };
-        restore();
 
         const auto policy = pc.qtype == QType::NVFP4 ? ActivationPolicy::AllowA4
                             : pc.qtype == QType::Q8_G32_FP16 ? ActivationPolicy::A16Only

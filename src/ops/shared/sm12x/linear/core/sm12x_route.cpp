@@ -241,6 +241,20 @@ bool packet_matches_nvfp4_a4(const ActivationPacket* pkt, const Weight& w,
     return pkt_scale == ref_scale;
 }
 
+// Short token strips reuse a full weight tile before moving on to
+// another row. The grouped traversal reloads the tile after a long gap.
+static common::RasterPlan projection_raster(const TargetLinearConfig& cfg,
+                                            const KernelDescriptor& d, const ProblemDesc& p,
+                                            common::RasterPlan fallback) {
+    if (p.qtype != QType::BF16 || p.kind != common::ProjectionKind::Linear) { return fallback; }
+    if (d.id == bf16::kBf16Sliced_32x64_KW8) { return {common::RasterOrder::TokenFast, 1}; }
+    if (cfg.hw.rank_cold && p.k == 2048 && p.n >= 3 * d.bn && p.n <= 6 * d.bn &&
+        (d.id == bf16::kBf16PersistTma_128x128_K64 || d.id == bf16::kBf16Tma_128x128_K64)) {
+        return {common::RasterOrder::TokenFast, 1};
+    }
+    return fallback;
+}
+
 common::RouteDecision resolve_route(const TargetLinearConfig& cfg, QType qtype,
                                     QuantLayout layout, std::int32_t m, std::int32_t n,
                                     std::int32_t k, ActivationPolicy policy, bool prequantized,
@@ -275,10 +289,11 @@ common::RouteDecision resolve_route(const TargetLinearConfig& cfg, QType qtype,
         .kind          = kind,
     };
 
-    const auto dec = sm12x::select_best_generic_kernel(cfg.hw, pool, prob);
+    auto dec = sm12x::select_best_generic_kernel(cfg.hw, pool, prob);
     if (!dec.found) {
         throw std::invalid_argument("linear: no eligible kernel in pool for requested geometry");
     }
+    dec.raster = projection_raster(cfg, pool[dec.kernel_index], prob, dec.raster);
     slot.key   = key;
     slot.val   = dec;
     slot.valid = true;
@@ -436,6 +451,7 @@ bool swiglu_kernel_supports_fused(QType qtype, const sm12x::KernelDescriptor& d,
         return true;
     }
     if (qtype == QType::BF16) {
+        if (d.id == bf16::kBf16Sliced_32x64_KW8) { return false; }
         // A TMA gate needs whole 16-row fragments in each branch.
         if (d.archetype == sm12x::KernelArchetype::TmaMma && d.bm % 32 != 0) { return false; }
         // A one-row CTA cannot produce both halves of a fused gate.
@@ -903,7 +919,7 @@ sm12x_inspect_linear_pool(const TargetLinearConfig& cfg, QType qtype, QuantLayou
         info.est_us                = ev.est_us;
         info.split_k_cap           = prob.allow_split_k ? d.split_k_cap : common::SplitKCapability::None;
         info.split_k               = ev.split_k;
-        info.raster                = ev.raster;
+        info.raster                = projection_raster(cfg, d, prob, ev.raster);
         info.workspace_bytes       = route_workspace_bytes(cfg, qtype, d, ev.split_k, ev.raster, n, tokens, k, false);
         info.selected_by_heuristic = (heur.found && heur.kernel_id == d.id);
         out.push_back(std::move(info));

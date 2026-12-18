@@ -67,6 +67,15 @@ bool dispatch_nvfp4_a16_mma(std::uint32_t id, const Nvfp4LaunchArgs& a) {
             64, 32, 128, 16, 32, 2, 2, Cache::cg, Cache::cg,
             Nvfp4MmaFragmentPipeline::PingPong, true, 8, true>>();
     case kNvfp4A16Mma_64x64_K64:
+        // Complete K strips stream rows independently. Grouping eight
+        // row tiles here serializes repeated reads of the same weight band.
+        if (a.k == 4096 && !a.is_split && !a.bias && !a.residual) {
+            using Tile = Nvfp4A16MmaSchedule<64, 64, 64, 16, 64, 2, 2, Cache::cg, Cache::cg,
+                Nvfp4MmaFragmentPipeline::PingPong, true, 0, true>;
+            launch_a16_mma<Nvfp4ScheduleInstance<Tile, 4096>>(
+                ops, ContiguousBf16Output{a.out, a.m}, IdentityEpilogue{}, a.device_id, a.stream);
+            return true;
+        }
         return go.template operator()<Nvfp4A16MmaSchedule<
             64, 64, 64, 16, 64, 2, 2, Cache::cg, Cache::cg,
             Nvfp4MmaFragmentPipeline::PingPong, true, 8, true>>();

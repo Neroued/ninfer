@@ -7,7 +7,11 @@ bool dispatch_bf16_sliced_k(std::uint32_t id, const Bf16LaunchArgs& a) {
     auto go = [&]<GemmKernelSpec Spec>() {
         with_bf16_output_epilogue(a, [&](auto out, auto ep) {
             auto sched = a.sched;
-            if (sched.k_phase_stride == 0) { sched.k_phase_stride = 3; }
+            if constexpr (Spec.tile.n == 64) {
+                sched.k_phase_stride = 7;
+            } else if (sched.k_phase_stride == 0) {
+                sched.k_phase_stride = 3;
+            }
             launch_bf16_sliced_k_mma<Spec>(a.x, a.w, out, ep, sched, a.m, a.k, a.n, a.device_id, a.stream);
         });
         return true;
@@ -21,6 +25,7 @@ bool dispatch_bf16_sliced_k(std::uint32_t id, const Bf16LaunchArgs& a) {
     case kBf16Sliced_32x8_KW4: return go.template operator()<kSpecSliced_32x8_KW4>();
     case kBf16Sliced_32x16_KW4: return go.template operator()<kSpecSliced_32x16_KW4>();
     case kBf16Sliced_32x32_KW4: return go.template operator()<kSpecSliced_32x32_KW4>();
+    case kBf16Sliced_32x64_KW8: return go.template operator()<kSpecSliced_32x64_KW8>();
     case kBf16Sliced_64x32_KW8: return go.template operator()<kSpecSliced_64x32_KW8>();
     default: return false;
     }

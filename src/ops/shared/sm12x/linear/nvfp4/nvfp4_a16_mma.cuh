@@ -284,10 +284,18 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
             for (int ni = 0; ni < NT; ++ni) {
                 const int token0 = token_begin + wn * WN + ni * 8 + 2 * lid;
                 const auto& v    = accumulators[mi][ni];
-                dispatch_store_mma_fragment<false, true, false>(
-                    destination, epilogue, row0, token0,
-                    make_float4(v[0] * scale0, v[1] * scale0, v[2] * scale1, v[3] * scale1), M,
-                    tokens, 0);
+                const auto scaled = make_float4(v[0] * scale0, v[1] * scale0,
+                                                v[2] * scale1, v[3] * scale1);
+                if constexpr (Schedule::kStaticK && WM == 16 && WN == 64 && BK == 64) {
+                    // This wide fragment stays in registers. Direct stores
+                    // avoid four shuffles per fragment and omit tail checks
+                    // when the token strip is complete.
+                    store_mma_fragment_scalar<true, FullTokens>(
+                        destination, epilogue, row0, token0, scaled, M, tokens);
+                } else {
+                    dispatch_store_mma_fragment<false, true, false>(
+                        destination, epilogue, row0, token0, scaled, M, tokens, 0);
+                }
             }
         }
     }

@@ -33,10 +33,12 @@ struct ColdTable {
     int min_tokens, max_tokens;
     int min_k, max_k;
     std::span<const ColdNode> nodes;
+    common::ProjectionKind kind = common::ProjectionKind::Linear;
 };
 
 inline sm12x::SchedulePreference cold_schedule(std::span<const ColdTable> tables,
                                                const sm12x::ProblemDesc& p) noexcept {
+    const ColdTable* selected = nullptr;
     for (const auto& table : tables) {
         if (p.qtype != table.qtype || p.policy != table.policy ||
             p.m < table.min_rows || p.m > table.max_rows ||
@@ -44,19 +46,25 @@ inline sm12x::SchedulePreference cold_schedule(std::span<const ColdTable> tables
             p.k < table.min_k || p.k > table.max_k) {
             continue;
         }
-        // Match cold_features in the fitter. Footprints distinguish L2
-        // pressure, and partial tiles have different wave and store costs.
-        const std::int64_t rows = p.m, t = p.n, k = p.k;
-        const std::array features{t, rows, k, rows * k, t * k, rows * t,
-                                  rows % 128, t % 128, k % 256};
-        auto* node = table.nodes.data();
-        while (node->feature >= 0) {
-            const bool left = features[node->feature] <= node->cut;
-            node = &table.nodes[left ? node->left : node->right];
+        if (table.kind == p.kind) {
+            selected = &table;
+            break;
         }
-        return {node->left, node->mode, node->right};
+        // Uncalibrated epilogues reuse the plain ranking if legal.
+        if (table.kind == common::ProjectionKind::Linear) { selected = &table; }
     }
-    return {};
+    if (!selected) { return {}; }
+    // Match cold_features in the fitter. Footprints distinguish L2
+    // pressure, and partial tiles have different wave and store costs.
+    const std::int64_t rows = p.m, t = p.n, k = p.k;
+    const std::array features{t, rows, k, rows * k, t * k, rows * t,
+                              rows % 128, t % 128, k % 256};
+    auto* node = selected->nodes.data();
+    while (node->feature >= 0) {
+        const bool left = features[node->feature] <= node->cut;
+        node = &selected->nodes[left ? node->left : node->right];
+    }
+    return {node->left, node->mode, node->right};
 }
 
 } // namespace ninfer::ops::target_linear

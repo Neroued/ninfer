@@ -1,7 +1,8 @@
-#include "shared/sm12x/linear/core/occ_probe.cuh"
-#include "cuda_bridge.h"
 #pragma once
 
+#include "cuda_bridge.h"
+#include "pdl.cuh"
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "shared/sm12x/linear/core/tile_scheduler.cuh"
 #include "shared/sm12x/linear/epilogue/epilogue.cuh"
 #include "shared/sm12x/linear/q8/q8_a16_tma.cuh"
@@ -32,16 +33,21 @@ struct Q8A16TmaPrefetchStorage {
     alignas(8) std::uint64_t ready[2], codes_ready[S::kCodeStages];
 };
 
-template <class Cfg, bool Full, class Output, class Epilogue, bool SplitK = false,
-          class RowPolicy = Q8MmaIdentityRows<Cfg>>
+template <class Cfg, bool Full, class Output, class Epilogue,
+          common::SplitKMode SplitMode = common::SplitKMode::None,
+          class RowPolicy              = Q8MmaIdentityRows<Cfg>>
 __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tma_prefetch_kernel(
-    Q8LinearOperands operands, const __grid_constant__ Q8A16TmaDescriptors maps, Output output,
-    Epilogue epilogue, int token_begin, int token_count,
-    int raster_order = -1, int group_size = 1, float* __restrict__ split_partials = nullptr,
-    int total_tokens = 0) {
+    const __grid_constant__ Q8LinearOperands operands,
+    const __grid_constant__ Q8A16TmaDescriptors maps,
+    const __grid_constant__ RuntimeTileSchedule sched, const __grid_constant__ Output output,
+    const __grid_constant__ Epilogue epilogue, float* __restrict__ split_partials = nullptr) {
+    const TileWork tw = decode_tile_work(sched, static_cast<int>(blockIdx.x));
+    if (!tw.valid) { return; }
+
     const auto* __restrict__ scales = operands.scales;
-    const int m = operands.rows, k = Cfg::kStaticK > 0 ? Cfg::kStaticK : operands.k,
-              n                     = token_begin + token_count;
+    const int m                     = operands.rows;
+    const int k                     = Cfg::kStaticK > 0 ? Cfg::kStaticK : operands.k;
+    const int n                     = operands.tokens;
     constexpr int BM                = Cfg::kBlockRows;
     constexpr int BN                = Cfg::kBlockTokens;
     constexpr int BK                = Cfg::kBlockK;
@@ -68,40 +74,15 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tm
     const int lane = tid & 31;
     const int wm   = warp / Cfg::kWarpGridTokens;
     const int wn   = warp % Cfg::kWarpGridTokens;
-    const int gid  = lane >> 2;
-    const int lid  = lane & 3;
 
-    int bx = blockIdx.x, by = blockIdx.y;
-    if (raster_order >= 0) {
-        q8_dynamic_raster(raster_order, group_size, bx, by);
-    } else if constexpr (Cfg::kRasterRows > 0) {
-        const int linear = int(blockIdx.y) * int(gridDim.x) + int(blockIdx.x);
-        const int span   = Cfg::kRasterRows * int(gridDim.y);
-        const int group  = linear / span;
-        const int first  = group * Cfg::kRasterRows;
-        const int active = min(Cfg::kRasterRows, int(gridDim.x) - first);
-        const int within = linear - group * span;
-        bx               = first + within % active;
-        by               = within / active;
-    }
-    const int m0        = bx * kOutputRowsPerCta;
-    const int n0        = token_begin + by * BN;
+    const int m0        = tw.tile_m * kOutputRowsPerCta;
+    const int n0        = tw.tile_n * BN;
     const int kg        = k / 32;
     constexpr int Group = Cfg::kCodeGroup, Stages = Cfg::kCodeStages;
-    const int total_groups = k / (BK * Group);
-    int group_begin        = 0;
-    int part_groups        = total_groups;
-    if constexpr (SplitK) {
-        const int split_idx = static_cast<int>(blockIdx.z);
-        const int splits    = static_cast<int>(gridDim.z);
-        const int per       = total_groups / splits;
-        const int rem       = total_groups - per * splits;
-        group_begin         = split_idx * per + (split_idx < rem ? split_idx : rem);
-        part_groups         = per + (split_idx < rem ? 1 : 0);
-    }
+    const int group_begin  = tw.k_tile_begin;
+    const int part_groups  = tw.k_tile_end - tw.k_tile_begin;
     const int part_tiles   = part_groups * Group;
     const int k_tile_begin = group_begin * Group;
-    if (part_tiles == 0) { return; }
 
     float acc[MT][NT][4];
 #pragma unroll
@@ -170,7 +151,7 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tm
         for (int v = 0; v < ScaleVecs; ++v) {
             const int item = tid + v * Cfg::kThreads;
             if (item < BM * (BK / 8)) {
-                const int row = item / (BK / 8), col = (item % (BK / 8)) * 8;
+                const int row  = item / (BK / 8), col = (item % (BK / 8)) * 8;
                 const int grow = row_policy.weight_row(m0, row, m);
                 scale_regs[Slot][v] =
                     k_tile_begin + kt < k / BK
@@ -199,8 +180,10 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tm
     };
 
     const int nkt = part_tiles;
-    stage_scales.template operator()<0>(0);
-    issue_x(0, 0);
+    if (0 < nkt) {
+        stage_scales.template operator()<0>(0);
+        issue_x(0, 0);
+    }
     if (1 < nkt) {
         stage_scales.template operator()<1>(1);
         issue_x(1, 1);
@@ -267,9 +250,13 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tm
         if (kt + 1 < nkt) { compute.template operator()<1>(kt + 1); }
     }
 
-    if constexpr (SplitK) {
+    const int gid = lane >> 2;
+    const int lid = lane & 3;
+
+    if constexpr (SplitMode == common::SplitKMode::Uniform) {
+        if (tid == 0) { pdl::trigger_dependents(); }
         const std::int64_t split_base =
-            static_cast<std::int64_t>(blockIdx.z) * static_cast<std::int64_t>(m) * total_tokens;
+            static_cast<std::int64_t>(tw.partial_slot) * static_cast<std::int64_t>(m) * n;
         const auto store_p = [&](int row, int token, float value) {
             if (Full || (row < m && token < n))
                 split_partials[split_base + static_cast<std::int64_t>(token) * m + row] = value;
@@ -289,46 +276,103 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tm
         }
         return;
     } else {
-    const auto& output_tile = linear_output_tile<kOutputRowsPerCta>(output, m0);
-    if constexpr (requires {
-                      epilogue.template finish_tile<Cfg, Full>(output_tile, scratch, acc, m0, n0, m,
-                                                               n);
-                  }) {
-        epilogue.template finish_tile<Cfg, Full>(output_tile, scratch, acc, m0, n0, m, n);
-    } else {
-        const auto store = [&](int row, int token, float value) {
-            if (Full || (row < m && token < n))
-                output_tile.store(row, token, epilogue.apply(row, token, value));
-        };
+        if constexpr (SplitMode == common::SplitKMode::TailWave) {
+            if (tw.is_split_partial) {
+                if (tid == 0) { pdl::trigger_dependents(); }
+                float* tile_base =
+                    split_partials + static_cast<std::size_t>(tw.partial_slot) * BM * BN;
 #pragma unroll
-        for (int mi = 0; mi < MT; ++mi) {
-            const int r0 = m0 + wm * WM + mi * 16 + gid;
+                for (int mi = 0; mi < MT; ++mi) {
+                    const int lr0 = wm * WM + mi * 16 + gid;
 #pragma unroll
-            for (int ni = 0; ni < NT; ++ni) {
-                const int c0   = n0 + wn * WN + ni * 8 + 2 * lid;
-                const float* a = acc[mi][ni];
-                store(r0, c0, a[0]);
-                store(r0, c0 + 1, a[1]);
-                store(r0 + 8, c0, a[2]);
-                store(r0 + 8, c0 + 1, a[3]);
+                    for (int ni = 0; ni < NT; ++ni) {
+                        const int lc0  = wn * WN + ni * 8 + 2 * lid;
+                        const float* a = acc[mi][ni];
+                        if (Full || n0 + lc0 < n) {
+                            tile_base[lc0 * BM + lr0]     = a[0];
+                            tile_base[lc0 * BM + lr0 + 8] = a[2];
+                        }
+                        if (Full || n0 + lc0 + 1 < n) {
+                            tile_base[(lc0 + 1) * BM + lr0]     = a[1];
+                            tile_base[(lc0 + 1) * BM + lr0 + 8] = a[3];
+                        }
+                    }
+                }
+                return;
             }
         }
-    }
+        const auto output_tile = q8_bind_output(output, m0);
+        if constexpr (requires {
+                          epilogue.template finish_tile<Cfg, Full>(output_tile, scratch, acc, m0,
+                                                                   n0, m, n);
+                      }) {
+            epilogue.template finish_tile<Cfg, Full>(output_tile, scratch, acc, m0, n0, m, n);
+        } else {
+            if (tid == 0) { pdl::trigger_dependents(); }
+            const auto store = [&](int row, int token, float value) {
+                if (Full || (row < m && token < n))
+                    output_tile.store(row, token, epilogue.apply(row, token, value));
+            };
+#pragma unroll
+            for (int mi = 0; mi < MT; ++mi) {
+                const int r0 = m0 + wm * WM + mi * 16 + gid;
+#pragma unroll
+                for (int ni = 0; ni < NT; ++ni) {
+                    const int c0   = n0 + wn * WN + ni * 8 + 2 * lid;
+                    const float* a = acc[mi][ni];
+                    store(r0, c0, a[0]);
+                    store(r0, c0 + 1, a[1]);
+                    store(r0 + 8, c0, a[2]);
+                    store(r0 + 8, c0 + 1, a[3]);
+                }
+            }
+        }
     }
 }
 
 template <class Schedule, class RowPolicy = Q8MmaIdentityRows<Schedule>, class Output,
           class Epilogue, class ScalarEpilogue = Epilogue>
 void launch_q8_a16_tma_prefetch(const Q8LinearOperands& operands, Output output, Epilogue epilogue,
-                                int dev, cudaStream_t stream, int raster_order = -1, int group_size = 1,
-                                float* split_partials = nullptr,
+                                int dev, cudaStream_t stream, int raster_order = -1,
+                                int group_size = 1, float* split_partials = nullptr,
                                 const RuntimeTileSchedule* sched = nullptr,
-                                ScalarEpilogue scalar_epilogue = {}) {
-    if (sm12x::maybe_capture_occ(
-            q8_a16_tma_prefetch_kernel<Schedule, true, Output, Epilogue, false, RowPolicy>,
-            Schedule::kThreads, linear_mma_shared_bytes<Schedule, Epilogue>)) {
+                                ScalarEpilogue scalar_epilogue   = {}) {
+    constexpr bool kRowPaired = []() constexpr {
+        if constexpr (requires { RowPolicy::kPaired; }) { return RowPolicy::kPaired; }
+        return false;
+    }();
+    if (sm12x::occ_probe_active()) [[unlikely]] {
+        const bool full = (operands.tokens % Schedule::kBlockTokens) == 0;
+        const auto mode = (!kRowPaired && sched != nullptr) ? sched->split_k_mode
+                                                            : common::SplitKMode::None;
+        auto probe      = [&]<bool Full>() {
+            if constexpr (!kRowPaired) {
+                if (mode == common::SplitKMode::Uniform) {
+                    (void)sm12x::maybe_capture_occ(
+                        q8_a16_tma_prefetch_kernel<Schedule, Full, Q8SplitKNullTag,
+                                                   Q8SplitKNullTag, common::SplitKMode::Uniform,
+                                                   RowPolicy>,
+                        Schedule::kThreads, sizeof(Q8A16TmaPrefetchStorage<Schedule>));
+                    return;
+                }
+                if (mode == common::SplitKMode::TailWave) {
+                    (void)sm12x::maybe_capture_occ(
+                        q8_a16_tma_prefetch_kernel<Schedule, Full, Output, Epilogue,
+                                                   common::SplitKMode::TailWave, RowPolicy>,
+                        Schedule::kThreads, q8_mma_shared_bytes<Schedule, Epilogue, Output>);
+                    return;
+                }
+            }
+            (void)sm12x::maybe_capture_occ(
+                q8_a16_tma_prefetch_kernel<Schedule, Full, Output, Epilogue,
+                                           common::SplitKMode::None, RowPolicy>,
+                Schedule::kThreads, q8_mma_shared_bytes<Schedule, Epilogue, Output>);
+        };
+        if (full) probe.template operator()<true>();
+        else probe.template operator()<false>();
         return;
     }
+
     validate_q8_operands(operands);
     if ((Schedule::kStaticK > 0 && operands.k != Schedule::kStaticK) ||
         operands.padded_k != operands.k || operands.k < 256 ||
@@ -337,74 +381,88 @@ void launch_q8_a16_tma_prefetch(const Q8LinearOperands& operands, Output output,
             "Q8 A16 prefetched TMA requires padding-free aligned K >= 256");
     if (operands.rows % Schedule::kBlockRows != 0)
         throw std::invalid_argument("Q8 A16 prefetched TMA requires complete row tiles");
+
     Q8A16TmaDescriptors maps;
-    maps.x = q8_tma_activation_map<Schedule>(operands);
+    maps.x              = q8_tma_activation_map<Schedule>(operands);
     constexpr int ratio = Schedule::kBlockRows / RowPolicy::kOutputRowsPerCta;
     maps.codes =
         q8_a16_tensor_map(const_cast<std::uint8_t*>(operands.codes), CU_TENSOR_MAP_DATA_TYPE_UINT8,
                           operands.k, operands.rows, operands.k, 64 * Schedule::kCodeGroup,
                           RowPolicy::kTmaRowsPerPanel, CU_TENSOR_MAP_SWIZZLE_NONE);
 
-    // Each split needs at least 2 code groups because prologue issues kCodeStages=2 groups and 2 X stages.
+    const common::RasterPlan fallback_raster =
+        (raster_order >= 0)
+            ? common::RasterPlan{static_cast<common::RasterOrder>(raster_order),
+                                 std::max<int>(1, group_size)}
+            : (Schedule::kRasterRows > 0
+                   ? common::RasterPlan{common::RasterOrder::GroupedRows, Schedule::kRasterRows}
+                   : common::RasterPlan{common::RasterOrder::RowFast, 1});
     const int total_groups = operands.k / (Schedule::kBlockK * Schedule::kCodeGroup);
-    const int max_splits   = std::max(1, total_groups / 2);
-    int eff_splits         = 1;
-    if (split_partials != nullptr && sched != nullptr &&
-        sched->split_k_mode == common::SplitKMode::Uniform && sched->uniform_splits > 1) {
-        eff_splits = std::min<int>(sched->uniform_splits, max_splits);
-    }
+    constexpr int kMinGroupsPerPart = (Schedule::kCodeGroup == 1) ? 2 : 1;
+    const RuntimeTileSchedule eff_sched = q8_make_chunked_schedule(
+        operands.rows / ratio, operands.tokens, RowPolicy::kOutputRowsPerCta,
+        Schedule::kBlockTokens, total_groups, kMinGroupsPerPart,
+        !kRowPaired && split_partials != nullptr && sched != nullptr, sched, fallback_raster);
 
-    common::for_each_token_slice(
-        operands.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
-            const dim3 grid(operands.rows / ratio / RowPolicy::kOutputRowsPerCta,
-                            common::div_up(count, Schedule::kBlockTokens),
-                            static_cast<unsigned>(eff_splits));
-            if (eff_splits >= 2) {
-                const auto launch = [&]<bool Full>() {
-                    constexpr auto kernel =
-                        q8_a16_tma_prefetch_kernel<Schedule, Full, Q8SplitKNullTag,
-                                                   Q8SplitKNullTag, true>;
-                    constexpr int bytes = sizeof(Q8A16TmaPrefetchStorage<Schedule>);
-                    static_assert(bytes <= 99 * 1024);
-                    (void)common::prepare_shared<bytes, kernel>(dev);
-                    kernel<<<grid, Schedule::kThreads, bytes, stream>>>(
-                        operands, maps, Q8SplitKNullTag{}, Q8SplitKNullTag{}, offset, count,
-                        raster_order, group_size, split_partials, operands.tokens);
-                    CUDA_CHECK(cudaGetLastError());
-                };
-                if (count % Schedule::kBlockTokens == 0) launch.template operator()<true>();
-                else launch.template operator()<false>();
-            } else {
-                const auto launch = [&]<bool Full>() {
-                    constexpr auto kernel =
-                        q8_a16_tma_prefetch_kernel<Schedule, Full, Output, Epilogue, false, RowPolicy>;
-                    constexpr int bytes = linear_mma_shared_bytes<Schedule, Epilogue>;
-                    static_assert(bytes >= sizeof(Q8A16TmaPrefetchStorage<Schedule>) &&
-                                  bytes <= 99 * 1024);
-                    (void)common::prepare_shared<bytes, kernel>(dev);
-                    kernel<<<grid, Schedule::kThreads, bytes, stream>>>(
-                        operands, maps, output, epilogue, offset, count, raster_order, group_size, nullptr, 0);
-                    CUDA_CHECK(cudaGetLastError());
-                };
-                if (count % Schedule::kBlockTokens == 0) launch.template operator()<true>();
-                else launch.template operator()<false>();
-            }
-        });
+    const bool full = (operands.tokens % Schedule::kBlockTokens) == 0;
+    const dim3 grid(static_cast<unsigned>(eff_sched.grid_ctas));
 
-    constexpr bool kRowPaired = []() constexpr {
-        if constexpr (requires { RowPolicy::kPaired; }) { return RowPolicy::kPaired; }
-        return false;
-    }();
     if constexpr (!kRowPaired) {
-        if (eff_splits >= 2) {
-            RuntimeTileSchedule eff_sched = *sched;
-            eff_sched.split_k_mode        = common::SplitKMode::Uniform;
-            eff_sched.uniform_splits      = eff_splits;
-            launch_split_k_reduce(eff_sched, split_partials, operands.rows, operands.tokens,
-                                  Schedule::kBlockRows, Schedule::kBlockTokens, output,
-                                  scalar_epilogue, stream);
+        if (eff_sched.split_k_mode == common::SplitKMode::Uniform) {
+            const auto launch_u = [&]<bool Full>() {
+                constexpr auto kernel =
+                    q8_a16_tma_prefetch_kernel<Schedule, Full, Q8SplitKNullTag, Q8SplitKNullTag,
+                                               common::SplitKMode::Uniform, RowPolicy>;
+                constexpr int bytes = sizeof(Q8A16TmaPrefetchStorage<Schedule>);
+                static_assert(bytes <= 99 * 1024);
+                (void)common::prepare_shared<bytes, kernel>(dev);
+                kernel<<<grid, Schedule::kThreads, bytes, stream>>>(
+                    operands, maps, eff_sched, Q8SplitKNullTag{}, Q8SplitKNullTag{}, split_partials);
+                CUDA_CHECK(cudaGetLastError());
+            };
+            if (full) launch_u.template operator()<true>();
+            else launch_u.template operator()<false>();
+            launch_q8_split_k_reduce<Schedule::kBlockRows, Schedule::kBlockTokens>(
+                eff_sched, split_partials, operands.rows, operands.tokens, output, scalar_epilogue,
+                stream);
             CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+        if (eff_sched.split_k_mode == common::SplitKMode::TailWave) {
+            const auto launch_tw = [&]<bool Full>() {
+                constexpr auto kernel =
+                    q8_a16_tma_prefetch_kernel<Schedule, Full, Output, Epilogue,
+                                               common::SplitKMode::TailWave, RowPolicy>;
+                constexpr int bytes = q8_mma_shared_bytes<Schedule, Epilogue, Output>;
+                static_assert(bytes >= sizeof(Q8A16TmaPrefetchStorage<Schedule>) &&
+                              bytes <= 99 * 1024);
+                (void)common::prepare_shared<bytes, kernel>(dev);
+                kernel<<<grid, Schedule::kThreads, bytes, stream>>>(
+                    operands, maps, eff_sched, output, epilogue, split_partials);
+                CUDA_CHECK(cudaGetLastError());
+            };
+            if (full) launch_tw.template operator()<true>();
+            else launch_tw.template operator()<false>();
+            launch_q8_split_k_reduce<Schedule::kBlockRows, Schedule::kBlockTokens>(
+                eff_sched, split_partials, operands.rows, operands.tokens, output, scalar_epilogue,
+                stream);
+            CUDA_CHECK(cudaGetLastError());
+            return;
         }
     }
+
+    const auto launch_none = [&]<bool Full>() {
+        constexpr auto kernel =
+            q8_a16_tma_prefetch_kernel<Schedule, Full, Output, Epilogue, common::SplitKMode::None,
+                                       RowPolicy>;
+        constexpr int bytes = q8_mma_shared_bytes<Schedule, Epilogue, Output>;
+        static_assert(bytes >= sizeof(Q8A16TmaPrefetchStorage<Schedule>) && bytes <= 99 * 1024);
+        (void)common::prepare_shared<bytes, kernel>(dev);
+        kernel<<<grid, Schedule::kThreads, bytes, stream>>>(operands, maps, eff_sched, output,
+                                                            epilogue, nullptr);
+        CUDA_CHECK(cudaGetLastError());
+    };
+    if (full) launch_none.template operator()<true>();
+    else launch_none.template operator()<false>();
 }
 } // namespace ninfer::ops::sm12x::q8

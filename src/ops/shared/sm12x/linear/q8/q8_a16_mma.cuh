@@ -37,8 +37,8 @@ __device__ __forceinline__ int q8_g32_swz64(int row, int col) {
 
 template <class Cfg, bool Full, bool FullK, class Output, class Epilogue, class RowPolicy>
 __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_mma_kernel(
-    Q8LinearOperands operands, Output output, Epilogue epilogue, RowPolicy row_policy,
-    int token_begin, int token_count) {
+    Q8LinearOperands operands, const __grid_constant__ Output output, Epilogue epilogue,
+    RowPolicy row_policy, int token_begin, int token_count) {
     const auto* __restrict__ x      = operands.x;
     const auto* __restrict__ codes  = operands.codes;
     const auto* __restrict__ scales = operands.scales;
@@ -285,7 +285,7 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_mm
         }
     }
 
-    const auto& output_tile = linear_output_tile<kOutputRowsPerCta>(output, m0);
+    const auto output_tile = q8_bind_output(output, m0);
     if constexpr (requires {
                       epilogue.template finish_tile<Cfg, Full>(output_tile, scratch, acc, m0, n0, m,
                                                                n);
@@ -303,15 +303,10 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_mm
             for (int ni = 0; ni < NT; ++ni) {
                 const int c0   = n0 + wn * WN + ni * 8 + 2 * lid;
                 const float* a = acc[mi][ni];
-                if constexpr (std::is_same_v<Output, SplitBf16Output>) {
-                    dispatch_store_mma_fragment<false, Full>(
-                        output_tile, epilogue, r0, c0, make_float4(a[0], a[1], a[2], a[3]), m, n);
-                } else {
-                    store(r0, c0, a[0]);
-                    store(r0, c0 + 1, a[1]);
-                    store(r0 + 8, c0, a[2]);
-                    store(r0 + 8, c0 + 1, a[3]);
-                }
+                store(r0, c0, a[0]);
+                store(r0, c0 + 1, a[1]);
+                store(r0 + 8, c0, a[2]);
+                store(r0 + 8, c0 + 1, a[3]);
             }
         }
     }

@@ -55,7 +55,7 @@ struct Q8IdentityColumns {
 
 template <class Schedule, bool FullWeights, class Output, class Epilogue,
           class RowPolicy = Q8SlicedKIdentityRows, class ColumnPolicy = Q8IdentityColumns>
-__device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, Output output,
+__device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, const Output& output,
                                                     Epilogue epilogue, RowPolicy row_policy = {},
                                                     int token_begin            = 0,
                                                     ColumnPolicy column_policy = {}) {
@@ -401,8 +401,7 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
                     projected[(gid + 8) * kTileCols + col0 + 1] = sum.w;
                 }
             } else {
-                const auto& tile =
-                    linear_output_tile<RowPolicy::kOutputRowsPerCta>(output, cta_row0);
+                const auto tile = q8_bind_output(output, cta_row0);
                 const auto store = [&](int row, int col, float value) {
                     if ((FullWeights || row < operands.rows) && col < live_columns)
                         tile.store(row, column_offset + col,
@@ -443,8 +442,8 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
 template <class Schedule, bool FullWeights, class Output, class Epilogue, class RowPolicy>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q8_a16_sliced_k_mma_kernel(
-    Q8LinearOperands operands, Output output, Epilogue epilogue, RowPolicy row_policy,
-    int token_begin) {
+    Q8LinearOperands operands, const __grid_constant__ Output output, Epilogue epilogue,
+    RowPolicy row_policy, int token_begin) {
     q8_a16_sliced_k_mma<Schedule, FullWeights>(operands, output, epilogue, row_policy, token_begin);
 }
 } // namespace ninfer::ops::sm12x::q8

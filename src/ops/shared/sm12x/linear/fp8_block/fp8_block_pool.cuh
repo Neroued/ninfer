@@ -3,6 +3,7 @@
 
 #include "ninfer/core/execution_arena.h"
 #include "shared/sm12x/linear/core/cost_model.h"
+#include "shared/sm12x/linear/core/registry.h"
 #include "common/linear/split_plan.h"
 #include "common/numeric/math.h"
 #include "shared/sm12x/linear/core/tile_scheduler.cuh"
@@ -94,13 +95,12 @@ enum Fp8BlockKernelId : std::uint32_t {
     kFp8BlockMma_64x64_K128     = 6028,
     kFp8BlockMma_96x64_K128     = 6029,
     kFp8BlockMma_128x64_K128    = 6030,
-    // A16 TMA MMA (K % 128 == 0)
+    // A16 TMA MMA (K % 128 == 0, runtime dynamic Raster)
     kFp8BlockTma_64x64_K128_RG8   = 6041,
     kFp8BlockTma_128x64_K128_RG8  = 6042,
     kFp8BlockTma_128x128_K64_S3   = 6043,
-    kFp8BlockTma_128x128_K128_RG2 = 6044,
     kFp8BlockTma_128x128_K128_RG8 = 6045,
-    // A8 FP8 TMA MMA (unit-scale MXFP8 MMA, 838 TF on 5090 / 250 TF on Spark, K % 128 == 0)
+    // A8 FP8 TMA MMA (unit-scale MXFP8 MMA, 838-1012 TF on 5090 / 250 TF on Spark, K % 128 == 0)
     kFp8BlockA8Tma_64x32_K128_S3   = 6051,
     kFp8BlockA8Tma_64x64_K128_S3   = 6052,
     kFp8BlockA8Tma_128x64_K128_S2  = 6053,
@@ -111,6 +111,8 @@ enum Fp8BlockKernelId : std::uint32_t {
     kFp8BlockA8Tma_128x144_K128_S2 = 6058,
     kFp8BlockA8Tma_192x128_K128_S2 = 6059,
     kFp8BlockA8Tma_128x192_K128_S2 = 6060,
+    kFp8BlockA8Tma_32x64_K128_S3   = 6061,
+    kFp8BlockA8Tma_32x128_K128_S2  = 6062,
 };
 
 struct Fp8BlockLaunchArgs {
@@ -140,6 +142,8 @@ bool dispatch_fp8_block_tma(std::uint32_t id, const Fp8BlockLaunchArgs& a);
 bool dispatch_fp8_block_a8_tma(std::uint32_t id, const Fp8BlockLaunchArgs& a);
 bool dispatch_fp8_block_swiglu(std::uint32_t id, const Fp8BlockLaunchArgs& a, float clamp_limit,
                                const SwiGluPacketDesc* pkt);
+
+[[nodiscard]] sm12x::OccLadder probe_fp8_block_swiglu_occ(const sm12x::KernelDescriptor& d);
 
 [[nodiscard]] std::span<const sm12x::KernelDescriptor> default_fp8_block_descriptors() noexcept;
 

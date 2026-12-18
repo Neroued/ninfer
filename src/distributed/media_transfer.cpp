@@ -182,9 +182,11 @@ struct Sender {
     std::deque<Upload> uploads;
     unsigned credits     = kCredits;
     std::uint64_t serial = 0;
+    std::atomic<bool> alive{false};
     std::atomic<std::uint64_t> payload{0}, chunks{0}, registrations{0}, windows{0}, repairs{0};
 
     void fail() {
+        alive.store(false, std::memory_order_release);
         for (auto& [id, req] : requests)
             if (req.ready) req.ready(kDisconnected);
         requests.clear();
@@ -376,6 +378,7 @@ struct MediaTransferHub::Impl {
                     }
                     *bound            = &peers[dp];
                     (*bound)->session = pending.extract(key).mapped();
+                    (*bound)->alive.store(true, std::memory_order_release);
                     cv.notify_all();
                 } catch (...) {
                     if (*bound)
@@ -412,6 +415,11 @@ void MediaTransferHub::wait_connected(std::chrono::milliseconds timeout) {
                                [](auto& p) { return p.session != nullptr; });
         }))
         throw std::runtime_error("Timed out waiting for DP vision producers");
+}
+
+bool MediaTransferHub::peer_alive(std::uint32_t dp) const noexcept {
+    return dp < impl_->peers.size() &&
+           impl_->peers[dp].alive.load(std::memory_order_acquire);
 }
 
 void MediaTransferHub::prepare(std::uint32_t dp, RequestId id,
@@ -524,6 +532,8 @@ struct MediaTransferClient::Impl {
     mutable std::mutex mutex;
     RemoteSnapshotCache cache;
     std::unordered_map<RequestId, Request> requests;
+    // Guards kept alive across unexpected disconnect until the worker control loop drains.
+    std::vector<std::shared_ptr<void>> retained_guards;
     TaskPool pool{{4, 4, {}, {}}};
     unsigned active = 0;
     Session session;
@@ -544,7 +554,10 @@ struct MediaTransferClient::Impl {
             },
             [this](std::string) {
                 std::lock_guard lock(mutex);
-                for (auto& [id, req] : requests) req.cancel();
+                for (auto& [id, req] : requests) {
+                    req.cancel();
+                    if (req.guard) retained_guards.push_back(std::move(req.guard));
+                }
                 requests.clear();
                 cache.entries.clear();
                 cache.lru.clear();
@@ -636,9 +649,9 @@ struct MediaTransferClient::Impl {
                     if (job->started || job->current != current) continue;
                     job->started = true;
                     ++active;
-                    pool.enqueue([this, id = id, job = job,
+                    pool.enqueue([this, id = id, job = job, guard = req.guard,
                                   work = std::vector(req.slices.begin() + index,
-                                                     req.slices.begin() + job->end)] {
+                                                     req.slices.begin() + job->end)]() mutable {
                         std::string error;
                         try {
                             processor.materialize_slices(work,
@@ -646,6 +659,7 @@ struct MediaTransferClient::Impl {
                         } catch (const std::exception& ex) { error = ex.what(); } catch (...) {
                             error = "Remote vision preparation failed";
                         }
+                        guard.reset();
                         std::lock_guard lock(mutex);
                         --active;
                         if (!job->cancelled) {

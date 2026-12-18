@@ -17,6 +17,7 @@ public:
     ~MediaTransferHub() override;
     [[nodiscard]] std::uint16_t port() const;
     void wait_connected(std::chrono::milliseconds timeout);
+    [[nodiscard]] bool peer_alive(std::uint32_t replica) const noexcept;
     void prepare(std::uint32_t replica, model::RequestId id,
                  std::shared_ptr<const model::VisionRegistration> registration,
                  engine::VisionRange range, Ready ready) override;

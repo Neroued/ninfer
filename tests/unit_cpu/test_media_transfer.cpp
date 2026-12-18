@@ -4,7 +4,9 @@
 
 #include <atomic>
 #include <future>
+#include <mutex>
 #include <thread>
+#include <unordered_map>
 
 namespace {
 
@@ -16,7 +18,16 @@ constexpr auto MiB = 1U << 20;
 // Block one registration at the worker to put subsequent commands in flight
 // deterministically, without sleeping or fabricating protocol replies.
 struct Producer final : model::MultimodalPreprocessor {
-    std::atomic<bool> blocked{false}, entered{false}, decoding{false}, hold_decode{false};
+    std::atomic<bool> blocked{false}, entered{false}, decoding{false}, hold_decode{false},
+        ignore_cancel{false};
+    std::mutex guard_mu;
+    std::unordered_map<std::uint64_t, std::weak_ptr<void>> guards;
+
+    std::weak_ptr<void> guard_for(std::uint64_t mrope_handle) {
+        std::lock_guard lock(guard_mu);
+        auto it = guards.find(mrope_handle);
+        return it == guards.end() ? std::weak_ptr<void>{} : it->second;
+    }
 
     std::shared_ptr<void> register_remote(const model::VisionRegistration& reg) override {
         if (blocked) {
@@ -24,7 +35,12 @@ struct Producer final : model::MultimodalPreprocessor {
             const auto limit = std::chrono::steady_clock::now() + 5s;
             while (blocked && std::chrono::steady_clock::now() < limit) std::this_thread::yield();
         }
-        return std::make_shared<model::VisionRegistration>(reg);
+        auto g = std::make_shared<model::VisionRegistration>(reg);
+        {
+            std::lock_guard lock(guard_mu);
+            guards[reg.mrope_handle] = g;
+        }
+        return g;
     }
 
     model::MultimodalExpandResult expand(const model::MultimodalExpandInput&) override {
@@ -40,7 +56,8 @@ struct Producer final : model::MultimodalPreprocessor {
                             const std::function<bool()>& cancelled) override {
         decoding         = true;
         const auto limit = std::chrono::steady_clock::now() + 5s;
-        while (hold_decode && !cancelled() && std::chrono::steady_clock::now() < limit)
+        while (hold_decode && (ignore_cancel || !cancelled()) &&
+               std::chrono::steady_clock::now() < limit)
             std::this_thread::yield();
     }
 
@@ -67,6 +84,7 @@ TEST_CASE("Independent DP media sessions deduplicate, repair, cancel and fail pe
     auto client =
         std::make_unique<MediaTransferClient>("127.0.0.1", hub.port(), 1, producer, 0, 3000);
     hub.wait_connected(3s);
+    CHECK(hub.peer_alive(1));
     auto start = [&](std::uint64_t id, const auto& data) {
         auto reg          = std::make_shared<model::VisionRegistration>();
         reg->seq_len      = 4;
@@ -142,9 +160,54 @@ TEST_CASE("Independent DP media sessions deduplicate, repair, cancel and fail pe
         auto b               = start(2, shared);
         until([&] { return producer.decoding && client->stats().requests == 2; });
         client.reset();
+        until([&] { return !hub.peer_alive(1); });
         auto c = start(3, shared);
         for (auto* f : {&a, &b, &c}) CHECK_FALSE(wait(*f).empty());
         return;
+    }
+    SUBCASE("post-ready disconnect retains worker guards until client teardown") {
+        Producer isolated_producer;
+        auto isolated_hub = std::make_unique<MediaTransferHub>("127.0.0.1", 2);
+        auto isolated_client = std::make_unique<MediaTransferClient>(
+            "127.0.0.1", isolated_hub->port(), 1, isolated_producer, 0, 3000);
+        isolated_hub->wait_connected(3s);
+        CHECK(isolated_hub->peer_alive(1));
+        auto reg          = std::make_shared<model::VisionRegistration>();
+        reg->seq_len      = 4;
+        reg->mrope_handle = 202;
+        reg->slices.push_back({203, shared->content_hash, 0, 0, 4, 1, 4, 4});
+        reg->items.push_back({203, shared->content_hash, {}, shared, {}});
+        auto ready = std::make_shared<std::promise<std::string>>();
+        auto fut   = ready->get_future();
+        isolated_hub->prepare(1, 101, std::move(reg), {0, 4, 4},
+                              [ready](auto e) { ready->set_value(std::move(e)); });
+        REQUIRE(wait(fut).empty());
+        const auto weak_guard = isolated_producer.guard_for(202);
+        REQUIRE_FALSE(weak_guard.expired());
+        // Transport drop after Ready must not release registered guards before worker loop drains.
+        isolated_hub.reset();
+        until([&] { return isolated_client->stats().requests == 0; });
+        CHECK_FALSE(weak_guard.expired());
+        // Destroying client after drain releases retained guards cleanly.
+        isolated_client.reset();
+        CHECK(weak_guard.expired());
+    }
+    SUBCASE("drop during active decode keeps guard alive until decode thread exits") {
+        producer.hold_decode   = true;
+        producer.ignore_cancel = true;
+        auto a                 = start(1, shared);
+        until([&] { return producer.decoding && client->stats().requests == 1; });
+        const auto weak_guard = producer.guard_for(2);
+        REQUIRE_FALSE(weak_guard.expired());
+        hub.drop(1, 1);
+        until([&] { return client->stats().requests == 0; });
+        // In-flight decode still holds its captured guard even after MediaDrop erased request state.
+        CHECK_FALSE(weak_guard.expired());
+        producer.hold_decode   = false;
+        producer.ignore_cancel = false;
+        until([&] { return weak_guard.expired(); });
+        until([&] { return a.wait_for(0s) == std::future_status::ready; });
+        CHECK_THROWS_AS(a.get(), std::future_error);
     }
     until([&] { return client->stats().requests == 0; });
     const auto final = client->stats();

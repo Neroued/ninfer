@@ -771,10 +771,10 @@ struct Shape {
     static constexpr int step             = columns <= 64 ? 256 : 128;
     static constexpr int stages           = Cache || columns <= 64 ? 2 : 3;
     static constexpr int producer_threads = 64;
-    static constexpr int consumer_threads = Cache ? 256 : 128;
+    static constexpr int consumer_threads = Cache && Columns > 64 ? 256 : 128;
     static constexpr int threads          = producer_threads + consumer_threads;
     static constexpr int warp_columns = columns / (consumer_threads / 64), atoms = warp_columns / 8;
-    static constexpr int max_k      = Gate ? 4096 : 2048;
+    static constexpr int max_k      = Gate ? 4096 : (Columns <= 64 ? 1024 : 2048);
     static constexpr int min_blocks = Columns <= 16 ? 3 : (Columns == 256 ? 1 : 2);
 };
 
@@ -876,6 +876,19 @@ __device__ __forceinline__ void produce(Shared<S>& tile, const Maps& maps, int r
     constexpr int bytes   = S::step / 2;
     constexpr int groups  = S::step / 64;
     const unsigned origin = row0 + warp * (S::gate ? intermediate : 32);
+    const int group = lane / 4, half = (lane / 2) & 1, part = lane & 1;
+    const auto physical_tile = [&](int kt) {
+        return kt + rotation >= steps ? kt + rotation - steps : kt + rotation;
+    };
+    const auto interval_end = [&](int physical) -> unsigned {
+        if (group >= groups) return 0;
+        const auto loc = csf_pair::locate(src, origin, physical * (S::step / 16) + group * 4 + half * 2);
+        return src.offsets[loc.offset + part];
+    };
+    // The interval read is on the critical path of sparse exception recovery.
+    // Read one panel ahead while the prior TMA stage is still in flight.
+    unsigned next_end = 0;
+    if constexpr (!S::cache) next_end = interval_end(rotation);
     unsigned base         = 0;
     if constexpr (!S::cache) {
         if (lane < 2)
@@ -886,7 +899,7 @@ __device__ __forceinline__ void produce(Shared<S>& tile, const Maps& maps, int r
 #pragma unroll 1
     for (int kt = 0; kt < steps; ++kt) {
         const int tick = sequence * steps + kt, stage = tick % S::stages;
-        const int physical = kt + rotation >= steps ? kt + rotation - steps : kt + rotation;
+        const int physical = physical_tile(kt);
         common::cta_mbarrier_wait(tile.empty + stage, 1 ^ ((tick / S::stages) & 1));
         if (!tid) {
             const bool copy_scale = S::step == 256 || !(kt & 1);
@@ -908,18 +921,18 @@ __device__ __forceinline__ void produce(Shared<S>& tile, const Maps& maps, int r
             // One warp owns each 32-row half. Stream all four-column
             // records before waiting, then patch the exceptions in place.
             auto& panel     = tile.recovery[stage];
-            const int group = lane / 4, half = (lane / 2) & 1;
+            const unsigned end = next_end;
+            if (kt + 1 < steps) next_end = interval_end(physical_tile(kt + 1));
             if (group < groups) {
                 const auto loc =
                     csf_pair::locate(src, origin, physical * (S::step / 16) + group * 4 + half * 2);
-                const int part = lane & 1;
                 common::cp_async<16>(panel.encoded[warp][group] + half * 32 + part * 16,
                                      src.nibbles + loc.nibbles + part * 16);
                 if (!(lane & 3))
                     common::cp_async<4>(&panel.pages[warp][group], src.page_bases + loc.page);
                 // Adjacent lanes fetch the two ends of an interval together.
                 // The source need only be halfword aligned.
-                panel.intervals[warp][group][half][part] = src.offsets[loc.offset + part];
+                panel.intervals[warp][group][half][part] = end;
             }
             common::cp_commit();
             common::cp_wait<0>();
@@ -991,7 +1004,7 @@ __device__ __forceinline__ void consume(Shared<S>& tile, int columns, float (&ac
                     const int physical =
                         kt + rotation >= steps ? kt + rotation - steps : kt + rotation;
                     as[m] = tile.recovery[sequence & 1]
-                                .scales[csf_pair::scale_word(sr, physical * 2 + ki)];
+                                .scales[csf_pair::scale_word(sr, physical * (S::step / 64) + ki)];
                 } else
                     as[m] = tile.recovery[stage].scales[ki * 64 + sr];
             }
@@ -1078,7 +1091,7 @@ __global__ __launch_bounds__(S::threads, S::min_blocks) void contract(
             if constexpr (Role == 0) {
                 common::cta_mbarrier_wait(s.scale_empty + slot, 1 ^ phase);
                 const auto view = common::csf32_dev::expert_csf_view(bank.csf, phys);
-                restore<S>(s.recovery[slot], view, row0, intermediate, 2 * k_tiles);
+                restore<S>(s.recovery[slot], view, row0, intermediate, (S::step / 64) * k_tiles);
                 __syncwarp();
                 common::cta_mbarrier_arrive(s.scale_full + slot);
             } else {
@@ -1198,8 +1211,10 @@ void launch(const RoutedMoeSpec& spec, const MoeExpertsView& experts, const Nvfp
                 maps, bank, experts.calibration, grp, sc.mid_codes, sc.mid_scales, sc.routed_sum,
                 spec.ffn.activation.clamp_limit, h, i, pitch, 0.F);
         };
-        if constexpr (Columns <= 64) {
-            constexpr int depth = Gate ? 4096 : 1024;
+        if constexpr (Cache && Columns <= 64) {
+            issue.template operator()<1024>();
+        } else if constexpr (Columns <= 64) {
+            constexpr int depth = Gate ? 4096 : 2048;
             if (k == depth)
                 issue.template operator()<depth>();
             else
@@ -1209,8 +1224,15 @@ void launch(const RoutedMoeSpec& spec, const MoeExpertsView& experts, const Nvfp
         }
         CUDA_CHECK(cudaGetLastError());
     };
-    run.template operator()<1, 16>();
-    run.template operator()<2, 64>();
+    // At K=1024 a complete down scale panel fits alongside both TMA
+    // stages. Four consumer warps suffice for the short column buckets.
+    if (!Gate && k == 1024) {
+        run.template operator()<1, 16, true>();
+        run.template operator()<2, 64, true>();
+    } else {
+        run.template operator()<1, 16>();
+        run.template operator()<2, 64>();
+    }
     if constexpr (!Gate) {
         if (k <= Shape<false, 128, true>::max_k && k >= h / 2)
             run.template operator()<3, 128, true>();

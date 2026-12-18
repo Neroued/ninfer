@@ -769,14 +769,20 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
             if (width == 2) {
                 const ClampedSwiGluAct act{spec.ffn.activation.clamp_limit};
                 const int blocks = sm_count * (I < H / 2 ? 8 : 6);
-                csf_pair::contract<true><<<blocks, 256, H * 4, stream>>>(
-                    in_codes, in_scales, experts.bank.gate_up, experts.calibration, grp,
-                    scratch.mid_codes, scratch.mid_scales, nullptr, act, H, I);
-                CUDA_CHECK(cudaGetLastError());
-                csf_pair::contract<false><<<blocks, 256, I * 4, stream>>>(
-                    scratch.mid_codes, scratch.mid_scales, experts.bank.down, experts.calibration,
-                    grp, nullptr, nullptr, scratch.routed_sum, act, H, I);
-                CUDA_CHECK(cudaGetLastError());
+                const auto launch = [&]<int Hidden, int Intermediate>() {
+                    csf_pair::contract<true, Hidden, Intermediate><<<blocks, 256, H * 4, stream>>>(
+                        in_codes, in_scales, experts.bank.gate_up, experts.calibration, grp,
+                        scratch.mid_codes, scratch.mid_scales, nullptr, act, H, I);
+                    CUDA_CHECK(cudaGetLastError());
+                    csf_pair::contract<false, Hidden, Intermediate><<<blocks, 256, I * 4, stream>>>(
+                        scratch.mid_codes, scratch.mid_scales, experts.bank.down, experts.calibration,
+                        grp, nullptr, nullptr, scratch.routed_sum, act, H, I);
+                    CUDA_CHECK(cudaGetLastError());
+                };
+                if (H == 4096 && I == 2048)
+                    launch.template operator()<4096, 2048>();
+                else
+                    launch.template operator()<0, 0>();
                 return;
             }
             if (use_tma && (tma_cols == 256 ||

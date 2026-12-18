@@ -401,7 +401,7 @@ TEST_CASE("NVFP4 & NVFP4_MUL MoE (Swizzled & Csf32, Decode & Grouped MMA, All Ac
                    false, 303);
 
     // The fifth token raises two of four experts from two to three assignments.
-    for (int tokens : {4, 5}) {
+    for (int tokens : {4, 5, 34}) {
         run_nvfp4_case(ctx, 1024, 1024, 4, 2, tokens, QType::NVFP4_MUL, QuantLayout::Csf32, clamped,
                        ExpertSubsetKind::All, MoeEpilogue::Write, DType::BF16, false, true, false,
                        true, 304);
@@ -437,9 +437,11 @@ TEST_CASE("NVFP4 & NVFP4_MUL MoE (Swizzled & Csf32, Decode & Grouped MMA, All Ac
     }
 
     // Two tokens reuse weight blocks with sparse and dense exception pages.
-    run_nvfp4_case(ctx, 1024, 1024, 2, 2, 2, QType::NVFP4_MUL, QuantLayout::Csf32,
-                   {MoeActivationKind::ClampedSwiGlu, 10.F}, ExpertSubsetKind::All,
-                   MoeEpilogue::Write, DType::BF16, false, true, false, true, 807);
+    for (const auto& [hidden, intermediate] : {std::pair{1024, 1024}, std::pair{4096, 2048}}) {
+        run_nvfp4_case(ctx, hidden, intermediate, 2, 2, 2, QType::NVFP4_MUL, QuantLayout::Csf32,
+                       {MoeActivationKind::ClampedSwiGlu, 10.F}, ExpertSubsetKind::All,
+                       MoeEpilogue::Write, DType::BF16, false, true, false, true, 807);
+    }
 
     // The live prefix crosses both scale-cache reuse thresholds on replay.
     run_nvfp4_case(ctx, 512, 512, 2, 1, 1025, QType::NVFP4_MUL, QuantLayout::Csf32,
@@ -1293,7 +1295,8 @@ TEST_CASE(
               {257, ActivationPolicy::A16Only, false},
               {385, ActivationPolicy::A16Only, true},
               {512, ActivationPolicy::A16Only, false},
-              {514, ActivationPolicy::A16Only, true}}) {
+              {514, ActivationPolicy::A16Only, true},
+              {1025, ActivationPolicy::A16Only, false}}) {
             CAPTURE(tokens);
             CAPTURE(separate);
             const RoutedMoeSpec spec{{H, I, q, q, layout, layout, policy, policy, act}, E, K};

@@ -84,16 +84,6 @@ __global__ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void mla_
         }
         common::cta_mbarrier_fence_init();
     }
-    // Resolve only this split's selected pools once. Keeping the indirection out
-    // of the mainloop lets the idle QK partner prefetch while softmax runs.
-    if constexpr (!Gather)
-        for (int i = start / 4 + tid; i < min(work.pools, (stop + 3) / 4); i += Threads) {
-            const int token =
-                (work.pools == work.end / 4 ? i : a.ids[std::int64_t(work.row) * a.top + i]) * 4;
-            s.chunks[i] =
-                int((std::uint64_t(__ldg(table + token / 64)) << 1) + unsigned(token % 64) * 8);
-        }
-    __syncthreads();
     unsigned qf[32 / Parts][4];
     // Stage Q through the initially free latent buffer. Vector global reads and
     // LDSM replace scalar fragment loads; retire them before the first TMA tile.
@@ -103,6 +93,14 @@ __global__ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void mla_
                                         a.mapped + (local * 64 + head_base + h) * 512 + d);
     }
     common::cp_commit();
+    // Overlap the query copy with indirection through the selection and page tables.
+    if constexpr (!Gather)
+        for (int i = start / 4 + tid; i < min(work.pools, (stop + 3) / 4); i += Threads) {
+            const int token =
+                (work.pools == work.end / 4 ? i : a.ids[std::int64_t(work.row) * a.top + i]) * 4;
+            s.chunks[i] =
+                int((std::uint64_t(__ldg(table + token / 64)) << 1) + unsigned(token % 64) * 8);
+        }
     common::cp_wait<0>();
     __syncthreads();
 #pragma unroll
@@ -245,7 +243,7 @@ __global__ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void mla_
                 score[n][1] += other.y;
                 score[n][2] += other.z;
                 score[n][3] += other.w;
-                if constexpr (Tokens == 32) {
+                if constexpr (Tokens == 32 && !Direct) {
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         if (k0 + n * 8 + col * 2 + j % 2 >= stop) score[n][j] = -CUDART_INF_F;
@@ -253,7 +251,7 @@ __global__ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void mla_
                     }
                 }
             }
-            if constexpr (Tokens == 16) {
+            if constexpr (Tokens == 16 || Direct) {
                 // Only the final tile of a split can be incomplete.
                 if (k0 + Tokens > stop) {
 #pragma unroll
@@ -369,13 +367,20 @@ __global__ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void mla_
     }
 }
 
-__global__ __launch_bounds__(256) void mla_merge_kernel(const __grid_constant__ Arguments a) {
+__global__ __launch_bounds__(128) void mla_merge_kernel(const __grid_constant__ Arguments a) {
     if (a.splits == 1) return;
     const int local = blockIdx.x / 64, head = blockIdx.x % 64, tid = threadIdx.x;
     const auto work = a.work(local);
     if (!work.size) return;
     const int splits = a.split_count(work);
     if (splits == 1) return;
+    // Issue the first pair of numerator reads alongside the warp's
+    // reduction. Every live split merge has both of these partials.
+    const auto load = [&](int split) {
+        return *reinterpret_cast<const float4*>(a.numerator + a.partial(local, split, head) * 512 +
+                                                tid * 4);
+    };
+    const float4 first = load(0), second = load(1);
     __shared__ float weights[32], denominator;
     if (tid < 32) {
         float maximum = tid < splits ? a.maximum[a.partial(local, tid, head)] : -CUDART_INF_F;
@@ -393,16 +398,21 @@ __global__ __launch_bounds__(256) void mla_merge_kernel(const __grid_constant__ 
         }
     }
     __syncthreads();
-    float x = 0, y = 0;
-    for (int s = 0; s < splits; ++s) {
-        const auto value = *reinterpret_cast<const float2*>(
-            a.numerator + a.partial(local, s, head) * 512 + tid * 2);
-        x += weights[s] * value.x;
-        y += weights[s] * value.y;
-    }
+    float4 acc{};
+    const auto add = [&](float4 v, float w) {
+        acc.x += w * v.x;
+        acc.y += w * v.y;
+        acc.z += w * v.z;
+        acc.w += w * v.w;
+    };
+    add(first, weights[0]);
+    add(second, weights[1]);
+#pragma unroll 4
+    for (int s = 2; s < splits; ++s) add(load(s), weights[s]);
     const float inv = __frcp_rn(denominator);
-    *reinterpret_cast<unsigned*>(a.mapped + (local * 64 + head) * 512 + tid * 2) =
-        common::pack_bf16x2(x * inv, y * inv);
+    common::store_vec(a.mapped + (local * 64 + head) * 512 + tid * 4,
+                      make_uint2(common::pack_bf16x2(acc.x * inv, acc.y * inv),
+                                 common::pack_bf16x2(acc.z * inv, acc.w * inv)));
 }
 
 } // namespace ninfer::ops::sm12x_attn::kpool

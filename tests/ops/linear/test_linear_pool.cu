@@ -60,6 +60,8 @@ TEST_CASE("BF16 EVERY generic pool kernel + Uniform Split-K + TailWave Split-K m
     const ShapeCase cases[] = {
         {256, 512, 1},
         {128, 4097, 1},
+        {256, 128, 128},
+        {192, 128, 129},
         {256, 512, 3},
         {256, 512, 16},
         {512, 1024, 65},
@@ -176,7 +178,8 @@ TEST_CASE("BF16 EVERY generic pool kernel + Uniform Split-K + TailWave Split-K m
 namespace {
 
 bool verify_pool(DeviceContext& dev, QType qtype, int n, int k, int t, ActivationPolicy policy,
-                 double a16_tol, double quantized_tol, int uniform_splits = 0, bool with_bias = false) {
+                 double a16_tol, double quantized_tol, int uniform_splits = 0, bool with_bias = false,
+                 ProjectionKind kind = ProjectionKind::Linear) {
     if (!common::target_capabilities().supports_linear_qtype(qtype)) { return false; }
     const auto exec = dev.compute_view();
     auto wb = make_test_weight(dev, qtype, n, k, 0x555ULL ^ t);
@@ -184,7 +187,8 @@ bool verify_pool(DeviceContext& dev, QType qtype, int n, int k, int t, Activatio
         wb.weight.input_scale = 16.0F;
     }
     prepare_test_weight(wb, exec);
-    const auto candidates = tuning::inspect_linear_pool(qtype, wb.weight.layout, n, k, t, policy, with_bias);
+    const auto candidates = tuning::inspect_linear_pool(qtype, wb.weight.layout, n, k, t, policy,
+                                                         with_bias, false, false, kind);
     if (candidates.empty()) { return false; }
 
     const auto h_x = make_host_bf16(static_cast<std::size_t>(k) * t, 0x666ULL ^ t);
@@ -196,12 +200,19 @@ bool verify_pool(DeviceContext& dev, QType qtype, int n, int k, int t, Activatio
     if (with_bias) { d_bias.copy_from_host(bias.data(), d_bias.size()); }
     const Tensor b(d_bias.span(), DType::BF16, {n});
     std::vector<double> ref;
-    reference_linear_f64(wb.host_view, h_x.data(), t, with_bias ? bias.data() : nullptr,
-                         nullptr, {}, ref);
+    constexpr float clamp = 3.0F;
+    const bool gate = kind == ProjectionKind::SwiGlu;
+    if (gate) {
+        reference_linear_swiglu_f64(wb.host_view, h_x.data(), t, with_bias ? bias.data() : nullptr,
+                                    clamp, {}, ref);
+    } else {
+        reference_linear_f64(wb.host_view, h_x.data(), t, with_bias ? bias.data() : nullptr,
+                             nullptr, {}, ref);
+    }
 
     std::vector<std::uint16_t> got(ref.size());
     CanaryDeviceBuffer d_out(dev.device_id(), got.size() * sizeof(got[0]));
-    Tensor out(d_out.span(), DType::BF16, {n, t});
+    Tensor out(d_out.span(), DType::BF16, {gate ? n / 2 : n, t});
     for (const auto& candidate : candidates) {
         auto split_k = candidate.split_k;
         auto workspace_bytes = candidate.workspace_bytes;
@@ -215,9 +226,14 @@ bool verify_pool(DeviceContext& dev, QType qtype, int n, int k, int t, Activatio
         }
         CanaryDeviceBuffer workspace(dev.device_id(), workspace_bytes);
         WorkspaceArena ws(workspace.span());
-        tuning::launch_linear_pool_candidate(candidate.kernel_id, split_k, candidate.raster, x,
-                                              wb.weight, out, policy, ws, exec,
-                                              {.bias = with_bias ? &b : nullptr});
+        if (gate) {
+            tuning::launch_derived_pool_candidate(candidate, x, wb.weight, out, {}, policy, ws, exec,
+                                                   with_bias ? &b : nullptr, clamp);
+        } else {
+            tuning::launch_linear_pool_candidate(candidate.kernel_id, split_k, candidate.raster, x,
+                                                  wb.weight, out, policy, ws, exec,
+                                                  {.bias = with_bias ? &b : nullptr});
+        }
         dev.synchronize();
         CHECK(workspace.verify_guards());
         CHECK(d_out.verify_guards());
@@ -251,6 +267,20 @@ TEST_CASE("Quantized linear pool candidates match the FP64 reference") {
         covered += verify_pool(dev, QType::INT4_ROW_FP32, 256, 1024, t, a8, 3.0e-2, 8.0e-2) ? 1 : 0;
         covered += verify_pool(dev, QType::INT4_G128_FP32, 256, 1024, t, a8, 3.0e-2, 8.0e-2) ? 1 : 0;
         covered += verify_pool(dev, QType::INT4_G256_FP32, 256, 1024, t, a8, 3.0e-2, 8.0e-2) ? 1 : 0;
+    }
+    for (int t : {1, 8, 17}) {
+        REQUIRE(verify_pool(dev, QType::Q8_G32_FP16, 64, 16384, t, a16, 1.5e-2, 0.0));
+    }
+    for (int t : {48, 64}) {
+        REQUIRE(verify_pool(dev, QType::MXFP8, 256, 4096, t, a8, 2.0e-2, 0.12, 0, false,
+                            ProjectionKind::SwiGlu));
+    }
+    // Full fragments, a partial final row group and a partial token tile.
+    for (auto q : {QType::FP8_E4M3FN_BLOCK128X128_FP32, QType::MXFP8, QType::Q8_G32_FP16}) {
+        for (int t : {32, 33}) {
+            REQUIRE(verify_pool(dev, q, 256, 4096, t, a16, 2.0e-2, 0.0, 0, t == 33,
+                                ProjectionKind::SwiGlu));
+        }
     }
     (void)verify_pool(dev, QType::FP8_E4M3FN_BLOCK128X128_FP32, 192, 128, 129, a16, 2.0e-2, 0.0);
     for (bool with_bias : {false, true}) {

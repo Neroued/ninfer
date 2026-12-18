@@ -21,6 +21,13 @@ bool dispatch_fp8_block_a16(std::uint32_t id, const Fp8BlockLaunchArgs& a) {
     };
     auto go_sk = [&]<class S>() {
         with_fp8_block_output_epilogue(a, [&](auto out, auto ep) {
+            if constexpr (std::is_same_v<decltype(out), ContiguousBf16Output> &&
+                          std::is_same_v<decltype(ep), IdentityEpilogue>) {
+                using Fixed = NativeFp8ScheduleInstance<S, 4096>;
+                if (a.k == Fixed::kStaticK) {
+                    return launch_native_fp8_a16_sliced_k<Fixed>(ops, out, ep, a.device_id, a.stream);
+                }
+            }
             launch_native_fp8_a16_sliced_k<S>(ops, out, ep, a.device_id, a.stream);
         });
         return true;

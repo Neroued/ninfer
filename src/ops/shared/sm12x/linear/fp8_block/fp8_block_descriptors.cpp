@@ -58,9 +58,11 @@ constexpr std::array kDefaultFp8BlockDescriptors = std::to_array<KernelDescripto
     mk(kFp8BlockMma_16x32_K128,  "fp8_block_mma_16x32_k128",  KernelArchetype::CpAsyncMma, 16,  32, 128, 1, 2, 24576, 1, 128, 1, kMaxT,    0.89, 0.72, 1.0),
     mk(kFp8BlockMma_32x16_K128,  "fp8_block_mma_32x16_k128",  KernelArchetype::CpAsyncMma, 32,  16, 128, 1, 2, 24576, 1, 128, 1, kMaxT,    0.89, 0.72, 1.0),
     mk(kFp8BlockMma_32x32_K128,  "fp8_block_mma_32x32_k128",  KernelArchetype::CpAsyncMma, 32,  32, 128, 1, 2, 24576, 1, 128, 1, kMaxT, 0.90, 0.76, 1.0),
+    mk(kFp8BlockMma_48x32_K128,  "fp8_block_mma_48x32_k128",  KernelArchetype::CpAsyncMma, 48,  32, 128, 1, 2, 29056, 1, 128, 1, kMaxT, 0.91, 0.80, 1.0),
     mk(kFp8BlockMma_48x64_K128,  "fp8_block_mma_48x64_k128",  KernelArchetype::CpAsyncMma, 48,  64, 128, 1, 2, 49152, 1, 128, 1, kMaxT, 0.91, 0.82, 1.0),
     mk(kFp8BlockMma_64x32_K128,  "fp8_block_mma_64x32_k128",  KernelArchetype::CpAsyncMma, 64,  32, 128, 1, 2, 32768, 1, 128, 1, kMaxT, 0.91, 0.80, 1.0),
     mk(kFp8BlockMma_64x64_K128,  "fp8_block_mma_64x64_k128",  KernelArchetype::CpAsyncMma, 64,  64, 128, 1, 2, 49152, 1, 128, 1, kMaxT, 0.91, 0.84, 1.0),
+    mk(kFp8BlockMma_96x64_K128,  "fp8_block_mma_96x64_k128",  KernelArchetype::CpAsyncMma, 96, 64, 128, 1, 1, 57344, 1, 128, 1, kMaxT, 0.92, 0.86, 1.1),
     mk(kFp8BlockMma_128x64_K128, "fp8_block_mma_128x64_k128", KernelArchetype::CpAsyncMma, 128, 64, 128, 1, 1, 65536, 1, 128, 1, kMaxT, 0.91, 0.86, 1.0),
     // A16 TMA MMA (K % 128 == 0)
     mk(kFp8BlockTma_64x64_K128_RG8,   "fp8_block_tma_64x64_k128_rg8",   KernelArchetype::TmaMma, 64,  64,  128, 1, 1, 49152, 128, 128, 1, kMaxT, 0.93, 0.88, 1.1),

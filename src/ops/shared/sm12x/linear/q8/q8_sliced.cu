@@ -79,6 +79,22 @@ void launch_grouped_sliced_k(const Q8LinearOperands& operands, Output output, Ep
 
 bool dispatch_q8_sliced(std::uint32_t id, const Q8LaunchArgs& a) {
     const Q8LinearOperands ops{a.x, a.codes, a.scales, a.rows, a.k, a.tokens, a.padded_k};
+    // Deep reductions benefit from staggering consecutive CTAs over the
+    // K range. A single stage permits wider K groups without spilling.
+    if (a.k == 16384 && !a.is_split && !a.bias && !a.residual) {
+        const auto deep = [&]<int Tokens, int Warps>() {
+            using S = Q8A16SlicedKMmaSchedule<Tokens, Warps, 1, 1, Q8ScaleAccess::Shared,
+                Cache::ca, Cache::cg, Q8ActivationStage::PaddedZero, 16384, Tokens, false, 1>;
+            launch_sliced_k<S>(ops, ContiguousBf16Output{a.out, a.rows}, IdentityEpilogue{},
+                               a.device_id, a.stream);
+            return true;
+        };
+        switch (id) {
+        case kQ8Sliced_T8_KW16: return deep.template operator()<8, 16>();
+        case kQ8Sliced_T16_KW8: return deep.template operator()<16, 8>();
+        case kQ8Sliced_T32_KW8: return deep.template operator()<32, 8>();
+        }
+    }
     auto go_sk = [&]<class S>() {
         with_q8_output_epilogue(a, [&](auto out, auto ep) {
             launch_sliced_k<S>(ops, out, ep, a.device_id, a.stream);

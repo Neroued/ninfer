@@ -2,21 +2,34 @@
 #include "shared/sm12x/linear/fp8_block/fp8_block_a16_tma.cuh"
 #include "shared/sm12x/linear/fp8_block/fp8_block_a8_tma.cuh"
 #include "shared/sm12x/linear/fp8_block/fp8_block_operands.cuh"
-#include "shared/sm12x/linear/fp8_common/native_a16.cuh"
+#include "shared/sm12x/linear/fp8_common/paired_mma.cuh"
 #include "shared/sm12x/linear/fp8_common/native_a16_sliced_k.cuh"
 
 namespace ninfer::ops::sm12x::fp8_block {
 
 using namespace ninfer::ops::sm12x::fp8_native;
 
-template <class S>
-struct PairWarps : S {
-    static constexpr bool kPairAcrossWarps = true;
+// The FP32-scale fast path can issue all scale loads asynchronously.
+struct FloatScaleOperands {
+    using InputType = __nv_bfloat16;
+    using ScaleType = float;
+    const InputType* x;
+    const std::uint8_t* codes;
+    const void* scales;
+    static constexpr bool scale_is_bf16 = false;
+    int rows, k, tokens;
+};
+
+struct ClampedGate {
+    float limit;
+    __device__ __forceinline__ float operator()(int, float gate, float up) const {
+        return swiglu_fast_silu_mul(fminf(gate, limit), fmaxf(-limit, fminf(up, limit)));
+    }
 };
 
 template <class S>
-struct RegisterWeights : S {
-    static constexpr bool kRegisterWeights = true;
+struct PairWarps : S {
+    static constexpr bool kPairAcrossWarps = true;
 };
 
 bool dispatch_fp8_block_swiglu(std::uint32_t id, const Fp8BlockLaunchArgs& a, float clamp_limit,
@@ -36,6 +49,14 @@ bool dispatch_fp8_block_swiglu(std::uint32_t id, const Fp8BlockLaunchArgs& a, fl
     };
     auto go_sk = [&]<class S>() {
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
+            if constexpr (S::kBlockRows == 16) {
+                if (a.k == 4096) {
+                    launch_native_fp8_a16_sliced_k<NativeFp8ScheduleInstance<S, 4096>>(
+                        ops16, bf16_out, SwiGluPairEpilogue<decltype(prod)>{prod}, a.device_id,
+                        a.stream, SwiGluBranchRows<S::kBlockRows / 2>{});
+                    return;
+                }
+            }
             launch_native_fp8_a16_sliced_k<S>(
                 ops16, bf16_out, SwiGluPairEpilogue<decltype(prod)>{prod}, a.device_id, a.stream,
                 SwiGluBranchRows<S::kBlockRows / 2>{});
@@ -43,10 +64,30 @@ bool dispatch_fp8_block_swiglu(std::uint32_t id, const Fp8BlockLaunchArgs& a, fl
         return true;
     };
     auto go_mma = [&]<class S>() {
+        if constexpr (S::kBlockTokens == 32 || S::kBlockRows == 96) {
+            if (a.k == 4096 && !a.bias && clamp_limit > 0 && !a.scale_is_bf16) {
+                const FloatScaleOperands p{a.x, a.codes, a.scales,
+                                           a.m, a.k, a.n};
+                using Fixed = NativeFp8ScheduleInstance<RegisterWeights<S>, 4096>;
+                launch_native_fp8_a16_mma<Fixed>(
+                    p, bf16_out, PairedMmaProduct<ClampedGate>{{clamp_limit}}, a.device_id,
+                    a.stream, PairedMmaRows{});
+                return true;
+            }
+        }
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
+            if constexpr (S::kBlockRows >= 48 && S::kBlockTokens <= 64) {
+                if (a.k == 4096) {
+                    using Fixed = NativeFp8ScheduleInstance<RegisterWeights<S>, 4096>;
+                    launch_native_fp8_a16_mma<Fixed>(
+                        ops16, bf16_out, PairedMmaProduct<decltype(prod)>{prod}, a.device_id,
+                        a.stream, PairedMmaRows{});
+                    return;
+                }
+            }
             launch_native_fp8_a16_mma<RegisterWeights<S>>(
-                ops16, bf16_out, SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod}, a.device_id, a.stream,
-                SwiGluRowMajorMmaRows<S>{});
+                ops16, bf16_out, PairedMmaProduct<decltype(prod)>{prod}, a.device_id, a.stream,
+                PairedMmaRows{});
         });
         return true;
     };

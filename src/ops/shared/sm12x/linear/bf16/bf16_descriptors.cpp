@@ -26,6 +26,8 @@ inline constexpr auto kDefaultBf16Descriptors = std::to_array<sm12x::KernelDescr
     // Sliced-K MMA (general T >= 1, no artificial walls!)
     make_kernel_descriptor(kBf16Sliced_16x8_KW16,  "bf16_sliced_16x8_kw16",  kSpecSliced_16x8_KW16, 98304, 1, 8, 1, kMaxT, 0.92, 0.58, 0.8),
     make_kernel_descriptor(kBf16Sliced_16x8_KW8,   "bf16_sliced_16x8_kw8",   kSpecSliced_16x8_KW8,  49152, 1, 8, 1, kMaxT, 0.92, 0.58, 0.8),
+    make_kernel_descriptor(kBf16Sliced_16x16_KW8,  "bf16_sliced_16x16_kw8",  kSpecSliced_16x16_KW8, 65536, 1, 8, 1, kMaxT, 0.92, 0.64, 0.8),
+    make_kernel_descriptor(kBf16Sliced_16x16_KW4,  "bf16_sliced_16x16_kw4",  kSpecSliced_16x16_KW4, 65536, 1, 8, 1, kMaxT, 0.92, 0.64, 0.8),
     make_kernel_descriptor(kBf16Sliced_16x32_KW8,  "bf16_sliced_16x32_kw8",  kSpecSliced_16x32_KW8, 98304, 1, 8, 1, kMaxT, 0.91, 0.70, 0.9),
     make_kernel_descriptor(kBf16Sliced_32x8_KW4,   "bf16_sliced_32x8_kw4",   kSpecSliced_32x8_KW4,  40960, 1, 8, 1, kMaxT, 0.93, 0.58, 0.7),
     make_kernel_descriptor(kBf16Sliced_32x16_KW4,  "bf16_sliced_32x16_kw4",  kSpecSliced_32x16_KW4, 49152, 1, 8, 1, kMaxT, 0.93, 0.65, 0.8),
@@ -38,6 +40,7 @@ inline constexpr auto kDefaultBf16Descriptors = std::to_array<sm12x::KernelDescr
     make_kernel_descriptor(kBf16CpAsync_64x64_K64,  "bf16_cpasync_64x64_k64",  kSpecCpAsync_64x64_K64,  49152, 1, 1,   1, kMaxT, 0.88, 0.78, 1.1),
     // TMA Warp-Specialized MMA (ALL ZERO SPILL, general T >= 1!)
     make_kernel_descriptor(kBf16Tma_64x32_K64,    "bf16_tma_64x32_k64",    kSpecTma_64x32_K64,    36992, 1, 8,   1, kMaxT, 0.90, 0.78, 1.1),
+    make_kernel_descriptor(kBf16Tma_48x64_K64,    "bf16_tma_48x64_k64",    kSpecTma_48x64_K64,    28800, 1, 8,   1, kMaxT, 0.92, 0.85, 1.1),
     make_kernel_descriptor(kBf16Tma_64x64_K64,    "bf16_tma_64x64_k64",    kSpecTma_64x64_K64,    49280, 1, 8,   1, kMaxT, 0.93, 0.86, 1.1),
     make_kernel_descriptor(kBf16Tma_64x64_K64_S2, "bf16_tma_64x64_k64_s2", kSpecTma_64x64_K64_S2, 32896, 1, 8,   1, kMaxT, 0.93, 0.88, 1.1),
     make_kernel_descriptor(kBf16Tma_64x64_K128,   "bf16_tma_64x64_k128",   kSpecTma_64x64_K128,   98432, 1, 128, 1, kMaxT, 0.92, 0.88, 1.1),

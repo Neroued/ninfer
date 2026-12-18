@@ -385,6 +385,8 @@ bool swiglu_kernel_supports_fused(QType qtype, const sm12x::KernelDescriptor& d,
     }
     if ((qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 || qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16)) {
         if (want_pkt != SwiGluPacketKind::None) { return false; }
+        // The paired A16 fragment predicates the last eight-row group.
+        if (d.archetype == sm12x::KernelArchetype::CpAsyncMma) { return true; }
         if (d.id == fp8_block::kFp8BlockA8Tma_192x96_K128_S2 ||
             d.id == fp8_block::kFp8BlockA8Tma_192x128_K128_S2) {
             return (gate_up_rows % d.bm) == 0 && (half_n % 32) == 0;
@@ -434,6 +436,8 @@ bool swiglu_kernel_supports_fused(QType qtype, const sm12x::KernelDescriptor& d,
         return true;
     }
     if (qtype == QType::BF16) {
+        // A TMA gate needs whole 16-row fragments in each branch.
+        if (d.archetype == sm12x::KernelArchetype::TmaMma && d.bm % 32 != 0) { return false; }
         // A one-row CTA cannot produce both halves of a fused gate.
         if (d.bm < 2) { return false; }
         if (want_pkt != SwiGluPacketKind::None) { return false; }

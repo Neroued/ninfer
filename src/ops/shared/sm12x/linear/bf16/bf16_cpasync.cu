@@ -14,10 +14,10 @@ struct Projection {
 
 // The second grid axis adds independent CTAs without increasing the K
 // reduction depth or allocating a temporary concatenated matrix.
-template <GemmKernelSpec Spec, bool FullTokens>
+template <GemmKernelSpec Spec, bool FullTokens, bool Paired>
 __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks)
-void bf16_pair_kernel(Projection first, Projection second, int tokens) {
-    const auto& lane = blockIdx.y == 0 ? first : second;
+void bf16_short_kernel(Projection first, Projection second, int tokens) {
+    const auto& lane = !Paired || blockIdx.y == 0 ? first : second;
     // Token tiles of the same row strip run together to reuse weights.
     const TileWork tile{.tile_m     = static_cast<int>(blockIdx.z),
                         .tile_n     = static_cast<int>(blockIdx.x),
@@ -49,15 +49,15 @@ SM12X_HD constexpr auto pair_tma_schedule() {
 
 // A single whole-K TMA transaction per operand leaves all eight warps
 // available to compute, with two independent tiles resident on each SM.
-template <int Rows, int Columns>
-__global__ __launch_bounds__(256, 2) void bf16_pair_tma_kernel(
+template <int Rows, int Columns, bool Paired>
+__global__ __launch_bounds__(256, 2) void bf16_short_tma_kernel(
     const __grid_constant__ Bf16TmaDescriptors a, const __grid_constant__ Bf16TmaDescriptors b,
     ContiguousBf16Output y0, ContiguousBf16Output y1, int tokens) {
     constexpr auto spec = pair_tma_schedule<Rows, Columns>();
     constexpr int bytes = bf16_tma_tensor_bytes<spec>();
     static_assert(spec.consumer_warps() == 8);
-    const auto& desc = blockIdx.y == 0 ? a : b;
-    const auto out   = blockIdx.y == 0 ? y0 : y1;
+    const auto& desc = !Paired || blockIdx.y == 0 ? a : b;
+    const auto out   = !Paired || blockIdx.y == 0 ? y0 : y1;
     const int row    = static_cast<int>(blockIdx.z) * Rows;
     const int token  = static_cast<int>(blockIdx.x) * Columns;
     extern __shared__ __align__(128) unsigned char raw[];
@@ -81,6 +81,73 @@ __global__ __launch_bounds__(256, 2) void bf16_pair_tma_kernel(
         out, IdentityEpilogue{}, raw, acc, row, token, out.ld, tokens);
 }
 
+// Both projections use the same complete reduction tile. A single lane
+// eliminates the second descriptor load and the grid-Y selection.
+template <bool Paired>
+bool launch_short_projection(Projection first, Projection second, int tokens, int device,
+                             cudaStream_t stream, std::uint32_t id) {
+    constexpr auto base = kSpecCpAsync_64x16_K128;
+    const int rows = first.out.ld;
+    const auto run = [&]<int Columns>() {
+        constexpr auto spec  = pair_schedule<Columns>();
+        constexpr auto bytes = bf16_cpasync_smem_bytes<spec>();
+        const dim3 grid(common::div_up(tokens, Columns), Paired ? 2 : 1, rows / spec.tile.m);
+        if (tokens % Columns == 0) {
+            bf16_short_kernel<spec, true, Paired><<<grid, spec.threads(), bytes, stream>>>(
+                first, second, tokens);
+        } else {
+            bf16_short_kernel<spec, false, Paired><<<grid, spec.threads(), bytes, stream>>>(
+                first, second, tokens);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    };
+    const auto tma = [&]<int Rows, int Columns>() {
+        constexpr auto spec = pair_tma_schedule<Rows, Columns>();
+        const auto maps     = [&](Projection p) {
+            return Bf16TmaDescriptors{
+                make_bf16_tma_map<spec.tile.k, false>(p.w, rows, base.static_k, Rows),
+                make_bf16_tma_map<spec.tile.k, false>(p.x, tokens, base.static_k, Columns)};
+        };
+        constexpr int bytes   = bf16_tma_tensor_bytes<spec>() + sizeof(std::uint64_t);
+        constexpr auto kernel = bf16_short_tma_kernel<Rows, Columns, Paired>;
+        const int m           = rows / Rows;
+        const int n           = common::div_up(tokens, Columns);
+        const dim3 grid(n, Paired ? 2 : 1, m);
+        common::prepare_shared<bytes, kernel, true>(device);
+        const auto alt = Paired ? maps(second) : Bf16TmaDescriptors{};
+        kernel<<<grid, 256, bytes, stream>>>(maps(first), alt, first.out, second.out, tokens);
+        CUDA_CHECK(cudaGetLastError());
+    };
+    if constexpr (!Paired) {
+        switch (id) {
+        case kBf16CpAsync_64x32_K64: run.template operator()<32>(); return true;
+        case kBf16CpAsync_64x64_K64: run.template operator()<64>(); return true;
+        case kBf16Tma_64x128_K64: tma.template operator()<64, 128>(); return true;
+        case kBf16Tma_128x64_K128:
+            if (rows % 128 != 0) { return false; }
+            tma.template operator()<128, 64>();
+            return true;
+        default: return false;
+        }
+    }
+    // Small grids benefit from the shorter cp.async launch. Once several
+    // token tiles share each row strip, issue two whole-K TMA loads. The
+    // taller tile reuses activation lines across more rows on medium strips.
+    // Wider tiles halve the number of weight reads on long strips.
+    if (tokens <= 16) {
+        run.template operator()<16>();
+    } else if (tokens <= 128) {
+        run.template operator()<32>();
+    } else if (tokens <= 192) {
+        run.template operator()<64>();
+    } else if (rows % 128 == 0 && tokens > 512 && tokens <= 1536) {
+        tma.template operator()<128, 64>();
+    } else {
+        tma.template operator()<64, 128>();
+    }
+    return true;
+}
+
 } // namespace
 
 bool try_launch_pair(const Tensor& x0, const Tensor& x1, const Weight& w0, const Weight& w1,
@@ -93,57 +160,17 @@ bool try_launch_pair(const Tensor& x0, const Tensor& x1, const Weight& w0, const
                           static_cast<const __nv_bfloat16*>(w.qdata),
                           {static_cast<__nv_bfloat16*>(y.data), w.n}};
     };
-    const auto run = [&]<int Columns>() {
-        constexpr auto spec  = pair_schedule<Columns>();
-        constexpr auto bytes = bf16_cpasync_smem_bytes<spec>();
-        const dim3 grid(common::div_up(tokens, Columns), 2, w0.n / spec.tile.m);
-        if (tokens % Columns == 0) {
-            bf16_pair_kernel<spec, true><<<grid, spec.threads(), bytes, stream>>>(
-                lane(x0, w0, y0), lane(x1, w1, y1), tokens);
-        } else {
-            bf16_pair_kernel<spec, false><<<grid, spec.threads(), bytes, stream>>>(
-                lane(x0, w0, y0), lane(x1, w1, y1), tokens);
-        }
-        CUDA_CHECK(cudaGetLastError());
-    };
-    const auto tma = [&]<int Rows, int Columns>() {
-        constexpr auto spec = pair_tma_schedule<Rows, Columns>();
-        const auto maps     = [&](const Tensor& x, const Weight& w) {
-            return Bf16TmaDescriptors{
-                make_bf16_tma_map<spec.tile.k, false>(static_cast<const __nv_bfloat16*>(w.qdata),
-                                                          w.n, w.k, Rows),
-                make_bf16_tma_map<spec.tile.k, false>(static_cast<const __nv_bfloat16*>(x.data),
-                                                          tokens, w.k, Columns)};
-        };
-        constexpr int bytes   = bf16_tma_tensor_bytes<spec>() + sizeof(std::uint64_t);
-        constexpr auto kernel = bf16_pair_tma_kernel<Rows, Columns>;
-        const int m           = w0.n / Rows;
-        const int n           = common::div_up(tokens, Columns);
-        const dim3 grid(n, 2, m);
-        common::prepare_shared<bytes, kernel, true>(x0.device_id);
-        kernel<<<grid, 256, bytes, stream>>>(maps(x0, w0), maps(x1, w1), lane(x0, w0, y0).out,
-                                             lane(x1, w1, y1).out, tokens);
-        CUDA_CHECK(cudaGetLastError());
-    };
-    // Small grids benefit from the shorter cp.async launch. Once several
-    // token tiles share each row strip, issue two whole-K TMA loads. The
-    // taller tile reuses activation lines across more rows on medium strips.
-    // Wider tiles halve the number of weight reads on long strips.
-    if (tokens <= 16) {
-        run.template operator()<16>();
-    } else if (tokens <= 128) {
-        run.template operator()<32>();
-    } else if (tokens <= 192) {
-        run.template operator()<64>();
-    } else if (w0.n % 128 == 0 && tokens > 256 && tokens <= 1536) {
-        tma.template operator()<128, 64>();
-    } else {
-        tma.template operator()<64, 128>();
-    }
-    return true;
+    return launch_short_projection<true>(lane(x0, w0, y0), lane(x1, w1, y1), tokens, x0.device_id,
+                                         stream, 0);
 }
 
 bool dispatch_bf16_cpasync(std::uint32_t id, const Bf16LaunchArgs& a) {
+    constexpr auto base = kSpecCpAsync_64x16_K128;
+    if (a.k == base.static_k && !a.is_split && !a.bias && !a.residual && !a.split_partials &&
+        a.m % base.tile.m == 0 && a.m / base.tile.m <= 65535 &&
+        launch_short_projection<false>({a.x, a.w, {a.out, a.m}}, {}, a.n, a.device_id, a.stream, id)) {
+        return true;
+    }
     auto go = [&]<GemmKernelSpec Spec>() {
         with_bf16_output_epilogue(a, [&](auto out, auto ep) {
             launch_bf16_cpasync_mma<Spec>(a.x, a.w, out, ep, a.split_partials, a.sched, a.m, a.k,

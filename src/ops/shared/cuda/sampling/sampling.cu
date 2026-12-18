@@ -2446,6 +2446,17 @@ __global__ __launch_bounds__(kPathCands * 32, 1) void candidate_selector_walk_ke
     const auto seed         = __ldg(&configs[row].seed);
     const int position      = __ldg(base_positions + row);
     const int anchor_tok    = __ldg(anchors + row);
+    // The first predecessor is known before the candidate IDs arrive.
+    auto quantized_feature = [&](int token) {
+        const auto offset = static_cast<std::int64_t>(token == INT_MAX ? 0 : token) * kPathRank + tid;
+        return static_cast<float>(static_cast<const std::int8_t*>(pred_cb.data)[offset]) *
+               __half2float(pred_cb.scales[offset / 32]);
+    };
+    float anchor_feature = 0.0F;
+    if constexpr (Q8 && Single) {
+        if (tid < kPathRank) { anchor_feature = quantized_feature(anchor_tok); }
+    }
+
     // Positions are independent of predecessor choices. Warp zero draws
     // the next 32 uniforms together and selects the current one by lane.
     float random = 0.0F;
@@ -2516,13 +2527,12 @@ __global__ __launch_bounds__(kPathCands * 32, 1) void candidate_selector_walk_ke
             }
         } else {
             if (tid < kPathRank) {
-                const auto offset =
-                    static_cast<std::int64_t>(pred == INT_MAX ? 0 : pred) * kPathRank + tid;
                 float value;
                 if constexpr (Q8) {
-                    value = static_cast<float>(static_cast<const std::int8_t*>(pred_cb.data)[offset]) *
-                            __half2float(pred_cb.scales[offset / 32]);
+                    value = Single ? anchor_feature : quantized_feature(pred);
                 } else {
+                    const auto offset =
+                        static_cast<std::int64_t>(pred == INT_MAX ? 0 : pred) * kPathRank + tid;
                     value = __bfloat162float(static_cast<const __nv_bfloat16*>(pred_cb.data)[offset]);
                 }
                 product[tid] = value * h;

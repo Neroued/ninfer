@@ -67,8 +67,6 @@ inline Fp8A8Workspace allocate_fp8_a8_workspace(WorkspaceArena& arena, std::int3
 // Stable FP8_E4M3FN_ROW_BF16 generic pool kernel IDs (4000..4099)
 enum Fp8RowKernelId : std::uint32_t {
     // A16 GEMV (T=1)
-    kFp8RowA16Gemv_W8_R2_V8          = 4001,
-    kFp8RowA16Gemv_W4_R4_V16         = 4002,
     kFp8RowA16Gemv_W4_R2_V8          = 4003,
     kFp8RowA16Gemv_W2_R2_V8          = 4004,
     kFp8RowA16SplitKGemv_R4_KW4_V8   = 4005,
@@ -98,38 +96,27 @@ enum Fp8RowKernelId : std::uint32_t {
     kFp8RowA16Mma_128x64_K64 = 4039,
     // A8 MMA (FP8 Tensor Core, K % 64/128 == 0)
     kFp8RowA8Mma_T32_R64_K64   = 4041,
-    kFp8RowA8Mma_T32_R64_K128  = 4042,
     kFp8RowA8Mma_T64_R128_K128 = 4043,
-    kFp8RowA8Mma_T128_R128_K128 = 4044,
-    // A8 TMA MMA (FP8 Tensor Core, K % 128 == 0)
-    kFp8RowA8Tma_T32_R64_K128    = 4051,
+    // A8 TMA MMA (FP8 Tensor Core, K % 128 == 0, PredicatedRows OOB + Uniform/TailWave Split-K)
+    kFp8RowA8Tma_T256_R96_K128    = 4044,
+    kFp8RowA8Tma_T256_R32_K128    = 4045,
+    kFp8RowA8Tma_T256_R64_K128    = 4046,
+    kFp8RowA8Tma_T128_R32_K128    = 4047,
+    kFp8RowA8Tma_T128_R64_K128    = 4048,
+    kFp8RowA8Tma_T32_R32_K128     = 4049,
+    kFp8RowA8Tma_T64_R64_K128     = 4050,
+    kFp8RowA8Tma_T32_R64_K128     = 4051,
     kFp8RowA8Tma_T64_R128_K128_S2 = 4052,
     kFp8RowA8Tma_T64_R128_K128_S3 = 4053,
-    kFp8RowA8Tma_T64_R256_K128    = 4054,
-    kFp8RowA8Tma_T96_R256_K128    = 4055,
     kFp8RowA8Tma_T128_R128_K128   = 4056,
     kFp8RowA8Tma_T128_R256_K128   = 4057,
     kFp8RowA8Tma_T192_R128_K128   = 4058,
     kFp8RowA8Tma_T256_R128_K128   = 4059,
-    // A8 TMA Tail-Wave Split-K (runtime sm_count!)
-    kFp8RowA8Tma_T64_R128_SK  = 4061,
-    kFp8RowA8Tma_T128_R128_SK = 4062,
-    kFp8RowA8Tma_T128_R256_SK = 4063,
-    kFp8RowA8Tma_T192_R128_SK = 4064,
-    kFp8RowA8Tma_T256_R128_SK = 4065,
 };
 
-inline constexpr std::size_t fp8_row_tma_split_partial_bytes(std::uint32_t id,
-                                                             std::int32_t sm_count) noexcept {
-    const std::size_t sm = static_cast<std::size_t>(sm_count);
-    switch (id) {
-    case kFp8RowA8Tma_T64_R128_SK:  return sm * 64ULL * 128ULL * sizeof(float);
-    case kFp8RowA8Tma_T128_R128_SK: return sm * 128ULL * 128ULL * sizeof(float);
-    case kFp8RowA8Tma_T128_R256_SK: return sm * 128ULL * 256ULL * sizeof(float);
-    case kFp8RowA8Tma_T192_R128_SK: return sm * 192ULL * 128ULL * sizeof(float);
-    case kFp8RowA8Tma_T256_R128_SK: return sm * 256ULL * 128ULL * sizeof(float);
-    default: return 0;
-    }
+inline constexpr std::size_t fp8_row_tma_split_partial_bytes(std::uint32_t,
+                                                             std::int32_t) noexcept {
+    return 0;
 }
 
 struct Fp8RowLaunchArgs {

@@ -32,13 +32,14 @@ void launch_fp8_a16_gemv(const Fp8A16Operands& p, Output output, Epilogue epilog
 template <int Rows, int KWarps, int Values, class Output, class Epilogue>
 void launch_fp8_a16_split_k_gemv(const Fp8A16Operands& p, Output output, Epilogue epilogue,
                                  cudaStream_t stream) {
-    constexpr int kThreads = Rows * KWarps * 32;
-    constexpr int kStepK   = KWarps * 32 * Values;
+    constexpr int kThreads  = Rows * KWarps * 32;
+    constexpr int kWarpTile = 32 * Values;
     if (sm12x::maybe_capture_occ(
             fp8_a16_split_k_gemv_kernel<Rows, KWarps, Values, Output, Epilogue>, kThreads, 0)) {
         return;
     }
-    if (p.tokens != 1 || p.rows <= 0 || p.k <= 0 || (p.rows % Rows) != 0 || (p.k % kStepK) != 0) {
+    if (p.tokens != 1 || p.rows <= 0 || p.k <= 0 || (p.rows % Rows) != 0 ||
+        (p.k % kWarpTile) != 0) {
         throw std::invalid_argument("FP8 split-K GEMV requires T=1 and complete row/K tiles");
     }
     fp8_a16_split_k_gemv_kernel<Rows, KWarps, Values>
@@ -72,41 +73,78 @@ void launch_fp8_a16_simt(const Fp8A16Operands& p, Output output, Epilogue epilog
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <class Schedule, class Output, class Epilogue, class Rows = Fp8IdentityRows>
+template <class Schedule, class Output, class Epilogue, class Rows = Fp8IdentityRows,
+          bool AllowPredRows = false>
 void launch_fp8_a16_mma(const Fp8A16Operands& p, Output output, Epilogue epilogue,
                         int dev, cudaStream_t stream, Rows rows = {}) {
-    if (sm12x::maybe_capture_occ(
-            fp8_a16_mma_kernel<Schedule, true, Output, Epilogue, Rows>,
-            Schedule::kThreads, linear_mma_shared_bytes<Schedule, Epilogue>)) {
+    constexpr bool kCanPred =
+        AllowPredRows && !Rows::kPaired && std::is_same_v<Output, ContiguousBf16Output>;
+    const bool full_tok  = (p.tokens % Schedule::kBlockTokens) == 0;
+    const bool pred_rows = kCanPred && ((p.rows % Schedule::kBlockRows) != 0);
+    if (sm12x::occ_probe_active()) {
+        constexpr int bytes = linear_mma_shared_bytes<Schedule, Epilogue>;
+        auto probe = [&]<bool Full, bool Pred>() {
+            (void)sm12x::maybe_capture_occ(
+                fp8_a16_mma_kernel<Schedule, Full, Output, Epilogue, Rows, Pred>,
+                Schedule::kThreads, bytes);
+        };
+        if (full_tok) {
+            if constexpr (kCanPred) {
+                if (pred_rows) probe.template operator()<true, true>();
+                else probe.template operator()<true, false>();
+            } else {
+                probe.template operator()<true, false>();
+            }
+        } else {
+            if constexpr (kCanPred) {
+                if (pred_rows) probe.template operator()<false, true>();
+                else probe.template operator()<false, false>();
+            } else {
+                probe.template operator()<false, false>();
+            }
+        }
         return;
     }
     validate_fp8_operands<Schedule>(p);
-    if (p.rows % Schedule::kBlockRows || p.k % Schedule::kBlockK)
+    if ((!kCanPred && (p.rows % Schedule::kBlockRows)) || p.k % Schedule::kBlockK)
         throw std::invalid_argument("FP8 A16 MMA requires complete row/K tiles");
     common::for_each_token_slice(p.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
-        const dim3 grid(p.rows / Schedule::kBlockRows,
+        const dim3 grid(common::div_up(p.rows, Schedule::kBlockRows),
                         common::div_up(count, Schedule::kBlockTokens));
-        const auto launch = [&]<bool Full>() {
-            constexpr auto kernel = fp8_a16_mma_kernel<Schedule, Full, Output, Epilogue, Rows>;
+        const auto launch = [&]<bool Full, bool Pred>() {
+            constexpr auto kernel =
+                fp8_a16_mma_kernel<Schedule, Full, Output, Epilogue, Rows, Pred>;
             const int bytes =
                 common::prepare_shared<linear_mma_shared_bytes<Schedule, Epilogue>, kernel, true>(dev);
             kernel<<<grid, Schedule::kThreads, bytes, stream>>>(
                 p.x, p.codes, p.scales, output, epilogue, rows, p.rows, p.k, offset, count);
             CUDA_CHECK(cudaGetLastError());
         };
-        if (count % Schedule::kBlockTokens == 0)
-            launch.template operator()<true>();
-        else
-            launch.template operator()<false>();
+        if (count % Schedule::kBlockTokens == 0) {
+            if constexpr (kCanPred) {
+                if (pred_rows) launch.template operator()<true, true>();
+                else launch.template operator()<true, false>();
+            } else {
+                launch.template operator()<true, false>();
+            }
+        } else {
+            if constexpr (kCanPred) {
+                if (pred_rows) launch.template operator()<false, true>();
+                else launch.template operator()<false, false>();
+            } else {
+                launch.template operator()<false, false>();
+            }
+        }
     });
 }
 
 template <class Schedule, class Output, class Epilogue, class Rows = Fp8IdentityRows>
 void launch_fp8_a16_sliced_k_mma(const Fp8A16Operands& p, Output output, Epilogue epilogue,
                                  int dev, cudaStream_t stream, Rows rows = {}) {
+    constexpr int dyn_bytes = (Schedule::kSharedBytes > 48 * 1024) ? Schedule::kSharedBytes : 0;
     if (sm12x::maybe_capture_occ(
             fp8_a16_sliced_k_mma_kernel<Schedule, Output, Epilogue, Rows>,
-            Schedule::kThreads, Schedule::kSharedBytes)) {
+            Schedule::kThreads, dyn_bytes)) {
         return;
     }
     validate_fp8_operands<Schedule>(p);
@@ -129,9 +167,18 @@ void launch_fp8_a16_sliced_k_mma(const Fp8A16Operands& p, Output output, Epilogu
 template <class Schedule, class Output, class Epilogue, class Rows = Fp8IdentityRows>
 void launch_fp8_a8_mma(const Fp8A8Operands& p, Output output, Epilogue epilogue,
                        int dev, cudaStream_t stream, Rows rows = {}, bool join_pdl = false) {
-    if (sm12x::maybe_capture_occ(
-            fp8_a8_mma_kernel<Schedule, true, Epilogue, Output, Rows>,
-            Schedule::kThreads, linear_mma_shared_bytes<Schedule, Epilogue>)) {
+    if (sm12x::occ_probe_active()) {
+        constexpr int bytes     = linear_mma_shared_bytes<Schedule, Epilogue>;
+        constexpr int dyn_bytes = (bytes > 48 * 1024) ? bytes : 0;
+        if (p.tokens % Schedule::kBlockTokens == 0) {
+            (void)sm12x::maybe_capture_occ(
+                fp8_a8_mma_kernel<Schedule, true, Epilogue, Output, Rows>,
+                Schedule::kThreads, dyn_bytes);
+        } else {
+            (void)sm12x::maybe_capture_occ(
+                fp8_a8_mma_kernel<Schedule, false, Epilogue, Output, Rows>,
+                Schedule::kThreads, dyn_bytes);
+        }
         return;
     }
     validate_fp8_operands<Schedule>(p);

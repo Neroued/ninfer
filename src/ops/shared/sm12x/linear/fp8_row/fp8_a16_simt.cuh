@@ -178,9 +178,9 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_si
     }
 
     if (threadIdx.x == 0) { pdl::trigger_dependents(); }
-    const auto& destination =
-        linear_output_tile<kStoredRowsPerCta>(output, row_block * kStoredRowsPerCta);
+    const int cta_row0 = row_block * kStoredRowsPerCta;
     if constexpr (requires { Epilogue::kRowTokens; }) {
+        const auto& destination = linear_output_tile<kStoredRowsPerCta>(output, cta_row0);
         static_assert(!PairRows, "row-vector finalization does not pair output rows");
         static_assert(Schedule::kBlockTokens == Epilogue::kRowTokens,
                       "row-vector finalization requires one CTA to own the full token row");
@@ -204,6 +204,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_si
             }
         }
     } else if constexpr (PairRows) {
+        const auto& destination = linear_output_tile<kStoredRowsPerCta>(output, cta_row0);
 #pragma unroll
         for (int local_token = 0; local_token < Schedule::kBlockTokens; ++local_token) {
             const int token = token0 + local_token;
@@ -233,7 +234,30 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_si
                 }
             }
         }
+    } else if constexpr (std::is_same_v<Output, SingleSegBf16Output>) {
+        const ContiguousBf16Output bound = SingleSegTileBind{}(output.plan, cta_row0);
+#pragma unroll
+        for (int local_row = 0; local_row < Schedule::kRowsPerWarp; ++local_row) {
+            const int parent_row = row_policy.weight_row(row_begin, local_row, operands.rows);
+            const float scale    = __bfloat162float(__ldg(row_scales + parent_row));
+#pragma unroll
+            for (int local_token = 0; local_token < Schedule::kBlockTokens; ++local_token) {
+                const int token = token0 + local_token;
+                if (token >= live_tokens) { continue; }
+                float total = 0.0F;
+#pragma unroll
+                for (int chain = 0; chain < Schedule::kAccumulatorChains; ++chain) {
+                    total += accumulators[local_row][local_token][chain];
+                }
+                total = common::warp_reduce_sum(total);
+                if (lane == 0) {
+                    bound.store(parent_row - cta_row0, token,
+                                epilogue.apply(parent_row, token, total * scale));
+                }
+            }
+        }
     } else {
+        const auto& destination = linear_output_tile<kStoredRowsPerCta>(output, cta_row0);
 #pragma unroll
         for (int local_row = 0; local_row < Schedule::kRowsPerWarp; ++local_row) {
             const int parent_row = row_policy.weight_row(row_begin, local_row, operands.rows);

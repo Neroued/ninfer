@@ -8,6 +8,8 @@
 
 namespace ninfer::ops::common {
 
+enum class ProjectionKind : std::uint8_t { Linear, Split, SwiGlu };
+
 enum class SplitKCapability : std::uint8_t {
     None     = 0,
     Uniform  = 1,

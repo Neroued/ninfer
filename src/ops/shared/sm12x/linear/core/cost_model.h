@@ -139,7 +139,7 @@ struct ProblemDesc {
     bool prequantized         = false;
     bool has_workspace        = true;
     bool allow_split_k        = true;
-    bool is_swiglu            = false;
+    common::ProjectionKind kind = common::ProjectionKind::Linear;
     double out_bytes_per_elem = 2.0; // 2.0 for BF16 linear, 1.0 for BF16 SwiGLU, <1.0 for packet SwiGLU
 };
 

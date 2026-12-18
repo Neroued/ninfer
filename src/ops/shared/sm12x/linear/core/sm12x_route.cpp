@@ -244,7 +244,7 @@ bool packet_matches_nvfp4_a4(const ActivationPacket* pkt, const Weight& w,
 common::RouteDecision resolve_route(const TargetLinearConfig& cfg, QType qtype,
                                     QuantLayout layout, std::int32_t m, std::int32_t n,
                                     std::int32_t k, ActivationPolicy policy, bool prequantized,
-                                    bool has_workspace) {
+                                    bool has_workspace, common::ProjectionKind kind) {
     const auto pool = pool_for_qtype(cfg, qtype, layout);
     const RouteCacheKey key{
         .pool_ptr  = pool.data(),
@@ -256,7 +256,8 @@ common::RouteDecision resolve_route(const TargetLinearConfig& cfg, QType qtype,
         .qtype     = static_cast<std::uint8_t>(qtype),
         .layout    = static_cast<std::uint8_t>(layout),
         .policy    = static_cast<std::uint8_t>(policy),
-        .flags     = static_cast<std::uint8_t>((prequantized ? 1U : 0U) | (has_workspace ? 2U : 0U)),
+        .flags     = static_cast<std::uint8_t>((prequantized ? 1U : 0U) | (has_workspace ? 2U : 0U) |
+                                              (static_cast<unsigned>(kind) << 2)),
     };
     thread_local std::array<RouteCacheSlot, 64> cache{};
     auto& slot = cache[hash_route_key(key) & 63U];
@@ -271,6 +272,7 @@ common::RouteDecision resolve_route(const TargetLinearConfig& cfg, QType qtype,
         .prequantized  = prequantized,
         .has_workspace = has_workspace,
         .allow_split_k = has_workspace,
+        .kind          = kind,
     };
 
     const auto dec = sm12x::select_best_generic_kernel(cfg.hw, pool, prob);
@@ -292,12 +294,13 @@ SwiGluPacketKind packet_kind_from_runtime_tag(std::uint32_t rt_kind) noexcept {
 }
 
 double swiglu_out_bytes_per_elem(SwiGluPacketKind pkind) noexcept {
+    // The cost model counts gate and up rows. Each pair emits one value.
     switch (pkind) {
     case SwiGluPacketKind::Nvfp4RowMajor:
     case SwiGluPacketKind::Nvfp4Tiled128:
-    case SwiGluPacketKind::Nvfp4Tiled256: return 0.5 + 1.0 / 16.0;
-    case SwiGluPacketKind::Mxfp8: return 1.0 + 1.0 / 32.0;
-    default: return 2.0;
+    case SwiGluPacketKind::Nvfp4Tiled256: return 0.5 * (0.5 + 1.0 / 16.0);
+    case SwiGluPacketKind::Mxfp8: return 0.5 * (1.0 + 1.0 / 32.0);
+    default: return 1.0;
     }
 }
 
@@ -474,7 +477,8 @@ using cuda_detail::kPktTagNvfp4Tiled256;
 std::size_t sm12x_linear_workspace_bytes(const TargetLinearConfig& cfg, QType qtype,
                                          QuantLayout layout, std::int32_t n, std::int32_t k,
                                          ActivationPolicy policy, std::int32_t min_tokens,
-                                         std::int32_t max_tokens, bool, bool) {
+                                         std::int32_t max_tokens, bool, bool,
+                                         common::ProjectionKind kind) {
     common::validate_token_range(min_tokens, max_tokens, "linear_workspace_capacity_bytes");
     if (n <= 0 || k <= 0) {
         throw std::invalid_argument("linear_workspace_capacity_bytes: n and k must be > 0");
@@ -491,7 +495,7 @@ std::size_t sm12x_linear_workspace_bytes(const TargetLinearConfig& cfg, QType qt
         if (t < min_tokens || t > max_tokens) { return; }
         auto consider_route = [&](bool prequantized) {
             const auto dec = resolve_route(cfg, qtype, layout, n,
-                                           static_cast<std::int32_t>(t), k, policy, prequantized, true);
+                                           static_cast<std::int32_t>(t), k, policy, prequantized, true, kind);
             const auto& d = pool[dec.kernel_index];
             // A4 packets can require requantization when the selected scale layout differs.
             peak = std::max(peak, route_workspace_bytes(cfg, qtype, d, dec.split_k, dec.raster,
@@ -582,7 +586,7 @@ std::size_t sm12x_linear_split_workspace_bytes(const TargetLinearConfig& cfg, QT
         total_rows += r;
     }
     return sm12x_linear_workspace_bytes(cfg, qtype, layout, total_rows, k, policy, min_tokens,
-                                        max_tokens, has_bias, false);
+                                        max_tokens, has_bias, false, common::ProjectionKind::Split);
 }
 
 std::size_t sm12x_linear_swiglu_workspace_bytes(const TargetLinearConfig& cfg, QType qtype,
@@ -850,7 +854,8 @@ sm12x_dump_linear_pool_descriptors(const TargetLinearConfig& cfg) {
 std::vector<common::tuning::PoolCandidateInfo>
 sm12x_inspect_linear_pool(const TargetLinearConfig& cfg, QType qtype, QuantLayout layout,
                           std::int32_t n, std::int32_t k, std::int32_t tokens,
-                          ActivationPolicy policy, bool, bool, bool prequantized) {
+                          ActivationPolicy policy, bool, bool, bool prequantized,
+                          common::ProjectionKind kind) {
     const auto pool = pool_for_qtype(cfg, qtype, layout);
     sm12x::ProblemDesc prob{
         .qtype         = qtype,
@@ -860,14 +865,23 @@ sm12x_inspect_linear_pool(const TargetLinearConfig& cfg, QType qtype, QuantLayou
         .policy        = policy,
         .prequantized  = prequantized,
         .has_workspace = true,
-        .allow_split_k = true,
+        .allow_split_k = kind != common::ProjectionKind::SwiGlu || swiglu_qtype_allows_generic_split_k(qtype),
+        .kind          = kind,
+        .out_bytes_per_elem = kind == common::ProjectionKind::SwiGlu
+                                  ? swiglu_out_bytes_per_elem(SwiGluPacketKind::None)
+                                  : 2.0,
     };
-    const auto heur = resolve_route(cfg, qtype, layout, n, tokens, k, policy, prequantized, true);
+    const auto eligible = [&](const KernelDescriptor& d) {
+        return kind != common::ProjectionKind::SwiGlu ||
+               swiglu_kernel_supports_fused(qtype, d, n, k, SwiGluPacketKind::None);
+    };
+    const auto heur = select_best_generic_kernel(cfg.hw, pool, prob, eligible);
 
     std::vector<common::tuning::PoolCandidateInfo> out;
     out.reserve(pool.size());
     for (std::size_t i = 0; i < pool.size(); ++i) {
         const auto& d = pool[i];
+        if (!eligible(d)) { continue; }
         const auto ev = heur.found && heur.kernel_id == d.id
                             ? CostEvalResult{true, heur.est_us, heur.split_k, heur.raster}
                             : sm12x::evaluate_kernel_cost(cfg.hw, d, prob);
@@ -883,7 +897,7 @@ sm12x_inspect_linear_pool(const TargetLinearConfig& cfg, QType qtype, QuantLayou
         info.min_blocks            = d.min_blocks_per_sm;
         info.warps_per_cta         = d.warps_per_cta;
         info.est_us                = ev.est_us;
-        info.split_k_cap           = d.split_k_cap;
+        info.split_k_cap           = prob.allow_split_k ? d.split_k_cap : common::SplitKCapability::None;
         info.split_k               = ev.split_k;
         info.raster                = ev.raster;
         info.workspace_bytes       = route_workspace_bytes(cfg, qtype, d, ev.split_k, ev.raster, n, tokens, k, false);

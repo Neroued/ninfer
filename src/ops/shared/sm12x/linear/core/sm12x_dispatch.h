@@ -47,7 +47,8 @@ void sm12x_prepare_activation_packet(const TargetLinearConfig& cfg, const Tensor
 std::size_t sm12x_linear_workspace_bytes(const TargetLinearConfig& cfg, QType qtype,
                                          QuantLayout layout, std::int32_t n, std::int32_t k,
                                          ActivationPolicy policy, std::int32_t min_tokens,
-                                         std::int32_t max_tokens, bool has_bias, bool has_residual);
+                                         std::int32_t max_tokens, bool has_bias, bool has_residual,
+                                         common::ProjectionKind kind = common::ProjectionKind::Linear);
 
 void sm12x_linear(const TargetLinearConfig& cfg, const Tensor& x, const Weight& w, Tensor& out,
                   ActivationPolicy policy, WorkspaceArena& workspace, const ExecutionView& exec,
@@ -137,7 +138,7 @@ std::vector<common::tuning::PoolCandidateInfo>
 sm12x_inspect_linear_pool(const TargetLinearConfig& cfg, QType qtype, QuantLayout layout,
                           std::int32_t n, std::int32_t k, std::int32_t tokens,
                           ActivationPolicy policy, bool has_bias, bool has_residual,
-                          bool prequantized);
+                          bool prequantized, common::ProjectionKind kind);
 
 void sm12x_launch_linear_pool_candidate(const TargetLinearConfig& cfg, std::uint32_t kernel_id,
                                         const common::SplitKPlan& split_k,
@@ -146,5 +147,11 @@ void sm12x_launch_linear_pool_candidate(const TargetLinearConfig& cfg, std::uint
                                         WorkspaceArena& workspace, const ExecutionView& exec,
                                         LinearEpilogue epilogue,
                                         const ActivationPacket* prequantized_packet = nullptr);
+
+void sm12x_launch_derived_pool_candidate(const TargetLinearConfig& cfg,
+                                   const common::tuning::PoolCandidateInfo& plan, const Tensor& x, const Weight& w,
+                                   Tensor& out, std::span<const SplitOutputSlice> split,
+                                   ActivationPolicy policy, WorkspaceArena& workspace,
+                                   const ExecutionView& exec, const Tensor* bias, float clamp_limit);
 
 } // namespace ninfer::ops::sm12x

@@ -56,10 +56,15 @@ public:
         dlclose(lib);
     }
 
-    unsigned mhz(nvmlClockType_t type = NVML_CLOCK_SM) const {
+    unsigned optional_mhz(nvmlClockType_t type) const noexcept {
         unsigned value = 0;
-        if (get(device, type, &value) != NVML_SUCCESS || !value)
-            throw std::runtime_error("NVML SM clock unavailable");
+        if (get(device, type, &value) != NVML_SUCCESS) return 0;
+        return value;
+    }
+
+    unsigned mhz(nvmlClockType_t type = NVML_CLOCK_SM) const {
+        const unsigned value = optional_mhz(type);
+        if (!value) throw std::runtime_error("NVML SM clock unavailable");
         return value;
     }
 };
@@ -263,7 +268,7 @@ struct Probe {
         const int resident     = flush.device_l2_bytes() / 4;
         const auto l2  = run.template operator()<Traffic::Read>(sm * 4, resident, false, true);
         const auto l2w = run.template operator()<Traffic::Write>(sm * 4, resident, false, true);
-        json << ",\"memory_clock_mhz\":" << monitor().mhz(NVML_CLOCK_MEM)
+        json << ",\"memory_clock_mhz\":" << monitor().optional_mhz(NVML_CLOCK_MEM)
              << ",\"write_bytes\":" << write_bytes << ",\"write_512_mib_gbps\":" << write_short
              << ",\"hbm_bw_gbps\":" << read << ",\"hbm_write_bw_gbps\":" << write
              << ",\"copy_bw_gbps\":" << copy << ",\"mixed_bw_gbps\":" << mixed

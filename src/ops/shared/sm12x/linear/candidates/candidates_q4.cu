@@ -1,4 +1,5 @@
 #include "shared/sm12x/linear/candidates/candidates_common.cuh"
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 
 namespace ninfer::ops::sm12x::candidates {
 namespace {
@@ -22,10 +23,11 @@ __device__ __forceinline__ unsigned q4_pair_to_bf16x2(std::uint8_t code) {
 // 8 warps each own 16 complete rows (128 rows/CTA), loading full 128B cache lines (kBlockK=256)
 // with 2-stage cp.async, zero cross-warp K-reduction, and zero [N, T] HBM logits write.
 template <int Capacity, Cache WeightCache>
-__global__ __launch_bounds__(256, Capacity <= 16 ? 2 : 1) void q4_fused_candidates_kernel(
+__global__ __launch_bounds__(256, Capacity <= 8 ? 2 : 1) void q4_fused_candidates_kernel(
     const __nv_bfloat16* __restrict__ hidden, const std::uint8_t* __restrict__ codes,
     const std::uint8_t* __restrict__ scales, std::int64_t* __restrict__ out_or_partials,
-    CandidateStageParams cp, std::int32_t k, std::int32_t padded_k, std::int32_t tokens) {
+    CandidateStageParams cp, std::int32_t k, std::int32_t padded_k, std::int32_t tokens,
+    std::int32_t tok_tiles) {
     constexpr int kWarps         = 8;
     constexpr int kThreads       = kWarps * 32;
     constexpr int kRowsPerWarp   = 16;
@@ -52,9 +54,11 @@ __global__ __launch_bounds__(256, Capacity <= 16 ? 2 : 1) void q4_fused_candidat
     const int lane       = tid & 31;
     const int gid        = lane >> 2;
     const int lid        = lane & 3;
-    const int group      = static_cast<int>(blockIdx.x);
+    const int linear_id  = static_cast<int>(blockIdx.x);
+    const int group      = (tok_tiles == 1) ? linear_id : (linear_id / tok_tiles);
+    const int tok_tile   = (tok_tiles == 1) ? 0 : (linear_id - group * tok_tiles);
     const int cta_row0   = group * kBlockRows;
-    const int token_base = static_cast<int>(blockIdx.y) * Capacity;
+    const int token_base = tok_tile * Capacity;
     const int col_count  = min(Capacity, tokens - token_base);
     if (col_count <= 0) { return; }
 
@@ -187,27 +191,32 @@ __global__ __launch_bounds__(256, Capacity <= 16 ? 2 : 1) void q4_fused_candidat
                                      token_base, col_count, warp, lane);
 }
 
+template <int Capacity>
+constexpr int q4_cand_smem_bytes() noexcept {
+    struct St {
+        alignas(16) std::uint8_t c[2][128][128];
+        alignas(16) std::uint16_t s[2][128][4];
+        alignas(16) __nv_bfloat16 x[2][4][Capacity][64];
+    };
+    const std::size_t a = sizeof(St);
+    const std::size_t b = sizeof(CandidatesEpilogueStorage<Capacity, 128>);
+    return static_cast<int>(a > b ? a : b);
+}
+
 template <int Capacity, Cache WeightCache>
 void launch_q4_impl(const __nv_bfloat16* x, const std::uint8_t* codes, const std::uint8_t* scales,
                     std::int64_t* out_keys, std::int64_t* partials, const CandidateStageParams& cp,
                     std::int32_t k, std::int32_t padded_k, std::int32_t tokens,
                     int dev, cudaStream_t stream) {
-    constexpr int kSmem = []() constexpr {
-        struct St {
-            alignas(16) std::uint8_t c[2][128][128];
-            alignas(16) std::uint16_t s[2][128][4];
-            alignas(16) __nv_bfloat16 x[2][4][Capacity][64];
-        };
-        const std::size_t a = sizeof(St);
-        const std::size_t b = sizeof(CandidatesEpilogueStorage<Capacity>);
-        return static_cast<int>(a > b ? a : b);
-    }();
+    constexpr int kSmem   = q4_cand_smem_bytes<Capacity>();
     constexpr auto kernel = q4_fused_candidates_kernel<Capacity, WeightCache>;
+    if (sm12x::maybe_capture_occ(kernel, 256, kSmem)) { return; }
     (void)common::prepare_shared<kSmem, kernel>(dev);
-    const dim3 grid(static_cast<unsigned>(cp.groups),
-                    static_cast<unsigned>(common::div_up(tokens, Capacity)));
+    const std::int32_t tok_tiles = common::div_up(tokens, Capacity);
+    const dim3 grid(static_cast<unsigned>(cp.groups * tok_tiles));
     std::int64_t* stage1_dst = (cp.groups == 1) ? out_keys : partials;
-    kernel<<<grid, 256, kSmem, stream>>>(x, codes, scales, stage1_dst, cp, k, padded_k, tokens);
+    kernel<<<grid, 256, kSmem, stream>>>(x, codes, scales, stage1_dst, cp, k, padded_k, tokens,
+                                         tok_tiles);
     CUDA_CHECK(cudaGetLastError());
     launch_candidates_stage2(cp, partials, out_keys, tokens, stream);
 }
@@ -460,6 +469,32 @@ void launch_candidates_stage2(const CandidateStageParams& cp,
         CUDA_CHECK(pdl::launch_dependent(lcfg, candidates_stage2_topk_kernel, partials, out_keys,
                                          keys, tokens, cp.eff_k));
     }
+}
+
+void probe_q4_and_stage2_candidates_occ(int dev, std::vector<CandidatesOccInfo>& out) {
+    const bool use_cg = common::cached_sm_count(dev) > 64;
+    auto probe_q4 = [&]<int Cap>(CandidatesKernelId id, const char* name) {
+        constexpr int smem = q4_cand_smem_bytes<Cap>();
+        out.push_back(use_cg
+                          ? probe_candidates_kernel_attrs(
+                                id, name, q4_fused_candidates_kernel<Cap, Cache::cg>, 256, smem)
+                          : probe_candidates_kernel_attrs(
+                                id, name, q4_fused_candidates_kernel<Cap, Cache::ca>, 256, smem));
+    };
+    probe_q4.template operator()<8>(CandidatesKernelId::kQ4Grouped128_T8, "cand_q4_grouped_128x8");
+    probe_q4.template operator()<16>(CandidatesKernelId::kQ4Grouped128_T16,
+                                     "cand_q4_grouped_128x16");
+    probe_q4.template operator()<32>(CandidatesKernelId::kQ4Grouped128_T32,
+                                     "cand_q4_grouped_128x32");
+
+    out.push_back(probe_candidates_kernel_attrs(
+        CandidatesKernelId::kStage2Top1, "cand_stage2_top1", candidates_stage2_top1_kernel, 256,
+        0));
+    out.push_back(probe_candidates_kernel_attrs(CandidatesKernelId::kStage2Top1Lse,
+                                                "cand_stage2_top1_lse",
+                                                candidates_stage2_top1_lse_kernel, 256, 0));
+    out.push_back(probe_candidates_kernel_attrs(CandidatesKernelId::kStage2TopK, "cand_stage2_topk",
+                                                candidates_stage2_topk_kernel, 256, 0));
 }
 
 } // namespace ninfer::ops::sm12x::candidates

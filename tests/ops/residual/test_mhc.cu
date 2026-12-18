@@ -272,6 +272,8 @@ TEST_CASE("mHC projection, Sinkhorn, in-place update, strided mean and mutated g
                                            {g, 24, 20, false, true, false},
                                            {g, 32, 20, true, false, false},
                                            {g, 48, 20, true, false, false},
+                                           {g, 57, 7, true, false, false},
+                                           {g, 64, 20, false, true, true},
                                            {g, 97, 7, false, true, false},
                                            {g, 151, 20, true, true, false},
                                            {g, 384, 20, false, false, false},

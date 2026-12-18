@@ -75,6 +75,7 @@ void Qwen4InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
         config.enable_decode_overlap && (config.speculative == model::SpeculativeKind::None) &&
         (rid.pp.size == 1U) && !(ple_driver != nullptr && ple_driver->is_host_ram());
     runtime_desc.kv_quant_name           = std::string(model::kv_quant_kind_name(config.kv_quant));
+    runtime_desc.index_cache_quant_name  = "bf16";
     runtime_desc.linear_state_dtype_name =
         (config.linear_state_dtype == DType::BF16) ? "bf16" : "fp32";
     runtime_desc.speculative_mode_name =

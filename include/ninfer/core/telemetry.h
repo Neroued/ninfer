@@ -47,7 +47,8 @@ struct BootReport {
     std::string architecture         = "unknown";
     std::string artifact_path{};
     std::size_t artifact_bytes       = 0;
-    std::string kv_quant             = "int8";
+    std::string kv_quant             = "fp8";
+    std::string index_cache_quant    = "none";
     std::string linear_state_dtype   = "fp32";
     std::string ngram_placement      = "none";
     std::string ngram_format         = "none";

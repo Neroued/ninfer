@@ -16,7 +16,7 @@ namespace ninfer::models::qwen4 {
 
 struct ContextBuildOptions {
     std::string model_id              = "qwen4";
-    model::KvQuantKind kv_quant       = model::KvQuantKind::Int8G64;
+    model::KvQuantKind kv_quant       = model::KvQuantKind::Fp8G128;
     std::uint32_t block_tokens        = 64; // Must be a multiple of QSA compression (4)
     DType linear_state_dtype             = DType::FP32;
     bool enable_mtp                   = false;

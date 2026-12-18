@@ -114,6 +114,10 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         throw std::invalid_argument(
             "Qwen35Instance: --ngram-artifact is not supported on Qwen3.5 (model has no n-gram tables)");
     }
+    if (config.index_cache_quant.has_value()) {
+        throw std::invalid_argument(
+            "Qwen35Instance: --index-cache-quant is not supported on Qwen3.5 (model has no sparse indexer cache)");
+    }
 
     // Fail-fast if --expert-cache was explicitly requested on an incompatible model/topology.
     if (config.memory.offload_moe_requested()) {

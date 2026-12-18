@@ -252,6 +252,12 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
         throw std::invalid_argument(
             "Qwen4Instance: --ngram-artifact is not valid on a model without PLE tables");
     }
+    const auto effective_index_quant = config.index_cache_quant.value_or(model::KvQuantKind::Bf16);
+    if (effective_index_quant != model::KvQuantKind::Bf16) {
+        throw std::invalid_argument(
+            "Qwen4Instance: --index-cache-quant only supports bf16 for QSA index cache, got '" +
+            std::string(model::kv_quant_kind_name(effective_index_quant)) + "'");
+    }
 
     if (config.memory.offload_moe_requested()) {
         if (!model_cfg.text.is_moe) {

@@ -295,6 +295,7 @@ build_multimodal_hook(model::ModelInstance& instance) {
 void populate_model_boot_report(obs::BootReport& boot, const model::ModelRuntimeDescriptor& desc,
                                 const distributed::Rank0StartupReport& startup) {
     boot.kv_quant             = desc.kv_quant_name;
+    boot.index_cache_quant    = desc.index_cache_quant_name;
     boot.linear_state_dtype   = desc.linear_state_dtype_name;
     boot.ngram_placement      = desc.ngram_placement_name;
     boot.ngram_format         = desc.ngram_format_name;
@@ -364,17 +365,26 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
         opt.device_id = std::stoi(std::string(next()));
         return true;
     }
+    auto is_auto_tok = [](std::string_view v) {
+        return v == "auto" || v == "AUTO" || v == "Auto";
+    };
     if (arg == "--kv-quant") {
         opt.kv_quant = model::parse_kv_quant_kind(next());
+        return true;
+    }
+    if (arg == "--index-cache-quant") {
+        const auto v = next();
+        if (is_auto_tok(v)) {
+            opt.index_cache_quant.reset();
+        } else {
+            opt.index_cache_quant = model::parse_kv_quant_kind(v);
+        }
         return true;
     }
     if (arg == "--linear-state-dtype") {
         opt.linear_state_dtype = parse_linear_state_dtype(next());
         return true;
     }
-    auto is_auto_tok = [](std::string_view v) {
-        return v == "auto" || v == "AUTO" || v == "Auto";
-    };
     if (arg == "--max-context") {
         const auto v           = next();
         opt.max_context_tokens = is_auto_tok(v)
@@ -735,11 +745,12 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
 
     // [model]
     if (const auto mt = root.table("model"); mt.valid()) {
-        constexpr std::array<std::string_view, 16> kAllowedModel = {
-            "artifact",           "ngram_artifact",   "model_id",           "device",
-            "kv_quant",           "linear_state_dtype", "speculative",      "draft_tokens",
-            "proposal_head",      "vision",           "comm_backend",       "moe_backend",
-            "moe_decode_backend", "moe_prefill_backend", "ep_wire",         "ngram_placement",
+        constexpr std::array<std::string_view, 17> kAllowedModel = {
+            "artifact",           "ngram_artifact",      "model_id",           "device",
+            "kv_quant",           "index_cache_quant",   "linear_state_dtype", "speculative",
+            "draft_tokens",       "proposal_head",       "vision",             "comm_backend",
+            "moe_backend",        "moe_decode_backend",  "moe_prefill_backend", "ep_wire",
+            "ngram_placement",
         };
         mt.reject_unknown_keys(kAllowedModel);
         auto& o = out.driver.rank0_options;
@@ -755,7 +766,15 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
             o.device_id = static_cast<std::int32_t>(mt.u32_or("device", static_cast<std::uint32_t>(o.device_id)));
         }
         if (mt.contains("kv_quant")) {
-            o.kv_quant = model::parse_kv_quant_kind(mt.string_or("kv_quant", "int8"));
+            o.kv_quant = model::parse_kv_quant_kind(mt.string_or("kv_quant", "fp8"));
+        }
+        if (mt.contains("index_cache_quant")) {
+            const auto v = mt.string_or("index_cache_quant", "auto");
+            if (v == "auto" || v == "AUTO" || v == "Auto") {
+                o.index_cache_quant.reset();
+            } else {
+                o.index_cache_quant = model::parse_kv_quant_kind(v);
+            }
         }
         if (mt.contains("linear_state_dtype")) {
             o.linear_state_dtype = parse_linear_state_dtype(mt.string_or("linear_state_dtype", ""));
@@ -1054,6 +1073,9 @@ std::string format_effective_config_summary(const ServeLaunchConfig& cfg,
     if (!o.ngram_artifact_path.empty()) { oss << "  ngram_artifact=" << o.ngram_artifact_path; }
     oss << "\n";
     oss << "  quant:    kv_quant=" << model::kv_quant_kind_name(o.kv_quant)
+        << "  index_cache_quant="
+        << (o.index_cache_quant ? std::string(model::kv_quant_kind_name(*o.index_cache_quant))
+                                : std::string("auto"))
         << "  linear_state_dtype=" << (o.linear_state_dtype == DType::BF16 ? "bf16" : "fp32")
         << "  ngram_placement=" << model::ngram_placement_name(o.ngram_placement)
         << "  proposal_head=" << model::proposal_head_mode_name(o.proposal_head)

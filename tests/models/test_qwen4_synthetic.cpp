@@ -3896,6 +3896,9 @@ TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead 
         bad.speculative          = model::SpeculativeKind::None;
         bad.parallel.pcp_size    = 2U;
         CHECK_THROWS_AS(static_cast<void>(create_qwen4_instance(bad)), std::invalid_argument);
+        bad.parallel.pcp_size = 1U;
+        bad.index_cache_quant = model::KvQuantKind::Fp8G128;
+        CHECK_THROWS_AS(static_cast<void>(create_qwen4_instance(bad)), std::invalid_argument);
     }
 
     const bool is_uma = DeviceContext(0).properties().memory_profile.shared_physical_memory;
@@ -3916,6 +3919,9 @@ TEST_CASE("Qwen4Instance runs Device/Host/Disk PLE parity, Overlap=1, SplitHead 
         opt.enable_decode_overlap  = true;
         opt.enable_vision          = false;
         opt.ngram_placement          = ple_mode;
+        if (ple_mode == model::NgramPlacement::Disk) {
+            opt.index_cache_quant = model::KvQuantKind::Bf16;
+        }
         opt.memory.kv_cache_budget = std::size_t{64} << 20;
 
         if (is_uma && ple_mode == model::NgramPlacement::Host) {

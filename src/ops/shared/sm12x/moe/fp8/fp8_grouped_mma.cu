@@ -1236,7 +1236,8 @@ void launch_fp8_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* pre
                             const __nv_bfloat16* shared_out, const float* shared_coeff,
                             const void* residual, void* out, DType out_dtype, MoeEpilogue epilogue,
                             const Fp8MoeScratch& scratch, int sm_count, int grouped_waves_per_sm,
-                            int tile_n, bool compact_sm_schedule, bool use_atomic, int dev, cudaStream_t stream) {
+                            int tile_n, bool compact_sm_schedule, bool use_atomic, int dev, cudaEvent_t shared_ready,
+                            cudaStream_t stream) {
     const std::int32_t H    = spec.ffn.hidden;
     const std::int32_t I    = spec.ffn.intermediate;
     const std::int32_t K    = spec.top_k;
@@ -1346,6 +1347,7 @@ void launch_fp8_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* pre
                                     dense, dev, stream);
     }
 
+    if (shared_ready) { CUDA_CHECK(cudaStreamWaitEvent(stream, shared_ready, 0)); }
     if (use_atomic) {
         // With deferred shared down, the caller consumes the FP32 sum.
         if (!out) { return; }

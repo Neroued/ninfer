@@ -352,8 +352,9 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
     if (shared_out == nullptr && !fuse_int_q8_shared && !defer_fused_fp8_shared && !defer_shared_down &&
         shared.kind != SharedExpertKind::None) {
         wait_route_pdl = false;
-        if (subset.kind != ExpertSubsetKind::None && is_nvfp4_pair &&
-            tokens <= kConcurrentSharedMaxTokens && x_bf16 != nullptr) {
+        if (subset.kind != ExpertSubsetKind::None && x_bf16 &&
+            ((is_nvfp4_pair && tokens <= kConcurrentSharedMaxTokens) ||
+             (fp8_pair && tokens <= 16 && shared_spec.ffn.gate_up_qtype == QType::Q8_G32_FP16))) {
             shared_out = launch_shared_expert_concurrent(x_bf16, tokens, shared_spec, shared,
                                                          validity, ws, exec, local_shared_guard);
             active_shared_guard = &local_shared_guard;
@@ -582,7 +583,8 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
 
     if ((common::is_moe_fp8_non_mx_qtype(spec.ffn.gate_up_qtype) && common::is_moe_fp8_non_mx_qtype(spec.ffn.down_qtype)) ||
         (spec.ffn.gate_up_qtype == QType::MXFP8 && spec.ffn.down_qtype == QType::MXFP8)) {
-        if (active_shared_guard) { active_shared_guard->join(); }
+        // The shared scratch remains live until the first epilogue consuming it.
+        const auto shared_ready = active_shared_guard ? active_shared_guard->event() : nullptr;
         const auto A     = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(spec.top_k);
         const bool is_mx = (spec.ffn.gate_up_qtype == QType::MXFP8);
         const bool has_preq_a8 =
@@ -598,27 +600,12 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
             auto* mid_fp32 = reinterpret_cast<float*>(
                 ws.alloc_bytes(A * static_cast<std::size_t>(spec.ffn.intermediate) * sizeof(float))
                     .data);
-            if (tokens == 2 && pol.compact_sm_schedule &&
-                spec.ffn.gate_up_qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16 &&
-                spec.ffn.down_qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16 &&
-                spec.ffn.hidden % 128 == 0 && spec.ffn.intermediate % 128 == 0) {
-                auto grp = alloc_grouping_buffers(ws, tokens, spec.experts, spec.top_k);
-                auto* sum = reinterpret_cast<float*>(ws.alloc_bytes(
-                    static_cast<std::size_t>(tokens) * spec.ffn.hidden * sizeof(float)).data);
-                sm12x::moe::launch_moe_grouping(route_ids, route_weights, tokens, spec.experts,
-                                                spec.top_k, 2, dsubset, validity, opts.hit_counter,
-                                                grp, cuda_stream_of(exec));
-                sm12x::moe::launch_fp8_pair(x_bf16, spec, experts.bank, grp, mid_fp32, sum,
-                                            exec.multiprocessor_count(), cuda_stream_of(exec));
-                sm12x::moe::launch_finalize_routed_sum(
-                    sum, shared_out, shared_coeff, res_ptr, out.data, out.dtype, epilogue, validity,
-                    spec.ffn.hidden, tokens, cuda_stream_of(exec));
-                return;
-            }
             sm12x::moe::launch_fp8_direct_decode(
                 x_bf16, tokens, spec, experts.bank, route_ids, route_weights, dsubset, validity,
                 opts.hit_counter, shared_out, shared_coeff, res_ptr, out.data, out.dtype, epilogue,
-                mid_fp32, pol.enable_decode_pdl, cuda_stream_of(exec));
+                mid_fp32, pol.enable_decode_pdl, pol.compact_sm_schedule ? exec.multiprocessor_count() : 0,
+                shared_ready, cuda_stream_of(exec));
+            if (active_shared_guard) { active_shared_guard->mark_joined(); }
             return;
         }
 
@@ -655,7 +642,9 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
                 dsubset, validity, opts.hit_counter, shared_out, shared_coeff, res_ptr,
                 defer_shared_down ? nullptr : out.data, out.dtype, epilogue, sc,
                 exec.multiprocessor_count(), pol.grouped_waves_per_sm, tile_n,
-                pol.compact_sm_schedule, use_atomic, exec.device_id(), cuda_stream_of(exec));
+                pol.compact_sm_schedule, use_atomic, exec.device_id(), shared_ready,
+                cuda_stream_of(exec));
+            if (active_shared_guard) { active_shared_guard->mark_joined(); }
         }
         if (defer_shared_down) { join_shared_down(sc.routed_sum); }
         return;

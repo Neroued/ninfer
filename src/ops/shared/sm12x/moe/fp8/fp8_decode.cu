@@ -602,86 +602,183 @@ void dispatch_fp8_mode(Fp8ScaleMode m, Fn&& fn) {
     }
 }
 
-// Distinct route IDs imply at most two columns per expert for two tokens.
-// A warp streams each 128-element weight block once for both columns.
-template <bool Gate, class Act>
-__global__ __launch_bounds__(128) void fp8_pair(const __nv_bfloat16* x, ExpertMatrixDeviceView bank,
-                                                GroupedRoutingBuffers grp, Act act, float* mid,
-                                                float* sum, int h, int i) {
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int k     = Gate ? h : i;
-    const int tiles = Gate ? i / 4 : h / 8;
-    for (int task = blockIdx.x; task < grp.meta[0] * tiles; task += gridDim.x) {
-        const int job = task / tiles, row = (task % tiles * 4 + warp) * (Gate ? 1 : 2);
-        const int start = grp.job_starts[job], count = grp.job_counts[job];
-        const auto w = resolve_expert_matrix(bank, grp.job_experts[job]);
-        float acc[2][2]{};
-        if (w.valid) {
+// A route is unique within its token. A match across the two tokens
+// can therefore share a single pass over an expert's weights.
+struct PairJob {
+    int expert, slot, mate;
+};
+
+struct PairRoutes {
+    PairJob jobs[32];
+    int size;
+
+    __device__ void collect(const int* ids, int k, DeviceSubset subset, DeviceValidity valid,
+                            MoeHitCounter hits = {}) {
+        const int a = threadIdx.x;
+        if (a >= 32) return;
+        const int token = a >= k;
+        const int e     = a < 2 * k && valid.is_valid(token, 2) ? ids[a] : -1;
+        const bool live = subset.valid_route(e);
+        if (hits.base && !blockIdx.x && live) {
+            const auto offset = hits.bank_dev ? (*hits.bank_dev & 1U) * hits.bank_stride : 0U;
+            atomicAdd(hits.base + offset + e, 1U);
+        }
+        const bool selected   = live && subset.selects_valid(e, token);
+        const unsigned group  = __match_any_sync(0xffffffffU, selected ? e : -1);
+        const bool owner      = selected && __ffs(group) == a + 1;
+        const unsigned owners = __ballot_sync(0xffffffffU, owner);
+        if (!a) size = __popc(owners);
+        if (owner) {
+            const unsigned bit               = 1U << a;
+            jobs[__popc(owners & (bit - 1))] = {e, a, __ffs(group ^ bit) - 1};
+        }
+    }
+};
+
+__device__ __forceinline__ float4 load_pair_input(const __nv_bfloat16* x) {
+    const auto bits = common::load_vec<uint2>(x);
+    const float2 a  = common::bf16x2_bits_to_float2(bits.x);
+    const float2 b  = common::bf16x2_bits_to_float2(bits.y);
+    return make_float4(a.x, a.y, b.x, b.y);
+}
+
+template <bool Paired, class Act>
+__device__ __forceinline__ void pair_gate_rows(const __nv_bfloat16* x, ExpertMatrixDeviceView bank,
+                                               PairJob job, Act act, float* mid, int h, int i,
+                                               int k, int row) {
+    const int lane = threadIdx.x % 32;
+    const auto w   = resolve_expert_matrix(bank, job.expert);
+    if (!w.valid) {
+        if (!lane) {
+            mid[std::int64_t(job.slot) * i + row] = 0.F;
+            if constexpr (Paired) mid[std::int64_t(job.mate) * i + row] = 0.F;
+        }
+        return;
+    }
+    const auto* first = x + (job.slot >= k ? h : 0);
+    const auto* gate  = w.codes + std::int64_t(row) * h;
+    const auto* up    = gate + std::int64_t(i) * h;
+    const int blocks  = h / 128;
+    const auto* gs    = reinterpret_cast<const __nv_bfloat16*>(w.scales) + (row / 128) * blocks;
+    const auto* us    = gs + (i / 128) * blocks;
+    float g = 0.F, u = 0.F, mg = 0.F, mu = 0.F;
 #pragma unroll 4
-            for (int b = 0; b < k / 128; ++b) {
-                const int col = b * 128 + lane * 4;
-                float4 input[2];
-#pragma unroll
-                for (int t = 0; t < 2; ++t) {
-                    if (t >= count) continue;
-                    if constexpr (Gate) {
-                        const auto bits = common::load_vec<uint2>(
-                            x + std::int64_t(grp.sorted_tokens[start + t]) * h + col);
-                        auto a   = common::bf16x2_bits_to_float2(bits.x),
-                             z   = common::bf16x2_bits_to_float2(bits.y);
-                        input[t] = make_float4(a.x, a.y, z.x, z.y);
-                    } else {
-                        input[t] =
-                            common::load_vec<float4>(mid + std::int64_t(start + t) * i + col);
-                    }
-                }
-#pragma unroll
-                for (int r = 0; r < 2; ++r) {
-                    const int feature = row + r * (Gate ? i : 1);
-                    const auto packed = ld_cg_u32(w.codes + std::int64_t(feature) * k + col);
-                    const float scale =
-                        load_fp8_scale_g16<Fp8ScaleMode::Block128Bf16>(w.scales, feature, b * 8, k);
-#pragma unroll
-                    for (int t = 0; t < 2; ++t)
-                        if (t < count)
-                            acc[r][t] = fmaf(dot4_fp8_f32_f4(packed, input[t]), scale, acc[r][t]);
-                }
-            }
+    for (int b = 0; b < blocks; ++b) {
+        const int col  = b * 128 + 4 * lane;
+        const auto a   = load_pair_input(first + col);
+        const auto gw  = common::load_vec<unsigned>(gate + col);
+        const auto uw  = common::load_vec<unsigned>(up + col);
+        const float sg = __bfloat162float(gs[b]), su = __bfloat162float(us[b]);
+        g = fmaf(dot4_fp8_f32_f4(gw, a), sg, g);
+        u = fmaf(dot4_fp8_f32_f4(uw, a), su, u);
+        if constexpr (Paired) {
+            const auto other = load_pair_input(x + h + col);
+            mg               = fmaf(dot4_fp8_f32_f4(gw, other), sg, mg);
+            mu               = fmaf(dot4_fp8_f32_f4(uw, other), su, mu);
         }
+    }
+    auto emit = [&](int slot, float gate_sum, float up_sum) {
+        const auto a = common::warp_reduce_sum(gate_sum);
+        const auto b = common::warp_reduce_sum(up_sum);
+        if (!lane) mid[std::int64_t(slot) * i + row] = act(a, b);
+    };
+    emit(job.slot, g, u);
+    if constexpr (Paired) emit(job.mate, mg, mu);
+}
+
+template <class Act>
+__global__ __launch_bounds__(128) void pair_gate(const __nv_bfloat16* x,
+                                                 ExpertMatrixDeviceView bank, const int* ids,
+                                                 DeviceSubset subset, DeviceValidity valid,
+                                                 MoeHitCounter hits, Act act, float* mid, int h,
+                                                 int i, int k) {
+    __shared__ PairRoutes routes;
+    routes.collect(ids, k, subset, valid, hits);
+    __syncthreads();
+    const int tiles = i / 4;
+    for (int task = blockIdx.x; task < routes.size * tiles; task += gridDim.x) {
+        const int row  = task % tiles * 4 + threadIdx.x / 32;
+        const auto job = routes.jobs[task / tiles];
+        if (job.mate >= 0)
+            pair_gate_rows<true>(x, bank, job, act, mid, h, i, k, row);
+        else
+            pair_gate_rows<false>(x, bank, job, act, mid, h, i, k, row);
+    }
+}
+
+template <bool Paired>
+__device__ __forceinline__ void pair_down_rows(const float* mid, ExpertMatrixDeviceView bank,
+                                               PairJob job, const float* coeff, float (*values)[4],
+                                               int row, int i) {
+    const auto w = resolve_expert_matrix(bank, job.expert);
+    if (!w.valid) return;
+    const auto* codes = w.codes + std::int64_t(row) * i;
+    // All four rows are inside the same scale block.
+    const auto* scales = reinterpret_cast<const __nv_bfloat16*>(w.scales) + (row / 128) * (i / 128);
+    const int lane     = threadIdx.x % 32;
+    float sum[4]{}, other[4]{};
+#pragma unroll 2
+    for (int b = 0; b < i / 128; ++b) {
+        const int col = b * 128 + 4 * lane;
+        const auto x  = common::load_vec<float4>(mid + std::int64_t(job.slot) * i + col);
+        float4 y{};
+        if constexpr (Paired) y = common::load_vec<float4>(mid + std::int64_t(job.mate) * i + col);
+        const float scale = __bfloat162float(scales[b]);
 #pragma unroll
-        for (int t = 0; t < 2; ++t) {
-            if (t >= count) continue;
-            const float a = common::warp_reduce_sum(acc[0][t]),
-                        b = common::warp_reduce_sum(acc[1][t]);
-            if (!lane) {
-                if constexpr (Gate)
-                    mid[std::int64_t(start + t) * i + row] = act(a, b);
-                else {
-                    auto* dst         = sum + std::int64_t(grp.sorted_tokens[start + t]) * h + row;
-                    const float coeff = grp.sorted_weights[start + t];
-                    atomicAdd(dst, coeff * a);
-                    atomicAdd(dst + 1, coeff * b);
-                }
-            }
+        for (int r = 0; r < 4; ++r) {
+            const auto word = common::load_vec<unsigned>(codes + r * i + col);
+            sum[r]          = fmaf(dot4_fp8_f32_f4(word, x), scale, sum[r]);
+            if constexpr (Paired) other[r] = fmaf(dot4_fp8_f32_f4(word, y), scale, other[r]);
         }
+    }
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        const auto first = common::warp_reduce_sum(sum[r]);
+        if (!lane) values[job.slot][r] = first * coeff[job.slot];
+        if constexpr (Paired) {
+            const auto second = common::warp_reduce_sum(other[r]);
+            if (!lane) values[job.mate][r] = second * coeff[job.mate];
+        }
+    }
+}
+
+__global__ __launch_bounds__(256) void pair_down(const float* mid, ExpertMatrixDeviceView bank,
+                                                 const int* ids, const float* coeff,
+                                                 DeviceSubset subset, DeviceValidity valid,
+                                                 const __nv_bfloat16* shared_out,
+                                                 const float* shared_coeff, const void* residual,
+                                                 void* out, DType dtype, MoeEpilogue epilogue,
+                                                 int h, int i, int k) {
+    __shared__ PairRoutes routes;
+    __shared__ __align__(16) float values[32][4];
+    const int tid = threadIdx.x, row = 4 * blockIdx.x;
+    routes.collect(ids, k, subset, valid);
+    if (tid < 2 * k) common::store_vec(values[tid], float4{});
+    __syncthreads();
+    for (int j = tid / 32; j < routes.size; j += 8) {
+        const auto job = routes.jobs[j];
+        if (job.mate >= 0)
+            pair_down_rows<true>(mid, bank, job, coeff, values, row, i);
+        else
+            pair_down_rows<false>(mid, bank, job, coeff, values, row, i);
+    }
+    __syncthreads();
+    if (tid < 8) {
+        const int token = tid / 4, r = tid % 4;
+        const auto idx = std::int64_t(token) * h + row + r;
+        if (!valid.is_valid(token, 2)) {
+            store_inactive(idx, residual, out, dtype, epilogue);
+            return;
+        }
+        float sum = 0.F;
+        for (int rank = 0; rank < k; ++rank) sum += values[token * k + rank][r];
+        store_epilogue_elem(idx, sum, shared_out, shared_coeff, token, residual, out, dtype,
+                            epilogue);
     }
 }
 
 } // namespace
 
-void launch_fp8_pair(const __nv_bfloat16* x, const RoutedMoeSpec& spec,
-                     const ExpertBankDeviceView& bank, GroupedRoutingBuffers grp, float* mid,
-                     float* sum, int sms, cudaStream_t stream) {
-    const int h = spec.ffn.hidden, i = spec.ffn.intermediate;
-    launch_zero_fp32_buffer(sum, 2ULL * h, stream);
-    dispatch_moe_activation(spec.ffn.activation, [&](auto act) {
-        fp8_pair<true><<<8 * sms, 128, 0, stream>>>(x, bank.gate_up, grp, act, mid, sum, h, i);
-    });
-    CUDA_CHECK(cudaGetLastError());
-    fp8_pair<false>
-        <<<6 * sms, 128, 0, stream>>>(nullptr, bank.down, grp, SwiGluAct{}, mid, sum, h, i);
-    CUDA_CHECK(cudaGetLastError());
-}
 void launch_fp8_direct_decode(const __nv_bfloat16* x, std::int32_t tokens,
                               const RoutedMoeSpec& spec, const ExpertBankDeviceView& bank,
                               const std::int32_t* route_ids, const float* route_weights,
@@ -689,13 +786,28 @@ void launch_fp8_direct_decode(const __nv_bfloat16* x, std::int32_t tokens,
                               MoeHitCounter hit_counter, const __nv_bfloat16* shared_out,
                               const float* shared_coeff, const void* residual, void* out,
                               DType out_dtype, MoeEpilogue epilogue, float* mid_fp32,
-                              bool enable_decode_pdl, cudaStream_t stream) {
+                              bool enable_decode_pdl, int pair_sms, cudaEvent_t shared_ready,
+                              cudaStream_t stream) {
     const std::int32_t H    = spec.ffn.hidden;
     const std::int32_t I    = spec.ffn.intermediate;
     const std::int32_t K    = spec.top_k;
     const Fp8ScaleMode gu_m = fp8_scale_mode_from_qtype(spec.ffn.gate_up_qtype);
     const Fp8ScaleMode dn_m = fp8_scale_mode_from_qtype(spec.ffn.down_qtype);
-    const bool use_pdl      = enable_decode_pdl;
+    if (tokens == 2 && pair_sms && K <= 16 && H % 128 == 0 && I % 128 == 0 &&
+        gu_m == Fp8ScaleMode::Block128Bf16 && dn_m == Fp8ScaleMode::Block128Bf16) {
+        dispatch_moe_activation(spec.ffn.activation, [&](auto act) {
+            pair_gate<<<8 * pair_sms, 128, 0, stream>>>(
+                x, bank.gate_up, route_ids, subset, validity, hit_counter, act, mid_fp32, H, I, K);
+        });
+        CUDA_CHECK(cudaGetLastError());
+        if (shared_ready) { CUDA_CHECK(cudaStreamWaitEvent(stream, shared_ready, 0)); }
+        pair_down<<<H / 4, 256, 0, stream>>>(mid_fp32, bank.down, route_ids, route_weights, subset,
+                                             validity, shared_out, shared_coeff, residual, out,
+                                             out_dtype, epilogue, H, I, K);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    const bool use_pdl = enable_decode_pdl && !shared_ready;
 
     const dim3 gu_grid((I + 3) / 4, K, tokens);
     dispatch_fp8_mode(gu_m, [&]<Fp8ScaleMode M>() {
@@ -713,6 +825,7 @@ void launch_fp8_direct_decode(const __nv_bfloat16* x, std::int32_t tokens,
     });
     CUDA_CHECK(cudaGetLastError());
 
+    if (shared_ready) { CUDA_CHECK(cudaStreamWaitEvent(stream, shared_ready, 0)); }
     const dim3 dn_grid((H + 3) / 4, tokens);
     dispatch_fp8_mode(dn_m, [&]<Fp8ScaleMode M>() {
         auto run_dn = [&]<int W>() {

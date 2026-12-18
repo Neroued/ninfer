@@ -227,8 +227,6 @@ Qwen4StepView Qwen4StepMeta::stage(std::span<const model::SequenceStepWork> rows
         opts.padded_rows > layout_.max_batch || (ragged && opts.padded_rows) ||
         opts.flight_slot >= pinned_slots_.size())
         throw std::invalid_argument("Invalid Qwen4 physical step shape");
-    if (!opts.work_to_slot.empty() && opts.work_to_slot.size() != rows.size())
-        throw std::invalid_argument("Invalid Qwen4 work_to_slot size");
     const int b       = std::max(static_cast<int>(rows.size()), opts.padded_rows);
     std::size_t total = static_cast<std::size_t>(b) * width;
     if (ragged) {
@@ -263,7 +261,7 @@ Qwen4StepView Qwen4StepMeta::stage(std::span<const model::SequenceStepWork> rows
     v.tokens            = n;
     v.grammar_masks_off = p.masks;
 
-    // Initialize every slot to inactive/cold defaults first so work_to_slot gaps stay branchless.
+    // Initialize every slot to inactive/cold defaults first so padded slots stay branchless.
     for (int r = 0; r < b; ++r) {
         i64(p.working)[r]       = static_cast<std::int64_t>(r) * static_cast<std::int64_t>(mtp_tail_stride);
         i32(p.ple)[2 * r]       = -1;
@@ -275,8 +273,7 @@ Qwen4StepView Qwen4StepMeta::stage(std::span<const model::SequenceStepWork> rows
     }
 
     for (std::size_t wi = 0; wi < rows.size(); ++wi) {
-        const int r = opts.work_to_slot.empty() ? static_cast<int>(wi) : opts.work_to_slot[wi];
-        if (r < 0 || r >= b) throw std::invalid_argument("Invalid Qwen4 remapped row slot");
+        const int r      = static_cast<int>(wi);
         const auto& row  = rows[wi];
         const int extent = std::min<std::uint32_t>(row.draft_budget, k);
         const int count  = ragged ? static_cast<int>(row.input_tokens.size())
@@ -402,8 +399,7 @@ Qwen4StepView Qwen4StepMeta::stage(std::span<const model::SequenceStepWork> rows
     for (const auto& cap : opts.captures) {
         if (cap.work_index >= rows.size())
             throw std::invalid_argument("Invalid Qwen4 checkpoint work_index");
-        const int r     = opts.work_to_slot.empty() ? static_cast<int>(cap.work_index)
-                                                    : opts.work_to_slot[cap.work_index];
+        const int r       = static_cast<int>(cap.work_index);
         const int row_len = i32(l.valid_cols_off)[r];
         if (!cap.cap_cols || cap.cap_cols > static_cast<std::uint32_t>(row_len) ||
             (!ragged && cap.cap_cols >= static_cast<std::uint32_t>(width)))
@@ -440,8 +436,7 @@ Qwen4StepView Qwen4StepMeta::stage(std::span<const model::SequenceStepWork> rows
 Qwen4SamplingFlags Qwen4StepMeta::stage_decision(
     std::span<const model::SequenceStepWork> rows, const Qwen4StepView& view,
     const model::DecisionBatch& batch, bool is_spec, const Tensor& token_counts,
-    std::uint32_t flight_slot, const ExecutionView& exec,
-    std::span<const std::int32_t> work_to_slot) {
+    std::uint32_t flight_slot, const ExecutionView& exec) {
     if (flight_slot >= decision_slots_.size())
         throw std::invalid_argument("Invalid Qwen4 decision flight_slot");
     auto l                     = layout_;
@@ -474,7 +469,7 @@ Qwen4SamplingFlags Qwen4StepMeta::stage_decision(
     const std::int32_t k_max  = std::max<std::int32_t>(0, view.width - 1);
     for (std::size_t i = 0; i < rows.size(); ++i) {
         const auto& w       = rows[i];
-        const std::int32_t s = work_to_slot.empty() ? static_cast<std::int32_t>(i) : work_to_slot[i];
+        const std::int32_t s = static_cast<std::int32_t>(i);
         const auto* dec      = find_decision(w.seq_id);
         if (dec != nullptr && dec->dead_end) {
             h_live[s] = 0;

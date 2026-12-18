@@ -196,7 +196,7 @@ QsaLayerWeights bind_qsa(artifact::Binder& binder, const common::ParallelWeightL
                gate = a + "output_gate", iq = a + "index_query";
     if (q.packing == QsaProjPacking::Fused6Way) {
         const auto kv_tp =
-            std::max(1U, topo.config.resolved_attn_tp() / std::max(1U, topo.config.dcp_size));
+            std::max(1U, topo.config.tp_size / std::max(1U, topo.config.dcp_size));
         const auto kv   = std::max(1U, tc.qsa.kv_heads / kv_tp) * std::uint64_t{tc.qsa.head_dim};
         const auto name = a + "qsa_fused6";
         q.proj0 = projection(loader, name, fused_use(binder, {k, v, ik, query, gate, iq}, input));

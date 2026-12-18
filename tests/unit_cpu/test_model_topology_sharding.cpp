@@ -602,7 +602,7 @@ TEST_CASE("plan_balanced_stage_layers balances mixed-precision and lm_head stage
 } // namespace
 
 
-TEST_CASE("Two-Tier 9-Axis Parallelism (PCP vs DCP, ADP, ETP) and D9 4/8/16-rank compound invariants") {
+TEST_CASE("Two-Tier 8-Axis Parallelism (PCP vs DCP, ETP) and D9 4/8/16-rank compound invariants") {
     // 1. 2x Spark PCP2 x TP1 (world=2, kv_cp=2, zero FFN TP)
     {
         ParallelConfig cfg;
@@ -661,29 +661,7 @@ TEST_CASE("Two-Tier 9-Axis Parallelism (PCP vs DCP, ADP, ETP) and D9 4/8/16-rank
         CHECK(topo.group(*topo.role_group("kv_cp", 0)).members.size() == 16);
     }
 
-    // 4. 8x GPU Qwen3.5-35B-A3B: TP8 + ADP4 -> attn_tp=2 (matches Hkv=2, 0 KV dup!) + EP8
-    {
-        ParallelConfig cfg;
-        cfg.tp_size       = 8;
-        cfg.adp_size      = 4;
-        cfg.ep_size       = 8;
-        cfg.vocab_tp_size = 8;
-        const auto topo   = build_topology(cfg);
-        CHECK(topo.world_size() == 8);
-        CHECK(topo.config.resolved_attn_tp() == 2);
-        CHECK(topo.rank(0).adp == ParallelCoordinate{0, 4});
-        CHECK(topo.rank(0).attn_tp == ParallelCoordinate{0, 2});
-        CHECK(topo.rank(1).adp == ParallelCoordinate{0, 4});
-        CHECK(topo.rank(1).attn_tp == ParallelCoordinate{1, 2});
-        CHECK(topo.rank(2).adp == ParallelCoordinate{1, 4});
-        CHECK(topo.rank(2).attn_tp == ParallelCoordinate{0, 2});
-        REQUIRE(topo.role_group("attn_tp", 2).has_value());
-        CHECK(topo.group(*topo.role_group("attn_tp", 2)).members == std::vector<RankId>{2, 3});
-        REQUIRE(topo.role_group("adp", 0).has_value());
-        CHECK(topo.group(*topo.role_group("adp", 0)).members == std::vector<RankId>{0, 2, 4, 6});
-    }
-
-    // 5. D9: 4-rank orthogonal 2D EP2 x ETP2 (TP4, EP2, ETP2) exact-once coverage on 256 experts!
+    // 4. D9: 4-rank orthogonal 2D EP2 x ETP2 (TP4, EP2, ETP2) exact-once coverage on 256 experts!
     {
         ParallelConfig cfg;
         cfg.tp_size       = 4;
@@ -755,18 +733,17 @@ TEST_CASE("Two-Tier 9-Axis Parallelism (PCP vs DCP, ADP, ETP) and D9 4/8/16-rank
         CHECK(topo.group(*topo.role_group("etp", 0)).members == std::vector<RankId>{0, 1});
     }
 
-    // 7. Invalid Tier-2 combinations must fail fast.
+    // 6. Invalid Tier-2 combinations must fail fast.
     {
-        ParallelConfig bad_adp;
-        bad_adp.tp_size  = 4;
-        bad_adp.adp_size = 3;
-        CHECK_THROWS_AS((void)build_topology(bad_adp), std::invalid_argument);
-
         ParallelConfig bad_dcp;
         bad_dcp.tp_size  = 4;
-        bad_dcp.adp_size = 2; // attn_tp = 2
-        bad_dcp.dcp_size = 4; // cannot exceed attn_tp
+        bad_dcp.dcp_size = 3; // must divide tp_size
         CHECK_THROWS_AS((void)build_topology(bad_dcp), std::invalid_argument);
+
+        ParallelConfig bad_dcp_over;
+        bad_dcp_over.tp_size  = 2;
+        bad_dcp_over.dcp_size = 4; // cannot exceed tp_size
+        CHECK_THROWS_AS((void)build_topology(bad_dcp_over), std::invalid_argument);
 
         ParallelConfig bad_etp;
         bad_etp.tp_size  = 2;
@@ -789,7 +766,7 @@ TEST_CASE("compute_ep_input_sharing classifies full, partial, and disjoint EP re
         CHECK_FALSE(s0.partially_replicated);
     }
 
-    // 2. Single-replica TP4 x EP4: all EP ranks share identical DP/PCP/ADP/SP -> 0-AG + 1-AR.
+    // 2. Single-replica TP4 x EP4: all EP ranks share identical DP/PCP/SP -> 0-AG + 1-AR.
     {
         ParallelConfig cfg;
         cfg.tp_size = 4;

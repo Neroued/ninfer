@@ -183,8 +183,7 @@ Qwen4MtpExecutor::Qwen4MtpExecutor(const Qwen4Config& cfg, const Qwen4ContextLay
       kv_format_(layout.mtp_kv_format), max_batch_(max_batch) {
     if (!w_.mtp.loaded || layout.mtp_kv_track_id == UINT32_MAX || max_batch <= 0)
         throw std::invalid_argument("Qwen4 MTP requires loaded weights and history tracks");
-    if ((rank_.attn_tp.size > 1 && !comm_.attn_tp) || (rank_.tp.size > 1 && !comm_.tp) ||
-        (rank_.adp.size > 1 && !comm_.adp))
+    if (rank_.tp.size > 1 && !comm_.tp)
         throw std::invalid_argument("Missing Qwen4 MTP collective group");
     const int eff_vocab = (public_vocab_size > 0 &&
                            static_cast<std::uint32_t>(public_vocab_size) <= text_.vocab_size)
@@ -192,7 +191,7 @@ Qwen4MtpExecutor::Qwen4MtpExecutor(const Qwen4Config& cfg, const Qwen4ContextLay
                               : static_cast<int>(text_.vocab_size);
     const auto& q = text_.qsa;
     const auto& a = w_.mtp.qsa;
-    geometry_ = {static_cast<int>(q.head_dim), static_cast<int>(q.query_heads / rank_.attn_tp.size),
+    geometry_ = {static_cast<int>(q.head_dim), static_cast<int>(q.query_heads / rank_.tp.size),
                  static_cast<int>(layout.local_qsa_kv_heads)};
     index_    = {static_cast<int>(q.index_dim), static_cast<int>(q.index_heads),
                  static_cast<int>(q.compression), static_cast<int>(q.block_budget), false};
@@ -202,7 +201,7 @@ Qwen4MtpExecutor::Qwen4MtpExecutor(const Qwen4Config& cfg, const Qwen4ContextLay
                  a.index_query_norm};
     const auto make_vocab = [&](const ProjWeight& head) {
         const auto replicas =
-            std::max(1U, rank_.vocab_tp.size / (rank_.attn_tp.size * rank_.pcp.size));
+            std::max(1U, rank_.vocab_tp.size / (rank_.tp.size * rank_.pcp.size));
         return common::CoupledVocabExecutor({.vocab_size     = eff_vocab,
                                              .shard_begin    = w_.vocab_shard_begin,
                                              .shard_rows     = w_.vocab_shard_rows,
@@ -458,28 +457,17 @@ void Qwen4MtpExecutor::feed_forward(const Tensor& x, const Tensor& valid, Tensor
                                     WorkspaceArena& ws, const ExecutionView& exec,
                                     bool graph_capture) const {
     auto scope  = ws.scope();
-    const int b = x.ne[1], h = x.ne[0];
+    const int b = x.ne[1];
     if (!text_.is_moe) {
         const auto& dense = w_.mtp.dense;
-        auto input        = x;
-        auto result       = output;
-        const int tokens  = b * static_cast<int>(rank_.adp.size);
-        if (rank_.adp.size > 1) {
-            input  = ws.alloc_tensor(DType::BF16, {h, tokens});
-            result = ws.alloc_tensor(DType::BF16, {h, tokens});
-            collective(comm_.adp, comm::Collective::AllGather, x, input, exec);
-        }
-        auto mid = ws.alloc_tensor(DType::BF16, {dense.down.weight.k, tokens});
+        auto mid          = ws.alloc_tensor(DType::BF16, {dense.down.weight.k, b});
         {
             auto inner = ws.scope();
-            ops::linear_swiglu(input, dense.gate_up.weight, mid, dense.gate_up.policy, ws, exec);
+            ops::linear_swiglu(x, dense.gate_up.weight, mid, dense.gate_up.policy, ws, exec);
         }
-        project(mid, dense.down, result, ws, exec);
+        project(mid, dense.down, output, ws, exec);
         if (rank_.tp.size > 1)
-            collective(comm_.tp, comm::Collective::AllReduce, result, result, exec);
-        if (rank_.adp.size > 1)
-            copy_bytes_async(output.memory_span(),
-                             result.slice(1, rank_.adp.rank * b, b).const_memory_span(), exec);
+            collective(comm_.tp, comm::Collective::AllReduce, output, output, exec);
         return;
     }
     const auto& moe = w_.mtp.moe;
@@ -621,8 +609,8 @@ void Qwen4MtpExecutor::propose_chain(const Qwen4StepView& s, const Qwen4ContextV
             tail = working;
             project(attn.view({geometry_.head_dim * geometry_.query_heads, b}), m.qsa.output, y, ws,
                     exec);
-            if (rank_.attn_tp.size > 1)
-                collective(comm_.attn_tp, comm::Collective::AllReduce, y, y, exec);
+            if (rank_.tp.size > 1)
+                collective(comm_.tp, comm::Collective::AllReduce, y, y, exec);
         }
         {
             auto scratch = ws.scope();
@@ -735,15 +723,10 @@ std::size_t Qwen4MtpExecutor::workspace_bytes(int max_tokens, int max_batch) con
         auto dense       = ws.scope();
         const auto& gu   = m.dense.gate_up;
         const auto& down = m.dense.down;
-        const int tokens = b * static_cast<int>(rank_.adp.size);
-        if (rank_.adp.size > 1) {
-            (void)ws.alloc_tensor(DType::BF16, {h, tokens});
-            (void)ws.alloc_tensor(DType::BF16, {h, tokens});
-        }
-        (void)ws.alloc_tensor(DType::BF16, {down.weight.k, tokens});
+        (void)ws.alloc_tensor(DType::BF16, {down.weight.k, b});
         reserve(ops::linear_swiglu_workspace_capacity_bytes(
-            gu.weight.qtype, gu.weight.layout, gu.weight.n, gu.weight.k, gu.policy, 1, tokens));
-        reserve(linear_bytes(down, tokens));
+            gu.weight.qtype, gu.weight.layout, gu.weight.n, gu.weight.k, gu.policy, 1, b));
+        reserve(linear_bytes(down, b));
     }
     reserve(
         ops::hc_combine_mix_workspace_capacity_bytes(m.final_hc.mix, h, 1, b, {m.final_hc.policy}));

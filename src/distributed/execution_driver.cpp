@@ -185,7 +185,7 @@ struct StepReplicaKeyHash {
 } // namespace
 
 constexpr std::uint32_t kWorkerSpecMagic   = 0x4E495753U; // "NIWS"
-constexpr std::uint32_t kWorkerSpecVersion = 9U;
+constexpr std::uint32_t kWorkerSpecVersion = 10U;
 
 std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec) {
     const auto& o = spec.model_options;
@@ -234,7 +234,6 @@ std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec)
     append_u32(buf, q.pp_size);
     append_u32(buf, q.pcp_size);
     append_u32(buf, q.tp_size);
-    append_u32(buf, q.adp_size);
     append_u32(buf, q.dcp_size);
     append_u32(buf, q.sp_size);
     append_u32(buf, q.ep_size);
@@ -349,7 +348,6 @@ WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes) {
     q.pp_size          = read_u32(bytes, pos);
     q.pcp_size         = read_u32(bytes, pos);
     q.tp_size          = read_u32(bytes, pos);
-    q.adp_size         = read_u32(bytes, pos);
     q.dcp_size         = read_u32(bytes, pos);
     q.sp_size          = read_u32(bytes, pos);
     q.ep_size          = read_u32(bytes, pos);
@@ -492,7 +490,6 @@ std::vector<std::string> build_worker_model_args(const model::ModelLoadOptions& 
     push("--pp", std::to_string(p.pp_size));
     push("--pcp", std::to_string(p.pcp_size));
     push("--tp", std::to_string(p.tp_size));
-    push("--adp", std::to_string(p.adp_size));
     push("--dcp", std::to_string(p.dcp_size));
     push("--sp", std::to_string(p.sp_size));
     push("--ep", std::to_string(p.ep_size));
@@ -649,7 +646,7 @@ struct DistributedExecutionDriver::Impl {
                                           std::uint32_t replica_id) const noexcept {
         const auto& rid = topo.rank(rank);
         return rid.dp.rank == replica_id && (rid.pp.rank + 1U == rid.pp.size) &&
-               rid.tp.rank == 0U && rid.pcp.rank == 0U && rid.adp.rank == 0U;
+               rid.tp.rank == 0U && rid.pcp.rank == 0U;
     }
 
     // Injected-bus constructor (for pure-CPU / ASan unit tests).

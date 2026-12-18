@@ -547,9 +547,6 @@ EngineCore::Impl::export_prefill_sequence(ReplicaState& rep, RequestRecord& req)
     auto& mf                  = out.manifest;
     mf.prompt_tokens_covered  = req.prompt_len;
     mf.src_replica_id         = rep.replica_id;
-    mf.src_adp_lane           = (config.adp_size > 1U)
-                                    ? static_cast<std::uint32_t>(req.seq_id % config.adp_size)
-                                    : 0U;
     mf.src_kv_cp_size         = kv_cp;
     mf.has_draft_context      = (config.model_spec.max_draft_tokens > 0U);
     mf.logical_abi_hash       = rep.store->schema().logical_abi_fingerprint;

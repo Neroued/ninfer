@@ -28,18 +28,16 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
 
     std::int32_t W =
         is_spec ? std::max(static_cast<std::int32_t>(cmd.verify_width), si.verify_w) : 1;
+    const bool allow_graph =
+        cmd.use_graph && st.config.enable_graph && (!si.coupled || si.domain_use_graph);
     const std::int32_t B_act = is_zero_src ? 0 : static_cast<std::int32_t>(cmd.work.size());
-    const auto* zero_adp =
-        is_zero_src && !adp_lane_counts.empty() ? &plan_adp_step(cmd, si) : nullptr;
-    std::int32_t B = B_act;
-    if (zero_adp) {
-        B = zero_adp->B_slot;
-    } else if (cmd.use_graph && st.config.enable_graph && cmd.graph_bucket_rows > 0U) {
+    std::int32_t B           = B_act;
+    if (allow_graph && cmd.graph_bucket_rows > 0U) {
         B = std::max(B, static_cast<std::int32_t>(cmd.graph_bucket_rows));
     }
     if (si.coupled && si.max_batch > 0) { B = std::max(B, si.max_batch); }
     if (B <= 0) { B = 1; }
-    if (is_spec && cmd.use_graph && st.config.enable_graph && !si.domain_any_ragged) {
+    if (is_spec && allow_graph && !si.domain_any_ragged) {
         W = static_cast<std::int32_t>(
             common::select_graph_verify_width(W, B, st.config.draft_tokens));
     }
@@ -208,10 +206,8 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
             : Tensor{};
 
     const bool use_graph =
-        zero_adp
-            ? zero_adp->use_graph
-            : cmd.use_graph && st.config.enable_graph &&
-                  !(si.coupled && (si.domain_any_ragged || si.max_tokens > T || si.max_samp > B));
+        allow_graph &&
+        !(si.coupled && (si.domain_any_ragged || si.max_tokens > T || si.max_samp > B));
     const auto moe_regime = (si.coupled && si.domain_any_ragged) ? comm::MoeRegime::Prefill
                                                                  : comm::MoeRegime::Decode;
 
@@ -227,7 +223,6 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
     out.use_graph           = use_graph;
     out.B_act               = B_act;
     out.B                   = B;
-    out.B_slot              = B;
     out.W                   = W;
     out.H                   = H;
     out.T                   = T;
@@ -344,7 +339,6 @@ void Qwen35StepExecutor::run_decode_split_body(const model::StepCommand& cmd,
         1U,
         common::SamplingPathKind::FastGreedy, // Shared across all sampling modes & grammar!
         common::GraphPhaseKind::SplitBody,
-        false,
         -1,
         b.is_zero_src,
     };
@@ -436,7 +430,6 @@ void Qwen35StepExecutor::run_decode_split_head(const EnvelopeSyncInfo& si,
         1U,
         b.spath,
         common::GraphPhaseKind::SplitHead,
-        false,
         -1,
         b.is_zero_src,
     };
@@ -513,7 +506,6 @@ void Qwen35StepExecutor::run_decode_split_head(const EnvelopeSyncInfo& si,
 StepSubmitStatus Qwen35StepExecutor::execute_batched_step(const GpuStepContext& ctx,
                                                           const EnvelopeSyncInfo& si) {
     const auto& cmd        = ctx.command;
-    const auto& rid        = st.topo.rank(st.config.rank);
     const bool is_zero_src = (cmd.mode == model::StepMode::ZeroSource);
 
     // Pure-Decode ZeroSource flows through pack_batched_step -> run_decode_split_body/head so it
@@ -529,10 +521,6 @@ StepSubmitStatus Qwen35StepExecutor::execute_batched_step(const GpuStepContext& 
 
     const bool is_spec =
         (cmd.mode == model::StepMode::SpeculativeVerify) || (is_zero_src && si.domain_is_spec);
-    if (!is_zero_src && rid.adp.size > 1U && st.comm_bindings.adp_group != nullptr) {
-        return execute_adp_batched_step(ctx, si, is_spec);
-    }
-
     const auto b = pack_batched_step(ctx, si, is_spec);
     return run_batched_step_pipeline(ctx, si, b);
 }
@@ -561,11 +549,7 @@ StepSubmitStatus Qwen35StepExecutor::run_batched_step_pipeline(const GpuStepCont
     };
 
     if (!b.is_spec) {
-        if (b.adp_plan) {
-            run_adp_decode_body(cmd, si, b, ws, exec);
-        } else {
-            run_decode_split_body(cmd, si, b, ws, exec);
-        }
+        run_decode_split_body(cmd, si, b, ws, exec);
         if (b.split_head_decision) {
             pending_decisions[cmd.flight_slot] = PendingDecisionState{
                 .active    = true,
@@ -577,11 +561,7 @@ StepSubmitStatus Qwen35StepExecutor::run_batched_step_pipeline(const GpuStepCont
             return StepSubmitStatus::AwaitingDecision;
         }
         auto run_head = [&](const BatchedStepBinding& hb) {
-            if (hb.adp_plan) {
-                run_adp_decode_head(hb, ws, exec);
-            } else {
-                run_decode_split_head(si, hb, ws, exec);
-            }
+            run_decode_split_head(si, hb, ws, exec);
         };
         run_head(b);
         run_extra_warmup_heads(run_head);
@@ -591,19 +571,13 @@ StepSubmitStatus Qwen35StepExecutor::run_batched_step_pipeline(const GpuStepCont
     }
 
     // 4-Stage Speculative Verify (shared heavy SpecTarget graph across unconstrained & grammar!)
-    if (b.adp_plan) {
-        run_adp_spec_proposal(b, ws, exec);
-    } else {
-        run_spec_proposal_stage(cmd, b, ws, exec);
-    }
+    run_spec_proposal_stage(cmd, b, ws, exec);
 
     // G-01: When any sequence has grammar, read back proposed drafts asynchronously BEFORE SpecTarget
     // so CPU TaskPool computes all K+1 masks strictly overlapped with the 64-layer SpecTarget GPU pass!
-    const std::int32_t readback_rows = b.adp_plan ? b.B : b.B_act;
-    if (b.any_spec_grammar && is_token_authority() && readback_rows > 0 && b.W > 1) {
+    if (b.any_spec_grammar && is_token_authority() && b.B_act > 0 && b.W > 1) {
         const std::size_t draft_bytes = static_cast<std::size_t>(b.W - 1) *
-                                        static_cast<std::size_t>(readback_rows) *
-                                        sizeof(std::int32_t);
+                                        static_cast<std::size_t>(b.B_act) * sizeof(std::int32_t);
         copy_bytes_async(
             st.slot_draft_readback_pinned[cmd.flight_slot].span().subspan(0, draft_bytes),
             g_drafts.const_memory_span().subspan(0, draft_bytes), exec);
@@ -613,27 +587,11 @@ StepSubmitStatus Qwen35StepExecutor::run_batched_step_pipeline(const GpuStepCont
     // PP > 1 backward draft broadcast runs outside capture between SpecProposal and SpecTarget!
     if (rid.pp.size > 1U && !b.is_zero_src && b.W > 1) {
         const std::int32_t K = b.W - 1;
-        if (b.adp_plan) {
-            const std::size_t lane_slot_off =
-                static_cast<std::size_t>(b.adp_plan->adp_rank) * static_cast<std::size_t>(b.B_slot);
-            Tensor drafts_loc(
-                g_drafts.memory_span().subspan(
-                    lane_slot_off * static_cast<std::size_t>(K) * sizeof(std::int32_t),
-                    static_cast<std::size_t>(b.B_slot) * static_cast<std::size_t>(K) *
-                        sizeof(std::int32_t)),
-                DType::I32, {K, b.B_slot});
-            pp_ctrl_broadcast_backward(drafts_loc, exec);
-        } else {
-            Tensor drafts_kb(g_drafts.memory_span(), DType::I32, {K, b.B});
-            pp_ctrl_broadcast_backward(drafts_kb, exec);
-        }
+        Tensor drafts_kb(g_drafts.memory_span(), DType::I32, {K, b.B});
+        pp_ctrl_broadcast_backward(drafts_kb, exec);
     }
 
-    if (b.adp_plan) {
-        run_adp_spec_target(cmd, b, ws, exec);
-    } else {
-        run_spec_target_stage(cmd, b, ws, exec);
-    }
+    run_spec_target_stage(cmd, b, ws, exec);
 
     if (b.any_spec_grammar) {
         pending_decisions[cmd.flight_slot] = PendingDecisionState{
@@ -647,11 +605,7 @@ StepSubmitStatus Qwen35StepExecutor::run_batched_step_pipeline(const GpuStepCont
     }
 
     auto run_decision = [&](const BatchedStepBinding& db, bool verify_head_only) {
-        if (db.adp_plan) {
-            run_adp_spec_decision(db, ws, exec, verify_head_only);
-        } else {
-            run_spec_decision_stage(db, ws, exec, verify_head_only);
-        }
+        run_spec_decision_stage(db, ws, exec, verify_head_only);
     };
     run_decision(b, false);
     run_extra_warmup_heads([&](const BatchedStepBinding& extra) {

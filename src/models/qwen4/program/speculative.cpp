@@ -26,7 +26,6 @@ void Qwen4StepExecutor::run_spec_proposal_stage(const model::StepCommand& /*cmd*
                 static_cast<std::uint32_t>(W),
                 common::SamplingPathKind::FastGreedy,
                 common::GraphPhaseKind::SpecProposal,
-                false,
                 -1,
                 true,
             };
@@ -49,7 +48,6 @@ void Qwen4StepExecutor::run_spec_proposal_stage(const model::StepCommand& /*cmd*
         static_cast<std::uint32_t>(W),
         common::SamplingPathKind::FastGreedy,
         common::GraphPhaseKind::SpecProposal,
-        false,
         -1,
         false,
     };
@@ -138,7 +136,6 @@ void Qwen4StepExecutor::run_spec_target_unified(const model::StepCommand& cmd,
         static_cast<std::uint32_t>(W),
         common::SamplingPathKind::FastGreedy,
         common::GraphPhaseKind::SpecTarget,
-        false,
         -1,
         b.is_zero_src,
     };
@@ -248,7 +245,6 @@ void Qwen4StepExecutor::run_spec_target_prefix(const model::StepCommand& cmd,
         static_cast<std::uint32_t>(W),
         common::SamplingPathKind::FastGreedy,
         common::GraphPhaseKind::SpecTarget,
-        false,
         0,
         false,
     };
@@ -317,7 +313,6 @@ void Qwen4StepExecutor::run_spec_target_suffix(const model::StepCommand& cmd,
         static_cast<std::uint32_t>(W),
         common::SamplingPathKind::FastGreedy,
         common::GraphPhaseKind::SpecTarget,
-        false,
         1,
         false,
     };
@@ -521,7 +516,6 @@ void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wor
                 static_cast<std::uint32_t>(W),
                 b.spath,
                 common::GraphPhaseKind::SpecDecision,
-                false,
                 -1,
                 false,
             };
@@ -545,7 +539,6 @@ void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wor
                 static_cast<std::uint32_t>(W),
                 b.spath,
                 common::GraphPhaseKind::SpecDecision,
-                false,
                 0,
                 false,
             };
@@ -567,7 +560,6 @@ void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wor
             static_cast<std::uint32_t>(W),
             common::SamplingPathKind::FastGreedy,
             common::GraphPhaseKind::SpecDecision,
-            false,
             1,
             false,
         };

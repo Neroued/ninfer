@@ -35,7 +35,6 @@ void Qwen35StepExecutor::run_spec_proposal_stage(const model::StepCommand& /*cmd
         static_cast<std::uint32_t>(W),
         common::SamplingPathKind::FastGreedy,
         common::GraphPhaseKind::SpecProposal,
-        false,
         -1,
         b.is_zero_src,
     };
@@ -233,7 +232,6 @@ void Qwen35StepExecutor::run_spec_target_stage(const model::StepCommand& cmd,
         static_cast<std::uint32_t>(W),
         common::SamplingPathKind::FastGreedy, // Shared across all sampling modes & grammar!
         common::GraphPhaseKind::SpecTarget,
-        false,
         -1,
         b.is_zero_src,
     };
@@ -333,9 +331,8 @@ void Qwen35StepExecutor::capture_speculative_checkpoints(const BatchedStepBindin
                                                          const ExecutionView& exec) {
     using Target = model::SpecCaptureTarget;
     static_assert(std::is_standard_layout_v<Target>);
-    const auto arena      = b.state_view.arena_base;
-    const auto lane_begin = b.adp_plan ? b.adp_plan->adp_rank * b.B_slot : 0;
-    const bool swa        = st.weights.owns_lm_head && st.dflash_exec &&
+    const auto arena = b.state_view.arena_base;
+    const bool swa   = st.weights.owns_lm_head && st.dflash_exec &&
                      st.ctx_layout.dflash_swa_k_field_idx != UINT32_MAX;
     auto scope = ws.scope();
     MemorySpan targets{};
@@ -352,10 +349,7 @@ void Qwen35StepExecutor::capture_speculative_checkpoints(const BatchedStepBindin
             sc.cap_cols >= static_cast<std::uint32_t>(b.W)) {
             throw std::invalid_argument("Qwen35: invalid speculative checkpoint");
         }
-        const auto slot = b.adp_plan ? b.adp_plan->work_to_slot[sc.work_index]
-                                     : static_cast<std::int32_t>(sc.work_index);
-        // DFlash materializes the gathered batch on every ADP rank. Its executor copies
-        // just the two SWA fields from the pre-step image before appending cap_cols.
+        const auto slot = static_cast<std::int32_t>(sc.work_index);
         if (swa) {
             const auto offset = i * sizeof(Target);
             const auto field  = [&](std::size_t member, DType type) {
@@ -380,22 +374,19 @@ void Qwen35StepExecutor::capture_speculative_checkpoints(const BatchedStepBindin
                 field(offsetof(Target, cap_cols), DType::I32), b.d_rows.slice(0, slot, 1), 0,
                 static_cast<std::uint32_t>(b.W), one, nullptr, ws, exec);
         }
-        // Replay records and MTP continuation columns are lane-local.
-        const auto row = slot - lane_begin;
-        if (row < 0 || row >= b.B_slot) { continue; }
         if (replay) {
             const ops::LinearReplayFoldRow fold{
                 .source_offset      = static_cast<std::int64_t>(sc.src_state_offset),
                 .destination_offset = static_cast<std::int64_t>(sc.dst_state_offset),
                 .commit_columns     = static_cast<std::int32_t>(sc.cap_cols),
             };
-            st.text_exec->fold_speculative_state_rows(*replay, arena, {&fold, 1}, exec, row);
+            st.text_exec->fold_speculative_state_rows(*replay, arena, {&fold, 1}, exec, slot);
         }
         if (st.weights.owns_lm_head && st.mtp_exec) {
             const auto continuation =
                 st.ctx_layout.state_field(st.ctx_layout.continuation_field_idx);
             const auto bytes = static_cast<std::size_t>(b.H) * sizeof(std::uint16_t);
-            const auto col   = static_cast<std::size_t>(row) * b.W + sc.cap_cols - 1U;
+            const auto col   = static_cast<std::size_t>(slot) * b.W + sc.cap_cols - 1U;
             copy_bytes_async(arena.subspan(sc.dst_state_offset + continuation.offset_bytes, bytes),
                              raw.const_memory_span().subspan(col * bytes, bytes), exec);
         }
@@ -432,7 +423,6 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
             static_cast<std::uint32_t>(W),
             z_has_vtp ? b.spath : common::SamplingPathKind::FastGreedy,
             common::GraphPhaseKind::SpecDecision,
-            false,
             -1,
             true,
         };
@@ -577,7 +567,6 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
                 static_cast<std::uint32_t>(W),
                 b.spath,
                 common::GraphPhaseKind::SpecDecision,
-                false,
                 -1,
             };
             (void)st.graph_suite.run_phase(dec_key, exec, [&]() {
@@ -591,7 +580,6 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
                 static_cast<std::uint32_t>(W),
                 b.spath,
                 common::GraphPhaseKind::SpecDecision,
-                false,
                 0,
             };
             (void)st.graph_suite.run_phase(dec_key, exec, [&]() {
@@ -616,7 +604,6 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
                 static_cast<std::uint32_t>(W),
                 b.spath,
                 common::GraphPhaseKind::SpecDecision,
-                false,
                 0,
             };
             (void)st.graph_suite.run_phase(vh_key, exec, run_verify_head);
@@ -634,7 +621,6 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
             static_cast<std::uint32_t>(W),
             common::SamplingPathKind::FastGreedy,
             common::GraphPhaseKind::SpecDecision,
-            false,
             1,
         };
         (void)st.graph_suite.run_phase(fc_key, exec, [&]() {
@@ -647,7 +633,6 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
             static_cast<std::uint32_t>(W),
             common::SamplingPathKind::FastGreedy,
             common::GraphPhaseKind::SpecDecision,
-            false,
             1,
         };
         (void)st.graph_suite.run_phase(fc_key, exec, run_fold_and_commit);

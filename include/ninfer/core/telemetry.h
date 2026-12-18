@@ -38,7 +38,6 @@ struct BootReport {
     std::uint32_t tp_size    = 1;
     std::uint32_t pp_size    = 1;
     std::uint32_t dp_size    = 1;
-    std::uint32_t adp_size   = 1;
     std::uint32_t cp_size    = 1;
     std::uint32_t ep_size    = 1;
     std::uint32_t etp_size   = 1;

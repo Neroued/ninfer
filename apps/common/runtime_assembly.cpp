@@ -166,7 +166,6 @@ engine::EngineConfig build_engine_config(model::ModelInstance& instance,
     eng.initial_role          = overrides.initial_role;
     eng.enable_prefix_cache   = desc.enable_prefix_cache;
     eng.enable_decode_overlap = desc.enable_decode_overlap;
-    eng.adp_size              = desc.topology.config.adp_size;
     eng.model_spec            = desc.model_spec;
 
     const auto& rid                           = desc.topology.rank(desc.rank);
@@ -518,10 +517,6 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
     }
     if (arg == "--tp") {
         opt.parallel.tp_size = static_cast<std::uint32_t>(std::stoul(std::string(next())));
-        return true;
-    }
-    if (arg == "--adp") {
-        opt.parallel.adp_size = static_cast<std::uint32_t>(std::stoul(std::string(next())));
         return true;
     }
     if (arg == "--dcp") {
@@ -1100,7 +1095,7 @@ std::string format_effective_config_summary(const ServeLaunchConfig& cfg,
     if (topo.world_size() == 1) oss << "  device:   " << topo.rank(0).device_id << "\n";
     oss << "  parallel: world=" << topo.world_size() << "  dp=" << p.dp_size
         << " pp=" << p.pp_size << " pcp=" << p.pcp_size << " tp=" << p.tp_size
-        << " adp=" << p.adp_size << " dcp=" << p.dcp_size << " sp=" << p.sp_size
+        << " dcp=" << p.dcp_size << " sp=" << p.sp_size
         << " ep=" << p.ep_size << " etp=" << p.etp_size << " vocab_tp=" << p.vocab_tp_size
         << "  comm=" << o.comm_backend << "  moe=" << o.moe_backend << "\n";
     const auto& pd_cfg = o.pd_transfer;

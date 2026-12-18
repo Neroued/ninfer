@@ -15,8 +15,8 @@ class ExecutionView;
 
 namespace ninfer::models::common {
 
-// Token slice descriptor shared across SP (Sequence Parallel) and ADP (Attention Data Parallel)
-// boundaries so residual norm & attention lanes stay orthogonal to FFN/MoE.
+// Token slice descriptor shared across SP (Sequence Parallel) boundaries
+// so residual norm & attention lanes stay orthogonal to FFN/MoE.
 struct TokenPartitionSlice {
     std::uint32_t rank         = 0;
     std::uint32_t size         = 1;

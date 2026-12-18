@@ -34,7 +34,7 @@ ops::QsaTailStateView qsa_tail(const Qwen4ContextLayout& ctx, const ops::StateIm
 }
 
 bool distinct_vocab(const model::RankIdentity& r) {
-    return r.vocab_tp.size > 1 && (r.adp.size > 1 || r.vocab_tp.size > r.tp.size * r.pcp.size);
+    return r.vocab_tp.size > 1 && r.vocab_tp.size > r.tp.size * r.pcp.size;
 }
 
 void embed(const Qwen4Weights& w, const model::RankIdentity& r, const ParallelCommBindings& comm,
@@ -266,9 +266,8 @@ Qwen4TextExecutor::Qwen4TextExecutor(const Qwen4Config& cfg, const Qwen4ContextL
         if (axis.size > 1 && (!group || group->size() != axis.size || group->rank() != axis.rank))
             throw std::invalid_argument(std::string("Qwen4 missing or mismatched group ") + name);
     };
-    require_group(rank_.attn_tp, comm_.attn_tp_group, "AttnTP");
+    require_group(rank_.tp, comm_.tp_group, "TP");
     require_group(rank_.pcp, comm_.pcp_group, "PCP");
-    require_group(rank_.adp, comm_.adp_group, "ADP");
     require_group(rank_.sp, comm_.sp_group, "SP");
     if (w.owns_ple_layer && comm_.ple_hash) {
         const auto assignment =
@@ -456,7 +455,7 @@ void Qwen4TextExecutor::run(const Step& in, Range range, ResidualContinuation* s
                                         exec);
         }
     }
-    auto* group = rank_.sp.size > 1 && rank_.adp.size == 1
+    auto* group = rank_.sp.size > 1
                       ? comm_.sp_group
                       : (rank_.pcp.size > 1 ? comm_.pcp_group : nullptr);
     HcPartition part(m, nullptr);
@@ -488,13 +487,12 @@ void Qwen4TextExecutor::run(const Step& in, Range range, ResidualContinuation* s
         capture(in.dflash_features_out, feature_slot_for_layer_[l.global_layer_idx], x, exec);
         if (l.kind == MixerKind::Gdn) {
             run_gdn(c, ctx_, l.gdn, x, step, in.state, ord, replay ? &replay->gdn : nullptr,
-                    rank_.attn_tp.size > 1 ? comm_.attn_tp_group : comm_.pcp_group, frame.prev_out,
-                    ws, exec);
+                    rank_.tp.size > 1 ? comm_.tp_group : comm_.pcp_group, frame.prev_out, ws, exec);
         } else {
             const QsaCache cache{in.main_kv, in.main_qsa_index, qsa_tail(ctx_, in.state, ord), ord};
             run_qsa(c, l.qsa, x, step, cache,
                     replay ? replay->qsa_layer(ord) : ops::QsaRawRecordWriteView{},
-                    comm_.attn_tp_group, frame.prev_out, ws, exec);
+                    comm_.tp_group, frame.prev_out, ws, exec);
         }
         mix(l.ffn_hc, false, att_inj, frame.prev_inj);
         ffn(i, x, frame.prev_out, {step.valid_columns, step.width});

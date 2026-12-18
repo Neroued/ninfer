@@ -234,9 +234,6 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
         throw std::invalid_argument(
             "Qwen4Instance: PCP/DCP (kv_cp > 1) is unsupported for QSA sparse block attention");
     }
-    if (rid.adp.size > 1U) {
-        throw std::invalid_argument("Qwen4Instance: ADP > 1 is unsupported on Qwen4");
-    }
     const std::uint32_t rep_stage_check = std::max(1U, rid.tp.size * rid.pcp.size);
     const std::uint32_t vtp_rep_check =
         (rid.vocab_tp.size > rep_stage_check) ? (rid.vocab_tp.size / rep_stage_check) : 1U;
@@ -325,8 +322,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
         std::max<std::int32_t>(1, static_cast<std::int32_t>(config.draft_tokens + 1U));
     const std::int32_t max_b =
         std::max<std::int32_t>(1, static_cast<std::int32_t>(config.max_batch_size));
-    const std::int32_t adp_mult = std::max<std::int32_t>(1, static_cast<std::int32_t>(rid.adp.size));
-    max_graph_batch             = max_b * adp_mult;
+    max_graph_batch          = max_b;
     const std::int32_t max_tok =
         std::max<std::int32_t>(static_cast<std::int32_t>(config.max_prefill_tokens),
                                max_graph_batch * max_w);
@@ -351,7 +347,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
                         : 262144U;
     const std::uint32_t provisional_max_ctx =
         config.max_context_tokens > 0U ? config.max_context_tokens : model_max_pos;
-    const std::uint32_t warm_seqs = std::max<std::uint32_t>(1U, rid.adp.size);
+    const std::uint32_t warm_seqs = 1U;
     warmup_scratch_bytes          = compute_warmup_scratch_bytes(
         ctx_layout, warm_seqs, config.max_prefill_tokens, provisional_max_ctx);
     const std::size_t provisional_min_zone3 =
@@ -657,9 +653,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
                                                     max_graph_batch);
     if (has_mtp_weights) {
         MtpCommBindings mb{};
-        mb.attn_tp           = comm_bindings.attn_tp_group;
         mb.tp                = comm_bindings.tp_group;
-        mb.adp               = comm_bindings.adp_group;
         mb.vocab_tp          = comm_bindings.vtp_group;
         mb.ep                = comm_bindings.ep_group;
         mb.etp               = comm_bindings.etp_group;
@@ -984,8 +978,6 @@ void Qwen4InstanceState::init_comm_groups() {
     };
 
     comm_bindings.tp_group      = get_role_group("tp");
-    comm_bindings.attn_tp_group = get_role_group("attn_tp");
-    comm_bindings.adp_group     = get_role_group("adp");
     comm_bindings.pcp_group     = get_role_group("pcp");
     comm_bindings.sp_group      = get_role_group("sp");
     comm_bindings.ep_group      = get_role_group("ep");

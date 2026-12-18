@@ -160,7 +160,6 @@ class _MockNInferServer:
                 "tp_size": 1,
                 "pp_size": 1,
                 "dp_size": 1,
-                "adp_size": 1,
                 "cp_size": 1,
                 "ep_size": 1,
                 "etp_size": 1,

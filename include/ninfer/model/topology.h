@@ -23,8 +23,6 @@ enum class ParallelAxis : std::uint8_t {
     Pcp,
     Tp,
     // Tier 2: Stage-internal subsystem views (reuse existing ranks; never multiply world_size)
-    Adp,
-    AttnTp,
     Dcp,
     KvCp,
     Sp,
@@ -102,8 +100,6 @@ struct RankIdentity {
     ParallelCoordinate pcp;
     ParallelCoordinate tp;
     // Tier 2 stage-internal subsystem coordinates
-    ParallelCoordinate adp;
-    ParallelCoordinate attn_tp;
     ParallelCoordinate dcp;
     ParallelCoordinate kv_cp;
     ParallelCoordinate sp;
@@ -149,8 +145,7 @@ struct ExecutionDomainTopology {
 // Two-Tier Orthogonal Parallelism Configuration:
 //   Tier 1 (Physical Grid): world_size = dp_size * pp_size * pcp_size * tp_size
 //   Tier 2 (Stage Views):   reuse ranks inside a stage without multiplying world_size:
-//     - adp_size | tp_size      => attn_tp_size = tp_size / adp_size
-//     - dcp_size | attn_tp_size => kv_cp_size   = pcp_size * dcp_size
+//     - dcp_size | tp_size      => kv_cp_size = pcp_size * dcp_size
 //     - sp_size  | (pcp * tp)
 //     - (ep_size, etp_size): 2D MoE grid (etp_size == 0 => auto)
 //     - vocab_tp_size (0 => tp_size)
@@ -162,7 +157,6 @@ struct ParallelConfig {
     std::uint32_t tp_size  = 1;
 
     // Tier 2: Stage-internal subsystem views
-    std::uint32_t adp_size      = 1;
     std::uint32_t dcp_size      = 1;
     std::uint32_t sp_size       = 1;
     std::uint32_t ep_size       = 1;
@@ -176,10 +170,6 @@ struct ParallelConfig {
     std::vector<Locality> rank_localities;
     std::vector<std::uint32_t> rank_device_ids;
     std::vector<StageLayerRange> stage_layers;
-
-    [[nodiscard]] constexpr std::uint32_t resolved_attn_tp() const noexcept {
-        return adp_size ? (tp_size / adp_size) : 0U;
-    }
 
     [[nodiscard]] constexpr std::uint32_t resolved_kv_cp() const noexcept {
         return pcp_size * dcp_size;
@@ -201,8 +191,6 @@ struct ParallelConfig {
 
 struct StandardGroupOptions {
     bool include_tp            = true;
-    bool include_attn_tp       = true;
-    bool include_adp           = true;
     bool include_pcp           = true;
     bool include_dcp           = true;
     bool include_kv_cp         = true;
@@ -269,7 +257,7 @@ void validate_stage_layers(std::span<const StageLayerRange> stage_layers,
 // Exact topology-based classification of input replication across an EP group.
 // Never uses arithmetic shortcuts (e.g. ep_size <= tp_size fails on DP2 x TP2 x EP2 x ETP2).
 struct EpInputSharing {
-    std::uint32_t shared_lanes   = 1;     // Members of ep_group sharing identical (dp, pcp, adp, sp)
+    std::uint32_t shared_lanes   = 1;     // Members of ep_group sharing identical (dp, pcp, sp)
     std::uint32_t my_shared_lane = 0;     // Local rank index within [0, shared_lanes)
     bool fully_replicated        = false; // shared_lanes == ep_size (enables 0-AG + 1-AR)
     bool partially_replicated    = false; // 1 < shared_lanes < ep_size (TP-slice + TP AllGather)
@@ -288,7 +276,7 @@ compute_ep_input_sharing(const ExecutionTopology& topo, RankId rank) {
     for (const RankId m : members) {
         const auto& mr = topo.rank(m);
         if (mr.dp.rank == self.dp.rank && mr.pcp.rank == self.pcp.rank &&
-            mr.adp.rank == self.adp.rank && mr.sp.rank == self.sp.rank) {
+            mr.sp.rank == self.sp.rank) {
             if (m == rank) { my_ix = count; }
             ++count;
         }

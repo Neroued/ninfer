@@ -84,44 +84,7 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
 
     prepare_penalty_rows(cmd.work, ctx.workspace, exec);
 
-    const bool use_adp = (rid.adp.size > 1U && st.comm_bindings.adp_group != nullptr);
-    std::vector<model::SequenceStepWork> active_work;
-    std::int32_t adp_n_slot = 0;
-    if (use_adp) {
-        std::vector<std::int32_t> per_lane(rid.adp.size, 0);
-        for (const auto& w : cmd.work) {
-            const std::uint32_t ow = static_cast<std::uint32_t>(w.seq_id % rid.adp.size);
-            const std::int32_t n =
-                (w.kind == model::SequenceWorkKind::Prefill)
-                    ? static_cast<std::int32_t>(w.input_tokens.size())
-                    : 1;
-            per_lane[ow] += n;
-            if (ow == rid.adp.rank) { active_work.push_back(w); }
-        }
-        for (std::int32_t cnt : per_lane) { adp_n_slot = std::max(adp_n_slot, cnt); }
-        if (active_work.empty()) {
-            // Zero-local ADP lane still participates in collective FFN / VTP / MTP.
-            const std::int32_t empty_slot =
-                si.coupled ? std::max(adp_n_slot, si.max_tokens) : adp_n_slot;
-            RaggedTextStepInput rin{};
-            rin.slot_tokens        = std::max<std::int32_t>(1, empty_slot);
-            rin.microbatch_id      = cmd.microbatch_id;
-            rin.graph_capture_mode = false;
-            rin.zero_source        = true;
-            Tensor dummy_h{};
-            st.text_exec->forward_ragged(rin, dummy_h, ws, exec);
-            if (st.weights.owns_lm_head && st.mtp_exec != nullptr && si.coupled &&
-                si.max_mtp_pairs > 0) {
-                st.mtp_exec->materialize_history_zero_source(si.max_mtp_pairs, ws, exec);
-            }
-            slot_had_output[cmd.flight_slot]    = false;
-            slot_output_layout[cmd.flight_slot] = OutputStagingLayout{};
-            return StepSubmitStatus::Completed;
-        }
-    }
-    std::span<const model::SequenceStepWork> work_span =
-        use_adp ? std::span<const model::SequenceStepWork>(active_work)
-                : std::span<const model::SequenceStepWork>(cmd.work);
+    std::span<const model::SequenceStepWork> work_span(cmd.work);
 
     const bool is_vis_producer =
         (st.weights.owns_embedding && rid.tp.rank == 0U && rid.pcp.rank == 0U &&
@@ -146,10 +109,8 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
         }
     }
     if (any_mrope && st.weights.owns_embedding) {
-        if (!use_adp) {
-            broadcast_tensor_if_needed(st.comm_bindings.tp_group, view.rope_positions, exec);
-            broadcast_tensor_if_needed(st.comm_bindings.tp_group, view.previous_rope, exec);
-        }
+        broadcast_tensor_if_needed(st.comm_bindings.tp_group, view.rope_positions, exec);
+        broadcast_tensor_if_needed(st.comm_bindings.tp_group, view.previous_rope, exec);
         broadcast_tensor_if_needed(st.comm_bindings.pcp_group, view.rope_positions, exec);
         broadcast_tensor_if_needed(st.comm_bindings.pcp_group, view.previous_rope, exec);
     }
@@ -174,9 +135,7 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
     const auto ctx_views =
         bind_qwen4_context(st.ctx_layout, arena_span(ctx.device_arena), ctx.aux_pool, local_cp_rank);
     const std::int32_t N = view.tokens;
-    const std::int32_t slot_tokens =
-        si.coupled ? std::max(use_adp ? std::max(N, adp_n_slot) : N, si.max_tokens)
-                   : (use_adp ? std::max(N, adp_n_slot) : N);
+    const std::int32_t slot_tokens = si.coupled ? std::max(N, si.max_tokens) : N;
 
     const bool use_async_ple = (st.ple_driver != nullptr && st.ple_driver->requires_handoff());
     if (use_async_ple) {
@@ -353,7 +312,6 @@ StepSubmitStatus Qwen4StepExecutor::finish_ragged_after_trunk(
     const auto& cmd  = ctx.command;
     const auto& exec = ctx.compute_stream;
     auto& ws         = ctx.workspace;
-    const auto& rid  = st.topo.rank(st.config.rank);
     const std::int32_t H = static_cast<std::int32_t>(st.model_cfg.text.hidden_size);
     const std::int32_t N = view.tokens;
 
@@ -380,7 +338,6 @@ StepSubmitStatus Qwen4StepExecutor::finish_ragged_after_trunk(
     }
 
     // Collect rows that request output sampling on this step.
-    const bool use_adp = (rid.adp.size > 1U && st.comm_bindings.adp_group != nullptr);
     std::vector<std::int32_t> h_samp_cols;
     std::vector<std::int32_t> h_samp_rows;
     std::vector<std::int32_t> h_samp_pos;
@@ -389,9 +346,6 @@ StepSubmitStatus Qwen4StepExecutor::finish_ragged_after_trunk(
     std::int32_t tok_cursor = 0;
     std::int32_t view_idx   = 0;
     for (const auto& w : cmd.work) {
-        if (use_adp && static_cast<std::uint32_t>(w.seq_id % rid.adp.size) != rid.adp.rank) {
-            continue;
-        }
         const std::int32_t len = (w.kind == model::SequenceWorkKind::Prefill)
                                      ? static_cast<std::int32_t>(w.input_tokens.size())
                                      : 1;

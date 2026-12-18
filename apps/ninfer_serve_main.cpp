@@ -126,7 +126,7 @@ void print_usage() {
         "  --vision-memory-budget <auto|SZ>  Vision device memory budget (default: auto)\n"
         "  --media-cache <auto|SZ>      Per-producer media cache (auto 512 MiB discrete, 0 unified or text-only)\n"
         "\nParallelism & Cluster:\n"
-        "  --dp/pp/pcp/tp/adp/dcp/sp/ep/etp/vocab-tp <N>  Parallelism dimensions\n"
+        "  --dp/pp/pcp/tp/dcp/sp/ep/etp/vocab-tp <N>      Parallelism dimensions\n"
         "  --stage-layers <b0:e0,...>   Explicit PP stage layer ranges\n"
         "  --comm-backend <name>        auto | roce_verbs | nccl | noop\n"
         "  --moe-backend <name>         auto | local_resident | ep_varlen_a2a | ep_dense_agrs\n"
@@ -648,7 +648,6 @@ int main(int argc, char** argv) {
         boot.tp_size            = topo.config.tp_size;
         boot.pp_size            = topo.config.pp_size;
         boot.dp_size            = topo.config.dp_size;
-        boot.adp_size           = topo.config.adp_size;
         boot.cp_size            = topo.config.resolved_kv_cp();
         boot.ep_size            = topo.config.ep_size;
         boot.etp_size           = topo.config.etp_size;

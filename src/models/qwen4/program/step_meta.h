@@ -83,7 +83,6 @@ struct Qwen4StageOptions {
     std::int32_t padded_rows     = 0;     // Batched graph/collective envelope
     std::uint32_t flight_slot    = 0;     // Pinned host staging slot index
     bool skip_sampling_configs   = false; // True on SplitHead / SpecGrammar Phase 1
-    std::span<const std::int32_t> work_to_slot{}; // Optional ADP slot remapping
 };
 
 // Shared single DeviceBuffer with per-flight pinned host staging so Overlap=1 flights
@@ -107,8 +106,7 @@ public:
     [[nodiscard]] Qwen4SamplingFlags
     stage_decision(std::span<const model::SequenceStepWork> rows, const Qwen4StepView& view,
                    const model::DecisionBatch& batch, bool is_spec, const Tensor& token_counts,
-                   std::uint32_t flight_slot, const ExecutionView& exec,
-                   std::span<const std::int32_t> work_to_slot = {});
+                   std::uint32_t flight_slot, const ExecutionView& exec);
 
     [[nodiscard]] const common::StepMetaLayout& layout() const noexcept { return layout_; }
     [[nodiscard]] std::size_t device_bytes() const noexcept { return device_.size(); }

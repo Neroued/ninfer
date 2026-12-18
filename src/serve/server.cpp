@@ -395,31 +395,26 @@ struct ServingRuntime::Impl {
         if (!dst_opt.has_value()) { return "local backend lacks PdInstanceLayout"; }
         const auto& dst_layout = *dst_opt;
 
-        // Collect all unique (dst_rank, src_rank, tier) pairs needed across all local replicas/ADP lanes.
+        // Collect all unique (dst_rank, src_rank, tier) pairs needed across all local replicas.
         std::set<std::tuple<std::uint32_t, std::uint32_t, context::StorageTier>> needed;
         const std::uint32_t dst_dp = std::max(1U, dst_layout.topology.config.dp_size);
-        const std::uint32_t dst_adp = std::max(1U, dst_layout.topology.config.adp_size);
         const bool inc_draft =
             mf.has_draft_context && (dst_layout.draft_abi_hash != Hash128{}) &&
             (mf.draft_abi_hash == dst_layout.draft_abi_hash);
         for (std::uint32_t dr = 0; dr < dst_dp; ++dr) {
-            for (std::uint32_t da = 0; da < dst_adp; ++da) {
-                model::PdRemapCompileOptions copts{};
-                copts.src_replica_id = mf.src_replica_id;
-                copts.src_adp_lane   = mf.src_adp_lane;
-                copts.dst_replica_id = dr;
-                copts.dst_adp_lane   = da;
-                copts.include_draft  = inc_draft;
-                const auto plan      = model::compile_pd_remap(src_layout, dst_layout, copts);
-                for (const auto& ops : plan.paged_ops) {
-                    for (const auto& rop : ops) {
-                        needed.emplace(rop.dst_rank, rop.src_rank, rop.dst_tier);
-                    }
+            model::PdRemapCompileOptions copts{};
+            copts.src_replica_id = mf.src_replica_id;
+            copts.dst_replica_id = dr;
+            copts.include_draft  = inc_draft;
+            const auto plan      = model::compile_pd_remap(src_layout, dst_layout, copts);
+            for (const auto& ops : plan.paged_ops) {
+                for (const auto& rop : ops) {
+                    needed.emplace(rop.dst_rank, rop.src_rank, rop.dst_tier);
                 }
-                for (const auto& ops : plan.state_ops) {
-                    for (const auto& rop : ops) {
-                        needed.emplace(rop.dst_rank, rop.src_rank, rop.dst_tier);
-                    }
+            }
+            for (const auto& ops : plan.state_ops) {
+                for (const auto& rop : ops) {
+                    needed.emplace(rop.dst_rank, rop.src_rank, rop.dst_tier);
                 }
             }
         }
@@ -558,8 +553,7 @@ struct ServingRuntime::Impl {
             std::max<std::uint32_t>(1U, std::max(cfg.engine.scheduler.max_batch_size,
                                                  cfg.engine.model_spec.max_batch_size));
         const std::uint32_t reps = std::max<std::uint32_t>(
-            1U, static_cast<std::uint32_t>(cfg.engine.topology.config.dp_size) *
-                    std::max<std::uint32_t>(1U, cfg.engine.topology.config.adp_size));
+            1U, static_cast<std::uint32_t>(cfg.engine.topology.config.dp_size));
         return std::min<std::uint32_t>(4096U, std::max<std::uint32_t>(256U, per_rep * reps));
     }
 

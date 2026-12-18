@@ -33,12 +33,6 @@ ops::FusedMoeSpec math(const TextConfig& c, const MoeFfnWeights& w, const model:
     return s;
 }
 
-int adp_lanes(const TextConfig& c, const model::RankIdentity& r) {
-    // Expert-parallel ranks normally own distinct batches. When ETP crosses
-    // ADP lanes, the tensor shards need all of those lanes' inputs.
-    return !c.is_moe || r.ep.size == 1 || r.etp.size > r.attn_tp.size ? int(r.adp.size) : 1;
-}
-
 void dense_ffn(const DenseMlpWeights& w, const Tensor& x, Tensor out, WorkspaceArena& ws,
                const ExecutionView& exec) {
     auto mid = ws.alloc_tensor(DType::BF16, {w.down.weight.k, x.ne[1]});
@@ -120,7 +114,7 @@ comm::MoeTopologySpec make_qwen4_moe_topology_spec(const Qwen4Config& cfg, const
     s.etp_rank             = rank.etp.rank;
     s.etp_size             = rank.etp.size;
     s.host_offload_enabled = offload;
-    s.max_tokens_per_step  = std::uint32_t(max_tokens * adp_lanes(c, rank));
+    s.max_tokens_per_step  = std::uint32_t(max_tokens);
     s.weight_qtype         = f.gate_up_qtype;
     s.down_weight_qtype    = f.down_qtype;
     s.weight_layout        = f.gate_up_layout;
@@ -155,23 +149,18 @@ std::size_t moe_backend_workspace_bytes(const Qwen4Config& cfg, const MoeFfnWeig
             throw std::invalid_argument("Missing Qwen4 EP or expert cache backend");
         return ops::fused_moe_workspace_capacity_bytes(
             math(cfg.text, w, r), ops::ExpertSubsetKind::All, DType::BF16, ops::MoeEpilogue::Write,
-            1, max_tokens * adp_lanes(cfg.text, r));
+            1, max_tokens);
     }
     return backend->workspace_bytes(make_qwen4_moe_topology_spec(
         cfg, w, r, groups, max_tokens, w.host_experts.has_value(), nullptr, nullptr,
         ops::EpWireFormat::Bf16, nullptr, replicated, regime));
 }
 
-std::size_t ffn_workspace_bytes(const TextConfig& c, const DenseMlpWeights& dense,
-                                const MoeFfnWeights& moe, const model::RankIdentity& r, int tokens,
-                                std::size_t backend_bytes) {
+std::size_t ffn_workspace_bytes(const TextConfig& /*c*/, const DenseMlpWeights& dense,
+                                const MoeFfnWeights& moe, const model::RankIdentity& /*r*/,
+                                int tokens, std::size_t backend_bytes) {
     SizingArena a;
-    const int lanes = adp_lanes(c, r), m = tokens * lanes, h = int(c.hidden_size);
-    if (lanes > 1) {
-        (void)a.alloc_tensor(DType::BF16, {h, tokens});
-        (void)a.alloc_tensor(DType::BF16, {h, m});
-        (void)a.alloc_tensor(DType::BF16, {h, m});
-    }
+    const int m = tokens;
     if (moe.control.payload) {
         (void)a.alloc_bytes(backend_bytes);
     } else {
@@ -190,35 +179,15 @@ std::size_t ffn_workspace_bytes(const TextConfig& c, const DenseMlpWeights& dens
 void run_ffn(const TextConfig& c, const DenseMlpWeights& dense, const MoeFfnWeights& moe,
              const FfnDispatch& dispatch, const Tensor& input, ops::TokenValidity valid,
              Tensor output, WorkspaceArena& ws, const ExecutionView& exec) {
-    auto scope      = ws.scope();
-    auto d          = dispatch;
-    const int lanes = adp_lanes(c, d.rank);
-    const int h = int(c.hidden_size), slot = std::max(input.ne[1], d.slot_tokens);
-    auto x = input, out = output;
-    if (lanes > 1) {
-        auto local = ws.alloc_tensor(DType::BF16, {h, slot});
-        if (d.zero_source || input.ne[1] < slot)
-            zero_device_bytes_kernel_async(local.memory_span(), exec);
-        if (!d.zero_source)
-            copy_bytes_async(local.memory_span().subspan(0, input.bytes()),
-                             input.const_memory_span(), exec);
-        x   = ws.alloc_tensor(DType::BF16, {h, slot * lanes});
-        out = ws.alloc_tensor(DType::BF16, {h, slot * lanes});
-        common::TokenPartition::all_gather_uniform(local, x, *d.comm.adp_group, exec);
-        d.zero_source = false;
-        valid         = {};
-    } else if (d.zero_source && (!c.is_moe || d.rank.ep.size == 1)) {
+    auto scope = ws.scope();
+    if (dispatch.zero_source && (!c.is_moe || dispatch.rank.ep.size == 1)) {
         return;
     }
     if (moe.control.payload) {
-        moe_ffn(c, moe, d, x, valid, out, ws, exec);
+        moe_ffn(c, moe, dispatch, input, valid, output, ws, exec);
     } else {
-        dense_ffn(dense, x, out, ws, exec);
-        group_all_reduce_sum(d.comm.tp_group, out, exec);
-    }
-    if (lanes > 1 && !dispatch.zero_source) {
-        auto local = out.slice(1, int(d.rank.adp.rank) * slot, output.ne[1]);
-        copy_bytes_async(output.memory_span(), local.const_memory_span(), exec);
+        dense_ffn(dense, input, output, ws, exec);
+        group_all_reduce_sum(dispatch.comm.tp_group, output, exec);
     }
 }
 

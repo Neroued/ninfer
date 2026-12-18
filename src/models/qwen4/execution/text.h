@@ -15,8 +15,6 @@ namespace ninfer::models::qwen4 {
 
 struct ParallelCommBindings {
     comm::CollectiveGroup* tp_group       = nullptr;
-    comm::CollectiveGroup* attn_tp_group  = nullptr;
-    comm::CollectiveGroup* adp_group      = nullptr;
     comm::CollectiveGroup* pcp_group      = nullptr;
     comm::CollectiveGroup* sp_group       = nullptr;
     comm::CollectiveGroup* ep_group       = nullptr;

@@ -127,10 +127,6 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         }
     }
     offload_moe = config.memory.offload_moe_requested();
-    if (offload_moe && rid.adp.size > 1U && config.enable_graph) {
-        throw std::invalid_argument(
-            "Qwen35Instance: ADP with host expert offload requires graph capture disabled");
-    }
 
     // P-06 fail-fast: PP > 1 + DFlash with target_layer_ids spanning earlier stages is unsupported.
     if (enable_dflash && rid.pp.size > 1U && model_cfg.dflash.present &&
@@ -170,8 +166,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         std::max<std::int32_t>(1, static_cast<std::int32_t>(config.draft_tokens + 1U));
     const std::int32_t max_b =
         std::max<std::int32_t>(1, static_cast<std::int32_t>(config.max_batch_size));
-    const std::int32_t adp_mult = std::max<std::int32_t>(1, static_cast<std::int32_t>(rid.adp.size));
-    max_graph_batch             = max_b * adp_mult;
+    max_graph_batch = max_b;
     const std::int32_t max_tok =
         std::max<std::int32_t>(static_cast<std::int32_t>(config.max_prefill_tokens),
                                max_graph_batch * max_w);
@@ -239,7 +234,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
                         : 131072U;
     const std::uint32_t provisional_max_ctx =
         config.max_context_tokens > 0U ? config.max_context_tokens : model_max_pos;
-    const std::uint32_t warm_seqs = std::max<std::uint32_t>(1U, rid.adp.size);
+    const std::uint32_t warm_seqs = 1U;
     warmup_scratch_bytes          = compute_warmup_scratch_bytes(
         ctx_layout, warm_seqs, config.max_prefill_tokens, provisional_max_ctx);
     const std::size_t provisional_min_zone3 =
@@ -371,8 +366,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     const bool has_mtp_weights    = (enable_mtp && weights.mtp.loaded);
     const bool has_dflash_weights = (enable_dflash && weights.dflash.loaded);
     const std::size_t gscratch_bytes = Qwen35StepExecutor::required_graph_scratch_bytes(
-        model_cfg, max_graph_batch, max_b, max_w, has_mtp_weights, has_dflash_weights,
-        rid.pp.size > 1U, rid.adp.size > 1U);
+        model_cfg, max_graph_batch, max_w, has_mtp_weights, has_dflash_weights, rid.pp.size > 1U);
     graph_scratch_dev = DeviceBuffer(config.device_id, gscratch_bytes);
     zero_device_bytes_kernel_async(graph_scratch_dev.span(), upload_exec);
     mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta, graph_scratch_dev.size());
@@ -383,20 +377,10 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
                  256U);
     ragged_meta_dev = DeviceBuffer(config.device_id, rmeta_bytes);
     mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta, ragged_meta_dev.size());
-    std::size_t slot_meta_bytes = rmeta_bytes;
-    if (has_dflash_weights && rid.adp.size > 1U) {
-        // Across lanes, each row contributes two indices and two offsets, each token
-        // one position. Each lane adds one cu_seqlens sentinel and five alignments.
-        const auto rows = static_cast<std::size_t>(max_b);
-        const auto lanes = static_cast<std::size_t>(rid.adp.size);
-        slot_meta_bytes += align_up((2U * rows + lanes + max_tok) * sizeof(std::int32_t) +
-                                        2U * rows * sizeof(std::int64_t) + lanes * 5U * 15U,
-                                    16U);
-    }
     slot_ragged_meta_pinned.reserve(max_flight_slots);
     for (std::uint32_t i = 0; i < max_flight_slots; ++i) {
-        slot_ragged_meta_pinned.emplace_back(slot_meta_bytes);
-        mem_planner->record_host_alloc(MemoryAllocCategory::Zone2AuxAndMeta, slot_meta_bytes);
+        slot_ragged_meta_pinned.emplace_back(rmeta_bytes);
+        mem_planner->record_host_alloc(MemoryAllocCategory::Zone2AuxAndMeta, rmeta_bytes);
     }
 
     dev_ctx.synchronize(StreamDomain::Compute);
@@ -416,8 +400,8 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
                                          ragged_mtp_previous_hidden.size());
     }
-    const auto outputs = PrefillOutputs::allocate(plan, hidden, max_tok, weights.owns_lm_head,
-                                                  has_mtp_weights, capture_layers);
+    (void)PrefillOutputs::allocate(plan, hidden, max_tok, weights.owns_lm_head, has_mtp_weights,
+                                   capture_layers);
 
     // 5. Optional ExpertCache (explicit or auto-sized within unified budget) + deduplicated MoE backends.
     if (model_cfg.text.is_moe) {
@@ -474,24 +458,10 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     }
     if (dflash_exec) {
         auto scope = plan.scope();
-        if (adp_mult > 1) {
-            const auto features = outputs.captures.ne[0];
-            (void)plan.alloc_tensor(DType::BF16, {features, max_tok});
-            (void)plan.alloc_tensor(DType::BF16, {features, max_tok, adp_mult});
-            (void)plan.alloc_tensor(DType::I32, {max_b + 1});
-            (void)plan.alloc_tensor(DType::I32, {max_b});
-            (void)plan.alloc_tensor(DType::I32, {max_tok});
-            (void)plan.alloc_tensor(DType::I64, {max_b});
-            (void)plan.alloc_tensor(DType::I64, {max_b});
-        }
         (void)plan.alloc_bytes(dflash_exec->workspace_bytes(max_tok, max_graph_batch, max_w));
     }
     if (weights.owns_lm_head) {
         auto scope = plan.scope();
-        if (adp_mult > 1) {
-            (void)plan.alloc_tensor(DType::BF16, {hidden, max_b});
-            (void)plan.alloc_tensor(DType::BF16, {hidden, max_graph_batch});
-        }
         (void)plan.alloc_tensor(DType::BF16, {hidden, max_b});
         (void)plan.alloc_tensor(DType::I32, {max_b});
         (void)plan.alloc_bytes(common::CoupledVocabExecutor::workspace_bytes(vcfg));
@@ -711,8 +681,6 @@ void Qwen35InstanceState::init_comm_groups() {
     };
 
     comm_bindings.tp_group      = get_role_group("tp");
-    comm_bindings.attn_tp_group = get_role_group("attn_tp");
-    comm_bindings.adp_group     = get_role_group("adp");
     comm_bindings.pcp_group     = get_role_group("pcp");
     comm_bindings.dcp_group     = get_role_group("dcp");
     comm_bindings.kv_cp_group   = get_role_group("kv_cp");

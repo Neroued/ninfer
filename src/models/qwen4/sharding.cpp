@@ -321,10 +321,10 @@ void register_qsa_block(const artifact::Reader& reader, const TextConfig& tc,
     const std::uint64_t D   = tc.qsa.head_dim;
     const std::uint64_t Di  = tc.qsa.index_dim;
 
-    const std::uint32_t attn_tp = topo.config.resolved_attn_tp();
-    const std::uint32_t dcp_sz  = topo.config.dcp_size;
-    const bool shard_attn       = (attn_tp > 1U);
-    const auto attn_axis        = model::ParallelAxis::AttnTp;
+    const std::uint32_t tp_sz = topo.config.tp_size;
+    const std::uint32_t dcp_sz = topo.config.dcp_size;
+    const bool shard_attn      = (tp_sz > 1U);
+    const auto attn_axis       = model::ParallelAxis::Tp;
 
     const std::string k_s  = prefix + "attention/key";
     const std::string v_s  = prefix + "attention/value";
@@ -363,7 +363,7 @@ void register_qsa_block(const artifact::Reader& reader, const TextConfig& tc,
         return model::SegmentSpec{
             .extent        = ext,
             .kind          = model::ShardingKind::Replicated,
-            .parallel_axis = model::ParallelAxis::AttnTp,
+            .parallel_axis = model::ParallelAxis::Tp,
         };
     };
 
@@ -398,7 +398,7 @@ void register_qsa_block(const artifact::Reader& reader, const TextConfig& tc,
                      : stage_replicated(role, layer_idx));
     } else {
         layout.qsa_packing = QsaProjPacking::Individual;
-        const std::uint32_t kv_head_tp = attn_tp / std::max<std::uint32_t>(1U, dcp_sz);
+        const std::uint32_t kv_head_tp = tp_sz / std::max<std::uint32_t>(1U, dcp_sz);
         auto make_kv_rule = [&]() -> model::ShardingRule {
             if (kv_head_tp <= 1U) { return stage_replicated(role, layer_idx); }
             if (dcp_sz <= 1U) {
@@ -415,7 +415,7 @@ void register_qsa_block(const artifact::Reader& reader, const TextConfig& tc,
                                                    const model::ExecutionTopology& tp,
                                                    model::RankId rid) {
                 const auto& c   = tp.rank(rid);
-                const auto lane = c.attn_tp.rank / dcp_sz;
+                const auto lane = c.tp.rank / dcp_sz;
                 const auto l_hk = (hkv >= kv_head_tp) ? (HkD / kv_head_tp) : (HkD / hkv);
                 const auto grp  = (hkv >= kv_head_tp) ? lane : (lane * hkv / kv_head_tp);
                 model::RankWeightAssignment a{};
@@ -535,11 +535,11 @@ Qwen4ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwen
     const std::uint64_t H = tc.hidden_size;
     const std::uint64_t V = tc.vocab_size;
 
-    const std::uint32_t attn_tp = topo.config.resolved_attn_tp();
-    const bool shard_attn       = (attn_tp > 1U);
-    const bool shard_gdn_pcp    = (!shard_attn && topo.config.pcp_size > 1U);
-    const bool shard_gdn        = shard_attn || shard_gdn_pcp;
-    const auto gdn_axis         = shard_attn ? model::ParallelAxis::AttnTp : model::ParallelAxis::Pcp;
+    const std::uint32_t tp_sz = topo.config.tp_size;
+    const bool shard_attn     = (tp_sz > 1U);
+    const bool shard_gdn_pcp  = (!shard_attn && topo.config.pcp_size > 1U);
+    const bool shard_gdn      = shard_attn || shard_gdn_pcp;
+    const auto gdn_axis       = shard_attn ? model::ParallelAxis::Tp : model::ParallelAxis::Pcp;
     const bool shard_vtp        = (topo.config.resolved_vocab_tp() > 1U);
     const auto vtp_axis         = model::ParallelAxis::VocabTp;
 
@@ -656,7 +656,7 @@ Qwen4ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwen
                                                                 const model::ExecutionTopology& tp,
                                                                 model::RankId rid) {
                     const auto& c   = tp.rank(rid);
-                    const auto crd  = shard_attn ? c.attn_tp : c.pcp;
+                    const auto crd  = shard_attn ? c.tp : c.pcp;
                     const auto tpsz = crd.size;
                     const auto tpr  = crd.rank;
                     const auto l_kq = Kq / tpsz;

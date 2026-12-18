@@ -9,7 +9,6 @@ add_library(ninfer_qwen3_5 STATIC
   program/step_meta.cpp
   program/vision.cpp
   program/prefill.cpp
-  program/adp.cpp
   program/decode.cpp
   program/speculative.cpp
   program/resources.cpp

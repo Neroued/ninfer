@@ -349,11 +349,11 @@ Qwen4ContextLayout build_context_layout(const Qwen4Config& cfg,
         throw std::invalid_argument("qwen4: block_tokens must be a multiple of QSA compression");
     }
 
-    const std::uint32_t attn_tp = topo.config.resolved_attn_tp();
+    const std::uint32_t tp_sz   = topo.config.tp_size;
     const std::uint32_t dcp_sz  = std::max<std::uint32_t>(1U, topo.config.dcp_size);
-    const std::uint32_t kv_tp   = std::max<std::uint32_t>(1U, attn_tp / dcp_sz);
-    const std::uint32_t gdn_div = (attn_tp > 1U) ? attn_tp : topo.config.pcp_size;
-    if (tc.qsa.query_heads % attn_tp != 0U || tc.gdn.key_heads % gdn_div != 0U ||
+    const std::uint32_t kv_tp   = std::max<std::uint32_t>(1U, tp_sz / dcp_sz);
+    const std::uint32_t gdn_div = (tp_sz > 1U) ? tp_sz : topo.config.pcp_size;
+    if (tc.qsa.query_heads % tp_sz != 0U || tc.gdn.key_heads % gdn_div != 0U ||
         tc.gdn.value_heads % gdn_div != 0U) {
         throw std::invalid_argument(
             "qwen4: parallel head divisor does not divide QSA/GDN head counts");
@@ -597,7 +597,7 @@ Qwen4ContextLayout build_context_layout(const Qwen4Config& cfg,
         }
     }
 
-    const std::uint32_t kv_lane = c.attn_tp.rank / dcp_sz;
+    const std::uint32_t kv_lane = c.tp.rank / dcp_sz;
     std::uint32_t kv_head_begin = 0;
     std::uint32_t kv_head_end   = 0;
     bool kv_head_replicated     = false;
@@ -647,7 +647,7 @@ Qwen4ContextLayout build_context_layout(const Qwen4Config& cfg,
 
     // 12 StateImage fields PD descriptors
     const auto& cst              = out.compiled.state_image.value();
-    const std::uint32_t gdn_rank = (attn_tp > 1U) ? c.attn_tp.rank : c.pcp.rank;
+    const std::uint32_t gdn_rank = (tp_sz > 1U) ? c.tp.rank : c.pcp.rank;
     if (out.gdn_recurrent_field_idx != UINT32_MAX) {
         const auto& cf           = cst.fields.at(out.gdn_recurrent_field_idx);
         const std::size_t elem_b = (opts.linear_state_dtype == DType::FP32) ? 4U : 2U;

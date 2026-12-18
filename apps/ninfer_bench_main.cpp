@@ -519,7 +519,6 @@ int main(int argc, char** argv) {
         boot.tp_size            = topo.config.tp_size;
         boot.pp_size            = topo.config.pp_size;
         boot.dp_size            = topo.config.dp_size;
-        boot.adp_size           = topo.config.adp_size;
         boot.cp_size            = topo.config.resolved_kv_cp();
         boot.ep_size            = topo.config.ep_size;
         boot.etp_size           = topo.config.etp_size;

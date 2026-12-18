@@ -120,7 +120,7 @@ def render_markdown_report(*, manifest: dict[str, Any], results: dict[str, Any])
             f"tp=`{topo.get('tp_size', topo.get('tp', 1))}`, "
             f"pp=`{topo.get('pp_size', topo.get('pp', 1))}`, "
             f"dp=`{topo.get('dp_size', topo.get('dp', 1))}`, "
-            f"adp=`{topo.get('adp_size', topo.get('adp', 1))}`, "
+            f"cp=`{topo.get('cp_size', topo.get('cp', 1))}`, "
             f"ep=`{topo.get('ep_size', topo.get('ep', 1))}`, "
             f"comm=`{hw.get('comm_backend', '-')}` |"
         )

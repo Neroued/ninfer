@@ -234,11 +234,11 @@ Qwen35ContextLayout build_context_layout(const Qwen35Config& cfg,
     const auto& c    = topo.rank(rank);
     const auto range = resolve_stage_range(topo, c.pp.rank, tc.num_hidden_layers);
 
-    const std::uint32_t attn_tp = topo.config.resolved_attn_tp();
+    const std::uint32_t tp_sz   = topo.config.tp_size;
     const std::uint32_t dcp_sz  = topo.config.dcp_size;
-    const std::uint32_t kv_tp   = attn_tp / dcp_sz;
-    const std::uint32_t gdn_div = (attn_tp > 1U) ? attn_tp : topo.config.pcp_size;
-    if (tc.num_attention_heads % attn_tp != 0U || tc.linear_num_key_heads % gdn_div != 0U ||
+    const std::uint32_t kv_tp   = tp_sz / dcp_sz;
+    const std::uint32_t gdn_div = (tp_sz > 1U) ? tp_sz : topo.config.pcp_size;
+    if (tc.num_attention_heads % tp_sz != 0U || tc.linear_num_key_heads % gdn_div != 0U ||
         tc.linear_num_value_heads % gdn_div != 0U) {
         throw std::invalid_argument("qwen3_5: parallel head divisor does not divide attention/GDN heads");
     }
@@ -401,7 +401,7 @@ Qwen35ContextLayout build_context_layout(const Qwen35Config& cfg,
         }
     }
 
-    const std::uint32_t kv_lane = c.attn_tp.rank / dcp_sz;
+    const std::uint32_t kv_lane = c.tp.rank / dcp_sz;
     std::uint32_t kv_head_begin = 0;
     std::uint32_t kv_head_end   = 0;
     bool kv_head_replicated     = false;
@@ -456,7 +456,7 @@ Qwen35ContextLayout build_context_layout(const Qwen35Config& cfg,
     }
 
     const auto& cst          = out.compiled.state_image.value();
-    const std::uint32_t gdn_rank = (attn_tp > 1U) ? c.attn_tp.rank : c.pcp.rank;
+    const std::uint32_t gdn_rank = (tp_sz > 1U) ? c.tp.rank : c.pcp.rank;
     if (out.gdn_recurrent_field_idx != UINT32_MAX) {
         const auto& cf           = cst.fields.at(out.gdn_recurrent_field_idx);
         const std::size_t elem_b = (opts.linear_state_dtype == DType::FP32) ? 4U : 2U;

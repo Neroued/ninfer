@@ -48,7 +48,7 @@ struct GdnLayerWeights {
 
 struct FullAttnLayerWeights {
     bool single_parent  = true;
-    bool split_4_proj   = false; // True only when GqaHeadReplicated (Hkv < attn_tp)
+    bool split_4_proj   = false; // True only when GqaHeadReplicated (Hkv < tp) or DCP > 1
     // 1-parent: proj0 = [q, k, g, v]; 2-parent: proj0 = [q, k], proj1 = [g, v]
     ProjWeight proj0;
     ProjWeight proj1;

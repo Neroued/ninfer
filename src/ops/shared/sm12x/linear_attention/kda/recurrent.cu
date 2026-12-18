@@ -330,7 +330,8 @@ void dispatch_kda_recurrent(const KdaKernelArgs& args, int max_items,
             submit.template operator()<2, true, StateLoadPolicy::Cached, float, 32, true>();
             return;
         }
-        if (sm <= 64 && !streaming && total_heads >= sm && args.state_dtype == DType::FP32) {
+        // Eight CTAs per head give four per SM even at half as many heads as SMs.
+        if (sm <= 64 && !streaming && total_heads * 2 >= sm && args.state_dtype == DType::FP32) {
             if (args.normalize_qk) {
                 submit.template operator()<4, true, StateLoadPolicy::Cached, float, 32>();
             } else {

@@ -783,6 +783,11 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                 (static_cast<std::int64_t>(tokens) * K) / std::max<std::int32_t>(1, E);
             const int max_jobs = std::min(tokens * K, (tokens * K) / width + E);
 
+            const bool full_wave = tokens * K >= sm_count * width;
+            // When a wider bucket is reachable and even all assignments cannot
+            // fill a wave of 32-column tiles, keep two resident CTAs per SM.
+            const bool shallow = width == 32 && tokens > width && !full_wave;
+
             int dn_row_win = 0;
             if (use_atomic && l2_bytes > 0) {
                 const std::size_t sum_b = static_cast<std::size_t>(tokens) * H * sizeof(float);
@@ -806,6 +811,11 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                             std::clamp(static_cast<int>(target / std::max<std::size_t>(tile_b, 1U)),
                                        1, dn_r_tiles);
                     }
+                } else if (small_sm && !dn_csf && width == 32 && full_wave) {
+                    // The three-stage tile occupies one CTA per SM. With a wave of
+                    // packed tiles and a cacheable sum, reuse each product across
+                    // four row tiles before advancing to the next expert.
+                    dn_row_win = 4;
                 }
             }
 
@@ -845,7 +855,7 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                         if (small_sm && !IsCsf) {
                             if constexpr (TN >= 64) {
                                 run_gu.template operator()<256, 1>();
-                            } else if constexpr (TN == 32) {
+                            } else if (shallow) {
                                 run_gu.template operator()<256, 2>();
                             } else {
                                 run_gu.template operator()<256, 3>();
@@ -880,7 +890,7 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                         if (small_sm && !IsCsf) {
                             if constexpr (TN >= 64) {
                                 run_dn.template operator()<256, 1>();
-                            } else if constexpr (TN == 32) {
+                            } else if (shallow) {
                                 run_dn.template operator()<256, 2>();
                             } else {
                                 run_dn.template operator()<256, 3>();

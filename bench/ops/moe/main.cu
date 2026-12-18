@@ -605,13 +605,18 @@ Options parse_args(int argc, char** argv) {
         }
         else if (a == "--workers") { o.workers = parse_csv_ints(next()); }
         else if (a == "--help" || a == "-h") {
-            std::puts("ninfer_bench_moe --suite all|routing|qwen4|qwen35|glm|glm5next|inkling|ep|cpu\n"
-                      "  --suite glm5next --case tp2|ep2 --format nvfp4|nvfp4_csf|fp8_b128|nvfp4_mul_a16\n"
-                      "  --body-timing --graph-batch N  --format all|nvfp4|nvfp4_csf|fp8_b128|fp8_b64|mxfp8|bf16|q4_q5|q4_q6|q8_q8\n"
-                      "  --op routed|fused|both  --dist independent|uniform|same|skew|all  --route-ids FILE (optional {T} and {dist} in path)\n"
-                      "  --epilogue auto|write|add  --routed-dtype auto|bf16|fp32\n"
-                      "  --tokens 1,2,4,8,...    --cache cold|warm|both  --graph 0|1\n"
-                      "  --warmup 5 --repeat 30  --workers 1,8,16");
+            std::puts(
+                "ninfer_bench_moe --suite all|routing|qwen4|qwen35|glm|glm5next|inkling|ep|cpu\n"
+                "  --suite glm5next --case tp2|ep2 --format "
+                "nvfp4|nvfp4_csf|fp8_b128|nvfp4_mul_a16\n"
+                "  --body-timing --graph-batch N  --format "
+                "all|nvfp4|nvfp4_csf|fp8_b128|fp8_b64|mxfp8|bf16|q4_q5|q4_q6|q8_q8\n"
+                "  --op routed|fused|both  --dist independent|uniform|same|skew|all  --route-ids "
+                "FILE\n"
+                "    Path placeholders: {case} {format} {dist} {T}\n"
+                "  --epilogue auto|write|add  --routed-dtype auto|bf16|fp32\n"
+                "  --tokens 1,2,4,8,...    --cache cold|warm|both  --graph 0|1\n"
+                "  --warmup 5 --repeat 30  --workers 1,8,16");
             std::exit(0);
         } else {
             throw std::invalid_argument("unknown arg: " + a);
@@ -957,12 +962,15 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw,
     for (const auto& dist : dists) {
         for (int T : opt.tokens) {
             auto path = opt.route_ids;
-            if (auto pos = path.find("{T}"); pos != std::string::npos) {
-                path.replace(pos, 3, std::to_string(T));
-            }
-            if (auto pos = path.find("{dist}"); pos != std::string::npos) {
-                path.replace(pos, 6, dist);
-            }
+            const auto expand = [&](std::string_view key, std::string_view value) {
+                if (const auto pos = path.find(key); pos != std::string::npos) {
+                    path.replace(pos, key.size(), value);
+                }
+            };
+            expand("{case}", cfg.case_name);
+            expand("{format}", cfg.fmt_name);
+            expand("{dist}", dist);
+            expand("{T}", std::to_string(T));
             auto rd = !path.empty()
                           ? load_routes_from_file(path, T, cfg.E, cfg.K)
                           : make_routes(T, cfg.E, cfg.K, dist, cfg.local_experts, glm5next);

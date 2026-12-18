@@ -20,10 +20,6 @@ bool dispatch_mxfp8_a8_mma(std::uint32_t id, const Mxfp8LaunchArgs& a) {
         return go.template operator()<NativeFp8MmaSchedule<32, 32, 128, 16, 16, 2>>();
     case kMxfp8A8Mma_64x64_K128:
         return go.template operator()<NativeFp8MmaSchedule<64, 64, 128, 32, 16, 2>>();
-    case kMxfp8A8Mma_64x128_K128:
-        return go.template operator()<NativeFp8MmaSchedule<64, 128, 128, 32, 32, 2>>();
-    case kMxfp8A8Mma_128x128_K128:
-        return go.template operator()<NativeFp8MmaSchedule<128, 128, 128, 64, 32, 2>>();
     default: return false;
     }
 }

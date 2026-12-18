@@ -1,13 +1,26 @@
 #pragma once
 
 #include "shared/sm12x/linear/epilogue/compat.cuh"
+#include "shared/sm12x/linear/epilogue/single_seg_split.cuh"
 #include "shared/sm12x/linear/mxfp8/mxfp8_pool.cuh"
 
 #include <cuda_bf16.h>
 #include <cstdint>
+#include <stdexcept>
 #include <type_traits>
 
 namespace ninfer::ops::sm12x::mxfp8 {
+
+// Zero-overhead single-segment split output tag. Every CTA tile is guaranteed by
+// routing (boundary_gcd % bm == 0) to reside inside a single segment, resolved
+// once per CTA via SingleSegTileBind{}(plan, row0).
+struct Mxfp8SingleSegOutput {
+    common::LinearSplitPlan plan{};
+
+    __device__ __forceinline__ ContiguousBf16Output bind(int row0) const {
+        return SingleSegTileBind{}(plan, row0);
+    }
+};
 
 template <class Input = __nv_bfloat16>
 struct Mxfp8A16Operands {
@@ -30,21 +43,27 @@ struct Mxfp8A8Operands {
 
 template <class Fn>
 inline void with_mxfp8_output_epilogue(const Mxfp8LaunchArgs& a, Fn&& fn) {
-    auto dispatch_ep = [&](auto output) {
-        if (a.bias && a.residual) {
-            fn(output, BiasResidualEpilogue{a.bias, a.residual, a.residual_ld});
-        } else if (a.bias) {
+    if (a.is_split) {
+        if (a.residual != nullptr) {
+            throw std::invalid_argument("MXFP8 linear_split does not support residual epilogue");
+        }
+        const Mxfp8SingleSegOutput output{a.split};
+        if (a.bias) {
             fn(output, BiasEpilogue{a.bias});
-        } else if (a.residual) {
-            fn(output, ResidualEpilogue{a.residual, a.residual_ld});
         } else {
             fn(output, IdentityEpilogue{});
         }
-    };
-    if (a.is_split) {
-        dispatch_ep(SplitBf16Output{a.split});
+        return;
+    }
+    const ContiguousBf16Output output{a.out, a.m};
+    if (a.bias && a.residual) {
+        fn(output, BiasResidualEpilogue{a.bias, a.residual, a.residual_ld});
+    } else if (a.bias) {
+        fn(output, BiasEpilogue{a.bias});
+    } else if (a.residual) {
+        fn(output, ResidualEpilogue{a.residual, a.residual_ld});
     } else {
-        dispatch_ep(ContiguousBf16Output{a.out, a.m});
+        fn(output, IdentityEpilogue{});
     }
 }
 

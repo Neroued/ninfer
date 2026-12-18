@@ -157,58 +157,100 @@ swiglu_drain_smem_tile(const Output& output, const __nv_bfloat16* __restrict__ t
         }
     } else if constexpr (std::is_same_v<Output, Mxfp8PacketOutput>) {
         static_assert((HalfRows % 32) == 0, "MXFP8 packet output requires HalfRows % 32 == 0");
+        static_assert((Threads % 32) == 0, "MXFP8 packet output requires whole warps");
         constexpr int kGroupsPerTile = HalfRows / 32;
-        const int groups_per_row     = output.half_rows >> 5;
-        const int group_begin        = row_begin >> 5;
-        for (int item = tid; item < TileTokens * kGroupsPerTile; item += Threads) {
+        constexpr int kTotalGroups   = TileTokens * kGroupsPerTile;
+        constexpr int kGroupsPerIter = Threads >> 2;
+#pragma unroll 1
+        for (int item = tid >> 2; item < kTotalGroups; item += kGroupsPerIter) {
             const int lt = item / kGroupsPerTile;
             const int lg = item - lt * kGroupsPerTile;
             const int gt = token_begin + lt;
-            const int gg = group_begin + lg;
-            if (gg >= groups_per_row || gt < owned_token_begin ||
-                (!FullTokens && gt >= output.tokens)) {
+            if (gt < owned_token_begin || (!FullTokens && gt >= output.tokens)) {
                 continue;
             }
-            const auto* src = tile + lt * stride + lg * 32;
-            float vals[32];
-            float maximum = 0.0F;
+            const int groups_per_row = output.half_rows >> 5;
+            const int gg             = (row_begin >> 5) + lg;
+            const int lane           = tid & 31;
+            const int part           = tid & 3;
+            const bool grp_ok        = (gg < groups_per_row);
+            unsigned sc_byte         = 0U;
+            if (grp_ok) {
+                const auto* src = tile + lt * stride + lg * 32 + part * 8;
+                const uint4 p   = common::load_vec<uint4>(src);
+                const unsigned words[4]{p.x, p.y, p.z, p.w};
+                float maximum = 0.0F;
 #pragma unroll
-            for (int v = 0; v < 4; ++v) {
-                const uint4 p   = common::load_vec<uint4>(src + v * 8);
-                const float2 f0 = common::bf16x2_bits_to_float2(p.x);
-                const float2 f1 = common::bf16x2_bits_to_float2(p.y);
-                const float2 f2 = common::bf16x2_bits_to_float2(p.z);
-                const float2 f3 = common::bf16x2_bits_to_float2(p.w);
-                vals[v * 8 + 0] = f0.x; vals[v * 8 + 1] = f0.y;
-                vals[v * 8 + 2] = f1.x; vals[v * 8 + 3] = f1.y;
-                vals[v * 8 + 4] = f2.x; vals[v * 8 + 5] = f2.y;
-                vals[v * 8 + 6] = f3.x; vals[v * 8 + 7] = f3.y;
-                maximum = fmaxf(maximum, fmaxf(fmaxf(fabsf(f0.x), fabsf(f0.y)),
-                                               fmaxf(fabsf(f1.x), fabsf(f1.y))));
-                maximum = fmaxf(maximum, fmaxf(fmaxf(fabsf(f2.x), fabsf(f2.y)),
-                                               fmaxf(fabsf(f3.x), fabsf(f3.y))));
-            }
-            const auto sc           = common::fp8_ue8m0_scale(maximum);
-            const std::int64_t gidx = static_cast<std::int64_t>(gt) * groups_per_row + gg;
-            auto* dst_codes         = output.codes + gidx * 32;
-#pragma unroll
-            for (int v = 0; v < 4; ++v) {
-                const unsigned c0 = common::fp8_quant_code2(vals[v * 8 + 0], vals[v * 8 + 1], sc.inverse_scale);
-                const unsigned c1 = common::fp8_quant_code2(vals[v * 8 + 2], vals[v * 8 + 3], sc.inverse_scale);
-                const unsigned c2 = common::fp8_quant_code2(vals[v * 8 + 4], vals[v * 8 + 5], sc.inverse_scale);
-                const unsigned c3 = common::fp8_quant_code2(vals[v * 8 + 6], vals[v * 8 + 7], sc.inverse_scale);
-                common::store_vec(dst_codes + v * 8,
-                                  make_uint2(c0 | (c1 << 16), c2 | (c3 << 16)));
-            }
-            output.scales[gidx] = sc.scale;
-            if (output.opt_bf16 != nullptr) {
-                const std::int64_t dst_off =
-                    static_cast<std::int64_t>(gt) * output.half_rows + (gg * 32);
-#pragma unroll
-                for (int v = 0; v < 4; ++v) {
-                    common::store_vec(output.opt_bf16 + dst_off + v * 8,
-                                      common::load_vec<uint4>(src + v * 8));
+                for (int i = 0; i < 4; ++i) {
+                    const float2 f = common::bf16x2_bits_to_float2(words[i]);
+                    maximum        = fmaxf(maximum, fmaxf(fabsf(f.x), fabsf(f.y)));
                 }
+                const unsigned mask4 = 0xFU << (lane & 28);
+                maximum = fmaxf(maximum, __shfl_xor_sync(mask4, maximum, 1, 4));
+                maximum = fmaxf(maximum, __shfl_xor_sync(mask4, maximum, 2, 4));
+                const auto sc           = common::fp8_ue8m0_scale(maximum);
+                sc_byte                 = static_cast<unsigned>(sc.scale);
+                const std::int64_t gidx = static_cast<std::int64_t>(gt) * groups_per_row + gg;
+                unsigned c0, c1, c2, c3;
+                {
+                    const float2 f0 = common::bf16x2_bits_to_float2(p.x);
+                    const float2 f1 = common::bf16x2_bits_to_float2(p.y);
+                    const float2 f2 = common::bf16x2_bits_to_float2(p.z);
+                    const float2 f3 = common::bf16x2_bits_to_float2(p.w);
+                    c0              = common::fp8_quant_code2(f0.x, f0.y, sc.inverse_scale);
+                    c1              = common::fp8_quant_code2(f1.x, f1.y, sc.inverse_scale);
+                    c2              = common::fp8_quant_code2(f2.x, f2.y, sc.inverse_scale);
+                    c3              = common::fp8_quant_code2(f3.x, f3.y, sc.inverse_scale);
+                }
+                common::store_vec(output.codes + gidx * 32 + part * 8,
+                                  make_uint2(c0 | (c1 << 16), c2 | (c3 << 16)));
+                if (output.opt_bf16 != nullptr) {
+                    const std::int64_t dst_off =
+                        static_cast<std::int64_t>(gt) * output.half_rows + (gg * 32) + part * 8;
+                    common::store_vec(output.opt_bf16 + dst_off, common::load_vec<uint4>(src));
+                }
+            }
+            if constexpr ((kGroupsPerTile & 3) == 0) {
+                const unsigned mask16        = 0xFFFFU << (lane & 16);
+                const unsigned s1            = __shfl_down_sync(mask16, sc_byte, 4, 16);
+                const unsigned s2            = __shfl_down_sync(mask16, sc_byte, 8, 16);
+                const unsigned s3            = __shfl_down_sync(mask16, sc_byte, 12, 16);
+                const int g0                 = gg - (lg & 3);
+                const std::int64_t base_gidx = static_cast<std::int64_t>(gt) * groups_per_row + g0;
+                const bool vec4_ok =
+                    (g0 + 3 < groups_per_row) &&
+                    ((reinterpret_cast<std::uintptr_t>(output.scales + base_gidx) & 3U) == 0U);
+                if (vec4_ok) {
+                    if ((lane & 15) == 0) {
+                        const std::uint32_t packed =
+                            sc_byte | (s1 << 8) | (s2 << 16) | (s3 << 24);
+                        common::store_vec(output.scales + base_gidx, packed);
+                    }
+                } else if (part == 0 && grp_ok) {
+                    output.scales[static_cast<std::int64_t>(gt) * groups_per_row + gg] =
+                        static_cast<std::uint8_t>(sc_byte);
+                }
+            } else if constexpr ((kGroupsPerTile & 1) == 0) {
+                const unsigned mask8         = 0xFFU << (lane & 24);
+                const unsigned s1            = __shfl_down_sync(mask8, sc_byte, 4, 8);
+                const int g0                 = gg - (lg & 1);
+                const std::int64_t base_gidx = static_cast<std::int64_t>(gt) * groups_per_row + g0;
+                const bool vec2_ok =
+                    (g0 + 1 < groups_per_row) &&
+                    ((reinterpret_cast<std::uintptr_t>(output.scales + base_gidx) & 1U) == 0U);
+                if (vec2_ok) {
+                    if ((lane & 7) == 0) {
+                        const std::uint16_t packed =
+                            static_cast<std::uint16_t>(sc_byte | (s1 << 8));
+                        common::store_vec(output.scales + base_gidx, packed);
+                    }
+                } else if (part == 0 && grp_ok) {
+                    output.scales[static_cast<std::int64_t>(gt) * groups_per_row + gg] =
+                        static_cast<std::uint8_t>(sc_byte);
+                }
+            } else if (part == 0 && grp_ok) {
+                output.scales[static_cast<std::int64_t>(gt) * groups_per_row + gg] =
+                    static_cast<std::uint8_t>(sc_byte);
             }
         }
     } else {

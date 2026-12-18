@@ -428,6 +428,10 @@ constexpr int kvmat_mma_shared_bytes() {
     }
 }
 
+// Traverse token tiles first when several CTAs can share a 32-row BF16 panel.
+template <int BM, int BN, int BK>
+inline constexpr bool kTokenFast = BM == 32 && BN == 16 && BK == 256;
+
 template <QType QT, int BM, int BN, int BK, int WM, int WN, int Stages, bool SplitK,
           bool ContiguousCtx, int MinBlocksPerSm = 2>
 __launch_bounds__((BM / WM) * (BN / WN) * 32, MinBlocksPerSm) __global__
@@ -461,8 +465,9 @@ void context_kv_proj_mma_kernel(
     const bool is_v    = (z_rem & 1) != 0;
     const auto& ly     = batch.layers[ly_idx];
 
-    const int row_begin = static_cast<int>(blockIdx.x) * BM;
-    const int tok_begin = static_cast<int>(blockIdx.y) * BN;
+    constexpr bool token_fast = kTokenFast<BM, BN, BK>;
+    const int row_begin = static_cast<int>(token_fast ? blockIdx.y : blockIdx.x) * BM;
+    const int tok_begin = static_cast<int>(token_fast ? blockIdx.x : blockIdx.y) * BN;
     const int live_toks = min(BN, total_tasks - tok_begin);
     if (live_toks <= 0) { return; }
 
@@ -1588,7 +1593,9 @@ void launch_fast_batch(const __nv_bfloat16* ctx_ptr, const std::int32_t* positio
         const unsigned gx      = static_cast<unsigned>(common::div_up(kv_rows, BM));
         const unsigned gy      = static_cast<unsigned>(common::div_up(total_tasks, BN));
         auto dispatch_ctx = [&]<bool Split, bool Contig>() {
-            const dim3 g(gx, gy, static_cast<unsigned>(2 * num_layers * (Split ? sk : 1)));
+            constexpr bool token_fast = kTokenFast<BM, BN, BK>;
+            const dim3 g(token_fast ? gy : gx, token_fast ? gx : gy,
+                         static_cast<unsigned>(2 * num_layers * (Split ? sk : 1)));
             constexpr auto kfn =
                 context_kv_proj_mma_kernel<QT, BM, BN, BK, WM, WN, Stages, Split, Contig, MinBlk>;
             const int sm = common::prepare_shared<kSmem, kfn, true>(dev);
@@ -1625,7 +1632,7 @@ void launch_fast_batch(const __nv_bfloat16* ctx_ptr, const std::int32_t* positio
             } else if (total_tasks <= 32) {
                 go_mma.template operator()<16, 32, 256, 16, 8, 2, 2>(1);
             } else {
-                go_mma.template operator()<32, 32, 128, 16, 16, 2, 2>(1);
+                go_mma.template operator()<32, 16, 256, 16, 8, 2, 1>(1);
             }
             return;
         }

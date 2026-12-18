@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/decode_graph_suite.h"
+#include "common/dflash/executor.h"
 #include "common/stage_program.h"
 #include "qwen3_5/config.h"
 #include "qwen3_5/context_schema.h"
@@ -223,8 +224,11 @@ struct RaggedTextStepInput {
     // Optional multimodal vision feature injection (scattered after embedding):
     Tensor vision_features; // Empty or Device BF16 [H, V_feat]
     Tensor vision_dst_cols; // Empty or Device I32 [V_feat]
-    // Optional DFlash target-layer feature capture (Device BF16 [NT * H, N]):
+    // Optional DFlash target-layer feature capture (Device BF16 [NT * H, T_eff]):
     Tensor dflash_captures;
+    // Optional cross-stage DFlash relay buffer [H, T_eff, outgoing_slots] & clipped SWA window:
+    Tensor dflash_relay_buf;
+    const common::dflash::DFlashRaggedRelayDeviceWindow* dflash_relay_window = nullptr;
     std::uint64_t microbatch_id = 0;
     std::int32_t slot_tokens    = 0; // Cross-rank padded token count for DP2 collectives (0 = N)
     comm::MoeRegime moe_regime  = comm::MoeRegime::Prefill;
@@ -243,6 +247,8 @@ struct BatchedTextStepInput {
     const ops::LinearReplayRecordView* replay_records = nullptr;
     // Optional DFlash target-layer feature capture (Device BF16 [NT * H, W * B]):
     Tensor dflash_captures;
+    // Optional cross-stage DFlash relay buffer [H, W * B, outgoing_slots]:
+    Tensor dflash_relay_buf;
     // Optional PP > 1 Graph-boundary I/O buffers (PpStageLink stays outside CUDA Graph capture):
     Tensor external_hidden_in;
     Tensor external_hidden_out;
@@ -261,7 +267,8 @@ public:
     Qwen35TextExecutor(const Qwen35Config& cfg, const Qwen35ContextLayout& ctx_layout,
                        const Qwen35Weights& weights, const model::ExecutionTopology& topo,
                        model::RankId rank, ParallelCommBindings comm, std::int32_t max_tokens,
-                       std::int32_t max_batch);
+                       std::int32_t max_batch,
+                       common::dflash::DFlashPpRelayPlan dflash_relay = {});
 
     [[nodiscard]] std::size_t workspace_bytes(std::int32_t max_tokens,
                                               std::int32_t max_batch) const;
@@ -325,12 +332,14 @@ private:
                        bool graph_capture, bool zero_source, comm::MoeRegime regime,
                        WorkspaceArena& ws, const ExecutionView& exec) const;
     void finish_layer(std::size_t local_idx, const Tensor& active, Tensor& residual,
-                      const Tensor& captures, std::int32_t padded_tokens,
-                      comm::CollectiveGroup* partition, WorkspaceArena& workspace,
-                      const ExecutionView& exec) const;
+                      const Tensor& captures, Tensor& relay_buf,
+                      const common::dflash::DFlashRaggedRelayDeviceWindow* relay_window,
+                      std::int32_t padded_tokens, comm::CollectiveGroup* partition,
+                      WorkspaceArena& workspace, const ExecutionView& exec) const;
     void maybe_capture_dflash(std::uint32_t global_layer, const Tensor& residual,
-                              const Tensor& captures, std::int32_t tokens,
-                              const ExecutionView& exec) const;
+                              const Tensor& captures, Tensor& relay_buf,
+                              const common::dflash::DFlashRaggedRelayDeviceWindow* relay_window,
+                              std::int32_t tokens, const ExecutionView& exec) const;
 
     const Qwen35Config& cfg_;
     const Qwen35ContextLayout& ctx_;
@@ -359,6 +368,7 @@ private:
     std::vector<std::uint32_t> local_gdn_ordinals_;
     std::vector<std::uint32_t> local_full_ordinals_;
     std::vector<std::int32_t> layer_to_dflash_slot_;
+    common::dflash::DFlashPpRelayPlan dflash_relay_{};
 };
 
 } // namespace ninfer::models::qwen3_5

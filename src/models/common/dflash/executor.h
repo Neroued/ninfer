@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/coupled_vocab.h"
+#include "common/dflash/pp_relay.h"
 #include "common/dflash/weights.h"
 #include "common/proposal_head.h"
 #include "ninfer/core/execution_arena.h"
@@ -132,5 +133,26 @@ private:
     std::int32_t local_hq_ = 0;
     std::int32_t local_hk_ = 0;
 };
+
+struct DFlashRaggedRelayDeviceWindow {
+    bool clipped                  = false;
+    bool contiguous               = true;
+    std::int32_t contiguous_begin = 0;
+    std::int32_t total_tokens     = 0;
+    Tensor keep_indices;                  // Device I32 [total_tokens] when clipped && !contiguous
+    ops::RaggedBatchView clipped_batch{}; // Populated when clipped && need_clipped_batch
+};
+
+[[nodiscard]] DFlashRaggedRelayDeviceWindow
+bind_dflash_ragged_relay_device_window(const DFlashRaggedRelayWindow& window,
+                                       const ops::RaggedBatchView& batch, bool need_clipped_batch,
+                                       WorkspaceArena& workspace, const ExecutionView& exec);
+
+void capture_dflash_relay_plane(const Tensor& src_h_n, Tensor& relay_buf, std::int32_t plane_idx,
+                                const DFlashRaggedRelayDeviceWindow* window,
+                                const ExecutionView& exec);
+
+void materialize_dflash_relay_features(const DFlashPpRelayPlan& plan, const Tensor& relay_buf,
+                                       Tensor& dst_features, const ExecutionView& exec);
 
 } // namespace ninfer::models::common::dflash

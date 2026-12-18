@@ -253,10 +253,12 @@ void vtp_embed_tokens(const Tensor& ids, const Weight& w, int vocab_begin, Tenso
 Qwen4TextExecutor::Qwen4TextExecutor(const Qwen4Config& cfg, const Qwen4ContextLayout& ctx,
                                      const Qwen4Weights& w, const model::ExecutionTopology& topo,
                                      model::RankId rank, ParallelCommBindings comm, int max_tokens,
-                                     int max_batch)
+                                     int max_batch,
+                                     common::dflash::DFlashPpRelayPlan dflash_relay)
     : cfg_(cfg), ctx_(ctx), w_(w), rank_(topo.rank(rank)),
       sharing_(model::compute_ep_input_sharing(topo, rank)), comm_(std::move(comm)),
       feature_slot_for_layer_(cfg.text.num_hidden_layers, UINT32_MAX),
+      dflash_relay_(std::move(dflash_relay)),
       moe_workspace_(w.layers.size()) {
     if (max_tokens < 1 || max_batch < 1 || w.layers.empty() ||
         w.owns_ple_layer != ctx.local_owns_ple_layer || w.owns_ple_layer != w.ple.loaded)
@@ -438,16 +440,29 @@ void Qwen4TextExecutor::run(const Step& in, Range range, ResidualContinuation* s
                 copy_bytes_async(frame.residual.memory_span(),
                                  in.external_hidden_in.const_memory_span(), exec);
             } else if (comm_.stage_rt) {
+                std::array<MemorySpan, 4> fields{};
+                std::size_t n_fields = 0U;
+                fields[n_fields++]   = frame.residual.memory_span();
                 if (step.rope_positions.numel() == 3LL * m) {
-                    std::array<MemorySpan, 3> fields{frame.residual.memory_span(),
-                                                     step.rope_positions.memory_span()};
-                    if (previous_rope.data) fields[2] = previous_rope.memory_span();
-                    comm_.stage_rt->recv_from_prev_stage_multi(
-                        in.microbatch_id, std::span(fields).first(previous_rope.data ? 3 : 2),
-                        pipe, exec);
-                } else
+                    fields[n_fields++] = step.rope_positions.memory_span();
+                    if (previous_rope.data) { fields[n_fields++] = previous_rope.memory_span(); }
+                }
+                if (dflash_relay_.receives_from_prev()) {
+                    if (!in.dflash_relay_buf.data) {
+                        throw std::invalid_argument("Qwen4 missing DFlash relay buffer");
+                    }
+                    const std::size_t in_bytes = dflash_relay_.incoming_bytes(
+                        static_cast<std::size_t>(in.dflash_relay_buf.ne[1]));
+                    fields[n_fields++] = in.dflash_relay_buf.memory_span().subspan(0U, in_bytes);
+                }
+                if (n_fields == 1U) {
                     comm_.stage_rt->recv_from_prev_stage(in.microbatch_id, frame.residual, pipe,
                                                          exec);
+                } else {
+                    comm_.stage_rt->recv_from_prev_stage_multi(
+                        in.microbatch_id, std::span<const MemorySpan>(fields.data(), n_fields),
+                        pipe, exec);
+                }
             } else
                 throw std::invalid_argument("Qwen4 missing pipeline input");
             if (split != 0)
@@ -459,6 +474,7 @@ void Qwen4TextExecutor::run(const Step& in, Range range, ResidualContinuation* s
                       ? comm_.sp_group
                       : (rank_.pcp.size > 1 ? comm_.pcp_group : nullptr);
     HcPartition part(m, nullptr);
+    Tensor relay_buf  = in.dflash_relay_buf;
     std::uint32_t gdn = 0, qsa = 0;
     for (std::size_t i = 0; i < end; ++i) {
         const auto& l  = w_.layers[i];
@@ -484,7 +500,18 @@ void Qwen4TextExecutor::run(const Step& in, Range range, ResidualContinuation* s
             });
         };
         mix(l.attention_hc, i == 0 || i == split, frame.prev_inj, att_inj);
-        capture(in.dflash_features_out, feature_slot_for_layer_[l.global_layer_idx], x, exec);
+        if (dflash_relay_.active) {
+            if (relay_buf.data && l.global_layer_idx < dflash_relay_.layer_to_relay_slot.size()) {
+                const auto plane = dflash_relay_.layer_to_relay_slot[l.global_layer_idx];
+                if (plane >= 0) {
+                    const common::dflash::DFlashRaggedRelayDeviceWindow* rwin = nullptr;
+                    if constexpr (ragged) { rwin = in.dflash_relay_window; }
+                    common::dflash::capture_dflash_relay_plane(x, relay_buf, plane, rwin, exec);
+                }
+            }
+        } else {
+            capture(in.dflash_features_out, feature_slot_for_layer_[l.global_layer_idx], x, exec);
+        }
         if (l.kind == MixerKind::Gdn) {
             run_gdn(c, ctx_, l.gdn, x, step, in.state, ord, replay ? &replay->gdn : nullptr,
                     rank_.tp.size > 1 ? comm_.tp_group : comm_.pcp_group, frame.prev_out, ws, exec);
@@ -511,17 +538,34 @@ void Qwen4TextExecutor::run(const Step& in, Range range, ResidualContinuation* s
         part.publish_residual(frame.residual, dst.view({h * s, m}), ws, exec);
         if (!in.external_hidden_out.data) {
             if (!comm_.stage_rt) throw std::invalid_argument("Qwen4 missing pipeline output");
+            std::array<ConstMemorySpan, 4> fields{};
+            std::size_t n_fields = 0U;
+            fields[n_fields++]   = dst.const_memory_span();
             if (step.rope_positions.numel() == 3LL * m) {
-                std::array<ConstMemorySpan, 3> fields{dst.const_memory_span(),
-                                                      step.rope_positions.const_memory_span()};
-                if (previous_rope.data) fields[2] = previous_rope.const_memory_span();
-                comm_.stage_rt->send_to_next_stage_multi(
-                    in.microbatch_id, std::span(fields).first(previous_rope.data ? 3 : 2),
-                    exec, pipe);
-            } else
+                fields[n_fields++] = step.rope_positions.const_memory_span();
+                if (previous_rope.data) { fields[n_fields++] = previous_rope.const_memory_span(); }
+            }
+            if (dflash_relay_.sends_to_next()) {
+                if (!relay_buf.data) {
+                    throw std::invalid_argument("Qwen4 missing DFlash relay buffer");
+                }
+                const std::size_t out_bytes =
+                    dflash_relay_.outgoing_bytes(static_cast<std::size_t>(relay_buf.ne[1]));
+                fields[n_fields++] = relay_buf.const_memory_span().subspan(0U, out_bytes);
+            }
+            if (n_fields == 1U) {
                 comm_.stage_rt->send_to_next_stage(in.microbatch_id, dst, exec, pipe);
+            } else {
+                comm_.stage_rt->send_to_next_stage_multi(
+                    in.microbatch_id, std::span<const ConstMemorySpan>(fields.data(), n_fields),
+                    exec, pipe);
+            }
         }
         return;
+    }
+    if (dflash_relay_.active && relay_buf.data && in.dflash_features_out.data) {
+        Tensor dst_df = in.dflash_features_out;
+        common::dflash::materialize_dflash_relay_features(dflash_relay_, relay_buf, dst_df, exec);
     }
     const auto& hc = w_.final_hc;
     auto final     = hidden.view({h, m});

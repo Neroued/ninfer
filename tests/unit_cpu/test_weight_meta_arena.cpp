@@ -1,3 +1,4 @@
+#include "common/dflash/pp_relay.h"
 #include "common/qwen/vision/media_cache.h"
 #include <future>
 #include <barrier>
@@ -1307,4 +1308,202 @@ TEST_CASE("L0 q8_row: SIMD Q8_G32_FP16 decode matches IEEE-754 RNE and rejects n
     }
     CHECK_FALSE(validate_q8_g32_row({}, 0U));
     CHECK_FALSE(validate_q8_g32_row(std::vector<std::byte>(18U), 16U));
+}
+
+TEST_CASE("DFlash PP relay plan and ragged SWA window cover stage symmetry, permutations and clipping") {
+    using namespace models::common::dflash;
+
+    DFlashConfig swa_cfg{};
+    swa_cfg.present          = true;
+    swa_cfg.is_v2            = true;
+    swa_cfg.layer_types      = {DraftLayerKind::SlidingAttention};
+    swa_cfg.sliding_window   = 64U;
+    swa_cfg.target_layer_ids = {0U, 1U};
+
+    // 1. PP=1 is always inactive (zero relay overhead).
+    {
+        model::ParallelConfig pc{};
+        pc.pp_size      = 1U;
+        const auto topo = model::build_topology(pc);
+        const auto p    = build_dflash_pp_relay_plan(true, swa_cfg, 256U, 2U, 0U, topo, 0U, 64U);
+        CHECK_FALSE(p.active);
+        CHECK_FALSE(p.needs_relay_buffer());
+        CHECK_FALSE(p.receives_from_prev());
+        CHECK_FALSE(p.sends_to_next());
+        CHECK(p.incoming_bytes(16U) == 0U);
+        CHECK(p.outgoing_bytes(16U) == 0U);
+    }
+
+    // 2. PP=2 with all target captures on the last stage stays inactive.
+    {
+        DFlashConfig last_only = swa_cfg;
+        last_only.target_layer_ids = {1U, 2U};
+        model::ParallelConfig pc{};
+        pc.pp_size      = 2U;
+        pc.stage_layers = {{0U, 1U}, {1U, 3U}};
+        const auto topo = model::build_topology(pc);
+        for (model::RankId r : {0U, 1U}) {
+            const auto p = build_dflash_pp_relay_plan(true, last_only, 256U, 3U, 0U, topo, r, 64U);
+            CHECK_FALSE(p.active);
+            CHECK_FALSE(p.needs_relay_buffer());
+        }
+    }
+
+    // 3. PP=2 cross-stage Qwen3.5 (offset=0) and Qwen4 (offset=1) satisfy exact link symmetry.
+    {
+        model::ParallelConfig pc{};
+        pc.pp_size      = 2U;
+        pc.stage_layers = {{0U, 1U}, {1U, 2U}};
+        const auto topo = model::build_topology(pc);
+        const auto s0   = build_dflash_pp_relay_plan(true, swa_cfg, 256U, 2U, 0U, topo, 0U, 64U);
+        const auto s1   = build_dflash_pp_relay_plan(true, swa_cfg, 256U, 2U, 0U, topo, 1U, 64U);
+        CHECK(s0.active);
+        CHECK(s1.active);
+        CHECK(s0.is_swa_only);
+        CHECK(s0.incoming_slots == 0U);
+        CHECK(s0.local_slots == 1U);
+        CHECK(s0.outgoing_slots == 1U);
+        CHECK_FALSE(s0.receives_from_prev());
+        CHECK(s0.sends_to_next());
+        CHECK(s0.layer_to_relay_slot == std::vector<std::int32_t>{0, -1});
+
+        CHECK(s1.incoming_slots == 1U);
+        CHECK(s1.local_slots == 1U);
+        CHECK(s1.outgoing_slots == 2U);
+        CHECK(s1.receives_from_prev());
+        CHECK_FALSE(s1.sends_to_next());
+        CHECK(s1.layer_to_relay_slot == std::vector<std::int32_t>{-1, 1});
+        CHECK(s1.relay_plane_to_target_idx == std::vector<std::uint32_t>{0U, 1U});
+        CHECK(s1.relay_is_identity);
+        CHECK(s0.outgoing_bytes(37U) == s1.incoming_bytes(37U));
+        CHECK(s0.outgoing_bytes(37U) == std::size_t{256U} * 37U * 2U);
+    }
+    {
+        DFlashConfig q4_cfg = swa_cfg;
+        q4_cfg.target_layer_ids = {0U, 2U}; // capture layers 1 (stage 0) and 3 (stage 1)
+        model::ParallelConfig pc{};
+        pc.pp_size      = 2U;
+        pc.stage_layers = {{0U, 2U}, {2U, 4U}};
+        const auto topo = model::build_topology(pc);
+        const auto s0   = build_dflash_pp_relay_plan(true, q4_cfg, 128U, 4U, 1U, topo, 0U, 64U);
+        const auto s1   = build_dflash_pp_relay_plan(true, q4_cfg, 128U, 4U, 1U, topo, 1U, 64U);
+        CHECK(s0.active);
+        CHECK(s0.layer_to_relay_slot == std::vector<std::int32_t>{-1, 0, -1, -1});
+        CHECK(s1.layer_to_relay_slot == std::vector<std::int32_t>{-1, -1, -1, 1});
+        CHECK(s0.outgoing_bytes(19U) == s1.incoming_bytes(19U));
+        CHECK(s1.relay_is_identity);
+    }
+
+    // 4. PP=4 non-monotonic targets + 0-local stages (both leading empty and middle pass-through).
+    {
+        DFlashConfig perm_cfg = swa_cfg;
+        perm_cfg.target_layer_ids = {7U, 2U, 5U}; // stages 3, 1, 2
+        model::ParallelConfig pc{};
+        pc.pp_size      = 4U;
+        const auto topo = model::build_topology(pc); // uniform [0,2), [2,4), [4,6), [6,8)
+        std::array<DFlashPpRelayPlan, 4> stages{};
+        for (model::RankId r = 0U; r < 4U; ++r) {
+            stages[r] = build_dflash_pp_relay_plan(true, perm_cfg, 64U, 8U, 0U, topo, r, 64U);
+            CHECK(stages[r].active);
+        }
+        CHECK_FALSE(stages[0].needs_relay_buffer());
+        CHECK_FALSE(stages[0].sends_to_next());
+        CHECK_FALSE(stages[1].receives_from_prev());
+        CHECK(stages[1].local_slots == 1U);
+        CHECK(stages[1].outgoing_slots == 1U);
+        CHECK(stages[2].incoming_slots == 1U);
+        CHECK(stages[2].local_slots == 1U);
+        CHECK(stages[2].outgoing_slots == 2U);
+        CHECK(stages[3].incoming_slots == 2U);
+        CHECK(stages[3].local_slots == 1U);
+        CHECK(stages[3].outgoing_slots == 3U);
+        CHECK_FALSE(stages[3].relay_is_identity);
+        CHECK(stages[3].relay_plane_to_target_idx == std::vector<std::uint32_t>{1U, 2U, 0U});
+        for (std::size_t s = 1U; s < 4U; ++s) {
+            CHECK(stages[s - 1U].sends_to_next() == stages[s].receives_from_prev());
+            CHECK(stages[s - 1U].outgoing_bytes(17U) == stages[s].incoming_bytes(17U));
+        }
+
+        // Pass-through middle stages (stage 0 captures layer 1, stages 1 & 2 capture 0, stage 3 captures 7).
+        DFlashConfig pass_cfg = swa_cfg;
+        pass_cfg.target_layer_ids = {1U, 7U};
+        for (model::RankId r = 0U; r < 4U; ++r) {
+            stages[r] = build_dflash_pp_relay_plan(true, pass_cfg, 64U, 8U, 0U, topo, r, 64U);
+        }
+        CHECK(stages[1].incoming_slots == 1U);
+        CHECK(stages[1].local_slots == 0U);
+        CHECK(stages[1].outgoing_slots == 1U);
+        CHECK(stages[2].incoming_slots == 1U);
+        CHECK(stages[2].local_slots == 0U);
+        CHECK(stages[2].outgoing_slots == 1U);
+        CHECK(stages[3].incoming_slots == 1U);
+        CHECK(stages[3].outgoing_slots == 2U);
+        CHECK(stages[3].relay_is_identity);
+    }
+
+    // 5. Invalid capture layer out of bounds or duplicated throws.
+    {
+        model::ParallelConfig pc{};
+        pc.pp_size      = 2U;
+        const auto topo = model::build_topology(pc);
+        DFlashConfig oob = swa_cfg;
+        oob.target_layer_ids = {3U};
+        CHECK_THROWS_AS((void)build_dflash_pp_relay_plan(true, oob, 64U, 4U, 1U, topo, 0U, 64U),
+                        std::invalid_argument);
+        DFlashConfig dup = swa_cfg;
+        dup.target_layer_ids = {0U, 0U};
+        CHECK_THROWS_AS((void)build_dflash_pp_relay_plan(true, dup, 64U, 4U, 0U, topo, 0U, 64U),
+                        std::invalid_argument);
+    }
+
+    // 6. Ragged SWA tail-window clipping plan & max_prefill_relay_tokens.
+    {
+        model::ParallelConfig pc{};
+        pc.pp_size      = 2U;
+        pc.stage_layers = {{0U, 1U}, {1U, 2U}};
+        const auto topo = model::build_topology(pc);
+        const auto p    = build_dflash_pp_relay_plan(true, swa_cfg, 256U, 2U, 0U, topo, 0U, 64U);
+        CHECK(p.max_prefill_relay_tokens(512U, 2U) == 128U);
+        CHECK(p.max_prefill_relay_tokens(512U, 16U) == 512U);
+
+        const std::array<std::int32_t, 2> short_single{0, 40};
+        const auto w_short = plan_dflash_ragged_relay_window(p, short_single, 40);
+        CHECK_FALSE(w_short.clipped);
+        CHECK(w_short.total_tokens == 40);
+
+        const std::array<std::int32_t, 2> long_single{0, 100};
+        const auto w_long = plan_dflash_ragged_relay_window(p, long_single, 100);
+        CHECK(w_long.clipped);
+        CHECK(w_long.contiguous);
+        CHECK(w_long.contiguous_begin == 36);
+        CHECK(w_long.total_tokens == 64);
+        CHECK(w_long.max_seqlen == 64);
+        CHECK(w_long.clipped_cu == std::vector<std::int32_t>{0, 64});
+        CHECK(w_long.src_starts == std::vector<std::int32_t>{36});
+
+        const std::array<std::int32_t, 3> short_multi{0, 40, 80};
+        const auto w_sm = plan_dflash_ragged_relay_window(p, short_multi, 40);
+        CHECK_FALSE(w_sm.clipped);
+        CHECK(w_sm.total_tokens == 80);
+
+        const std::array<std::int32_t, 4> mixed_multi{0, 10, 80, 180};
+        const auto w_mm = plan_dflash_ragged_relay_window(p, mixed_multi, 100);
+        CHECK(w_mm.clipped);
+        CHECK_FALSE(w_mm.contiguous);
+        CHECK(w_mm.total_tokens == 138);
+        CHECK(w_mm.max_seqlen == 64);
+        CHECK(w_mm.clipped_cu == std::vector<std::int32_t>{0, 10, 74, 138});
+        CHECK(w_mm.src_starts == std::vector<std::int32_t>{0, 16, 116});
+
+        // Full-attention DFlash never clips.
+        DFlashConfig full_cfg = swa_cfg;
+        full_cfg.layer_types = {DraftLayerKind::SlidingAttention, DraftLayerKind::FullAttention};
+        const auto pf = build_dflash_pp_relay_plan(true, full_cfg, 256U, 2U, 0U, topo, 0U, 64U);
+        CHECK(pf.active);
+        CHECK_FALSE(pf.is_swa_only);
+        CHECK(pf.max_prefill_relay_tokens(512U, 2U) == 512U);
+        const auto w_full = plan_dflash_ragged_relay_window(pf, long_single, 100);
+        CHECK_FALSE(w_full.clipped);
+        CHECK(w_full.total_tokens == 100);
+    }
 }

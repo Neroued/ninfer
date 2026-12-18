@@ -68,6 +68,7 @@ ninfer_add_unit_test(test_e2e
 
 ninfer_add_unit_test(test_weight_meta
   SOURCES test_weight_meta_arena.cpp "${PROJECT_SOURCE_DIR}/src/models/qwen4/ple/parameters.cpp" test_vision_output_pool.cpp "${PROJECT_SOURCE_DIR}/src/models/common/vision/output_pool.cpp" "${PROJECT_SOURCE_DIR}/src/models/common/memory_setup.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/common/dflash/pp_relay.cpp"
           "${PROJECT_SOURCE_DIR}/src/models/common/qwen/vision/preprocessor.cpp"
           "${PROJECT_SOURCE_DIR}/src/models/common/qwen/vision/media_cache.cpp"
   LIBS ninfer_base ninfer_io ninfer_context ninfer_weight_meta ninfer_model_contract ninfer_media ninfer_artifact ninfer_distributed

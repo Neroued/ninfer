@@ -4924,3 +4924,150 @@ TEST_CASE("Qwen4 companion multi-precision n-gram override: NF4/Q8/BF16, placeme
         CHECK(stage1.runtime_desc.ngram_placement_name == "device");
     }
 }
+
+TEST_CASE("Qwen4 PP2 cross-stage Causal DFlash2 relays features across Device and async split PLE") {
+    using namespace std::chrono_literals;
+    using namespace ninfer::distributed;
+    using namespace ninfer::engine;
+
+    const TempArtifact file{std::filesystem::temp_directory_path() /
+                            ("qwen4_pp2_dflash2_" + std::to_string(::getpid()) + ".ninfer")};
+    populate_full_qwen4_instance_artifact(file.path, /*is_moe=*/false, /*fused6_qsa=*/false,
+                                          /*include_mtp=*/false, /*include_dflash2=*/true);
+    runtime::register_builtin_models();
+
+    const bool is_uma = DeviceContext(0).properties().memory_profile.shared_physical_memory;
+    const auto split_placement =
+        is_uma ? model::NgramPlacement::Disk : model::NgramPlacement::Host;
+
+    struct RunResult {
+        std::vector<TokenId> single_long;
+        std::vector<TokenId> packed_short;
+        std::vector<TokenId> packed_long;
+    };
+
+    auto run_engine = [&](bool pipeline, model::NgramPlacement ngram_placement) -> RunResult {
+        auto make_opts = [&]() {
+            auto opt                      = speculative_options(file);
+            opt.speculative               = model::SpeculativeKind::DFlash;
+            opt.draft_tokens              = 3U;
+            opt.enable_warmup             = false;
+            opt.enable_graph              = true;
+            opt.enable_decode_overlap     = false;
+            opt.enable_vision             = false;
+            opt.max_batch_size            = 4U;
+            opt.max_prefill_tokens        = 128U;
+            opt.max_context_tokens        = 512U;
+            opt.ngram_placement           = ngram_placement;
+            opt.memory.kv_cache_budget    = 32U << 20;
+            opt.kv_quant                  = model::KvQuantKind::Bf16;
+            if (pipeline) {
+                opt.comm_backend             = "synthetic_loopback";
+                opt.parallel.pp_size         = 2U;
+                opt.parallel.stage_layers    = {{0U, 2U}, {2U, 4U}};
+                opt.parallel.rank_device_ids = {0, 0};
+            }
+            normalize_qwen4_parallel_config(opt.artifact_path, opt.parallel);
+            return opt;
+        };
+
+        auto drive = [&](model::ModelInstance& instance, model::ExecutionBackend& backend) -> RunResult {
+            auto cfg = runtime::build_engine_config(instance, {.min_pp_chunk_tokens = 128});
+            EngineCore core(cfg, backend);
+
+            auto make_req = [](int prompt_len, int seed_base) {
+                RequestSpec spec{};
+                spec.prompt_tokens.reserve(static_cast<std::size_t>(prompt_len));
+                for (int i = 0; i < prompt_len; ++i) {
+                    spec.prompt_tokens.push_back(static_cast<TokenId>((seed_base + i) % 120 + 1));
+                }
+                spec.max_output_tokens        = 10;
+                spec.sampling.ignore_eos      = true;
+                spec.sampling.temperature     = 0.0F;
+                spec.sampling.return_logprobs = true;
+                return spec;
+            };
+
+            auto steady_now_ns = [] {
+                return std::chrono::duration_cast<std::chrono::nanoseconds>(
+                           std::chrono::steady_clock::now().time_since_epoch())
+                    .count();
+            };
+
+            auto drain_ids = [&](std::vector<model::RequestId> ids) {
+                std::unordered_map<model::RequestId, std::vector<TokenId>> tokens;
+                std::unordered_map<model::RequestId, bool> done;
+                const auto limit = std::chrono::steady_clock::now() + 30s;
+                while (std::chrono::steady_clock::now() < limit) {
+                    (void)core.tick(steady_now_ns());
+                    for (const auto& ev : core.poll_events()) {
+                        INFO(ev.error);
+                        REQUIRE(ev.error.empty());
+                        for (auto tok : ev.new_tokens) { tokens[ev.request_id].push_back(tok); }
+                        for (const auto& lp : ev.token_logprobs) {
+                            CHECK(std::isfinite(lp.logprob));
+                        }
+                        if (ev.finished) { done[ev.request_id] = true; }
+                    }
+                    bool all_done = true;
+                    for (auto id : ids) {
+                        if (!done[id]) {
+                            all_done = false;
+                            break;
+                        }
+                    }
+                    if (all_done) { break; }
+                    std::this_thread::sleep_for(1ms);
+                }
+                for (auto id : ids) {
+                    REQUIRE(done[id]);
+                    REQUIRE(tokens[id].size() == 10U);
+                }
+                return tokens;
+            };
+
+            RunResult res{};
+            // 1. Long single-seq prompt (80 > sliding_window=64 -> contiguous SWA tail clipping).
+            const auto r_long = core.submit(make_req(80, 3));
+            auto m1           = drain_ids({r_long});
+            res.single_long   = std::move(m1[r_long]);
+
+            // 2. Concurrent packed short (12) + long (76 > 64) prompts -> gather SWA clipping + B=2.
+            const auto r_s = core.submit(make_req(12, 17));
+            const auto r_l = core.submit(make_req(76, 41));
+            auto m2        = drain_ids({r_s, r_l});
+            res.packed_short = std::move(m2[r_s]);
+            res.packed_long  = std::move(m2[r_l]);
+            return res;
+        };
+
+        if (!pipeline) {
+            auto instance = runtime::load_model_instance(make_opts());
+            return drive(*instance, instance->execution_backend());
+        }
+
+        DistributedDriverConfig dcfg{};
+        dcfg.bootstrap_port      = 0;
+        dcfg.bootstrap_bind_host = "127.0.0.1";
+        dcfg.local_device_ids    = {0, 0};
+        dcfg.worker_binary       = VISION_TEST_WORKER;
+        dcfg.connect_timeout_ms  = 15000;
+        dcfg.rank0_options       = make_opts();
+        DistributedExecutionDriver driver(dcfg, runtime::load_model_instance);
+        driver.on_execution_thread_start();
+        return drive(*driver.local_instance(), driver);
+    };
+
+    const auto ref_dev  = run_engine(/*pipeline=*/false, model::NgramPlacement::Device);
+    const auto pp_dev   = run_engine(/*pipeline=*/true, model::NgramPlacement::Device);
+    const auto pp_split = run_engine(/*pipeline=*/true, split_placement);
+
+    // PP=1 vs PP=2 execute identical layers and identical reduction order -> exact token parity.
+    CHECK(pp_dev.single_long == ref_dev.single_long);
+    CHECK(pp_dev.packed_short == ref_dev.packed_short);
+    CHECK(pp_dev.packed_long == ref_dev.packed_long);
+
+    CHECK(pp_split.single_long == ref_dev.single_long);
+    CHECK(pp_split.packed_short == ref_dev.packed_short);
+    CHECK(pp_split.packed_long == ref_dev.packed_long);
+}

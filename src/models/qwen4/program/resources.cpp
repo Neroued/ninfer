@@ -270,20 +270,14 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     }
     offload_moe = config.memory.offload_moe_requested();
 
-    // Cross-stage DFlash feature capture is unsupported: target_layer_ids[i]+1 must be on last stage.
-    if (enable_dflash && rid.pp.size > 1U && model_cfg.dflash.present &&
-        !config.parallel.stage_layers.empty()) {
-        const auto& last_stage = config.parallel.stage_layers.back();
-        for (const std::uint32_t lid : model_cfg.dflash.target_layer_ids) {
-            const std::uint32_t cap_lid = lid + 1U;
-            if (cap_lid < last_stage.begin || cap_lid >= last_stage.end) {
-                throw std::invalid_argument(
-                    "Qwen4Instance: DFlash capture layer " + std::to_string(cap_lid) +
-                    " lies outside last PP stage [" + std::to_string(last_stage.begin) + "," +
-                    std::to_string(last_stage.end) + "); cross-stage DFlash is unsupported");
-            }
-        }
-    }
+    const std::uint32_t dflash_swa_cap =
+        (enable_dflash && model_cfg.dflash.present && model_cfg.dflash.num_sliding_layers() > 0U)
+            ? model_cfg.dflash.sliding_window
+            : 0U;
+    dflash_relay = common::dflash::build_dflash_pp_relay_plan(
+        enable_dflash, model_cfg.dflash, model_cfg.text.hidden_size,
+        model_cfg.text.num_hidden_layers, /*capture_layer_offset=*/1U, topo, config.rank,
+        dflash_swa_cap);
 
     std::optional<artifact::Reader> ngram_override_reader;
     const artifact::Reader* effective_ngram_reader = &reader;
@@ -627,7 +621,8 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     const bool has_mtp_weights    = (enable_mtp && weights.mtp.loaded);
     const bool has_dflash_weights = (enable_dflash && weights.dflash.loaded);
     const std::size_t gscratch_bytes = Qwen4StepExecutor::required_graph_scratch_bytes(
-        model_cfg, max_graph_batch, max_w, has_mtp_weights, has_dflash_weights, rid.pp.size > 1U);
+        model_cfg, max_graph_batch, max_w, has_mtp_weights, has_dflash_weights, rid.pp.size > 1U,
+        dflash_relay);
     graph_scratch_dev = DeviceBuffer(config.device_id, gscratch_bytes);
     zero_device_bytes_kernel_async(graph_scratch_dev.span(), upload_exec);
     mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta, graph_scratch_dev.size());
@@ -656,7 +651,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     // 7. Build executors & compute exact Zone 2 workspace + VisionOutputPool + backend staging.
     text_exec = std::make_unique<Qwen4TextExecutor>(model_cfg, ctx_layout, weights, topo,
                                                     config.rank, comm_bindings, max_tok,
-                                                    max_graph_batch);
+                                                    max_graph_batch, dflash_relay);
     if (has_mtp_weights) {
         MtpCommBindings mb{};
         mb.tp                = comm_bindings.tp_group;
@@ -695,10 +690,24 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
         }
         if (weights.owns_lm_head) { (void)sa.alloc_tensor(DType::BF16, {H, max_tok}); }
         if (weights.owns_lm_head && mtp_exec) { (void)sa.alloc_tensor(DType::BF16, {D, max_tok}); }
+        const std::int32_t max_prefill_relay_toks = static_cast<std::int32_t>(
+            dflash_relay.max_prefill_relay_tokens(static_cast<std::size_t>(max_tok),
+                                                  static_cast<std::size_t>(max_graph_batch)));
+        if (dflash_relay.needs_relay_buffer()) {
+            (void)sa.alloc_tensor(
+                DType::BF16,
+                {H, max_prefill_relay_toks, static_cast<std::int32_t>(dflash_relay.outgoing_slots)});
+            if (dflash_relay.is_swa_only) {
+                (void)sa.alloc_tensor(DType::I32, {max_prefill_relay_toks});
+                (void)sa.alloc_tensor(DType::I32, {static_cast<std::int32_t>(max_seqs + 1U)});
+                (void)sa.alloc_tensor(DType::I32, {max_prefill_relay_toks});
+            }
+        }
         if (weights.owns_lm_head && dflash_exec && !model_cfg.dflash.target_layer_ids.empty()) {
             const std::int32_t nt =
                 static_cast<std::int32_t>(model_cfg.dflash.target_layer_ids.size());
-            (void)sa.alloc_tensor(DType::BF16, {nt * H, max_tok});
+            (void)sa.alloc_tensor(
+                DType::BF16, {nt * H, dflash_relay.active ? max_prefill_relay_toks : max_tok});
         }
         {
             auto s1 = sa.scope();
@@ -731,13 +740,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
                                  static_cast<int>(model_cfg.text.hidden_size), max_tok),
                              256U)
                   : 0U;
-    const std::size_t ple_dflash_dev_bytes =
-        (split_ple && weights.owns_lm_head && dflash_exec != nullptr &&
-         !model_cfg.dflash.target_layer_ids.empty())
-            ? align_up(static_cast<std::size_t>(model_cfg.dflash.target_layer_ids.size()) *
-                           model_cfg.text.hidden_size * static_cast<std::size_t>(max_tok) * 2U,
-                       256U)
-            : 0U;
+    const std::size_t ple_dflash_dev_bytes = ple_dflash_buffer_bytes(split_ple);
     const unsigned split_ple_vis =
         split_ple && vision_active ? unsigned(weights.owns_embedding) +
                                          unsigned(mtp_exec && weights.owns_lm_head)
@@ -926,6 +929,24 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
                    " offload_moe=" + (offload_moe ? "on" : "off"));
 }
 
+std::size_t Qwen4InstanceState::ple_dflash_buffer_bytes(bool split_ple) const noexcept {
+    if (!split_ple) { return 0U; }
+    if (dflash_relay.active) {
+        if (!dflash_relay.needs_relay_buffer()) { return 0U; }
+        const std::size_t max_relay_toks = dflash_relay.max_prefill_relay_tokens(
+            static_cast<std::size_t>(max_step_tokens), static_cast<std::size_t>(max_graph_batch));
+        return align_up(dflash_relay.buffer_bytes(max_relay_toks), 256U);
+    }
+    if (weights.owns_lm_head && dflash_exec != nullptr &&
+        !model_cfg.dflash.target_layer_ids.empty()) {
+        return align_up(static_cast<std::size_t>(model_cfg.dflash.target_layer_ids.size()) *
+                            model_cfg.text.hidden_size *
+                            static_cast<std::size_t>(max_step_tokens) * 2U,
+                        256U);
+    }
+    return 0U;
+}
+
 Qwen4InstanceState::~Qwen4InstanceState() {
     if (ple_driver) { ple_driver->cancel_all(); }
     graph_suite.invalidate_all();
@@ -1015,17 +1036,25 @@ void Qwen4InstanceState::init_comm_groups() {
         const std::size_t mrope_bytes =
             (pp_max_toks + max_graph_batch) * 3U * sizeof(std::int32_t);
         // Qwen4 exchanges 4-stream HC residual [4*H, M] BF16 between PP stages!
-        const std::size_t slot_bytes = align_up(
+        const std::size_t base_slot_bytes =
             static_cast<std::size_t>(model_cfg.text.residual_width()) * pp_max_toks * 2U +
-                mrope_bytes,
-            4096U);
+            mrope_bytes;
+        const std::size_t max_dflash_relay_toks = std::max<std::size_t>(
+            dflash_relay.max_prefill_relay_tokens(config.max_prefill_tokens,
+                                                  static_cast<std::size_t>(max_graph_batch)),
+            static_cast<std::size_t>(max_graph_batch) *
+                static_cast<std::size_t>(std::max<std::uint32_t>(8U, config.draft_tokens + 1U)));
+        const std::size_t prev_slot_bytes =
+            align_up(base_slot_bytes + dflash_relay.incoming_bytes(max_dflash_relay_toks), 4096U);
+        const std::size_t next_slot_bytes =
+            align_up(base_slot_bytes + dflash_relay.outgoing_bytes(max_dflash_relay_toks), 4096U);
         if (pp_prev_grp != nullptr) {
             pp_prev_link = std::make_unique<comm::PpStageLink>(
-                *pp_prev_grp, 0U, slot_bytes, max_flight_slots, &dev_ctx);
+                *pp_prev_grp, 0U, prev_slot_bytes, max_flight_slots, &dev_ctx);
         }
         if (pp_next_grp != nullptr) {
             pp_next_link = std::make_unique<comm::PpStageLink>(
-                *pp_next_grp, 1U, slot_bytes, max_flight_slots, &dev_ctx);
+                *pp_next_grp, 1U, next_slot_bytes, max_flight_slots, &dev_ctx);
         }
         common::PipelineStageBindings pb{};
         pb.pp_rank   = rid.pp.rank;

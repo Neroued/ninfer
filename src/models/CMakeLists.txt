@@ -55,6 +55,7 @@ if(TARGET ninfer_ops_base AND TARGET ninfer_ops_linear AND TARGET ninfer_ops_moe
     if(TARGET ninfer_ops_residual)
       add_library(ninfer_models_dflash STATIC
         common/dflash/config.cpp
+        common/dflash/pp_relay.cpp
         common/dflash/executor.cpp)
       target_include_directories(ninfer_models_dflash
         PUBLIC "${PROJECT_SOURCE_DIR}/src/models")

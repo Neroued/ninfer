@@ -2124,6 +2124,8 @@ struct PairExchange {
     std::promise<Packet> packets[2];
 };
 
+inline bool pair_single_rank_pp_bypass = true;
+
 struct PairGroup : comm::CollectiveGroup {
     comm::CommGroupCreateParams params;
 
@@ -2170,8 +2172,11 @@ struct PairGroup : comm::CollectiveGroup {
     void enqueue(const comm::CollectiveCall& c, ConstMemorySpan src, MemorySpan dst,
                  const ExecutionView* exec, comm::CommExecutionHint) override {
         using Op = comm::Collective;
-        // The PP test drives only the last stage, the sender of the acceptance counts.
-        if (c.operation == Op::Broadcast && c.root == 1 && rank() == 1) { return; }
+        // The single-rank PP test drives only the last stage, the sender of acceptance counts.
+        if (pair_single_rank_pp_bypass && c.operation == Op::Broadcast && c.root == 1 &&
+            rank() == 1) {
+            return;
+        }
         if (process_ranks && !process_ranks->record && !process_ranks->exchanges.empty()) {
             const auto& ref = process_ranks->exchanges.at(process_ranks->cursor++);
             REQUIRE(ref.group == group_id());
@@ -4084,5 +4089,360 @@ TEST_CASE("Qwen3.5 cross-replica EP aligns SP and TP slots across four ranks") {
         (void)finish_step(state);
         CHECK(spy->observed == std::vector<comm::MoeRegime>{comm::MoeRegime::Prefill,
                                                             comm::MoeRegime::Prefill});
+    }
+}
+
+TEST_CASE("Qwen3.5 PP2 cross-stage DFlash relays features across SWA clipping, full KV, decode and spec verify") {
+    struct BypassGuard {
+        bool prev = pair_single_rank_pp_bypass;
+        BypassGuard() { pair_single_rank_pp_bypass = false; }
+        ~BypassGuard() { pair_single_rank_pp_bypass = prev; }
+    } bypass_guard;
+
+    auto bind_multi_pages = [](Qwen35InstanceState& st, std::uint32_t rows, std::uint32_t pages) {
+        std::size_t off = 16U << 20;
+        for (std::uint32_t t = 0; t < st.ctx_layout.compiled.paged_tracks.size(); ++t) {
+            const std::size_t rec =
+                std::max<std::size_t>(256U, st.ctx_layout.compiled.paged_tracks[t].record_bytes);
+            for (std::uint32_t row = 0; row < rows; ++row) {
+                for (std::uint32_t pg = 0; pg < pages; ++pg) {
+                    const auto page_off = static_cast<std::int32_t>(off / 256U);
+                    copy_bytes(st.aux_pool.device_page_table_span(t).subspan(
+                                   (row * st.aux_pool.max_logical_pages() + pg) * sizeof(page_off),
+                                   sizeof(page_off)),
+                               {reinterpret_cast<const std::byte*>(&page_off), sizeof(page_off)},
+                               st.dev_ctx.compute_view());
+                    off += (rec + 255U) & ~std::size_t{255U};
+                }
+            }
+        }
+    };
+
+    auto run_step_single = [](Qwen35InstanceState& st, const model::StepCommand& cmd,
+                              PinnedHostBuffer& staging) {
+        auto scope = st.ws_arena.scope();
+        GpuStepContext ctx{cmd,
+                           0,
+                           st.dev_ctx.compute_view(),
+                           st.zone3_device_arena,
+                           nullptr,
+                           st.aux_pool,
+                           st.ws_arena,
+                           {},
+                           staging.span()};
+        REQUIRE(st.step_executor->execute_step(ctx) == StepSubmitStatus::Completed);
+        st.dev_ctx.synchronize(StreamDomain::Compute);
+        if (st.dev_ctx.has_stream(StreamDomain::Pipeline)) {
+            st.dev_ctx.synchronize(StreamDomain::Pipeline);
+        }
+        return st.step_executor->decode_outputs(cmd, staging.span());
+    };
+
+    auto run_step_pair = [&](Qwen35InstanceState& stem, Qwen35InstanceState& head,
+                             const model::StepCommand& cmd, PinnedHostBuffer& s0,
+                             PinnedHostBuffer& s1) {
+        auto f0 = std::async(std::launch::async, [&] { return run_step_single(stem, cmd, s0); });
+        auto f1 = std::async(std::launch::async, [&] { return run_step_single(head, cmd, s1); });
+        (void)f0.get();
+        return f1.get();
+    };
+
+    auto read_state_field = [](Qwen35InstanceState& st, std::uint32_t field_idx,
+                               std::size_t state_off) {
+        const auto f = st.ctx_layout.state_field(field_idx);
+        return download<std::uint16_t>(
+            st.zone3_device_arena.span().subspan(state_off + f.offset_bytes, f.per_layer_bytes),
+            st.dev_ctx.compute_view());
+    };
+
+    auto check_bf16_close = [](const std::vector<std::uint16_t>& a,
+                               const std::vector<std::uint16_t>& b, float tol = 1.0e-3F) {
+        REQUIRE(a.size() == b.size());
+        float max_diff = 0.0F;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const float fa = as_float(a[i]);
+            const float fb = as_float(b[i]);
+            REQUIRE(std::isfinite(fa));
+            REQUIRE(std::isfinite(fb));
+            max_diff = std::max(max_diff, std::fabs(fa - fb));
+        }
+        CHECK(max_diff <= tol);
+    };
+
+    auto check_fp16_close = [](const std::vector<std::uint16_t>& a,
+                               const std::vector<std::uint16_t>& b, float tol = 1.0e-3F) {
+        REQUIRE(a.size() == b.size());
+        float max_diff = 0.0F;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            const float fa = static_cast<float>(std::bit_cast<_Float16>(a[i]));
+            const float fb = static_cast<float>(std::bit_cast<_Float16>(b[i]));
+            REQUIRE(std::isfinite(fa));
+            REQUIRE(std::isfinite(fb));
+            max_diff = std::max(max_diff, std::fabs(fa - fb));
+        }
+        CHECK(max_diff <= tol);
+    };
+
+    // Part 1: SWA-only DFlash2 (sliding_window=64, target_layer_ids=[0,1], stage_layers=[0,1)+[1,2)).
+    // Covers contiguous SWA clipping, multi-seq gather clipping, graphed Decode & SpecVerify + checkpoints.
+    {
+        const SyntheticArtifact file{build_synthetic_qwen35(
+            false, true, {.edit = [](SynthBuilder& b) {
+                const auto one = f32_to_bf16(1.F);
+                auto emb       = b.fill_bf16("text/token_embedding", 0.5F);
+                for (int i = 1; i < 512; i += 2) { emb[i * 512] = f32_to_bf16(-0.5F); }
+                b.fill_bf16("text/layers/0/gdn/output");
+                b.fill_bf16("text/layers/0/mlp/down");
+                b.fill_bf16("text/layers/1/attention/output");
+                b.fill_bf16("text/layers/1/mlp/gate")[1]        = one;
+                b.fill_bf16("text/layers/1/mlp/up")[0]          = one;
+                b.fill_bf16("text/layers/1/mlp/down")[2 * 1024] = one;
+                auto feature = b.fill_bf16("dflash2/feature_projection");
+                feature[0] = feature[1024 + 512 + 2] = feature[2048 + 2] = one;
+                b.fill_bf16("dflash2/context_norm", 1);
+                b.fill_bf16("dflash2/layers/0/attention/key_norm", 1);
+                for (auto role : {"key", "value"}) {
+                    auto proj = b.fill_bf16(std::string("dflash2/layers/0/attention/") + role);
+                    for (int i = 0; i < 3; ++i) {
+                        proj[i * 512 + i] = proj[(256 + i) * 512 + i] = one;
+                    }
+                }
+            }})};
+
+        auto ref_opt               = load_options(file);
+        ref_opt.kv_quant           = model::KvQuantKind::Bf16;
+        ref_opt.speculative        = model::SpeculativeKind::DFlash;
+        ref_opt.draft_tokens       = 2;
+        ref_opt.max_batch_size     = 2;
+        ref_opt.max_prefill_tokens = 128;
+        ref_opt.max_context_tokens = 256;
+        ref_opt.enable_graph       = true;
+        Qwen35InstanceState ref(ref_opt);
+        bind_multi_pages(ref, 2, 4);
+
+        auto pp_opt                  = parallel_options(file);
+        pp_opt.speculative           = model::SpeculativeKind::DFlash;
+        pp_opt.draft_tokens          = 2;
+        pp_opt.max_batch_size        = 2;
+        pp_opt.max_prefill_tokens    = 128;
+        pp_opt.max_context_tokens    = 256;
+        pp_opt.enable_graph          = true;
+        pp_opt.parallel.pp_size      = 2;
+        pp_opt.parallel.stage_layers = {{0, 1}, {1, 2}};
+        pp_opt.rank                  = 0;
+        Qwen35InstanceState stem(pp_opt);
+        pp_opt.rank = 1;
+        Qwen35InstanceState head(pp_opt);
+        bind_multi_pages(stem, 2, 4);
+        bind_multi_pages(head, 2, 4);
+
+        CHECK(stem.dflash_relay.active);
+        CHECK(stem.dflash_relay.is_swa_only);
+        CHECK(stem.dflash_relay.sends_to_next());
+        CHECK(head.dflash_relay.active);
+        CHECK(head.dflash_relay.receives_from_prev());
+        CHECK(head.dflash_relay.relay_is_identity);
+
+        PinnedHostBuffer stg_ref(1U << 20), stg_s0(1U << 20), stg_s1(1U << 20);
+        std::uint64_t step_id = 1U;
+
+        // 1a. Long single-seq Prefill (N=80 > sliding_window=64 -> contiguous SWA tail clipping).
+        {
+            model::StepCommand cmd{};
+            cmd.step_id = step_id++;
+            cmd.mode    = model::StepMode::Prefill;
+            auto w      = prompt_row(0, 0, 80);
+            w.sample    = true;
+            cmd.work.push_back(std::move(w));
+            const auto out_ref = run_step_single(ref, cmd, stg_ref);
+            const auto out_pp  = run_step_pair(stem, head, cmd, stg_s0, stg_s1);
+            REQUIRE(out_ref.size() == 1U);
+            REQUIRE(out_pp.size() == 1U);
+            CHECK(out_pp[0].generated_tokens == out_ref[0].generated_tokens);
+            check_bf16_close(read_state_field(ref, ref.ctx_layout.dflash_swa_k_field_idx, 0U),
+                             read_state_field(head, head.ctx_layout.dflash_swa_k_field_idx, 0U));
+            check_fp16_close(read_state_field(ref, ref.ctx_layout.dflash_swa_v_field_idx, 0U),
+                             read_state_field(head, head.ctx_layout.dflash_swa_v_field_idx, 0U));
+        }
+
+        // 1b. Packed multi-seq mixed short+long Prefill (row0=10, row1=75 -> gather_batch_rows clip).
+        {
+            model::StepCommand cmd{};
+            cmd.step_id = step_id++;
+            cmd.mode    = model::StepMode::Prefill;
+            auto w0     = prompt_row(0, 0, 10);
+            w0.sample   = true;
+            auto w1     = prompt_row(1, 0, 75);
+            w1.sample   = true;
+            cmd.work.push_back(std::move(w0));
+            cmd.work.push_back(std::move(w1));
+            const auto out_ref = run_step_single(ref, cmd, stg_ref);
+            const auto out_pp  = run_step_pair(stem, head, cmd, stg_s0, stg_s1);
+            REQUIRE(out_ref.size() == 2U);
+            REQUIRE(out_pp.size() == 2U);
+            CHECK(out_pp[0].generated_tokens == out_ref[0].generated_tokens);
+            CHECK(out_pp[1].generated_tokens == out_ref[1].generated_tokens);
+            for (std::size_t row = 0U; row < 2U; ++row) {
+                const std::size_t off = row * (4U << 20);
+                check_bf16_close(
+                    read_state_field(ref, ref.ctx_layout.dflash_swa_k_field_idx, off),
+                    read_state_field(head, head.ctx_layout.dflash_swa_k_field_idx, off));
+                check_fp16_close(
+                    read_state_field(ref, ref.ctx_layout.dflash_swa_v_field_idx, off),
+                    read_state_field(head, head.ctx_layout.dflash_swa_v_field_idx, off));
+            }
+        }
+
+        // 1c. Two graphed Batched Decode steps (capture + replay) on B=2.
+        for (int iter = 0; iter < 2; ++iter) {
+            model::StepCommand cmd{};
+            cmd.step_id           = step_id++;
+            cmd.mode              = model::StepMode::Decode;
+            cmd.is_decode_step    = true;
+            cmd.use_graph         = true;
+            cmd.graph_bucket_rows = 2U;
+            auto w0               = prompt_row(0, 10 + iter, 1);
+            w0.kind               = model::SequenceWorkKind::Decode;
+            w0.sample             = true;
+            auto w1               = prompt_row(1, 75 + iter, 1);
+            w1.kind               = model::SequenceWorkKind::Decode;
+            w1.sample             = true;
+            cmd.work.push_back(std::move(w0));
+            cmd.work.push_back(std::move(w1));
+            const auto out_ref = run_step_single(ref, cmd, stg_ref);
+            const auto out_pp  = run_step_pair(stem, head, cmd, stg_s0, stg_s1);
+            REQUIRE(out_ref.size() == 2U);
+            REQUIRE(out_pp.size() == 2U);
+            CHECK(out_pp[0].generated_tokens == out_ref[0].generated_tokens);
+            CHECK(out_pp[1].generated_tokens == out_ref[1].generated_tokens);
+            for (std::size_t row = 0U; row < 2U; ++row) {
+                const std::size_t off = row * (4U << 20);
+                check_bf16_close(
+                    read_state_field(ref, ref.ctx_layout.dflash_swa_k_field_idx, off),
+                    read_state_field(head, head.ctx_layout.dflash_swa_k_field_idx, off));
+            }
+        }
+
+        // 1d. Two graphed SpeculativeVerify steps (W=3, capture + replay + checkpoint capture).
+        std::array<int, 2> pos{12, 77};
+        for (int iter = 0; iter < 2; ++iter) {
+            model::StepCommand cmd{};
+            cmd.step_id           = step_id++;
+            cmd.mode              = model::StepMode::SpeculativeVerify;
+            cmd.verify_width      = 3U;
+            cmd.use_graph         = true;
+            cmd.graph_bucket_rows = 2U;
+            auto w0               = prompt_row(0, pos[0], 1);
+            w0.kind               = model::SequenceWorkKind::SpecVerify;
+            w0.draft_budget       = 2U;
+            w0.sample             = true;
+            auto w1               = prompt_row(1, pos[1], 1);
+            w1.kind               = model::SequenceWorkKind::SpecVerify;
+            w1.draft_budget       = 2U;
+            w1.sample             = true;
+            cmd.work.push_back(std::move(w0));
+            cmd.work.push_back(std::move(w1));
+            if (iter == 1) {
+                cmd.spec_capture_targets.push_back(model::SpecCaptureTarget{
+                    .work_index       = 0U,
+                    .cap_cols         = 1U,
+                    .src_state_offset = 0U,
+                    .dst_state_offset = 8U << 20,
+                });
+            }
+            const auto out_ref = run_step_single(ref, cmd, stg_ref);
+            const auto out_pp  = run_step_pair(stem, head, cmd, stg_s0, stg_s1);
+            REQUIRE(out_ref.size() == 2U);
+            REQUIRE(out_pp.size() == 2U);
+            for (std::size_t row = 0U; row < 2U; ++row) {
+                CHECK(out_pp[row].generated_tokens == out_ref[row].generated_tokens);
+                pos[row] += static_cast<int>(out_ref[row].generated_tokens.size());
+                const std::size_t off = row * (4U << 20);
+                check_bf16_close(
+                    read_state_field(ref, ref.ctx_layout.dflash_swa_k_field_idx, off),
+                    read_state_field(head, head.ctx_layout.dflash_swa_k_field_idx, off));
+                check_fp16_close(
+                    read_state_field(ref, ref.ctx_layout.dflash_swa_v_field_idx, off),
+                    read_state_field(head, head.ctx_layout.dflash_swa_v_field_idx, off));
+            }
+            if (iter == 1) {
+                check_bf16_close(
+                    read_state_field(ref, ref.ctx_layout.dflash_swa_k_field_idx, 8U << 20),
+                    read_state_field(head, head.ctx_layout.dflash_swa_k_field_idx, 8U << 20));
+            }
+        }
+    }
+
+    // Part 2: Mixed SWA+Full DFlash1 (dflash_v2=false) must NOT pre-clip long prefill and must
+    // match PP=1 on both full paged KV and cyclic SWA KV.
+    {
+        const SyntheticArtifact file{build_synthetic_qwen35(false, false)};
+        auto ref_opt               = load_options(file);
+        ref_opt.kv_quant           = model::KvQuantKind::Bf16;
+        ref_opt.speculative        = model::SpeculativeKind::DFlash;
+        ref_opt.draft_tokens       = 2;
+        ref_opt.max_batch_size     = 2;
+        ref_opt.max_prefill_tokens = 128;
+        ref_opt.max_context_tokens = 256;
+        ref_opt.enable_graph       = false;
+        Qwen35InstanceState ref(ref_opt);
+        bind_multi_pages(ref, 1, 4);
+
+        auto pp_opt                  = parallel_options(file);
+        pp_opt.speculative           = model::SpeculativeKind::DFlash;
+        pp_opt.draft_tokens          = 2;
+        pp_opt.max_batch_size        = 2;
+        pp_opt.max_prefill_tokens    = 128;
+        pp_opt.max_context_tokens    = 256;
+        pp_opt.enable_graph          = false;
+        pp_opt.parallel.pp_size      = 2;
+        pp_opt.parallel.stage_layers = {{0, 1}, {1, 2}};
+        pp_opt.rank                  = 0;
+        Qwen35InstanceState stem(pp_opt);
+        pp_opt.rank = 1;
+        Qwen35InstanceState head(pp_opt);
+        bind_multi_pages(stem, 1, 4);
+        bind_multi_pages(head, 1, 4);
+
+        CHECK(stem.dflash_relay.active);
+        CHECK_FALSE(stem.dflash_relay.is_swa_only);
+        CHECK(head.dflash_relay.active);
+
+        PinnedHostBuffer stg_ref(1U << 20), stg_s0(1U << 20), stg_s1(1U << 20);
+        model::StepCommand cmd{};
+        cmd.step_id = 1U;
+        cmd.mode    = model::StepMode::Prefill;
+        auto w      = prompt_row(0, 0, 72);
+        w.sample    = true;
+        cmd.work.push_back(std::move(w));
+        const auto out_ref = run_step_single(ref, cmd, stg_ref);
+        const auto out_pp  = run_step_pair(stem, head, cmd, stg_s0, stg_s1);
+        REQUIRE(out_ref.size() == 1U);
+        REQUIRE(out_pp.size() == 1U);
+        CHECK(out_pp[0].generated_tokens == out_ref[0].generated_tokens);
+        check_bf16_close(read_state_field(ref, ref.ctx_layout.dflash_swa_k_field_idx, 0U),
+                         read_state_field(head, head.ctx_layout.dflash_swa_k_field_idx, 0U));
+        check_fp16_close(read_state_field(ref, ref.ctx_layout.dflash_swa_v_field_idx, 0U),
+                         read_state_field(head, head.ctx_layout.dflash_swa_v_field_idx, 0U));
+        REQUIRE(ref.ctx_layout.dflash_full_kv_track_id != UINT32_MAX);
+        const auto tid  = ref.ctx_layout.dflash_full_kv_track_id;
+        const auto rec  = ref.ctx_layout.compiled.paged_tracks[tid].record_bytes;
+        const auto pg0_ref = download<std::uint16_t>(
+            ref.zone3_device_arena.span().subspan(
+                static_cast<std::size_t>(
+                    download<std::int32_t>(ref.aux_pool.device_page_table_span(tid).subspan(0, 4),
+                                           ref.dev_ctx.compute_view())[0]) *
+                    256U,
+                rec),
+            ref.dev_ctx.compute_view());
+        const auto pg0_pp = download<std::uint16_t>(
+            head.zone3_device_arena.span().subspan(
+                static_cast<std::size_t>(
+                    download<std::int32_t>(head.aux_pool.device_page_table_span(tid).subspan(0, 4),
+                                           head.dev_ctx.compute_view())[0]) *
+                    256U,
+                rec),
+            head.dev_ctx.compute_view());
+        check_bf16_close(pg0_ref, pg0_pp);
     }
 }

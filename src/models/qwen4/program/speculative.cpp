@@ -127,8 +127,22 @@ void Qwen4StepExecutor::run_spec_target_unified(const model::StepCommand& cmd,
 
     Tensor pp_in_wb  = has_pp ? Tensor(g_pp_in.memory_span(), DType::BF16, {D, T}) : Tensor{};
     Tensor pp_out_wb = has_pp ? Tensor(g_pp_out.memory_span(), DType::BF16, {D, T}) : Tensor{};
+    Tensor relay_wb =
+        (has_pp && st.dflash_relay.needs_relay_buffer() && g_dflash_relay.data != nullptr)
+            ? Tensor(g_dflash_relay.memory_span(), DType::BF16,
+                     {H, T, static_cast<std::int32_t>(st.dflash_relay.outgoing_slots)})
+            : Tensor{};
     if (has_pp && !st.stage_rt->is_first_stage()) {
-        st.stage_rt->recv_from_prev_stage(cmd.microbatch_id, pp_in_wb, p_exec, exec);
+        if (st.dflash_relay.receives_from_prev()) {
+            const std::array<MemorySpan, 2> fields{
+                pp_in_wb.memory_span(),
+                relay_wb.memory_span().subspan(
+                    0U, st.dflash_relay.incoming_bytes(static_cast<std::size_t>(T))),
+            };
+            st.stage_rt->recv_from_prev_stage_multi(cmd.microbatch_id, fields, p_exec, exec);
+        } else {
+            st.stage_rt->recv_from_prev_stage(cmd.microbatch_id, pp_in_wb, p_exec, exec);
+        }
     }
 
     const common::DecodeGraphKey target_key{
@@ -192,6 +206,7 @@ void Qwen4StepExecutor::run_spec_target_unified(const model::StepCommand& cmd,
         bin.external_hidden_out  = pp_out_wb;
         bin.mtp_conditioning_out = mtp_c;
         bin.dflash_features_out  = dfc_wb;
+        bin.dflash_relay_buf     = relay_wb;
         bin.microbatch_id        = cmd.microbatch_id;
         bin.slot_tokens          = b.collective_slot_tokens > 0 ? b.collective_slot_tokens : T;
         bin.moe_regime           = b.moe_regime;
@@ -207,7 +222,16 @@ void Qwen4StepExecutor::run_spec_target_unified(const model::StepCommand& cmd,
     }
 
     if (has_pp && !st.stage_rt->is_last_stage()) {
-        st.stage_rt->send_to_next_stage(cmd.microbatch_id, pp_out_wb, exec, p_exec);
+        if (st.dflash_relay.sends_to_next()) {
+            const std::array<ConstMemorySpan, 2> fields{
+                pp_out_wb.const_memory_span(),
+                relay_wb.const_memory_span().subspan(
+                    0U, st.dflash_relay.outgoing_bytes(static_cast<std::size_t>(T))),
+            };
+            st.stage_rt->send_to_next_stage_multi(cmd.microbatch_id, fields, exec, p_exec);
+        } else {
+            st.stage_rt->send_to_next_stage(cmd.microbatch_id, pp_out_wb, exec, p_exec);
+        }
     }
 }
 
@@ -226,8 +250,22 @@ void Qwen4StepExecutor::run_spec_target_prefix(const model::StepCommand& cmd,
     const bool use_trunk_graph = b.use_graph && !st.offload_moe;
 
     Tensor pp_in_wb = has_pp ? Tensor(g_pp_in.memory_span(), DType::BF16, {D, T}) : Tensor{};
+    Tensor relay_wb =
+        (has_pp && st.dflash_relay.needs_relay_buffer() && g_dflash_relay.data != nullptr)
+            ? Tensor(g_dflash_relay.memory_span(), DType::BF16,
+                     {b.H, T, static_cast<std::int32_t>(st.dflash_relay.outgoing_slots)})
+            : Tensor{};
     if (has_pp && !st.stage_rt->is_first_stage()) {
-        st.stage_rt->recv_from_prev_stage(cmd.microbatch_id, pp_in_wb, p_exec, exec);
+        if (st.dflash_relay.receives_from_prev()) {
+            const std::array<MemorySpan, 2> fields{
+                pp_in_wb.memory_span(),
+                relay_wb.memory_span().subspan(
+                    0U, st.dflash_relay.incoming_bytes(static_cast<std::size_t>(T))),
+            };
+            st.stage_rt->recv_from_prev_stage_multi(cmd.microbatch_id, fields, p_exec, exec);
+        } else {
+            st.stage_rt->recv_from_prev_stage(cmd.microbatch_id, pp_in_wb, p_exec, exec);
+        }
     }
 
     const auto replay = st.replay_layout.bind(st.replay_backing.span(), W, B);
@@ -263,6 +301,7 @@ void Qwen4StepExecutor::run_spec_target_prefix(const model::StepCommand& cmd,
         bin.replay_records      = &replay;
         bin.external_hidden_in  = pp_in_wb;
         bin.dflash_features_out = dfc_wb;
+        bin.dflash_relay_buf    = relay_wb;
         bin.microbatch_id       = cmd.microbatch_id;
         bin.slot_tokens         = b.collective_slot_tokens > 0 ? b.collective_slot_tokens : T;
         bin.moe_regime          = b.moe_regime;
@@ -297,6 +336,11 @@ void Qwen4StepExecutor::run_spec_target_suffix(const model::StepCommand& cmd,
     Tensor v_pos(g_verify_pos.memory_span(), DType::I32, {W, B});
     Tensor norm_wb(g_norm_h.memory_span(), DType::BF16, {H, T});
     Tensor pp_out_wb = has_pp ? Tensor(g_pp_out.memory_span(), DType::BF16, {D, T}) : Tensor{};
+    Tensor relay_wb =
+        (has_pp && st.dflash_relay.needs_relay_buffer() && g_dflash_relay.data != nullptr)
+            ? Tensor(g_dflash_relay.memory_span(), DType::BF16,
+                     {H, T, static_cast<std::int32_t>(st.dflash_relay.outgoing_slots)})
+            : Tensor{};
     Tensor mtp_c =
         (st.weights.owns_lm_head && st.mtp_exec != nullptr && g_mtp_cond.data != nullptr)
             ? Tensor(g_mtp_cond.memory_span(), DType::BF16, {D, T})
@@ -331,6 +375,7 @@ void Qwen4StepExecutor::run_spec_target_suffix(const model::StepCommand& cmd,
         bin.external_hidden_out  = pp_out_wb;
         bin.mtp_conditioning_out = mtp_c;
         bin.dflash_features_out  = dfc_wb;
+        bin.dflash_relay_buf     = relay_wb;
         bin.microbatch_id        = cmd.microbatch_id;
         bin.slot_tokens          = b.collective_slot_tokens > 0 ? b.collective_slot_tokens : T;
         bin.moe_regime           = b.moe_regime;
@@ -345,7 +390,16 @@ void Qwen4StepExecutor::run_spec_target_suffix(const model::StepCommand& cmd,
     }
 
     if (has_pp && !st.stage_rt->is_last_stage()) {
-        st.stage_rt->send_to_next_stage(cmd.microbatch_id, pp_out_wb, exec, p_exec);
+        if (st.dflash_relay.sends_to_next()) {
+            const std::array<ConstMemorySpan, 2> fields{
+                pp_out_wb.const_memory_span(),
+                relay_wb.const_memory_span().subspan(
+                    0U, st.dflash_relay.outgoing_bytes(static_cast<std::size_t>(T))),
+            };
+            st.stage_rt->send_to_next_stage_multi(cmd.microbatch_id, fields, exec, p_exec);
+        } else {
+            st.stage_rt->send_to_next_stage(cmd.microbatch_id, pp_out_wb, exec, p_exec);
+        }
     }
 }
 

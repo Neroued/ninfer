@@ -140,7 +140,7 @@ struct BenchStateArena {
         CUDA_CHECK(cudaDeviceSynchronize());
 
         DeviceBuffer init_snapshot;
-        if (alias_slots && fits_vram(arena.size())) {
+        if (alias_slots) {
             init_snapshot = DeviceBuffer(dev.device_id(), arena.size());
             CUDA_CHECK(cudaMemcpy(init_snapshot.data(), arena.data(), arena.size(),
                                   cudaMemcpyDeviceToDevice));
@@ -165,7 +165,7 @@ struct BenchStateArena {
     }
 
     void restore_initial(cudaStream_t stream) {
-        if (init_snapshot.size() == arena.size() && arena.size() > 0) {
+        if (init_snapshot.size() != 0) {
             CUDA_CHECK(cudaMemcpyAsync(arena.data(), init_snapshot.data(), arena.size(),
                                        cudaMemcpyDeviceToDevice, stream));
         }
@@ -434,7 +434,8 @@ void run_suite2_record(const DeviceContext& dev, const BenchCfg& cfg, const Hard
                 const std::uint64_t v_b   = 128ULL * kg.value_heads * W * B * 2ULL;
                 const std::uint64_t s_b   = 128ULL * 128ULL * kg.value_heads * B * dtype_size(dt);
                 const std::uint64_t rec_b = qk_b + 2ULL * v_b + 2ULL * v_b;
-                const std::uint64_t tot   = (2 * qk_b + 2 * v_b + s_b) + (v_b + rec_b);
+                const std::uint64_t params = kg.value_heads * (2ULL * W * B + 129ULL * 4);
+                const std::uint64_t tot = 2 * qk_b + 3 * v_b + s_b + rec_b + params;
                 char lbl[64];
                 std::snprintf(lbl, sizeof(lbl), "KDA-rec (%d,%d) %s B=%d W=%d", kg.qk_heads, kg.value_heads,
                               dt == DType::BF16 ? "BF16" : "FP32", B, W);
@@ -532,7 +533,7 @@ void run_suite3_fold(const DeviceContext& dev, const BenchCfg& cfg, const Hardwa
                         } else {
                             kimi_delta_attention_replay_fold(rec_view, all_v, tc, exec);
                         }
-                    });
+                    }, [&] { arena.restore_initial(cuda_stream_of(exec)); });
 
                     const std::uint64_t state_b =
                         static_cast<std::uint64_t>(fc.L) * B * fc.g.value_heads * 128ULL * 128ULL *
@@ -544,9 +545,10 @@ void run_suite3_fold(const DeviceContext& dev, const BenchCfg& cfg, const Hardwa
                             ? (128ULL * fc.g.qk_heads * 2ULL + 128ULL * fc.g.value_heads * 4ULL +
                                fc.g.value_heads * 4ULL)
                             : (128ULL * fc.g.qk_heads * 2ULL + 128ULL * fc.g.value_heads * 8ULL);
+                    // The three history columns come from the old state and the
+                    // committed record suffix together, then all three are written.
                     const std::uint64_t rec_b =
-                        static_cast<std::uint64_t>(fc.L) * B * commit * rec_col +
-                        static_cast<std::uint64_t>(fc.L) * B * fc.conv_c * 2ULL * std::min(commit, 3);
+                        static_cast<std::uint64_t>(fc.L) * B * commit * rec_col;
                     const std::uint64_t tot = 2ULL * state_b + 2ULL * conv_b + rec_b;
                     char lbl[64];
                     std::snprintf(lbl, sizeof(lbl), "%s L=%d %s B=%d m=%d", fc.name, fc.L,
@@ -743,7 +745,7 @@ void run_suite5_ragged(const DeviceContext& dev, const BenchCfg& cfg, const Hard
             auto st = time_op(dev, cfg, flush, [&] {
                 ws.reset();
                 gated_delta_net(tq, tk, tv, tg, tb, rb, gg, sv, ws, to, exec);
-            });
+            }, [&] { arena.restore_initial(cuda_stream_of(exec)); });
             const std::uint64_t bytes =
                 (4ULL * 128 * gg.qk_heads + 4ULL * 128 * gg.value_heads + 8ULL * gg.value_heads) *
                     N +
@@ -792,7 +794,8 @@ void run_suite5_ragged(const DeviceContext& dev, const BenchCfg& cfg, const Hard
             const std::uint64_t bytes =
                 (4ULL * 128 * kg.qk_heads + 6ULL * 128 * kg.value_heads + 2ULL * kg.value_heads) *
                     N +
-                2ULL * S * kg.value_heads * 128ULL * 128ULL * dtype_size(dt);
+                2ULL * S * kg.value_heads * 128ULL * 128ULL * dtype_size(dt) +
+                129ULL * kg.value_heads * 4;
             char lbl[64];
             std::snprintf(lbl, sizeof(lbl), "KDA (%d,%d) %s %s", kg.qk_heads, kg.value_heads, dt == DType::BF16 ? "BF16" : "FP32",
                           mx.name);
@@ -808,6 +811,11 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
                 cfg.cold_cache, cfg.use_graph);
     auto exec = dev.compute_view();
 
+    const auto restore_history = [&](DeviceBuffer& dst, const DeviceBuffer& initial) {
+        CUDA_CHECK(cudaMemcpyAsync(dst.data(), initial.data(), dst.size(), cudaMemcpyDeviceToDevice,
+                                   cuda_stream_of(exec)));
+    };
+
     // 6A. causal_conv1d_silu (Direct T=1..4096 & Batched Decode B=16/64/256)
     for (int C : {8192, 10240, 12288}) {
         if (cfg.glm5next) { continue; }
@@ -818,13 +826,16 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
             DeviceBuffer o(dev.device_id(), static_cast<std::size_t>(C) * T * 2ULL);
             fill_bf16(x, static_cast<std::size_t>(C) * T, 81);
             fill_bf16(w, static_cast<std::size_t>(C) * 4, 82);
-            fill_bf16(s, static_cast<std::size_t>(C) * 3, 83);
+            DeviceBuffer initial(dev.device_id(), s.size());
+            fill_bf16(initial, initial.size() / 2, 83);
+            restore_history(s, initial);
             Tensor tx(x.span(), DType::BF16, {C, T});
             Tensor tw(w.span(), DType::BF16, {C, 4});
             Tensor ts(s.span(), DType::BF16, {C, 3});
             Tensor to(o.span(), DType::BF16, {C, T});
             auto st = time_op(dev, cfg, flush,
-                              [&] { causal_conv1d_silu(tx, tw, ts, ts, to, exec); });
+                              [&] { causal_conv1d_silu(tx, tw, ts, ts, to, exec); },
+                              [&] { restore_history(s, initial); });
             const std::uint64_t bytes =
                 static_cast<std::uint64_t>(C) * (2ULL * T + 4ULL + 6ULL) * 2ULL;
             char lbl[64];
@@ -845,7 +856,8 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
             Tensor to(o.span(), DType::BF16, {C, 1, B});
             auto cv = arena.conv_view(0, B);
             auto st = time_op(dev, cfg, flush,
-                              [&] { causal_conv1d_silu(tx, tw, cv, Tensor{}, to, exec); });
+                              [&] { causal_conv1d_silu(tx, tw, cv, Tensor{}, to, exec); },
+                              [&] { arena.restore_initial(cuda_stream_of(exec)); });
             const std::uint64_t bytes =
                 static_cast<std::uint64_t>(C) * (static_cast<std::uint64_t>(B) * 8ULL + 4ULL) * 2ULL;
             char lbl[64];
@@ -971,7 +983,10 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
         } else {
             fill_bf16(cw, static_cast<std::size_t>(pc.C) * 4, 102);
         }
-        fill_bf16(cs, static_cast<std::size_t>(pc.C) * 3, 103);
+        DeviceBuffer initial(dev.device_id(), cs.size());
+        fill_bf16(initial, initial.size() / 2, 103);
+        auto restore = [&] { restore_history(cs, initial); };
+        restore();
 
         const auto policy = pc.qtype == QType::NVFP4 ? ActivationPolicy::AllowA4
                             : pc.qtype == QType::Q8_G32_FP16 ? ActivationPolicy::A16Only
@@ -1009,7 +1024,7 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
                 causal_conv1d_silu(
                     ttmp, tcw, tcs, tcs, CausalConvSplitOutputs{to0, to1, to2}, exec,
                     CausalConvOptions{.width = 4, .apply_silu = true, .pdl_dependent = true});
-            });
+            }, restore);
             const std::uint64_t bytes = wb.model_weight_bytes +
                                         static_cast<std::uint64_t>(pc.K) * M * 2ULL +
                                         static_cast<std::uint64_t>(pc.C) * ((M + 6ULL) * 2ULL + 4 * tap_bytes);
@@ -1038,7 +1053,7 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
                         causal_conv1d_silu(slices[i].dst, kernels[i], states[i], states[i],
                                            outputs[i], exec, {.pdl_dependent = true});
                     }
-                });
+                }, restore);
                 std::snprintf(lbl, sizeof(lbl), "%s split+3pdl_conv M=%d", pc.name, M);
                 print_row("projconv", lbl, split_stats, bytes, 2.0 * pc.C * pc.K * M, hw,
                           make_la_measure_cfg(cfg).cache, audit, /*intra_call_reuse=*/true);

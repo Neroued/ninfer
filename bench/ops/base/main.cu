@@ -122,8 +122,9 @@ void bench_selector(const DeviceContext& dev, bool dense, const MeasureConfig& c
                 // Per step: 17 codebook rows, hidden, IDs/unary/q, draft and confidence.
                 // Per sequence: anchor, position, live flag, temperature and seed.
                 const double row_bytes = qt == QType::BF16 ? 2 * rank : rank + 2 * (rank / 32);
-                const double bytes = b * (24 + k * ((candidates + 1) * row_bytes +
-                                                    rank * 2 + candidates * 12 + 8));
+                const double step_bytes = (candidates + 1) * row_bytes + rank * 2 +
+                                          candidates * 12 + (omit_opt ? 4 : 8);
+                const double bytes = b * ((omit_opt ? 20 : 24) + k * step_bytes);
                 const auto chk = evaluate_roofline_check(
                     rf, st, WorkloadModel::total_io(bytes, 0.0, 0.0, /*intra_call_reuse=*/true),
                     cfg.cache);
@@ -208,10 +209,23 @@ int main(int argc, char** argv) {
                 "Min", "P95", "EffBW (%Sustained)");
     std::printf("----------------------------------------------------------------------------------------------------------------\n");
 
-    auto run_case = [&](const char* fam, const char* name, const char* shape, double bytes,
-                        auto&& fn) {
-        const auto s = measure_op(dev, mcfg, flush, fn);
+    auto run_case = [&]<class Fn, class Restore = NoopRestore>(
+                        const char* fam, const char* name, const char* shape, double bytes,
+                        Fn&& fn, Restore&& restore = {}) {
+        const auto s = measure_op(dev, mcfg, flush, fn, restore);
         print_row(fam, name, shape, bytes, s, rf, mcfg.cache, audit);
+    };
+
+    // Snapshot once on the compute stream and restore before each eviction.
+    auto snapshot = [&](DeviceBuffer& buf) {
+        DeviceBuffer initial(dev0, buf.size());
+        const auto stream = cuda_stream_of(exec);
+        CUDA_CHECK(cudaMemcpyAsync(initial.data(), buf.data(), buf.size(),
+                                   cudaMemcpyDeviceToDevice, stream));
+        return [initial = std::move(initial), &buf, stream] {
+            CUDA_CHECK(cudaMemcpyAsync(buf.data(), initial.data(), buf.size(),
+                                       cudaMemcpyDeviceToDevice, stream));
+        };
     };
 
     if (glm5next) {
@@ -271,8 +285,13 @@ int main(int argc, char** argv) {
         RmsNormOptions ropts{};
         ropts.residual     = &tr;
         ropts.residual_out = residual_inplace ? &tr : &tr_out;
-        run_case("normalization", "residual_add_rmsnorm", shp, double(n * 8 + d * 2),
-                 [&]() { rmsnorm(tx, tw, ty, exec, ropts); });
+        auto add_norm = [&] { rmsnorm(tx, tw, ty, exec, ropts); };
+        if (residual_inplace) {
+            run_case("normalization", "residual_add_rmsnorm", shp, double(n * 8 + d * 2),
+                     add_norm, snapshot(dr));
+        } else {
+            run_case("normalization", "residual_add_rmsnorm", shp, double(n * 8 + d * 2), add_norm);
+        }
         run_case("normalization", "gated_rmsnorm(SiLU)", shp, double(n * 6 + d * 2),
                  [&]() { gated_rmsnorm(tx, tw, tr, ty, NormGateKind::SiLU, exec); });
     }
@@ -358,7 +377,7 @@ int main(int argc, char** argv) {
         std::snprintf(eshp, sizeof(eshp), "D=14336,T=%d", t);
 
         run_case("elementwise", "residual_add", eshp, double(n * 6),
-                 [&]() { residual_add(ta, tb, exec, 1.0F); });
+                 [&]() { residual_add(ta, tb, exec, 1.0F); }, snapshot(db));
         run_case("elementwise", "silu_mul", eshp, double(n * 6),
                  [&]() { silu_mul(ta, tb, tc, exec); });
 
@@ -468,10 +487,14 @@ int main(int argc, char** argv) {
         RopeSpec spec{};
         char rshp[64];
         std::snprintf(rshp, sizeof(rshp), "D=128,H=32+8,T=%d", t);
+        auto restore = [q = snapshot(dq), k = snapshot(dk)] {
+            q();
+            k();
+        };
         run_case("rope", "rope(Q+K)", rshp, double((nq + nk) * 4),
-                 [&]() { rope(tp, spec, tq, tk, exec); });
+                 [&]() { rope(tp, spec, tq, tk, exec); }, restore);
         run_case("rope", "rmsnorm_rope(Q+K)", rshp, double((nq + nk) * 4),
-                 [&]() { rmsnorm_rope(tp, tqw, tkw, 1e-6F, spec, tq, tk, exec, true); });
+                 [&]() { rmsnorm_rope(tp, tqw, tkw, 1e-6F, spec, tq, tk, exec, true); }, restore);
     }
 
     // -------------------------------------------------------------------------
@@ -583,11 +606,11 @@ int main(int argc, char** argv) {
             char shp[64];
             std::snprintf(shp, sizeof(shp), "V=%d,B=%d", vocab, b);
 
-            run_case("sampling", "vocab_candidates(greedy K=1)", shp, double(n * 2), [&]() {
+            run_case("sampling", "vocab_candidates(greedy K=1)", shp, double(n * 2 + 8 * b), [&]() {
                 vocabulary_candidates(tl, 0, vocab, nullptr, {}, {}, CandidateFormat::Keys, tg, ws,
                                       exec);
             });
-            run_case("sampling", "vocab_candidates(top20 T=0.8)", shp, double(n * 2), [&]() {
+            run_case("sampling", "vocab_candidates(top20 T=0.8)", shp, double(n * 2 + 160 * b), [&]() {
                 vocabulary_candidates(tl, 0, vocab,
                                       reinterpret_cast<const SamplingConfig*>(dcfgs.data()), {}, {},
                                       CandidateFormat::Keys, tk, ws, exec);

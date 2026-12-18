@@ -325,9 +325,9 @@ void dispatch_kda_recurrent(const KdaKernelArgs& args, int max_items,
     if constexpr (Mode == KdaRecMode::Decode) {
         if (sm <= 64 && args.state_dtype == DType::FP32 && args.normalize_qk &&
             state_bytes > policy.hw.l2_bytes) {
-            // Keep all eight stripes of a head adjacent while the warp issues
+            // Keep all stripes of a head adjacent while each warp issues
             // full-width vector loads and ordinary write-back stores.
-            submit.template operator()<4, true, StateLoadPolicy::Cached, float, 32, true>();
+            submit.template operator()<2, true, StateLoadPolicy::Cached, float, 32, true>();
             return;
         }
         if (sm <= 64 && !streaming && total_heads >= sm && args.state_dtype == DType::FP32) {

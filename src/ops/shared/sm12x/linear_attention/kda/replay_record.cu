@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cuda_bf16.h>
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::ops::sm12x::linear_attn {
 namespace {
@@ -40,14 +41,6 @@ __global__ __launch_bounds__(128, 2) void kda_record_four_kernel(
     if (!valid) { return; }
 
     float state[Rows][4]{};
-    if (is_valid_state_offset(a.src_offsets[b])) {
-        const auto* src = reinterpret_cast<const StateT*>(
-            static_cast<const std::byte*>(a.state_in) + a.src_offsets[b]);
-#pragma unroll
-        for (int r = 0; r < Rows; ++r) {
-            load_state_4<StateLoadPolicy::Cached>(state[r], src + (head * 128 + dv + r) * 128 + dk);
-        }
-    }
     __shared__ float4 key[4][32], query[4][32], decay[4][32];
     __shared__ float values[4][128], beta[4];
     const float scale = expf(a.a_log[head]);
@@ -89,6 +82,18 @@ __global__ __launch_bounds__(128, 2) void kda_record_four_kernel(
             if (lane == 0) {
                 beta[warp] = common::sigmoid_approx(__bfloat162float(
                     static_cast<const __nv_bfloat16*>(a.beta)[tc * a.value_heads + head]));
+            }
+        }
+        // Issue the token reads before the larger state sweep. Each state
+        // element is read once and remains in registers across record windows.
+        if (base == 0 && is_valid_state_offset(a.src_offsets[b])) {
+            constexpr auto load = std::is_same_v<StateT, float> ? StateLoadPolicy::Cached
+                                                                 : StateLoadPolicy::NoAllocL1;
+            const auto* src = reinterpret_cast<const StateT*>(
+                static_cast<const std::byte*>(a.state_in) + a.src_offsets[b]);
+#pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                load_state_4<load>(state[r], src + (head * 128 + dv + r) * 128 + dk);
             }
         }
         __syncthreads();

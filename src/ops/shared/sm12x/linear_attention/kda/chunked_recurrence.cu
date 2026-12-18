@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cuda_bf16.h>
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::ops::sm12x::linear_attn {
 
@@ -249,8 +250,11 @@ __global__ __launch_bounds__(
             } else {
                 dst_ptr = static_cast<StateT*>(args.state_out) + head_elems;
             }
-            store_state_mma_coalesced<DV, kThreads, Ragged, DV>(state, dst_ptr, value_start, warp,
-                                                                lane, tid, sm_tile);
+            // Multi-window FP32 recurrence reloads this destination in the
+            // next window. Only BF16 ragged outputs have a separate FP32 carry.
+            constexpr bool stream_out = Ragged && std::is_same_v<StateT, __nv_bfloat16>;
+            store_state_mma_coalesced<DV, kThreads, stream_out, DV>(
+                state, dst_ptr, value_start, warp, lane, tid, sm_tile);
         }
     }
 }

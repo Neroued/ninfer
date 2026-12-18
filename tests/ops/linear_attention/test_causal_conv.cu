@@ -33,6 +33,7 @@ TEST_CASE("causal_conv1d_silu direct: aligned & odd C, BF16/FP32 weight, silu on
         {128, 4, false, false, 2, false, 0, 0, 0},
         {307, 17, false, true, 0, false, 0, 0, 0},     // odd non-multiple-of-8 channels
         {307, 130, true, false, 1, true, 37, 51, 219}, // unaligned 3-way split
+        {4096, 25, false, true, 1, true, 1024, 1024, 2048},
         {2048, 64, false, true, 0, true, 512, 512, 1024},
         {2048, 131, true, true, 1, true, 512, 512, 1024},
         {4096, 257, true, true, 2, true, 1024, 1024, 2048},

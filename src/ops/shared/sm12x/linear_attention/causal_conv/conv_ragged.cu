@@ -738,8 +738,9 @@ void launch_causal_conv_direct(const void* x, const void* weight, const void* st
         return;
     }
 
-    // 2. Token-Parallel Small-T (2 <= T <= 32, block(32, T), single-launch even in-place!)
-    if (v.width <= 32) {
+    // Move wide token blocks to the vectorized path before they reach 1024 threads.
+    const bool compact = policy.hw.sm_count <= 64;
+    if (v.width <= (compact ? 24 : 32)) {
         const dim3 block(32U, static_cast<unsigned>(v.width));
         const dim3 grid(static_cast<unsigned>(common::div_up(v.channels, 32)));
         const auto run = [&]<bool WF32, bool Split, bool Pdl>() {
@@ -768,14 +769,12 @@ void launch_causal_conv_direct(const void* x, const void* weight, const void* st
         return;
     }
 
-    // 3. Prefill (T > 32): Low-Register Vec2 (__nv_bfloat162, ~30 regs, 100% occupancy!)
+    // 3. More independent channel tiles keep the memory pipeline busy on smaller GPUs.
     const bool vec2         = can_use_vec2(x, weight, state_in, state_out, out, v);
-    const int kThr          = (policy.hw.sm_count <= 64 && v.width >= 256) ? 256 : 128;
+    const int kThr          = compact && v.width < 256 ? 64 : 128;
     const int c_blocks      = vec2 ? common::div_up(v.channels / 2, kThr)
                                    : common::div_up(v.channels, kThr);
-    const std::int32_t tile = vec2 && policy.hw.sm_count <= 64 && v.width >= 128
-                                  ? 8
-                                  : select_conv_time_tile(c_blocks, v.width, policy.hw.sm_count);
+    const int tile = vec2 && compact ? 4 : select_conv_time_tile(c_blocks, v.width, policy.hw.sm_count);
     const int t_blocks      = common::div_up(v.width, tile);
     const dim3 grid(static_cast<unsigned>(c_blocks), static_cast<unsigned>(t_blocks));
     const bool in_place_multi = (state_in == state_out) && (t_blocks > 1);

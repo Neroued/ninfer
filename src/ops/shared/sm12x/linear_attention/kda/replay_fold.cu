@@ -47,18 +47,22 @@ __launch_bounds__(Warps * 32, (kFoldMinBlocks<Warps, Load, StateT>)) void kda_fo
     const auto off = std::int64_t(head) * 128 * 128;
     auto* dst      = reinterpret_cast<StateT*>(base + row.destination_offset) + off;
     float4 state[4];
-    if (is_valid_state_offset(row.source_offset)) {
-        const auto* src = reinterpret_cast<const StateT*>(base + row.source_offset) + off;
+    // Issue the state loads inside each path. The one-column path can overlap
+    // its key, decay and delta reads without keeping state live across the branch.
+    auto load_state = [&] {
+        if (is_valid_state_offset(row.source_offset)) {
+            const auto* src = reinterpret_cast<const StateT*>(base + row.source_offset) + off;
 #pragma unroll
-        for (int r = 0; r < 4; ++r) {
-            float values[4];
-            load_state_4<Load>(values, src + (dv + r) * 128 + col);
-            state[r] = make_float4(values[0], values[1], values[2], values[3]);
+            for (int r = 0; r < 4; ++r) {
+                float values[4];
+                load_state_4<Load>(values, src + (dv + r) * 128 + col);
+                state[r] = make_float4(values[0], values[1], values[2], values[3]);
+            }
+        } else {
+#pragma unroll
+            for (int r = 0; r < 4; ++r) { state[r] = {}; }
         }
-    } else {
-#pragma unroll
-        for (int r = 0; r < 4; ++r) { state[r] = {}; }
-    }
+    };
 
     auto load_key = [&](std::int64_t t) {
         float k[4];
@@ -71,6 +75,7 @@ __launch_bounds__(Warps * 32, (kFoldMinBlocks<Warps, Load, StateT>)) void kda_fo
         return key;
     };
     if (count == 1) {
+        load_state();
         const auto vo = (first * a.value_heads + head) * 128;
         const auto decay = common::load_vec<float4>(a.alpha_record + vo + col);
         const float d    = lane < 4 ? a.delta_record[vo + dv + lane] : 0.0F;
@@ -82,6 +87,7 @@ __launch_bounds__(Warps * 32, (kFoldMinBlocks<Warps, Load, StateT>)) void kda_fo
                                   fma_outer(scale_f4(state[r], decay), delta, key));
         }
     } else {
+        load_state();
         __shared__ __align__(16) float keys[window][128];
         __shared__ __align__(16) float decay[128];
         __shared__ float4 deltas[window][Warps];

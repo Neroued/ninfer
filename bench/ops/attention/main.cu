@@ -32,7 +32,7 @@ void print_usage() {
         "  --profile=quick|full\n"
         "  --kpool-case=op,B,T,L,mode,form[,format] (repeatable, cold graph body only)\n"
         "    sparse|dsa with bf16|mxfp8 and dense|ragged|skew\n"
-        "    prepare|ordered|split|post with full|query-history|history and update|record\n"
+        "    breakdown|prepare|ordered|split|post with full|query-history|history and update|record\n"
         "    tail with all|one|mixed|zero and [ragged-]alias|disjoint (L=layers)\n"
         "  --indexer-shape=B,T,L  (repeat to select specific dense points)\n"
         "  --cold-cache=1|0\n"

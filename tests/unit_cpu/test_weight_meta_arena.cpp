@@ -1142,6 +1142,102 @@ TEST_CASE("Vision preparation enforces host budgets and preserves snapshots acro
     CHECK(client.stats().referenced_blobs == 0);
     CHECK(client.stats().cold_bytes == 0);
     CHECK(worker.size() == 0U);
+
+    // Reordered media placeholders (e.g. [1, 0] tool images and video+image mix) must register
+    // on remote DP workers with identical M-RoPE positions, while malformed registrations reject.
+    {
+        constexpr auto png_a =
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABwAAAA4CAIAAABhUg/jAAAAMUlEQVR4nO3MMQ0"
+            "AAAgDsIlABP5VIAsHXJxNejfT9S5SqVQqlUqlUqlUKpVKpVLpbQELCzjbg/qKGAAAAABJRU5ErkJggg==";
+        constexpr auto png_b =
+            "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAADgAAAAcCAIAAAC72etpAAAANklEQVR4nO3OAQk"
+            "AMAgAMEMYzP48zEsIKgwWYJH1TojxgaioqKioqKioqOgBoqLbiYpuJ9rtAx7aqGo3N4clAAAAAElFTkSuQmCC";
+        const std::array reordered_media{model::MediaInput{"image", png_a},
+                                         model::MediaInput{"image", png_b}};
+        constexpr std::string_view reordered_prompt = "a<|image_pad|>aa<|image_pad|>a";
+        const std::array reordered_pads{
+            MediaPlaceholder{1U, 14U, 1U, false},
+            MediaPlaceholder{16U, 29U, 0U, false},
+        };
+        model::MultimodalExpandInput reordered_in{reordered_prompt, reordered_media};
+        reordered_in.placeholders = reordered_pads;
+        reordered_in.export_media = true;
+        auto local_reordered      = processor.expand(reordered_in);
+        REQUIRE(local_reordered.registration);
+        REQUIRE(local_reordered.registration->items.size() == 2U);
+        REQUIRE(local_reordered.registration->slices.size() == 2U);
+        // Verify slices are in prompt order [1, 0] while items stay in input order [0, 1].
+        CHECK(local_reordered.registration->slices[0].media_handle ==
+              local_reordered.registration->items[1].media_handle);
+        CHECK(local_reordered.registration->slices[1].media_handle ==
+              local_reordered.registration->items[0].media_handle);
+        CHECK(local_reordered.registration->slices[0].grid_h !=
+              local_reordered.registration->slices[1].grid_h);
+
+        auto remote_guard = remote.register_remote(*local_reordered.registration);
+        REQUIRE(remote_guard);
+        const auto mrope_h = local_reordered.mrope.host_positions_handle;
+        REQUIRE(store.find(mrope_h));
+        REQUIRE(worker.find(mrope_h));
+        CHECK(worker.find(mrope_h)->mrope_positions == store.find(mrope_h)->mrope_positions);
+        remote_guard.reset();
+        CHECK(worker.size() == 0U);
+
+        // Synthetic reordered [video(2 frames), image] registration where items = [image, video].
+        model::VisionRegistration mixed = *local_reordered.registration;
+        const auto img_h                = mixed.items[0].media_handle;
+        const auto vid_h                = mixed.items[1].media_handle;
+        const auto merge                = static_cast<std::uint32_t>(config.spatial_merge_size);
+        const std::uint32_t gh = 2U * merge, gw = 4U * merge;
+        const std::uint32_t frame_tokens = (gh / merge) * (gw / merge);
+        mixed.items[1].video = std::make_shared<const model::RemoteMediaDescriptor::Video>(
+            media::decode::VideoInfo{}, std::vector<double>{0.0, 1.0});
+        mixed.slices = {
+            {vid_h, {}, 0U, 1U, frame_tokens, 1U, gh, gw},
+            {vid_h, {}, 1U, 1U + frame_tokens + 1U, frame_tokens, 1U, gh, gw},
+            {img_h, {}, 0U, 1U + 2U * frame_tokens + 2U, frame_tokens, 1U, gw, gh},
+        };
+        mixed.seq_len     = 1U + 3U * frame_tokens + 4U;
+        auto mixed_guard  = remote.register_remote(mixed);
+        REQUIRE(mixed_guard);
+        REQUIRE(worker.find(mixed.mrope_handle));
+        CHECK(worker.find(mixed.mrope_handle)->mrope_positions.size() ==
+              static_cast<std::size_t>(mixed.seq_len) * 3U);
+        mixed_guard.reset();
+
+        // Negative cases table.
+        {
+            auto bad = mixed;
+            bad.mrope_handle = 0U;
+            CHECK_THROWS_AS(static_cast<void>(remote.register_remote(bad)), std::invalid_argument);
+        }
+        {
+            auto bad = mixed;
+            bad.items[1].media_handle = bad.items[0].media_handle;
+            CHECK_THROWS_AS(static_cast<void>(remote.register_remote(bad)), std::invalid_argument);
+        }
+        {
+            auto bad = mixed;
+            bad.slices.erase(bad.slices.begin() + 1); // missing video temporal_index 1
+            CHECK_THROWS_AS(static_cast<void>(remote.register_remote(bad)), std::invalid_argument);
+        }
+        {
+            auto bad = mixed;
+            std::swap(bad.slices[0].temporal_index, bad.slices[1].temporal_index);
+            CHECK_THROWS_AS(static_cast<void>(remote.register_remote(bad)), std::invalid_argument);
+        }
+        {
+            auto bad = mixed;
+            bad.slices[1].grid_h += merge; // mismatched video frame spatial grid
+            CHECK_THROWS_AS(static_cast<void>(remote.register_remote(bad)), std::invalid_argument);
+        }
+        {
+            auto bad = mixed;
+            bad.slices.push_back({999999ULL, {}, 0U, mixed.seq_len - 1U, 1U, 1U, merge, merge});
+            CHECK_THROWS_AS(static_cast<void>(remote.register_remote(bad)), std::invalid_argument);
+        }
+        CHECK(worker.size() == 0U);
+    }
 }
 
 TEST_CASE("L0 q8_row: SIMD Q8_G32_FP16 decode matches IEEE-754 RNE and rejects non-finite scales") {

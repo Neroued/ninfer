@@ -362,32 +362,36 @@ struct Extract {
     Tail before, after;
     Words words[2];
     const int *base, *accepted, *live, *cu;
-    int layers;
+    int sequences;
 };
 
+template <bool Packed>
 __global__ void extract_kernel(const __grid_constant__ Extract a) {
-    const int b = blockIdx.x / a.layers, l = blockIdx.x % a.layers, d = threadIdx.x % 128,
-              kind = threadIdx.x / 128;
-    if (a.live && !a.live[b]) return;
-    const int first = a.cu ? a.cu[b] : 0;
-    const int n     = a.cu ? a.cu[b + 1] - first : a.accepted[b];
-    if (!n) return;
-    const int f = a.base[a.cu ? first : b], end = f + n;
+    const int l = blockIdx.x, d = threadIdx.x % 128, kind = threadIdx.x / 128;
     const auto& src = a.words[kind];
-    const auto* rec = src.data + l * src.layer + (a.cu ? first * src.col : b * src.row);
-    auto* dst       = tail_words(a.after, kind, b, l);
-    // An old word that survives stays at the identical offset, including in-place.
+    for (int b = blockIdx.y; b < a.sequences; b += gridDim.y) {
+        if (a.live && !a.live[b]) continue;
+        const int first = Packed ? a.cu[b] : 0;
+        const int n     = Packed ? a.cu[b + 1] - first : a.accepted[b];
+        if (!n) continue;
+        const int f = a.base[Packed ? first : b], rem = (f + n) % 4;
+        const auto* rec = src.data + l * src.layer + (Packed ? first * src.col : b * src.row);
+        auto* dst       = tail_words(a.after, kind, b, l);
+        // Fetch all surviving columns before issuing any potentially aliasing
+        // stores. Negative record columns are the unchanged old tail prefix.
+        std::uint16_t words[3]{};
 #pragma unroll
-    for (int j = 0; j < 3; ++j) {
-        const int p        = end - end % 4 + j;
-        std::uint16_t word = 0;
-        if (p < end) {
-            if (p >= f)
-                word = rec[(p - f) * src.col + d];
-            else if (a.before.offsets[b] >= 0)
-                word = tail_words(a.before, kind, b, l)[j * 128 + d];
+        for (int j = 0; j < 3; ++j) {
+            const int col = n - rem + j;
+            if (j < rem) {
+                if (col >= 0)
+                    words[j] = rec[col * src.col + d];
+                else if (a.before.offsets[b] >= 0)
+                    words[j] = tail_words(a.before, kind, b, l)[j * 128 + d];
+            }
         }
-        dst[j * 128 + d] = word;
+#pragma unroll
+        for (int j = 0; j < 3; ++j) dst[j * 128 + d] = words[j];
     }
 }
 
@@ -407,8 +411,12 @@ void extract(const KpoolTailStateView& before, const KpoolRawRecordReadView& r,
               static_cast<const int*>(accepted.data),
               static_cast<const int*>(live.data),
               b ? static_cast<const int*>(b->cu_seqlens.data) : nullptr,
-              layers};
-    extract_kernel<<<s * layers, 256, 0, cuda_stream_of(e)>>>(a);
+              s};
+    const dim3 grid(layers, std::min(s, 65535));
+    if (b)
+        extract_kernel<true><<<grid, 256, 0, cuda_stream_of(e)>>>(a);
+    else
+        extract_kernel<false><<<grid, 256, 0, cuda_stream_of(e)>>>(a);
     CUDA_CHECK(cudaGetLastError());
 }
 } // namespace

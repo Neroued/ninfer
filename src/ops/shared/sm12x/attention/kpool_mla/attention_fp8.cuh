@@ -63,13 +63,6 @@ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void mla_attention_f
         common::cta_mbarrier_init(&s.full[1], 1);
         common::cta_mbarrier_fence_init();
     }
-    if constexpr (!Gather)
-        for (int i = start / 4 + tid; i < min(work.pools, (stop + 3) / 4); i += Threads) {
-            const int pool =
-                work.pools == work.end / 4 ? i : a.ids[std::int64_t(work.row) * a.top + i];
-            s.pools[i] = (std::uint64_t(__ldg(table + pool / 16)) << 12) | unsigned(pool % 16);
-        }
-    __syncthreads();
     unsigned qf[8][4], qs[2];
     // The initially dead K/V staging region holds the complete Q8 head tile.
     // Coalesced vectors and LDSM avoid the scattered scalar fragment loads.
@@ -84,6 +77,13 @@ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void mla_attention_f
         common::cp_async<16>(query_scales + tid * 16,
                              a.query_scales + (local * 64 + head_base) * 4 + tid * 16);
     common::cp_commit();
+    // Overlap the query copy with indirection through the selection and page tables.
+    if constexpr (!Gather)
+        for (int i = start / 4 + tid; i < min(work.pools, (stop + 3) / 4); i += Threads) {
+            const int pool =
+                work.pools == work.end / 4 ? i : a.ids[std::int64_t(work.row) * a.top + i];
+            s.pools[i] = (std::uint64_t(__ldg(table + pool / 16)) << 12) | unsigned(pool % 16);
+        }
     common::cp_wait<0>();
     __syncthreads();
 #pragma unroll

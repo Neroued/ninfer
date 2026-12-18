@@ -70,12 +70,13 @@ void factor(Arguments a, MlaFactorSchedule schedule, cudaStream_t stream) {
         factor<Key, 32, 64, 64>(a, stream);
         return;
     }
-    if (!Key && a.value_mxfp8 && a.width >= 33 && a.width <= 48) {
+    if (!Key && a.value_mxfp8 &&
+        ((a.width >= 9 && a.width <= 16) || (a.width >= 33 && a.width <= 48))) {
         factor<Key, 16, 64, 64>(a, stream);
         return;
     }
     if ((Key ? a.key_mxfp8 : a.value_mxfp8) && a.width <= 8) {
-        factor<Key, 8, 64, 64>(a, stream);
+        factor<Key, 8, 64, 128>(a, stream);
         return;
     }
     if (!Key && a.value_mxfp8 && a.width >= 33 && a.width <= 64) {
@@ -186,17 +187,20 @@ void sparse(common::kpool::Batch batch, const Tensor& query, const KpoolMlaFacto
         a.streaming_splits = a.splits;
         // Two head groups already provide two CTAs per split. On tiny
         // batches trade excess wavefronts against factor merge traffic.
+        // A packed window contains only live tokens, so it can fill the
+        // same wave as a single contiguous sequence across segment boundaries.
+        const bool contiguous = batch.cu || batch.sequences == 1;
         if (n <= 8) {
             const int narrow = std::clamp((n <= 4 ? sms : sms * 4 / 3) / (2 * n), 1, 32);
-            if (!fp8 && a.value_mxfp8 && batch.sequences == 1 && n >= 5)
+            if (!fp8 && a.value_mxfp8 && !batch.cu && batch.sequences == 1 && n >= 5)
                 a.splits = std::clamp(sms / (2 * n), 1, 32);
-            else if (!fp8 || batch.sequences != 1 || n < 4)
+            else if (!fp8 || !contiguous || n <= 4)
                 a.splits = narrow;
             a.streaming_splits = fp8 && n >= 5 && n <= 6 && !a.value_mxfp8 ? narrow : a.splits;
         }
         // A single partial second wave amortizes better across two half-head CTAs.
-        const bool short_wave = !fp8 && batch.sequences == 1 && n > sms && n <= sms * 4 / 3;
-        a.tile = n <= 3 || short_wave ? 16 : (fp8 && n >= 49 && a.splits == 1 ? 64 : 32);
+        const bool short_wave = !fp8 && contiguous && n > sms && n <= sms * 4 / 3;
+        a.tile = n <= 4 || short_wave ? 16 : (fp8 && n >= 49 && a.splits == 1 ? 64 : 32);
         if (a.splits > 1) {
             const int count = n * a.splits * 64;
             a.numerator     = static_cast<float*>(alloc(count * 512 * sizeof(float)));
@@ -236,7 +240,7 @@ void sparse(common::kpool::Batch batch, const Tensor& query, const KpoolMlaFacto
             else
                 factor<false, 8, 64, 128, true>(a, stream);
         } else {
-            if (a.splits > 1) mla_merge_kernel<<<n * 64, 256, 0, stream>>>(a);
+            if (a.splits > 1) mla_merge_kernel<<<n * 64, 128, 0, stream>>>(a);
             factor<false>(a, schedule, stream);
         }
     }

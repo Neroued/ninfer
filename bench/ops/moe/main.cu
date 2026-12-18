@@ -1000,6 +1000,10 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw,
                                       cudaMemcpyHostToDevice));
             }
 
+            // Pageable H2D copies can return after staging. The nonblocking
+            // compute stream must see the whole trace before the router probe.
+            CUDA_CHECK(cudaStreamSynchronize(nullptr));
+
             Tensor tx(MemorySpan{d_x.data(), static_cast<std::size_t>(T) * cfg.H * 2,
                                  MemoryKind::Device, dev.device_id()},
                       DType::BF16, {cfg.H, T});

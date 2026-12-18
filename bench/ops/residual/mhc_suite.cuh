@@ -54,35 +54,41 @@ void bench_mhc_suite(const DeviceContext& dev, const BenchCfg& cfg, const L2Flus
             MhcPreOutputs out{Tensor(u.buf.span(), DType::BF16, {h, m}),
                               {Tensor(nq.buf.span(), DType::FP32, {4, m}),
                                Tensor(nc.buf.span(), DType::FP32, {4, 4, m})}};
-            auto measure = [&](const char* name, std::size_t bytes, double ceiling, auto fn) {
-                auto st = run_timing(dev, cfg, flush, fn);
-                const auto chk = evaluate_roofline_check(
-                    hw, st, WorkloadModel::total_io(static_cast<double>(bytes)), mcfg.cache);
+            auto measure = [&](const char* name, std::size_t reads, std::size_t writes,
+                               double ceiling, auto fn) {
+                const auto bytes = reads + writes;
+                // The cold read set must reach DRAM. A write-back L2 can retain
+                // part of the output beyond the graph's stop event.
+                const WorkloadModel work{.read_bytes  = static_cast<double>(reads),
+                                         .write_bytes = static_cast<double>(writes)};
+                auto st        = run_timing(dev, cfg, flush, fn);
+                const auto chk = evaluate_roofline_check(hw, st, work, mcfg.cache);
                 audit.record(chk);
                 const char* flag = chk.flag_over_live_bw ? " [CHECK:OVER_LIVE_BW]" : "";
-                std::printf(
-                    "%s H=%d M=%d %.3f us %.3f GB/s %.2f%% Roofline bytes=%zu min=%.3f p95=%.3f%s\n",
-                    name, h, m, st.median_us, chk.eff_bw_gbs, chk.eff_bw_gbs * 100 / ceiling, bytes,
-                    st.min_us, st.p95_us, flag);
+                std::printf("%s H=%d M=%d %.3f us %.3f GB/s %.2f%% Roofline bytes=%zu min=%.3f "
+                            "p95=%.3f%s\n",
+                            name, h, m, st.median_us, chk.eff_bw_gbs,
+                            chk.eff_bw_gbs * 100 / ceiling, bytes, st.min_us, st.p95_us, flag);
             };
             const std::size_t block = ty.bytes(), res = tx.bytes(),
                               coeff = prev.post.bytes() + prev.mix.bytes();
             const std::size_t weights =
                 projection.w.payload_bytes + b.t.bytes() + scale.t.bytes() + gamma.t.bytes();
-            measure("mhc_pre", weights + res + block + coeff, read,
+            measure("mhc_pre", weights + res, block + coeff, read,
                     [&] { mhc_pre(tx, w, params, out, arena, exec); });
-            measure("mhc_post", res * 2 + block + coeff, copy,
+            measure("mhc_post", res + block + coeff, res, copy,
                     [&] { mhc_post(tx, ty, prev, tr, exec); });
-            measure("mhc_expand_pre", weights + res + 2 * block + coeff, copy,
+            measure("mhc_expand_pre", weights + block, res + block + coeff, copy,
                     [&] { mhc_expand_pre(ty, w, params, tr, out, arena, exec); });
             for (bool capture : {false, true}) {
                 measure(capture ? "mhc_post_pre_tap" : "mhc_post_pre",
-                        weights + res * 2 + (capture ? 3 : 2) * block + 2 * coeff, copy, [&] {
+                        weights + res + block + coeff, res + (capture ? 2 : 1) * block + coeff,
+                        copy, [&] {
                             mhc_post_pre(tx, ty, prev, w, params, tr, out, arena, exec,
                                          capture ? &tt : nullptr);
                         });
             }
-            measure("mhc_post_mean_norm", res + 2 * block + coeff + gamma.t.bytes(), read, [&] {
+            measure("mhc_post_mean_norm", res + block + coeff + gamma.t.bytes(), block, read, [&] {
                 mhc_post_mean_norm(tx, ty, prev, gamma.t, 1.e-5F, out.block_input, arena, exec);
             });
         }

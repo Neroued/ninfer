@@ -515,7 +515,9 @@ def load_csv(path: Path, desc_flags):
     with path.open() as f:
         rdr = csv.DictReader(f)
         for r in rdr:
-            if not r["actual_us"]:
+            # Gate and segment epilogues are ranked separately. They do not
+            # contribute to the general projection throughput prior.
+            if r.get("op", "linear") != "linear" or not r["actual_us"]:
                 continue
             act = float(r["actual_us"])
             if act <= 0.0 or not math.isfinite(act):
@@ -822,10 +824,9 @@ def cold_features(rows, tokens, k):
             rows % 128, tokens % 128, k % 256)
 
 
-def cold_tree(points):
-    # A leaf may combine adjacent problems only if its chosen plan is
-    # within 3.5% of the fastest measured plan *at every point*.
-    limit = 0.035
+def cold_tree(points, limit=0.035):
+    # A leaf may combine adjacent problems only when each individual
+    # measured plan meets the relative loss budget.
     shapes = sorted(points)
     x = [cold_features(*shape) for shape in shapes]
     losses = []
@@ -906,7 +907,14 @@ def spark_schedule_tables(path, prune_set):
             plan = tuple(int(r[c]) for c in ('kernel_id', 'sk_mode', 'sk_splits'))
             if plan[1] == 2:
                 plan = plan[0], plan[1], int(r['split_ctas'])
-            row = families[r['qtype'], int(r['policy'])][shape]
+            op = r.get('op', 'linear')
+            if op not in ('linear', 'split', 'swiglu'):
+                raise ValueError(f'unsupported projection kind {op}')
+            # A sparse gate or split sweep can cover a narrow decode case
+            # and a very wide prefill case. Avoid transferring the latter's
+            # epilogue plan to intervening, unmeasured geometries.
+            band = (shape[0].bit_length(), shape[2].bit_length()) if op != 'linear' else ()
+            row = families[r['qtype'], int(r['policy']), op, band][shape]
             if plan in row:
                 raise ValueError(f'duplicate schedule {shape} {plan}')
             row[plan] = value
@@ -918,9 +926,14 @@ def spark_schedule_tables(path, prune_set):
     lines = ['// Per-format cold schedules. Each branch tests one of the physical dimensions',
              '// in cold_features. A leaf contains a descriptor ID, split mode and partition count.']
     tables = []
-    for (qtype, policy), points in sorted(families.items()):
-        nodes = cold_tree(points)
+    for (qtype, policy, op, band), points in sorted(families.items()):
+        # Direct epilogue measurements cover a smaller range. Keep those
+        # local transitions instead of merging them with adjacent tiles.
+        nodes = cold_tree(points, 0.035 if op == 'linear' else 0.01)
+        kind = {'linear': 'Linear', 'split': 'Split', 'swiglu': 'SwiGlu'}[op]
         tag = f'k{qtype}_{policy}'
+        if band:
+            tag += f'_{kind}_{band[0]}_{band[1]}'
         lines.append(f'inline constexpr ColdNode {tag}[] = {{')
         for feature, a, b, c in nodes:
             if feature is None:
@@ -931,8 +944,8 @@ def spark_schedule_tables(path, prune_set):
         extent = list(zip(*points))
         bounds = ', '.join(f'{min(d)}, {max(d)}' for d in extent)
         pol = ('A16Only', 'AllowA8', 'AllowA4')[policy]
-        tables.append(f'    {{QType::{qtypes[qtype]}, ActivationPolicy::{pol}, {bounds}, {tag}}},')
-        print(f'{qtype}/{pol} {len(points)} points, {len(nodes)} cold scheduling nodes')
+        tables.append(f'    {{QType::{qtypes[qtype]}, ActivationPolicy::{pol}, {bounds}, {tag}, common::ProjectionKind::{kind}}},')
+        print(f'{qtype}/{pol}/{op} {len(points)} points, {len(nodes)} cold scheduling nodes')
     return '\n'.join(lines + ['inline constexpr ColdTable kColdTables[] = {', *tables, '};'])
 
 

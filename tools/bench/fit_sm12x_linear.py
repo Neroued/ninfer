@@ -813,9 +813,133 @@ def analyze_pareto(csv_5090: Path, csv_spark: Path, desc_flags, desc_rows=None, 
     print(f"  TOTAL: {len(all_metas)} -> alive={len(all_metas)-len(dead_ids)}, pruned={len(dead_ids)} (guaranteed <={max_oracle_loss*100:.1f}% oracle loss at every 5090 & Spark point!)")
     return dead_ids
 
-def emit_pools_h(out_path: Path, old_pools_path: Path, fitted_params, metas, keep_ids=None):
+# Spark has distinct short-reduction, sparse-grid and bandwidth-saturated
+# regimes. Learn where a single schedule covers a region, with a per-point
+# loss budget. The analytical model remains the prior outside the fitted
+# domain and for any unsupported schedule or prequantized input.
+def cold_features(rows, tokens, k):
+    return (tokens, rows, k, rows * k, tokens * k, rows * tokens,
+            rows % 128, tokens % 128, k % 256)
+
+
+def cold_tree(points):
+    # A leaf may combine adjacent problems only if its chosen plan is
+    # within 3.5% of the fastest measured plan *at every point*.
+    limit = 0.035
+    shapes = sorted(points)
+    x = [cold_features(*shape) for shape in shapes]
+    losses = []
+    for shape in shapes:
+        costs = points[shape]
+        optimum = min(costs.values())
+        losses.append({plan: value / optimum - 1 for plan, value in costs.items()})
+    nodes = []
+
+    def fit(indices):
+        pos = len(nodes)
+        nodes.append(None)
+        choices = sorted({plan for i in indices for plan, loss in losses[i].items() if loss <= limit})
+        valid = [plan for plan in choices if all(losses[i].get(plan, 1) <= limit for i in indices)]
+        if valid:
+            plan = min(valid, key=lambda p: (sum(losses[i][p] for i in indices), p))
+            nodes[pos] = (None, *plan)
+            return pos
+
+        # Prefix and suffix costs allow every threshold on each feature
+        # to be tested in linear time per schedule. Cap the loss during
+        # partitioning so unsupported plans do not dominate all other errors.
+        penalties = {}
+        for i in indices:
+            row = []
+            for plan in choices:
+                loss = min(0.75, losses[i].get(plan, 1))
+                row.append(loss + max(0, loss - limit) + 0.02 * (loss > limit))
+            penalties[i] = row
+
+        def prefix(order):
+            total = [0.0] * len(choices)
+            peak = total.copy()
+            result = []
+            for i in order:
+                for j, cost in enumerate(penalties[i]):
+                    total[j] += cost
+                    if cost > peak[j]:
+                        peak[j] = cost
+                result.append(min(a + b for a, b in zip(total, peak)))
+            return result
+
+        best = math.inf
+        for column in range(len(x[0])):
+            order = sorted(indices, key=lambda i: x[i][column])
+            if x[order[0]][column] == x[order[-1]][column]:
+                continue
+            left, right = prefix(order), prefix(reversed(order))
+            for j in range(1, len(order)):
+                low, high = x[order[j - 1]][column], x[order[j]][column]
+                if low == high:
+                    continue
+                score = left[j - 1] + right[-j - 1]
+                if score < best:
+                    best = score
+                    split = column, (low + high) // 2, order, j
+        column, cut, order, j = split
+        nodes[pos] = (column, cut, fit(order[:j]), fit(order[j:]))
+        return pos
+
+    fit(range(len(shapes)))
+    return nodes
+
+
+def spark_schedule_tables(path, prune_set):
+    families = defaultdict(lambda: defaultdict(dict))
+    with path.open() as source:
+        for r in csv.DictReader(source):
+            protocol = tuple(r.get(k) for k in ('protocol', 'timing', 'calls'))
+            if protocol != ('ColdPerCall', 'GraphBody', '1') or int(r['flush_mib']) < 256:
+                raise ValueError('Spark fitting requires cold graph body samples and a 256 MiB or larger flush')
+            if int(r['kernel_id']) in prune_set:
+                continue
+            value = float(r['actual_us'])
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError('invalid Spark candidate timing')
+            shape = tuple(int(r[c]) for c in ('N', 'T', 'K'))
+            plan = tuple(int(r[c]) for c in ('kernel_id', 'sk_mode', 'sk_splits'))
+            if plan[1] == 2:
+                plan = plan[0], plan[1], int(r['split_ctas'])
+            row = families[r['qtype'], int(r['policy'])][shape]
+            if plan in row:
+                raise ValueError(f'duplicate schedule {shape} {plan}')
+            row[plan] = value
+    qtypes = dict(BF16='BF16', Q4='Q4_G64_FP16', Q5='Q5_G64_FP16', Q6='Q6_G64_FP16',
+                  Q8='Q8_G32_FP16', FP8='FP8_E4M3FN_ROW_BF16', MXFP8='MXFP8',
+                  FP8_BLOCK_FP32='FP8_E4M3FN_BLOCK128X128_FP32',
+                  FP8_BLOCK_BF16='FP8_E4M3FN_BLOCK128X128_BF16',
+                  NVFP4='NVFP4', NVFP4_MUL='NVFP4_MUL')
+    lines = ['// Per-format cold schedules. Each branch tests one of the physical dimensions',
+             '// in cold_features. A leaf contains a descriptor ID, split mode and partition count.']
+    tables = []
+    for (qtype, policy), points in sorted(families.items()):
+        nodes = cold_tree(points)
+        tag = f'k{qtype}_{policy}'
+        lines.append(f'inline constexpr ColdNode {tag}[] = {{')
+        for feature, a, b, c in nodes:
+            if feature is None:
+                lines.append(f'    leaf({a}, {b}, {c}),')
+            else:
+                lines.append(f'    branch({feature}, {a}, {b}, {c}),')
+        lines.append('};')
+        extent = list(zip(*points))
+        bounds = ', '.join(f'{min(d)}, {max(d)}' for d in extent)
+        pol = ('A16Only', 'AllowA8', 'AllowA4')[policy]
+        tables.append(f'    {{QType::{qtypes[qtype]}, ActivationPolicy::{pol}, {bounds}, {tag}}},')
+        print(f'{qtype}/{pol} {len(points)} points, {len(nodes)} cold scheduling nodes')
+    return '\n'.join(lines + ['inline constexpr ColdTable kColdTables[] = {', *tables, '};'])
+
+
+def emit_pools_h(out_path: Path, old_pools_path: Path, fitted_params, metas, keep_ids=None,
+                 cold_tables=None):
     """Update pools.h preserving existing comments/entries for any unmeasured fallback kernels."""
-    old_txt = old_pools_path.read_text()
+    old_txt = old_pools_path.read_text() if cold_tables is None else ""
     # Parse existing entries
     existing = {}
     order = []
@@ -908,6 +1032,13 @@ calibrated_pool(std::span<const sm12x::KernelDescriptor> base) {
 
 } // namespace ninfer::ops::target_linear
 """)
+    if cold_tables is not None:
+        lines.insert(2, '#include "cost_model.h"')
+        lines.insert(5, cold_tables)
+        lines.insert(6, """inline sm12x::SchedulePreference rank_cold(const sm12x::ProblemDesc& p) noexcept {
+    return cold_schedule(kColdTables, p);
+}
+""")
     out_path.write_text("\n".join(lines))
 
 def main():
@@ -972,6 +1103,14 @@ def main():
     obs_by_kid = defaultdict(list)
     probs_by_qt = defaultdict(dict)
     for (qt, n, k, t), entries in rows_by_prob.items():
+        if args.target == 'spark':
+            # Only mandatory reads constrain a single cold call. A fast
+            # allocation can skew absolute rates even if all variants use
+            # identical storage, so keep only its relative plan ranking.
+            compulsory = n * k * QTYPE_W_BPE[qt] + 2 * t * k
+            if any(compulsory > us * hw.hbm_bw_gbps * 1e3 for _, _, _, us in entries):
+                print(f'Rank only (above sustained read) {qt} N={n} K={k} T={t}')
+                continue
         probs_by_qt[qt][(n, k, t)] = entries
         for (kid, skm, sks, act) in entries:
             obs_by_kid[kid].append((n, t, k, skm, sks, act))
@@ -983,6 +1122,14 @@ def main():
         for kid, p, l in ex.map(fit_single_kernel_stage1, s1_tasks):
             s1_params[kid] = p
     print(f"Stage-1 Huber fit done for {len(s1_params)} kernels in {time.time()-t0:.1f}s", flush=True)
+
+    if args.target == "spark":
+        # Refit the prior from scratch and partition the *measured* schedule
+        # rankings, keeping A16 and A8 permission sets independent.
+        tables = spark_schedule_tables(Path(args.cal_csv), prune_set)
+        if args.write_pools:
+            emit_pools_h(Path(args.write_pools), None, s1_params, metas, cold_tables=tables)
+        return
 
     # Stage 2 per QType in parallel
     t1 = time.time()

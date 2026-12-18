@@ -65,22 +65,9 @@ resolve_swiglu_route_pred(const TargetLinearConfig& cfg, QType qtype, QuantLayou
         .is_swiglu          = true,
         .out_bytes_per_elem = swiglu_out_bytes_per_elem(want_pkt),
     };
-    common::RouteDecision best{};
-    for (std::size_t i = 0; i < pool.size(); ++i) {
-        const auto& d = pool[i];
-        if (!swiglu_kernel_supports_fused(qtype, d, gate_up_rows, k, want_pkt)) { continue; }
-        if (!extra_pred(d)) { continue; }
-        const auto ev = evaluate_kernel_cost(cfg.hw, d, prob);
-        if (ev.eligible && (!best.found || ev.est_us < best.est_us)) {
-            best.found        = true;
-            best.kernel_index = i;
-            best.kernel_id    = d.id;
-            best.est_us       = ev.est_us;
-            best.split_k      = ev.split_k;
-            best.raster       = ev.raster;
-        }
-    }
-    return best;
+    return select_best_generic_kernel(cfg.hw, pool, prob, [&](const KernelDescriptor& d) {
+        return swiglu_kernel_supports_fused(qtype, d, gate_up_rows, k, want_pkt) && extra_pred(d);
+    });
 }
 
 } // namespace ninfer::ops::sm12x::detail

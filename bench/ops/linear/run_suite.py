@@ -3,9 +3,11 @@
 
 import argparse
 import csv
+import json
 import shlex
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -44,12 +46,10 @@ def main():
     parser.add_argument("--filter", default="", help="Only run case names containing this string")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
-    jobs = 0
-    failed = 0
+    jobs = []
     for name, op, flags in cases(args.suite):
         if args.filter not in name:
             continue
-        jobs += 1
         cmd = [args.bench, *flags, "--cache", "cold", "--flush-mib", str(args.flush_mib),
                "--warmup", str(args.warmup), "--repeat", str(args.repeat),
                "--csv-out", str(args.out / f"{name}.csv")]
@@ -57,14 +57,35 @@ def main():
                                                         str(args.graph_batch)])
         if args.sweep_pool and op == "linear":
             cmd.extend(["--sweep-pool", "--dump-candidates", str(args.out / f"{name}.pool.csv")])
-        with (args.out / f"{name}.log").open("w") as log:
-            print(shlex.join(cmd), file=log, flush=True)
-            status = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT).returncode
-        print(f"{name} exit={status}", flush=True)
-        failed += status != 0
+        jobs.append((name, cmd))
     if not jobs:
         parser.error("No matching cases")
-    return int(failed > 0)
+
+    # Each shape gets its own trace, while the context, clock calibration
+    # and L2 eviction buffer live for the whole process.
+    with tempfile.NamedTemporaryFile(mode="w") as batch:
+        for _, cmd in jobs:
+            print(" ".join(json.dumps(x, ensure_ascii=False) for x in cmd[1:]), file=batch)
+        batch.flush()
+        result = subprocess.run([args.bench, "--batch-file", batch.name],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    case, finished = -1, 0
+    lines = []
+    for line in result.stdout.splitlines(keepends=True):
+        if line.startswith("# case "):
+            case = int(line.split()[2]) - 1
+        lines.append(line)
+        if line.startswith("# end case "):
+            name, cmd = jobs[case]
+            (args.out / f"{name}.log").write_text(shlex.join(cmd) + "\n" + "".join(lines))
+            print(f"{name} {line.split()[-1]}", flush=True)
+            lines.clear()
+            finished += 1
+    if finished != len(jobs):
+        sys.stderr.write("".join(lines))
+        print(f"Batch stopped after {finished} of {len(jobs)} cases", file=sys.stderr)
+        return 1
+    return int(result.returncode != 0)
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <iomanip>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
@@ -371,7 +372,8 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
     std::ofstream cand_csv;
     if (!cand_csv_out.empty()) {
         cand_csv.open(cand_csv_out);
-        cand_csv << "qtype,N,K,T,kernel_id,name,archetype,act_path,bm,bn,bk,occ,warps,sk_mode,sk_splits,raster,est_us,actual_us,selected,min_us,p95_us,full_tiles,tail_tiles,split_ctas\n";
+        cand_csv << "qtype,N,K,T,kernel_id,name,archetype,act_path,bm,bn,bk,occ,warps,sk_mode,sk_splits,raster,est_us,actual_us,selected,min_us,p95_us,full_tiles,tail_tiles,split_ctas,"
+                    "policy,protocol,timing,calls,flush_mib,warmup,repeat,live_read_gbs\n";
     }
 
     std::printf("# GPU=%s SM=%d.%d SMs=%d ref=%s live_read=%.2f read_GBs=%s tc_TF=%s qtype=%s N=%d K=%d protocol=%s%s%s timing=%s calls=%d flush_MiB=%zu(%.1fx L2) preq=%d\n",
@@ -789,7 +791,10 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
                                  << static_cast<int>(c.raster.order) << "," << c.est_us << ","
                                  << actual_us << "," << (pi.is_heur ? 1 : 0) << "," << min_us << "," << p95_us
                                  << "," << pi.sk.full_tiles << "," << pi.sk.tail_tiles << ","
-                                 << pi.sk.split_ctas << "\n";
+                                 << pi.sk.split_ctas << "," << static_cast<int>(policy) << ","
+                                 << protocol_name(mcfg.cache) << "," << timing_name(mcfg.timing) << ","
+                                 << mcfg.calls_per_sample << "," << (flush.bytes() >> 20) << ","
+                                 << mcfg.warmup << "," << mcfg.repeat << "," << hw_rf.live_read_gbs << "\n";
                     }
                 }
             }
@@ -872,10 +877,11 @@ int main(int argc, char** argv) {
     std::ifstream batch(argv[2]);
     if (!batch) { throw std::invalid_argument("cannot open --batch-file"); }
     std::size_t count = 0;
+    bool failed = false;
     for (std::string line; std::getline(batch, line);) {
         std::istringstream input(line);
         std::vector<std::string> args;
-        for (std::string word; input >> word;) {
+        for (std::string word; input >> std::quoted(word);) {
             if (word.starts_with('#')) { break; }
             args.push_back(word);
         }
@@ -884,9 +890,16 @@ int main(int argc, char** argv) {
         for (auto& arg : args) { pointers.push_back(arg.data()); }
         std::printf("# case %zu %s\n", ++count, line.c_str());
         std::fflush(stdout);
-        const int status = run_case(dev, flush, static_cast<int>(pointers.size()), pointers.data());
-        if (status) { return status; }
+        int status = 1;
+        try {
+            status = run_case(dev, flush, static_cast<int>(pointers.size()), pointers.data());
+        } catch (const std::invalid_argument& ex) {
+            std::fprintf(stderr, "case %zu rejected: %s\n", count, ex.what());
+        }
+        failed |= status != 0;
+        std::printf("# end case %zu exit=%d\n", count, status);
+        std::fflush(stdout);
     }
     if (!count || batch.bad()) { throw std::invalid_argument("empty or unreadable --batch-file"); }
-    return 0;
+    return failed ? 1 : 0;
 }

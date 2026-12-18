@@ -460,4 +460,266 @@ TEST_CASE("Qwen4 grammar exposes framing IDs and separates parallel call dialect
     CHECK_FALSE(accepts(*choice_gram, "maybe"));
 }
 
+TEST_CASE("T-04: GLM XGrammar tool constraints (kGlmXML, StringDispatch, GlmToolNameConstraint, "
+          "embedded </arg_value>, non-thinking empty close, thinking_budget, and combined JSON)") {
+    // Byte vocab 0..255 + EOS(256) + multi-key duplicate super-token(257).
+    std::vector<std::string> vocab(258);
+    for (int i = 0; i < 256; ++i) vocab[static_cast<std::size_t>(i)] = std::string(1, static_cast<char>(i));
+    vocab[256] = "";
+    vocab[257] = "<tool_call>calc<arg_key>x</arg_key><arg_value>a</arg_value><arg_key>x</arg_key>";
+    text::GrammarCompiler compiler(std::move(vocab), {256}, std::size_t{16} << 20, 1U);
+
+    auto grammar = FrontendGrammarRegistry::instance().create("glm", compiler, {});
+    TextFrontendConfig cfg;
+    cfg.model_id = "glm-5.3-flash";
+    // Custom template supporting enable_thinking=false so both thinking & non-thinking paths run.
+    cfg.chat_template_source =
+        "[gMASK]<sop>"
+        "{%- for m in messages -%}<|{{ m.role }}|>{{ m.content }}{%- endfor -%}"
+        "{%- if add_generation_prompt -%}<|assistant|>"
+        "{%- if enable_thinking is defined and enable_thinking is false -%}<think></think>"
+        "{%- else -%}<think>{%- endif -%}{%- endif -%}";
+    auto fe = FrontendRegistry::instance().get("glm").create(cfg);
+
+    auto make_call = [](const std::string& fn, const std::string& k, const std::string& v) {
+        return "<tool_call>" + fn + "<arg_key>" + k + "</arg_key><arg_value>" + v +
+               "</arg_value></tool_call>";
+    };
+
+    // 1. Basic mode: open GLM parameter names (empty, <other>, UTF-8, quotes), JSON whitespace cap,
+    //    known JSON param cannot escape to raw string, parallel=false, none, required, combined JSON.
+    {
+        auto req = parse_openai_chat_request(R"({
+            "model": "glm", "enable_thinking": false,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {
+                "name": "calc",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "x": {"type": "string"},
+                        "n": {"type": "integer", "minimum": 10},
+                        "obj": {"type": "object"},
+                        "键": {"type": "integer"}
+                    }
+                }
+            }}]
+        })");
+        const auto pp      = fe->prepare_prompt(req);
+        CHECK_FALSE(pp.starts_in_reasoning);
+        CHECK(pp.reasoning_close.empty());
+        const auto accepts = [&](const std::string& s) {
+            auto sess = grammar->compile(pp);
+            REQUIRE(sess != nullptr);
+            return accepts_sequence(*sess, s);
+        };
+        CHECK(accepts("ordinary text"));
+        CHECK(accepts(make_call("calc", "x", "007")));
+        CHECK(accepts(make_call("calc", "n", "1"))); // basic does not enforce strict minimum
+        CHECK_FALSE(accepts(make_call("calc", "n", "bad"))); // known JSON param enforced
+        CHECK(accepts(make_call("calc", "键", "42")));
+        CHECK_FALSE(accepts(make_call("calc", "键", "raw")));
+        // Open parameter names including empty, XML-like, quotes, UTF-8!
+        for (const auto* k : {"", "<other>", "a\"&键", "键名", "a</arg_"}) {
+            CAPTURE(k);
+            CHECK(accepts(make_call("calc", k, "raw")));
+        }
+        // Adjacent multi-call allowed when parallel=true.
+        CHECK(accepts(make_call("calc", "x", "a") + make_call("calc", "x", "b")));
+        // JSON whitespace cap (32 ok, 33 rejected).
+        CHECK(accepts(make_call("calc", "obj", "{" + std::string(32, ' ') + "}")));
+        CHECK_FALSE(accepts(make_call("calc", "obj", "{" + std::string(33, ' ') + "}")));
+        // Unknown function rejected.
+        CHECK_FALSE(accepts("<tool_call>missing</tool_call>"));
+        // Duplicate parameter rejected by GlmToolNameConstraint.
+        CHECK_FALSE(accepts(
+            "<tool_call>calc<arg_key>x</arg_key><arg_value>a</arg_value>"
+            "<arg_key>x</arg_key><arg_value>b</arg_value></tool_call>"));
+
+        // Single super-token duplicate (token 257) masked out by GlmToolNameConstraint!
+        {
+            auto s = grammar->compile(pp);
+            REQUIRE(s != nullptr);
+            std::vector<std::uint32_t> mask(s->mask_words(), 0U);
+            (void)s->masks({}, mask);
+            CHECK((mask[257U / 32U] & (1U << (257U % 32U))) == 0U);
+        }
+
+        // JSON string containing embedded "</arg_value>" MUST NOT confuse GlmToolNameConstraint!
+        CHECK(accepts(
+            "<tool_call>calc<arg_key>obj</arg_key><arg_value>{\"tag\":\"</arg_value>\"}</arg_value>"
+            "<arg_key>x</arg_key><arg_value>ok</arg_value></tool_call>"));
+        CHECK_FALSE(accepts(
+            "<tool_call>calc<arg_key>obj</arg_key><arg_value>{\"tag\":\"</arg_value>\"}</arg_value>"
+            "<arg_key>obj</arg_key><arg_value>{}</arg_value></tool_call>"));
+
+        // Transactional discard() restores duplicate-name state cleanly!
+        {
+            auto s = grammar->compile(pp);
+            REQUIRE(s != nullptr);
+            CHECK(accepts_sequence(*s, "<tool_call>calc<arg_key>x</arg_key><arg_value>a</arg_value>",
+                                   /*check_eos=*/false));
+            for (unsigned char c : std::string_view("<arg_key>n</arg_key><arg_value>1</arg_value>")) {
+                s->accept(static_cast<TokenId>(c));
+            }
+            s->discard();
+            CHECK(accepts_sequence(*s, "<arg_key>n</arg_key><arg_value>2</arg_value></tool_call>"));
+        }
+
+        // Explicit tool_constraints=auto opts out of grammar when auto+parallel.
+        req.tool_constraints = ToolStrictLevel::Auto;
+        CHECK_FALSE(grammar->compile(fe->prepare_prompt(req)));
+
+        // parallel=false rejects second adjacent call.
+        req.tool_constraints.reset();
+        req.tool_choice.parallel = false;
+        {
+            auto s = grammar->compile(fe->prepare_prompt(req));
+            REQUIRE(s != nullptr);
+            CHECK_FALSE(accepts_sequence(
+                *s, make_call("calc", "x", "a") + make_call("calc", "x", "b"), false));
+        }
+
+        // tool_choice="none" blocks <tool_call> and allows plain text or guided_choice.
+        req.tool_choice.parallel = true;
+        req.tool_choice.mode     = ToolChoiceMode::None;
+        {
+            const auto pp_none = fe->prepare_prompt(req);
+            auto s1            = grammar->compile(pp_none);
+            REQUIRE(s1 != nullptr);
+            CHECK(accepts_sequence(*s1, "Hello plain text"));
+            auto s2 = grammar->compile(pp_none);
+            CHECK_FALSE(accepts_sequence(*s2, "<tool_call>", false));
+        }
+        req.constraint = OutputConstraint::choice({"yes", "no"});
+        {
+            auto sc = grammar->compile(fe->prepare_prompt(req));
+            REQUIRE(sc != nullptr);
+            CHECK(accepts_sequence(*sc, "yes"));
+            auto sc2 = grammar->compile(fe->prepare_prompt(req));
+            CHECK_FALSE(accepts_sequence(*sc2, "maybe", false));
+        }
+
+        // Combined json_object + auto tools -> Union(json, tools); required -> tools only.
+        req.constraint       = OutputConstraint::json_object();
+        req.tool_choice.mode = ToolChoiceMode::Auto;
+        {
+            const auto pp_u = fe->prepare_prompt(req);
+            auto su1        = grammar->compile(pp_u);
+            CHECK(accepts_sequence(*su1, R"({"ok":true})"));
+            auto su2 = grammar->compile(pp_u);
+            CHECK(accepts_sequence(*su2, make_call("calc", "x", "a")));
+            auto su3 = grammar->compile(pp_u);
+            CHECK_FALSE(accepts_sequence(*su3, "plain text", false));
+        }
+        req.tool_choice.mode = ToolChoiceMode::Required;
+        {
+            const auto pp_r = fe->prepare_prompt(req);
+            auto sr1        = grammar->compile(pp_r);
+            CHECK_FALSE(accepts_sequence(*sr1, R"({"ok":true})", false));
+            auto sr2 = grammar->compile(pp_r);
+            CHECK(accepts_sequence(*sr2, make_call("calc", "x", "a")));
+        }
+    }
+
+    // 2. Strict mode (kGlmXML): required fields, verbatim string spacing, pattern/minLength,
+    //    allOf/$ref root normalization, embedded </arg_value>, and rejecting mixed string unions.
+    {
+        const auto req = parse_openai_chat_request(R"({
+            "model": "glm", "enable_thinking": false, "tool_choice": "required",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {
+                "name": "add", "strict": true,
+                "parameters": {
+                    "$defs": {
+                        "base": {
+                            "type": "object",
+                            "properties": {
+                                "a": {"type": "string", "const": " a "},
+                                "b": {"type": "integer"}
+                            },
+                            "required": ["a", "b"],
+                            "additionalProperties": false
+                        }
+                    },
+                    "allOf": [{"$ref": "#/$defs/base"}]
+                }
+            }}]
+        })");
+        const auto pp = fe->prepare_prompt(req);
+        auto s_ok     = grammar->compile(pp);
+        CHECK(accepts_sequence(*s_ok,
+                               "<tool_call>add<arg_key>a</arg_key><arg_value> a </arg_value>"
+                               "<arg_key>b</arg_key><arg_value>7</arg_value></tool_call>"));
+        auto s_bad_ws = grammar->compile(pp);
+        CHECK_FALSE(accepts_sequence(*s_bad_ws,
+                                     "<tool_call>add<arg_key>a</arg_key><arg_value>  a  </arg_value>",
+                                     false));
+        auto s_missing = grammar->compile(pp);
+        CHECK_FALSE(accepts_sequence(
+            *s_missing,
+            "<tool_call>add<arg_key>a</arg_key><arg_value> a </arg_value></tool_call>"));
+    }
+
+    // Reject strict mixed string+null union, invalid tool name, and </arg_key> in param name.
+    {
+        const auto bad_union = parse_openai_chat_request(R"({
+            "model": "glm", "enable_thinking": false,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {
+                "name": "f", "strict": true,
+                "parameters": {"type": "object", "properties": {"x": {"type": ["string", "null"]}},
+                               "additionalProperties": false}
+            }}]
+        })");
+        CHECK_THROWS_AS((void)fe->prepare_prompt(bad_union), RequestError);
+
+        const auto bad_fn = parse_openai_chat_request(R"({
+            "model": "glm", "enable_thinking": false,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {
+                "name": "bad name", "parameters": {"type": "object"}
+            }}]
+        })");
+        CHECK_THROWS_AS((void)fe->prepare_prompt(bad_fn), RequestError);
+
+        const auto bad_param = parse_openai_chat_request(R"({
+            "model": "glm", "enable_thinking": false,
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {
+                "name": "f", "strict": true,
+                "parameters": {"type": "object", "properties": {"a</arg_key>b": {"type": "string"}},
+                               "additionalProperties": false}
+            }}]
+        })");
+        CHECK_THROWS_AS((void)fe->prepare_prompt(bad_param), RequestError);
+    }
+
+    // 3. Thinking mode + thinking_budget forces tight </think> before GLM tool call.
+    {
+        auto req = parse_openai_chat_request(R"({
+            "model": "glm", "enable_thinking": true, "tool_choice": "required",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {
+                "name": "ping", "parameters": {"type": "object", "properties": {}}
+            }}]
+        })");
+        req.thinking_budget = 2;
+        const auto pp       = fe->prepare_prompt(req);
+        CHECK(pp.starts_in_reasoning);
+        CHECK(pp.reasoning_close == "</think>");
+        REQUIRE(pp.thinking_budget == 2U);
+        CHECK_FALSE(pp.reasoning_close_tokens.empty());
+
+        auto s = grammar->compile(pp);
+        REQUIRE(s != nullptr);
+        s->attach_thinking_budget(*pp.thinking_budget, pp.reasoning_close,
+                                  pp.reasoning_close_tokens);
+        CHECK(accepts_sequence(*s, "ab</think><tool_call>ping</tool_call>"));
+
+        auto s_no_close = grammar->compile(pp);
+        CHECK_FALSE(accepts_sequence(*s_no_close, "<tool_call>ping</tool_call>"));
+    }
+}
+
 } // namespace

@@ -17,6 +17,7 @@ inline constexpr std::int32_t kFusedCandidatesMaxTopK    = 32;
 // Sliced-K visits adjacent token tiles of a row group consecutively. Two
 // tiles can reuse the same weight stripe before eviction, even for a large head.
 inline constexpr int kSmallPanelTokens = 16;
+inline constexpr int kQ4SlicedTokens = 8;
 inline constexpr int kSlicedTokens = 64;
 inline constexpr int kMergeKeys = 4096;
 
@@ -24,7 +25,14 @@ inline constexpr int kMergeKeys = 4096;
     return common::div_up(groups * topk, kMergeKeys);
 }
 
-[[nodiscard]] inline int candidate_panel_rows(QType qtype, int k, int tokens) noexcept {
+[[nodiscard]] inline int candidate_panel_rows(QType qtype, int k, int tokens, int rows,
+                                               const CandidateSpec& spec) noexcept {
+    // Every row of a complete 16-row panel survives a K16 merge. Store
+    // the unsorted keys directly, leaving ranking to the hierarchical merge.
+    if (qtype == QType::Q4_G64_FP16 && tokens <= kQ4SlicedTokens && rows > 16 &&
+        rows % 16 == 0 && spec.kind == CandidateKind::TopK && spec.k == 16) {
+        return 16;
+    }
     if (qtype == QType::MXFP8) { return tokens <= kSmallPanelTokens ? 16 : 32; }
     if (qtype == QType::BF16 && k >= 1024) { return tokens <= kSmallPanelTokens ? 16 : 64; }
     return kFusedCandidatesBlockRows;
@@ -32,7 +40,10 @@ inline constexpr int kMergeKeys = 4096;
 
 [[nodiscard]] inline int candidate_token_limit(QType qtype, int k, int rows,
                                                 const CandidateSpec& spec) noexcept {
-    if (candidate_panel_rows(qtype, k, 1) == kFusedCandidatesBlockRows) { return 32; }
+    if (qtype == QType::Q4_G64_FP16 ||
+        candidate_panel_rows(qtype, k, 1, rows, spec) == kFusedCandidatesBlockRows) {
+        return 32;
+    }
     // Parallel BF16 selection makes two passes cheaper once the cost of
     // publishing and merging the sliced panels exceeds the logits traffic.
     // Small and remapped vocabularies keep the full-precision fused scores.
@@ -71,7 +82,7 @@ inline constexpr int kMergeKeys = 4096;
 [[nodiscard]] inline std::size_t fused_candidates_workspace_bytes(QType qtype, int k, std::int32_t rows,
                                                                   std::int32_t tokens,
                                                                   const CandidateSpec& spec) noexcept {
-    const std::int32_t groups = common::div_up(rows, candidate_panel_rows(qtype, k, tokens));
+    const std::int32_t groups = common::div_up(rows, candidate_panel_rows(qtype, k, tokens, rows, spec));
     if (groups <= 1) { return 0; }
     std::size_t per_group_elems = 1;
     if (spec.kind == CandidateKind::Top1WithLse) {

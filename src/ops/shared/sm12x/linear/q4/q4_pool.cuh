@@ -31,6 +31,7 @@ enum Q4KernelId : std::uint32_t {
     kQ4Simt_R4_T1_W2 = 7011,
     kQ4Simt_R4_T2_W2 = 7012,
     kQ4Simt_R4_T4_W2 = 7013,
+    kQ4Simt_R4_T3_W2 = 7014,
     // Sliced-K MMA (T=2..64)
     kQ4Sliced_16x8_W4   = 7021,
     kQ4Sliced_16x8_W8   = 7022,

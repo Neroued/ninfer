@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <vector>
 
@@ -378,6 +379,9 @@ TEST_CASE("Fused single-pass linear_candidates: Q4/FP8_ROW/BF16/MXFP8, Top1/Top1
         cases.push_back({QType::MXFP8, 75, 384, t, t % 2 == 0});
     }
     cases.push_back({QType::BF16, 128, 4096, 1, true});
+    cases.push_back({QType::Q4_G64_FP16, 144, 512, 3, true});
+    cases.push_back({QType::Q4_G64_FP16, 4112, 256, 8, true});
+    cases.push_back({QType::Q4_G64_FP16, 144, 512, 9, false});
     for (std::size_t ci = 0; ci < cases.size(); ++ci) {
         const auto& c = cases[ci];
         CAPTURE(ci);
@@ -470,13 +474,14 @@ TEST_CASE("Fused single-pass linear_candidates: Q4/FP8_ROW/BF16/MXFP8, Top1/Top1
             const std::size_t ws_b = std::max<std::size_t>(
                 256, linear_candidates_workspace_capacity_bytes(
                          c.qtype, wb.weight.layout, c.n, c.k, spec, ActivationPolicy::AllowA8, 1,
-                         c.t, c.with_bias));
+                         std::max(32, c.t), c.with_bias));
             CanaryDeviceBuffer ws_buf(dev.device_id(), ws_b);
             WorkspaceArena ws(ws_buf.span());
             CanaryDeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(topk) * c.t * 8);
             Tensor out_t(d_out.span(), DType::I64, {topk, c.t});
 
-            if ((ci == 2 || (c.qtype == QType::MXFP8 && c.t == 17)) && topk == 16) {
+            if ((ci == 2 || (c.qtype == QType::MXFP8 && c.t == 17) ||
+                 (c.qtype == QType::Q4_G64_FP16 && c.t == 8)) && topk == 16) {
                 cudaGraph_t graph      = nullptr;
                 cudaGraphExec_t gexec  = nullptr;
                 CUDA_CHECK(cudaStreamBeginCapture(cuda_stream_of(exec), cudaStreamCaptureModeRelaxed));

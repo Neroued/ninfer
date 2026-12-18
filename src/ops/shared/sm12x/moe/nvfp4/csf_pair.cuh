@@ -190,11 +190,13 @@ __device__ void restore(unsigned* scales, const Csf32ScaleView& src, int row0, i
     __syncthreads();
 }
 
-template <bool Gate>
+template <bool Gate, int Hidden, int Intermediate>
 __global__ __launch_bounds__(256, 3) void contract(
     const std::uint8_t* input, const std::uint8_t* input_scales, ExpertMatrixDeviceView bank,
     ExpertActivationCalibration cal, GroupedRoutingBuffers groups, std::uint8_t* product,
     std::uint8_t* product_scales, float* sum, ClampedSwiGluAct act, int hidden, int intermediate) {
+    if constexpr (Hidden) hidden = Hidden;
+    if constexpr (Intermediate) intermediate = Intermediate;
     constexpr int Columns = 2, features = Gate ? 32 : 64, warps = 8;
     const int k           = Gate ? hidden : intermediate;
     const int scale_count = k / 16;

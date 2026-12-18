@@ -3580,6 +3580,38 @@ TEST_CASE("Two-process vision runs coupled DP and PP with speculative history on
             CHECK(core.stats().preemptions > 0);
             CHECK(hub->stats(1).registrations == after.registrations + pressure.size());
             CHECK(hub->stats(1).payload_bytes == after.payload_bytes);
+
+            // Reordered multi-image request ([1, 0] tool-image permutation) must succeed on cold DP1.
+            constexpr auto kPngRed =
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGO4"
+                "IycHAALyARlzRAvLAAAAAElFTkSuQmCC";
+            frontend::PreparedPrompt reordered_prompt;
+            reordered_prompt.rendered_prompt    = "<|image_pad|>aa<|image_pad|>" + std::string(40, 'a');
+            reordered_prompt.media_refs         = {{"image", kPng}, {"image", kPngRed}};
+            reordered_prompt.media_placeholders = {
+                {0U, 13U, 1U, false},
+                {15U, 28U, 0U, false},
+            };
+            RequestSpec reordered_spec;
+            runtime::build_multimodal_hook(instance)({}, reordered_prompt, reordered_spec);
+            REQUIRE(reordered_spec.multimodal_slices.size() == 2U);
+            REQUIRE(reordered_spec.vision_registration);
+            REQUIRE(reordered_spec.vision_registration->items.size() == 2U);
+            CHECK(reordered_spec.multimodal_slices[0].media_handle ==
+                  reordered_spec.vision_registration->items[1].media_handle);
+            CHECK(reordered_spec.multimodal_slices[1].media_handle ==
+                  reordered_spec.vision_registration->items[0].media_handle);
+            reordered_spec.prompt_tokens             = std::move(reordered_prompt.token_ids);
+            reordered_spec.mm_tags                   = std::move(reordered_prompt.mm_tags);
+            reordered_spec.namespace_id              = 99U;
+            reordered_spec.max_output_tokens         = 8;
+            reordered_spec.sampling.ignore_eos       = true;
+            reordered_spec.sampling.temperature      = 0;
+            reordered_spec.sampling.return_logprobs  = true;
+            reordered_spec.target_replica_id         = 1;
+            const auto regs_before                   = hub->stats(1).registrations;
+            CHECK(finish(core.submit(std::move(reordered_spec))) == 0);
+            CHECK(hub->stats(1).registrations == regs_before + 1U);
         }
         core.cancel_media_jobs();
     }

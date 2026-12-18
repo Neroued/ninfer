@@ -414,42 +414,88 @@ VisionPreprocessor::make_entry(std::shared_ptr<const media::CompressedMedia> sna
 }
 
 std::shared_ptr<void> VisionPreprocessor::register_remote(const model::VisionRegistration& reg) {
-    std::vector<VisionHostEntry> entries;
-    std::vector<PreparedVisionItem> grids;
-    std::vector<MediaTokenRun> runs;
+    if (reg.mrope_handle == 0U) {
+        throw std::invalid_argument("Invalid remote M-RoPE handle");
+    }
+    const std::size_t item_count = reg.items.size();
+    std::vector<std::shared_ptr<InspectedMediaMeta>> metas;
+    metas.reserve(item_count);
+    std::vector<std::size_t> expected_temporal(item_count, 0U);
+    std::vector<std::size_t> seen_temporal(item_count, 0U);
     std::vector<std::uint64_t> ids;
-    std::size_t cursor = 0;
-    for (const auto& d : reg.items) {
+    ids.reserve(item_count + 1U);
+    std::unordered_map<std::uint64_t, std::size_t> handle_to_idx;
+    handle_to_idx.reserve(item_count);
+
+    // Pass 1: validate item descriptors and index by media_handle (independent of prompt order).
+    for (std::size_t idx = 0; idx < item_count; ++idx) {
+        const auto& d = reg.items[idx];
         if (!d.snapshot || d.snapshot->content_hash != d.content_hash ||
-            d.options_hash != options_hash_)
+            d.options_hash != options_hash_) {
             throw std::invalid_argument(
                 "Inconsistent remote media snapshot or preprocessing options");
+        }
+        if (d.media_handle == 0U || d.media_handle == reg.mrope_handle ||
+            !handle_to_idx.emplace(d.media_handle, idx).second) {
+            throw std::invalid_argument("Invalid or duplicate remote media handle");
+        }
         auto meta  = std::make_shared<InspectedMediaMeta>();
         auto& item = meta->layout;
         if (d.video) {
             meta->video     = d.video->info;
             item.modality   = MediaModality::Video;
             item.timestamps = d.video->timestamps;
+            if (item.timestamps.empty()) {
+                throw std::invalid_argument("Remote video media missing timestamps");
+            }
+            expected_temporal[idx] = item.timestamps.size();
+        } else {
+            expected_temporal[idx] = 1U;
         }
-        const auto count = d.video ? item.timestamps.size() : 1U;
-        for (std::size_t t = 0; t < count; ++t) {
-            const auto& slice = reg.slices.at(cursor++);
-            if (slice.media_handle != d.media_handle || slice.temporal_index != t ||
-                (t && (slice.grid_h != std::uint32_t(item.grid.height) ||
-                       slice.grid_w != std::uint32_t(item.grid.width))))
-                throw std::invalid_argument("Inconsistent remote media slices");
-            item.grid = {int(count), int(slice.grid_h), int(slice.grid_w)};
-            item.feature_count += slice.token_count;
-            runs.push_back({slice.token_position, slice.token_count,
-                            static_cast<std::uint32_t>(grids.size()), slice.temporal_index});
+        metas.push_back(std::move(meta));
+        ids.push_back(d.media_handle);
+    }
+
+    // Pass 2: join slices by media_handle while preserving rendered prompt order for M-RoPE runs.
+    std::vector<MediaTokenRun> runs;
+    runs.reserve(reg.slices.size());
+    for (const auto& slice : reg.slices) {
+        const auto it = handle_to_idx.find(slice.media_handle);
+        if (it == handle_to_idx.end()) {
+            throw std::invalid_argument("Unbound remote media slices");
         }
+        const std::size_t idx = it->second;
+        auto& item            = metas[idx]->layout;
+        const auto seen       = seen_temporal[idx];
+        if (slice.temporal_index != seen || seen >= expected_temporal[idx] ||
+            (seen > 0U && (slice.grid_h != static_cast<std::uint32_t>(item.grid.height) ||
+                           slice.grid_w != static_cast<std::uint32_t>(item.grid.width)))) {
+            throw std::invalid_argument("Inconsistent remote media slices");
+        }
+        item.grid = {static_cast<int>(expected_temporal[idx]), static_cast<int>(slice.grid_h),
+                     static_cast<int>(slice.grid_w)};
+        item.feature_count += slice.token_count;
+        ++seen_temporal[idx];
+        runs.push_back({slice.token_position, slice.token_count,
+                        static_cast<std::uint32_t>(idx), slice.temporal_index});
+    }
+
+    // Pass 3: finalize layouts after all slices are attached, then compute M-RoPE and insert.
+    std::vector<VisionHostEntry> entries;
+    entries.reserve(item_count + 1U);
+    std::vector<PreparedVisionItem> grids;
+    grids.reserve(item_count);
+    for (std::size_t idx = 0; idx < item_count; ++idx) {
+        if (seen_temporal[idx] != expected_temporal[idx]) {
+            throw std::invalid_argument("Inconsistent remote media slices");
+        }
+        auto& item              = metas[idx]->layout;
         item.patch_count        = item.grid.total_patches();
         item.features_per_patch = config_.patch_width();
         grids.push_back(item);
-        ids.push_back(d.media_handle);
-        entries.push_back(make_entry(d.snapshot, std::move(meta)));
+        entries.push_back(make_entry(reg.items[idx].snapshot, std::move(metas[idx])));
     }
-    if (cursor != reg.slices.size()) throw std::invalid_argument("Unbound remote media slices");
+
     auto& coords           = entries.emplace_back();
     coords.seq_len         = reg.seq_len;
     coords.mrope_positions = compute_mrope_positions(reg.seq_len, grids, runs, config_).positions;

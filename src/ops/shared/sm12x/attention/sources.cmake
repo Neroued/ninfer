@@ -26,4 +26,6 @@ set(NINFER_SM12X_ATTENTION_NON_RDC_SOURCES
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/qsa/prepare.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/qsa/tail_extract.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/qsa/sparse_gqa.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/kpool_mla/prepare.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/attention/kpool_mla/sparse.cu"
 )

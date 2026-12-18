@@ -1,5 +1,6 @@
 #include "ninfer/ops/attention/indexer.h"
 #include "ninfer/ops/attention/kpool_mla.h"
+#include "shared/sm12x/attention/kpool_mla/launch.h"
 #include "ninfer/ops/attention/qsa.h"
 #include "common/attention/indexer_operands.h"
 #include "common/attention/qsa_operands.h"
@@ -905,60 +906,43 @@ void qsa_sparse_gqa(const Tensor& query, const Tensor& output_gate,
 }
 
 // ============================================================================
-// KPool Sparse MLA (contract-locked stubs; implemented in Wave 1B)
+// KPool sparse MLA
 // ============================================================================
-void kpool_mla_prepare(const KpoolMlaPrepareInput&, const KpoolMlaPrepareParams&, const Tensor&,
-                       const Tensor&, const Tensor&, const KpoolTailStateView&,
-                       const KpoolTailStateView&, const PagedKvTrackView&, const PagedKvTrackView&,
-                       std::uint32_t, KpoolRawRecordWriteView, KpoolMlaPrepareOutput&,
-                       const ExecutionView&) {
-    throw std::runtime_error("kpool_mla_prepare: not yet implemented");
+std::size_t kpool_sparse_mla_workspace_capacity_bytes(KpoolMlaGeometry g,
+                                                      const KpoolMlaKvFormat& fmt, QType key,
+                                                      QType value, int b, int lo, int hi, int sms) {
+    return common::kpool::capacity(g, fmt, key, value, b, lo, hi,
+                                   sms ? sms : target_hw::kChipProfile.sm_count);
 }
 
-void kpool_mla_prepare(const KpoolMlaPrepareInput&, const KpoolMlaPrepareParams&,
-                       const RaggedBatchView&, const KpoolTailStateView&, const KpoolTailStateView&,
-                       const PagedKvTrackView&, const PagedKvTrackView&, std::uint32_t,
-                       KpoolRawRecordWriteView, KpoolMlaPrepareOutput&, const ExecutionView&) {
-    throw std::runtime_error("kpool_mla_prepare (ragged): not yet implemented");
+std::size_t kpool_sparse_mla_ragged_workspace_capacity_bytes(KpoolMlaGeometry g,
+                                                             const KpoolMlaKvFormat& fmt, QType key,
+                                                             QType value, int lo, int hi,
+                                                             int min_segments, int max_segments,
+                                                             int sms) {
+    if (min_segments < 1 || max_segments < min_segments)
+        throw std::invalid_argument("KPool MLA: invalid segment range");
+    return kpool_sparse_mla_workspace_capacity_bytes(g, fmt, key, value, 1, lo, hi, sms);
 }
 
-void kpool_tail_extract(const KpoolTailStateView&, const KpoolRawRecordReadView&, const Tensor&,
-                        const KpoolTailStateView&, const Tensor&, const ExecutionView&) {
-    throw std::runtime_error("kpool_tail_extract: not yet implemented");
+void kpool_sparse_mla(const Tensor& q, const KpoolMlaFactors& f, const PagedKvTrackView& latent,
+                      unsigned layer, const Tensor& p, const Tensor& valid, const Tensor& table,
+                      const SparseBlockSelection& sel, const Tensor& rows, KpoolMlaGeometry g,
+                      WorkspaceArena& ws, Tensor& out, const ExecutionView& exec,
+                      KpoolSparseMlaOptions opts) {
+    sm12x_attn::kpool::sparse(common::kpool::batch(p, valid, table, nullptr), q, f, latent, layer,
+                              sel, rows, g, ws, out, exec, opts,
+                              exec.multiprocessor_count() > 0 ? exec.multiprocessor_count()
+                                                              : target_hw::kChipProfile.sm_count);
 }
 
-void kpool_tail_extract(const KpoolTailStateView&, const Tensor&, const Tensor&,
-                        const RaggedBatchView&, const KpoolTailStateView&, const ExecutionView&) {
-    throw std::runtime_error("kpool_tail_extract (ragged): not yet implemented");
+void kpool_sparse_mla(const Tensor& q, const KpoolMlaFactors& f, const PagedKvTrackView& latent,
+                      unsigned layer, const RaggedBatchView& b, const SparseBlockSelection& sel,
+                      const Tensor& rows, KpoolMlaGeometry g, WorkspaceArena& ws, Tensor& out,
+                      const ExecutionView& exec, KpoolSparseMlaOptions opts) {
+    sm12x_attn::kpool::sparse(common::kpool::batch(b.positions, {}, b.table_rows, &b), q, f, latent,
+                              layer, sel, rows, g, ws, out, exec, opts,
+                              exec.multiprocessor_count() > 0 ? exec.multiprocessor_count()
+                                                              : target_hw::kChipProfile.sm_count);
 }
-
-std::size_t kpool_sparse_mla_workspace_capacity_bytes(KpoolMlaGeometry, const KpoolMlaKvFormat&,
-                                                      QType, QType, std::int32_t, std::int32_t,
-                                                      std::int32_t, std::int32_t) {
-    throw std::runtime_error("kpool_sparse_mla_workspace_capacity_bytes: not yet implemented");
-}
-
-std::size_t kpool_sparse_mla_ragged_workspace_capacity_bytes(KpoolMlaGeometry,
-                                                             const KpoolMlaKvFormat&, QType, QType,
-                                                             std::int32_t, std::int32_t,
-                                                             std::int32_t, std::int32_t,
-                                                             std::int32_t) {
-    throw std::runtime_error(
-        "kpool_sparse_mla_ragged_workspace_capacity_bytes: not yet implemented");
-}
-
-void kpool_sparse_mla(const Tensor&, const KpoolMlaFactors&, const PagedKvTrackView&, std::uint32_t,
-                      const Tensor&, const Tensor&, const Tensor&, const SparseBlockSelection&,
-                      const Tensor&, KpoolMlaGeometry, WorkspaceArena&, Tensor&,
-                      const ExecutionView&, KpoolSparseMlaOptions) {
-    throw std::runtime_error("kpool_sparse_mla: not yet implemented");
-}
-
-void kpool_sparse_mla(const Tensor&, const KpoolMlaFactors&, const PagedKvTrackView&, std::uint32_t,
-                      const RaggedBatchView&, const SparseBlockSelection&, const Tensor&,
-                      KpoolMlaGeometry, WorkspaceArena&, Tensor&, const ExecutionView&,
-                      KpoolSparseMlaOptions) {
-    throw std::runtime_error("kpool_sparse_mla (ragged): not yet implemented");
-}
-
 } // namespace ninfer::ops

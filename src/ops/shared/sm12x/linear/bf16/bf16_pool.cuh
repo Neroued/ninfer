@@ -41,6 +41,7 @@ enum Bf16KernelId : std::uint32_t {
     kBf16Sliced_32x32_KW4   = 1026,
     kBf16Sliced_64x32_KW8   = 1027,
     kBf16Sliced_16x16_KW4   = 1028,
+    kBf16Sliced_32x64_KW8   = 1029,
     // CpAsync MMA (universal alignment=1 fallback + deep-K Spark/5090 winners)
     kBf16CpAsync_32x16_K64  = 1031,
     kBf16CpAsync_32x32_K128 = 1032,
@@ -195,6 +196,14 @@ inline constexpr GemmKernelSpec kSpecSliced_32x32_KW4{
     .archetype = sm12x::KernelArchetype::SlicedKMma,
     .tile = {.m = 32, .n = 32, .k = 64}, .warp = {.m = 32, .n = 32, .k_warps = 4},
     .pipe = {.stages = 2, .min_blocks = 1},
+};
+// Eight warps each consume 32 reduction elements. Two complete
+// 32-by-64 staging groups fit in 96 KiB without a partial output buffer.
+inline constexpr GemmKernelSpec kSpecSliced_32x64_KW8{
+    .archetype = sm12x::KernelArchetype::SlicedKMma,
+    .tile = {.m = 32, .n = 64, .k = 32}, .warp = {.m = 32, .n = 64, .k_warps = 8},
+    .pipe = {.stages = 2, .min_blocks = 1},
+    .static_k = 4096,
 };
 inline constexpr GemmKernelSpec kSpecSliced_64x32_KW8{
     .archetype = sm12x::KernelArchetype::SlicedKMma,

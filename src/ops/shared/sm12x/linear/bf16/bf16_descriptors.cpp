@@ -32,6 +32,8 @@ inline constexpr auto kDefaultBf16Descriptors = std::to_array<sm12x::KernelDescr
     make_kernel_descriptor(kBf16Sliced_32x8_KW4,   "bf16_sliced_32x8_kw4",   kSpecSliced_32x8_KW4,  40960, 1, 8, 1, kMaxT, 0.93, 0.58, 0.7),
     make_kernel_descriptor(kBf16Sliced_32x16_KW4,  "bf16_sliced_32x16_kw4",  kSpecSliced_32x16_KW4, 49152, 1, 8, 1, kMaxT, 0.93, 0.65, 0.8),
     make_kernel_descriptor(kBf16Sliced_64x32_KW8,  "bf16_sliced_64x32_kw8",  kSpecSliced_64x32_KW8, 98304, 1, 8, 1, kMaxT, 0.92, 0.74, 1.0),
+    fixed_reduction(kBf16Sliced_32x64_KW8, "bf16_sliced_32x64_kw8", kSpecSliced_32x64_KW8,
+                    98304, 3 * kSpecSliced_32x64_KW8.tile.n, kSpecSliced_32x64_KW8.tile.n),
     // CpAsync MMA (universal alignment=1 fallback + deep-K)
     make_kernel_descriptor(kBf16CpAsync_32x16_K64,  "bf16_cpasync_32x16_k64",  kSpecCpAsync_32x16_K64,  18432, 1, 1,   1, kMaxT, 0.82, 0.60, 1.0),
     make_kernel_descriptor(kBf16CpAsync_32x32_K128, "bf16_cpasync_32x32_k128", kSpecCpAsync_32x32_K128, 49152, 1, 1,   1, kMaxT, 0.88, 0.70, 1.0),

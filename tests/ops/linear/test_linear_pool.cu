@@ -308,6 +308,56 @@ TEST_CASE("Quantized linear pool candidates match the FP64 reference") {
     CHECK(covered >= 16);
 }
 
+TEST_CASE("Linear token strips preserve full and partial outputs against FP64") {
+    DeviceContext dev(0);
+    constexpr auto policy = ActivationPolicy::A16Only;
+    // Force every legal reduction on a small weight bank, including partial
+    // token strips. Then exercise production dispatch at realistic grid sizes.
+    for (auto q : {QType::BF16, QType::NVFP4_MUL}) {
+        REQUIRE(verify_pool(dev, q, 128, 4096, 65, policy, 2.0e-2, 0.0));
+    }
+    struct Shape {
+        QType q;
+        int n, k, t;
+    };
+    constexpr Shape cases[] = {
+        {QType::BF16, 3072, 4096, 128},
+        {QType::BF16, 4096, 2048, 512},
+        {QType::NVFP4_MUL, 4096, 4096, 128},
+        {QType::Q8_G32_FP16, 2560, 6144, 16},
+    };
+    const auto exec = dev.compute_view();
+    for (const auto& [q, n, k, t] : cases) {
+        CAPTURE(n);
+        CAPTURE(k);
+        CAPTURE(t);
+        auto wb = make_test_weight(dev, q, n, k, 0x3251ULL ^ t);
+        prepare_test_weight(wb, exec);
+        const auto hx = make_host_bf16(static_cast<std::size_t>(k) * t, 0x1883ULL);
+        DeviceBuffer dx(dev.device_id(), hx.size() * sizeof(hx[0]));
+        dx.copy_from_host(hx.data(), dx.size());
+        const Tensor x(dx.span(), DType::BF16, {k, t});
+        CanaryDeviceBuffer dy(dev.device_id(), static_cast<std::size_t>(n) * t * 2);
+        Tensor y(dy.span(), DType::BF16, {n, t});
+        const auto size = linear_workspace_capacity_bytes(q, wb.weight.layout, n, k, policy, t, t);
+        CanaryDeviceBuffer scratch(dev.device_id(), std::max<std::size_t>(size, 256));
+        WorkspaceArena ws(scratch.span());
+        linear(x, wb.weight, y, policy, ws, exec);
+        dev.synchronize();
+        REQUIRE(dy.verify_guards());
+        REQUIRE(scratch.verify_guards());
+        const int rows[] = {0, 15, 16, 31, 32, 63, 64, 127, 128, n / 2, n - 1};
+        std::vector<double> ref;
+        reference_linear_f64(wb.host_view, hx.data(), t, nullptr, nullptr, rows, ref);
+        std::vector<std::uint16_t> got(static_cast<std::size_t>(n) * t), sampled;
+        CUDA_CHECK(cudaMemcpy(got.data(), y.data, got.size() * 2, cudaMemcpyDeviceToHost));
+        for (int token = 0; token < t; ++token) {
+            for (int r : rows) { sampled.push_back(got[token * n + r]); }
+        }
+        CHECK(compare_bf16_vs_f64(sampled, ref).rel_l2 < 2.0e-2);
+    }
+}
+
 TEST_CASE("Q8 uniform Split-K handles odd prefetch tile counts") {
     if (!common::target_capabilities().supports_linear_qtype(QType::Q8_G32_FP16)) { return; }
     DeviceContext dev(0);

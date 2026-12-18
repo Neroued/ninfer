@@ -634,6 +634,12 @@ std::size_t sm12x_linear_swiglu_workspace_bytes(const TargetLinearConfig& cfg, Q
         for (std::int32_t t : probes) { consider(t); }
     }
 
+    // A measured split may win between the workspace probes. The BF16
+    // projection bound covers the fused uniform and tail-wave partials.
+    if (qtype == QType::BF16 && max_tokens - min_tokens > 1024 && cfg.hw.rank_cold) {
+        peak = std::max(peak, sm12x_linear_workspace_bytes(
+            cfg, qtype, layout, gate_up_rows, k, policy, min_tokens, max_tokens, has_bias, false));
+    }
     if (needs_2pass_any) {
         const std::size_t lin_ws = sm12x_linear_workspace_bytes(
             cfg, qtype, layout, gate_up_rows, k, policy, min_tokens, max_tokens, has_bias, false);
@@ -862,7 +868,9 @@ sm12x_inspect_linear_pool(const TargetLinearConfig& cfg, QType qtype, QuantLayou
     out.reserve(pool.size());
     for (std::size_t i = 0; i < pool.size(); ++i) {
         const auto& d = pool[i];
-        const auto ev = sm12x::evaluate_kernel_cost(cfg.hw, d, prob);
+        const auto ev = heur.found && heur.kernel_id == d.id
+                            ? CostEvalResult{true, heur.est_us, heur.split_k, heur.raster}
+                            : sm12x::evaluate_kernel_cost(cfg.hw, d, prob);
         if (!ev.eligible) { continue; }
         common::tuning::PoolCandidateInfo info{};
         info.kernel_id             = d.id;

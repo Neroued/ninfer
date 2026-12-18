@@ -49,6 +49,18 @@ enum class KernelArchetype : std::uint8_t {
     return "unknown";
 }
 
+struct ProblemDesc;
+
+// A calibrated ranking is a preference among legal schedules. Geometry,
+// workspace and activation requirements still belong to the descriptors.
+struct SchedulePreference {
+    std::uint32_t kernel_id = 0;
+    SplitKMode mode = SplitKMode::None;
+    int split_limit = 1; // Uniform partitions or tail CTA budget
+};
+
+using ScheduleRanker = SchedulePreference (*)(const ProblemDesc&) noexcept;
+
 struct TargetHardwareProfile {
     int sm_count                  = 1;
     std::size_t l2_bytes          = 16ULL << 20;
@@ -63,11 +75,12 @@ struct TargetHardwareProfile {
     double launch_overhead_us     = 3.0;
     double quant_bw_efficiency    = 0.75;
     double reduce_bw_efficiency   = 0.80;
+    ScheduleRanker rank_cold      = nullptr;
 };
 
 [[nodiscard]] constexpr TargetHardwareProfile
 make_linear_hardware_profile(const ChipHardwareProfile& chip, double quant_bw_efficiency,
-                             double reduce_bw_efficiency) noexcept {
+                             double reduce_bw_efficiency, ScheduleRanker rank_cold = nullptr) noexcept {
     return TargetHardwareProfile{
         .sm_count             = chip.sm_count,
         .l2_bytes             = chip.l2_bytes,
@@ -82,6 +95,7 @@ make_linear_hardware_profile(const ChipHardwareProfile& chip, double quant_bw_ef
         .launch_overhead_us   = chip.launch_overhead_us,
         .quant_bw_efficiency  = quant_bw_efficiency,
         .reduce_bw_efficiency = reduce_bw_efficiency,
+        .rank_cold            = rank_cold,
     };
 }
 
@@ -264,9 +278,11 @@ struct CostEvalResult {
                                                        std::int32_t wave_slots,
                                                        std::int32_t k_tiles,
                                                        std::int32_t max_parts = 24,
-                                                       std::int32_t max_split_ctas = 0) noexcept {
+                                                       std::int32_t max_split_ctas = 0,
+                                                       bool measured_tail = false) noexcept {
     SplitKPlan plan{};
-    if (wave_slots <= 1 || base_tiles <= wave_slots || base_tiles > 3 * wave_slots || k_tiles < 12) {
+    if (wave_slots <= 1 || base_tiles <= wave_slots || k_tiles < 4 ||
+        (!measured_tail && (base_tiles > 3 * wave_slots || k_tiles < 12))) {
         return plan;
     }
     const std::int32_t tail = base_tiles % wave_slots;
@@ -564,7 +580,8 @@ compute_roofline_latency(const TargetHardwareProfile& hw, const KernelDescriptor
 
 [[nodiscard]] inline CostEvalResult evaluate_kernel_cost(const TargetHardwareProfile& hw,
                                                          const KernelDescriptor& d,
-                                                         const ProblemDesc& p) noexcept {
+                                                         const ProblemDesc& p,
+                                                         SchedulePreference preference = {}) noexcept {
     CostEvalResult best{};
     if (p.m <= 0 || p.n <= 0 || p.k <= 0) { return best; }
     if (!policy_allows_path(p.policy, d.act_path)) { return best; }
@@ -613,6 +630,7 @@ compute_roofline_latency(const TargetHardwareProfile& hw, const KernelDescriptor
     const double peak_tf      = peak_tflops_for_path(hw, p.qtype, d.act_path);
     const double base_comp_us = flops / (peak_tf * std::max(0.002, d.mma_efficiency) * 1e6);
 
+    const bool preferred = preference.kernel_id == d.id;
     auto score_variant = [&](const SplitKPlan& sk) {
         const auto sko = detail::compute_splitk_overhead(
             hw, d, p, sk, base_tiles, wave_slots, k_tiles, w_bytes, x_bytes, y_bytes);
@@ -650,6 +668,8 @@ compute_roofline_latency(const TargetHardwareProfile& hw, const KernelDescriptor
         score_variant(SplitKPlan{});
     }
 
+    if (preferred && preference.mode == SplitKMode::None) { return best; }
+
     const bool can_uniform = p.has_workspace && p.allow_split_k &&
                              (d.split_k_cap == SplitKCapability::Uniform ||
                               d.split_k_cap == SplitKCapability::Both);
@@ -667,6 +687,11 @@ compute_roofline_latency(const TargetHardwareProfile& hw, const KernelDescriptor
             SplitKPlan sk{};
             sk.mode   = SplitKMode::Uniform;
             sk.splits = sp;
+            if (preferred && preference.mode == sk.mode && preference.split_limit == sp) {
+                best = {};
+                score_variant(sk);
+                return best;
+            }
             score_variant(sk);
         }
     }
@@ -675,30 +700,49 @@ compute_roofline_latency(const TargetHardwareProfile& hw, const KernelDescriptor
                           (d.split_k_cap == SplitKCapability::TailWave ||
                            d.split_k_cap == SplitKCapability::Both);
     if (can_tail && base_tiles > wave_slots) {
-        const SplitKPlan tw =
-            compute_tail_wave_plan(base_tiles, wave_slots, k_tiles, 8, hw.sm_count);
-        if (tw.mode == SplitKMode::TailWave) { score_variant(tw); }
+        const bool measured = preferred && preference.mode == SplitKMode::TailWave;
+        const SplitKPlan tw = compute_tail_wave_plan(
+            base_tiles, wave_slots, k_tiles, 8, measured ? preference.split_limit : hw.sm_count, measured);
+        if (tw.mode == SplitKMode::TailWave) {
+            if (measured) { best = {}; }
+            score_variant(tw);
+        }
     }
 
+    return best;
+}
+
+template <class Eligible>
+[[nodiscard]] inline RouteDecision
+select_best_generic_kernel(const TargetHardwareProfile& hw, std::span<const KernelDescriptor> pool,
+                           const ProblemDesc& prob, Eligible&& eligible) noexcept {
+    const auto preferred =
+        hw.rank_cold && !prob.prequantized ? hw.rank_cold(prob) : SchedulePreference{};
+    auto decide = [&](std::size_t i, const CostEvalResult& cost) {
+        return RouteDecision{true, i, pool[i].id, cost.est_us, cost.split_k, cost.raster};
+    };
+    if (preferred.kernel_id) {
+        for (std::size_t i = 0; i < pool.size(); ++i) {
+            if (pool[i].id != preferred.kernel_id || !eligible(pool[i])) { continue; }
+            const auto res = evaluate_kernel_cost(hw, pool[i], prob, preferred);
+            if (res.eligible) { return decide(i, res); }
+            break;
+        }
+    }
+
+    RouteDecision best{};
+    for (std::size_t i = 0; i < pool.size(); ++i) {
+        if (!eligible(pool[i])) { continue; }
+        const auto res = evaluate_kernel_cost(hw, pool[i], prob);
+        if (res.eligible && (!best.found || res.est_us < best.est_us)) { best = decide(i, res); }
+    }
     return best;
 }
 
 [[nodiscard]] inline RouteDecision
 select_best_generic_kernel(const TargetHardwareProfile& hw, std::span<const KernelDescriptor> pool,
                            const ProblemDesc& prob) noexcept {
-    RouteDecision best{};
-    for (std::size_t i = 0; i < pool.size(); ++i) {
-        const CostEvalResult res = evaluate_kernel_cost(hw, pool[i], prob);
-        if (res.eligible && (!best.found || res.est_us < best.est_us)) {
-            best.found        = true;
-            best.kernel_index = i;
-            best.kernel_id    = pool[i].id;
-            best.est_us       = res.est_us;
-            best.split_k      = res.split_k;
-            best.raster       = res.raster;
-        }
-    }
-    return best;
+    return select_best_generic_kernel(hw, pool, prob, [](const KernelDescriptor&) { return true; });
 }
 
 } // namespace ninfer::ops::sm12x

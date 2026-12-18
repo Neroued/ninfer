@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -291,6 +292,17 @@ TEST_CASE("FP8 (Block128 BF16/FP32, Block64 BF16, Row BF16) and MXFP8 MoE") {
     run_fp8_case(ctx, 256, 128, 2, 2, 2, QType::FP8_E4M3FN_BLOCK128X128_BF16,
                  QuantLayout::BlockScaleM128K128, {MoeActivationKind::ClampedSwiGlu, 10.0F},
                  ExpertSubsetKind::All, MoeEpilogue::Write, DType::BF16, false, false, true, 104);
+    // Paired and unpaired ranks, selected independently for each token.
+    for (const auto& [experts, k, subset, dtype] :
+         {std::tuple{8, 8, ExpertSubsetKind::All, DType::BF16},
+          {19, 16, ExpertSubsetKind::BucketMask32, DType::FP32},
+          {17, 5, ExpertSubsetKind::MaskZeros, DType::BF16}}) {
+        CAPTURE(experts);
+        CAPTURE(k);
+        run_fp8_case(ctx, 256, 128, experts, k, 2, QType::FP8_E4M3FN_BLOCK128X128_BF16,
+                     QuantLayout::BlockScaleM128K128, {MoeActivationKind::ClampedSwiGlu, 10.F},
+                     subset, MoeEpilogue::AddResidual, dtype, true, true, true, 106 + k);
+    }
     run_fp8_case(ctx, 256, 128, 8, 2, 24, QType::FP8_E4M3FN_BLOCK128X128_BF16,
                  QuantLayout::BlockScaleM128K128, {MoeActivationKind::ClampedSwiGlu, 7.0F},
                  ExpertSubsetKind::MaskOnes, MoeEpilogue::AddResidual, DType::BF16, true, false,

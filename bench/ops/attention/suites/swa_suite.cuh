@@ -138,10 +138,7 @@ inline void run_swa_suite(const DeviceContext& dev, const bench::HardwareRooflin
                 cyclic_sliding_window_attention(dq, dtk, dtv, anchor, dval.tensor, g, win,
                                                 mode, ring, ws, dout, exec, {});
             };
-            const auto ts = cfg.profile == "glm5next" && cfg.body_timing
-                                ? bench::measure_op_body(dev, use_graph, cfg.cold_cache, cfg.warmup,
-                                                         cfg.repeat, flush_bytes, flush_buf, launch, 16)
-                                : time_attn_op(dev, cfg, use_graph, flush_bytes, flush_buf, launch);
+            const auto ts = time_attn_op(dev, cfg, use_graph, flush_bytes, flush_buf, launch);
 
             // Count the union of visible history plus the live block once for traffic.
             // The mask is evaluated per query for the useful QK and PV work.

@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -282,6 +283,11 @@ inline TimingStats measure_op_body(const DeviceContext& dev, bool use_graph, boo
                                    int warmup, int repeat, std::size_t flush_bytes,
                                    std::uint64_t* flush_buf, LaunchFn&& fn,
                                    int graph_batch = 1) {
+    if (cold_cache && graph_batch > 1) {
+        throw std::invalid_argument(
+            "measure_op_body: cold_cache=true with graph_batch>1 reuses identical buffers in L2; "
+            "use graph_batch=1 for per-call L2 eviction or measure_op_body_indexed with full buffer rotation");
+    }
     return measure_op_body_indexed(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
                                    flush_buf, graph_batch, [&](int) { fn(); });
 }

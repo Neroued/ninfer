@@ -2402,9 +2402,9 @@ std::size_t path_transition_bytes(int min_steps, int max_steps, int min_batch, i
            std::min(max_batch, kPathMaxParallelBatch);
 }
 
-// One warp per successor. The first eight warps also build the common
-// hidden/predecessor product, one feature per thread.
-template <bool Gathered, bool Q8, bool Single>
+// One warp per successor. Short walks share a hidden/predecessor product
+// across the CTA. Longer direct Q8 walks can form it in each warp instead.
+template <bool Gathered, bool Q8, bool Single, bool WarpProduct>
 __global__ __launch_bounds__(kPathCands * 32, 1) void candidate_selector_walk_kernel(
     const unsigned long long* __restrict__ keys, const int* __restrict__ in_ids,
     const float* __restrict__ in_unary, const __nv_bfloat16* __restrict__ hidden,
@@ -2435,7 +2435,7 @@ __global__ __launch_bounds__(kPathCands * 32, 1) void candidate_selector_walk_ke
     }
 
     using Chunk = CodebookChunk<Q8>;
-    __shared__ __align__(16) float product[kPathRank];
+    __shared__ __align__(16) float product[WarpProduct ? 1 : kPathRank];
     __shared__ int step_ids[Gathered ? kPathCands : 1];
     __shared__ float step_unary[Gathered ? kPathCands : 1];
     __shared__ float edge[kPathCands];
@@ -2477,7 +2477,6 @@ __global__ __launch_bounds__(kPathCands * 32, 1) void candidate_selector_walk_ke
         // Overlap independent successor reads with the previous draw.
         const int rank_token = ids_ptr[lane & (kPathCands - 1)];
         const int cand_tok   = __shfl_sync(0xffffffffU, rank_token, warp);
-        const float h = tid < kPathRank ? __bfloat162float(hidden[col * kPathRank + tid]) : 0.0F;
         const int safe_tok   = cand_tok == INT_MAX ? 0 : cand_tok;
         const auto s_idx     = static_cast<std::int64_t>(safe_tok) * 32 + lane;
         const auto succ_pack = __ldg(static_cast<const typename Chunk::Pack*>(succ_cb.data) + s_idx);
@@ -2486,6 +2485,13 @@ __global__ __launch_bounds__(kPathCands * 32, 1) void candidate_selector_walk_ke
             succ_scale_h = __ldg(succ_cb.scales + static_cast<std::int64_t>(safe_tok) * 8 + (lane >> 2));
         }
         const float un_val = (lane == 0) ? un_ptr[warp] : 0.0F;
+        Bf16Vector<8> h_vec;
+        float h = 0.0F;
+        if constexpr (WarpProduct) {
+            h_vec = Bf16Vector<8>::load(hidden + col * kPathRank + lane * 8);
+        } else if (tid < kPathRank) {
+            h = __bfloat162float(hidden[col * kPathRank + tid]);
+        }
 
         // The gathered merge already synchronized the previous step.
         if constexpr (!Gathered && !Single) { __syncthreads(); }
@@ -2499,47 +2505,57 @@ __global__ __launch_bounds__(kPathCands * 32, 1) void candidate_selector_walk_ke
             if constexpr (Gathered) { __syncthreads(); }
             continue;
         }
-        if (tid < kPathRank) {
-            const auto offset =
-                static_cast<std::int64_t>(pred == INT_MAX ? 0 : pred) * kPathRank + tid;
-            float value;
-            if constexpr (Q8) {
-                value = static_cast<float>(static_cast<const std::int8_t*>(pred_cb.data)[offset]) *
-                        __half2float(pred_cb.scales[offset / 32]);
-            } else {
-                value = __bfloat162float(static_cast<const __nv_bfloat16*>(pred_cb.data)[offset]);
+        float acc = 0.0F;
+        if constexpr (WarpProduct) {
+            // Each warp computes its own product to avoid a CTA barrier per step.
+            const auto p = Chunk::load(pred_cb, pred == INT_MAX ? 0 : pred, lane);
+            const Chunk succ{succ_pack, __half2float(succ_scale_h)};
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                acc = fmaf(p.value(j) * __bfloat162float(h_vec.word[j]), succ.value(j), acc);
             }
-            product[tid] = value * h;
-        }
-        __syncthreads();
-
-        const auto* prod4 = reinterpret_cast<const float4*>(product) + lane * 2;
-        const float4 p0   = prod4[0];
-        const float4 p1   = prod4[1];
-        float acc         = 0.0F;
-        if constexpr (Q8) {
-            acc = fmaf(p0.x, static_cast<float>(static_cast<std::int8_t>(succ_pack.x)), acc);
-            acc = fmaf(p0.y, static_cast<float>(static_cast<std::int8_t>(succ_pack.x >> 8)), acc);
-            acc = fmaf(p0.z, static_cast<float>(static_cast<std::int8_t>(succ_pack.x >> 16)), acc);
-            acc = fmaf(p0.w, static_cast<float>(static_cast<std::int8_t>(succ_pack.x >> 24)), acc);
-            acc = fmaf(p1.x, static_cast<float>(static_cast<std::int8_t>(succ_pack.y)), acc);
-            acc = fmaf(p1.y, static_cast<float>(static_cast<std::int8_t>(succ_pack.y >> 8)), acc);
-            acc = fmaf(p1.z, static_cast<float>(static_cast<std::int8_t>(succ_pack.y >> 16)), acc);
-            acc = fmaf(p1.w, static_cast<float>(static_cast<std::int8_t>(succ_pack.y >> 24)), acc);
-            acc *= __half2float(succ_scale_h);
         } else {
-            const float2 s0 = bf16x2_bits_to_float2(succ_pack.x);
-            const float2 s1 = bf16x2_bits_to_float2(succ_pack.y);
-            const float2 s2 = bf16x2_bits_to_float2(succ_pack.z);
-            const float2 s3 = bf16x2_bits_to_float2(succ_pack.w);
-            acc             = fmaf(p0.x, s0.x, acc);
-            acc             = fmaf(p0.y, s0.y, acc);
-            acc             = fmaf(p0.z, s1.x, acc);
-            acc             = fmaf(p0.w, s1.y, acc);
-            acc             = fmaf(p1.x, s2.x, acc);
-            acc             = fmaf(p1.y, s2.y, acc);
-            acc             = fmaf(p1.z, s3.x, acc);
-            acc             = fmaf(p1.w, s3.y, acc);
+            if (tid < kPathRank) {
+                const auto offset =
+                    static_cast<std::int64_t>(pred == INT_MAX ? 0 : pred) * kPathRank + tid;
+                float value;
+                if constexpr (Q8) {
+                    value = static_cast<float>(static_cast<const std::int8_t*>(pred_cb.data)[offset]) *
+                            __half2float(pred_cb.scales[offset / 32]);
+                } else {
+                    value = __bfloat162float(static_cast<const __nv_bfloat16*>(pred_cb.data)[offset]);
+                }
+                product[tid] = value * h;
+            }
+            __syncthreads();
+
+            const auto* prod4 = reinterpret_cast<const float4*>(product) + lane * 2;
+            const float4 p0   = prod4[0];
+            const float4 p1   = prod4[1];
+            if constexpr (Q8) {
+                acc = fmaf(p0.x, static_cast<float>(static_cast<std::int8_t>(succ_pack.x)), acc);
+                acc = fmaf(p0.y, static_cast<float>(static_cast<std::int8_t>(succ_pack.x >> 8)), acc);
+                acc = fmaf(p0.z, static_cast<float>(static_cast<std::int8_t>(succ_pack.x >> 16)), acc);
+                acc = fmaf(p0.w, static_cast<float>(static_cast<std::int8_t>(succ_pack.x >> 24)), acc);
+                acc = fmaf(p1.x, static_cast<float>(static_cast<std::int8_t>(succ_pack.y)), acc);
+                acc = fmaf(p1.y, static_cast<float>(static_cast<std::int8_t>(succ_pack.y >> 8)), acc);
+                acc = fmaf(p1.z, static_cast<float>(static_cast<std::int8_t>(succ_pack.y >> 16)), acc);
+                acc = fmaf(p1.w, static_cast<float>(static_cast<std::int8_t>(succ_pack.y >> 24)), acc);
+                acc *= __half2float(succ_scale_h);
+            } else {
+                const float2 s0 = bf16x2_bits_to_float2(succ_pack.x);
+                const float2 s1 = bf16x2_bits_to_float2(succ_pack.y);
+                const float2 s2 = bf16x2_bits_to_float2(succ_pack.z);
+                const float2 s3 = bf16x2_bits_to_float2(succ_pack.w);
+                acc             = fmaf(p0.x, s0.x, acc);
+                acc             = fmaf(p0.y, s0.y, acc);
+                acc             = fmaf(p0.z, s1.x, acc);
+                acc             = fmaf(p0.w, s1.y, acc);
+                acc             = fmaf(p1.x, s2.x, acc);
+                acc             = fmaf(p1.y, s2.y, acc);
+                acc             = fmaf(p1.z, s3.x, acc);
+                acc             = fmaf(p1.w, s3.y, acc);
+            }
         }
         acc = warp_reduce_sum(acc);
         if (lane == 0) { edge[warp] = (cand_tok == INT_MAX) ? -CUDART_INF_F : (un_val + acc); }
@@ -3001,8 +3017,8 @@ void launch_selector_path_impl(bool gathered, const Tensor* keys, const Tensor* 
         const bool use_walk =
             bytes == 0 || (sm_count == 48 ? batch > lattice_limit : batch * 2 >= sm_count);
         if (use_walk) {
-            auto walk = [&]<bool Single>() {
-                candidate_selector_walk_kernel<Gathered, Q8, Single>
+            auto walk = [&]<bool Single, bool WarpProduct = false>() {
+                candidate_selector_walk_kernel<Gathered, Q8, Single, WarpProduct>
                     <<<batch, kPathCands * 32, 0, stream>>>(
                         packed, ids, unary, hidden, anchor, pred, succ, positions, configs, merged,
                         tokens, q, conf, live, steps, batch, ranks);
@@ -3010,6 +3026,8 @@ void launch_selector_path_impl(bool gathered, const Tensor* keys, const Tensor* 
             // Direct one-step proposals have no cross-warp predecessor dependency.
             if (!Gathered && steps == 1) {
                 walk.template operator()<true>();
+            } else if (!Gathered && Q8 && sm_count == 48 && steps >= 5) {
+                walk.template operator()<false, true>();
             } else {
                 walk.template operator()<false>();
             }

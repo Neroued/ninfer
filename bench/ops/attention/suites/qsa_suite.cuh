@@ -13,12 +13,19 @@
 namespace ninfer::ops::bench_attn {
 
 inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
-                          const BenchConfig& cfg, std::uint64_t* flush_ptr,
-                          std::size_t flush_bytes, std::vector<BenchRecord>& /*records*/) {
+                          const BenchConfig& cfg, const bench::L2FlushContext& flush,
+                          std::vector<BenchRecord>& /*records*/) {
     ExecutionView exec   = dev.execution_view();
     cudaStream_t stream  = cuda_stream_of(exec);
     const int sms        = dev.multiprocessor_count();
     const bool use_graph = (cfg.graph != "0");
+    const auto qsa_mcfg = [&](int repeat_override, int warm_batch) {
+        bench::MeasureConfig m = make_attn_measure_cfg(
+            cfg, use_graph, cfg.cold_cache ? 1 : warm_batch);
+        m.timing = use_graph ? bench::TimingMode::GraphBody : bench::TimingMode::Eager;
+        m.repeat = repeat_override;
+        return m;
+    };
 
     auto align256 = [](std::size_t x) { return ((x + 255U) / 256U) * 256U; };
 
@@ -198,49 +205,12 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
         };
         if (c.layout == Layout::Capacity) {
             // Reuse the same large graph at all lengths. Pair with fresh tight
-            // captures on the same storage, alternating execution order.
-            struct Capture {
-                cudaGraphExec_t graph{};
-                cudaEvent_t begin{}, end{};
-                std::size_t nodes{};
-
-                void destroy() {
-                    CUDA_CHECK(cudaGraphExecDestroy(graph));
-                    CUDA_CHECK(cudaEventDestroy(begin));
-                    CUDA_CHECK(cudaEventDestroy(end));
-                }
-            };
-
+            // captures on the same storage via interleaved ABBA sampling.
+            const auto cap_cfg = qsa_mcfg(cfg.repeat, /*warm_batch=*/1);
             auto capture = [&](int pages) {
                 tr.page_table        = Tensor(pt_b.span(), DType::I32, {pages, 1});
                 tr.max_pages_per_seq = pages;
-                Capture x;
-                CUDA_CHECK(cudaEventCreate(&x.begin));
-                CUDA_CHECK(cudaEventCreate(&x.end));
-                cudaGraph_t graph{};
-                CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-                CUDA_CHECK(cudaEventRecordWithFlags(x.begin, stream, cudaEventRecordExternal));
-                run();
-                CUDA_CHECK(cudaEventRecordWithFlags(x.end, stream, cudaEventRecordExternal));
-                CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
-                CUDA_CHECK(cudaGraphGetNodes(graph, nullptr, &x.nodes));
-                x.nodes -= 2;
-                CUDA_CHECK(cudaGraphInstantiate(&x.graph, graph, nullptr, nullptr, 0));
-                CUDA_CHECK(cudaGraphDestroy(graph));
-                return x;
-            };
-            auto sample = [&](const Capture& x) {
-                if (cfg.cold_cache) {
-                    constexpr int sink_size = 1024;
-                    auto* ptr               = reinterpret_cast<uint4*>(flush_ptr);
-                    bench::l2_flush_read_kernel<<<1024, 256, 0, stream>>>(
-                        ptr + sink_size, flush_bytes / sizeof(uint4) - sink_size, ptr);
-                }
-                CUDA_CHECK(cudaGraphLaunch(x.graph, stream));
-                CUDA_CHECK(cudaEventSynchronize(x.end));
-                float ms = 0;
-                CUDA_CHECK(cudaEventElapsedTime(&ms, x.begin, x.end));
-                return ms * 1e3;
+                return bench::CapturedGraphRunner::capture(dev, cap_cfg, run);
             };
             auto large = capture(16386);
             for (int length : {2048, 16384, 32768, 65536, 262144}) {
@@ -248,27 +218,17 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
                 CUDA_CHECK(cudaMemcpy(pos_b.data(), h_pos.data(), pos_b.span().bytes,
                                       cudaMemcpyHostToDevice));
                 auto tight = capture(length / 64);
-                std::vector<double> times[2];
-                for (int j = -std::max(3, cfg.warmup); j < cfg.repeat; ++j) {
-                    for (int side : {j & 1, 1 - (j & 1)}) {
-                        auto us = sample(side ? large : tight);
-                        if (j >= 0) times[side].push_back(us);
-                    }
-                }
-                for (auto& row : times) std::sort(row.begin(), row.end());
-                double small = times[0][cfg.repeat / 2], big = times[1][cfg.repeat / 2];
+                const auto [st_small, st_big] = bench::measure_paired_interleaved(
+                    tight, large, flush, cfg.warmup, cfg.repeat);
                 std::printf("capacity %s T=%4d L=%3dK  tight=%8.2f us  16386=%8.2f us  "
                             "delta=%+.2f%%  launches=%zu/%zu  workspace=%zu\n",
-                            c.name, c.T, length / 1024, small, big, 100 * (big / small - 1),
-                            tight.nodes, large.nodes, ws_bytes);
-                tight.destroy();
+                            c.name, c.T, length / 1024, st_small.median_us, st_big.median_us,
+                            100 * (st_big.median_us / st_small.median_us - 1),
+                            tight.kernel_node_count(), large.kernel_node_count(), ws_bytes);
             }
-            large.destroy();
             continue;
         }
-        const int gbatch = cfg.cold_cache ? 1 : 4;
-        auto stats       = ops::bench::measure_op_body(dev, use_graph, cfg.cold_cache, cfg.warmup,
-                                                       cfg.repeat, flush_bytes, flush_ptr, run, gbatch);
+        auto stats = ops::bench::measure_op(dev, qsa_mcfg(cfg.repeat, /*warm_batch=*/4), flush, run);
         if (c.layout != Layout::Uniform) {
             std::printf("%-36s | %8.2f us\n", c.name, stats.median_us);
             continue;
@@ -604,18 +564,14 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
             valid_t = Tensor(meta.span(), DType::I32, {c.B});
         }
 
-        const int rep    = (c.T >= 2048) ? std::min(cfg.repeat, 10) : cfg.repeat;
-        const int gbatch = cfg.cold_cache ? 1 : 4;
-        auto stats       = ops::bench::measure_op_body(
-            dev, use_graph, cfg.cold_cache, cfg.warmup, rep, flush_bytes, flush_ptr,
-            [&]() {
-                if (ragged) {
-                    qsa_sparse_gqa(q_t, g_t, tr, 0, rb, sel, g, ws, o_t, exec);
-                } else {
-                    qsa_sparse_gqa(q_t, g_t, tr, 0, pos_t, valid_t, tr_t, sel, g, ws, o_t, exec);
-                }
-            },
-            gbatch);
+        const int rep = (c.T >= 2048) ? std::min(cfg.repeat, 10) : cfg.repeat;
+        auto stats    = ops::bench::measure_op(dev, qsa_mcfg(rep, /*warm_batch=*/4), flush, [&]() {
+            if (ragged) {
+                qsa_sparse_gqa(q_t, g_t, tr, 0, rb, sel, g, ws, o_t, exec);
+            } else {
+                qsa_sparse_gqa(q_t, g_t, tr, 0, pos_t, valid_t, tr_t, sel, g, ws, o_t, exec);
+            }
+        });
 
         // Count unique KV blocks (including tail blocks) and work for live rows only.
         const double unique_bytes =
@@ -780,11 +736,11 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
         Tensor tr_t(tr_b.span(), DType::I32, {c.B});
         Tensor rope_t(rope_b.span(), DType::I32, {c.T, 3, c.B});
 
-        const int gbatch = cfg.cold_cache ? 1 : 4;
-        auto st_p = ops::bench::measure_op_body(
-            dev, use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat, flush_bytes, flush_ptr,
-            [&]() { qsa_prepare(proj, params, pos_t, val_t, tr_t, rope_t, tsv, mtr, itr, 0, rec_w, q_t, iq_t, exec); },
-            gbatch);
+        const auto prep_cfg = qsa_mcfg(cfg.repeat, /*warm_batch=*/4);
+        auto st_p           = ops::bench::measure_op(dev, prep_cfg, flush, [&]() {
+            qsa_prepare(proj, params, pos_t, val_t, tr_t, rope_t, tsv, mtr, itr, 0, rec_w, q_t,
+                        iq_t, exec);
+        });
         const double kv_out_b = static_cast<double>(Q) * c.Hkv * (k_rb + v_rb + ks_rb + vs_rb);
         const double prep_bytes = static_cast<double>(q_el) * 4.0 + static_cast<double>(iq_el) * 4.0 +
                                   static_cast<double>(kv_el) * 4.0 + kv_out_b +
@@ -796,10 +752,10 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
 
         if (c.Hq == 16 && c.codec_id == 1 && (c.B == 1 || c.B == 64 || c.B == 256) && (c.T == 1 || c.T == 8 || c.T == 2048)) {
             QsaKvProjectionView kvp{proj.key, proj.value, proj.index_key};
-            auto st_kv = ops::bench::measure_op_body(
-                dev, use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat, flush_bytes, flush_ptr,
-                [&]() { qsa_prepare_kv(kvp, params.kv, pos_t, val_t, tr_t, rope_t, tsv, mtr, itr, 0, rec_w, exec); },
-                gbatch);
+            auto st_kv = ops::bench::measure_op(dev, prep_cfg, flush, [&]() {
+                qsa_prepare_kv(kvp, params.kv, pos_t, val_t, tr_t, rope_t, tsv, mtr, itr, 0, rec_w,
+                               exec);
+            });
             const double kv_only_b = static_cast<double>(kv_el) * 4.0 + kv_out_b + static_cast<double>(ik_el) * 4.5;
             const double bw_kv = (kv_only_b / (st_kv.median_us * 1e-6)) / 1e9;
             char kvn[64];
@@ -818,9 +774,9 @@ inline void run_qsa_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
                                        Tensor(bp_b.span(), DType::I32, {c.B}), val_t};
             Tensor acc_t(acc_b.span(), DType::I32, {c.B});
             Tensor lv_t(lv_b.span(), DType::I32, {c.B});
-            auto st_te = ops::bench::measure_op_body(
-                dev, use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat, flush_bytes, flush_ptr,
-                [&]() { qsa_tail_extract(tsv, rec_r, acc_t, tsv, lv_t, exec); }, gbatch);
+            auto st_te = ops::bench::measure_op(dev, prep_cfg, flush, [&]() {
+                qsa_tail_extract(tsv, rec_r, acc_t, tsv, lv_t, exec);
+            });
             const double te_b = static_cast<double>(c.B) * (128.0 * 3.0 * 2.0 * 2.0 + 24.0);
             const double bw_te = (te_b / (st_te.median_us * 1e-6)) / 1e9;
             char ten[64];

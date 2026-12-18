@@ -100,6 +100,7 @@ struct BenchRecord {
     double pct_bw           = 0.0;
     double pct_comp         = 0.0;
     double pct_roof         = 0.0;
+    bool flag_over_live_bw  = false;
     BoundKind bound         = BoundKind::Memory;
     std::string note;
 };
@@ -109,7 +110,7 @@ struct BenchRecord {
     std::string case_name, std::string format, std::int64_t sweep_x, std::int32_t batch,
     std::int32_t width, std::int32_t context, bool use_graph, bool cold_cache,
     const bench::TimingStats& ts, double useful_flops, double min_bytes, double peak_tflops,
-    std::string note = {}) {
+    std::string note = {}, bool intra_call_reuse = false) {
     BenchRecord r{};
     r.suite        = std::move(suite);
     r.series_key   = std::move(series_key);
@@ -149,6 +150,15 @@ struct BenchRecord {
         r.pct_roof   = 100.0 * r.t_roof_us / r.median_us;
     }
     r.note = std::move(note);
+    const auto chk = bench::evaluate_roofline_check(
+        hw, ts,
+        bench::WorkloadModel::total_io(min_bytes, useful_flops, peak_tflops, intra_call_reuse),
+        cold_cache ? bench::CacheProtocol::ColdPerCall : bench::CacheProtocol::WarmUpperBound);
+    r.flag_over_live_bw = chk.flag_over_live_bw;
+    if (r.flag_over_live_bw) {
+        if (!r.note.empty()) { r.note += " "; }
+        r.note += "[CHECK:OVER_LIVE_BW]";
+    }
     return r;
 }
 
@@ -220,7 +230,8 @@ inline void write_json_report(const std::string& path, const bench::HardwareRoof
     }
     ofs << "{\n";
     ofs << "  \"hardware\": {\"name\": \"" << hw.name
-        << "\", \"sustained_bw_gbs\": " << hw.sustained_read_gbs
+        << "\", \"live_read_bw_gbs\": " << hw.live_read_gbs
+        << ", \"sustained_bw_gbs\": " << hw.sustained_read_gbs
         << ", \"bf16_tflops\": " << hw.bf16_f32_tflops
         << ", \"mxfp8_tflops\": " << hw.mxfp8_f32_tflops << "},\n";
     ofs << "  \"records\": [\n";

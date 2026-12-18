@@ -51,6 +51,7 @@ struct MoeHwRoofline {
     int sm_count         = 0;
     double peak_bw_gbps  = 1000.0; // physical DRAM/HBM peak
     double meas_bw_gbps  = 0.0;    // measured device copy peak
+    double live_read_gbs = 0.0;    // live calibrated sustained read peak
     double peak_bf16_tf  = 200.0;
     double peak_fp8_tf   = 400.0;
     double peak_fp4_tf   = 400.0;
@@ -510,17 +511,28 @@ RouteData load_routes_from_file(const std::string& path, std::int32_t T, std::in
     return r;
 }
 
-void print_row(const MoeHwRoofline& hw, const char* suite, const char* case_name, const char* fmt,
-               const char* shape, const char* dist, int T, int uniq_e, bool cold,
-               const TimingStats& st, double semantic_bytes, double semantic_flops, QType qt) {
+void print_row(const MoeHwRoofline& hw, const HardwareRoofline& bench_hw, AuditSummary& audit,
+               const char* suite, const char* case_name, const char* fmt, const char* shape,
+               const char* dist, int T, int uniq_e, bool cold, const TimingStats& st,
+               double semantic_bytes, double semantic_flops, QType qt,
+               bool intra_call_reuse = true) {
     const double s          = st.median_us * 1e-6;
     const double eff_gbps   = (s > 0.0) ? (semantic_bytes / (s * 1e9)) : 0.0;
     const double bw_pct     = 100.0 * eff_gbps / hw.peak_bw_gbps;
     const double eff_tflops = (s > 0.0) ? (semantic_flops / (s * 1e12)) : 0.0;
     const double tf_pct     = 100.0 * eff_tflops / peak_tflops_for(hw, qt);
-    std::printf("%s,%s,%s,%s,%s,%d,%d,%s,%.2f,%.2f,%.2f,%.1f,%.1f%%,%.2f,%.1f%%,%.0f,%.0f\n", suite,
-                case_name, fmt, shape, dist, T, uniq_e, cold ? "cold" : "warm", st.median_us,
-                st.min_us, st.p95_us, eff_gbps, bw_pct, eff_tflops, tf_pct, semantic_bytes, semantic_flops);
+    const auto cache        = cold ? CacheProtocol::ColdPerCall : CacheProtocol::WarmUpperBound;
+    const auto chk          = evaluate_roofline_check(
+        bench_hw, st,
+        WorkloadModel::total_io(semantic_bytes, semantic_flops, peak_tflops_for(hw, qt),
+                                intra_call_reuse),
+        cache);
+    audit.record(chk);
+    std::printf("%s,%s,%s,%s,%s,%d,%d,%s,%.2f,%.2f,%.2f,%.1f,%.1f%%,%.2f,%.1f%%,%.0f,%.0f%s\n", suite,
+                case_name, fmt, shape, dist, T, uniq_e,
+                cold ? "cold" : "warm[WARM_CACHE_ONLY]", st.median_us,
+                st.min_us, st.p95_us, eff_gbps, bw_pct, eff_tflops, tf_pct, semantic_bytes, semantic_flops,
+                chk.flag_over_live_bw ? ",CHECK:OVER_LIVE_BW" : "");
     std::fflush(stdout);
 }
 
@@ -538,9 +550,20 @@ struct Options {
     int graph_batch          = 1;
     int warmup               = 5;
     int repeat               = 30;
+    std::size_t flush_mib    = 0;
     std::vector<int> tokens{1, 2, 4, 8, 16, 32, 64, 256, 512, 2048, 4096};
     std::vector<int> workers{1, 8, 16};
 };
+
+MeasureConfig make_moe_measure_cfg(const Options& opt, bool cold, int calls = -1) {
+    return MeasureConfig{
+        .cache            = cold ? CacheProtocol::ColdPerCall : CacheProtocol::WarmUpperBound,
+        .timing           = opt.use_graph ? TimingMode::GraphBody : TimingMode::Eager,
+        .warmup           = opt.warmup,
+        .repeat           = opt.repeat,
+        .calls_per_sample = calls > 0 ? calls : opt.graph_batch,
+    };
+}
 
 std::vector<int> parse_csv_ints(const std::string& s) {
     std::vector<int> out;
@@ -573,6 +596,7 @@ Options parse_args(int argc, char** argv) {
         else if (a == "--graph") { o.use_graph = std::stoi(next()) != 0; }
         else if (a == "--body-timing") { o.use_graph = true; } // GPU graphs use body timing.
         else if (a == "--graph-batch") { o.graph_batch = std::stoi(next()); }
+        else if (a == "--flush-mib") { o.flush_mib = std::stoull(next()); }
         else if (a == "--warmup") { o.warmup = std::stoi(next()); }
         else if (a == "--repeat") { o.repeat = std::stoi(next()); }
         else if (a == "--tokens") {
@@ -601,8 +625,11 @@ Options parse_args(int argc, char** argv) {
         o.dist != "skew" && o.dist != "independent") {
         throw std::invalid_argument("unknown routing distribution: " + o.dist);
     }
-    if (o.graph_batch < 1 || (!o.use_graph && o.graph_batch != 1)) {
-        throw std::invalid_argument("graph batch must be positive and requires graph execution");
+    if (o.cache == "cold" || o.cache == "both") {
+        validate_unindexed_measure_config(make_moe_measure_cfg(o, true));
+    }
+    if (o.cache == "warm" || o.cache == "both") {
+        validate_unindexed_measure_config(make_moe_measure_cfg(o, false));
     }
     return o;
 }
@@ -620,8 +647,9 @@ bool want_format(const Options& o, std::string_view name) {
 // ---------------------------------------------------------------------------
 // Suite 1: Routing + MoeTokenPacket
 // ---------------------------------------------------------------------------
-void run_suite_routing(const DeviceContext& dev, const MoeHwRoofline& hw, const Options& opt,
-                       std::size_t flush_bytes, std::uint64_t* flush_buf) {
+void run_suite_routing(const DeviceContext& dev, const MoeHwRoofline& hw,
+                       const HardwareRoofline& bench_hw, AuditSummary& audit, const Options& opt,
+                       const L2FlushContext& flush) {
     struct RouteCase {
         const char* name;
         MoeRoutingSpec spec;
@@ -697,16 +725,14 @@ void run_suite_routing(const DeviceContext& dev, const MoeHwRoofline& hw, const 
             const double flops = 2.0 * static_cast<double>(T) * R * H;
 
             for (bool cold : caches) {
-                const auto st = measure_op_body(
-                    dev, opt.use_graph, cold, opt.warmup, opt.repeat, flush_bytes, flush_buf,
-                    [&]() {
-                        ws.reset();
-                        route_tokens(tx, rc.spec, rw, routes,
-                                     rc.spec.has_shared_gate ? &tsh : nullptr, ws,
-                                     dev.compute_view());
-                    }, opt.graph_batch);
-                print_row(hw, "routing", rc.name, "bf16", shape_buf, "na", T, E, cold, st, bytes,
-                          flops, QType::BF16);
+                const auto st = measure_op(dev, make_moe_measure_cfg(opt, cold), flush, [&]() {
+                    ws.reset();
+                    route_tokens(tx, rc.spec, rw, routes,
+                                 rc.spec.has_shared_gate ? &tsh : nullptr, ws,
+                                 dev.compute_view());
+                });
+                print_row(hw, bench_hw, audit, "routing", rc.name, "bf16", shape_buf, "na", T, E,
+                          cold, st, bytes, flops, QType::BF16, /*intra_call_reuse=*/false);
             }
         }
     }
@@ -733,8 +759,9 @@ struct MoeBenchConfig {
     int local_experts; // < E uses MaskOnes (EP subset)
 };
 
-void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Options& opt,
-                    const MoeBenchConfig& cfg, std::size_t flush_bytes, std::uint64_t* flush_buf) {
+void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw,
+                    const HardwareRoofline& bench_hw, AuditSummary& audit, const Options& opt,
+                    const MoeBenchConfig& cfg, const L2FlushContext& flush) {
     const int max_T = *std::max_element(opt.tokens.begin(), opt.tokens.end());
 
     const bool glm5next = std::string_view(cfg.suite) == "glm5next";
@@ -998,16 +1025,14 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
                 SharedExpertTerm no_shared_term{};
                 Tensor& tout_routed = (routed_out_dtype == DType::BF16) ? tout_bf16 : tout_f32;
                 for (bool cold : caches) {
-                    const auto st = measure_op_body(
-                        dev, opt.use_graph, cold, opt.warmup, opt.repeat, flush_bytes, flush_buf,
-                        [&]() {
-                            ws.reset();
-                            routed_moe(tx, rspec, experts_view, routes, subset, no_shared_term,
-                                       MoeEpilogue::Write, tout_routed, ws, dev.compute_view());
-                        }, opt.graph_batch);
+                    const auto st = measure_op(dev, make_moe_measure_cfg(opt, cold), flush, [&]() {
+                        ws.reset();
+                        routed_moe(tx, rspec, experts_view, routes, subset, no_shared_term,
+                                   MoeEpilogue::Write, tout_routed, ws, dev.compute_view());
+                    });
                     std::string cname = std::string(cfg.case_name) + "_routed";
-                    print_row(hw, cfg.suite, cname.c_str(), cfg.fmt_name, shape_buf, dist.c_str(),
-                              T, rd.unique_experts, cold, st, routed_w_bytes + routed_io,
+                    print_row(hw, bench_hw, audit, cfg.suite, cname.c_str(), cfg.fmt_name, shape_buf,
+                              dist.c_str(), T, rd.unique_experts, cold, st, routed_w_bytes + routed_io,
                               routed_flops, compute_type);
                 }
             }
@@ -1073,16 +1098,15 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
                 const double fused_flops = routed_flops + sh_flops + router_flops;
 
                 for (bool cold : caches) {
-                    const auto st = measure_op_body(
-                        dev, opt.use_graph, cold, opt.warmup, opt.repeat, flush_bytes, flush_buf,
-                        [&]() {
-                            ws.reset();
-                            fused_moe(tx, fspec, fw, subset, fused_epilogue, tout_bf16,
-                                      ws, dev.compute_view(), fopts);
-                        }, opt.graph_batch);
+                    const auto st = measure_op(dev, make_moe_measure_cfg(opt, cold), flush, [&]() {
+                        ws.reset();
+                        fused_moe(tx, fspec, fw, subset, fused_epilogue, tout_bf16,
+                                  ws, dev.compute_view(), fopts);
+                    });
                     std::string cname = std::string(cfg.case_name) + "_fused";
-                    print_row(hw, cfg.suite, cname.c_str(), cfg.fmt_name, shape_buf, dist.c_str(),
-                              T, true_uniq, cold, st, fused_bytes, fused_flops, compute_type);
+                    print_row(hw, bench_hw, audit, cfg.suite, cname.c_str(), cfg.fmt_name, shape_buf,
+                              dist.c_str(), T, true_uniq, cold, st, fused_bytes, fused_flops,
+                              compute_type);
                 }
             }
         }
@@ -1092,8 +1116,9 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw, const Opt
 // ---------------------------------------------------------------------------
 // Suite 5: Multi-GPU EP / TokenValidity / BucketMask32 / HitCounter / TokenPacket
 // ---------------------------------------------------------------------------
-void run_suite_ep(const DeviceContext& dev, const MoeHwRoofline& hw, const Options& opt,
-                  std::size_t flush_bytes, std::uint64_t* flush_buf) {
+void run_suite_ep(const DeviceContext& dev, const MoeHwRoofline& hw,
+                  const HardwareRoofline& bench_hw, AuditSummary& audit, const Options& opt,
+                  const L2FlushContext& flush) {
     constexpr int H = 2560, I = 640, E = 512, K = 10;
     constexpr int T_cap = 512;
     GpuBenchBank gu_bank(dev, QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4, E,
@@ -1157,29 +1182,28 @@ void run_suite_ep(const DeviceContext& dev, const MoeHwRoofline& hw, const Optio
     };
 
     const double per_e = static_cast<double>(gu_bank.bytes_per_expert + dn_bank.bytes_per_expert);
+    const auto ep_cfg = make_moe_measure_cfg(opt, /*cold=*/true, /*calls=*/1);
     {
         ExpertSubset s_all{ExpertSubsetKind::All, {}};
-        const auto st_base = measure_op_body(
-            dev, opt.use_graph, true, opt.warmup, opt.repeat, flush_bytes, flush_buf, [&]() {
-                ws.reset();
-                routed_moe(tx, rspec, experts_view, routes, s_all, no_sh_term, MoeEpilogue::Write,
-                           tout, ws, dev.compute_view());
-            });
-        print_row(hw, "ep", "all_baseline", "nvfp4", "H2560_I640_E512_K10", "independent", T_cap,
-                  rd.unique_experts, true, st_base,
+        const auto st_base = measure_op(dev, ep_cfg, flush, [&]() {
+            ws.reset();
+            routed_moe(tx, rspec, experts_view, routes, s_all, no_sh_term, MoeEpilogue::Write,
+                       tout, ws, dev.compute_view());
+        });
+        print_row(hw, bench_hw, audit, "ep", "all_baseline", "nvfp4", "H2560_I640_E512_K10",
+                  "independent", T_cap, rd.unique_experts, true, st_base,
                   rd.unique_experts * per_e + T_cap * (H * 6.0 + K * 8.0),
                   2.0 * T_cap * K * 3.0 * H * I, QType::NVFP4);
 
         MoeExecOptions ex{};
         ex.hit_counter = {reinterpret_cast<std::uint32_t*>(d_hits.data()), nullptr, E};
-        const auto st_hc = measure_op_body(
-            dev, opt.use_graph, true, opt.warmup, opt.repeat, flush_bytes, flush_buf, [&]() {
-                ws.reset();
-                routed_moe(tx, rspec, experts_view, routes, s_all, no_sh_term, MoeEpilogue::Write,
-                           tout, ws, dev.compute_view(), ex);
-            });
-        print_row(hw, "ep", "all_hitcounter", "nvfp4", "H2560_I640_E512_K10", "independent", T_cap,
-                  rd.unique_experts, true, st_hc,
+        const auto st_hc = measure_op(dev, ep_cfg, flush, [&]() {
+            ws.reset();
+            routed_moe(tx, rspec, experts_view, routes, s_all, no_sh_term, MoeEpilogue::Write,
+                       tout, ws, dev.compute_view(), ex);
+        });
+        print_row(hw, bench_hw, audit, "ep", "all_hitcounter", "nvfp4", "H2560_I640_E512_K10",
+                  "independent", T_cap, rd.unique_experts, true, st_hc,
                   rd.unique_experts * per_e + T_cap * (H * 6.0 + K * 8.0),
                   2.0 * T_cap * K * 3.0 * H * I, QType::NVFP4);
 
@@ -1187,28 +1211,27 @@ void run_suite_ep(const DeviceContext& dev, const MoeHwRoofline& hw, const Optio
             ExpertSubsetKind::MaskOnes,
             Tensor(MemorySpan{d_mask.data(), d_mask.size(), MemoryKind::Device, dev.device_id()},
                    DType::U32, {E})};
-        const auto st_ep4 = measure_op_body(
-            dev, opt.use_graph, true, opt.warmup, opt.repeat, flush_bytes, flush_buf, [&]() {
-                ws.reset();
-                routed_moe(tx, rspec, experts_view, routes, s_ep4, no_sh_term, MoeEpilogue::Write,
-                           tout, ws, dev.compute_view());
-            });
-        print_row(hw, "ep", "mask_ones_ep4", "nvfp4", "H2560_I640_E512_K10", "independent", T_cap,
-                  E / 4, true, st_ep4, (E / 4) * per_e + T_cap * (H * 6.0 + K * 8.0),
+        const auto st_ep4 = measure_op(dev, ep_cfg, flush, [&]() {
+            ws.reset();
+            routed_moe(tx, rspec, experts_view, routes, s_ep4, no_sh_term, MoeEpilogue::Write,
+                       tout, ws, dev.compute_view());
+        });
+        print_row(hw, bench_hw, audit, "ep", "mask_ones_ep4", "nvfp4", "H2560_I640_E512_K10",
+                  "independent", T_cap, E / 4, true, st_ep4,
+                  (E / 4) * per_e + T_cap * (H * 6.0 + K * 8.0),
                   2.0 * T_cap * (K * 0.25) * 3.0 * H * I, QType::NVFP4);
 
         ExpertSubset s_bkt{
             ExpertSubsetKind::BucketMask32,
             Tensor(MemorySpan{d_bmask.data(), d_bmask.size(), MemoryKind::Device, dev.device_id()},
                    DType::U32, {E})};
-        const auto st_bkt = measure_op_body(
-            dev, opt.use_graph, true, opt.warmup, opt.repeat, flush_bytes, flush_buf, [&]() {
-                ws.reset();
-                routed_moe(tx, rspec, experts_view, routes, s_bkt, no_sh_term, MoeEpilogue::Write,
-                           tout, ws, dev.compute_view());
-            });
-        print_row(hw, "ep", "bucket32_50pct", "nvfp4", "H2560_I640_E512_K10", "independent", T_cap,
-                  rd.unique_experts, true, st_bkt,
+        const auto st_bkt = measure_op(dev, ep_cfg, flush, [&]() {
+            ws.reset();
+            routed_moe(tx, rspec, experts_view, routes, s_bkt, no_sh_term, MoeEpilogue::Write,
+                       tout, ws, dev.compute_view());
+        });
+        print_row(hw, bench_hw, audit, "ep", "bucket32_50pct", "nvfp4", "H2560_I640_E512_K10",
+                  "independent", T_cap, rd.unique_experts, true, st_bkt,
                   rd.unique_experts * per_e + T_cap * (H * 6.0 + K * 8.0),
                   2.0 * T_cap * (K * 0.5) * 3.0 * H * I, QType::NVFP4);
     }
@@ -1219,16 +1242,15 @@ void run_suite_ep(const DeviceContext& dev, const MoeHwRoofline& hw, const Optio
         MoeExecOptions ex{};
         ex.validity.active_limit = Tensor(d_active.span(), DType::I32, {1});
         ExpertSubset s_all{ExpertSubsetKind::All, {}};
-        const auto st = measure_op_body(
-            dev, opt.use_graph, true, opt.warmup, opt.repeat, flush_bytes, flush_buf, [&]() {
-                ws.reset();
-                routed_moe(tx, rspec, experts_view, routes, s_all, no_sh_term, MoeEpilogue::Write,
-                           tout, ws, dev.compute_view(), ex);
-            });
+        const auto st = measure_op(dev, ep_cfg, flush, [&]() {
+            ws.reset();
+            routed_moe(tx, rspec, experts_view, routes, s_all, no_sh_term, MoeEpilogue::Write,
+                       tout, ws, dev.compute_view(), ex);
+        });
         char cname[64];
         std::snprintf(cname, sizeof(cname), "active_dev_%d_of_%d", active, T_cap);
-        print_row(hw, "ep", cname, "nvfp4", "H2560_I640_E512_K10", "independent", active,
-                  std::min(E, active * K), true, st,
+        print_row(hw, bench_hw, audit, "ep", cname, "nvfp4", "H2560_I640_E512_K10", "independent",
+                  active, std::min(E, active * K), true, st,
                   std::min(E, active * K) * per_e + active * (H * 6.0 + K * 8.0),
                   2.0 * active * K * 3.0 * H * I, QType::NVFP4);
     }
@@ -1268,14 +1290,13 @@ void run_suite_ep(const DeviceContext& dev, const MoeHwRoofline& hw, const Optio
             CUDA_CHECK(cudaDeviceSynchronize());
 
             ExpertSubset s_all{ExpertSubsetKind::All, {}};
-            const auto st = measure_op_body(
-                dev, opt.use_graph, true, opt.warmup, opt.repeat, flush_bytes, flush_buf, [&]() {
-                    ws2.reset();
-                    routed_moe(pkt, rspec, experts_view, s_all, no_sh_term, MoeEpilogue::Write,
-                               tout_sub, ws2, dev.compute_view());
-                });
-            print_row(hw, "ep", "routed_from_packet", "nvfp4", "H2560_I640_E512_K10", "router", T,
-                      std::min(E, T * K), true, st,
+            const auto st = measure_op(dev, ep_cfg, flush, [&]() {
+                ws2.reset();
+                routed_moe(pkt, rspec, experts_view, s_all, no_sh_term, MoeEpilogue::Write,
+                           tout_sub, ws2, dev.compute_view());
+            });
+            print_row(hw, bench_hw, audit, "ep", "routed_from_packet", "nvfp4",
+                      "H2560_I640_E512_K10", "router", T, std::min(E, T * K), true, st,
                       std::min(E, T * K) * per_e + T * (plan.bytes_per_token + H * 4.0),
                       2.0 * T * K * 3.0 * H * I, QType::NVFP4);
         }
@@ -1285,7 +1306,8 @@ void run_suite_ep(const DeviceContext& dev, const MoeHwRoofline& hw, const Optio
 // ---------------------------------------------------------------------------
 // Suite 6: CPU Offload (cpu_routed_moe)
 // ---------------------------------------------------------------------------
-void run_suite_cpu(const MoeHwRoofline& hw, const Options& opt) {
+void run_suite_cpu(const MoeHwRoofline& hw, const HardwareRoofline& bench_hw, AuditSummary& audit,
+                   const Options& opt) {
     struct CpuCase {
         const char* name;
         const char* fmt;
@@ -1407,8 +1429,8 @@ void run_suite_cpu(const MoeHwRoofline& hw, const Options& opt) {
                     std::snprintf(shape_buf, sizeof(shape_buf), "H%d_I%d_K%d", c.H, c.I, c.K);
                     const double bytes = active * per_e + T * (c.H * 6.0);
                     const double flops = 2.0 * T * active * (3.0 * c.H * c.I);
-                    print_row(hw, "cpu", cname, c.fmt, shape_buf, "same", T, active, false, st,
-                              bytes, flops, c.gu_q);
+                    print_row(hw, bench_hw, audit, "cpu", cname, c.fmt, shape_buf, "same", T,
+                              active, false, st, bytes, flops, c.gu_q);
                 }
                 if (!saved_aff.empty()) { bind_current_thread(topo, saved_aff); }
             }
@@ -1422,24 +1444,25 @@ int main(int argc, char** argv) {
     const Options opt = parse_args(argc, argv);
 
     DeviceContext dev(0);
-    const MoeHwRoofline hw = detect_moe_roofline(dev);
-    std::printf("# Device: %s (%d SMs) | Spec BW: %.1f GB/s | Measured Copy BW: %.1f GB/s | "
+    L2FlushContext flush(dev, opt.flush_mib << 20);
+    flush.wake_clocks(dev);
+    const HardwareRoofline bench_hw = detect_roofline(dev, &flush);
+    MoeHwRoofline hw                = detect_moe_roofline(dev);
+    hw.live_read_gbs                = bench_hw.live_read_gbs;
+    AuditSummary audit{};
+
+    std::printf("# Device: %s (%d SMs) | Spec BW: %.1f GB/s | Live Read BW: %.1f GB/s | "
+                "Measured Copy BW: %.1f GB/s | Flush: %zu MiB (%.1fx L2) | "
                 "Peak BF16/FP8/FP4: %.1f/%.1f/%.1f TFLOPS\n",
-                hw.name.c_str(), hw.sm_count, hw.peak_bw_gbps, hw.meas_bw_gbps, hw.peak_bf16_tf,
-                hw.peak_fp8_tf, hw.peak_fp4_tf);
+                hw.name.c_str(), hw.sm_count, hw.peak_bw_gbps, hw.live_read_gbs, hw.meas_bw_gbps,
+                flush.bytes() >> 20, flush.l2_multiplier(), hw.peak_bf16_tf, hw.peak_fp8_tf,
+                hw.peak_fp4_tf);
     std::puts("suite,case,format,shape,dist,T,unique_experts,cache,median_us,min_us,p95_us,"
               "eff_gbps,bw_pct,eff_tflops,tflops_pct,semantic_bytes,semantic_flops");
     std::fflush(stdout);
 
-    constexpr std::size_t kFlushBytes = 256ULL << 20;
-    DeviceBuffer flush_buf(dev.device_id(), kFlushBytes);
-    fill_random_u32_kernel<<<1024, 256>>>(reinterpret_cast<std::uint32_t*>(flush_buf.data()),
-                                          kFlushBytes / 4, 999);
-    CUDA_CHECK(cudaDeviceSynchronize());
-    auto* flush_ptr = reinterpret_cast<std::uint64_t*>(flush_buf.data());
-
     if (want_suite(opt, "routing")) {
-        run_suite_routing(dev, hw, opt, kFlushBytes, flush_ptr);
+        run_suite_routing(dev, hw, bench_hw, audit, opt, flush);
     }
 
     const auto& caps = common::target_capabilities();
@@ -1481,7 +1504,7 @@ int main(int argc, char** argv) {
         };
         for (const auto& c : cfgs) {
             if (cfg_supported(c) && want_case(opt, c.case_name) && want_format(opt, c.fmt_name)) {
-                run_moe_config(dev, hw, opt, c, kFlushBytes, flush_ptr);
+                run_moe_config(dev, hw, bench_hw, audit, opt, c, flush);
             }
         }
     }
@@ -1527,7 +1550,7 @@ int main(int argc, char** argv) {
         };
         for (const auto& c : cfgs) {
             if (cfg_supported(c) && want_case(opt, c.case_name) && want_format(opt, c.fmt_name)) {
-                run_moe_config(dev, hw, opt, c, kFlushBytes, flush_ptr);
+                run_moe_config(dev, hw, bench_hw, audit, opt, c, flush);
             }
         }
     }
@@ -1561,7 +1584,7 @@ int main(int argc, char** argv) {
                     r.layout, r.layout, r.policy, {MoeActivationKind::ClampedSwiGlu, 10.0F},
                     MoeRoutingKind::TopKSigmoid, true, SharedExpertKind::Unscaled, 1024,
                     r.shared, r.shared_layout, ep ? 144 : 288};
-                run_moe_config(dev, hw, opt, cfg, kFlushBytes, flush_ptr);
+                run_moe_config(dev, hw, bench_hw, audit, opt, cfg, flush);
             }
         }
     }
@@ -1605,7 +1628,7 @@ int main(int argc, char** argv) {
         };
         for (const auto& c : cfgs) {
             if (cfg_supported(c) && want_case(opt, c.case_name) && want_format(opt, c.fmt_name)) {
-                run_moe_config(dev, hw, opt, c, kFlushBytes, flush_ptr);
+                run_moe_config(dev, hw, bench_hw, audit, opt, c, flush);
             }
         }
     }
@@ -1624,20 +1647,21 @@ int main(int argc, char** argv) {
         };
         for (const auto& c : cfgs) {
             if (cfg_supported(c) && want_case(opt, c.case_name) && want_format(opt, c.fmt_name)) {
-                run_moe_config(dev, hw, opt, c, kFlushBytes, flush_ptr);
+                run_moe_config(dev, hw, bench_hw, audit, opt, c, flush);
             }
         }
     }
 
     if (want_suite(opt, "ep")) {
         if (caps.supports_moe(QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4)) {
-            run_suite_ep(dev, hw, opt, kFlushBytes, flush_ptr);
+            run_suite_ep(dev, hw, bench_hw, audit, opt, flush);
         }
     }
 
     if (want_suite(opt, "cpu")) {
-        run_suite_cpu(hw, opt);
+        run_suite_cpu(hw, bench_hw, audit, opt);
     }
 
+    print_audit_footer(flush, make_moe_measure_cfg(opt, opt.cache != "warm"), bench_hw, audit);
     return 0;
 }

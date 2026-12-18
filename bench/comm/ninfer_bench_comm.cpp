@@ -477,11 +477,18 @@ int main(int argc, char** argv) {
         ScopedSymmetricWindow win_src, win_dst;
         MemorySpan src_span{}, dst_span{};
 
+        // Initialize deterministic non-zero finite payloads (0x3C = +1.0 in BF16/FP16 high bytes,
+        // avoiding all-zero compression or zero-skipping fast paths on network/memory fabrics).
+        std::vector<std::uint8_t> init_pattern(alloc_b);
+        for (std::size_t i = 0; i < alloc_b; ++i) {
+            init_pattern[i] = static_cast<std::uint8_t>(((i * 131U + o.rank * 37U) & 0x3FU) | 0x20U);
+        }
+
         if (o.use_window) {
             p_src    = PinnedHostBuffer(alloc_b);
             p_dst    = PinnedHostBuffer(alloc_b);
-            std::memset(p_src.data(), 0, alloc_b);
-            std::memset(p_dst.data(), 0, alloc_b);
+            std::memcpy(p_src.data(), init_pattern.data(), alloc_b);
+            std::memcpy(p_dst.data(), init_pattern.data(), alloc_b);
             win_src  = ScopedSymmetricWindow(*group, p_src.span());
             win_dst  = ScopedSymmetricWindow(*group, p_dst.span());
             src_span = p_src.span();
@@ -489,8 +496,8 @@ int main(int argc, char** argv) {
         } else {
             d_src    = DeviceBuffer(dev.device_id(), alloc_b);
             d_dst    = DeviceBuffer(dev.device_id(), alloc_b);
-            d_src.fill(0);
-            d_dst.fill(0);
+            d_src.copy_from_host(init_pattern.data(), alloc_b);
+            d_dst.copy_from_host(init_pattern.data(), alloc_b);
             src_span = d_src.span();
             dst_span = d_dst.span();
         }
@@ -500,12 +507,14 @@ int main(int argc, char** argv) {
             d_vrecv = DeviceBuffer(dev.device_id(), alloc_b);
             d_vsb   = DeviceBuffer(dev.device_id(), 2 * sizeof(std::uint64_t));
             d_vrb   = DeviceBuffer(dev.device_id(), 2 * sizeof(std::uint64_t));
-            d_vsend.fill(0);
-            d_vrecv.fill(0);
+            d_vsend.copy_from_host(init_pattern.data(), alloc_b);
+            d_vrecv.copy_from_host(init_pattern.data(), alloc_b);
         }
 
         if (o.rank == 0) {
-            std::cout << "backend,operation,bytes,chain,mode,window,p50_us,p95_us,min_us,payload_GBps\n";
+            std::cout << "# regime=" << (o.chain == 1 ? "single_step_latency" : "pipelined_chain")
+                      << " chain=" << o.chain << " payload=nonzero_deterministic\n";
+            std::cout << "backend,operation,bytes,chain,regime,mode,window,p50_us,p95_us,min_us,payload_GBps\n";
         }
 
         for (const std::size_t bytes : o.bytes) {
@@ -619,10 +628,11 @@ int main(int argc, char** argv) {
                 const double p95  = percentile(slow_us, 0.95);
                 const double mn   = *std::min_element(slow_us.begin(), slow_us.end());
                 const double gbps = static_cast<double>(bytes) / p50 / 1000.0;
+                const char* regime = (o.chain == 1) ? "single_step" : "pipelined_chain";
                 std::cout << group->backend_name() << ',' << o.op << ',' << bytes << ',' << o.chain
-                          << ',' << o.mode << ',' << (o.use_window ? 1 : 0) << ',' << std::fixed
-                          << std::setprecision(3) << p50 << ',' << p95 << ',' << mn << ',' << gbps
-                          << '\n';
+                          << ',' << regime << ',' << o.mode << ',' << (o.use_window ? 1 : 0) << ','
+                          << std::fixed << std::setprecision(3) << p50 << ',' << p95 << ',' << mn
+                          << ',' << gbps << '\n';
                 std::cout.flush();
             }
         }

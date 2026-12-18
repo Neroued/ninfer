@@ -7,8 +7,10 @@ namespace ninfer::ops::bench {
 
 // TP2 measures the local contribution up to the collective and a separate
 // post-reduction path. No communication is included in the chain cost.
-inline void bench_dgc(const DeviceContext& dev, bool cold, bool body, int batch, int warmup,
-                      int repeat, std::size_t flush_bytes, std::uint64_t* flush) {
+inline void bench_dgc(const DeviceContext& dev, const MeasureConfig& cfg,
+                      const L2FlushContext& flush, const HardwareRoofline& hw,
+                      AuditSummary& audit) {
+    validate_unindexed_measure_config(cfg);
     constexpr int h = 4096, g = h / 16, max_tokens = 16 * 8;
     const auto exec = dev.compute_view();
     const auto id   = dev.device_id();
@@ -23,7 +25,11 @@ inline void bench_dgc(const DeviceContext& dev, bool cold, bool body, int batch,
     DeviceBuffer tmp(id, 2 * h * max_tokens), out(id, 2 * h * max_tokens);
     Tensor norm(gamma.span(), DType::BF16, {h}), kernel(base.span(), DType::BF16, {h, 2, 2});
     constexpr auto policy = ActivationPolicy::A16Only;
-    std::puts("op,K,W,B,median_us,min_us,p95_us,bytes,flops,ring");
+    std::printf("# DGC protocol=%s%s%s timing=%s calls=%d flush=%zuMiB(%.1fx L2) live_read=%.1fGB/s\n",
+                protocol_name(cfg.cache), cfg.cache == CacheProtocol::WarmUpperBound ? " " : "",
+                warm_marker(cfg.cache), timing_name(cfg.timing), cfg.calls_per_sample,
+                flush.bytes() >> 20, flush.l2_multiplier(), hw.live_read_gbs);
+    std::puts("op,K,W,B,median_us,min_us,p95_us,bytes,flops,check");
     for (int k : {0, 2048, 4096, 6144, 12288}) {
         const bool prepare = k == 0;
         const int cols = prepare ? h : k, rows = prepare ? 4 * g : h;
@@ -32,16 +38,8 @@ inline void bench_dgc(const DeviceContext& dev, bool cold, bool body, int batch,
                                                          cols, policy, 1, max_tokens);
         DeviceBuffer scratch(id, std::max<std::size_t>(cap, 256));
         WorkspaceArena ws(scratch.span());
-        std::vector<test_util::TestWeightBundle> weights;
         const std::size_t weight_bytes = 2ULL * cols * rows;
-        const auto ring =
-            cold && body
-                ? std::min<std::size_t>(batch, (flush_bytes + weight_bytes - 1) / weight_bytes)
-                : 1;
-        for (std::size_t i = 0; i < ring; ++i) {
-            weights.push_back(
-                test_util::make_test_weight(dev, QType::BF16, rows, cols, 117 + i, 0.05F, false));
-        }
+        auto wb = test_util::make_test_weight(dev, QType::BF16, rows, cols, 117, 0.05F, false);
         CUDA_CHECK(cudaDeviceSynchronize());
         for (int w = 2; w <= 16; ++w) {
             for (int b = 1; b <= 8; ++b) {
@@ -52,33 +50,36 @@ inline void bench_dgc(const DeviceContext& dev, bool cold, bool body, int batch,
                 Tensor r(res.span(), DType::BF16, {h, w, b});
                 Tensor y(out.span(), DType::BF16, {h, w, b});
                 for (int add = 0; add <= int(!prepare); ++add) {
-                    auto launch = [&](int i) {
+                    auto launch = [&]() {
                         ws.reset();
-                        const auto& weight = weights[i % ring].weight;
                         if (prepare) {
                             rmsnorm(input, norm, proj, exec, {.epsilon = 1e-6F});
-                            linear(proj, weight, d, policy, ws, exec);
+                            linear(proj, wb.weight, d, policy, ws, exec);
                         } else {
-                            linear(input, weight, proj, policy, ws, exec);
+                            linear(input, wb.weight, proj, policy, ws, exec);
                         }
                         dynamic_grouped_conv(
                             proj.view({h, w, b}), kernel, d.view({4 * g, w, b}), y, exec,
                             {.side = prepare ? 0 : 1, .residual = add ? &r : nullptr});
                     };
-                    const auto st    = body
-                                           ? measure_op_body_indexed(dev, true, cold, warmup, repeat,
-                                                                     flush_bytes, flush, batch, launch)
-                                           : measure_op(dev, true, cold, warmup, repeat, flush_bytes,
-                                                        flush, [&] { launch(0); });
+                    const auto st    = measure_op(dev, cfg, flush, launch);
                     const auto bytes = weight_bytes + 2ULL * (cols + h + add * h) * m +
                                        (prepare ? 6ULL : 4ULL) * h + 4ULL * g * m -
                                        (prepare ? 0ULL : 2ULL * g * b);
-                    std::printf("%s,%d,%d,%d,%.4f,%.4f,%.4f,%zu,%llu,%zu\n",
+                    const double flops = 2.0 * rows * cols * m;
+                    const auto chk     = evaluate_roofline_check(
+                        hw, st,
+                        WorkloadModel::total_io(static_cast<double>(bytes), flops,
+                                                hw.bf16_f32_tflops, /*intra_call_reuse=*/true),
+                        cfg.cache);
+                    audit.record(chk);
+                    std::printf("%s,%d,%d,%d,%.4f,%.4f,%.4f,%zu,%llu,%s\n",
                                 prepare ? "prepare"
                                 : add   ? "finish"
                                         : "contribution",
                                 cols, w, b, st.median_us, st.min_us, st.p95_us, std::size_t(bytes),
-                                2ULL * rows * cols * m, ring);
+                                static_cast<unsigned long long>(flops),
+                                chk.flag_over_live_bw ? "CHECK" : "OK");
                 }
             }
         }

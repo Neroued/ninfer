@@ -42,25 +42,36 @@ constexpr KdaCase kKdaCases[] = {
 };
 
 struct BenchCfg {
-    std::string suite = "all";
-    bool use_graph    = true;
-    bool cold_cache   = true;
-    bool body_timing  = true;
-    bool glm5next     = false;
-    int graph_batch   = 1;
-    int warmup        = 10;
-    int repeat        = 50;
+    std::string suite     = "all";
+    bool use_graph        = true;
+    bool cold_cache       = true;
+    bool body_timing      = true;
+    bool glm5next         = false;
+    int graph_batch       = 1;
+    int warmup            = 10;
+    int repeat            = 50;
+    std::size_t flush_mib = 0;
 };
 
-template <class LaunchFn>
-TimingStats time_op(const DeviceContext& dev, const BenchCfg& cfg, std::size_t flush_bytes,
-                    std::uint64_t* flush_buf, LaunchFn&& fn) {
-    if (cfg.body_timing && cfg.use_graph) {
-        return measure_op_body(dev, true, cfg.cold_cache, cfg.warmup, cfg.repeat, flush_bytes,
-                               flush_buf, std::forward<LaunchFn>(fn), cfg.graph_batch);
-    }
-    return measure_op(dev, cfg.use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat, flush_bytes,
-                      flush_buf, std::forward<LaunchFn>(fn));
+MeasureConfig make_la_measure_cfg(const BenchCfg& cfg) {
+    const TimingMode timing =
+        !cfg.use_graph ? TimingMode::Eager
+                       : (cfg.body_timing ? TimingMode::GraphBody : TimingMode::GraphLaunch);
+    return MeasureConfig{
+        .cache            = cfg.cold_cache ? CacheProtocol::ColdPerCall
+                                           : CacheProtocol::WarmUpperBound,
+        .timing           = timing,
+        .warmup           = cfg.warmup,
+        .repeat           = cfg.repeat,
+        .calls_per_sample = cfg.graph_batch,
+    };
+}
+
+template <class LaunchFn, class RestoreFn = NoopRestore>
+TimingStats time_op(const DeviceContext& dev, const BenchCfg& cfg, const L2FlushContext& flush,
+                    LaunchFn&& fn, RestoreFn&& restore = {}) {
+    return measure_op(dev, make_la_measure_cfg(cfg), flush, std::forward<LaunchFn>(fn),
+                      std::forward<RestoreFn>(restore));
 }
 
 std::size_t align256(std::size_t x) { return ((x + 255U) / 256U) * 256U; }
@@ -89,6 +100,7 @@ void h2d_sync(void* dst, const void* src, std::size_t bytes) {
 
 struct BenchStateArena {
     DeviceBuffer arena;
+    DeviceBuffer init_snapshot;
     DeviceBuffer src_off_buf;
     DeviceBuffer dst_off_buf;
     Tensor src_off;
@@ -127,6 +139,13 @@ struct BenchStateArena {
         }
         CUDA_CHECK(cudaDeviceSynchronize());
 
+        DeviceBuffer init_snapshot;
+        if (alias_slots && fits_vram(arena.size())) {
+            init_snapshot = DeviceBuffer(dev.device_id(), arena.size());
+            CUDA_CHECK(cudaMemcpy(init_snapshot.data(), arena.data(), arena.size(),
+                                  cudaMemcpyDeviceToDevice));
+        }
+
         std::vector<std::int64_t> hs(num_seqs), hd(num_seqs);
         for (int i = 0; i < num_seqs; ++i) {
             hs[i] = zero_init ? static_cast<std::int64_t>(context::kInvalidByteOffset)
@@ -140,7 +159,16 @@ struct BenchStateArena {
         h2d_sync(db.data(), hd.data(), hd.size() * sizeof(std::int64_t));
         Tensor st(sb.span(), DType::I64, {num_seqs});
         Tensor dt(db.span(), DType::I64, {num_seqs});
-        return {std::move(arena), std::move(sb), std::move(db), st, dt, cf, rf, img_bytes};
+        return {std::move(arena), std::move(init_snapshot), std::move(sb), std::move(db),
+                st,               dt,                       cf,            rf,
+                img_bytes};
+    }
+
+    void restore_initial(cudaStream_t stream) {
+        if (init_snapshot.size() == arena.size() && arena.size() > 0) {
+            CUDA_CHECK(cudaMemcpyAsync(arena.data(), init_snapshot.data(), arena.size(),
+                                       cudaMemcpyDeviceToDevice, stream));
+        }
     }
 
     StateImageBatchView batch_view(int num_seqs) {
@@ -162,8 +190,16 @@ struct BenchStateArena {
     }
 };
 
-void print_row(const char* suite, const std::string& label, double us, std::uint64_t bytes,
-               double flops, const HardwareRoofline& hw) {
+void print_row(const char* suite, const std::string& label, const TimingStats& st,
+               std::uint64_t bytes, double flops, const HardwareRoofline& hw,
+               CacheProtocol cache, AuditSummary& audit, bool intra_call_reuse = false) {
+    const double us      = st.median_us;
+    const auto chk       = evaluate_roofline_check(
+        hw, st,
+        WorkloadModel::total_io(static_cast<double>(bytes), flops, hw.bf16_f32_tflops,
+                                intra_call_reuse),
+        cache);
+    audit.record(chk);
     const double gbs     = us > 0 ? static_cast<double>(bytes) / (us * 1e3) : 0.0;
     const double bw_pct  = hw.sustained_read_gbs > 0 ? (100.0 * gbs / hw.sustained_read_gbs) : 0.0;
     const double tflops  = us > 0 ? flops / (us * 1e6) : 0.0;
@@ -173,8 +209,9 @@ void print_row(const char* suite, const std::string& label, double us, std::uint
     const double cmp_us  = hw.bf16_f32_tflops > 0 ? flops / (hw.bf16_f32_tflops * 1e6) : 0.0;
     const double roof_us = std::max(mem_us, cmp_us);
     const double roof_pct = us > 0 ? (100.0 * roof_us / us) : 0.0;
-    std::printf("%-9s %-44s %8.2f us | %7.1f GB/s (%5.1f%% BW) | %6.2f TF | %5.1f%% Roof | %llu B %.0f FLOP\n", suite,
-                label.c_str(), us, gbs, bw_pct, tflops, roof_pct, static_cast<unsigned long long>(bytes), flops);
+    std::printf("%-9s %-44s %8.2f us | %7.1f GB/s (%5.1f%% BW) | %6.2f TF | %5.1f%% Roof | %llu B %.0f FLOP%s\n", suite,
+                label.c_str(), us, gbs, bw_pct, tflops, roof_pct, static_cast<unsigned long long>(bytes), flops,
+                chk.flag_over_live_bw ? " [CHECK:OVER_LIVE_BW]" : "");
 }
 
 // Logical HBM bytes for GDN (matching v1 traffic.h running_traffic)
@@ -205,7 +242,7 @@ double linear_attn_flops(LinearAttentionGeometry g, std::int64_t total_tokens) {
 }
 
 void run_suite1_decode(const DeviceContext& dev, const BenchCfg& cfg, const HardwareRoofline& hw,
-                       std::uint64_t* flush_ptr, std::size_t flush_bytes) {
+                       const L2FlushContext& flush, AuditSummary& audit) {
     std::printf("\n=== Suite 1: Decode T=1 (Batched L3 StateImage, cold=%d graph=%d) ===\n",
                 cfg.cold_cache, cfg.use_graph);
     auto exec = dev.compute_view();
@@ -239,15 +276,17 @@ void run_suite1_decode(const DeviceContext& dev, const BenchCfg& cfg, const Hard
                 Tensor to(out.span(), DType::BF16, {128, g.value_heads, W, B});
                 WorkspaceArena ws{};
                 auto sv = arena.rec_view(0, B);
-                auto st = time_op(dev, cfg, flush_bytes, flush_ptr, [&] {
-                                         gated_delta_net(tq, tk, tv, tg, tb, Tensor{}, g, sv, ws,
-                                                         to, exec);
-                                     });
+                auto st = time_op(
+                    dev, cfg, flush,
+                    [&] {
+                        gated_delta_net(tq, tk, tv, tg, tb, Tensor{}, g, sv, ws, to, exec);
+                    },
+                    [&] { arena.restore_initial(cuda_stream_of(exec)); });
                 char lbl[64];
                 std::snprintf(lbl, sizeof(lbl), "GDN (%d,%d) %s B=%d alias", g.qk_heads,
                               g.value_heads, dt == DType::BF16 ? "BF16" : "FP32", B);
-                print_row("decode", lbl, st.median_us, gdn_logical_bytes(g, 1, B, dt),
-                          linear_attn_flops(g, B), hw);
+                print_row("decode", lbl, st, gdn_logical_bytes(g, 1, B, dt),
+                          linear_attn_flops(g, B), hw, make_la_measure_cfg(cfg).cache, audit);
             }
         }
     }
@@ -288,21 +327,21 @@ void run_suite1_decode(const DeviceContext& dev, const BenchCfg& cfg, const Hard
             Tensor to(out.span(), DType::BF16, {128, kg.value_heads, W, B});
             WorkspaceArena ws{};
             auto sv = arena.rec_view(0, B);
-            auto st = time_op(dev, cfg, flush_bytes, flush_ptr, [&] {
-                                     kimi_delta_attention(tq, tk, tv, tg, tb, tal, tdt, Tensor{},
-                                                          kg, sv, ws, to, exec);
-                                 });
+            auto st = time_op(dev, cfg, flush, [&] {
+                kimi_delta_attention(tq, tk, tv, tg, tb, tal, tdt, Tensor{},
+                                     kg, sv, ws, to, exec);
+            });
             char lbl[64];
             std::snprintf(lbl, sizeof(lbl), "KDA (%d,%d) %s B=%d distinct", kg.qk_heads, kg.value_heads,
                           dt == DType::BF16 ? "BF16" : "FP32", B);
-            print_row("decode", lbl, st.median_us, kda_logical_bytes(kg, 1, B, dt),
-                      linear_attn_flops(kg, B), hw);
+            print_row("decode", lbl, st, kda_logical_bytes(kg, 1, B, dt),
+                      linear_attn_flops(kg, B), hw, make_la_measure_cfg(cfg).cache, audit);
         }
     }
 }
 
 void run_suite2_record(const DeviceContext& dev, const BenchCfg& cfg, const HardwareRoofline& hw,
-                       std::uint64_t* flush_ptr, std::size_t flush_bytes) {
+                       const L2FlushContext& flush, AuditSummary& audit) {
     std::printf("\n=== Suite 2: ReplaySSM Record (Speculative Verification, cold=%d graph=%d) ===\n",
                 cfg.cold_cache, cfg.use_graph);
     auto exec = dev.compute_view();
@@ -335,11 +374,11 @@ void run_suite2_record(const DeviceContext& dev, const BenchCfg& cfg, const Hard
                 Tensor tb(be.span(), DType::FP32, {gg_geom.value_heads, W, B});
                 Tensor to(out.span(), DType::BF16, {128, gg_geom.value_heads, W, B});
                 auto sv = arena.rec_view(0, B);
-                auto st = time_op(dev, cfg, flush_bytes, flush_ptr, [&] {
-                                         gated_delta_net_replay_record(
-                                             tq, tk, tv, tg, tb, Tensor{}, gg_geom, sv,
-                                             layer_v.recurrence, to, exec);
-                                     });
+                auto st = time_op(dev, cfg, flush, [&] {
+                    gated_delta_net_replay_record(
+                        tq, tk, tv, tg, tb, Tensor{}, gg_geom, sv,
+                        layer_v.recurrence, to, exec);
+                });
                 const std::uint64_t qk_b = 128ULL * gg_geom.qk_heads * W * B * 2ULL;
                 const std::uint64_t v_b  = 128ULL * gg_geom.value_heads * W * B * 2ULL;
                 const std::uint64_t g_b  = static_cast<std::uint64_t>(gg_geom.value_heads) * W * B * 4ULL;
@@ -348,7 +387,8 @@ void run_suite2_record(const DeviceContext& dev, const BenchCfg& cfg, const Hard
                 char lbl[64];
                 std::snprintf(lbl, sizeof(lbl), "GDN-rec (16,48) %s B=%d W=%d",
                               dt == DType::BF16 ? "BF16" : "FP32", B, W);
-                print_row("record", lbl, st.median_us, tot, linear_attn_flops(gg_geom, W * B), hw);
+                print_row("record", lbl, st, tot, linear_attn_flops(gg_geom, W * B), hw,
+                          make_la_measure_cfg(cfg).cache, audit);
             }
         }
     }
@@ -385,11 +425,11 @@ void run_suite2_record(const DeviceContext& dev, const BenchCfg& cfg, const Hard
                 Tensor tdt(dtp.span(), DType::FP32, {128, kg.value_heads});
                 Tensor to(out.span(), DType::BF16, {128, kg.value_heads, W, B});
                 auto sv = arena.rec_view(0, B);
-                auto st = time_op(dev, cfg, flush_bytes, flush_ptr, [&] {
-                                         kimi_delta_attention_replay_record(
-                                             tq, tk, tv, tg, tb, tal, tdt, Tensor{}, kg, sv,
-                                             layer_v.recurrence, to, exec);
-                                     });
+                auto st = time_op(dev, cfg, flush, [&] {
+                    kimi_delta_attention_replay_record(
+                        tq, tk, tv, tg, tb, tal, tdt, Tensor{}, kg, sv,
+                        layer_v.recurrence, to, exec);
+                });
                 const std::uint64_t qk_b  = 128ULL * kg.qk_heads * W * B * 2ULL;
                 const std::uint64_t v_b   = 128ULL * kg.value_heads * W * B * 2ULL;
                 const std::uint64_t s_b   = 128ULL * 128ULL * kg.value_heads * B * dtype_size(dt);
@@ -398,7 +438,8 @@ void run_suite2_record(const DeviceContext& dev, const BenchCfg& cfg, const Hard
                 char lbl[64];
                 std::snprintf(lbl, sizeof(lbl), "KDA-rec (%d,%d) %s B=%d W=%d", kg.qk_heads, kg.value_heads,
                               dt == DType::BF16 ? "BF16" : "FP32", B, W);
-                print_row("record", lbl, st.median_us, tot, linear_attn_flops(kg, W * B), hw);
+                print_row("record", lbl, st, tot, linear_attn_flops(kg, W * B), hw,
+                          make_la_measure_cfg(cfg).cache, audit);
             }
         }
     }
@@ -438,7 +479,7 @@ void prepare_kda_fold(const DeviceContext& dev, BenchStateArena& arena, LinearRe
 }
 
 void run_suite3_fold(const DeviceContext& dev, const BenchCfg& cfg, const HardwareRoofline& hw,
-                     std::uint64_t* flush_ptr, std::size_t flush_bytes) {
+                     const L2FlushContext& flush, AuditSummary& audit) {
     std::printf("\n=== Suite 3: ReplaySSM All-Layers Stateless Fold (cold=%d graph=%d) ===\n",
                 cfg.cold_cache, cfg.use_graph);
     auto exec = dev.compute_view();
@@ -485,15 +526,13 @@ void run_suite3_fold(const DeviceContext& dev, const BenchCfg& cfg, const Hardwa
                     Tensor tc(cb.span(), DType::I32, {B});
                     auto all_v = arena.all_layers(B, true);
 
-                    auto st = time_op(dev, cfg, flush_bytes, flush_ptr, [&] {
-                                             if (fc.kind == LinearReplayKind::Gdn) {
-                                                 gated_delta_net_replay_fold(rec_view, all_v, tc,
-                                                                             exec);
-                                             } else {
-                                                 kimi_delta_attention_replay_fold(rec_view, all_v,
-                                                                                  tc, exec);
-                                             }
-                                         });
+                    auto st = time_op(dev, cfg, flush, [&] {
+                        if (fc.kind == LinearReplayKind::Gdn) {
+                            gated_delta_net_replay_fold(rec_view, all_v, tc, exec);
+                        } else {
+                            kimi_delta_attention_replay_fold(rec_view, all_v, tc, exec);
+                        }
+                    });
 
                     const std::uint64_t state_b =
                         static_cast<std::uint64_t>(fc.L) * B * fc.g.value_heads * 128ULL * 128ULL *
@@ -512,7 +551,7 @@ void run_suite3_fold(const DeviceContext& dev, const BenchCfg& cfg, const Hardwa
                     char lbl[64];
                     std::snprintf(lbl, sizeof(lbl), "%s L=%d %s B=%d m=%d", fc.name, fc.L,
                                   dt == DType::BF16 ? "BF16" : "FP32", B, commit);
-                    print_row("fold", lbl, st.median_us, tot, 0.0, hw);
+                    print_row("fold", lbl, st, tot, 0.0, hw, make_la_measure_cfg(cfg).cache, audit);
                 }
             }
         }
@@ -520,7 +559,7 @@ void run_suite3_fold(const DeviceContext& dev, const BenchCfg& cfg, const Hardwa
 }
 
 void run_suite4_chunked(const DeviceContext& dev, const BenchCfg& cfg, const HardwareRoofline& hw,
-                        std::uint64_t* flush_ptr, std::size_t flush_bytes) {
+                        const L2FlushContext& flush, AuditSummary& audit) {
     std::printf("\n=== Suite 4: Chunked Prefill Monotonicity (T=16..16384, cold=%d graph=%d) ===\n",
                 cfg.cold_cache, cfg.use_graph);
     auto exec = dev.compute_view();
@@ -567,16 +606,15 @@ void run_suite4_chunked(const DeviceContext& dev, const BenchCfg& cfg, const Har
                 Tensor tsi(si.span(), dt, {128, 128, g.value_heads});
                 Tensor tso(so.span(), dt, {128, 128, g.value_heads});
 
-                auto st = time_op(dev, cfg, flush_bytes, flush_ptr, [&] {
-                                         ws.reset();
-                                         gated_delta_net(tq, tk, tv, tg, tb, g, tsi, tso, ws, to,
-                                                         exec);
-                                     });
+                auto st = time_op(dev, cfg, flush, [&] {
+                    ws.reset();
+                    gated_delta_net(tq, tk, tv, tg, tb, g, tsi, tso, ws, to, exec);
+                });
                 char lbl[64];
                 std::snprintf(lbl, sizeof(lbl), "GDN (16,48) %s T=%d",
                               dt == DType::BF16 ? "BF16" : "FP32", T);
-                print_row("chunked", lbl, st.median_us, gdn_logical_bytes(g, T, 1, dt),
-                          linear_attn_flops(g, T), hw);
+                print_row("chunked", lbl, st, gdn_logical_bytes(g, T, 1, dt),
+                          linear_attn_flops(g, T), hw, make_la_measure_cfg(cfg).cache, audit);
             }
         }
     }
@@ -624,22 +662,21 @@ void run_suite4_chunked(const DeviceContext& dev, const BenchCfg& cfg, const Har
             Tensor tsi(si.span(), dt, {128, 128, kg.value_heads});
             Tensor tso(so.span(), dt, {128, 128, kg.value_heads});
 
-            auto st = time_op(dev, cfg, flush_bytes, flush_ptr, [&] {
-                                     ws.reset();
-                                     kimi_delta_attention(tq, tk, tv, tg, tb, tal, tdt, kg, tsi,
-                                                          tso, ws, to, exec);
-                                 });
+            auto st = time_op(dev, cfg, flush, [&] {
+                ws.reset();
+                kimi_delta_attention(tq, tk, tv, tg, tb, tal, tdt, kg, tsi, tso, ws, to, exec);
+            });
             char lbl[64];
             std::snprintf(lbl, sizeof(lbl), "KDA (%d,%d) %s T=%d", kg.qk_heads, kg.value_heads,
                           dt == DType::BF16 ? "BF16" : "FP32", T);
-            print_row("chunked", lbl, st.median_us, kda_logical_bytes(kg, T, 1, dt),
-                      linear_attn_flops(kg, T), hw);
+            print_row("chunked", lbl, st, kda_logical_bytes(kg, T, 1, dt),
+                      linear_attn_flops(kg, T), hw, make_la_measure_cfg(cfg).cache, audit);
         }
     }
 }
 
 void run_suite5_ragged(const DeviceContext& dev, const BenchCfg& cfg, const HardwareRoofline& hw,
-                       std::uint64_t* flush_ptr, std::size_t flush_bytes) {
+                       const L2FlushContext& flush, AuditSummary& audit) {
     std::printf("\n=== Suite 5: Pure-Device Ragged Mixed Batching (cold=%d graph=%d) ===\n",
                 cfg.cold_cache, cfg.use_graph);
     auto exec = dev.compute_view();
@@ -703,10 +740,10 @@ void run_suite5_ragged(const DeviceContext& dev, const BenchCfg& cfg, const Hard
             Tensor tb(be.span(), DType::FP32, {gg.value_heads, N});
             Tensor to(out.span(), DType::BF16, {128, gg.value_heads, N});
             auto sv = arena.rec_view(0, S);
-            auto st = time_op(dev, cfg, flush_bytes, flush_ptr, [&] {
-                                     ws.reset();
-                                     gated_delta_net(tq, tk, tv, tg, tb, rb, gg, sv, ws, to, exec);
-                                 });
+            auto st = time_op(dev, cfg, flush, [&] {
+                ws.reset();
+                gated_delta_net(tq, tk, tv, tg, tb, rb, gg, sv, ws, to, exec);
+            });
             const std::uint64_t bytes =
                 (4ULL * 128 * gg.qk_heads + 4ULL * 128 * gg.value_heads + 8ULL * gg.value_heads) *
                     N +
@@ -714,7 +751,8 @@ void run_suite5_ragged(const DeviceContext& dev, const BenchCfg& cfg, const Hard
             char lbl[64];
             std::snprintf(lbl, sizeof(lbl), "GDN %s %s", dt == DType::BF16 ? "BF16" : "FP32",
                           mx.name);
-            print_row("ragged", lbl, st.median_us, bytes, linear_attn_flops(gg, N), hw);
+            print_row("ragged", lbl, st, bytes, linear_attn_flops(gg, N), hw,
+                      make_la_measure_cfg(cfg).cache, audit);
         }
 
         // KDA ragged
@@ -747,11 +785,10 @@ void run_suite5_ragged(const DeviceContext& dev, const BenchCfg& cfg, const Hard
             Tensor tdt(dtp.span(), DType::FP32, {128, kg.value_heads});
             Tensor to(out.span(), DType::BF16, {128, kg.value_heads, N});
             auto sv = arena.rec_view(0, S);
-            auto st = time_op(dev, cfg, flush_bytes, flush_ptr, [&] {
-                                     ws.reset();
-                                     kimi_delta_attention(tq, tk, tv, tg, tb, tal, tdt, rb, kg, sv,
-                                                          ws, to, exec);
-                                 });
+            auto st = time_op(dev, cfg, flush, [&] {
+                ws.reset();
+                kimi_delta_attention(tq, tk, tv, tg, tb, tal, tdt, rb, kg, sv, ws, to, exec);
+            });
             const std::uint64_t bytes =
                 (4ULL * 128 * kg.qk_heads + 6ULL * 128 * kg.value_heads + 2ULL * kg.value_heads) *
                     N +
@@ -759,13 +796,14 @@ void run_suite5_ragged(const DeviceContext& dev, const BenchCfg& cfg, const Hard
             char lbl[64];
             std::snprintf(lbl, sizeof(lbl), "KDA (%d,%d) %s %s", kg.qk_heads, kg.value_heads, dt == DType::BF16 ? "BF16" : "FP32",
                           mx.name);
-            print_row("ragged", lbl, st.median_us, bytes, linear_attn_flops(kg, N), hw);
+            print_row("ragged", lbl, st, bytes, linear_attn_flops(kg, N), hw,
+                      make_la_measure_cfg(cfg).cache, audit);
         }
     }
 }
 
 void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const HardwareRoofline& hw,
-                    std::uint64_t* flush_ptr, std::size_t flush_bytes) {
+                    L2FlushContext& flush, AuditSummary& audit) {
     std::printf("\n=== Suite 6: CausalConv, GDN Control Proj, and Linear + PDL CausalConv (cold=%d graph=%d) ===\n",
                 cfg.cold_cache, cfg.use_graph);
     auto exec = dev.compute_view();
@@ -785,13 +823,14 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
             Tensor tw(w.span(), DType::BF16, {C, 4});
             Tensor ts(s.span(), DType::BF16, {C, 3});
             Tensor to(o.span(), DType::BF16, {C, T});
-            auto st = time_op(dev, cfg, flush_bytes, flush_ptr,
-                                 [&] { causal_conv1d_silu(tx, tw, ts, ts, to, exec); });
+            auto st = time_op(dev, cfg, flush,
+                              [&] { causal_conv1d_silu(tx, tw, ts, ts, to, exec); });
             const std::uint64_t bytes =
                 static_cast<std::uint64_t>(C) * (2ULL * T + 4ULL + 6ULL) * 2ULL;
             char lbl[64];
             std::snprintf(lbl, sizeof(lbl), "conv1d_silu C=%d T=%d", C, T);
-            print_row("conv", lbl, st.median_us, bytes, 8.0 * C * T, hw);
+            print_row("conv", lbl, st, bytes, 8.0 * C * T, hw, make_la_measure_cfg(cfg).cache,
+                      audit);
         }
         for (int B : {16, 64, 256}) {
             const LinearAttentionGeometry dummy_g{128, 128, 1, 1};
@@ -805,13 +844,14 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
             Tensor tw(w.span(), DType::BF16, {C, 4});
             Tensor to(o.span(), DType::BF16, {C, 1, B});
             auto cv = arena.conv_view(0, B);
-            auto st = time_op(dev, cfg, flush_bytes, flush_ptr,
+            auto st = time_op(dev, cfg, flush,
                               [&] { causal_conv1d_silu(tx, tw, cv, Tensor{}, to, exec); });
             const std::uint64_t bytes =
                 static_cast<std::uint64_t>(C) * (static_cast<std::uint64_t>(B) * 8ULL + 4ULL) * 2ULL;
             char lbl[64];
             std::snprintf(lbl, sizeof(lbl), "conv1d_batched C=%d W=1 B=%d", C, B);
-            print_row("conv", lbl, st.median_us, bytes, 8.0 * C * B, hw);
+            print_row("conv", lbl, st, bytes, 8.0 * C * B, hw, make_la_measure_cfg(cfg).cache,
+                      audit);
         }
     }
 
@@ -846,10 +886,10 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
             Tensor tb(b.span(), DType::FP32, {cs.H, M});
             WorkspaceArena ws{};
 
-            auto st = time_op(dev, cfg, flush_bytes, flush_ptr, [&] {
-                                     gdn_norm_control_proj(tx, tnw, 1e-6F, taw, tbw, tal, tdt, tno,
-                                                           {tg, tb}, ws, exec, true);
-                                 });
+            auto st = time_op(dev, cfg, flush, [&] {
+                gdn_norm_control_proj(tx, tnw, 1e-6F, taw, tbw, tal, tdt, tno, {tg, tb}, ws, exec,
+                                      true);
+            });
             const std::uint64_t bytes =
                 (static_cast<std::uint64_t>(cs.K) * M * 2ULL + cs.K * 2ULL +
                  static_cast<std::uint64_t>(cs.K) * cs.H * 4ULL +
@@ -857,10 +897,11 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
                  static_cast<std::uint64_t>(cs.H) * M * 8ULL);
             char lbl[64];
             std::snprintf(lbl, sizeof(lbl), "gdn_norm_ctrl H=%d K=%d M=%d", cs.H, cs.K, M);
-            print_row("ctrl", lbl, st.median_us, bytes, 4.0 * cs.K * cs.H * M, hw);
+            print_row("ctrl", lbl, st, bytes, 4.0 * cs.K * cs.H * M, hw,
+                      make_la_measure_cfg(cfg).cache, audit);
 
             if (cs.K == 2560) {
-                auto st_p = time_op(dev, cfg, flush_bytes, flush_ptr, [&] {
+                auto st_p = time_op(dev, cfg, flush, [&] {
                     gdn_control_proj(tx, taw, tbw, tal, tdt, {tg, tb}, ws, exec);
                 });
                 const std::uint64_t pbytes =
@@ -868,7 +909,8 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
                      static_cast<std::uint64_t>(cs.K) * cs.H * 4ULL +
                      static_cast<std::uint64_t>(cs.H) * M * 8ULL);
                 std::snprintf(lbl, sizeof(lbl), "gdn_ctrl_proj H=%d K=%d M=%d", cs.H, cs.K, M);
-                print_row("ctrl", lbl, st_p.median_us, pbytes, 4.0 * cs.K * cs.H * M, hw);
+                print_row("ctrl", lbl, st_p, pbytes, 4.0 * cs.K * cs.H * M, hw,
+                          make_la_measure_cfg(cfg).cache, audit);
             }
         }
     }
@@ -944,7 +986,7 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
         }
         DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_cap, 256));
         WorkspaceArena ws(ws_buf.span());
-        wake_gpu_clocks(dev, flush_ptr, flush_bytes);
+        flush.wake_clocks(dev);
 
         for (int M : {1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256, 384,
                       512, 768, 1024, 1536, 2048, 3072, 4096}) {
@@ -961,22 +1003,20 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
             Tensor to2(o2.span().subspan(0, static_cast<std::size_t>(pc.c2) * M * 2ULL),
                        DType::BF16, {pc.c2, M});
 
-            auto st = time_op(dev, cfg, flush_bytes, flush_ptr, [&] {
-                                     ws.reset();
-                                     linear(tx, wb.weight, ttmp, policy, ws, exec);
-                                     causal_conv1d_silu(
-                                         ttmp, tcw, tcs, tcs, CausalConvSplitOutputs{to0, to1, to2},
-                                         exec,
-                                         CausalConvOptions{.width = 4,
-                                                           .apply_silu = true,
-                                                           .pdl_dependent = true});
-                                 });
+            auto st = time_op(dev, cfg, flush, [&] {
+                ws.reset();
+                linear(tx, wb.weight, ttmp, policy, ws, exec);
+                causal_conv1d_silu(
+                    ttmp, tcw, tcs, tcs, CausalConvSplitOutputs{to0, to1, to2}, exec,
+                    CausalConvOptions{.width = 4, .apply_silu = true, .pdl_dependent = true});
+            });
             const std::uint64_t bytes = wb.model_weight_bytes +
                                         static_cast<std::uint64_t>(pc.K) * M * 2ULL +
                                         static_cast<std::uint64_t>(pc.C) * ((M + 6ULL) * 2ULL + 4 * tap_bytes);
             char lbl[64];
             std::snprintf(lbl, sizeof(lbl), "%s lin+pdl_conv M=%d", pc.name, M);
-            print_row("projconv", lbl, st.median_us, bytes, 2.0 * pc.C * pc.K * M, hw);
+            print_row("projconv", lbl, st, bytes, 2.0 * pc.C * pc.K * M, hw,
+                      make_la_measure_cfg(cfg).cache, audit, /*intra_call_reuse=*/true);
             if (split) {
                 // The convolution takes a single contiguous input. A split QKV projection
                 // therefore needs three independent per-partition weights and states.
@@ -991,7 +1031,7 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
                     kernels[i] = Tensor(cw.span().subspan(i * plane, plane), tap_type, {c, 4});
                     states[i] = Tensor(cs.span().subspan(offset * 3, c * 6ULL), DType::BF16, {c, 3});
                 }
-                const auto split_stats = time_op(dev, cfg, flush_bytes, flush_ptr, [&] {
+                const auto split_stats = time_op(dev, cfg, flush, [&] {
                     ws.reset();
                     linear_split(tx, wb.weight, slices, policy, ws, exec);
                     for (int i = 0; i < 3; ++i) {
@@ -1000,7 +1040,8 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
                     }
                 });
                 std::snprintf(lbl, sizeof(lbl), "%s split+3pdl_conv M=%d", pc.name, M);
-                print_row("projconv", lbl, split_stats.median_us, bytes, 2.0 * pc.C * pc.K * M, hw);
+                print_row("projconv", lbl, split_stats, bytes, 2.0 * pc.C * pc.K * M, hw,
+                          make_la_measure_cfg(cfg).cache, audit, /*intra_call_reuse=*/true);
             }
         }
     }
@@ -1018,38 +1059,40 @@ int main(int argc, char** argv) {
         else if (arg == "--graph" && i + 1 < argc) cfg.use_graph = std::stoi(argv[++i]) != 0;
         else if (arg == "--warmup" && i + 1 < argc) cfg.warmup = std::stoi(argv[++i]);
         else if (arg == "--repeat" && i + 1 < argc) cfg.repeat = std::stoi(argv[++i]);
+        else if (arg == "--flush-mib" && i + 1 < argc) cfg.flush_mib = std::stoull(argv[++i]);
         else if (arg == "--body-timing") cfg.body_timing = true;
         else if (arg == "--graph-batch" && i + 1 < argc) cfg.graph_batch = std::stoi(argv[++i]);
         else if (arg == "--body" && i + 1 < argc) cfg.body_timing = std::stoi(argv[++i]) != 0;
     }
 
-    if (cfg.graph_batch < 1 || (cfg.graph_batch > 1 && (!cfg.body_timing || !cfg.use_graph))) {
-        throw std::invalid_argument("graph batch must be positive and requires graph body timing");
-    }
-    DeviceContext dev(0);
-    const auto hw = detect_roofline(dev);
-    std::printf("Device: %s | Sustained Read: %.2f GB/s | BF16: %.2f TF | SMs: %d\n", hw.name,
-                hw.sustained_read_gbs, hw.bf16_f32_tflops, dev.multiprocessor_count());
+    const auto mcfg = make_la_measure_cfg(cfg);
+    validate_unindexed_measure_config(mcfg);
 
-    constexpr std::size_t kFlushBytes = 256ULL << 20;
-    DeviceBuffer flush_buf(dev.device_id(), kFlushBytes);
-    fill_f32(flush_buf, kFlushBytes / 4, 0x4c324576ULL, -1.0F, 1.0F);
-    CUDA_CHECK(cudaDeviceSynchronize());
-    auto* flush_ptr = reinterpret_cast<std::uint64_t*>(flush_buf.data());
-    wake_gpu_clocks(dev, flush_ptr, kFlushBytes);
+    DeviceContext dev(0);
+    L2FlushContext flush(dev, cfg.flush_mib << 20);
+    flush.wake_clocks(dev);
+    const auto hw = detect_roofline(dev, &flush);
+    AuditSummary audit{};
+    std::printf("Device: %s | Live Read: %.2f GB/s | Profile Read: %.2f GB/s | BF16: %.2f TF | "
+                "SMs: %d | Flush: %zu MiB (%.1fx L2) | %s%s%s %s\n",
+                hw.name, hw.live_read_gbs, hw.sustained_read_gbs, hw.bf16_f32_tflops,
+                dev.multiprocessor_count(), flush.bytes() >> 20, flush.l2_multiplier(),
+                protocol_name(mcfg.cache), mcfg.cache == CacheProtocol::WarmUpperBound ? " " : "",
+                warm_marker(mcfg.cache), timing_name(mcfg.timing));
 
     if (cfg.suite == "all" || cfg.suite == "decode")
-        run_suite1_decode(dev, cfg, hw, flush_ptr, kFlushBytes);
+        run_suite1_decode(dev, cfg, hw, flush, audit);
     if (cfg.suite == "all" || cfg.suite == "record")
-        run_suite2_record(dev, cfg, hw, flush_ptr, kFlushBytes);
+        run_suite2_record(dev, cfg, hw, flush, audit);
     if (cfg.suite == "all" || cfg.suite == "fold")
-        run_suite3_fold(dev, cfg, hw, flush_ptr, kFlushBytes);
+        run_suite3_fold(dev, cfg, hw, flush, audit);
     if (cfg.suite == "all" || cfg.suite == "chunked")
-        run_suite4_chunked(dev, cfg, hw, flush_ptr, kFlushBytes);
+        run_suite4_chunked(dev, cfg, hw, flush, audit);
     if (cfg.suite == "all" || cfg.suite == "ragged")
-        run_suite5_ragged(dev, cfg, hw, flush_ptr, kFlushBytes);
+        run_suite5_ragged(dev, cfg, hw, flush, audit);
     if (cfg.suite == "all" || cfg.suite == "aux")
-        run_suite6_aux(dev, cfg, hw, flush_ptr, kFlushBytes);
+        run_suite6_aux(dev, cfg, hw, flush, audit);
 
+    print_audit_footer(flush, mcfg, hw, audit);
     return 0;
 }

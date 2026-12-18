@@ -1,23 +1,25 @@
 #pragma once
 
 // Logical traffic counts each external operand once, including the projection,
-// tap and coefficient tensors. Cold runs evict L2 before every single call (graph_batch=1).
-void bench_mhc_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t flush_bytes,
-                     std::uint64_t* flush_buf) {
+// tap and coefficient tensors. Cold runs evict L2 before every single call (calls=1).
+void bench_mhc_suite(const DeviceContext& dev, const BenchCfg& cfg, const L2FlushContext& flush,
+                     const HardwareRoofline& hw, AuditSummary& audit) {
     if (cfg.inplace && cfg.suite == "mhc")
         throw std::invalid_argument("mHC sweep requires disjoint replay inputs");
-    if (cfg.cold_cache && cfg.use_graph && cfg.graph_batch > 1)
-        throw std::invalid_argument("mHC cold sweep requires --graph-batch 1 (per-call L2 eviction)");
+    const auto mcfg = make_measure_cfg(cfg);
+    validate_unindexed_measure_config(mcfg);
     const auto exec     = dev.compute_view();
     const auto& profile = common::target_chip_profile(dev.device_id());
     const bool spark    = std::strcmp(profile.name, "dgx_spark") == 0;
-    const double read   = spark ? 251.4 : profile.hbm_bw_gbps;
-    const double copy   = spark ? 236.9 : profile.hbm_bw_gbps;
+    const double read   = spark ? 251.4 : hw.sustained_read_gbs;
+    const double copy   = spark ? 236.9 : hw.sustained_read_gbs;
     std::printf(
-        "mHC S=4 alias=disjoint graph=%d batch=%d cold=%d flush_MiB=%zu warmup=%d repeat=%d "
-        "read=%.1f copy=%.1f GB/s (flush before each call)\n",
-        cfg.use_graph, cfg.use_graph ? cfg.graph_batch : 1, cfg.cold_cache, flush_bytes >> 20,
-        cfg.warmup, cfg.repeat, read, copy);
+        "mHC S=4 alias=disjoint protocol=%s%s%s timing=%s calls=%d flush_MiB=%zu(%.1fx L2) "
+        "warmup=%d repeat=%d live_read=%.1f read=%.1f copy=%.1f GB/s\n",
+        protocol_name(mcfg.cache), mcfg.cache == CacheProtocol::WarmUpperBound ? " " : "",
+        warm_marker(mcfg.cache), timing_name(mcfg.timing), mcfg.calls_per_sample,
+        flush.bytes() >> 20, flush.l2_multiplier(), mcfg.warmup, mcfg.repeat, hw.live_read_gbs,
+        read, copy);
     constexpr int max_m = 4096;
     for (int h : {4096, 5120}) {
         const MhcGeometry g{h, 4};
@@ -53,11 +55,15 @@ void bench_mhc_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t 
                               {Tensor(nq.buf.span(), DType::FP32, {4, m}),
                                Tensor(nc.buf.span(), DType::FP32, {4, 4, m})}};
             auto measure = [&](const char* name, std::size_t bytes, double ceiling, auto fn) {
-                auto st   = run_timing(dev, cfg, flush_bytes, flush_buf, fn);
-                double bw = bytes / (st.median_us * 1000.);
+                auto st = run_timing(dev, cfg, flush, fn);
+                const auto chk = evaluate_roofline_check(
+                    hw, st, WorkloadModel::total_io(static_cast<double>(bytes)), mcfg.cache);
+                audit.record(chk);
+                const char* flag = chk.flag_over_live_bw ? " [CHECK:OVER_LIVE_BW]" : "";
                 std::printf(
-                    "%s H=%d M=%d %.3f us %.3f GB/s %.2f%% Roofline bytes=%zu min=%.3f p95=%.3f\n",
-                    name, h, m, st.median_us, bw, bw * 100 / ceiling, bytes, st.min_us, st.p95_us);
+                    "%s H=%d M=%d %.3f us %.3f GB/s %.2f%% Roofline bytes=%zu min=%.3f p95=%.3f%s\n",
+                    name, h, m, st.median_us, chk.eff_bw_gbs, chk.eff_bw_gbs * 100 / ceiling, bytes,
+                    st.min_us, st.p95_us, flag);
             };
             const std::size_t block = ty.bytes(), res = tx.bytes(),
                               coeff = prev.post.bytes() + prev.mix.bytes();

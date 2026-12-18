@@ -5,8 +5,8 @@
 namespace ninfer::ops::bench_attn {
 
 inline void run_vision_suite(const DeviceContext& dev, const bench::HardwareRoofline& hw,
-                             const BenchConfig& cfg, std::uint64_t* flush_buf,
-                             std::size_t flush_bytes, std::vector<BenchRecord>& out) {
+                             const BenchConfig& cfg, const bench::L2FlushContext& flush,
+                             std::vector<BenchRecord>& out) {
     const auto exec      = dev.compute_view();
     const bool use_graph = resolve_graph(cfg, false);
 
@@ -60,8 +60,8 @@ inline void run_vision_suite(const DeviceContext& dev, const bench::HardwareRoof
         DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_bytes, 256));
         WorkspaceArena ws(ws_buf.span());
 
-        auto ts = bench::measure_op(
-            dev, use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat, flush_bytes, flush_buf,
+        auto ts = time_attn_op(
+            dev, cfg, use_graph, flush,
             [&]() {
                 ws.reset();
                 if (vc.varlen) {

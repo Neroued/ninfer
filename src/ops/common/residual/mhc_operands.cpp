@@ -57,8 +57,9 @@ Plan select(Form form, MhcGeometry g, int columns) {
     }
     case Form::Post:
         if (columns <= 32) return post(128, 8, 32);
-        // Two elements per lane spread the cold reads over twice as many
-        // CTAs without a shared coefficient staging barrier.
+        // Keep the four-value tile while the grid fits in one wave. Pairs
+        // improve utilization as the second wave fills, without a barrier.
+        if (columns <= 48) return post(128, 4, 48);
         if (columns <= 64) return post(128, 2, 64);
         if (columns <= 128) return post(128, 8, 128);
         if (columns <= 256) return post(256, 4, 256);

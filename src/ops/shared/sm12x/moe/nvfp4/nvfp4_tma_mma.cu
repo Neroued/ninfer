@@ -868,6 +868,24 @@ __device__ __forceinline__ void restore(typename Shared<S>::Panel& tile, Csf32Sc
     }
 }
 
+// Each short down job consumes the compressed weight panel once. Keep
+// the repeatedly read input and the partial sums ahead of it in L2.
+template <class S>
+__device__ __forceinline__ void load_panel(void* dst, const CUtensorMap* map, int k, int row,
+                                           std::uint64_t* barrier, bool weight) {
+    if constexpr (S::cache && !S::gate && S::columns <= 64) {
+        const auto policy = weight ? common::l2_streaming_policy() : common::l2_retained_policy();
+        asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.tile.mbarrier::complete_tx::bytes.L2::cache_hint "
+                     "[%0], [%1, {%2, %3}], [%4], %5;"
+                     :
+                     : "r"(common::smem_addr(dst)), "l"(map), "r"(k), "r"(row),
+                       "r"(common::smem_addr(barrier)), "l"(policy)
+                     : "memory");
+    } else {
+        common::tma_load_2d(dst, map, k, row, barrier);
+    }
+}
+
 template <class S>
 __device__ __forceinline__ void produce(Shared<S>& tile, const Maps& maps, int row, int row0,
                                         int begin, int rotation, int steps, int intermediate,
@@ -905,13 +923,13 @@ __device__ __forceinline__ void produce(Shared<S>& tile, const Maps& maps, int r
             const bool copy_scale = S::step == 256 || !(kt & 1);
             common::cta_mbarrier_expect_tx(
                 tile.full + stage, (64 + S::columns) * bytes + (copy_scale ? S::columns * 16 : 0));
-            common::tma_load_2d(tile.weights[stage], &maps.weights, physical * bytes, row,
-                                tile.full + stage);
+            load_panel<S>(tile.weights[stage], &maps.weights, physical * bytes, row,
+                                tile.full + stage, true);
             if constexpr (S::gate)
                 common::tma_load_2d(tile.weights[stage] + 32 * bytes, &maps.weights,
                                     physical * bytes, row + intermediate, tile.full + stage);
-            common::tma_load_2d(tile.inputs[stage], &maps.inputs, physical * bytes, begin,
-                                tile.full + stage);
+            load_panel<S>(tile.inputs[stage], &maps.inputs, physical * bytes, begin,
+                                tile.full + stage, false);
             if (copy_scale)
                 common::tma_load_2d(tile.input_scales[S::step == 256 ? stage : (kt / 2) % 2],
                                     &maps.scales, physical * (S::step / 16) / 16 * 16, begin,

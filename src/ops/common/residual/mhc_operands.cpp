@@ -26,28 +26,35 @@ Plan select(Form form, MhcGeometry g, int columns) {
         return {Method::Generic, 0, 0, 0, 0, Unlimited};
     // Each public form owns its cache-independent schedule and reduction crossovers.
     switch (form) {
-    case Form::Pre:
+    case Form::Pre: {
         if (columns == 1)
             return {Method::VectorProjection, 0, kHidden / 512, kHidden / 8 + 32, 8, 1};
-        if (columns <= 8) return projection(kHidden, 64, kHidden / 8 + 32, 8, 8);
+        // One vector per worker overlaps the immutable X reload with projection.
+        // Wider rows favor fewer finish warps as the number of columns grows.
+        const int vector_end = kHidden == 4096 ? 96 : 8;
+        if (columns <= vector_end) return projection(kHidden, 64, kHidden / 8 + 32, 8, vector_end);
         if (columns <= 64) return projection(kHidden, 64, kHidden / 16 + 32, 16, 64);
         if (columns <= 128) return projection(kHidden, 128, 512, 4, 128);
-        if (columns <= 256) return projection(kHidden, 128, 128, 8, 256);
-        if (columns <= 608) return projection(kHidden, 256, 128, 8, 608);
+        if (columns <= 608) return projection(kHidden, 128, 128, 8, 608);
         return {Method::ClusterProjection, 0, 0, 0, 0, Unlimited};
+    }
     case Form::ExpandPre:
         if (columns == 1)
             return {Method::VectorProjection, 0, kHidden / 512, kHidden / 8 + 32, 8, 1};
-        if (columns <= 32) return projection(kHidden, 64, kHidden / 16 + 32, 16, 32);
-        if (columns <= 64) return projection(kHidden, 128, 256, 8, 64);
+        if (columns <= 16) return projection(kHidden, 64, kHidden / 16 + 32, 16, 16);
+        if (columns <= 96) return projection(kHidden, 64, kHidden / 8 + 32, 8, 96);
         if (columns <= 512) return projection(kHidden, 256, 128, 8, 512);
         return {Method::ClusterProjection, 0, 0, 0, 0, Unlimited};
-    case Form::PostPre:
-        if (columns <= 24) return projection(kHidden, 64, kHidden / 16 + 32, 16, 24);
-        if (columns <= 32) return projection(kHidden, 64, kHidden / 8 + 32, 8, 32);
+    case Form::PostPre: {
+        if (columns <= 16) return projection(kHidden, 64, kHidden / 16 + 32, 16, 16);
+        // A dependent finish can start as the last eight-column partition is issued.
+        const int dependent_end = kHidden == 4096 ? 128 : 96;
+        if (columns <= dependent_end)
+            return projection(kHidden, 64, kHidden / 8 + 32, 8, dependent_end);
         if (columns <= 128) return projection(kHidden, 128, 512, 4, 128);
         if (columns < 448) return projection(kHidden, 128, 128, 8, 447);
         return {Method::ClusterProjection, 0, 0, 0, 0, Unlimited};
+    }
     case Form::Post:
         if (columns <= 32) return post(128, 8, 32);
         if (columns <= 64) return post(128, 4, 64);

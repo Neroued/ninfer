@@ -36,21 +36,12 @@ void launch_projection(Operands o, float* scratch, const ExecutionView& e) {
     const auto tiles = ((std::int64_t(o.columns) + Tokens - 1) / Tokens) * (D / Hidden);
     for (std::int64_t offset = 0; offset < tiles; offset += GridLimit) {
         const auto count = static_cast<unsigned>(std::min(GridLimit, tiles - offset));
-        if constexpr (Hidden == 64) {
-            // Three partitions of eight tokens give 192 CTAs at D=4096.
-            // Use four warps and four BF16 elements per lane to leave room
-            // for the dependent finish while the last wave is resident.
-            const auto partition = [&]<int Threads>() {
-                projection_partition_kernel<D, F, Hidden, Threads, Tap>
-                    <<<count, Threads, 0, cuda_stream_of(e)>>>(o, scratch, offset);
-            };
-            if constexpr (D == 4096 && F == Form::PostPre) {
-                if (o.columns > 16 && o.columns <= 24)
-                    partition.template operator()<128>();
-                else
-                    partition.template operator()<256>();
-            } else
-                partition.template operator()<256>();
+        if constexpr (Hidden == 64 || Tokens == 8) {
+            // Stage the whole partition. For a 128-wide pre tile the 32 KiB
+            // shared footprint limits residency before the thread count does.
+            constexpr int Threads = Hidden == 128 ? 128 : 256;
+            projection_partition_kernel<D, F, Hidden, Tokens, Threads, Tap>
+                <<<count, Threads, 0, cuda_stream_of(e)>>>(o, scratch, offset);
         } else
             projection_mma_kernel<D, F, Hidden, Tokens, Tap>
                 <<<count, ProjectionSchedule<Tokens>::kThreads, 0, cuda_stream_of(e)>>>(o, scratch,
@@ -122,25 +113,37 @@ void launch_pre(Operands o, Plan p, float* scratch, const ExecutionView& e) {
         }
         return;
     }
-    if (p.hidden_tile == 64)
-        launch_projection<D, F, 64, 8, Tap>(o, scratch, e);
-    else if (p.hidden_tile == 128)
+    if (p.hidden_tile == 64) {
+        // At 80 hidden partitions the eight-column tile needs a third wave
+        // beyond 48 columns. Reuse each weight tile across two warp pairs.
+        if constexpr (D == 5120 && F == Form::Pre) {
+            if (o.columns > 48)
+                launch_projection<D, F, 64, 16>(o, scratch, e);
+            else
+                launch_projection<D, F, 64, 8>(o, scratch, e);
+        } else
+            launch_projection<D, F, 64, 8, Tap>(o, scratch, e);
+    } else if constexpr (F == Form::Pre) {
+        if (p.output_threads == 128)
+            launch_projection<D, F, 128, 8>(o, scratch, e);
+        else
+            launch_projection<D, F, 128, 16>(o, scratch, e);
+    } else if constexpr (F == Form::PostPre)
         launch_projection<D, F, 128, 16, Tap>(o, scratch, e);
-    else if constexpr (F == Form::Pre || F == Form::ExpandPre)
-        launch_projection<D, F, 256, 32, Tap>(o, scratch, e);
     else
-        throw std::logic_error("mhc: invalid post-pre projection plan");
+        launch_projection<D, F, 256, 32>(o, scratch, e);
     if constexpr (F == Form::ExpandPre) {
-        if (p.output_threads == (D / 16 + 32))
+        if (p.output_threads == (D / 8 + 32))
+            launch_dependent_finish<
+                (D / 8 + 32), expand_finish_kernel<D, Gamma, (D / 8 + 32), 8, D / 64, true>>(
+                o.columns, e, o, scratch, D / 64);
+        else if (p.output_threads == (D / 16 + 32))
             launch_dependent_finish<
                 (D / 16 + 32), expand_finish_kernel<D, Gamma, (D / 16 + 32), 16, D / 64, true>>(
                 o.columns, e, o, scratch, D / 64);
-        else if (p.output_threads == 128)
+        else
             expand_finish_kernel<D, Gamma, 128, 8, D / 256>
                 <<<o.columns, 128, 0, cuda_stream_of(e)>>>(o, scratch, p.partials);
-        else
-            expand_finish_kernel<D, Gamma, 256, 8, D / 128>
-                <<<o.columns, 256, 0, cuda_stream_of(e)>>>(o, scratch, p.partials);
     } else {
         if constexpr (F == Form::PostPre) o.residual = o.updated;
         if (p.output_threads == (D / 8 + 32))
@@ -151,14 +154,10 @@ void launch_pre(Operands o, Plan p, float* scratch, const ExecutionView& e) {
             launch_dependent_finish<(D / 16 + 32), pre_finish_kernel<D, Gamma, (D / 16 + 32), 16,
                                                                      D / 64, true, F == Form::Pre>>(
                 o.columns, e, o, scratch, D / 64);
-        else if (p.output_threads == 128) {
-            if (p.partials == D / 128)
-                pre_finish_kernel<D, Gamma, 128, 8, D / 128, false, false, true>
-                    <<<o.columns, 128, 0, cuda_stream_of(e)>>>(o, scratch, D / 128);
-            else
-                pre_finish_kernel<D, Gamma, 128, 8, D / 256, false, false, true>
-                    <<<o.columns, 128, 0, cuda_stream_of(e)>>>(o, scratch, D / 256);
-        } else if (p.output_threads == 512)
+        else if (p.output_threads == 128)
+            pre_finish_kernel<D, Gamma, 128, 8, D / 128, false, false, true>
+                <<<o.columns, 128, 0, cuda_stream_of(e)>>>(o, scratch, D / 128);
+        else if (p.output_threads == 512)
             pre_finish_kernel<D, Gamma, 512, 4, D / 128>
                 <<<o.columns, 512, 0, cuda_stream_of(e)>>>(o, scratch, p.partials);
         else

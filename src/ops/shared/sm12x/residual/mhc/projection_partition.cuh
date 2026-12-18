@@ -6,12 +6,13 @@
 
 namespace ninfer::ops::sm12x::residual::mhc {
 // Stage a complete hidden partition at once. Loading uses the full CTA, while
-// two MMA warps produce the 24 coefficients and the residual square sum in the
-// unused eight rows. Each CTA owns every residual stream, including in-place writes.
-template <int D, Form F, int Hidden, int Threads, bool Tap = false>
+// each pair of MMA warps projects eight columns and uses the spare eight rows
+// for that group's X*X^T diagonal. Each CTA owns all streams of its tile.
+template <int D, Form F, int Hidden, int Tokens, int Threads, bool Tap = false>
 __global__ __launch_bounds__(Threads) void projection_partition_kernel(Operands o, float* partial,
                                                                        std::int64_t tile_offset) {
-    constexpr int Tokens = 8, Parts = D / Hidden, Vector = Tokens * Hidden / Threads;
+    constexpr int Parts = D / Hidden, Vector = Tokens * Hidden / Threads;
+    static_assert(Tokens % 8 == 0 && Tokens / 4 <= Threads / 32);
     static_assert(Hidden % 64 == 0 && D % Hidden == 0);
     static_assert(Vector == 2 || Vector == 4 || Vector == 8);
     // The dependent finish can prepare independent inputs while this grid projects.
@@ -75,15 +76,17 @@ __global__ __launch_bounds__(Threads) void projection_partition_kernel(Operands 
     }
     common::cp_wait<0>();
     __syncthreads();
-    if (warp < 2) {
+    if (warp < Tokens / 4) {
+        const int group = (warp / 2) * 8;
         float accum[4] = {};
 #pragma unroll
         for (int s = 0; s < 4; ++s) {
 #pragma unroll
             for (int k = 0; k < Hidden / 16; ++k) {
-                const int row = warp * 16 + (lane & 7) + (((lane >> 3) & 1) * 8);
+                const int row = (warp & 1) * 16 + (lane & 7) + (((lane >> 3) & 1) * 8);
                 const int col = k * 16 + (lane >> 4) * 8;
-                const int t = lane & 7, xc = k * 16 + (((lane >> 3) & 1) * 8), xt = row - 24;
+                const int t = group + (lane & 7), xt = group + row - 24;
+                const int xc = k * 16 + (((lane >> 3) & 1) * 8);
                 const auto* ap = row < 24 ? a[s] + row * Hidden + projection_shared_column(row, col)
                                           : x[s] + xt * Hidden + projection_shared_column(xt, col);
                 unsigned af[4], bf[2];
@@ -95,10 +98,11 @@ __global__ __launch_bounds__(Threads) void projection_partition_kernel(Operands 
                                  bf[0], bf[1]);
             }
         }
-        const int row = warp * 16 + (lane >> 2), token = 2 * (lane & 3);
+        const int row = (warp & 1) * 16 + (lane >> 2), token = 2 * (lane & 3);
         const auto store = [&](int r, int t, float value) {
-            if (m0 + t < o.columns && (r < 24 || r == 24 + t))
-                partial[((m0 + t) * Parts + part) * 32 + (r < 24 ? r : 24)] = value;
+            const auto m = m0 + group + t;
+            if (m < o.columns && (r < 24 || r == 24 + t))
+                partial[(m * Parts + part) * 32 + (r < 24 ? r : 24)] = value;
         };
         store(row, token, accum[0]);
         store(row, token + 1, accum[1]);

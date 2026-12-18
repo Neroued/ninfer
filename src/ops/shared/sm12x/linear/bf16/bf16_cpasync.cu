@@ -166,9 +166,10 @@ bool try_launch_pair(const Tensor& x0, const Tensor& x1, const Weight& w0, const
 
 bool dispatch_bf16_cpasync(std::uint32_t id, const Bf16LaunchArgs& a) {
     constexpr auto base = kSpecCpAsync_64x16_K128;
-    if (a.k == base.static_k && !a.is_split && !a.bias && !a.residual && !a.split_partials &&
-        a.m % base.tile.m == 0 && a.m / base.tile.m <= 65535 &&
-        launch_short_projection<false>({a.x, a.w, {a.out, a.m}}, {}, a.n, a.device_id, a.stream, id)) {
+    if (!sm12x::occ_probe_active() && a.k == base.static_k && !a.is_split && !a.bias &&
+        !a.residual && !a.split_partials && a.m % base.tile.m == 0 && a.m / base.tile.m <= 65535 &&
+        launch_short_projection<false>({a.x, a.w, {a.out, a.m}}, {}, a.n, a.device_id, a.stream,
+                                       id)) {
         return true;
     }
     auto go = [&]<GemmKernelSpec Spec>() {
@@ -179,9 +180,9 @@ bool dispatch_bf16_cpasync(std::uint32_t id, const Bf16LaunchArgs& a) {
         return true;
     };
     switch (id) {
+    case kBf16CpAsync_16x16_K64: return go.template operator()<kSpecCpAsync_16x16_K64>();
     case kBf16CpAsync_32x16_K64: return go.template operator()<kSpecCpAsync_32x16_K64>();
     case kBf16CpAsync_32x32_K128: return go.template operator()<kSpecCpAsync_32x32_K128>();
-    case kBf16CpAsync_32x32_K192: return go.template operator()<kSpecCpAsync_32x32_K192>();
     case kBf16CpAsync_32x64_K256: return go.template operator()<kSpecCpAsync_32x64_K256>();
     case kBf16CpAsync_64x32_K64: return go.template operator()<kSpecCpAsync_64x32_K64>();
     case kBf16CpAsync_64x64_K64: return go.template operator()<kSpecCpAsync_64x64_K64>();

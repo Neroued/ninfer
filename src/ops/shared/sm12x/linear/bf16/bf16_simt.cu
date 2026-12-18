@@ -13,12 +13,18 @@ bool dispatch_bf16_simt(std::uint32_t id, const Bf16LaunchArgs& a) {
         return true;
     };
     switch (id) {
-    case kBf16Simt_R1_T8_KW8: return go.template operator()<kSpecSimt_R1_T8_KW8>();
+    case kBf16Simt_R1_T2_KW8: return go.template operator()<kSpecSimt_R1_T2_KW8>();
+    case kBf16Simt_R1_T2_KW16: return go.template operator()<kSpecSimt_R1_T2_KW16>();
     case kBf16Simt_R16_RPW4_T2: return go.template operator()<kSpecSimt_R16_RPW4_T2>();
     case kBf16Simt_R16_RPW4_T3: return go.template operator()<kSpecSimt_R16_RPW4_T3>();
     case kBf16Simt_R16_RPW4_T4: return go.template operator()<kSpecSimt_R16_RPW4_T4>();
     case kBf16Simt_R4_T2_KW2: return go.template operator()<kSpecSimt_R4_T2_KW2>();
     case kBf16Simt_R4_T4_KW2: return go.template operator()<kSpecSimt_R4_T4_KW2>();
+    case kBf16Simt_R1_T8_KW8: return go.template operator()<kSpecSimt_R1_T8_KW8>();
+    case kBf16Simt_R1_T4_KW8: return go.template operator()<kSpecSimt_R1_T4_KW8>();
+    case kBf16Simt_R1_T4_KW16: return go.template operator()<kSpecSimt_R1_T4_KW16>();
+    case kBf16Simt_R1_T8_KW8_Dyn: return go.template operator()<kSpecSimt_R1_T8_KW8_Dyn>();
+    case kBf16Simt_R1_T8_KW16_Dyn: return go.template operator()<kSpecSimt_R1_T8_KW16_Dyn>();
     default: return false;
     }
 }

@@ -11,7 +11,7 @@
 #include "common/numeric/math.h"
 #include "shared/sm12x/linear/core/spec.cuh"
 #include "shared/sm12x/linear/core/tile_scheduler.cuh"
-#include "shared/sm12x/linear/epilogue/epilogue.cuh"
+#include "shared/sm12x/linear/bf16/bf16_dispatch_helper.cuh"
 
 #include <cuda_bf16.h>
 #include <cstdint>
@@ -57,7 +57,7 @@ constexpr int bf16_cpasync_smem_bytes_paired() {
 template <GemmKernelSpec Spec, bool FullM, bool FullN, bool FullK, class Output, class Epilogue,
           bool Paired = false, bool Streaming = false>
 __device__ __forceinline__ void bf16_cpasync_mma_body(
-    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w, Output output,
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w, const Output& output,
     Epilogue epilogue, float* __restrict__ split_partials, RuntimeTileSchedule sched, TileWork tw,
     std::int32_t rows, std::int32_t runtime_k, std::int32_t tokens) {
     constexpr int BM       = Spec.tile.m;
@@ -263,6 +263,7 @@ __device__ __forceinline__ void bf16_cpasync_mma_body(
             output, smem_raw, acc, row0, tok0, rows, tokens);
     } else {
         if (tw.is_split_partial) {
+            if (threadIdx.x == 0) { pdl::trigger_dependents(); }
             if (sched.split_k_mode == common::SplitKMode::Uniform) {
                 UniformSplitKPartialOutput po{split_partials, rows, tokens, tw.partial_slot};
 #pragma unroll
@@ -295,16 +296,22 @@ __device__ __forceinline__ void bf16_cpasync_mma_body(
             return;
         }
 
-        // Direct writeback, including split panels with aligned pairs.
+        // Direct CTA-bound writeback (contiguous & SingleSegSplit, vectorized across all epilogues).
+        const ContiguousBf16Output tile_out = bind_bf16_tile_output(output, row0);
+        const int out_row0                  = kIsBf16SingleSegOutput<Output> ? 0 : row0;
+        const int out_rows                  = kIsBf16SingleSegOutput<Output> ? BM : rows;
 #pragma unroll
         for (int mi = 0; mi < kMmaM; ++mi) {
-            const int gr = row0 + wm * WM + mi * 16 + gid;
+            const int lr    = wm * WM + mi * 16 + gid;
+            const int out_r = out_row0 + lr;
+            const int ep_r  = row0 + lr;
 #pragma unroll
             for (int ni = 0; ni < kMmaN; ++ni) {
                 const int gt = tok0 + wn * WN + ni * 8 + 2 * lid;
                 const float4 v =
                     make_float4(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3]);
-                dispatch_store_mma_fragment<false, FullM, Streaming>(output, epilogue, gr, gt, v, rows, tokens);
+                store_bf16_mma_fragment_warp<Streaming, false, !FullM>(
+                    tile_out, epilogue, out_r, ep_r, gt, v, out_rows, rows, tokens);
             }
         }
     }
@@ -313,9 +320,9 @@ __device__ __forceinline__ void bf16_cpasync_mma_body(
 template <GemmKernelSpec Spec, bool FullM, bool FullN, bool FullK, class Output, class Epilogue,
           bool Paired = false>
 __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_cpasync_mma_kernel(
-    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w, Output output,
-    Epilogue epilogue, float* __restrict__ split_partials, RuntimeTileSchedule sched,
-    std::int32_t rows, std::int32_t runtime_k, std::int32_t tokens) {
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
+    const __grid_constant__ Output output, Epilogue epilogue, float* __restrict__ split_partials,
+    RuntimeTileSchedule sched, std::int32_t rows, std::int32_t runtime_k, std::int32_t tokens) {
     const auto tile = decode_tile_work(sched, static_cast<int>(blockIdx.x));
     if (!tile.valid) { return; }
     bf16_cpasync_mma_body<Spec, FullM, FullN, FullK, Output, Epilogue, Paired>(
@@ -328,20 +335,20 @@ inline void launch_bf16_cpasync_mma(const __nv_bfloat16* x, const __nv_bfloat16*
                                     const RuntimeTileSchedule& sched, std::int32_t m,
                                     std::int32_t k, std::int32_t n, int dev, cudaStream_t stream) {
     constexpr int kSmem = bf16_cpasync_smem_bytes_paired<Spec, Epilogue, Paired>();
-    if (sm12x::maybe_capture_occ(
-            bf16_cpasync_mma_kernel<Spec, true, true, true, Output, Epilogue, Paired>,
-            Spec.threads(), kSmem)) {
-        return;
-    }
     const bool full_m   = (m % Spec.tile.m) == 0;
     const bool full_n   = (n % Spec.tile.n) == 0;
     const bool full_k   = (k % Spec.tile.k) == 0;
     const dim3 grid(static_cast<unsigned>(sched.grid_ctas), 1, 1);
     const dim3 block(static_cast<unsigned>(Spec.threads()), 1, 1);
 
+    bool probed = false;
     auto run = [&]<bool FM, bool FN, bool FK>() {
         constexpr auto kernel =
             bf16_cpasync_mma_kernel<Spec, FM, FN, FK, Output, Epilogue, Paired>;
+        if (sm12x::maybe_capture_occ(kernel, Spec.threads(), kSmem)) {
+            probed = true;
+            return;
+        }
         common::prepare_shared<kSmem, kernel>(dev);
         kernel<<<grid, block, kSmem, stream>>>(x, w, output, epilogue, split_partials, sched, m, k, n);
         CUDA_CHECK(cudaGetLastError());
@@ -353,14 +360,15 @@ inline void launch_bf16_cpasync_mma(const __nv_bfloat16* x, const __nv_bfloat16*
     } else {
         run.template operator()<false, false, false>();
     }
+    if (probed) { return; }
 
     if (sched.split_k_mode != common::SplitKMode::None) {
         if constexpr (Paired) {
             launch_split_k_swiglu_reduce(sched, split_partials, m / 2, n, Spec.tile.m, Spec.tile.n,
                                          output.data, epilogue.product, stream);
         } else {
-            launch_split_k_reduce(sched, split_partials, m, n, Spec.tile.m, Spec.tile.n, output,
-                                  epilogue, stream);
+            launch_bf16_split_k_reduce<Spec.tile.m, Spec.tile.n>(
+                sched, split_partials, m, n, output, epilogue, stream);
             CUDA_CHECK(cudaGetLastError());
         }
     }

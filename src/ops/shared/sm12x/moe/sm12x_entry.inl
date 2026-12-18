@@ -922,7 +922,9 @@ void routed_moe(const ActivationPacket& x, const RoutedMoeSpec& spec,
             preq.kind        = kind;
             preq.codes       = reinterpret_cast<const std::uint8_t*>(x.opaque_storage.data) + sub.code_offset;
             preq.scales      = reinterpret_cast<const std::uint8_t*>(x.opaque_storage.data) + sub.scale_offset;
-            preq.fp8_group_k = (kind == common::kPktTagFp8BlockA8) ? 128 : 0;
+            // Fp8BlockA8 ActivationPackets store block-major [K/128, T] scales (negative = -T);
+            // MoeTokenPacket unpacks token-major [T, K/128] scales (positive = +128).
+            preq.fp8_group_k = (kind == common::kPktTagFp8BlockA8) ? -T : 0;
         }
     } else if (x.opaque_storage.data != nullptr && kind == common::kPktTagMxfp8A8 &&
                spec.ffn.gate_up_qtype == QType::MXFP8 && spec.ffn.down_qtype == QType::MXFP8) {

@@ -624,17 +624,21 @@ std::size_t sm12x_linear_swiglu_workspace_bytes(const TargetLinearConfig& cfg, Q
     const bool a8   = (qtype == QType::FP8_E4M3FN_ROW_BF16 ||
                        (qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 || qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16) || qtype == QType::MXFP8) &&
                       common::policy_allows_path(policy, common::ActivationPath::A8);
-    const auto any_pred = [](const sm12x::KernelDescriptor&) noexcept { return true; };
+    const auto any_pred      = [](const sm12x::KernelDescriptor&) noexcept { return true; };
+    const auto pkt_only_pred = [a4](const sm12x::KernelDescriptor& d) noexcept {
+        return a4 ? (d.act_path == common::ActivationPath::A4)
+                  : (d.act_path == common::ActivationPath::A8);
+    };
 
     std::size_t peak      = 0;
     bool needs_2pass_any  = false;
     auto consider = [&](std::int64_t t64) {
         if (t64 < min_tokens || t64 > max_tokens) { return; }
         const auto t = static_cast<std::int32_t>(t64);
-        auto check_mode = [&](bool preq) {
+        auto check_mode = [&](bool preq, auto&& pred) {
             const auto dec = resolve_swiglu_route_pred(
                 cfg, qtype, layout, gate_up_rows, t, k, policy, preq, true, SwiGluPacketKind::None,
-                any_pred);
+                pred);
             if (!dec.found) {
                 needs_2pass_any = true;
                 return;
@@ -643,8 +647,12 @@ std::size_t sm12x_linear_swiglu_workspace_bytes(const TargetLinearConfig& cfg, Q
                                       cfg, qtype, pool[dec.kernel_index], dec.split_k, dec.raster,
                                       gate_up_rows, t, k, preq && !a4));
         };
-        check_mode(false);
-        if (a4 || a8) { check_mode(true); }
+        check_mode(false, any_pred);
+        if (a4 || a8) {
+            check_mode(true, any_pred);
+            // A quantized-only ActivationPacket omits bf16_view, excluding A16 kernels at execution.
+            check_mode(true, pkt_only_pred);
+        }
     };
 
     if (max_tokens - min_tokens <= 1024) {
@@ -697,7 +705,11 @@ std::size_t sm12x_linear_swiglu_to_packet_workspace_bytes(
     const bool a8   = (qtype == QType::FP8_E4M3FN_ROW_BF16 ||
                        (qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 || qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16) || qtype == QType::MXFP8) &&
                       common::policy_allows_path(policy, common::ActivationPath::A8);
-    const auto any_pred = [](const sm12x::KernelDescriptor&) noexcept { return true; };
+    const auto any_pred      = [](const sm12x::KernelDescriptor&) noexcept { return true; };
+    const auto pkt_only_pred = [a4](const sm12x::KernelDescriptor& d) noexcept {
+        return a4 ? (d.act_path == common::ActivationPath::A4)
+                  : (d.act_path == common::ActivationPath::A8);
+    };
 
     std::size_t peak         = 0;
     bool all_direct_packet   = true;
@@ -713,9 +725,9 @@ std::size_t sm12x_linear_swiglu_to_packet_workspace_bytes(
             all_direct_packet = false;
             return;
         }
-        auto check_mode = [&](bool preq) {
+        auto check_mode = [&](bool preq, auto&& pred) {
             const auto dec = resolve_swiglu_route_pred(cfg, qtype, layout, gate_up_rows, t, k,
-                                                       policy, preq, true, want_pkt, any_pred);
+                                                       policy, preq, true, want_pkt, pred);
             if (!dec.found) {
                 all_direct_packet = false;
                 return;
@@ -724,8 +736,11 @@ std::size_t sm12x_linear_swiglu_to_packet_workspace_bytes(
                                       cfg, qtype, pool[dec.kernel_index], dec.split_k, dec.raster,
                                       gate_up_rows, t, k, preq && !a4));
         };
-        check_mode(false);
-        if (a4 || a8) { check_mode(true); }
+        check_mode(false, any_pred);
+        if (a4 || a8) {
+            check_mode(true, any_pred);
+            check_mode(true, pkt_only_pred);
+        }
     };
 
     if (max_tokens - min_tokens <= 1024) {

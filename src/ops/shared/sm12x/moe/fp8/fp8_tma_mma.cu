@@ -682,7 +682,8 @@ void fp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMatri
     const std::int32_t k_dim      = Gate ? hidden : intermediate;
     const std::int32_t r_tiles    = rows / Features;
     const std::int32_t k_tiles    = k_dim / kTmaKStep;
-    const std::int32_t in_grps    = (x_group_k > 0) ? (k_dim / x_group_k) : 1;
+    const bool x_blk_major        = (x_group_k < 0);
+    const std::int32_t in_grps    = x_blk_major ? 1 : ((x_group_k > 0) ? (k_dim / x_group_k) : 1);
     const std::int32_t mid_grps   = intermediate >> 6;
 
     if constexpr (Gate) {
@@ -912,7 +913,10 @@ void fp8_tma_grouped_kernel(const __grid_constant__ Fp8TmaMaps maps, ExpertMatri
 
             // Accumulate a pair of K32 fragments immediately. Keeping a second
             // full tile of unscaled partials live spills the K loop on compact SMs.
-            const int xs_col = x_group_k == 64 ? k64 : (x_group_k == 128 ? kt : 0);
+            const std::int64_t xs_col =
+                x_blk_major
+                    ? (static_cast<std::int64_t>(kt) * static_cast<std::int64_t>(-x_group_k))
+                    : static_cast<std::int64_t>(x_group_k == 64 ? k64 : (x_group_k == 128 ? kt : 0));
             float2 scales[kEffMmaToks];
 #pragma unroll
             for (int m = 0; m < kEffMmaToks; ++m) {

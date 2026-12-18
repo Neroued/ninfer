@@ -343,5 +343,20 @@ TEST_CASE("causal_conv1d_silu negative validation checks") {
         std::invalid_argument);
 }
 
+TEST_CASE("causal_conv1d_silu direct 256K width respects CUDA grid Y limit") {
+    DeviceContext dev(0);
+    auto exec = dev.compute_view();
+    constexpr int C = 32, W = 262144;
+    auto x = alloc_tensor(dev, DType::BF16, {C, W});
+    auto w = alloc_tensor(dev, DType::BF16, {C, 4});
+    auto s = alloc_tensor(dev, DType::BF16, {C, 3});
+    auto o = alloc_tensor(dev, DType::BF16, {C, W});
+    CUDA_CHECK(cudaMemsetAsync(x.buf.data(), 0, x.buf.size(), cuda_stream_of(exec)));
+    CUDA_CHECK(cudaMemsetAsync(w.buf.data(), 0, w.buf.size(), cuda_stream_of(exec)));
+    CUDA_CHECK(cudaMemsetAsync(s.buf.data(), 0, s.buf.size(), cuda_stream_of(exec)));
+    CHECK_NOTHROW(causal_conv1d_silu(x.tensor, w.tensor, s.tensor, s.tensor, o.tensor, exec));
+    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+}
+
 
 } // TEST_SUITE

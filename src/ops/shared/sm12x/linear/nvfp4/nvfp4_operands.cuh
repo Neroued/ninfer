@@ -1,6 +1,7 @@
 #pragma once
 
 #include "shared/sm12x/linear/epilogue/compat.cuh"
+#include "shared/sm12x/linear/epilogue/single_seg_split.cuh"
 #include "shared/sm12x/linear/nvfp4/nvfp4_pool.cuh"
 
 #include <cuda_bf16.h>
@@ -9,6 +10,13 @@
 #include <stdexcept>
 
 namespace ninfer::ops::sm12x::nvfp4 {
+
+// Zero-overhead single-segment split output tag. Every CTA tile is guaranteed by
+// routing (boundary_gcd % split_row_granularity == 0) to reside inside a single
+// 16B-aligned segment, resolved once per CTA via SingleSegTileBind{}(plan, row0).
+struct SingleSegBf16Output {
+    common::LinearSplitPlan plan{};
+};
 
 struct Nvfp4A16Operands {
     const __nv_bfloat16* x;
@@ -43,7 +51,10 @@ inline void validate_nvfp4_operands(const Operands& p) {
 template <class Fn>
 inline void with_nvfp4_output_epilogue(const Nvfp4LaunchArgs& a, Fn&& fn) {
     if (a.is_split) {
-        SplitBf16Output out{a.split};
+        if (a.residual != nullptr) {
+            throw std::invalid_argument("NVFP4 linear_split does not support residual epilogue");
+        }
+        const SingleSegBf16Output out{a.split};
         if (a.bias != nullptr) {
             fn(out, BiasEpilogue{a.bias});
         } else {

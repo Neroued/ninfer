@@ -14,6 +14,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::ops::sm12x::nvfp4 {
 
@@ -190,8 +191,8 @@ __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_mma_kernel(
     const std::uint8_t* x, const std::uint8_t* x_scales,
     const std::uint8_t* __restrict__ weight_codes, const std::uint8_t* __restrict__ weight_scales,
-    int rows, int input_rows, float alpha, OutputPolicy output, Epilogue epilogue,
-    RowPolicy row_policy, int token_offset, int count) {
+    int rows, int input_rows, float alpha, const __grid_constant__ OutputPolicy output,
+    Epilogue epilogue, RowPolicy row_policy, int token_offset, int count) {
     constexpr bool PairRows = RowPolicy::kPaired;
     const int k             = Schedule::kStaticK ? Schedule::kStaticK : input_rows;
     const int tokens        = token_offset + count;
@@ -375,16 +376,17 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_m
             }
         }
         __syncthreads();
-        if constexpr (std::is_same_v<std::decay_t<decltype(output)>, SplitBf16Output>) {
-            const SplitTileBinding tile_bind = output.bind_tile(row_begin, Schedule::kBlockRows);
-            for (int item = threadIdx.x; item < Schedule::kBlockTokens * (Schedule::kBlockRows / 8);
+        if constexpr (std::is_same_v<std::decay_t<decltype(output)>, SingleSegBf16Output>) {
+            const ContiguousBf16Output bound = SingleSegTileBind{}(output.plan, row_begin);
+            for (int item = static_cast<int>(threadIdx.x);
+                 item < Schedule::kBlockTokens * (Schedule::kBlockRows / 8);
                  item += Schedule::kThreads) {
-                const int t = item / (Schedule::kBlockRows / 8),
-                          r = (item % (Schedule::kBlockRows / 8)) * 8;
-                if (FullTokens || token_begin + t < tokens)
-                    linear_store_bf16_vector_split_bound(
-                        output, tile_bind, row_begin + r, token_begin + t,
-                        common::load_vec<uint4>(tile + t * stride + r));
+                const int t = item / (Schedule::kBlockRows / 8);
+                const int r = (item % (Schedule::kBlockRows / 8)) * 8;
+                if (FullTokens || token_begin + t < tokens) {
+                    bound.store_vector(r, token_begin + t,
+                                       common::load_vec<uint4>(tile + t * stride + r));
+                }
             }
         } else {
             for (int item = threadIdx.x; item < Schedule::kBlockTokens * (Schedule::kBlockRows / 8);

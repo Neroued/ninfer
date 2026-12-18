@@ -18,14 +18,15 @@
 #include <cuda_bf16.h>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::ops::sm12x::nvfp4 {
 
 template <class Schedule, class Output, class Epilogue, class RowPolicy>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_sliced_k_mma_kernel(
-    Nvfp4A16Operands operands, Output output, Epilogue epilogue, RowPolicy row_policy,
-    int token_offset) {
+    Nvfp4A16Operands operands, const __grid_constant__ Output output, Epilogue epilogue,
+    RowPolicy row_policy, int token_offset) {
     const auto* __restrict__ x             = operands.x;
     const auto* __restrict__ weight_codes  = operands.codes;
     const auto* __restrict__ weight_scales = operands.scales;
@@ -230,6 +231,10 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
         const auto& destination =
             linear_output_tile<kBlockRows / (RowPolicy::kPaired ? 2 : 1)>(output, row0);
         const float top_scale = operands.alpha, bottom_scale = operands.alpha;
+        ContiguousBf16Output bound_split{};
+        if constexpr (!RowPolicy::kPaired && std::is_same_v<Output, SingleSegBf16Output>) {
+            bound_split = SingleSegTileBind{}(output.plan, row0);
+        }
 
 #pragma unroll
         for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
@@ -255,6 +260,18 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
                 if (local_token + 1 < live_columns)
                     epilogue.apply_pair(destination, row_a, token0 + 1, sum.y * top_scale,
                                         sum.w * bottom_scale);
+            } else if constexpr (std::is_same_v<Output, SingleSegBf16Output>) {
+                if (local_token < live_columns) {
+                    bound_split.store(gid, token0, epilogue.apply(row_a, token0, sum.x * top_scale));
+                    bound_split.store(gid + 8, token0,
+                                      epilogue.apply(row_b, token0, sum.z * bottom_scale));
+                }
+                if (local_token + 1 < live_columns) {
+                    bound_split.store(gid, token0 + 1,
+                                      epilogue.apply(row_a, token0 + 1, sum.y * top_scale));
+                    bound_split.store(gid + 8, token0 + 1,
+                                      epilogue.apply(row_b, token0 + 1, sum.w * bottom_scale));
+                }
             } else {
                 if (local_token < live_columns) {
                     destination.store(row_a, token0,

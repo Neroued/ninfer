@@ -18,6 +18,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::ops::sm12x::nvfp4 {
 
@@ -179,8 +180,9 @@ template <class Schedule, class Output, class Epilogue, bool Paired = false>
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
 nvfp4_a16_gemv_rt_kernel(const __nv_bfloat16* __restrict__ x,
                          const std::uint8_t* __restrict__ codes,
-                         const std::uint8_t* __restrict__ scales, float alpha, Output output,
-                         Epilogue epilogue, int rows, int k) {
+                         const std::uint8_t* __restrict__ scales, float alpha,
+                         const __grid_constant__ Output output, Epilogue epilogue, int rows,
+                         int k) {
     static_assert(Schedule::kBlockRows % 4 == 0 && 128 % Schedule::kBlockRows == 0);
     static_assert(!Paired || (Schedule::kRowsPerWarp % 2 == 0 && Schedule::kBlockRows >= 8));
     extern __shared__ __align__(16) std::uint8_t raw_scales[];
@@ -213,7 +215,9 @@ nvfp4_a16_gemv_rt_kernel(const __nv_bfloat16* __restrict__ x,
         const int local0 = warp * Schedule::kRowsPerWarp;
 #pragma unroll
         for (int r = 0; r < Schedule::kRowsPerWarp; ++r) {
-            parent[r]    = nvfp4_physical_row<Schedule>(block, local0 + r);
+            parent[r]    = (Schedule::kScaleAccess == Nvfp4ScaleAccess::StagedRaw)
+                               ? nvfp4_physical_row<Schedule>(block, local0 + r)
+                               : (block * Schedule::kBlockRows + local0 + r);
             local_idx[r] = local0 + r;
         }
     }
@@ -281,6 +285,16 @@ nvfp4_a16_gemv_rt_kernel(const __nv_bfloat16* __restrict__ x,
             for (int r = 0; r < kOutRowsPerWarp; ++r) {
                 epilogue.apply_pair(output, parent[r], 0, totals[r], totals[r + kOutRowsPerWarp]);
             }
+        } else if constexpr (std::is_same_v<Output, SingleSegBf16Output>) {
+            constexpr int kCtasPerTile = 128 / Schedule::kBlockRows;
+            const int tile_row0 = (Schedule::kScaleAccess == Nvfp4ScaleAccess::StagedRaw)
+                                      ? ((block / kCtasPerTile) * 128)
+                                      : (block * Schedule::kBlockRows);
+            const ContiguousBf16Output bound = SingleSegTileBind{}(output.plan, tile_row0);
+#pragma unroll
+            for (int r = 0; r < Schedule::kRowsPerWarp; ++r) {
+                bound.store(parent[r] - tile_row0, 0, epilogue.apply(parent[r], 0, totals[r]));
+            }
         } else {
 #pragma unroll
             for (int r = 0; r < Schedule::kRowsPerWarp; ++r) {
@@ -296,8 +310,9 @@ template <class Schedule, int ActiveTokens, class Output, class Epilogue, bool P
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
 nvfp4_a16_simt_rt_kernel(const __nv_bfloat16* __restrict__ x,
                          const std::uint8_t* __restrict__ codes,
-                         const std::uint8_t* __restrict__ scales, float alpha, Output output,
-                         Epilogue epilogue, int rows, int k, int tokens) {
+                         const std::uint8_t* __restrict__ scales, float alpha,
+                         const __grid_constant__ Output output, Epilogue epilogue, int rows, int k,
+                         int tokens) {
     static_assert(Schedule::kBlockRows % 4 == 0 && 128 % Schedule::kBlockRows == 0);
     static_assert(Schedule::kWarpsPerRow == 1, "SIMT runtime kernel uses 1 warp/row group");
     static_assert(!Paired || (Schedule::kRowsPerWarp % 2 == 0 && Schedule::kBlockRows >= 8));
@@ -336,7 +351,9 @@ nvfp4_a16_simt_rt_kernel(const __nv_bfloat16* __restrict__ x,
         const int local0 = warp * Schedule::kRowsPerWarp;
 #pragma unroll
         for (int r = 0; r < Schedule::kRowsPerWarp; ++r) {
-            parent[r]    = nvfp4_physical_row<Schedule>(block, local0 + r);
+            parent[r]    = (Schedule::kScaleAccess == Nvfp4ScaleAccess::StagedRaw)
+                               ? nvfp4_physical_row<Schedule>(block, local0 + r)
+                               : (block * Schedule::kBlockRows + local0 + r);
             local_idx[r] = local0 + r;
         }
     }
@@ -428,6 +445,23 @@ nvfp4_a16_simt_rt_kernel(const __nv_bfloat16* __restrict__ x,
                     if (t < active_t) {
                         epilogue.apply_pair(output, parent[r], tok_base + t, totals[r][t],
                                             totals[r + kOutRowsPerWarp][t]);
+                    }
+                }
+            }
+        } else if constexpr (std::is_same_v<Output, SingleSegBf16Output>) {
+            constexpr int kCtasPerTile = 128 / Schedule::kBlockRows;
+            const int tile_row0 = (Schedule::kScaleAccess == Nvfp4ScaleAccess::StagedRaw)
+                                      ? ((block / kCtasPerTile) * 128)
+                                      : (block * Schedule::kBlockRows);
+            const ContiguousBf16Output bound = SingleSegTileBind{}(output.plan, tile_row0);
+#pragma unroll
+            for (int r = 0; r < Schedule::kRowsPerWarp; ++r) {
+                const int local_r = parent[r] - tile_row0;
+#pragma unroll
+                for (int t = 0; t < ActiveTokens; ++t) {
+                    if (t < active_t) {
+                        const int gt = tok_base + t;
+                        bound.store(local_r, gt, epilogue.apply(parent[r], gt, totals[r][t]));
                     }
                 }
             }

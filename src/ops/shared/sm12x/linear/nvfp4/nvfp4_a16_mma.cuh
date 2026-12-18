@@ -18,6 +18,7 @@
 #include <cuda_bf16.h>
 
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::ops::sm12x::nvfp4 {
 
@@ -27,8 +28,9 @@ template <class Schedule, bool FullTokens, class Output, class Epilogue, class R
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_mma_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ weight_codes,
-    const std::uint8_t* __restrict__ weight_scales, float alpha, Output output, Epilogue epilogue,
-    RowPolicy row_policy, int rows, int input_rows, int token_offset, int count) {
+    const std::uint8_t* __restrict__ weight_scales, float alpha,
+    const __grid_constant__ Output output, Epilogue epilogue, RowPolicy row_policy, int rows,
+    int input_rows, int token_offset, int count) {
     const int M           = rows;
     const int K           = Schedule::kStaticK ? Schedule::kStaticK : input_rows;
     const int tokens      = token_offset + count;
@@ -275,10 +277,17 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
                                                             row_begin, token_begin, M, tokens);
     } else {
         static_assert(!RowPolicy::kPaired, "paired rows require a collective epilogue");
+        const auto dst = [&]() {
+            if constexpr (std::is_same_v<Output, SingleSegBf16Output>) {
+                const ContiguousBf16Output bound = SingleSegTileBind{}(output.plan, row_begin);
+                return ShiftedContiguousBf16Output{bound.data, bound.ld, -row_begin};
+            } else {
+                return destination;
+            }
+        }();
 #pragma unroll
         for (int mi = 0; mi < MT; ++mi) {
             const int row0     = row_policy.weight_row(row_begin, wm * WM + mi * 16 + gid, M);
-            const int row1     = row_policy.weight_row(row_begin, wm * WM + mi * 16 + gid + 8, M);
             const float scale0 = alpha, scale1 = alpha;
 #pragma unroll
             for (int ni = 0; ni < NT; ++ni) {
@@ -291,10 +300,10 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
                     // avoid four shuffles per fragment and omit tail checks
                     // when the token strip is complete.
                     store_mma_fragment_scalar<true, FullTokens>(
-                        destination, epilogue, row0, token0, scaled, M, tokens);
+                        dst, epilogue, row0, token0, scaled, M, tokens);
                 } else {
                     dispatch_store_mma_fragment<false, true, false>(
-                        destination, epilogue, row0, token0, scaled, M, tokens, 0);
+                        dst, epilogue, row0, token0, scaled, M, tokens, 0);
                 }
             }
         }

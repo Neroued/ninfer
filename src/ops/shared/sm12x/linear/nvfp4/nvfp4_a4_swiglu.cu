@@ -1,49 +1,40 @@
 #include "cuda_bridge.h"
 #include "pdl.cuh"
 #include "shared/cuda/primitives/launch.h"
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "shared/sm12x/linear/epilogue/swiglu_epilogue.cuh"
 #include "shared/sm12x/linear/nvfp4/nvfp4_a4_mma.cuh"
 #include "shared/sm12x/linear/nvfp4/nvfp4_a4_tma.cuh"
 
+#include <algorithm>
+#include <array>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+
 namespace ninfer::ops::sm12x::nvfp4 {
 namespace {
 
-struct Nvfp4SwiGluPartialOutput {
-    float* data;
-    int tokens;
-};
+// Curated A4 SwiGLU schedules (3 of the 8-kernel NVFP4 SwiGLU pool; PacketOutput
+// instantiated exclusively on these 3 mid/large-T schedules to avoid template bloat):
+//   2047: A4 MMA T64_R128_K128   (RowMajor, K % 128 == 0, mid-T + PacketOutput)
+//   2051: A4 TMA T128_R128_K256  (Tiled128, K % 256 == 0, mid/large-T + PacketOutput)
+//   2052: A4 TMA T256_R128_K256  (Tiled256, K % 256 == 0, large-T + PacketOutput)
+using SwigluA4Mma = Nvfp4A4MmaSchedule<64, 128, 128, 4, 2, 2, 1>;
+using SwigluTma128 = Nvfp4A4TmaMmaSchedule<128, 128, 4, 2, 4, 1, Nvfp4ScaleLayout::Tiled128,
+                                           CU_TENSOR_MAP_L2_PROMOTION_L2_128B, true>;
+using SwigluTma256 = Nvfp4A4TmaMmaSchedule<256, 128, 4, 2, 3, 1, Nvfp4ScaleLayout::Tiled256,
+                                           CU_TENSOR_MAP_L2_PROMOTION_L2_128B, false>;
 
-struct Nvfp4SwiGluPartialStore {
-    template <class S, bool FullTokens>
-    __device__ __forceinline__ void
-    finish_tile(Nvfp4SwiGluPartialOutput output, void*,
-                float (&accumulators)[S::kMmaTokens][S::kMmaRows][4], int row_begin,
-                int token_begin, int rows, int tokens) const {
-        const int thread = static_cast<int>(threadIdx.x) - S::kProducerThreads;
-        const int lane = thread & 31, warp = thread >> 5;
-        const int warp_m = warp / S::kWarpsRows, warp_n = warp % S::kWarpsRows;
-        const auto plane = static_cast<std::size_t>(blockIdx.z) * rows * output.tokens;
-#pragma unroll
-        for (int mt = 0; mt < S::kMmaTokens; ++mt) {
-            const int t0 = token_begin + warp_m * S::kWarpTokens + mt * 16 + (lane >> 2);
-            const int t1 = t0 + 8;
-#pragma unroll
-            for (int mr = 0; mr < S::kMmaRows; ++mr) {
-                const int row = row_begin + warp_n * S::kWarpRows + mr * 8 + 2 * (lane & 3);
-                if (t0 < tokens) {
-                    common::store_vec(
-                        output.data + plane + static_cast<std::size_t>(t0) * rows + row,
-                        make_float2(accumulators[mt][mr][0], accumulators[mt][mr][1]));
-                }
-                if (t1 < tokens) {
-                    common::store_vec(
-                        output.data + plane + static_cast<std::size_t>(t1) * rows + row,
-                        make_float2(accumulators[mt][mr][2], accumulators[mt][mr][3]));
-                }
-            }
-        }
-    }
-};
+constexpr std::array<int, 1> kUnboundedK{std::numeric_limits<int>::max()};
+
+constexpr std::array<sm12x::Variant, 4> kSwigluA4Variants{{
+    {true, common::SplitKMode::None, common::EpilogueMask::Pure, false, false},
+    {true, common::SplitKMode::None, common::EpilogueMask::Bias, false, false},
+    {false, common::SplitKMode::None, common::EpilogueMask::Pure, false, false},
+    {false, common::SplitKMode::None, common::EpilogueMask::Bias, false, false},
+}};
 
 template <Nvfp4ScaleLayout Layout>
 __global__ void nvfp4_swiglu_zero_pad_scales_kernel(std::uint8_t* __restrict__ scales, int tokens,
@@ -101,7 +92,8 @@ void launch_a4_mma_swiglu(const Nvfp4LaunchArgs& a, Output output, Epilogue epil
             constexpr auto kernel =
                 nvfp4_a4_mma_kernel<Schedule, Full, Epilogue, Output, Rows, Prog>;
             const int bytes =
-                common::prepare_shared<linear_mma_shared_bytes<Schedule, Epilogue>, kernel>(a.device_id);
+                common::prepare_shared<linear_mma_shared_bytes<Schedule, Epilogue>, kernel>(
+                    a.device_id);
             if constexpr (Prog) {
                 CUDA_CHECK(pdl::launch_dependent(
                     {grid, dim3(Schedule::kThreads), static_cast<std::size_t>(bytes), a.stream},
@@ -125,62 +117,63 @@ void launch_a4_mma_swiglu(const Nvfp4LaunchArgs& a, Output output, Epilogue epil
 
 template <class Schedule, class Output, class Epilogue>
 void launch_a4_tma_swiglu_direct(const Nvfp4LaunchArgs& a, Output output, Epilogue epilogue) {
-    if (!a.a4_prequantized) {
+    const bool use_pdl = !a.a4_prequantized;
+    if (use_pdl) {
         launch_nvfp4_a4_quantize(a.x, a.n, a.k, a.input_scale, a.a4_ws, Schedule::kScaleLayout,
-                                 a.stream, false);
+                                 a.stream, true);
     }
     const Nvfp4A4Operands p{a.a4_ws.codes, a.a4_ws.scales, a.codes, a.scales,
                             a.m,           a.k,            a.n,     a.alpha,
                             Schedule::kScaleLayout};
     using Rows = SwiGluTokenMajorMmaRows<Schedule>;
-    launch_nvfp4_a4_tma_mma<Schedule>(p, output, epilogue, a.device_id, a.stream,
-                                      static_cast<int>(a.raster.order),
-                                      std::max<int>(1, a.raster.group_size), Rows{});
+    launch_nvfp4_a4_tma_paired<Schedule>(p, output, epilogue, a.device_id, a.stream, a.raster,
+                                         Rows{}, use_pdl);
     maybe_zero_nvfp4_swiglu_pad_scales(output, a.stream);
 }
 
-template <class Schedule, int Parts, class Product>
-void launch_a4_tma_swiglu_split(const Nvfp4LaunchArgs& a, Product product) {
-    if (!a.a4_prequantized) {
-        launch_nvfp4_a4_quantize(a.x, a.n, a.k, a.input_scale, a.a4_ws, Schedule::kScaleLayout,
-                                 a.stream, false);
-    }
-    const Nvfp4A4Operands p{a.a4_ws.codes, a.a4_ws.scales, a.codes, a.scales,
-                            a.m,           a.k,            a.n,     a.alpha,
-                            Schedule::kScaleLayout};
-    validate_nvfp4_operands<Schedule>(p);
-    if ((p.rows % Schedule::kBlockRows) != 0 || (p.k % (Parts * 256)) != 0) {
-        throw std::invalid_argument("NVFP4 A4 TMA Split-K SwiGLU requires aligned rows & K");
-    }
-    const auto needed = nvfp4_a4_split_k_partial_bytes(p.rows, p.tokens, Parts);
-    if (!a.a4_ws.partials || a.a4_ws.partial_bytes < needed) {
-        throw std::invalid_argument("NVFP4 A4 TMA Split-K SwiGLU requires partials workspace");
-    }
-    using Descriptors = Nvfp4A4TmaDescriptorSet<Parts>;
-    Descriptors desc{};
-    const int k_part = p.k / Parts;
-    for (int i = 0; i < Parts; ++i) {
-        desc.partitions[i] =
-            make_nvfp4_a4_tma_descriptors<Schedule, Nvfp4IdentityRows>(p, i * k_part, k_part);
-    }
-    constexpr auto kernel =
-        nvfp4_a4_tma_kernel<Schedule, Nvfp4SwiGluPartialStore, Nvfp4SwiGluPartialOutput,
-                            Nvfp4IdentityRows, Descriptors>;
-    constexpr int smem =
-        sizeof(Nvfp4A4TmaSharedStorage<Schedule, Nvfp4IdentityRows, Nvfp4SwiGluPartialStore>);
-    (void)common::prepare_shared<smem, kernel, true>(a.device_id);
-    common::for_each_token_slice(p.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
-        const dim3 grid(static_cast<unsigned>(p.rows / Schedule::kBlockRows),
-                        static_cast<unsigned>(common::div_up(count, Schedule::kBlockTokens)),
-                        static_cast<unsigned>(Parts));
-        kernel<<<grid, Schedule::kThreads, static_cast<std::size_t>(smem), a.stream>>>(
-            desc, p.alpha, Nvfp4SwiGluPartialStore{},
-            Nvfp4SwiGluPartialOutput{a.a4_ws.partials, p.tokens}, offset + count, p.rows, p.k,
-            offset, static_cast<int>(a.raster.order), std::max<int>(1, a.raster.group_size));
-        CUDA_CHECK(cudaGetLastError());
+template <class S>
+sm12x::OccLadder probe_swiglu_a4_mma_occ() {
+    using Rows = SwiGluTokenMajorMmaRows<S>;
+    return sm12x::probe_occ_ladder(kSwigluA4Variants, kUnboundedK, [](sm12x::Variant v, int) {
+        auto resolve = [&]<bool Full>() -> std::tuple<const void*, int, int> {
+            if (v.epilogue == common::EpilogueMask::Bias) {
+                using Ep          = SwiGluTokenMajorMmaEpilogue<SwiGluGeneralProduct>;
+                constexpr int b   = linear_mma_shared_bytes<S, Ep>;
+                constexpr int dyn = (b > 48 * 1024) ? b : 0;
+                return {reinterpret_cast<const void*>(
+                            nvfp4_a4_mma_kernel<S, Full, Ep, ContiguousBf16Output, Rows, false>),
+                        S::kThreads, dyn};
+            }
+            using Ep          = SwiGluTokenMajorMmaEpilogue<SwiGluPlainProduct>;
+            constexpr int b   = linear_mma_shared_bytes<S, Ep>;
+            constexpr int dyn = (b > 48 * 1024) ? b : 0;
+            return {reinterpret_cast<const void*>(
+                        nvfp4_a4_mma_kernel<S, Full, Ep, ContiguousBf16Output, Rows, false>),
+                    S::kThreads, dyn};
+        };
+        return v.full ? resolve.template operator()<true>() : resolve.template operator()<false>();
     });
-    launch_uniform_split_k_swiglu_reduce(a.a4_ws.partials, a.out, product, p.rows / 2, p.tokens,
-                                         Parts, a.stream);
+}
+
+template <class S>
+sm12x::OccLadder probe_swiglu_a4_tma_occ() {
+    using Rows = SwiGluTokenMajorMmaRows<S>;
+    return sm12x::probe_occ_ladder(kSwigluA4Variants, kUnboundedK, [](sm12x::Variant v, int) {
+        if (v.epilogue == common::EpilogueMask::Bias) {
+            using Ep = SwiGluTokenMajorMmaEpilogue<SwiGluGeneralProduct>;
+            return std::tuple<const void*, int, int>{
+                reinterpret_cast<const void*>(
+                    nvfp4_a4_tma_paired_kernel<S, Ep, ContiguousBf16Output, Rows, false>),
+                S::kThreads,
+                static_cast<int>(sizeof(Nvfp4A4TmaSharedStorage<S, Rows, Ep>))};
+        }
+        using Ep = SwiGluTokenMajorMmaEpilogue<SwiGluPlainProduct>;
+        return std::tuple<const void*, int, int>{
+            reinterpret_cast<const void*>(
+                nvfp4_a4_tma_paired_kernel<S, Ep, ContiguousBf16Output, Rows, false>),
+            S::kThreads,
+            static_cast<int>(sizeof(Nvfp4A4TmaSharedStorage<S, Rows, Ep>))};
+    });
 }
 
 } // namespace
@@ -191,10 +184,10 @@ bool dispatch_nvfp4_a4_swiglu(std::uint32_t id, const Nvfp4LaunchArgs& a, float 
     const ContiguousBf16Output bf16_out{a.out, half_rows};
     const SwiGluPacketKind pkind = pkt ? pkt->kind : SwiGluPacketKind::None;
 
-    auto go_a4_mma = [&]<class S>() -> bool {
+    auto dispatch_packet_sink = [&]<class LaunchFn>(LaunchFn&& launch) -> bool {
         if (pkind == SwiGluPacketKind::None) {
             with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
-                launch_a4_mma_swiglu<S>(a, bf16_out, SwiGluTokenMajorMmaEpilogue<decltype(prod)>{prod});
+                launch(bf16_out, SwiGluTokenMajorMmaEpilogue<decltype(prod)>{prod});
             });
             return true;
         }
@@ -203,14 +196,14 @@ bool dispatch_nvfp4_a4_swiglu(std::uint32_t id, const Nvfp4LaunchArgs& a, float 
                 pkt->codes, pkt->scales, pkt->opt_bf16, pkt->half_rows,
                 pkt->tokens, pkt->padded_tokens, pkt->input_scale};
             with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
-                launch_a4_mma_swiglu<S>(a, out, SwiGluTokenMajorMmaEpilogue<decltype(prod)>{prod});
+                launch(out, SwiGluTokenMajorMmaEpilogue<decltype(prod)>{prod});
             });
             return true;
         }
         if (pkind == SwiGluPacketKind::Mxfp8) {
             Mxfp8PacketOutput out{pkt->codes, pkt->scales, pkt->opt_bf16, pkt->half_rows, pkt->tokens};
             with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
-                launch_a4_mma_swiglu<S>(a, out, SwiGluTokenMajorMmaEpilogue<decltype(prod)>{prod});
+                launch(out, SwiGluTokenMajorMmaEpilogue<decltype(prod)>{prod});
             });
             return true;
         }
@@ -219,7 +212,7 @@ bool dispatch_nvfp4_a4_swiglu(std::uint32_t id, const Nvfp4LaunchArgs& a, float 
                 pkt->codes, pkt->scales, pkt->opt_bf16, pkt->half_rows,
                 pkt->tokens, pkt->padded_tokens, pkt->input_scale};
             with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
-                launch_a4_mma_swiglu<S>(a, out, SwiGluTokenMajorMmaEpilogue<decltype(prod)>{prod});
+                launch(out, SwiGluTokenMajorMmaEpilogue<decltype(prod)>{prod});
             });
             return true;
         }
@@ -228,104 +221,63 @@ bool dispatch_nvfp4_a4_swiglu(std::uint32_t id, const Nvfp4LaunchArgs& a, float 
                 pkt->codes, pkt->scales, pkt->opt_bf16, pkt->half_rows,
                 pkt->tokens, pkt->padded_tokens, pkt->input_scale};
             with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
-                launch_a4_mma_swiglu<S>(a, out, SwiGluTokenMajorMmaEpilogue<decltype(prod)>{prod});
+                launch(out, SwiGluTokenMajorMmaEpilogue<decltype(prod)>{prod});
             });
             return true;
         }
         return false;
     };
 
+    auto go_a4_mma = [&]() -> bool {
+        if ((a.k % SwigluA4Mma::kBlockK) != 0 ||
+            (a.k / SwigluA4Mma::kBlockK) < SwigluA4Mma::kStages) {
+            return false;
+        }
+        return dispatch_packet_sink(
+            [&](auto out, auto ep) { launch_a4_mma_swiglu<SwigluA4Mma>(a, out, ep); });
+    };
     auto go_a4_tma = [&]<class S>() -> bool {
-        if (pkind == SwiGluPacketKind::None) {
-            with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
-                launch_a4_tma_swiglu_direct<S>(a, bf16_out,
-                                               SwiGluTokenMajorMmaEpilogue<decltype(prod)>{prod});
-            });
-            return true;
-        }
-        if (pkind == SwiGluPacketKind::Nvfp4RowMajor) {
-            Nvfp4PacketOutput<Nvfp4ScaleLayout::RowMajor> out{
-                pkt->codes, pkt->scales, pkt->opt_bf16, pkt->half_rows,
-                pkt->tokens, pkt->padded_tokens, pkt->input_scale};
-            with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
-                launch_a4_tma_swiglu_direct<S>(a, out,
-                                               SwiGluTokenMajorMmaEpilogue<decltype(prod)>{prod});
-            });
-            return true;
-        }
-        if (pkind == SwiGluPacketKind::Mxfp8) {
-            Mxfp8PacketOutput out{pkt->codes, pkt->scales, pkt->opt_bf16, pkt->half_rows, pkt->tokens};
-            with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
-                launch_a4_tma_swiglu_direct<S>(a, out,
-                                               SwiGluTokenMajorMmaEpilogue<decltype(prod)>{prod});
-            });
-            return true;
-        }
-        if (pkind == SwiGluPacketKind::Nvfp4Tiled128 && (half_rows % 256) == 0) {
-            Nvfp4PacketOutput<Nvfp4ScaleLayout::Tiled128> out{
-                pkt->codes, pkt->scales, pkt->opt_bf16, pkt->half_rows,
-                pkt->tokens, pkt->padded_tokens, pkt->input_scale};
-            with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
-                launch_a4_tma_swiglu_direct<S>(
-                    a, out, SwiGluTokenMajorMmaEpilogue<decltype(prod)>{prod});
-            });
-            return true;
-        }
-        if (pkind == SwiGluPacketKind::Nvfp4Tiled256 && (half_rows % 256) == 0) {
-            Nvfp4PacketOutput<Nvfp4ScaleLayout::Tiled256> out{
-                pkt->codes, pkt->scales, pkt->opt_bf16, pkt->half_rows,
-                pkt->tokens, pkt->padded_tokens, pkt->input_scale};
-            with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
-                launch_a4_tma_swiglu_direct<S>(
-                    a, out, SwiGluTokenMajorMmaEpilogue<decltype(prod)>{prod});
-            });
-            return true;
-        }
-        return false;
+        return dispatch_packet_sink(
+            [&](auto out, auto ep) { launch_a4_tma_swiglu_direct<S>(a, out, ep); });
     };
-
-    auto go_a4_tma_split = [&]<class S, int Parts>() -> bool {
-        if (pkind != SwiGluPacketKind::None) { return false; }
-        with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
-            launch_a4_tma_swiglu_split<S, Parts>(a, prod);
-        });
-        return true;
-    };
-
-    using Tma128   = Nvfp4A4TmaMmaSchedule<128, 4, 1, CU_TENSOR_MAP_L2_PROMOTION_L2_128B>;
-    using Tma256   = Nvfp4A4TmaMmaSchedule<256, 3, 1, CU_TENSOR_MAP_L2_PROMOTION_L2_128B>;
-    using Tma128S2 = Nvfp4A4TmaSplitKSchedule<Tma128, 2>;
-    using Tma128S4 = Nvfp4A4TmaSplitKSchedule<Tma128, 4>;
-    using Tma256S2 = Nvfp4A4TmaSplitKSchedule<Tma256, 2>;
 
     switch (id) {
-    case kNvfp4A4Mma_T16_R128_K256:
-        return go_a4_mma.template operator()<Nvfp4A4MmaSchedule<16, 128, 256, 1, 4, 2, 1>>();
+    // RowMajor A4 schedules map to curated SwigluA4Mma (matching a.a4_layout == RowMajor).
     case kNvfp4A4Mma_T32_R128_K256:
-        return go_a4_mma.template operator()<Nvfp4A4MmaSchedule<32, 128, 256, 2, 4, 2, 1>>();
     case kNvfp4A4Mma_T64_R128_K256:
-        return go_a4_mma.template operator()<Nvfp4A4MmaSchedule<64, 128, 256, 4, 2, 2, 1>>();
     case kNvfp4A4Mma_T128_R128_K256_S2:
-        return go_a4_mma.template operator()<Nvfp4A4MmaSchedule<128, 128, 256, 4, 2, 2, 1>>();
-    case kNvfp4A4Mma_T128_R128_K256_Res:
-        return go_a4_mma.template operator()<Nvfp4A4MmaSchedule<128, 128, 256, 4, 2, 1, 2>>();
     case kNvfp4A4Mma_T32_R128_K64:
-        return go_a4_mma.template operator()<Nvfp4A4MmaSchedule<32, 128, 64, 2, 4, 2, 1>>();
     case kNvfp4A4Mma_T64_R128_K128:
-        return go_a4_mma.template operator()<Nvfp4A4MmaSchedule<64, 128, 128, 4, 2, 2, 1>>();
     case kNvfp4A4Mma_T16_R64_K512:
-        return go_a4_mma.template operator()<Nvfp4A4MmaSchedule<16, 64, 512, 1, 4, 2, 2>>();
     case kNvfp4A4Mma_T32_R64_K256:
-        return go_a4_mma.template operator()<Nvfp4A4MmaSchedule<32, 64, 256, 2, 4, 3, 2>>();
     case kNvfp4A4Mma_T64_R64_K256:
-        return go_a4_mma.template operator()<Nvfp4A4MmaSchedule<64, 64, 256, 2, 4, 3, 1>>();
+    case kNvfp4A4Tma_T64_R128_K256:
+    case kNvfp4A4Tma_T64_R64_K256:
+    case kNvfp4A4Tma_T128_R128_K256_RM:
+        return go_a4_mma();
 
-    case kNvfp4A4Tma_T128_R128_K256: return go_a4_tma.template operator()<Tma128>();
-    case kNvfp4A4Tma_T256_R128_K256: return go_a4_tma.template operator()<Tma256>();
-    case kNvfp4A4Tma_T128_R128_K256_SK2: return go_a4_tma_split.template operator()<Tma128S2, 2>();
-    case kNvfp4A4Tma_T128_R128_K256_SK4: return go_a4_tma_split.template operator()<Tma128S4, 4>();
-    case kNvfp4A4Tma_T256_R128_K256_SK2: return go_a4_tma_split.template operator()<Tma256S2, 2>();
+    // Tiled128 A4 TMA schedules map to curated SwigluTma128 (matching a.a4_layout == Tiled128).
+    case kNvfp4A4Tma_T128_R128_K256:
+        return go_a4_tma.template operator()<SwigluTma128>();
+
+    // Tiled256 A4 TMA schedules map to curated SwigluTma256 (matching a.a4_layout == Tiled256).
+    case kNvfp4A4Tma_T256_R128_K256:
+    case kNvfp4A4Tma_T128_R256_K256:
+    case kNvfp4A4Tma_T128_R64_K256:
+    case kNvfp4A4Tma_T128_R128_K256_T256:
+        return go_a4_tma.template operator()<SwigluTma256>();
+
     default: return false;
+    }
+}
+
+sm12x::OccLadder probe_nvfp4_a4_swiglu_occ(std::uint32_t id) {
+    switch (id) {
+    case kNvfp4A4Mma_T64_R128_K128:  return probe_swiglu_a4_mma_occ<SwigluA4Mma>();
+    case kNvfp4A4Tma_T128_R128_K256: return probe_swiglu_a4_tma_occ<SwigluTma128>();
+    case kNvfp4A4Tma_T256_R128_K256: return probe_swiglu_a4_tma_occ<SwigluTma256>();
+    default:
+        throw std::logic_error("nvfp4 a4_swiglu occ probe: unknown id " + std::to_string(id));
     }
 }
 

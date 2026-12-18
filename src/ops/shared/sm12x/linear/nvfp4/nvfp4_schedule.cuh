@@ -128,51 +128,53 @@ struct Nvfp4A4MmaSchedule {
     static_assert((kSegmentsPerRow & (kSegmentsPerRow - 1)) == 0);
 };
 
-template <int BlockTokens, int Stages, int MinBlocksPerSm,
-          CUtensorMapL2promotion WeightCodePromotion = CU_TENSOR_MAP_L2_PROMOTION_NONE>
+template <int BlockTokens, int BlockRows, int WarpsTokens, int WarpsRows, int Stages,
+          int MinBlocksPerSm, Nvfp4ScaleLayout ScaleLayout,
+          CUtensorMapL2promotion WeightCodePromotion = CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+          bool PipelineK64                           = true>
 struct Nvfp4A4TmaMmaSchedule {
     static constexpr int kStaticK = 0;
-    // Each scale tile serves two consecutive K stages. Before a slot is reused,
+    // Each scale tile serves two consecutive K128 stages (256 K). Before a slot is reused,
     // the producer must have waited for the second consumer of the old pair.
-    static constexpr int kScaleSlots = (Stages + 2) / 2;
-    static constexpr auto kScaleLayout =
-        BlockTokens == 128 ? Nvfp4ScaleLayout::Tiled128 : Nvfp4ScaleLayout::Tiled256;
-    static_assert(BlockTokens == 128 || BlockTokens == 256);
+    static constexpr int kScaleSlots   = (Stages + 2) / 2;
+    static constexpr auto kScaleLayout = ScaleLayout;
+    static constexpr bool kPipelineK64 = PipelineK64;
+    static_assert(BlockTokens == 64 || BlockTokens == 128 || BlockTokens == 256);
+    static_assert(BlockRows == 64 || BlockRows == 128 || BlockRows == 256);
+    static_assert(WarpsTokens > 0 && WarpsRows > 0);
+    static_assert((BlockTokens % (WarpsTokens * 16)) == 0);
+    static_assert((BlockRows % (WarpsRows * 8)) == 0);
     static_assert(Stages >= 2 && Stages <= 4);
     static_assert(MinBlocksPerSm > 0);
+    static_assert(ScaleLayout == Nvfp4ScaleLayout::RowMajor ||
+                  (kNvfp4ScaleTileTokens<ScaleLayout> % BlockTokens) == 0);
 
     static constexpr auto kWeightCodePromotion = WeightCodePromotion;
 
-    static constexpr int kBlockTokens      = BlockTokens;
-    static constexpr int kBlockRows        = 128;
-    static constexpr int kBlockK           = 128;
-    static constexpr int kStages           = Stages;
-    static constexpr int kWarpsTokens      = 4;
-    static constexpr int kWarpsRows        = 2;
-    static constexpr int kConsumerWarps    = kWarpsTokens * kWarpsRows;
-    static constexpr int kConsumerThreads  = kConsumerWarps * 32;
-    static constexpr int kProducerThreads  = BlockTokens == 256 ? 128 : 32;
-    static constexpr int kThreads          = kConsumerThreads + kProducerThreads;
-    static constexpr int kWarpTokens       = kBlockTokens / kWarpsTokens;
-    static constexpr int kWarpRows         = kBlockRows / kWarpsRows;
-    static constexpr int kMmaTokens        = kWarpTokens / 16;
-    static constexpr int kMmaRows          = kWarpRows / 8;
-    static constexpr int kK64PerStage      = 2;
-    static constexpr int kScaleWordsPerRow = 4;
-    static constexpr int kCodeRowBytes     = 64;
-    static constexpr int kMinBlocksPerSm   = MinBlocksPerSm;
+    static constexpr int kBlockTokens               = BlockTokens;
+    static constexpr int kBlockRows                 = BlockRows;
+    static constexpr int kBlockK                    = 128;
+    static constexpr int kStages                    = Stages;
+    static constexpr int kWarpsTokens               = WarpsTokens;
+    static constexpr int kWarpsRows                 = WarpsRows;
+    static constexpr int kConsumerWarps             = kWarpsTokens * kWarpsRows;
+    static constexpr int kConsumerThreads           = kConsumerWarps * 32;
+    static constexpr bool kUseRegRealloc            = (BlockTokens * BlockRows >= 256 * 128);
+    static constexpr int kProducerThreads           = kUseRegRealloc ? 128 : 32;
+    static constexpr int kThreads                   = kConsumerThreads + kProducerThreads;
+    static constexpr int kWarpTokens                = kBlockTokens / kWarpsTokens;
+    static constexpr int kWarpRows                  = kBlockRows / kWarpsRows;
+    static constexpr int kMmaTokens                 = kWarpTokens / 16;
+    static constexpr int kMmaRows                   = kWarpRows / 8;
+    static constexpr int kK64PerStage               = 2;
+    static constexpr int kScaleWordsPerRow          = 4;
+    static constexpr int kCodeRowBytes              = 64;
+    static constexpr int kRowTiles128               = BlockRows >= 128 ? (BlockRows / 128) : 1;
+    static constexpr int kBScaleBytesPerBranchStage = kRowTiles128 * 1024;
+    static constexpr int kMinBlocksPerSm            = MinBlocksPerSm;
 
-    // One scale tile is one shared-memory row per token, and it spans two K tiles - which is why
-    // the producer fetches it on even k-tiles only. Both facts are assumptions about
-    // kNvfp4ScaleTileGroups held elsewhere, so state them where they would break.
     static_assert(kScaleWordsPerRow * 4 == kNvfp4ScaleTileGroups);
     static_assert((kBlockK / 16) * 2 == kNvfp4ScaleTileGroups);
-};
-
-template <class TmaSchedule, int Partitions>
-struct Nvfp4A4TmaSplitKSchedule : TmaSchedule {
-    static_assert(Partitions > 1);
-    static constexpr int kKPartitions = Partitions;
 };
 
 enum class Nvfp4MmaFragmentPipeline : std::uint8_t {

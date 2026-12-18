@@ -162,12 +162,20 @@ enum Nvfp4KernelId : std::uint32_t {
     kNvfp4A4Mma_T16_R64_K512       = 2048,
     kNvfp4A4Mma_T32_R64_K256       = 2049,
     kNvfp4A4Mma_T64_R64_K256       = 2050,
-    // A4 TMA MMA (Tiled128 / Tiled256 scales, K % 256 == 0, L2_128B, optional Split-K!)
+    // A4 TMA MMA (RowMajor / Tiled128 / Tiled256 scales, K % 256 == 0, L2_128B, runtime Split-K)
     kNvfp4A4Tma_T128_R128_K256     = 2051,
     kNvfp4A4Tma_T256_R128_K256     = 2052,
+    // Deprecated fixed Split-K aliases retained for hub compile compatibility only;
+    // all Split-K (Uniform + TailWave) is unified via runtime SplitKPlan.
     kNvfp4A4Tma_T128_R128_K256_SK2 = 2053,
     kNvfp4A4Tma_T128_R128_K256_SK4 = 2054,
     kNvfp4A4Tma_T256_R128_K256_SK2 = 2055,
+    kNvfp4A4Tma_T64_R128_K256      = 2057,
+    kNvfp4A4Tma_T128_R256_K256     = 2058,
+    kNvfp4A4Tma_T64_R64_K256       = 2059,
+    kNvfp4A4Tma_T128_R64_K256      = 2060,
+    kNvfp4A4Tma_T128_R128_K256_T256 = 2061,
+    kNvfp4A4Tma_T128_R128_K256_RM   = 2062,
 };
 
 inline constexpr Nvfp4ScaleLayout nvfp4_required_scale_layout(std::uint32_t kernel_id) noexcept {
@@ -176,18 +184,19 @@ inline constexpr Nvfp4ScaleLayout nvfp4_required_scale_layout(std::uint32_t kern
     case kNvfp4A4Tma_T128_R128_K256_SK2:
     case kNvfp4A4Tma_T128_R128_K256_SK4: return Nvfp4ScaleLayout::Tiled128;
     case kNvfp4A4Tma_T256_R128_K256:
-    case kNvfp4A4Tma_T256_R128_K256_SK2: return Nvfp4ScaleLayout::Tiled256;
+    case kNvfp4A4Tma_T256_R128_K256_SK2:
+    case kNvfp4A4Tma_T128_R256_K256:
+    case kNvfp4A4Tma_T128_R64_K256:
+    case kNvfp4A4Tma_T128_R128_K256_T256: return Nvfp4ScaleLayout::Tiled256;
+    case kNvfp4A4Tma_T64_R128_K256:
+    case kNvfp4A4Tma_T64_R64_K256:
+    case kNvfp4A4Tma_T128_R128_K256_RM:
     default: return Nvfp4ScaleLayout::RowMajor;
     }
 }
 
-inline constexpr std::int32_t nvfp4_tma_split_partitions(std::uint32_t kernel_id) noexcept {
-    switch (kernel_id) {
-    case kNvfp4A4Tma_T128_R128_K256_SK2:
-    case kNvfp4A4Tma_T256_R128_K256_SK2: return 2;
-    case kNvfp4A4Tma_T128_R128_K256_SK4: return 4;
-    default: return 1;
-    }
+inline constexpr std::int32_t nvfp4_tma_split_partitions(std::uint32_t) noexcept {
+    return 1;
 }
 
 struct Nvfp4LaunchArgs {

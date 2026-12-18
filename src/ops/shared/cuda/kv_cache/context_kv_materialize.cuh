@@ -428,9 +428,10 @@ constexpr int kvmat_mma_shared_bytes() {
     }
 }
 
-// Traverse token tiles first when several CTAs can share a 32-row BF16 panel.
+// Traverse token tiles first when several CTAs can share a BF16 weight panel.
 template <int BM, int BN, int BK>
-inline constexpr bool kTokenFast = BM == 32 && BN == 16 && BK == 256;
+inline constexpr bool kTokenFast =
+    (BN == 16 && BK == 256) || (BM == 32 && BN == 32 && BK == 128);
 
 template <QType QT, int BM, int BN, int BK, int WM, int WN, int Stages, bool SplitK,
           bool ContiguousCtx, int MinBlocksPerSm = 2>
@@ -1521,9 +1522,14 @@ void launch_fast_batch(const __nv_bfloat16* ctx_ptr, const std::int32_t* positio
         return;
     }
 
+    // Keep short BF16 contexts on adjacent token tiles of each weight panel.
+    const bool short_panels =
+        sm_count <= 64 && total_tasks <= 128 && (h_dim & 255) == 0 && kv_rows >= 256;
+
     // Regime 3 (BF16 warp-specialized TMA GEMM)
     if constexpr (QT == QType::BF16) {
-        if (contiguous && total_tasks >= (sm_count <= 64 ? 65 : 128) && (h_dim & 63) == 0) {
+        if (contiguous && !short_panels && total_tasks >= (sm_count <= 64 ? 65 : 128) &&
+            (h_dim & 63) == 0) {
             const auto tma_fn = resolve_tma_encode_fn();
             if (tma_fn != nullptr) {
                 auto try_tma = [&]<int BM, int BN, int WM, int WN, int Stages, int MinBlk>() -> bool {
@@ -1626,13 +1632,13 @@ void launch_fast_batch(const __nv_bfloat16* ctx_ptr, const std::int32_t* positio
     // Longer K stages amortize synchronization while the projections
     // stream the weights once for a short context.
     if constexpr (QT == QType::BF16) {
-        if (sm_count <= 64 && total_tasks <= 64 && (h_dim & 255) == 0 && kv_rows >= 256) {
-            if (total_tasks <= 16) {
+        if (short_panels) {
+            if (total_tasks <= 32) {
                 go_mma.template operator()<16, 16, 256, 16, 8, 2, 2>(1);
-            } else if (total_tasks <= 32) {
-                go_mma.template operator()<16, 32, 256, 16, 8, 2, 2>(1);
-            } else {
+            } else if (total_tasks <= 64) {
                 go_mma.template operator()<32, 16, 256, 16, 8, 2, 1>(1);
+            } else {
+                go_mma.template operator()<32, 32, 128, 16, 16, 2, 1>(1);
             }
             return;
         }

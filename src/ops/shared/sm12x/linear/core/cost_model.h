@@ -2,6 +2,7 @@
 
 #include "ninfer/ops/activation_packet.h"
 #include "ninfer/types.h"
+#include "shared/sm12x/linear/core/schedule_host.h"
 #include "common/linear/operands.h"
 #include "common/linear/routing_types.h"
 #include "common/numeric/math.h"
@@ -273,35 +274,6 @@ struct CostEvalResult {
     }
     return best;
 }
-
-[[nodiscard]] inline SplitKPlan compute_tail_wave_plan(std::int32_t base_tiles,
-                                                       std::int32_t wave_slots,
-                                                       std::int32_t k_tiles,
-                                                       std::int32_t max_parts = 24,
-                                                       std::int32_t max_split_ctas = 0,
-                                                       bool measured_tail = false) noexcept {
-    SplitKPlan plan{};
-    if (wave_slots <= 1 || base_tiles <= wave_slots || k_tiles < 4 ||
-        (!measured_tail && (base_tiles > 3 * wave_slots || k_tiles < 12))) {
-        return plan;
-    }
-    const std::int32_t tail = base_tiles % wave_slots;
-    if (tail == 0 || tail > wave_slots / 2) { return plan; }
-    const std::int32_t k_cap       = k_tiles >= 4 ? (k_tiles / 2) : k_tiles;
-    const std::int32_t avail_parts = std::min<std::int32_t>(max_parts, k_cap);
-    if (avail_parts < 2) { return plan; }
-    const std::int32_t cta_cap =
-        (max_split_ctas > 0) ? std::min(wave_slots, max_split_ctas) : wave_slots;
-    const std::int32_t split_ctas = std::min<std::int32_t>(cta_cap, tail * avail_parts);
-    if (split_ctas <= tail) { return plan; }
-    plan.mode       = SplitKMode::TailWave;
-    plan.full_tiles = base_tiles - tail;
-    plan.tail_tiles = tail;
-    plan.split_ctas = split_ctas;
-    return plan;
-}
-
-inline constexpr std::int32_t kUniformSplitKParts[] = {2, 3, 4, 5, 6, 8, 12, 16};
 
 namespace detail {
 
@@ -670,45 +642,20 @@ compute_roofline_latency(const TargetHardwareProfile& hw, const KernelDescriptor
 
     if (preferred && preference.mode == SplitKMode::None) { return best; }
 
-    const bool can_uniform = p.has_workspace && p.allow_split_k &&
-                             (d.split_k_cap == SplitKCapability::Uniform ||
-                              d.split_k_cap == SplitKCapability::Both);
-    const bool uniform_useful =
-        base_tiles < wave_slots ||
-        (base_tiles < 2 * hw.sm_count && (base_tiles % std::max(1, hw.sm_count)) != 0);
-    if (can_uniform && uniform_useful && k_tiles >= 2) {
-        for (std::int32_t sp : kUniformSplitKParts) {
-            const bool k_ok = (k_tiles >= sp * 2) || (base_tiles <= hw.sm_count / 2 && k_tiles >= sp);
-            if (!k_ok) { continue; }
-            if (static_cast<std::int64_t>(base_tiles) * sp >
-                static_cast<std::int64_t>(wave_slots) * 4) {
-                continue;
-            }
-            SplitKPlan sk{};
-            sk.mode   = SplitKMode::Uniform;
-            sk.splits = sp;
-            if (preferred && preference.mode == sk.mode && preference.split_limit == sp) {
-                best = {};
-                score_variant(sk);
-                return best;
-            }
-            score_variant(sk);
-        }
-    }
-
-    const bool can_tail = p.has_workspace && p.allow_split_k &&
-                          (d.split_k_cap == SplitKCapability::TailWave ||
-                           d.split_k_cap == SplitKCapability::Both);
-    if (can_tail && base_tiles > wave_slots) {
+    if (p.has_workspace && p.allow_split_k) {
         const bool measured = preferred && preference.mode == SplitKMode::TailWave;
-        const SplitKPlan tw = compute_tail_wave_plan(
-            base_tiles, wave_slots, k_tiles, 8, measured ? preference.split_limit : hw.sm_count, measured);
-        if (tw.mode == SplitKMode::TailWave) {
-            if (measured) { best = {}; }
-            score_variant(tw);
-        }
+        bool locked = false;
+        for_each_split(base_tiles, wave_slots, hw.sm_count, k_tiles, d.split_k_cap,
+            [&](SplitKPlan sk) {
+                if (locked) return;
+                if (preferred && preference.mode == sk.mode &&
+                    (measured || preference.split_limit == sk.splits)) {
+                    best = {};
+                    locked = true;
+                }
+                score_variant(sk);
+            }, measured ? preference.split_limit : hw.sm_count, measured);
     }
-
     return best;
 }
 

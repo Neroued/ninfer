@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/core/module.h"
 #include "shared/sm12x/linear/q6/q6_pool.cuh"
 
 #include <array>
@@ -76,3 +77,9 @@ std::span<const sm12x::KernelDescriptor> default_q6_descriptors() noexcept {
 }
 
 } // namespace ninfer::ops::sm12x::q6
+
+namespace ninfer::ops::sm12x {
+const DtypeLinearModule& get_q6_module() {
+    return detail::bind_module<QType::Q6_G64_FP16, q6::kDefaultQ6Descriptors>();
+}
+} // namespace ninfer::ops::sm12x

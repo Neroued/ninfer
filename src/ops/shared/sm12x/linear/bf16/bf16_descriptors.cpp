@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/core/module.h"
 #include "shared/sm12x/linear/bf16/bf16_pool.cuh"
 
 #include <array>
@@ -67,3 +68,9 @@ std::span<const sm12x::KernelDescriptor> default_bf16_descriptors() noexcept {
 }
 
 } // namespace ninfer::ops::sm12x::bf16
+
+namespace ninfer::ops::sm12x {
+const DtypeLinearModule& get_bf16_module() {
+    return detail::bind_module<QType::BF16, bf16::kDefaultBf16Descriptors>();
+}
+} // namespace ninfer::ops::sm12x

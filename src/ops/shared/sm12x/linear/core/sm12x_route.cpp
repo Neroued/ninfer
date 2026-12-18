@@ -20,6 +20,9 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <numeric>
+#include "shared/sm12x/linear/core/cost_model_v2.h"
+#include "shared/sm12x/linear/core/module.h"
 #include <stdexcept>
 #include <string>
 
@@ -53,6 +56,8 @@ struct RouteCacheKey {
     std::uint8_t policy              = 0;
     std::uint8_t flags               = 0;
 
+    int split_bm_gcd = 0;
+    common::ScaleLayout packet_layout{};
     bool operator==(const RouteCacheKey&) const noexcept = default;
 };
 
@@ -76,6 +81,7 @@ struct RouteCacheSlot {
         (static_cast<std::uint32_t>(k.layout) << 16) |
         (static_cast<std::uint32_t>(k.policy) << 8) |
         static_cast<std::uint32_t>(k.flags));
+    mix((static_cast<std::uint64_t>(k.split_bm_gcd) << 8) | static_cast<unsigned>(k.packet_layout));
     return static_cast<std::size_t>(h ^ (h >> 33));
 }
 
@@ -156,74 +162,12 @@ ActivationPolicy effective_policy_for_weight(QType qtype, ActivationPolicy polic
 }
 
 std::size_t route_workspace_bytes(const TargetLinearConfig& cfg, QType qtype,
-                                  const sm12x::KernelDescriptor& desc,
-                                  const common::SplitKPlan& sk, const common::RasterPlan& rast,
-                                  std::int32_t m, std::int32_t n, std::int32_t k,
-                                  bool prequantized) {
-    if (qtype == QType::BF16 || qtype == QType::Q4_G64_FP16 || qtype == QType::Q5_G64_FP16 ||
-        qtype == QType::Q6_G64_FP16 || qtype == QType::Q8_G32_FP16) {
-        if (sk.mode == common::SplitKMode::None) { return 0; }
-        const auto sched      = make_runtime_schedule(m, n, k, desc.bm, desc.bn, desc.bk, rast, sk);
-        const std::size_t raw = split_k_partial_bytes(sched, m, n, desc.bm, desc.bn);
-        return raw > 0 ? common::align_up<256>(raw) : 0;
-    }
-    if (qtype == QType::NVFP4 || qtype == QType::NVFP4_MUL) {
-        if (desc.act_path != common::ActivationPath::A4) { return 0; }
-        const auto layout   = nvfp4::nvfp4_required_scale_layout(desc.id);
-        const int fixed_p   = nvfp4::nvfp4_tma_split_partitions(desc.id);
-        const int eff_parts = fixed_p > 1
-                                  ? fixed_p
-                                  : (sk.mode == common::SplitKMode::Uniform ? sk.splits : 1);
-        std::size_t total   = 0;
-        if (!prequantized) {
-            total += common::align_up<256>(nvfp4::nvfp4_a4_code_bytes(n, k));
-            total += common::align_up<256>(nvfp4::nvfp4_a4_scale_bytes(n, k, layout));
-        }
-        if (eff_parts > 1) {
-            const int capped = std::min(eff_parts, std::max<int>(1, k / 256));
-            total += common::align_up<256>(nvfp4::nvfp4_a4_split_k_partial_bytes(m, n, capped));
-        }
-        return total;
-    }
-    if (qtype == QType::FP8_E4M3FN_ROW_BF16) {
-        if (desc.act_path != common::ActivationPath::A8) { return 0; }
-        std::size_t total = prequantized ? 0ULL : fp8_row::fp8_a8_packet_bytes(n, k);
-        const std::size_t legacy_pb =
-            fp8_row::fp8_row_tma_split_partial_bytes(desc.id, cfg.hw.sm_count);
-        if (legacy_pb > 0) {
-            total += common::align_up<256>(legacy_pb);
-        } else if (sk.mode != common::SplitKMode::None) {
-            const auto sched      = make_runtime_schedule(m, n, k, desc.bm, desc.bn, desc.bk, rast, sk);
-            const std::size_t raw = split_k_partial_bytes(sched, m, n, desc.bm, desc.bn);
-            if (raw > 0) { total += common::align_up<256>(raw); }
-        }
-        return total;
-    }
-    if (qtype == QType::MXFP8) {
-        std::size_t total = 0;
-        if (desc.act_path == common::ActivationPath::A8 && !prequantized) {
-            total += mxfp8::mxfp8_a8_packet_bytes(n, k);
-        }
-        if (sk.mode != common::SplitKMode::None) {
-            const auto sched      = make_runtime_schedule(m, n, k, desc.bm, desc.bn, desc.bk, rast, sk);
-            const std::size_t raw = split_k_partial_bytes(sched, m, n, desc.bm, desc.bn);
-            if (raw > 0) { total += common::align_up<256>(raw); }
-        }
-        return total;
-    }
-    if ((qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 || qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16)) {
-        std::size_t total = 0;
-        if (desc.act_path == common::ActivationPath::A8 && !prequantized) {
-            total += fp8_block::fp8_block_a8_packet_bytes(n, k);
-        }
-        if (sk.mode != common::SplitKMode::None) {
-            const auto sched      = make_runtime_schedule(m, n, k, desc.bm, desc.bn, desc.bk, rast, sk);
-            const std::size_t raw = split_k_partial_bytes(sched, m, n, desc.bm, desc.bn);
-            if (raw > 0) { total += common::align_up<256>(raw); }
-        }
-        return total;
-    }
-    return 0;
+                                  const sm12x::KernelDescriptor& d, const common::SplitKPlan& sk,
+                                  const common::RasterPlan&, std::int32_t m, std::int32_t n,
+                                  std::int32_t k, bool prequantized) {
+    const common::LinearProblemDesc p{
+        .qtype = qtype, .m = m, .n = n, .k = k, .prequantized = prequantized};
+    return v2::workspace_bytes(p, kernel_meta(qtype, d, k, cfg.hw.sm_count), sk);
 }
 
 bool packet_matches_nvfp4_a4(const ActivationPacket* pkt, const Weight& w,
@@ -255,10 +199,12 @@ static common::RasterPlan projection_raster(const TargetLinearConfig& cfg,
     return fallback;
 }
 
-common::RouteDecision resolve_route(const TargetLinearConfig& cfg, QType qtype,
-                                    QuantLayout layout, std::int32_t m, std::int32_t n,
-                                    std::int32_t k, ActivationPolicy policy, bool prequantized,
-                                    bool has_workspace, common::ProjectionKind kind) {
+common::RouteDecision resolve_route(const TargetLinearConfig& cfg, QType qtype, QuantLayout layout,
+                                    std::int32_t m, std::int32_t n, std::int32_t k,
+                                    ActivationPolicy policy, bool prequantized, bool has_workspace,
+                                    common::ProjectionKind kind, bool has_bias, bool has_residual,
+                                    bool has_bf16_input, int split_bm_gcd,
+                                    common::ScaleLayout packet_layout) {
     const auto pool = pool_for_qtype(cfg, qtype, layout);
     const RouteCacheKey key{
         .pool_ptr  = pool.data(),
@@ -270,8 +216,11 @@ common::RouteDecision resolve_route(const TargetLinearConfig& cfg, QType qtype,
         .qtype     = static_cast<std::uint8_t>(qtype),
         .layout    = static_cast<std::uint8_t>(layout),
         .policy    = static_cast<std::uint8_t>(policy),
-        .flags     = static_cast<std::uint8_t>((prequantized ? 1U : 0U) | (has_workspace ? 2U : 0U) |
-                                              (static_cast<unsigned>(kind) << 2)),
+        .flags = static_cast<std::uint8_t>((prequantized ? 1U : 0U) | (has_workspace ? 2U : 0U) |
+                                           (static_cast<unsigned>(kind) << 2) | (has_bias << 4) |
+                                           (has_residual << 5) | (has_bf16_input << 6)),
+        .split_bm_gcd  = split_bm_gcd,
+        .packet_layout = packet_layout,
     };
     thread_local std::array<RouteCacheSlot, 64> cache{};
     auto& slot = cache[hash_route_key(key) & 63U];
@@ -289,7 +238,14 @@ common::RouteDecision resolve_route(const TargetLinearConfig& cfg, QType qtype,
         .kind          = kind,
     };
 
-    auto dec = sm12x::select_best_generic_kernel(cfg.hw, pool, prob);
+    auto dec =
+        sm12x::select_best_generic_kernel(cfg.hw, pool, prob, [&](const KernelDescriptor& d) {
+            if (has_bf16_input && !split_bm_gcd) return true;
+            const auto meta = kernel_meta(qtype, d, k, cfg.hw.sm_count);
+            return (!split_bm_gcd || split_bm_gcd % meta.split_row_granularity == 0) &&
+                   (has_bf16_input || (prequantized && d.act_path != common::ActivationPath::A16 &&
+                                       meta.scale_layout == packet_layout));
+        });
     if (!dec.found) {
         throw std::invalid_argument("linear: no eligible kernel in pool for requested geometry");
     }
@@ -497,94 +453,46 @@ using cuda_detail::kPktTagNvfp4Tiled256;
 std::size_t sm12x_linear_workspace_bytes(const TargetLinearConfig& cfg, QType qtype,
                                          QuantLayout layout, std::int32_t n, std::int32_t k,
                                          ActivationPolicy policy, std::int32_t min_tokens,
-                                         std::int32_t max_tokens, bool, bool,
-                                         common::ProjectionKind kind) {
+                                         std::int32_t max_tokens, bool has_bias, bool has_residual,
+                                         common::ProjectionKind kind, int split_bm_gcd,
+                                         bool has_bf16_input) {
     common::validate_token_range(min_tokens, max_tokens, "linear_workspace_capacity_bytes");
-    if (n <= 0 || k <= 0) {
-        throw std::invalid_argument("linear_workspace_capacity_bytes: n and k must be > 0");
-    }
+    if (n <= 0 || k <= 0)
+        throw std::invalid_argument("linear_workspace_capacity_bytes: invalid geometry");
     const auto pool = pool_for_qtype(cfg, qtype, layout);
-
-    std::size_t peak = 0;
-    const bool a4 = (qtype == QType::NVFP4 || qtype == QType::NVFP4_MUL) &&
-                    policy == ActivationPolicy::AllowA4;
-    const bool a8 = (qtype == QType::FP8_E4M3FN_ROW_BF16 ||
-                     (qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 || qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16) || qtype == QType::MXFP8) &&
-                    common::policy_allows_path(policy, common::ActivationPath::A8);
-    auto consider = [&](std::int64_t t) {
-        if (t < min_tokens || t > max_tokens) { return; }
-        auto consider_route = [&](bool prequantized) {
-            const auto dec = resolve_route(cfg, qtype, layout, n,
-                                           static_cast<std::int32_t>(t), k, policy, prequantized, true, kind);
-            const auto& d = pool[dec.kernel_index];
-            // A4 packets can require requantization when the selected scale layout differs.
-            peak = std::max(peak, route_workspace_bytes(cfg, qtype, d, dec.split_k, dec.raster,
-                                                        n, static_cast<std::int32_t>(t), k,
-                                                        prequantized && !a4));
-        };
-        consider_route(false);
-        if (a4 || a8) { consider_route(true); }
-    };
-    auto scan = [&](std::int64_t first, std::int64_t last) {
-        for (auto t = first; t <= last; ++t) { consider(t); }
-    };
-
-    if (max_tokens - min_tokens <= 64) {
-        scan(min_tokens, max_tokens);
-        return peak;
+    const auto& hw  = common::target_chip_profile();
+    const common::LinearProblemDesc p{.qtype          = qtype,
+                                      .layout         = layout,
+                                      .m              = n,
+                                      .k              = k,
+                                      .policy         = policy,
+                                      .has_bias       = has_bias,
+                                      .has_residual   = has_residual,
+                                      .has_bf16_input = has_bf16_input,
+                                      .split_bm_gcd   = split_bm_gcd,
+                                      .prequantized   = !has_bf16_input,
+                                      .kind           = kind};
+    // A zero-byte route still has to exist at every requested token count.
+    auto probe = p;
+    for (int first = min_tokens; first <= max_tokens;) {
+        int last = first - 1;
+        probe.n  = first;
+        for (const auto& d : pool) {
+            if (v2::can_run(hw, probe, kernel_meta(qtype, d, k, cfg.hw.sm_count)))
+                last = std::max(last, d.max_tokens);
+            if (last >= max_tokens) break;
+        }
+        if (last < first) throw std::invalid_argument("linear: no eligible kernel for token range");
+        if (last >= max_tokens) break;
+        first = last + 1;
     }
-
-    // Probe range endpoints and each eligible descriptor's critical regime boundaries in O(|pool|),
-    // then combine with the exact per-descriptor analytical upper bound below.
-    consider(min_tokens);
-    consider(max_tokens);
-
-    // Packet sizes and fixed-partition workspace are monotonic in the token count.
-    // Generic uniform Split-K fits below one wave, and tail-wave uses at most one
-    // wave of tile-sized partials. Bound both independently of the selected routes.
+    std::size_t peak = 0;
     for (const auto& d : pool) {
-        const auto first_t = std::max(min_tokens, d.min_tokens);
-        const auto last_t  = std::min(max_tokens, d.max_tokens);
-        if (first_t > last_t || n % d.align_m != 0 || k % d.align_k != 0 || k > d.max_k ||
-            !common::policy_allows_path(policy, d.act_path)) {
+        const auto meta = kernel_meta(qtype, d, k, cfg.hw.sm_count);
+        if (meta.split_k_cap == common::SplitKCapability::None && meta.fixed_split_k <= 1 &&
+            !meta.internal_partial_bytes && meta.act_path == common::ActivationPath::A16)
             continue;
-        }
-        consider(first_t);
-        consider(last_t);
-        const auto packet_and_fixed =
-            route_workspace_bytes(cfg, qtype, d, {}, {}, n, last_t, k, false);
-        const auto kt         = common::div_up(k, d.bk);
-        const auto tm         = common::div_up(n, d.bm);
-        const auto wave_slots = sm12x::kernel_wave_slots(cfg.hw, d);
-        std::size_t partials  = 0;
-        if (d.split_k_cap == common::SplitKCapability::Uniform ||
-            d.split_k_cap == common::SplitKCapability::Both) {
-            const auto uniform_tile_cap =
-                std::max<std::int32_t>(wave_slots - 1, 2 * cfg.hw.sm_count - 1);
-            const auto uniform_last_t =
-                std::min<std::int64_t>(last_t, static_cast<std::int64_t>(uniform_tile_cap / tm) * d.bn);
-            if (uniform_last_t >= first_t) {
-                consider(uniform_last_t);
-                consider(uniform_last_t + 1);
-                for (const auto splits : sm12x::kUniformSplitKParts) {
-                    const bool k_ok = (kt >= 2 * splits) || (tm <= cfg.hw.sm_count / 2 && kt >= splits);
-                    if (k_ok) {
-                        partials = std::max(partials,
-                            static_cast<std::size_t>(splits) * n * uniform_last_t * sizeof(float));
-                    }
-                }
-            }
-        }
-        if ((d.split_k_cap == common::SplitKCapability::TailWave ||
-             d.split_k_cap == common::SplitKCapability::Both) &&
-            kt >= 2 && static_cast<std::int64_t>(tm) * common::div_up(last_t, d.bn) > wave_slots) {
-            const auto tail_start_t =
-                static_cast<std::int64_t>(common::div_up(wave_slots, tm)) * d.bn + 1;
-            consider(tail_start_t);
-            partials = std::max(partials, static_cast<std::size_t>(wave_slots) * d.bm * d.bn *
-                                              sizeof(float));
-        }
-        peak = std::max(peak, packet_and_fixed + common::align_up<256>(partials));
+        peak = std::max(peak, v2::capacity(hw, p, meta, min_tokens, max_tokens));
     }
     return peak;
 }
@@ -595,18 +503,12 @@ std::size_t sm12x_linear_split_workspace_bytes(const TargetLinearConfig& cfg, QT
                                                std::int32_t k, ActivationPolicy policy,
                                                std::int32_t min_tokens, std::int32_t max_tokens,
                                                bool has_bias) {
-    if (segment_rows.empty() || segment_rows.size() > common::kMaxLinearSplitSegments) {
-        throw std::invalid_argument("linear_split_workspace_capacity_bytes: invalid segment count");
-    }
-    std::int32_t total_rows = 0;
-    for (std::int32_t r : segment_rows) {
-        if (r <= 0) {
-            throw std::invalid_argument("linear_split_workspace_capacity_bytes: non-positive segment");
-        }
-        total_rows += r;
-    }
+    const auto total_rows = common::validate_split_widths(segment_rows);
+    int gcd               = 0;
+    for (int rows : segment_rows) gcd = std::gcd(gcd, rows);
     return sm12x_linear_workspace_bytes(cfg, qtype, layout, total_rows, k, policy, min_tokens,
-                                        max_tokens, has_bias, false, common::ProjectionKind::Split);
+                                        max_tokens, has_bias, false, common::ProjectionKind::Split,
+                                        gcd);
 }
 
 std::size_t sm12x_linear_swiglu_workspace_bytes(const TargetLinearConfig& cfg, QType qtype,
@@ -872,6 +774,13 @@ sm12x_dump_linear_pool_descriptors(const TargetLinearConfig& cfg) {
             info.fixed_split_k         = d.fixed_split_k;
             info.fused_quantize        = d.fused_quantize;
             info.single_k_step         = d.single_k_step;
+            const auto meta            = kernel_meta(e.qtype, d, 1024, cfg.hw.sm_count);
+            info.split_row_granularity = meta.split_row_granularity;
+            info.dynamic_smem_bytes    = meta.dynamic_smem_bytes;
+            info.real_occ              = meta.real_occ;
+            info.scale_layout          = meta.scale_layout;
+            info.epilogue_mask         = meta.epilogue_mask;
+            info.uses_group_w_ratios   = meta.uses_group_w_ratios;
             // Probe SwiGLU & SwiGLU-packet eligibility on a standard aligned geometry (10240x4096)
             info.supports_swiglu =
                 swiglu_kernel_supports_fused(e.qtype, d, 10240, 4096, SwiGluPacketKind::None);
@@ -889,8 +798,9 @@ sm12x_dump_linear_pool_descriptors(const TargetLinearConfig& cfg) {
 std::vector<common::tuning::PoolCandidateInfo>
 sm12x_inspect_linear_pool(const TargetLinearConfig& cfg, QType qtype, QuantLayout layout,
                           std::int32_t n, std::int32_t k, std::int32_t tokens,
-                          ActivationPolicy policy, bool, bool, bool prequantized,
-                          common::ProjectionKind kind) {
+                          ActivationPolicy policy, bool has_bias, bool has_residual,
+                          bool prequantized, common::ProjectionKind kind, bool has_bf16_input,
+                          int split_bm_gcd, common::ScaleLayout packet_layout) {
     const auto pool = pool_for_qtype(cfg, qtype, layout);
     sm12x::ProblemDesc prob{
         .qtype         = qtype,
@@ -906,38 +816,64 @@ sm12x_inspect_linear_pool(const TargetLinearConfig& cfg, QType qtype, QuantLayou
                                   ? swiglu_out_bytes_per_elem(SwiGluPacketKind::None)
                                   : 2.0,
     };
+    const auto& hw = common::target_chip_profile();
+    const common::LinearProblemDesc p{qtype,
+                                      layout,
+                                      n,
+                                      tokens,
+                                      k,
+                                      policy,
+                                      has_bias,
+                                      has_residual,
+                                      has_bf16_input,
+                                      split_bm_gcd,
+                                      packet_layout,
+                                      prequantized,
+                                      kind};
     const auto eligible = [&](const KernelDescriptor& d) {
-        return kind != common::ProjectionKind::SwiGlu ||
-               swiglu_kernel_supports_fused(qtype, d, n, k, SwiGluPacketKind::None);
+        return v2::can_run(hw, p, kernel_meta(qtype, d, k, cfg.hw.sm_count)) &&
+               (kind != common::ProjectionKind::SwiGlu ||
+                swiglu_kernel_supports_fused(qtype, d, n, k, SwiGluPacketKind::None));
     };
     const auto heur = select_best_generic_kernel(cfg.hw, pool, prob, eligible);
-
     std::vector<common::tuning::PoolCandidateInfo> out;
-    out.reserve(pool.size());
-    for (std::size_t i = 0; i < pool.size(); ++i) {
-        const auto& d = pool[i];
-        if (!eligible(d)) { continue; }
-        const auto ev = heur.found && heur.kernel_id == d.id
-                            ? CostEvalResult{true, heur.est_us, heur.split_k, heur.raster}
-                            : sm12x::evaluate_kernel_cost(cfg.hw, d, prob);
-        if (!ev.eligible) { continue; }
-        common::tuning::PoolCandidateInfo info{};
-        info.kernel_id             = d.id;
-        info.name                  = d.name;
-        info.archetype             = kernel_archetype_name(d.archetype);
-        info.act_path              = d.act_path;
-        info.bm                    = d.bm;
-        info.bn                    = d.bn;
-        info.bk                    = d.bk;
-        info.min_blocks            = d.min_blocks_per_sm;
-        info.warps_per_cta         = d.warps_per_cta;
-        info.est_us                = ev.est_us;
-        info.split_k_cap           = prob.allow_split_k ? d.split_k_cap : common::SplitKCapability::None;
-        info.split_k               = ev.split_k;
-        info.raster                = projection_raster(cfg, d, prob, ev.raster);
-        info.workspace_bytes       = route_workspace_bytes(cfg, qtype, d, ev.split_k, ev.raster, n, tokens, k, false);
-        info.selected_by_heuristic = (heur.found && heur.kernel_id == d.id);
-        out.push_back(std::move(info));
+    for (const auto& d : pool) {
+        if (!eligible(d)) continue;
+        auto meta = kernel_meta(qtype, d, k, cfg.hw.sm_count);
+        if (!prob.allow_split_k) meta.split_k_cap = common::SplitKCapability::None;
+        const auto raster = projection_raster(cfg, d, prob, heur.raster);
+        v2::enumerate(hw, p, meta, [&](const v2::Plan& plan) {
+            common::tuning::PoolCandidateInfo info{};
+            info.kernel_id             = d.id;
+            info.name                  = d.name;
+            info.archetype             = kernel_archetype_name(d.archetype);
+            info.act_path              = d.act_path;
+            info.bm                    = d.bm;
+            info.bn                    = d.bn;
+            info.bk                    = d.bk;
+            info.min_blocks            = d.min_blocks_per_sm;
+            info.warps_per_cta         = d.warps_per_cta;
+            info.meta                  = meta;
+            info.split_row_granularity = meta.split_row_granularity;
+            info.dynamic_smem_bytes    = meta.dynamic_smem_bytes;
+            info.real_occ              = meta.real_occ;
+            info.scale_layout          = meta.scale_layout;
+            info.epilogue_mask         = meta.epilogue_mask;
+            info.uses_group_w_ratios   = meta.uses_group_w_ratios;
+            info.split_k_cap           = meta.split_k_cap;
+            info.split_k               = plan.split;
+            info.raster                = plan.raster;
+            info.workspace_bytes       = plan.workspace_bytes;
+            info.est_us                = v2::evaluate(hw, p, meta, {}, plan,
+                                                      cfg.path_measurements(qtype, meta.scale_layout, hw))
+                              .total_us;
+            info.selected_by_heuristic =
+                heur.found && heur.kernel_id == d.id && heur.split_k.mode == plan.split.mode &&
+                heur.split_k.splits == plan.split.splits &&
+                heur.split_k.split_ctas == plan.split.split_ctas &&
+                raster.order == plan.raster.order && raster.group_size == plan.raster.group_size;
+            out.push_back(std::move(info));
+        });
     }
     return out;
 }

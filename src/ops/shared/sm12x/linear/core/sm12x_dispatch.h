@@ -11,6 +11,7 @@
 #include "ninfer/ops/linear/linear_swiglu.h"
 #include "common/linear/pool_diagnostics.h"
 #include "shared/sm12x/linear/core/cost_model.h"
+#include "shared/sm12x/linear/core/cost_model_v2.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -21,6 +22,8 @@ namespace ninfer::ops::sm12x {
 
 struct TargetLinearConfig {
     TargetHardwareProfile hw{};
+    v2::PathMeasurements (*path_measurements)(QType, common::ScaleLayout,
+                                              const common::ChipHardwareProfile&);
     std::span<const KernelDescriptor> bf16_pool{};
     std::span<const KernelDescriptor> nvfp4_pool{};
     std::span<const KernelDescriptor> q8_pool{};
@@ -44,11 +47,11 @@ void sm12x_prepare_activation_packet(const TargetLinearConfig& cfg, const Tensor
                                      const ActivationPacketPlan& plan, ActivationPacket& out,
                                      WorkspaceArena& scratch, const ExecutionView& exec);
 
-std::size_t sm12x_linear_workspace_bytes(const TargetLinearConfig& cfg, QType qtype,
-                                         QuantLayout layout, std::int32_t n, std::int32_t k,
-                                         ActivationPolicy policy, std::int32_t min_tokens,
-                                         std::int32_t max_tokens, bool has_bias, bool has_residual,
-                                         common::ProjectionKind kind = common::ProjectionKind::Linear);
+std::size_t sm12x_linear_workspace_bytes(
+    const TargetLinearConfig& cfg, QType qtype, QuantLayout layout, std::int32_t n, std::int32_t k,
+    ActivationPolicy policy, std::int32_t min_tokens, std::int32_t max_tokens, bool has_bias,
+    bool has_residual, common::ProjectionKind kind = common::ProjectionKind::Linear,
+    int split_bm_gcd = 0, bool has_bf16_input = true);
 
 void sm12x_linear(const TargetLinearConfig& cfg, const Tensor& x, const Weight& w, Tensor& out,
                   ActivationPolicy policy, WorkspaceArena& workspace, const ExecutionView& exec,
@@ -138,7 +141,8 @@ std::vector<common::tuning::PoolCandidateInfo>
 sm12x_inspect_linear_pool(const TargetLinearConfig& cfg, QType qtype, QuantLayout layout,
                           std::int32_t n, std::int32_t k, std::int32_t tokens,
                           ActivationPolicy policy, bool has_bias, bool has_residual,
-                          bool prequantized, common::ProjectionKind kind);
+                          bool prequantized, common::ProjectionKind kind, bool has_bf16_input,
+                          std::int32_t split_bm_gcd, common::ScaleLayout packet_layout);
 
 void sm12x_launch_linear_pool_candidate(const TargetLinearConfig& cfg, std::uint32_t kernel_id,
                                         const common::SplitKPlan& split_k,

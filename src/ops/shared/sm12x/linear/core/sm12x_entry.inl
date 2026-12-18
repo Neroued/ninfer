@@ -24,14 +24,19 @@ namespace {
 
 const sm12x::TargetLinearConfig& target_config() noexcept {
     static const sm12x::TargetLinearConfig kCfg = []() {
-        const int sms = target_linear::kHardwareProfile.sm_count;
+        const auto& chip = common::target_chip_profile();
+        const auto& base = target_linear::kHardwareProfile;
+        const auto hw = sm12x::make_linear_hardware_profile(
+            chip, base.quant_bw_efficiency, base.reduce_bw_efficiency, base.rank_cold);
+        const int sms = hw.sm_count;
         auto probe    = [sms](QType qt) {
             return [qt, sms](std::span<sm12x::KernelDescriptor> pool) {
                 sm12x::sm12x_populate_pool_hw_occ(qt, pool, sms);
             };
         };
         return sm12x::TargetLinearConfig{
-            .hw             = target_linear::kHardwareProfile,
+            .hw             = hw,
+            .path_measurements = target_linear::path_measurements,
             .bf16_pool      = target_linear::calibrated_pool<1>(sm12x::bf16::default_bf16_descriptors(), probe(QType::BF16)),
             .nvfp4_pool     = target_linear::calibrated_pool<2>(sm12x::nvfp4::default_nvfp4_descriptors(), probe(QType::NVFP4)),
             .q8_pool        = target_linear::calibrated_pool<3>(sm12x::q8::default_q8_descriptors(), probe(QType::Q8_G32_FP16)),
@@ -200,9 +205,11 @@ std::vector<PoolDescriptorInfo> dump_linear_pool_descriptors() {
 std::vector<PoolCandidateInfo> inspect_linear_pool(QType qtype, QuantLayout layout, std::int32_t n,
                                                    std::int32_t k, std::int32_t tokens,
                                                    ActivationPolicy policy, bool has_bias,
-                                                   bool has_residual, bool prequantized, ProjectionKind kind) {
+                                                   bool has_residual, bool prequantized, ProjectionKind kind,
+                                                   bool has_bf16_input, std::int32_t split_bm_gcd, ScaleLayout packet_layout) {
     return sm12x::sm12x_inspect_linear_pool(target_config(), qtype, layout, n, k, tokens, policy,
-                                            has_bias, has_residual, prequantized, kind);
+                                            has_bias, has_residual, prequantized, kind,
+                                            has_bf16_input, split_bm_gcd, packet_layout);
 }
 
 void launch_linear_pool_candidate(std::uint32_t kernel_id, const common::SplitKPlan& split_k,

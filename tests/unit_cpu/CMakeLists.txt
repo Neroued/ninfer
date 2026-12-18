@@ -120,3 +120,7 @@ ninfer_add_unit_test(test_decode_graph_suite
   LIBS ninfer_base
   PRIVATE_INCLUDES "${PROJECT_SOURCE_DIR}/src/models"
 )
+
+ninfer_add_unit_test(test_linear_cost_model_v2
+  SOURCES test_linear_cost_model_v2.cpp
+  LIBS ninfer_linear_cost_capi ninfer_weight_meta)

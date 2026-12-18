@@ -443,9 +443,12 @@ nvfp4_a16_simt_rt_kernel(const __nv_bfloat16* __restrict__ x,
 template <class Schedule, bool Paired = false, class Output, class Epilogue>
 inline void launch_nvfp4_a16_gemv_rt(const Nvfp4A16Operands& p, Output output, Epilogue epilogue,
                                      int dev, cudaStream_t stream) {
+    const int smem = (Schedule::kScaleAccess == Nvfp4ScaleAccess::StagedRaw)
+                         ? (Schedule::kBlockRows * (p.k / 16))
+                         : 0;
     if (sm12x::maybe_capture_occ(
             nvfp4_a16_gemv_rt_kernel<Schedule, Output, Epilogue, Paired>,
-            Schedule::kThreads, 0)) {
+            Schedule::kThreads, smem)) {
         return;
     }
     validate_nvfp4_operands<Schedule>(p);
@@ -458,9 +461,6 @@ inline void launch_nvfp4_a16_gemv_rt(const Nvfp4A16Operands& p, Output output, E
             throw std::invalid_argument("NVFP4 paired StagedRaw GEMV requires half_rows % 128 == 0");
         }
     }
-    const int smem = (Schedule::kScaleAccess == Nvfp4ScaleAccess::StagedRaw)
-                         ? (Schedule::kBlockRows * (p.k / 16))
-                         : 0;
     const dim3 grid(static_cast<unsigned>(p.rows / Schedule::kBlockRows), 1, 1);
     if (smem > 48 * 1024) {
         common::prepare_shared<99 * 1024, nvfp4_a16_gemv_rt_kernel<Schedule, Output, Epilogue, Paired>>(dev);
@@ -474,9 +474,12 @@ inline void launch_nvfp4_a16_gemv_rt(const Nvfp4A16Operands& p, Output output, E
 template <class Schedule, int ActiveTokens, bool Paired = false, class Output, class Epilogue>
 inline void launch_nvfp4_a16_simt_rt(const Nvfp4A16Operands& p, Output output, Epilogue epilogue,
                                      int dev, cudaStream_t stream) {
+    const int smem = (Schedule::kScaleAccess == Nvfp4ScaleAccess::StagedRaw)
+                         ? (Schedule::kBlockRows * (p.k / 16))
+                         : 0;
     if (sm12x::maybe_capture_occ(
             nvfp4_a16_simt_rt_kernel<Schedule, ActiveTokens, Output, Epilogue, Paired>,
-            Schedule::kThreads, 0)) {
+            Schedule::kThreads, smem)) {
         return;
     }
     validate_nvfp4_operands<Schedule>(p);
@@ -489,9 +492,6 @@ inline void launch_nvfp4_a16_simt_rt(const Nvfp4A16Operands& p, Output output, E
             throw std::invalid_argument("NVFP4 paired StagedRaw SIMT requires half_rows % 128 == 0");
         }
     }
-    const int smem = (Schedule::kScaleAccess == Nvfp4ScaleAccess::StagedRaw)
-                         ? (Schedule::kBlockRows * (p.k / 16))
-                         : 0;
     const dim3 grid(static_cast<unsigned>(p.rows / Schedule::kBlockRows),
                     static_cast<unsigned>(common::div_up(p.tokens, ActiveTokens)), 1);
     if (smem > 48 * 1024) {

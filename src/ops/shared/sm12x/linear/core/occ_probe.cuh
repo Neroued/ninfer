@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cuda_bridge.h"
+#include "shared/sm12x/linear/core/registry.h"
 
 #include <cuda_runtime.h>
 #include <algorithm>
@@ -8,6 +9,28 @@
 #include <cstdint>
 
 namespace ninfer::ops::sm12x {
+
+// Initialization only. Resolve the actual function for each reachable variant
+// independently, including the small-K steps below the shared memory cliff.
+template<class Resolve>
+OccLadder probe_occ_ladder(std::span<const Variant> variants, std::span<const int> k_steps,
+                            Resolve resolve) {
+    OccLadder ladder;
+    for (auto v : variants) {
+        for (int k : k_steps) {
+            const auto [kernel, threads, smem] = resolve(v,k);
+            cudaFuncAttributes attr{};
+            CUDA_CHECK(cudaFuncGetAttributes(&attr,kernel));
+            if (smem > 48*1024) {
+                CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
+            }
+            int blocks = 0;
+            CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks,kernel,threads,smem));
+            ladder.steps.push_back({v,k,blocks,static_cast<int>(attr.sharedSizeBytes),smem});
+        }
+    }
+    return ladder;
+}
 
 struct HwOccInfo {
     std::int32_t max_blocks_per_sm = 0;

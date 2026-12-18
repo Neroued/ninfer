@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/core/module.h"
 #include "shared/sm12x/linear/fp8_row/fp8_row_pool.cuh"
 
 #include <array>
@@ -96,3 +97,9 @@ std::span<const sm12x::KernelDescriptor> default_fp8_row_descriptors() noexcept 
 }
 
 } // namespace ninfer::ops::sm12x::fp8_row
+
+namespace ninfer::ops::sm12x {
+const DtypeLinearModule& get_fp8_row_module() {
+    return detail::bind_module<QType::FP8_E4M3FN_ROW_BF16, fp8_row::kDefaultFp8RowDescriptors>();
+}
+} // namespace ninfer::ops::sm12x

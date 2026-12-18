@@ -315,6 +315,10 @@ TEST_CASE("NVFP4 MoE single-expert graph replay with changing active tokens") {
                        {MoeActivationKind::SwiGlu}, ExpertSubsetKind::All, MoeEpilogue::Write,
                        DType::BF16, false, qtype == QType::NVFP4_MUL, false, true, 901, true);
     }
+    run_nvfp4_case(ctx, 1024, 512, 2, 1, 27, QType::NVFP4,
+                   QuantLayout::BatchedBlockScaleK16M128x4,
+                   {MoeActivationKind::ClampedSwiGlu, 10.F}, ExpertSubsetKind::All,
+                   MoeEpilogue::Write, DType::BF16, false, false, false, true, 902, true);
 }
 
 TEST_CASE("NVFP4 CPU expert factors cover the selected matrices including shared scalars") {
@@ -370,6 +374,10 @@ TEST_CASE("NVFP4 & NVFP4_MUL MoE (Swizzled & Csf32, Decode & Grouped MMA, All Ac
     run_nvfp4_case(ctx, 256, 128, 8, 2, 72, QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4,
                    MoeActivationSpec{MoeActivationKind::GeGlu}, ExpertSubsetKind::BucketMask32,
                    MoeEpilogue::AddResidual, DType::FP32, false, true, false, false, 104);
+    // Each expert receives 24 assignments. The fifth row tile ends a partial window.
+    run_nvfp4_case(ctx, 640, 128, 64, 8, 192, QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4,
+                   {MoeActivationKind::ClampedSwiGlu, 10.F}, ExpertSubsetKind::All,
+                   MoeEpilogue::AddResidual, DType::BF16, false, false, false, true, 105);
 
     // 2. Qwen4 ETP=2 non-128-multiple I=320 (I % 64 == 0, I % 128 == 64!)
     run_nvfp4_case(ctx, 256, 320, 8, 2, 2, QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4,

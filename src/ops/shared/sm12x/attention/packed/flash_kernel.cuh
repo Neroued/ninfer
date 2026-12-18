@@ -104,10 +104,8 @@ __device__ __forceinline__ float2 packed_probabilities(const float (&score)[Bc /
 
 // SM12x MMA FlashAttention for stateless single-segment & packed attention.
 // Supports arbitrary GQA (Hq >= Hkv), arbitrary scale, causal/non-causal, and optional lse_out.
-// Upgrades:
-//   - Register-resident Q for D <= 72 && Br <= 64 (0 q_s SMEM after prologue -> 24 KiB SMEM on
-//     D=72 64x64, up to 4 CTAs/SM, and ZERO Q ldmatrix in the inner loop!).
-//   - Software-pipelined double-buffered ldmatrix_x4_t PV (halves LDS count vs scalar ldmatrix_x2_t!).
+// Register-resident Q shares the V buffer for D <= 72 and Br <= 64.
+// The PV loop double-buffers transposed ldmatrix.x4 loads.
 template <int Br, int Bc, int PaddedD, int MinBlocks, int D, bool Causal, bool Aligned>
 __launch_bounds__(Br * 2, MinBlocks) __global__ void packed_flash_mma_kernel(
     const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
@@ -150,9 +148,12 @@ __launch_bounds__(Br * 2, MinBlocks) __global__ void packed_flash_mma_kernel(
     const int lane    = tid & 31;
 
     extern __shared__ __align__(16) __nv_bfloat16 shared[];
-    __nv_bfloat16* q_s = shared;
-    __nv_bfloat16* k_s = kRegQ ? shared : (q_s + Br * Dp);
+    // Q can occupy the V buffer until it moves to registers. This lets the
+    // first K load overlap Q without allocating a third shared tile.
+    static_assert(!kRegQ || Br <= Bc);
+    __nv_bfloat16* k_s = kRegQ ? shared : (shared + Br * Dp);
     __nv_bfloat16* v_s = k_s + Bc * Dp;
+    __nv_bfloat16* q_s = kRegQ ? v_s : shared;
 
     const int gid       = lane >> 2;
     const int lid       = lane & 3;
@@ -188,12 +189,16 @@ __launch_bounds__(Br * 2, MinBlocks) __global__ void packed_flash_mma_kernel(
     float m0 = -CUDART_INF_F, m1 = -CUDART_INF_F;
     float l0 = 0.0F, l1 = 0.0F;
 
+    if constexpr (Aligned) { common::cp_commit(); }
+    const int k_limit    = Causal ? min(tile.end, tile.q0 + Br) : tile.end;
+    const int key_blocks = (k_limit - tile.begin + Bc - 1) / Bc;
+    stage_packed_kv<Bc, Threads, PaddedD, D, Aligned>(k_s, k, tile.begin, k_limit, kv_head, tid,
+                                                      k_stride);
+    if constexpr (Aligned) { common::cp_commit(); }
+
     unsigned q_reg[kRegQ ? QKKs : 1][4];
     if constexpr (kRegQ) {
-        if constexpr (Aligned) {
-            common::cp_commit();
-            common::cp_wait<0>();
-        }
+        if constexpr (Aligned) { common::cp_wait<1>(); }
         __syncthreads();
 #pragma unroll
         for (int ks = 0; ks < QKKs; ++ks) {
@@ -201,17 +206,7 @@ __launch_bounds__(Br * 2, MinBlocks) __global__ void packed_flash_mma_kernel(
             common::ldmatrix_x4(q_reg[ks][0], q_reg[ks][1], q_reg[ks][2], q_reg[ks][3],
                                 common::swizzle_xor_address(q_lane_base, ck, q_as, q_r));
         }
-        __syncthreads();
-    } else {
-        if constexpr (Aligned) { common::cp_commit(); }
-    }
-
-    const int k_limit    = Causal ? min(tile.end, tile.q0 + Br) : tile.end;
-    const int key_blocks = (k_limit - tile.begin + Bc - 1) / Bc;
-    if (key_blocks > 0) {
-        stage_packed_kv<Bc, Threads, PaddedD, D, Aligned>(k_s, k, tile.begin, k_limit, kv_head, tid,
-                                                          k_stride);
-        if constexpr (Aligned) { common::cp_commit(); }
+        // The barrier before staging V below protects the final Q read.
     }
 
     const int row0   = warp_row0 + gid;

@@ -212,9 +212,9 @@ __device__ __forceinline__ int q8_tma_activation_col(int row, int column) {
 
 template <class Cfg, bool Full, class Output, class Epilogue, class RowPolicy>
 __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tma_mma_kernel(
-    Q8LinearOperands operands, const __grid_constant__ Q8A16TmaDescriptors maps, Output output,
-    Epilogue epilogue, int token_begin, int token_count,
-    int raster_order = -1, int group_size = 1) {
+    Q8LinearOperands operands, const __grid_constant__ Q8A16TmaDescriptors maps,
+    const __grid_constant__ Output output, const __grid_constant__ Epilogue epilogue,
+    int token_begin, int token_count, int raster_order = -1, int group_size = 1) {
     const auto* __restrict__ scales = operands.scales;
     const int m = operands.rows, k = Cfg::kStaticK > 0 ? Cfg::kStaticK : operands.k,
               n                     = token_begin + token_count;
@@ -462,7 +462,7 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q8_a16_tm
         compute.template operator()<1>(kt + 1);
     }
 
-    const auto& output_tile = linear_output_tile<kOutputRowsPerCta>(output, m0);
+    const auto output_tile = q8_bind_output(output, m0);
     if constexpr (Cfg::kSlideTokenTail && requires {
                       epilogue.template finish_token_window<Cfg, Full>(output_tile, scratch, acc,
                                                                        m0, n0, m, n, owned_n0);
@@ -505,7 +505,7 @@ void launch_q8_a16_tma_mma(const Q8LinearOperands& operands, Output output, Epil
                            int raster_order = -1, int group_size = 1) {
     if (sm12x::maybe_capture_occ(
             q8_a16_tma_mma_kernel<Schedule, true, Output, Epilogue, RowPolicy>,
-            Schedule::kThreads, linear_mma_shared_bytes<Schedule, Epilogue>)) {
+            Schedule::kThreads, q8_mma_shared_bytes<Schedule, Epilogue, Output>)) {
         return;
     }
     validate_q8_operands(operands);
@@ -539,7 +539,7 @@ void launch_q8_a16_tma_mma(const Q8LinearOperands& operands, Output output, Epil
         const auto launch = [&]<bool Full>() {
             constexpr auto kernel =
                 q8_a16_tma_mma_kernel<Schedule, Full, Output, Epilogue, RowPolicy>;
-            constexpr int bytes = linear_mma_shared_bytes<Schedule, Epilogue>;
+            constexpr int bytes = q8_mma_shared_bytes<Schedule, Epilogue, Output>;
             static_assert(bytes >= sizeof(Q8A16TmaStorage<Schedule>) && bytes <= 99 * 1024);
             (void)common::prepare_shared<bytes, kernel>(dev);
             kernel<<<grid, Schedule::kThreads, bytes, stream>>>(operands, maps, output, epilogue,

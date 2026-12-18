@@ -8,6 +8,7 @@
 
 #include "pdl.cuh"
 #include "shared/sm12x/linear/epilogue/compat.cuh"
+#include "shared/sm12x/linear/q8/q8_operands.cuh"
 #include "shared/sm12x/linear/q8/q8_schedule.cuh"
 
 namespace ninfer::ops::sm12x::q8 {
@@ -118,8 +119,8 @@ template <class Schedule, bool Full, bool FullK, class Output, class Epilogue,
           bool TriggerPdl = false, bool JoinPdl = false, bool Paired = false>
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q8_a16_simt_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
-    const std::uint8_t* __restrict__ scales, Output output, Epilogue epilogue, int rows, int k,
-    int tokens, int padded_k, int token_begin) {
+    const std::uint8_t* __restrict__ scales, const __grid_constant__ Output output,
+    Epilogue epilogue, int rows, int k, int tokens, int padded_k, int token_begin) {
     if constexpr (TriggerPdl) {
         if (threadIdx.x == 0) pdl::trigger_dependents();
     }
@@ -261,10 +262,12 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
                 for (int part = 1; part < W; ++part)
                     sums[token] += shared.partial[local_row][part][token];
             }
-            linear_finish_row(output, epilogue, row, token_begin + token0, sums, active_tokens);
+            linear_finish_row(q8_bind_output(output, static_cast<int>(blockIdx.x) * R), epilogue,
+                              row, token_begin + token0, sums, active_tokens);
         }
     } else if (lane == 0) {
-        linear_finish_row(output, epilogue, row, token_begin + token0, sums, active_tokens);
+        linear_finish_row(q8_bind_output(output, static_cast<int>(blockIdx.x) * R), epilogue, row,
+                          token_begin + token0, sums, active_tokens);
     }
     if constexpr (JoinPdl) { pdl::wait_for_dependencies(); }
 }

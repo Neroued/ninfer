@@ -24,7 +24,7 @@ template <class Schedule, bool FullWeights, class Output, class Epilogue>
 __global__ __launch_bounds__(
     Schedule::kThreads,
     Schedule::kMinBlocksPerSm) void q8_a16_grouped_sliced_k_mma_kernel(Q8LinearOperands operands,
-                                                                       Output output,
+                                                                       const __grid_constant__ Output output,
                                                                        Epilogue epilogue,
                                                                        int token_begin,
                                                                        int token_count) {
@@ -276,7 +276,7 @@ __global__ __launch_bounds__(
     }
 
     if (k_split == 0) {
-        const auto& output_tile = linear_output_tile<16>(output, cta_row0);
+        const auto output_tile = q8_bind_output(output, cta_row0);
         if (lane == 0 && warp == 0) { pdl::trigger_dependents(); }
         const auto store       = [&](int row, int col, float value) {
             const int token = token_begin + column_offset + col;

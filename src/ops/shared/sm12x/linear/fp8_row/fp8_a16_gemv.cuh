@@ -144,10 +144,10 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ge
         accumulate_rows(row_codes, activation_pairs + value_begin / 2, accumulators);
     }
 
-    const auto& destination = linear_output_tile<kStoredRowsPerCta>(
-        output, static_cast<int>(blockIdx.x) * kStoredRowsPerCta);
+    const int cta_row0 = static_cast<int>(blockIdx.x) * kStoredRowsPerCta;
     if (threadIdx.x == 0) { pdl::trigger_dependents(); }
     if constexpr (PairRows) {
+        const auto& destination = linear_output_tile<kStoredRowsPerCta>(output, cta_row0);
         float totals[Schedule::kRowsPerWarp];
 #pragma unroll
         for (int local_row = 0; local_row < Schedule::kRowsPerWarp; ++local_row) {
@@ -171,7 +171,24 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_ge
                 epilogue.apply_pair(destination, row_begin + local_row, 0, gate, up);
             }
         }
+    } else if constexpr (std::is_same_v<Output, SingleSegBf16Output>) {
+        const ContiguousBf16Output bound = SingleSegTileBind{}(output.plan, cta_row0);
+#pragma unroll
+        for (int local_row = 0; local_row < Schedule::kRowsPerWarp; ++local_row) {
+            float total = 0.0F;
+#pragma unroll
+            for (int chain = 0; chain < Schedule::kAccumulatorChains; ++chain) {
+                total += accumulators[local_row][chain];
+            }
+            total = common::warp_reduce_sum(total);
+            if (lane == 0) {
+                const int parent_row = row_policy.weight_row(row_begin, local_row, rows);
+                const float val      = total * __bfloat162float(__ldg(row_scales + parent_row));
+                bound.store(parent_row - cta_row0, 0, epilogue.apply(parent_row, 0, val));
+            }
+        }
     } else {
+        const auto& destination = linear_output_tile<kStoredRowsPerCta>(output, cta_row0);
 #pragma unroll
         for (int local_row = 0; local_row < Schedule::kRowsPerWarp; ++local_row) {
             float total = 0.0F;
@@ -228,10 +245,16 @@ __global__ __launch_bounds__(Rows* KWarps * 32) void fp8_a16_split_k_gemv_kernel
         float sum = 0.0F;
 #pragma unroll
         for (int i = 0; i < KWarps; ++i) { sum += partials[local_row][i]; }
-        const auto& dst =
-            linear_output_tile<Rows>(output, static_cast<int>(blockIdx.x) * Rows);
-        const float values[1]{sum * __bfloat162float(__ldg(row_scales + row))};
-        linear_finish_row(dst, epilogue, row, 0, values, 1);
+        const int cta_row0 = static_cast<int>(blockIdx.x) * Rows;
+        const float scaled = sum * __bfloat162float(__ldg(row_scales + row));
+        if constexpr (std::is_same_v<Output, SingleSegBf16Output>) {
+            const ContiguousBf16Output bound = SingleSegTileBind{}(output.plan, cta_row0);
+            bound.store(local_row, 0, epilogue.apply(row, 0, scaled));
+        } else {
+            const auto& dst = linear_output_tile<Rows>(output, cta_row0);
+            const float values[1]{scaled};
+            linear_finish_row(dst, epilogue, row, 0, values, 1);
+        }
     }
 }
 

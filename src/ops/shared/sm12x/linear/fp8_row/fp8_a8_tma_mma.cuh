@@ -72,7 +72,7 @@ inline constexpr int fp8_tma_storage_aligned_bytes = (Schedule::kStorageBytes + 
 // Scheduled TMA FP8 A8 GEMM (None / Uniform Split-K / TailWave Split-K + PDL)
 // ============================================================================
 
-template <class Schedule, bool FullTokens>
+template <class Schedule, bool FullTokens, bool PredicatedRows = false>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a8_tma_uniform_splitk_kernel(
     const __grid_constant__ Fp8TmaDescriptors descriptors, Fp8A8Operands operands,
@@ -136,9 +136,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a8_tma
         if (lane == 0) common::cta_mbarrier_arrive(empty + stage);
     }
 
-    // Ensure consumer L1 visibility of operands.x_scales written by upstream quantize,
-    // and trigger dependent Split-K reduce early so it launches while partials drain.
-    pdl::wait_for_dependencies();
+    // Producer already awaited upstream PDL before Stage-0 activation TMA; trigger Split-K reduce
+    // early while partials drain. x_scales is loaded via __ldcg for L2 coherence across PDL edges.
     if (tid == 0) { pdl::trigger_dependents(); }
 
     const std::size_t plane =
@@ -154,30 +153,71 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a8_tma
         const int gt1   = gt0 + 8;
         const bool ok0  = FullTokens || (gt0 < operands.tokens);
         const bool ok1  = FullTokens || (gt1 < operands.tokens);
-        const float xs0 = ok0 ? operands.x_scales[gt0] : 0.0F;
-        const float xs1 = ok1 ? operands.x_scales[gt1] : 0.0F;
+        const float xs0 = ok0 ? __ldcg(operands.x_scales + gt0) : 0.0F;
+        const float xs1 = ok1 ? __ldcg(operands.x_scales + gt1) : 0.0F;
 #pragma unroll
         for (int mr = 0; mr < Schedule::kMmaRows; ++mr) {
             const int gr    = row_begin + warp_row_base + mr * 8 + lane_row;
-            const float ws0 = __bfloat162float(__ldg(operands.scales + gr));
-            const float ws1 = __bfloat162float(__ldg(operands.scales + gr + 1));
-            if (ok0) {
-                common::store_vec(
-                    partials + plane + static_cast<std::size_t>(gt0) * operands.rows + gr,
-                    make_float2(accumulators[mt][mr][0] * xs0 * ws0,
-                                accumulators[mt][mr][1] * xs0 * ws1));
-            }
-            if (ok1) {
-                common::store_vec(
-                    partials + plane + static_cast<std::size_t>(gt1) * operands.rows + gr,
-                    make_float2(accumulators[mt][mr][2] * xs1 * ws0,
-                                accumulators[mt][mr][3] * xs1 * ws1));
+            const bool r0   = !PredicatedRows || (gr < operands.rows);
+            const bool r1   = !PredicatedRows || (gr + 1 < operands.rows);
+            const float ws0 = r0 ? __bfloat162float(__ldg(operands.scales + gr)) : 0.0F;
+            const float ws1 = r1 ? __bfloat162float(__ldg(operands.scales + gr + 1)) : 0.0F;
+            if constexpr (!PredicatedRows) {
+                if (ok0) {
+                    common::store_vec(
+                        partials + plane + static_cast<std::size_t>(gt0) * operands.rows + gr,
+                        make_float2(accumulators[mt][mr][0] * xs0 * ws0,
+                                    accumulators[mt][mr][1] * xs0 * ws1));
+                }
+                if (ok1) {
+                    common::store_vec(
+                        partials + plane + static_cast<std::size_t>(gt1) * operands.rows + gr,
+                        make_float2(accumulators[mt][mr][2] * xs1 * ws0,
+                                    accumulators[mt][mr][3] * xs1 * ws1));
+                }
+            } else {
+                if (r1 && ((operands.rows & 1) == 0)) {
+                    if (ok0) {
+                        common::store_vec(
+                            partials + plane + static_cast<std::size_t>(gt0) * operands.rows + gr,
+                            make_float2(accumulators[mt][mr][0] * xs0 * ws0,
+                                        accumulators[mt][mr][1] * xs0 * ws1));
+                    }
+                    if (ok1) {
+                        common::store_vec(
+                            partials + plane + static_cast<std::size_t>(gt1) * operands.rows + gr,
+                            make_float2(accumulators[mt][mr][2] * xs1 * ws0,
+                                        accumulators[mt][mr][3] * xs1 * ws1));
+                    }
+                } else {
+                    if (r0) {
+                        if (ok0) {
+                            partials[plane + static_cast<std::size_t>(gt0) * operands.rows + gr] =
+                                accumulators[mt][mr][0] * xs0 * ws0;
+                        }
+                        if (ok1) {
+                            partials[plane + static_cast<std::size_t>(gt1) * operands.rows + gr] =
+                                accumulators[mt][mr][2] * xs1 * ws0;
+                        }
+                    }
+                    if (r1) {
+                        if (ok0) {
+                            partials[plane + static_cast<std::size_t>(gt0) * operands.rows + gr + 1] =
+                                accumulators[mt][mr][1] * xs0 * ws1;
+                        }
+                        if (ok1) {
+                            partials[plane + static_cast<std::size_t>(gt1) * operands.rows + gr + 1] =
+                                accumulators[mt][mr][3] * xs1 * ws1;
+                        }
+                    }
+                }
             }
         }
     }
 }
 
-template <class Schedule, bool FullTokens, class Output, class Epilogue, bool TailSplit>
+template <class Schedule, bool FullTokens, class Output, class Epilogue, bool TailSplit,
+          bool PredicatedRows = false>
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a8_tma_scheduled_kernel(
     const __grid_constant__ Fp8TmaDescriptors descriptors, Fp8A8Operands operands, Output output,
@@ -241,7 +281,6 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a8_tma
         if (lane == 0) common::cta_mbarrier_arrive(empty + stage);
     }
 
-    pdl::wait_for_dependencies();
     if (tid == 0) { pdl::trigger_dependents(); }
 
     if constexpr (TailSplit) {
@@ -259,14 +298,18 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a8_tma
                 const int gt1   = token_begin + lt1;
                 const bool ok0  = FullTokens || (gt0 < operands.tokens);
                 const bool ok1  = FullTokens || (gt1 < operands.tokens);
-                const float xs0 = ok0 ? operands.x_scales[gt0] : 0.0F;
-                const float xs1 = ok1 ? operands.x_scales[gt1] : 0.0F;
+                const float xs0 = ok0 ? __ldcg(operands.x_scales + gt0) : 0.0F;
+                const float xs1 = ok1 ? __ldcg(operands.x_scales + gt1) : 0.0F;
 #pragma unroll
                 for (int mr = 0; mr < Schedule::kMmaRows; ++mr) {
                     const int lr    = warp_row_base + mr * 8 + lane_row;
                     const int gr    = row_begin + lr;
-                    const float ws0 = __bfloat162float(__ldg(operands.scales + gr));
-                    const float ws1 = __bfloat162float(__ldg(operands.scales + gr + 1));
+                    const float ws0 = (!PredicatedRows || gr < operands.rows)
+                                          ? __bfloat162float(__ldg(operands.scales + gr))
+                                          : 0.0F;
+                    const float ws1 = (!PredicatedRows || gr + 1 < operands.rows)
+                                          ? __bfloat162float(__ldg(operands.scales + gr + 1))
+                                          : 0.0F;
                     if (ok0) {
                         common::store_vec(tile_base + lt0 * BR + lr,
                                           make_float2(accumulators[mt][mr][0] * xs0 * ws0,
@@ -284,36 +327,96 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a8_tma
     }
 
     asm volatile("bar.sync 1, %0;" ::"r"(Schedule::kThreads - Schedule::kProducerThreads) : "memory");
-    fp8_finish_mma_tile<Schedule, FullTokens>(
+    fp8_finish_mma_tile<Schedule, FullTokens, PredicatedRows>(
         output, epilogue, Fp8IdentityRows{}, fp8_tma_shared, accumulators, operands.x_scales,
         operands.scales, row_begin, token_begin, operands.rows, operands.tokens, warp, lane);
+}
+
+template <int BM, int BN, class Output, class Epilogue>
+inline void launch_fp8_row_split_k_reduce(const RuntimeTileSchedule& sched, const float* partials,
+                                          std::int32_t m, std::int32_t n, Output output,
+                                          Epilogue epilogue, cudaStream_t stream) {
+    if constexpr (std::is_same_v<Output, SingleSegBf16Output>) {
+        if (sched.split_k_mode == common::SplitKMode::Uniform) {
+            const pdl::LaunchConfig lcfg{
+                dim3(static_cast<unsigned>(m / BM), static_cast<unsigned>(n)),
+                dim3(static_cast<unsigned>(std::max(32, BM / 8))), 0, stream};
+            CUDA_CHECK(pdl::launch_dependent(
+                lcfg, uniform_split_k_reduce_single_seg<BM, Epilogue>, partials, output.plan, m, n,
+                sched.uniform_splits, epilogue));
+        } else if (sched.split_k_mode == common::SplitKMode::TailWave) {
+            const int tile_vecs = (BM >> 3) * BN;
+            const int chunks    = (tile_vecs + 127) / 128;
+            const pdl::LaunchConfig lcfg{
+                dim3(static_cast<unsigned>(sched.tail_tiles), static_cast<unsigned>(chunks)),
+                dim3(128), 0, stream};
+            CUDA_CHECK(pdl::launch_dependent(
+                lcfg, tail_wave_split_k_reduce_single_seg<BM, BN, Epilogue>, partials, sched,
+                output.plan, n, epilogue));
+        }
+    } else {
+        launch_split_k_reduce(sched, partials, m, n, BM, BN, output, epilogue, stream);
+    }
 }
 
 template <class Schedule, class Output, class Epilogue>
 void launch_fp8_a8_tma_mma_scheduled(const Fp8A8Operands& p, const RuntimeTileSchedule& sched,
                                      Output output, Epilogue epilogue, int dev, cudaStream_t stream,
                                      float* partials = nullptr, bool join_pdl = false) {
-    if (sm12x::maybe_capture_occ(
-            fp8_a8_tma_scheduled_kernel<Schedule, true, Output, Epilogue, false>,
-            Schedule::kThreads,
-            fp8_tma_scratch_bytes<Schedule, Epilogue> + Schedule::kBarrierBytes)) {
+    constexpr bool kCanPredRows = std::is_same_v<Output, ContiguousBf16Output>;
+    const bool full_tokens      = (p.tokens % Schedule::kBlockTokens) == 0;
+    const bool pred_rows        = kCanPredRows && ((p.rows % Schedule::kBlockRows) != 0);
+
+    if (sm12x::occ_probe_active()) [[unlikely]] {
+        auto capture = [&]<bool Full, bool Pred>() {
+            if (sched.split_k_mode == common::SplitKMode::Uniform) {
+                (void)sm12x::maybe_capture_occ(
+                    fp8_a8_tma_uniform_splitk_kernel<Schedule, Full, Pred>, Schedule::kThreads,
+                    fp8_tma_storage_aligned_bytes<Schedule> + Schedule::kBarrierBytes);
+            } else if (sched.split_k_mode == common::SplitKMode::TailWave) {
+                (void)sm12x::maybe_capture_occ(
+                    fp8_a8_tma_scheduled_kernel<Schedule, Full, Output, Epilogue, true, Pred>,
+                    Schedule::kThreads,
+                    fp8_tma_scratch_bytes<Schedule, Epilogue> + Schedule::kBarrierBytes);
+            } else {
+                (void)sm12x::maybe_capture_occ(
+                    fp8_a8_tma_scheduled_kernel<Schedule, Full, Output, Epilogue, false, Pred>,
+                    Schedule::kThreads,
+                    fp8_tma_scratch_bytes<Schedule, Epilogue> + Schedule::kBarrierBytes);
+            }
+        };
+        if constexpr (kCanPredRows) {
+            if (full_tokens) {
+                if (pred_rows) capture.template operator()<true, true>();
+                else capture.template operator()<true, false>();
+            } else {
+                if (pred_rows) capture.template operator()<false, true>();
+                else capture.template operator()<false, false>();
+            }
+        } else {
+            if (full_tokens) capture.template operator()<true, false>();
+            else capture.template operator()<false, false>();
+        }
         return;
     }
+
     validate_fp8_operands<Schedule>(p);
-    if (p.rows % Schedule::kBlockRows || p.k % Schedule::kBlockK)
-        throw std::invalid_argument("FP8 TMA requires complete row/K tiles");
+    if (p.k % Schedule::kBlockK)
+        throw std::invalid_argument("FP8 TMA requires complete K tiles");
+    if constexpr (!kCanPredRows) {
+        if (p.rows % Schedule::kBlockRows)
+            throw std::invalid_argument("FP8 TMA split output requires complete row tiles");
+    }
 
     const Fp8TmaDescriptors descriptors{
         fp8_tma_map(p.x, p.tokens, p.k, Schedule::kBlockTokens, Schedule::kBlockK),
         fp8_tma_map(p.codes, p.rows, p.k, Schedule::kBlockRows, Schedule::kBlockK)};
 
-    const bool full_tokens = (p.tokens % Schedule::kBlockTokens) == 0;
-
     if (sched.split_k_mode == common::SplitKMode::Uniform) {
         if (!partials)
             throw std::invalid_argument("FP8 TMA Uniform Split-K requires partials");
-        auto run_u = [&]<bool Full>() {
-            constexpr auto kernel = fp8_a8_tma_uniform_splitk_kernel<Schedule, Full>;
+        auto run_u = [&]<bool Full, bool Pred>() {
+            constexpr auto kernel = fp8_a8_tma_uniform_splitk_kernel<Schedule, Full, Pred>;
             constexpr int bytes =
                 fp8_tma_storage_aligned_bytes<Schedule> + Schedule::kBarrierBytes;
             const int dynamic = common::prepare_shared<bytes, kernel, true>(dev);
@@ -328,16 +431,26 @@ void launch_fp8_a8_tma_mma_scheduled(const Fp8A8Operands& p, const RuntimeTileSc
                 CUDA_CHECK(cudaGetLastError());
             }
         };
-        if (full_tokens) run_u.template operator()<true>();
-        else run_u.template operator()<false>();
-        launch_split_k_reduce(sched, partials, p.rows, p.tokens, Schedule::kBlockRows,
-                              Schedule::kBlockTokens, output, epilogue, stream);
+        if constexpr (kCanPredRows) {
+            if (full_tokens) {
+                if (pred_rows) run_u.template operator()<true, true>();
+                else run_u.template operator()<true, false>();
+            } else {
+                if (pred_rows) run_u.template operator()<false, true>();
+                else run_u.template operator()<false, false>();
+            }
+        } else {
+            if (full_tokens) run_u.template operator()<true, false>();
+            else run_u.template operator()<false, false>();
+        }
+        launch_fp8_row_split_k_reduce<Schedule::kBlockRows, Schedule::kBlockTokens>(
+            sched, partials, p.rows, p.tokens, output, epilogue, stream);
         return;
     }
 
-    auto run_main = [&]<bool Full, bool Tail>() {
+    auto run_main = [&]<bool Full, bool Tail, bool Pred>() {
         constexpr auto kernel =
-            fp8_a8_tma_scheduled_kernel<Schedule, Full, Output, Epilogue, Tail>;
+            fp8_a8_tma_scheduled_kernel<Schedule, Full, Output, Epilogue, Tail, Pred>;
         constexpr int bytes = fp8_tma_scratch_bytes<Schedule, Epilogue> + Schedule::kBarrierBytes;
         const int dynamic   = common::prepare_shared<bytes, kernel, true>(dev);
         if (join_pdl) {
@@ -353,18 +466,31 @@ void launch_fp8_a8_tma_mma_scheduled(const Fp8A8Operands& p, const RuntimeTileSc
         }
     };
 
+    auto dispatch_main = [&]<bool Tail>() {
+        if constexpr (kCanPredRows) {
+            if (full_tokens) {
+                if (pred_rows) run_main.template operator()<true, Tail, true>();
+                else run_main.template operator()<true, Tail, false>();
+            } else {
+                if (pred_rows) run_main.template operator()<false, Tail, true>();
+                else run_main.template operator()<false, Tail, false>();
+            }
+        } else {
+            if (full_tokens) run_main.template operator()<true, Tail, false>();
+            else run_main.template operator()<false, Tail, false>();
+        }
+    };
+
     if (sched.split_k_mode == common::SplitKMode::TailWave) {
         if (!partials)
             throw std::invalid_argument("FP8 TMA TailWave Split-K requires partials");
-        if (full_tokens) run_main.template operator()<true, true>();
-        else run_main.template operator()<false, true>();
-        launch_split_k_reduce(sched, partials, p.rows, p.tokens, Schedule::kBlockRows,
-                              Schedule::kBlockTokens, output, epilogue, stream);
+        dispatch_main.template operator()<true>();
+        launch_fp8_row_split_k_reduce<Schedule::kBlockRows, Schedule::kBlockTokens>(
+            sched, partials, p.rows, p.tokens, output, epilogue, stream);
         return;
     }
 
-    if (full_tokens) run_main.template operator()<true, false>();
-    else run_main.template operator()<false, false>();
+    dispatch_main.template operator()<false>();
 }
 
 // ============================================================================
@@ -469,7 +595,6 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a8_tma
         __syncwarp();
         if (lane == 0) common::cta_mbarrier_arrive(empty + stage);
     }
-    pdl::wait_for_dependencies();
     if (tid == 0) { pdl::trigger_dependents(); }
     if constexpr (SplitK) {
         if (partial >= 0) {
@@ -537,7 +662,7 @@ __global__ void fp8_a8_tma_split_k_reduce(Fp8A8Operands p, const float* partials
                     sum.y += value.y;
                 }
                 const int parent  = row_policy.weight_row(row_begin, local_row, p.rows);
-                const float scale = p.x_scales[token];
+                const float scale = __ldcg(p.x_scales + token);
                 sum.x             = sum.x * scale * __bfloat162float(p.scales[parent]);
                 sum.y             = sum.y * scale * __bfloat162float(p.scales[parent + 1]);
                 return sum;
@@ -572,10 +697,26 @@ void launch_fp8_a8_tma_mma(const Fp8A8Operands& p, Output output, Epilogue epilo
                            int wave_ctas = Schedule::kSplitWaveCtas,
                            RowPolicy row_policy = {}, int raster_order = -1,
                            int group_size = 1, bool join_pdl = false) {
-    if (sm12x::maybe_capture_occ(
-            fp8_a8_tma_mma_kernel<Schedule, true, Output, Epilogue, false, RowPolicy>,
-            Schedule::kThreads,
-            fp8_tma_scratch_bytes<Schedule, Epilogue> + Schedule::kBarrierBytes)) {
+    constexpr bool kCanSplit =
+        Schedule::kSplitWaveCtas > 0 && std::is_same_v<Output, ContiguousBf16Output>;
+    if (sm12x::occ_probe_active()) [[unlikely]] {
+        const bool full = (p.tokens % Schedule::kBlockTokens) == 0;
+        constexpr int bytes =
+            fp8_tma_scratch_bytes<Schedule, Epilogue> + Schedule::kBarrierBytes;
+        auto capture = [&]<bool Full, bool Split>() {
+            (void)sm12x::maybe_capture_occ(
+                fp8_a8_tma_mma_kernel<Schedule, Full, Output, Epilogue, Split, RowPolicy>,
+                Schedule::kThreads, bytes);
+        };
+        if constexpr (kCanSplit) {
+            if (partials != nullptr) {
+                if (full) capture.template operator()<true, true>();
+                else capture.template operator()<false, true>();
+                return;
+            }
+        }
+        if (full) capture.template operator()<true, false>();
+        else capture.template operator()<false, false>();
         return;
     }
     validate_fp8_operands<Schedule>(p);
@@ -623,14 +764,12 @@ void launch_fp8_a8_tma_mma(const Fp8A8Operands& p, Output output, Epilogue epilo
                     group_size));
             }
         };
-        if constexpr (Schedule::kSplitWaveCtas > 0) {
+        if constexpr (kCanSplit) {
             static_assert(
                 (!RowPolicy::kPaired && requires { epilogue.apply(0, 0, 0.0f); }) ||
                     (RowPolicy::kPaired && requires { epilogue.apply_pair(0, 0, 0.0f, 0.0f); }),
                 "FP8 TMA split-K requires a scalar or paired epilogue after reduction");
-            if (plan.split_ctas) {
-                if (!partials)
-                    throw std::invalid_argument("FP8 TMA split-K requires caller partials");
+            if (plan.split_ctas && partials != nullptr) {
                 if (count % Schedule::kBlockTokens == 0)
                     launch.template operator()<true, true>();
                 else

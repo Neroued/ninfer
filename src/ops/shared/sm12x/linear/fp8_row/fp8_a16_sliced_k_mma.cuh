@@ -207,8 +207,13 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_sl
     __syncthreads();
 
     if (warp == 0) {
-        const auto& destination =
-            linear_output_tile<kBlockRows / (RowPolicy::kPaired ? 2 : 1)>(output, row0);
+        const auto destination = [&]() {
+            if constexpr (std::is_same_v<Output, SingleSegBf16Output>) {
+                return SingleSegTileBind{}(output.plan, row0);
+            } else {
+                return linear_output_tile<kBlockRows / (RowPolicy::kPaired ? 2 : 1)>(output, row0);
+            }
+        }();
         unsigned lane_scale = 0;
         if (lid < 2) {
             lane_scale = static_cast<unsigned>(reinterpret_cast<const std::uint16_t*>(
@@ -246,6 +251,18 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_sl
                 if (local_token + 1 < live_columns)
                     epilogue.apply_pair(destination, row_a, token0 + 1, sum.y * top_scale,
                                         sum.w * bottom_scale);
+            } else if constexpr (std::is_same_v<Output, SingleSegBf16Output>) {
+                if (local_token < live_columns) {
+                    destination.store(gid, token0, epilogue.apply(row_a, token0, sum.x * top_scale));
+                    destination.store(gid + 8, token0,
+                                      epilogue.apply(row_b, token0, sum.z * bottom_scale));
+                }
+                if (local_token + 1 < live_columns) {
+                    destination.store(gid, token0 + 1,
+                                      epilogue.apply(row_a, token0 + 1, sum.y * top_scale));
+                    destination.store(gid + 8, token0 + 1,
+                                      epilogue.apply(row_b, token0 + 1, sum.w * bottom_scale));
+                }
             } else {
                 if (local_token < live_columns) {
                     destination.store(row_a, token0,

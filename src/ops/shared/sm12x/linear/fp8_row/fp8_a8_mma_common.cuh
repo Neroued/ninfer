@@ -7,6 +7,7 @@
 #include "shared/sm12x/linear/epilogue/compat.cuh"
 #include "shared/sm12x/linear/fp8_common/fp8_schedule.cuh"
 #include "shared/sm12x/linear/fp8_common/fp8_tma_map.cuh"
+#include "shared/sm12x/linear/fp8_row/fp8_row_operands.cuh"
 
 namespace ninfer::ops::sm12x::fp8_row {
 
@@ -151,7 +152,8 @@ fp8_mma_compute_stage(const std::uint8_t* activation_stage, const std::uint8_t* 
     }
 }
 
-template <class Schedule, bool FullTokens, class Epilogue, class Output, class RowPolicy>
+template <class Schedule, bool FullTokens, bool PredicatedRows = false, class Epilogue,
+          class Output, class RowPolicy>
 __device__ __forceinline__ void
 fp8_finish_mma_tile(const Output& output, Epilogue epilogue, RowPolicy row_policy,
                     unsigned char* shared_raw,
@@ -159,6 +161,8 @@ fp8_finish_mma_tile(const Output& output, Epilogue epilogue, RowPolicy row_polic
                     const float* activation_scales, const __nv_bfloat16* weight_scales,
                     int row_begin, int token_begin, int rows, int tokens, int warp, int lane) {
     constexpr bool PairRows = RowPolicy::kPaired;
+    static_assert(!PredicatedRows || (!PairRows && std::is_same_v<Output, ContiguousBf16Output>),
+                  "PredicatedRows is supported only for non-paired contiguous outputs");
     constexpr int BM = Schedule::kBlockTokens, BN = Schedule::kBlockRows;
     constexpr int producers = [] {
         if constexpr (requires { Schedule::kProducerThreads; })
@@ -179,29 +183,50 @@ fp8_finish_mma_tile(const Output& output, Epilogue epilogue, RowPolicy row_polic
     const int accumulator_row   = 2 * (lane & 3);
     constexpr int output_stride = BN + 8;
     auto* shared_output         = reinterpret_cast<__nv_bfloat16*>(shared_raw);
+
+    // Load row weight scales via __ldg (L1 constant cache) inside the inner loop to avoid
+    // pinning 2*kMmaRows extra live registers alongside 128 accumulators on wide tiles.
 #pragma unroll
     for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
         const int token0 =
             token_begin + warp_token * Schedule::kWarpTokens + mma_token * 16 + accumulator_token;
         const int token1 = token0 + 8;
-        const float activation_scale0 =
-            (FullTokens || token0 < tokens) ? activation_scales[token0] : 0.0F;
-        const float activation_scale1 =
-            (FullTokens || token1 < tokens) ? activation_scales[token1] : 0.0F;
+        const bool tok0_ok = FullTokens || (token0 < tokens);
+        const bool tok1_ok = FullTokens || (token1 < tokens);
+        const float activation_scale0 = tok0_ok ? __ldcg(activation_scales + token0) : 0.0F;
+        const float activation_scale1 = tok1_ok ? __ldcg(activation_scales + token1) : 0.0F;
+        const __nv_bfloat16* res_base0 = nullptr;
+        const __nv_bfloat16* res_base1 = nullptr;
+        if constexpr (!collective) {
+            if constexpr (Epilogue::kHasResidual) {
+                res_base0 = tok0_ok ? (epilogue.residual + static_cast<std::int64_t>(token0) * epilogue.ld)
+                                    : nullptr;
+                res_base1 = tok1_ok ? (epilogue.residual + static_cast<std::int64_t>(token1) * epilogue.ld)
+                                    : nullptr;
+            }
+        }
 #pragma unroll
         for (int mma_row = 0; mma_row < Schedule::kMmaRows; ++mma_row) {
             const int local_row0  = warp_row * Schedule::kWarpRows + mma_row * 8 + accumulator_row;
             const int parent_row0 = row_policy.weight_row(row_begin, local_row0, rows);
             const int parent_row1 = row_policy.weight_row(row_begin, local_row0 + 1, rows);
-            const float2 weight_scale = [&] {
-                if constexpr (requires { RowPolicy::kContiguousPairs; }) {
-                    if constexpr (RowPolicy::kContiguousPairs)
-                        return common::bf16x2_bits_to_float2(
-                            common::load_ldg<std::uint32_t>(weight_scales + parent_row0));
+            float2 weight_scale;
+            if constexpr (PredicatedRows) {
+                weight_scale = make_float2(
+                    parent_row0 < rows ? __bfloat162float(__ldg(weight_scales + parent_row0)) : 0.0F,
+                    parent_row1 < rows ? __bfloat162float(__ldg(weight_scales + parent_row1)) : 0.0F);
+            } else if constexpr (requires { RowPolicy::kContiguousPairs; }) {
+                if constexpr (RowPolicy::kContiguousPairs) {
+                    weight_scale = common::bf16x2_bits_to_float2(
+                        common::load_ldg<std::uint32_t>(weight_scales + parent_row0));
+                } else {
+                    weight_scale = make_float2(__bfloat162float(weight_scales[parent_row0]),
+                                               __bfloat162float(weight_scales[parent_row1]));
                 }
-                return make_float2(__bfloat162float(weight_scales[parent_row0]),
-                                   __bfloat162float(weight_scales[parent_row1]));
-            }();
+            } else {
+                weight_scale = make_float2(__bfloat162float(weight_scales[parent_row0]),
+                                           __bfloat162float(weight_scales[parent_row1]));
+            }
             float value00 =
                 accumulators[mma_token][mma_row][0] * activation_scale0 * weight_scale.x;
             float value01 =
@@ -216,17 +241,25 @@ fp8_finish_mma_tile(const Output& output, Epilogue epilogue, RowPolicy row_polic
                 accumulators[mma_token][mma_row][2] = value10;
                 accumulators[mma_token][mma_row][3] = value11;
             } else {
-                if (FullTokens || token0 < tokens) {
-                    const float2 value = fp8_apply_row_pair(epilogue, parent_row0, parent_row1,
-                                                            token0, make_float2(value00, value01));
-                    value00            = value.x;
-                    value01            = value.y;
+                const bool r0_ok = !PredicatedRows || (parent_row0 < rows);
+                const bool r1_ok = !PredicatedRows || (parent_row1 < rows);
+                if constexpr (Epilogue::kHasBias) {
+                    const float b0 = r0_ok ? __bfloat162float(__ldg(epilogue.bias + parent_row0)) : 0.0F;
+                    const float b1 = r1_ok ? __bfloat162float(__ldg(epilogue.bias + parent_row1)) : 0.0F;
+                    value00 += b0;
+                    value01 += b1;
+                    value10 += b0;
+                    value11 += b1;
                 }
-                if (FullTokens || token1 < tokens) {
-                    const float2 value = fp8_apply_row_pair(epilogue, parent_row0, parent_row1,
-                                                            token1, make_float2(value10, value11));
-                    value10            = value.x;
-                    value11            = value.y;
+                if constexpr (Epilogue::kHasResidual) {
+                    if (tok0_ok) {
+                        if (r0_ok) value00 += __bfloat162float(res_base0[parent_row0]);
+                        if (r1_ok) value01 += __bfloat162float(res_base0[parent_row1]);
+                    }
+                    if (tok1_ok) {
+                        if (r0_ok) value10 += __bfloat162float(res_base1[parent_row0]);
+                        if (r1_ok) value11 += __bfloat162float(res_base1[parent_row1]);
+                    }
                 }
                 auto* destination0 = reinterpret_cast<__nv_bfloat162*>(
                     shared_output + (token0 - token_begin) * output_stride + local_row0);
@@ -250,7 +283,68 @@ fp8_finish_mma_tile(const Output& output, Epilogue epilogue, RowPolicy row_polic
         constexpr int stored_rows       = PairRows ? BN / 2 : BN;
         constexpr int vectors_per_token = stored_rows / 8;
         constexpr int output_vectors    = BM * vectors_per_token;
-        if constexpr (std::is_same_v<Output, SplitBf16Output>) {
+        if constexpr (std::is_same_v<Output, SingleSegBf16Output>) {
+            const ContiguousBf16Output bound = SingleSegTileBind{}(output.plan, row_begin);
+            for (int task = tid; task < output_vectors; task += THREADS) {
+                const int token_local = task / vectors_per_token;
+                const int row_vector  = task - token_local * vectors_per_token;
+                const int token       = token_begin + token_local;
+                if (FullTokens || token < tokens) {
+                    const uint4 values = common::load_vec<uint4>(
+                        shared_output + token_local * output_stride + row_vector * 8);
+                    bound.store_vector(row_vector * 8, token, values);
+                }
+            }
+        } else if constexpr (PredicatedRows) {
+            const int valid_rows = min(stored_rows, rows - row_begin);
+            if ((output.ld & 7) == 0 && (valid_rows & 7) == 0) {
+                const int valid_vecs = valid_rows >> 3;
+                for (int task = tid; task < BM * valid_vecs; task += THREADS) {
+                    const int token_local = task / valid_vecs;
+                    const int row_vector  = task - token_local * valid_vecs;
+                    const int token       = token_begin + token_local;
+                    if (FullTokens || token < tokens) {
+                        const uint4 values = common::load_vec<uint4>(
+                            shared_output + token_local * output_stride + row_vector * 8);
+                        output.store_vector(row_begin + row_vector * 8, token, values);
+                    }
+                }
+            } else if ((output.ld & 3) == 0 && (valid_rows & 3) == 0) {
+                const int valid_v4 = valid_rows >> 2;
+                for (int task = tid; task < BM * valid_v4; task += THREADS) {
+                    const int token_local = task / valid_v4;
+                    const int v4          = task - token_local * valid_v4;
+                    const int token       = token_begin + token_local;
+                    if (FullTokens || token < tokens) {
+                        const uint2 values = common::load_vec<uint2>(
+                            shared_output + token_local * output_stride + v4 * 4);
+                        common::store_vec(output.at(row_begin + v4 * 4, token), values);
+                    }
+                }
+            } else if ((output.ld & 1) == 0 && (valid_rows & 1) == 0) {
+                const int valid_v2 = valid_rows >> 1;
+                for (int task = tid; task < BM * valid_v2; task += THREADS) {
+                    const int token_local = task / valid_v2;
+                    const int v2          = task - token_local * valid_v2;
+                    const int token       = token_begin + token_local;
+                    if (FullTokens || token < tokens) {
+                        const std::uint32_t pair = common::load_vec<std::uint32_t>(
+                            shared_output + token_local * output_stride + v2 * 2);
+                        common::store_vec(output.at(row_begin + v2 * 2, token), pair);
+                    }
+                }
+            } else {
+                for (int task = tid; task < BM * valid_rows; task += THREADS) {
+                    const int token_local = task / valid_rows;
+                    const int lr          = task - token_local * valid_rows;
+                    const int token       = token_begin + token_local;
+                    if (FullTokens || token < tokens) {
+                        *output.at(row_begin + lr, token) =
+                            shared_output[token_local * output_stride + lr];
+                    }
+                }
+            }
+        } else if constexpr (std::is_same_v<Output, SplitBf16Output>) {
             const SplitTileBinding tile_bind = output.bind_tile(row_begin, stored_rows);
             for (int task = tid; task < output_vectors; task += THREADS) {
                 const int token_local = task / vectors_per_token;

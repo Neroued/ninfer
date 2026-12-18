@@ -1,6 +1,7 @@
 #pragma once
 
 #include "shared/sm12x/linear/epilogue/compat.cuh"
+#include "shared/sm12x/linear/epilogue/single_seg_split.cuh"
 #include "shared/sm12x/linear/fp8_row/fp8_row_pool.cuh"
 
 #include <cuda_bf16.h>
@@ -8,6 +9,13 @@
 #include <stdexcept>
 
 namespace ninfer::ops::sm12x::fp8_row {
+
+// Zero-overhead single-segment split output tag. Every CTA tile is guaranteed by
+// routing (boundary_gcd % bm == 0) to reside inside a single 16B-aligned segment,
+// resolved once per CTA via SingleSegTileBind{}(plan, row0).
+struct SingleSegBf16Output {
+    common::LinearSplitPlan plan{};
+};
 
 struct Fp8A16Operands {
     const __nv_bfloat16* x;
@@ -38,21 +46,27 @@ inline void validate_fp8_operands(const Operands& p) {
 
 template <class Fn>
 inline void with_fp8_row_output_epilogue(const Fp8RowLaunchArgs& a, Fn&& fn) {
-    auto dispatch_ep = [&](auto output) {
-        if (a.bias && a.residual) {
-            fn(output, BiasResidualEpilogue{a.bias, a.residual, a.residual_ld});
-        } else if (a.bias) {
+    if (a.is_split) {
+        if (a.residual != nullptr) {
+            throw std::invalid_argument("FP8_ROW linear_split does not support residual epilogue");
+        }
+        const SingleSegBf16Output output{a.split};
+        if (a.bias) {
             fn(output, BiasEpilogue{a.bias});
-        } else if (a.residual) {
-            fn(output, ResidualEpilogue{a.residual, a.residual_ld});
         } else {
             fn(output, IdentityEpilogue{});
         }
-    };
-    if (a.is_split) {
-        dispatch_ep(SplitBf16Output{a.split});
+        return;
+    }
+    const ContiguousBf16Output output{a.out, a.m};
+    if (a.bias && a.residual) {
+        fn(output, BiasResidualEpilogue{a.bias, a.residual, a.residual_ld});
+    } else if (a.bias) {
+        fn(output, BiasEpilogue{a.bias});
+    } else if (a.residual) {
+        fn(output, ResidualEpilogue{a.residual, a.residual_ld});
     } else {
-        dispatch_ep(ContiguousBf16Output{a.out, a.m});
+        fn(output, IdentityEpilogue{});
     }
 }
 

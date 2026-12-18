@@ -27,7 +27,8 @@ namespace ninfer::ops::sm12x::fp8_row {
 
 // Keep restricted pointers in the device ABI. Putting them in an aggregate loses
 // NVCC alias information and increases register pressure in the K128 mainloop.
-template <class Schedule, bool FullTokens, class Output, class Epilogue, class RowPolicy>
+template <class Schedule, bool FullTokens, class Output, class Epilogue, class RowPolicy,
+          bool PredicatedRows = false>
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_mma_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ weight_codes,
     const __nv_bfloat16* __restrict__ row_scales, Output output, Epilogue epilogue,
@@ -100,11 +101,19 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         for (int item = tid; item < BM * (BK / 16); item += THREADS) {
             const int local_row = item / (BK / 16);
             const int chunk     = item - local_row * (BK / 16);
-            common::cp_async<16, Schedule::kWeightCache>(
-                &code_shared[local_row * BK + chunk * 16],
-                weight_codes +
-                    static_cast<std::int64_t>(row_policy.weight_row(row_begin, local_row, M)) * K +
-                    k_begin + chunk * 16);
+            const int wr        = row_policy.weight_row(row_begin, local_row, M);
+            if constexpr (PredicatedRows) {
+                const bool valid = wr < M;
+                common::cp_async_zfill<16, Schedule::kWeightCache>(
+                    &code_shared[local_row * BK + chunk * 16],
+                    weight_codes + static_cast<std::int64_t>(valid ? wr : 0) * K + k_begin +
+                        chunk * 16,
+                    valid ? 16 : 0);
+            } else {
+                common::cp_async<16, Schedule::kWeightCache>(
+                    &code_shared[local_row * BK + chunk * 16],
+                    weight_codes + static_cast<std::int64_t>(wr) * K + k_begin + chunk * 16);
+            }
         }
     };
 
@@ -204,12 +213,12 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
     }
 
     if (threadIdx.x == 0) { pdl::trigger_dependents(); }
-    const auto& destination =
-        linear_output_tile<BM / (RowPolicy::kPaired ? 2 : 1)>(output, row_begin);
     if constexpr (requires {
                       epilogue.template finish_tile<Schedule, FullTokens>(
-                          destination, shared_raw, accumulators, row_begin, token_begin, M, tokens);
+                          output, shared_raw, accumulators, row_begin, token_begin, M, tokens);
                   }) {
+        const auto& destination =
+            linear_output_tile<BM / (RowPolicy::kPaired ? 2 : 1)>(output, row_begin);
         // Complete the represented row scaling in FP32 before entering the fused operation.
 #pragma unroll
         for (int mi = 0; mi < MT; ++mi) {
@@ -228,12 +237,15 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         }
         epilogue.template finish_tile<Schedule, FullTokens>(destination, shared_raw, accumulators,
                                                             row_begin, token_begin, M, tokens);
-    } else {
-        static_assert(!RowPolicy::kPaired, "paired rows require a collective epilogue");
+    } else if constexpr (std::is_same_v<Output, SingleSegBf16Output>) {
+        static_assert(!RowPolicy::kPaired && !PredicatedRows);
+        const ContiguousBf16Output bound = SingleSegTileBind{}(output.plan, row_begin);
 #pragma unroll
         for (int mi = 0; mi < MT; ++mi) {
-            const int row0     = row_policy.weight_row(row_begin, wm * WM + mi * 16 + gid, M);
-            const int row1     = row_policy.weight_row(row_begin, wm * WM + mi * 16 + gid + 8, M);
+            const int local0   = wm * WM + mi * 16 + gid;
+            const int local1   = local0 + 8;
+            const int row0     = row_begin + local0;
+            const int row1     = row_begin + local1;
             const float scale0 = __bfloat162float(__ldg(row_scales + row0));
             const float scale1 = __bfloat162float(__ldg(row_scales + row1));
 #pragma unroll
@@ -241,14 +253,46 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
                 const int token0 = token_begin + wn * WN + ni * 8 + 2 * lid;
                 const auto& v    = accumulators[mi][ni];
                 if (FullTokens || token0 < tokens) {
-                    destination.store(row0, token0, epilogue.apply(row0, token0, v[0] * scale0));
-                    destination.store(row1, token0, epilogue.apply(row1, token0, v[2] * scale1));
+                    bound.store(local0, token0, epilogue.apply(row0, token0, v[0] * scale0));
+                    bound.store(local1, token0, epilogue.apply(row1, token0, v[2] * scale1));
                 }
                 if (FullTokens || token0 + 1 < tokens) {
-                    destination.store(row0, token0 + 1,
-                                      epilogue.apply(row0, token0 + 1, v[1] * scale0));
-                    destination.store(row1, token0 + 1,
-                                      epilogue.apply(row1, token0 + 1, v[3] * scale1));
+                    bound.store(local0, token0 + 1,
+                                epilogue.apply(row0, token0 + 1, v[1] * scale0));
+                    bound.store(local1, token0 + 1,
+                                epilogue.apply(row1, token0 + 1, v[3] * scale1));
+                }
+            }
+        }
+    } else {
+        static_assert(!RowPolicy::kPaired, "paired rows require a collective epilogue");
+        const auto& destination =
+            linear_output_tile<BM / (RowPolicy::kPaired ? 2 : 1)>(output, row_begin);
+#pragma unroll
+        for (int mi = 0; mi < MT; ++mi) {
+            const int row0     = row_policy.weight_row(row_begin, wm * WM + mi * 16 + gid, M);
+            const int row1     = row_policy.weight_row(row_begin, wm * WM + mi * 16 + gid + 8, M);
+            const bool r0_ok   = !PredicatedRows || (row0 < M);
+            const bool r1_ok   = !PredicatedRows || (row1 < M);
+            const float scale0 = r0_ok ? __bfloat162float(__ldg(row_scales + row0)) : 0.0F;
+            const float scale1 = r1_ok ? __bfloat162float(__ldg(row_scales + row1)) : 0.0F;
+#pragma unroll
+            for (int ni = 0; ni < NT; ++ni) {
+                const int token0 = token_begin + wn * WN + ni * 8 + 2 * lid;
+                const auto& v    = accumulators[mi][ni];
+                if (FullTokens || token0 < tokens) {
+                    if (r0_ok)
+                        destination.store(row0, token0, epilogue.apply(row0, token0, v[0] * scale0));
+                    if (r1_ok)
+                        destination.store(row1, token0, epilogue.apply(row1, token0, v[2] * scale1));
+                }
+                if (FullTokens || token0 + 1 < tokens) {
+                    if (r0_ok)
+                        destination.store(row0, token0 + 1,
+                                          epilogue.apply(row0, token0 + 1, v[1] * scale0));
+                    if (r1_ok)
+                        destination.store(row1, token0 + 1,
+                                          epilogue.apply(row1, token0 + 1, v[3] * scale1));
                 }
             }
         }

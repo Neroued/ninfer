@@ -4,21 +4,15 @@
 #include "shared/sm12x/linear_attention/core/linear_fold.cuh"
 
 #include <algorithm>
+#include <type_traits>
 
 namespace ninfer::ops::sm12x::linear_attn {
 namespace {
 
-// A cached BF16 stripe requests half as many state bytes as FP32.
-// Give it another resident CTA to keep the memory pipeline occupied.
-template <int Warps, StateLoadPolicy Load, class StateT>
-inline constexpr int kFoldMinBlocks =
-    Warps == 8 && Load == StateLoadPolicy::Cached && sizeof(StateT) == 2 ? 3 : 2;
-
 // A CTA owns a stripe of the state. Keep it in FP32 registers through the
 // entire commit, including commits spanning multiple record windows.
 template <int Warps, StateLoadPolicy Load, bool NormalizeQK, class StateT, class Rows>
-__global__
-__launch_bounds__(Warps * 32, (kFoldMinBlocks<Warps, Load, StateT>)) void kda_fold_stripe_kernel(
+__global__ __launch_bounds__(Warps * 32, 2) void kda_fold_stripe_kernel(
     const __grid_constant__ LinearFoldArgs<StateT> a, const __grid_constant__ Rows rows,
     std::byte* recurrent) {
     constexpr int tile_rows = 4 * Warps;
@@ -262,6 +256,10 @@ void launch_kda_fold_typed(const LinearReplayRecordView& records,
             submit.template operator()<4, StateLoadPolicy::Cached>();
         } else if (v.layers == 1) {
             submit.template operator()<16, StateLoadPolicy::L2Retained>();
+        } else if constexpr (std::is_same_v<StateT, __nv_bfloat16>) {
+            // Narrower stripes expose more independent BF16 state traffic,
+            // especially on the single-column path without a CTA rendezvous.
+            submit.template operator()<4, StateLoadPolicy::Cached>();
         } else if (groups <= 48 * policy.hw.sm_count) {
             // For short grids avoid allocating the one-use state lines in L1.
             // Cached loads give higher sustained throughput on larger grids.

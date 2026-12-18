@@ -367,6 +367,9 @@ void shared_q8(const __nv_bfloat16* x, int tokens, const MoeFfnSpec& spec,
     else if (tokens <= 288 || tokens > 2048)
         gate.template
         operator()<Q8A16TmaMmaSchedule<64, 96, 64, 16, 2, 8, 0, 64, true, false, true, false, 2>>();
+    else if (tokens > 1024)
+        gate.template operator()<
+            Q8A16TmaMmaSchedule<64, 128, 64, 16, 2, 8, 0, 64, true, true, true>>();
     else
         gate.template operator()<
             Q8A16TmaMmaSchedule<32, 128, 32, 32, 2, 8, 0, 64, true, false, true, false, 2>>();

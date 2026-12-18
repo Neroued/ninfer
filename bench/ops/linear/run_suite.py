@@ -41,7 +41,7 @@ def main():
                         help="0 = auto max(3*L2, 256 MiB)")
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--repeat", type=int, default=5)
-    parser.add_argument("--sweep-pool", action="store_true", help="Sweep plain linear projections")
+    parser.add_argument("--sweep-pool", action="store_true", help="Sweep linear, split and SwiGLU projection pools")
     parser.add_argument("--bare", action="store_true", help="Time eager launches")
     parser.add_argument("--filter", default="", help="Only run case names containing this string")
     args = parser.parse_args()
@@ -55,7 +55,7 @@ def main():
                "--csv-out", str(args.out / f"{name}.csv")]
         cmd.extend(["--graph", "0"] if args.bare else ["--body-timing", "--graph-batch",
                                                         str(args.graph_batch)])
-        if args.sweep_pool and op == "linear":
+        if args.sweep_pool and op in ("linear", "split", "swiglu"):
             cmd.extend(["--sweep-pool", "--dump-candidates", str(args.out / f"{name}.pool.csv")])
         jobs.append((name, cmd))
     if not jobs:

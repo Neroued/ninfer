@@ -32,7 +32,7 @@ route_workspace_bytes(const TargetLinearConfig& cfg, QType qtype, const KernelDe
 [[nodiscard]] common::RouteDecision
 resolve_route(const TargetLinearConfig& cfg, QType qtype, QuantLayout layout, std::int32_t m,
               std::int32_t n, std::int32_t k, ActivationPolicy policy, bool prequantized,
-              bool has_workspace);
+              bool has_workspace, common::ProjectionKind kind = common::ProjectionKind::Linear);
 
 [[nodiscard]] SwiGluPacketKind packet_kind_from_runtime_tag(std::uint32_t rt_kind) noexcept;
 [[nodiscard]] double swiglu_out_bytes_per_elem(SwiGluPacketKind pkind) noexcept;
@@ -62,7 +62,7 @@ resolve_swiglu_route_pred(const TargetLinearConfig& cfg, QType qtype, QuantLayou
         .prequantized       = prequantized,
         .has_workspace      = has_workspace,
         .allow_split_k      = has_workspace && swiglu_qtype_allows_generic_split_k(qtype),
-        .is_swiglu          = true,
+        .kind               = common::ProjectionKind::SwiGlu,
         .out_bytes_per_elem = swiglu_out_bytes_per_elem(want_pkt),
     };
     return select_best_generic_kernel(cfg.hw, pool, prob, [&](const KernelDescriptor& d) {

@@ -338,10 +338,29 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
     const auto& flush = *context;
     CUDA_CHECK(cudaDeviceSynchronize());
 
-    const auto capacity = op_mode == "pair" ? linear_pair_workspace_capacity_bytes
-                                             : linear_workspace_capacity_bytes;
-    std::size_t ws_cap = capacity(
-        qtype, wb.weight.layout, n, k, policy, min_t, max_t, has_bias, has_residual);
+    using common::ProjectionKind;
+    const auto kind = op_mode == "split" ? ProjectionKind::Split
+                    : op_mode == "swiglu" ? ProjectionKind::SwiGlu : ProjectionKind::Linear;
+    std::vector<DeviceBuffer> seg_bufs;
+    std::size_t ws_cap = 0;
+    if (kind != ProjectionKind::Linear && (prequantized || has_residual || packet_fanout || run_cublaslt)) {
+        throw std::invalid_argument("split and swiglu require BF16 input and no residual or comparison flags");
+    }
+    if (kind == ProjectionKind::Split) {
+        if (segments.empty()) { segments = {n / 2, n - n / 2}; }
+        ws_cap = linear_split_workspace_capacity_bytes(qtype, wb.weight.layout, segments, k,
+                                                       policy, min_t, max_t, has_bias);
+        for (const auto rows : segments) {
+            seg_bufs.emplace_back(dev.device_id(), static_cast<std::size_t>(rows) * max_t * 2ULL);
+        }
+    } else if (kind == ProjectionKind::SwiGlu) {
+        ws_cap = linear_swiglu_workspace_capacity_bytes(qtype, wb.weight.layout, n, k, policy,
+                                                        min_t, max_t, has_bias);
+    } else {
+        const auto capacity = op_mode == "pair" ? linear_pair_workspace_capacity_bytes
+                                                 : linear_workspace_capacity_bytes;
+        ws_cap = capacity(qtype, wb.weight.layout, n, k, policy, min_t, max_t, has_bias, has_residual);
+    }
     if (sweep_pool) {
         const std::size_t max_sweep_ws =
             static_cast<std::size_t>(n) * static_cast<std::size_t>(max_t) * 8ULL * sizeof(float) +
@@ -373,7 +392,7 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
     if (!cand_csv_out.empty()) {
         cand_csv.open(cand_csv_out);
         cand_csv << "qtype,N,K,T,kernel_id,name,archetype,act_path,bm,bn,bk,occ,warps,sk_mode,sk_splits,raster,est_us,actual_us,selected,min_us,p95_us,full_tiles,tail_tiles,split_ctas,"
-                    "policy,protocol,timing,calls,flush_mib,warmup,repeat,live_read_gbs\n";
+                    "policy,protocol,timing,calls,flush_mib,warmup,repeat,live_read_gbs,op\n";
     }
 
     std::printf("# GPU=%s SM=%d.%d SMs=%d ref=%s live_read=%.2f read_GBs=%s tc_TF=%s qtype=%s N=%d K=%d protocol=%s%s%s timing=%s calls=%d flush_MiB=%zu(%.1fx L2) preq=%d\n",
@@ -495,7 +514,7 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
         return 0;
     }
 
-    if (op_mode != "linear") {
+    if (op_mode != "linear" && kind == ProjectionKind::Linear) {
         std::size_t derived_ws = ws_cap;
         ActivationPacketPlan packet_plan{};
         DeviceBuffer packet_storage;
@@ -509,13 +528,6 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
                                : linear_swiglu_to_packet_workspace_capacity_bytes(
                                      qtype, wb.weight.layout, n, k, packet_plan, policy, min_t,
                                      max_t, has_bias);
-        } else if (op_mode == "split") {
-            if (segments.empty()) { segments = {n / 2, n - n / 2}; }
-            derived_ws = linear_split_workspace_capacity_bytes(
-                qtype, wb.weight.layout, segments, k, policy, min_t, max_t, has_bias);
-        } else if (op_mode == "swiglu") {
-            derived_ws = linear_swiglu_workspace_capacity_bytes(
-                qtype, wb.weight.layout, n, k, policy, min_t, max_t, has_bias);
         } else if (op_mode == "candidates") {
             CandidateSpec spec{.kind         = (cand_kind == "top1" ? CandidateKind::Top1
                                                 : cand_kind == "top1_lse" ? CandidateKind::Top1WithLse
@@ -532,12 +544,6 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
         DeviceBuffer d_keys(dev.device_id(),
                             static_cast<std::size_t>(std::max<std::int32_t>(topk, 2)) * max_t *
                                 sizeof(std::int64_t));
-        std::vector<DeviceBuffer> seg_bufs;
-        if (op_mode == "split") {
-            for (std::int32_t sr : segments) {
-                seg_bufs.emplace_back(dev.device_id(), static_cast<std::size_t>(sr) * max_t * 2ULL);
-            }
-        }
         std::printf("# OP=%s qtype=%s N=%d K=%d bias=%d clamp=%.2f topk=%d\n", op_mode.c_str(),
                     qtype_name(qtype), n, k, has_bias ? 1 : 0, clamp_limit, topk);
         std::printf("%-6s %10s %10s %10s\n", "T", "median_us", "min_us", "p95_us");
@@ -557,25 +563,6 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
                         linear_swiglu_to_packet(x_t, wb.weight, packet_plan, packet, policy, dws,
                                                 exec, bptr, clamp_limit);
                     }
-                });
-            } else if (op_mode == "split") {
-                std::vector<SplitOutputSlice> slices;
-                for (std::size_t si = 0; si < segments.size(); ++si) {
-                    Tensor st_t(seg_bufs[si].span().subspan(
-                                    0, static_cast<std::size_t>(segments[si]) * t * 2ULL),
-                                DType::BF16, {segments[si], t});
-                    slices.push_back(SplitOutputSlice{st_t, 0, segments[si]});
-                }
-                st = measure_op(dev, mcfg, flush, [&]() {
-                    dws.reset();
-                    linear_split(x_t, wb.weight, slices, policy, dws, exec, bptr);
-                });
-            } else if (op_mode == "swiglu") {
-                Tensor out_t(d_out.span().subspan(0, static_cast<std::size_t>(n / 2) * t * 2ULL),
-                             DType::BF16, {n / 2, t});
-                st = measure_op(dev, mcfg, flush, [&]() {
-                    dws.reset();
-                    linear_swiglu(x_t, wb.weight, out_t, policy, dws, exec, bptr, clamp_limit);
                 });
             } else {
                 CandidateSpec spec{.kind         = (cand_kind == "top1" ? CandidateKind::Top1
@@ -621,8 +608,13 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
     for (std::int32_t t : tokens) {
         Tensor x_t(d_x.span().subspan(0, static_cast<std::size_t>(k) * t * 2ULL), DType::BF16,
                    {k, t});
-        Tensor out_t(d_out.span().subspan(0, static_cast<std::size_t>(n) * t * 2ULL), DType::BF16,
-                     {n, t});
+        const int out_rows = kind == ProjectionKind::SwiGlu ? n / 2 : n;
+        Tensor out_t(d_out.span(), DType::BF16, {out_rows, t});
+        std::vector<SplitOutputSlice> slices;
+        for (std::size_t i = 0; i < seg_bufs.size(); ++i) {
+            Tensor dst(seg_bufs[i].span(), DType::BF16, {segments[i], t});
+            slices.push_back({dst, 0, segments[i]});
+        }
         LinearEpilogue ep{};
         if (has_bias) { ep.bias = &bias_t; }
         if (has_residual) { ep.residual = &out_t; }
@@ -660,7 +652,11 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
         ws.reset();
         auto stats = run_timed(warmup, repeat, [&]() {
             ws.reset();
-            if (preq_ptr) {
+            if (kind == ProjectionKind::Split) {
+                linear_split(x_t, wb.weight, slices, policy, ws, exec, ep.bias);
+            } else if (kind == ProjectionKind::SwiGlu) {
+                linear_swiglu(x_t, wb.weight, out_t, policy, ws, exec, ep.bias, clamp_limit);
+            } else if (preq_ptr) {
                 linear(*preq_ptr, wb.weight, out_t, policy, ws, exec, ep);
             } else {
                 linear(x_t, wb.weight, out_t, policy, ws, exec, ep);
@@ -689,7 +685,7 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
             int sm_c = 1;
             cudaDeviceGetAttribute(&sm_c, cudaDevAttrMultiProcessorCount, dev.device_id());
             const auto cands = common::tuning::inspect_linear_pool(
-                qtype, wb.weight.layout, n, k, t, policy, has_bias, has_residual, prequantized);
+                qtype, wb.weight.layout, n, k, t, policy, has_bias, has_residual, prequantized, kind);
             if (sweep_pool && !cands.empty()) { oracle_us = 1e30; }
             std::unique_ptr<DeviceBuffer> extra_ws_buf;
             for (const auto& c : cands) {
@@ -769,9 +765,17 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
                     if (sweep_pool) {
                         const auto cs = run_timed(warmup, repeat, [&]() {
                             use_ws->reset();
-                            common::tuning::launch_linear_pool_candidate(
-                                c.kernel_id, pi.sk, c.raster, x_t, wb.weight, out_t, policy,
-                                *use_ws, exec, ep, preq_ptr);
+                            if (kind == ProjectionKind::Linear) {
+                                common::tuning::launch_linear_pool_candidate(
+                                    c.kernel_id, pi.sk, c.raster, x_t, wb.weight, out_t, policy,
+                                    *use_ws, exec, ep, preq_ptr);
+                            } else {
+                                auto plan = c;
+                                plan.split_k = pi.sk;
+                                common::tuning::launch_derived_pool_candidate(
+                                    plan, x_t, wb.weight, out_t, slices, policy, *use_ws,
+                                    exec, ep.bias, clamp_limit);
+                            }
                         });
                         actual_us = std::to_string(cs.median_us);
                         min_us = std::to_string(cs.min_us);
@@ -794,7 +798,7 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
                                  << pi.sk.split_ctas << "," << static_cast<int>(policy) << ","
                                  << protocol_name(mcfg.cache) << "," << timing_name(mcfg.timing) << ","
                                  << mcfg.calls_per_sample << "," << (flush.bytes() >> 20) << ","
-                                 << mcfg.warmup << "," << mcfg.repeat << "," << hw_rf.live_read_gbs << "\n";
+                                 << mcfg.warmup << "," << mcfg.repeat << "," << hw_rf.live_read_gbs << "," << op_mode << "\n";
                     }
                 }
             }

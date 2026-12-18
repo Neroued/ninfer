@@ -6,6 +6,7 @@
 #include "ninfer/core/weight.h"
 #include "ninfer/ops/activation_packet.h"
 #include "ninfer/ops/linear/linear.h"
+#include "ninfer/ops/linear/linear_split.h"
 #include "common/linear/routing_types.h"
 
 #include <cstddef>
@@ -52,7 +53,8 @@ std::vector<PoolDescriptorInfo> dump_linear_pool_descriptors();
 std::vector<PoolCandidateInfo>
 inspect_linear_pool(QType qtype, QuantLayout layout, std::int32_t n, std::int32_t k,
                     std::int32_t tokens, ActivationPolicy policy, bool has_bias = false,
-                    bool has_residual = false, bool prequantized = false);
+                    bool has_residual = false, bool prequantized = false,
+                    ProjectionKind kind = ProjectionKind::Linear);
 
 void launch_linear_pool_candidate(std::uint32_t kernel_id, const common::SplitKPlan& split_k,
                                   const common::RasterPlan& raster, const Tensor& x,
@@ -60,5 +62,11 @@ void launch_linear_pool_candidate(std::uint32_t kernel_id, const common::SplitKP
                                   WorkspaceArena& workspace, const ExecutionView& exec,
                                   LinearEpilogue epilogue = {},
                                   const ActivationPacket* prequantized_packet = nullptr);
+
+// Empty split selects the SwiGLU output. Use a plan from the corresponding pool.
+void launch_derived_pool_candidate(const PoolCandidateInfo& plan, const Tensor& x, const Weight& w,
+                                   Tensor& out, std::span<const SplitOutputSlice> split,
+                                   ActivationPolicy policy, WorkspaceArena& workspace,
+                                   const ExecutionView& exec, const Tensor* bias, float clamp_limit);
 
 } // namespace ninfer::ops::common::tuning

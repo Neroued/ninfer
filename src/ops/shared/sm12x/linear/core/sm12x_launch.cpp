@@ -914,11 +914,12 @@ void execute_linear_common(const TargetLinearConfig& cfg,
                 packet_tag_kind(pkt->opaque_encoding_tag) == kPktTagFp8BlockA8);
     };
 
-    auto dec = resolve_route(cfg, w.qtype, w.layout, w.n, t, w.k, eff_pol, pkt_has_a4, has_ws);
+    const auto kind = is_split ? common::ProjectionKind::Split : common::ProjectionKind::Linear;
+    auto dec = resolve_route(cfg, w.qtype, w.layout, w.n, t, w.k, eff_pol, pkt_has_a4, has_ws, kind);
     if (route_workspace_bytes(cfg, w.qtype, pool[dec.kernel_index], dec.split_k, dec.raster, w.n, t,
                               w.k, desc_uses_packet(pool[dec.kernel_index])) >
         workspace.remaining_bytes()) {
-        dec = resolve_route(cfg, w.qtype, w.layout, w.n, t, w.k, eff_pol, pkt_has_a4, false);
+        dec = resolve_route(cfg, w.qtype, w.layout, w.n, t, w.k, eff_pol, pkt_has_a4, false, kind);
     }
 
     if (x_bf16 == nullptr && !desc_uses_packet(pool[dec.kernel_index])) {
@@ -1316,6 +1317,31 @@ void sm12x_populate_pool_hw_occ(QType qtype, std::span<KernelDescriptor> pool,
             d.warps_per_cta     = info.warps_per_cta;
             if (info.dynamic_smem > 0) { d.smem_bytes = info.dynamic_smem; }
         }
+    }
+}
+
+void sm12x_launch_derived_pool_candidate(const TargetLinearConfig& cfg,
+                                   const common::tuning::PoolCandidateInfo& plan, const Tensor& x, const Weight& w,
+                                   Tensor& out, std::span<const SplitOutputSlice> split,
+                                   ActivationPolicy policy, WorkspaceArena& workspace,
+                                   const ExecutionView& exec, const Tensor* bias, float clamp_limit) {
+    const auto pool = detail::pool_for_qtype(cfg, w.qtype, w.layout);
+    const auto* d = detail::find_descriptor(pool, plan.kernel_id);
+    if (!d || !common::policy_allows_path(policy, d->act_path)) {
+        throw std::invalid_argument("invalid derived projection candidate");
+    }
+    const auto* input = static_cast<const __nv_bfloat16*>(x.data);
+    const auto* b = bias ? static_cast<const __nv_bfloat16*>(bias->data) : nullptr;
+    if (split.empty()) {
+        common::validate_linear_swiglu_operands(x, w, out, bias, clamp_limit, exec.device_id());
+        if (!detail::launch_fused_swiglu_kernel(cfg, *d, plan.split_k, plan.raster, input, nullptr, w,
+                static_cast<__nv_bfloat16*>(out.data), b, clamp_limit, nullptr, x.ne[1], workspace, exec)) {
+            throw std::invalid_argument("missing fused projection candidate");
+        }
+    } else {
+        const auto outputs = common::validate_linear_split_operands(x, w, split, bias, exec.device_id());
+        detail::launch_engine_kernel(cfg, *d, plan.split_k, plan.raster, input, nullptr, w, nullptr,
+                                     true, outputs, b, nullptr, 0, x.ne[1], workspace, exec);
     }
 }
 

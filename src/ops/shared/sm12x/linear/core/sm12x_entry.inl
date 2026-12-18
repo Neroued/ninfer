@@ -200,9 +200,9 @@ std::vector<PoolDescriptorInfo> dump_linear_pool_descriptors() {
 std::vector<PoolCandidateInfo> inspect_linear_pool(QType qtype, QuantLayout layout, std::int32_t n,
                                                    std::int32_t k, std::int32_t tokens,
                                                    ActivationPolicy policy, bool has_bias,
-                                                   bool has_residual, bool prequantized) {
+                                                   bool has_residual, bool prequantized, ProjectionKind kind) {
     return sm12x::sm12x_inspect_linear_pool(target_config(), qtype, layout, n, k, tokens, policy,
-                                            has_bias, has_residual, prequantized);
+                                            has_bias, has_residual, prequantized, kind);
 }
 
 void launch_linear_pool_candidate(std::uint32_t kernel_id, const common::SplitKPlan& split_k,
@@ -213,6 +213,14 @@ void launch_linear_pool_candidate(std::uint32_t kernel_id, const common::SplitKP
                                   const ActivationPacket* prequantized_packet) {
     sm12x::sm12x_launch_linear_pool_candidate(target_config(), kernel_id, split_k, raster, x, w, out,
                                               policy, workspace, exec, epilogue, prequantized_packet);
+}
+
+void launch_derived_pool_candidate(const PoolCandidateInfo& plan, const Tensor& x, const Weight& w,
+                                   Tensor& out, std::span<const SplitOutputSlice> split,
+                                   ActivationPolicy policy, WorkspaceArena& workspace,
+                                   const ExecutionView& exec, const Tensor* bias, float clamp_limit) {
+    sm12x::sm12x_launch_derived_pool_candidate(target_config(), plan, x, w, out, split, policy,
+                                              workspace, exec, bias, clamp_limit);
 }
 
 } // namespace common::tuning

@@ -789,7 +789,20 @@ struct Shared {
     struct Panel {
         alignas(16) unsigned scales[length];
         unsigned bounds[S::cache ? length / 64 : 1][4], starts[S::cache ? length / 64 : 1][2];
+        static constexpr int quads = S::cache ? 1 : S::step / 64;
+        alignas(16) std::uint8_t encoded[2][quads][64];
+        unsigned intervals[2][quads][2], pages[2][quads];
     } recovery[S::stages];
+
+    alignas(16) std::uint8_t bases[2][32];
+
+    struct Destination {
+        int token;
+        float weight;
+    };
+
+    Destination destinations[2][S::gate ? 1 : S::columns];
+    std::uint64_t destinations_empty[2];
 
     alignas(S::step * 4) std::uint8_t weights[S::stages][64 * (S::step / 2)];
     alignas(S::step * 4) std::uint8_t inputs[S::stages][S::columns * (S::step / 2)];
@@ -859,15 +872,18 @@ __device__ __forceinline__ void produce(Shared<S>& tile, const Maps& maps, int r
                                         int begin, int rotation, int steps, int intermediate,
                                         int sequence, Csf32ScaleView src) {
     const int tid = threadIdx.x - (S::cache ? 32 : 0), lane = tid % 32, warp = tid / 32;
-    constexpr int bytes    = S::step / 2;
-    constexpr int groups   = S::step / 64;
-    constexpr int warps    = S::producer_threads / 32;
-    constexpr int sections = S::cache ? 1 : 2 * groups / warps;
-    const unsigned rows[]{unsigned(row0), unsigned(row0 + (S::gate ? intermediate : 32))};
-    unsigned bases[2]{};
+    constexpr int bytes   = S::step / 2;
+    constexpr int groups  = S::step / 64;
+    const unsigned origin = row0 + warp * (S::gate ? intermediate : 32);
+    unsigned base         = 0;
     if constexpr (!S::cache) {
-        bases[0] = src.bases[src.row_begin + rows[0] + lane];
-        bases[1] = src.bases[src.row_begin + rows[1] + lane];
+        if (lane < 2)
+            common::cp_async<16>(tile.bases[warp] + lane * 16,
+                                 src.bases + src.row_begin + origin + lane * 16);
+        common::cp_commit();
+        common::cp_wait<0>();
+        __syncwarp();
+        base = tile.bases[warp][lane];
     }
 #pragma unroll 1
     for (int kt = 0; kt < steps; ++kt) {
@@ -891,45 +907,46 @@ __device__ __forceinline__ void produce(Shared<S>& tile, const Maps& maps, int r
                                     tile.full + stage);
         }
         if constexpr (!S::cache) {
-            // The two 32-row halves own disjoint scale words. Issue all
-            // four-scale records before waiting on any individual patch.
-            unsigned words[sections], bounds[sections][2], starts[sections];
-#pragma unroll
-            for (int j = 0; j < sections; ++j) {
-                const int item = warp + j * warps, part = item / groups, g = item % groups;
-                const auto loc   = common::csf32_dev::locate_block(src, rows[part],
-                                                                   physical * (S::step / 16) + g * 4);
-                const auto other = common::csf32_dev::locate_block(
-                    src, rows[part], physical * (S::step / 16) + g * 4 + 2);
-                const unsigned pair = unsigned(src.nibbles[loc.nibbles + lane]) |
-                                      (unsigned(src.nibbles[other.nibbles + lane]) << 8);
-                const unsigned v = __byte_perm(pair, 0, 0x1100);
-                words[j] =
-                    ((v & 0x000f000fU) | ((v >> 4) & 0x0f000f00U)) + bases[part] * 0x01010101U;
-                bounds[j][0] = unsigned(src.offsets[loc.offset]) |
-                               (unsigned(src.offsets[loc.offset + 1]) << 16);
-                bounds[j][1] = unsigned(src.offsets[other.offset]) |
-                               (unsigned(src.offsets[other.offset + 1]) << 16);
-                starts[j] = src.page_bases[loc.page] / 2;
+            // One warp owns each 32-row half. Stream all four-column
+            // records before waiting, then patch the exceptions in place.
+            auto& panel     = tile.recovery[stage];
+            const int group = lane / 4, half = (lane / 2) & 1;
+            if (group < groups) {
+                const auto loc = common::csf32_dev::locate_block(
+                    src, origin, physical * (S::step / 16) + group * 4 + half * 2);
+                const int part = lane & 1;
+                common::cp_async<16>(panel.encoded[warp][group] + half * 32 + part * 16,
+                                     src.nibbles + loc.nibbles + part * 16);
+                if (!(lane & 3))
+                    common::cp_async<4>(&panel.pages[warp][group], src.page_bases + loc.page);
+                if (!part) {
+                    // A page can put an offset pair on a 16-bit boundary.
+                    panel.intervals[warp][group][half] =
+                        unsigned(src.offsets[loc.offset]) |
+                        (unsigned(src.offsets[loc.offset + 1]) << 16);
+                }
             }
-            auto* decoded = tile.recovery[stage].scales;
-#pragma unroll
-            for (int j = 0; j < sections; ++j) {
-                const int item = warp + j * warps, part = item / groups, g = item % groups;
-                decoded[g * 64 + part * 32 + lane] = words[j];
-            }
+            common::cp_commit();
+            common::cp_wait<0>();
             __syncwarp();
 #pragma unroll
-            for (int j = 0; j < sections; ++j) {
-                const int item = warp + j * warps, part = item / groups, g = item % groups;
+            for (int g=0;g<groups;++g) {
+                const unsigned pair = unsigned(panel.encoded[warp][g][lane]) |
+                                     (unsigned(panel.encoded[warp][g][32+lane]) << 8);
+                const auto v=__byte_perm(pair,0,0x1100);
+                auto* dst=panel.scales+g*64+warp*32;
+                dst[lane]=((v & 0x000f000fU) | ((v >> 4) & 0x0f000f00U)) + base*0x01010101U;
+                const unsigned a=panel.intervals[warp][g][0],b=panel.intervals[warp][g][1];
+                if ((a>>16)!=(a & 65535) || (b>>16)!=(b & 65535)) {
+                    __syncwarp();
+                    const auto* patch = src.exceptions+panel.pages[warp][g]/2;
 #pragma unroll
-                for (int half = 0; half < 2; ++half) {
-                    const unsigned interval = bounds[j][half];
-                    for (unsigned n = (interval & 65535) + lane; n < (interval >> 16); n += 32) {
-                        const unsigned rec = src.exceptions[std::uint64_t(starts[j]) + n];
-                        auto* target =
-                            reinterpret_cast<std::uint8_t*>(decoded + g * 64 + part * 32);
-                        target[4 * ((rec & 255) / 2) + 2 * half + (rec & 1)] = rec >> 8;
+                    for(int j=0;j<2;++j) {
+                        const unsigned interval = j ? b : a;
+                        for (unsigned n=(interval&65535)+lane;n<(interval>>16);n+=32) {
+                            const unsigned rec=patch[n];
+                            reinterpret_cast<std::uint8_t*>(dst)[4*((rec&255)/2)+2*j+(rec&1)]=rec>>8;
+                        }
                     }
                 }
             }
@@ -1023,11 +1040,15 @@ __global__ __launch_bounds__(S::threads, S::min_blocks) void contract(
                 common::cta_mbarrier_init(s.scale_empty + slot, S::consumer_threads);
             }
         }
+        if constexpr (!S::gate) {
+            common::cta_mbarrier_init(s.destinations_empty, S::consumer_threads);
+            common::cta_mbarrier_init(s.destinations_empty + 1, S::consumer_threads);
+        }
         common::cta_mbarrier_fence_init();
     }
     __syncthreads();
     const int rows     = (S::gate ? intermediate : hidden) / S::features;
-    const int window   = S::gate || S::columns <= 64 ? rows : min(8, rows);
+    const int window   = S::gate ? rows : min(8, rows);
     const int k_tiles  = (S::gate ? hidden : intermediate) / S::step;
     const int rotation = (int(blockIdx.x) % (k_tiles / 2)) * 2;
     auto run           = [&]<int Role>() {
@@ -1067,11 +1088,22 @@ __global__ __launch_bounds__(S::threads, S::min_blocks) void contract(
                     const int columns = min(S::columns, count - first - nTile * S::columns);
                     if (columns <= 0) break;
                     if constexpr (Role == 1) {
+                        if constexpr (!S::gate) {
+                            // Metadata lives through the epilogue, beyond the
+                            // release of the final K-stage operands.
+                            common::cta_mbarrier_wait(s.destinations_empty + slot, 1 ^ phase);
+                            constexpr int decoders = S::cache ? 32 : 0;
+                            for (int c = tid - decoders; c < columns;
+                                 c += S::producer_threads - decoders) {
+                                s.destinations[slot][c] = {grp.sorted_tokens[begin + c],
+                                                           grp.sorted_weights[begin + c]};
+                            }
+                        }
                         Csf32ScaleView view{};
                         if constexpr (!S::cache)
                             view = common::csf32_dev::expert_csf_view(bank.csf, phys);
                         produce<S>(s, maps, int(phys) * code_pitch + row0, row0, begin, rotation,
-                                             k_tiles, intermediate, sequence, view);
+                                   k_tiles, intermediate, sequence, view);
                     } else {
                         float acc[2][S::atoms][4]{};
                         consume<S>(s, columns, acc, sequence, k_tiles, rotation);
@@ -1079,8 +1111,8 @@ __global__ __launch_bounds__(S::threads, S::min_blocks) void contract(
                             bank.matrix_scales[std::uint64_t(phys) * bank.matrix_scale_stride];
                         const float divisor =
                             S::gate
-                                          ? resolve_gate_up_input_divisor(input_divisor, calibration, expert)
-                                          : resolve_activation_divisor(calibration, true, expert);
+                                ? resolve_gate_up_input_divisor(input_divisor, calibration, expert)
+                                : resolve_activation_divisor(calibration, true, expert);
                         const float product_divisor =
                             resolve_activation_divisor(calibration, true, expert);
 #pragma unroll
@@ -1100,10 +1132,10 @@ __global__ __launch_bounds__(S::threads, S::min_blocks) void contract(
                                                 scales, intermediate, c < columns ? begin + c : -1,
                                                 row0 + wm * 16);
                                 } else if (c < columns) {
-                                    auto* dst =
-                                        sum + std::int64_t(grp.sorted_tokens[begin + c]) * hidden;
-                                    const float coeff = Nvfp4RouteScale(divisor, multiplier, true)(
-                                        grp.sorted_weights[begin + c]);
+                                    const auto dest = s.destinations[slot][c];
+                                    auto* dst = sum + std::int64_t(dest.token) * hidden;
+                                    const float coeff =
+                                        Nvfp4RouteScale(divisor, multiplier, true)(dest.weight);
 #pragma unroll
                                     for (int m = 0; m < 2; ++m)
 #pragma unroll
@@ -1116,6 +1148,8 @@ __global__ __launch_bounds__(S::threads, S::min_blocks) void contract(
                         }
                     }
                 }
+                if constexpr (!S::gate && Role == 2)
+                    common::cta_mbarrier_arrive(s.destinations_empty + slot);
                 if constexpr (S::cache && Role == 2)
                     common::cta_mbarrier_arrive(s.scale_empty + slot);
             }
@@ -1164,6 +1198,7 @@ void launch(const RoutedMoeSpec& spec, const MoeExpertsView& experts, const Nvfp
         CUDA_CHECK(cudaGetLastError());
     };
     run.template operator()<1, 16>();
+    run.template operator()<2, 64>();
     if constexpr (!Gate) {
         if (k <= Shape<false, 128, true>::max_k && k >= h / 2)
             run.template operator()<3, 128, true>();

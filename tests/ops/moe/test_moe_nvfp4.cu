@@ -424,6 +424,11 @@ TEST_CASE("NVFP4 & NVFP4_MUL MoE (Swizzled & Csf32, Decode & Grouped MMA, All Ac
                        MoeEpilogue::Write, DType::BF16, false, true, false, true, 804);
     }
 
+    // Two tokens reuse weight blocks with sparse and dense exception pages.
+    run_nvfp4_case(ctx, 1024, 1024, 2, 2, 2, QType::NVFP4_MUL, QuantLayout::Csf32,
+                   {MoeActivationKind::ClampedSwiGlu, 10.F}, ExpertSubsetKind::All,
+                   MoeEpilogue::Write, DType::BF16, false, true, false, true, 807);
+
     // The live prefix crosses both scale-cache reuse thresholds on replay.
     run_nvfp4_case(ctx, 512, 512, 2, 1, 1025, QType::NVFP4_MUL, QuantLayout::Csf32,
                    {MoeActivationKind::ClampedSwiGlu, 10.F}, ExpertSubsetKind::All,

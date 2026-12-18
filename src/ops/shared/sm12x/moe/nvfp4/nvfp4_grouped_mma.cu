@@ -763,22 +763,19 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
             if (width == 2) {
                 if (paired_only) { grp.bucket = -1; }
                 const ClampedSwiGluAct act{spec.ffn.activation.clamp_limit};
-                csf_pair::contract<true><<<sm_count * 6, 256, H * 4, stream>>>(
+                const int blocks = sm_count * (I < H / 2 ? 8 : 6);
+                csf_pair::contract<true><<<blocks, 256, H * 4, stream>>>(
                     in_codes, in_scales, experts.bank.gate_up, experts.calibration, grp,
                     scratch.mid_codes, scratch.mid_scales, nullptr, act, H, I);
                 CUDA_CHECK(cudaGetLastError());
-                csf_pair::contract<false><<<sm_count * 6, 256, I * 4, stream>>>(
+                csf_pair::contract<false><<<blocks, 256, I * 4, stream>>>(
                     scratch.mid_codes, scratch.mid_scales, experts.bank.down, experts.calibration,
                     grp, nullptr, nullptr, scratch.routed_sum, act, H, I);
                 CUDA_CHECK(cudaGetLastError());
                 return;
             }
-            // Staged Csf32 restoration is most useful on short jobs.
-            // At 17 to 64 columns one CTA can decode and contract a
-            // panel directly, avoiding the extra TMA producer warps.
-            if (use_tma && (tma_cols == 256       ? width != 64
-                            : compact_sm_schedule ? grp.bucket == kDenseBucket
-                                                  : width == tma_cols)) {
+            if (use_tma && (tma_cols == 256 ||
+                            (compact_sm_schedule ? grp.bucket == kDenseBucket : width == tma_cols))) {
                 return;
             }
             const bool small_sm = compact_sm_schedule;
@@ -791,7 +788,13 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                 const std::size_t sum_b = static_cast<std::size_t>(tokens) * H * sizeof(float);
                 if (sum_b > (l2_bytes / 2U)) {
                     if (small_sm) {
-                        dn_row_win = 1;
+                        // Sweep up to four row tiles while the FP32 destinations fit
+                        // in a third of L2. Adjacent tiles reuse the packed product.
+                        const auto tile_b = std::size_t(tokens) * 128 * sizeof(float);
+                        const auto product_bytes = std::size_t(tokens) * K * (I / 16) * 9;
+                        dn_row_win = product_bytes > (2 * l2_bytes / 3)
+                                         ? std::clamp(int(l2_bytes / (3 * tile_b)), 1, 4)
+                                         : 1;
                     } else {
                         const int dn_r_tiles = (H + 127) / 128;
                         const std::size_t tile_b =
@@ -842,6 +845,8 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                         if (small_sm && !IsCsf) {
                             if constexpr (TN >= 64) {
                                 run_gu.template operator()<256, 1>();
+                            } else if constexpr (TN == 32) {
+                                run_gu.template operator()<256, 2>();
                             } else {
                                 run_gu.template operator()<256, 3>();
                             }
@@ -875,6 +880,8 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                         if (small_sm && !IsCsf) {
                             if constexpr (TN >= 64) {
                                 run_dn.template operator()<256, 1>();
+                            } else if constexpr (TN == 32) {
+                                run_dn.template operator()<256, 2>();
                             } else {
                                 run_dn.template operator()<256, 3>();
                             }

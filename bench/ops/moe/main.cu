@@ -515,7 +515,7 @@ void print_row(const MoeHwRoofline& hw, const HardwareRoofline& bench_hw, AuditS
                const char* suite, const char* case_name, const char* fmt, const char* shape,
                const char* dist, int T, int uniq_e, bool cold, const TimingStats& st,
                double semantic_bytes, double semantic_flops, QType qt,
-               bool intra_call_reuse = true) {
+               bool intra_call_reuse = true, double write_bytes = 0.0) {
     const double s          = st.median_us * 1e-6;
     const double eff_gbps   = (s > 0.0) ? (semantic_bytes / (s * 1e9)) : 0.0;
     const double bw_pct     = 100.0 * eff_gbps / hw.peak_bw_gbps;
@@ -524,8 +524,8 @@ void print_row(const MoeHwRoofline& hw, const HardwareRoofline& bench_hw, AuditS
     const auto cache        = cold ? CacheProtocol::ColdPerCall : CacheProtocol::WarmUpperBound;
     const auto chk          = evaluate_roofline_check(
         bench_hw, st,
-        WorkloadModel::total_io(semantic_bytes, semantic_flops, peak_tflops_for(hw, qt),
-                                intra_call_reuse),
+        WorkloadModel{semantic_bytes - write_bytes, write_bytes, semantic_flops,
+                      peak_tflops_for(hw, qt), intra_call_reuse},
         cache);
     audit.record(chk);
     std::printf("%s,%s,%s,%s,%s,%d,%d,%s,%.2f,%.2f,%.2f,%.1f,%.1f%%,%.2f,%.1f%%,%.0f,%.0f%s\n", suite,
@@ -608,7 +608,7 @@ Options parse_args(int argc, char** argv) {
             std::puts("ninfer_bench_moe --suite all|routing|qwen4|qwen35|glm|glm5next|inkling|ep|cpu\n"
                       "  --suite glm5next --case tp2|ep2 --format nvfp4|nvfp4_csf|fp8_b128|nvfp4_mul_a16\n"
                       "  --body-timing --graph-batch N  --format all|nvfp4|nvfp4_csf|fp8_b128|fp8_b64|mxfp8|bf16|q4_q5|q4_q6|q8_q8\n"
-                      "  --op routed|fused|both  --dist independent|uniform|same|skew|all  --route-ids FILE\n"
+                      "  --op routed|fused|both  --dist independent|uniform|same|skew|all  --route-ids FILE (optional {T} and {dist} in path)\n"
                       "  --epilogue auto|write|add  --routed-dtype auto|bf16|fp32\n"
                       "  --tokens 1,2,4,8,...    --cache cold|warm|both  --graph 0|1\n"
                       "  --warmup 5 --repeat 30  --workers 1,8,16");
@@ -721,6 +721,7 @@ void run_suite_routing(const DeviceContext& dev, const MoeHwRoofline& hw,
                     : Tensor{};
             const double bytes =
                 static_cast<double>(R) * H * 2.0 +
+                (rc.spec.kind == MoeRoutingKind::TopKSoftmax ? 0.0 : E * 4.0) +
                 static_cast<double>(T) * (H * 2.0 + K * 8.0 + (rc.spec.has_shared_gate ? 4.0 : 0.0));
             const double flops = 2.0 * static_cast<double>(T) * R * H;
 
@@ -732,7 +733,8 @@ void run_suite_routing(const DeviceContext& dev, const MoeHwRoofline& hw,
                                  dev.compute_view());
                 });
                 print_row(hw, bench_hw, audit, "routing", rc.name, "bf16", shape_buf, "na", T, E,
-                          cold, st, bytes, flops, QType::BF16, /*intra_call_reuse=*/false);
+                          cold, st, bytes, flops, QType::BF16, /*intra_call_reuse=*/false,
+                          T * (K * 8.0 + (rc.spec.has_shared_gate ? 4.0 : 0.0)));
             }
         }
     }
@@ -934,10 +936,11 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw,
     DeviceBuffer d_probe_sh(dev.device_id(), static_cast<std::size_t>(max_T) * 4);
 
     std::vector<std::string> dists;
-    if (!opt.route_ids.empty()) {
-        if (opt.tokens.size() != 1) {
-            throw std::invalid_argument("--route-ids requires a single --tokens count");
-        }
+    if (!opt.route_ids.empty() && opt.tokens.size() != 1 &&
+        opt.route_ids.find("{T}") == std::string::npos) {
+        throw std::invalid_argument("--route-ids requires {T} for multiple token counts");
+    }
+    if (!opt.route_ids.empty() && opt.route_ids.find("{dist}") == std::string::npos) {
         dists = {"trace"};
     } else if (opt.dist == "all") {
         dists = {glm5next ? "uniform" : "independent", "same", "skew"};
@@ -953,8 +956,15 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw,
 
     for (const auto& dist : dists) {
         for (int T : opt.tokens) {
-            auto rd = !opt.route_ids.empty()
-                          ? load_routes_from_file(opt.route_ids, T, cfg.E, cfg.K)
+            auto path = opt.route_ids;
+            if (auto pos = path.find("{T}"); pos != std::string::npos) {
+                path.replace(pos, 3, std::to_string(T));
+            }
+            if (auto pos = path.find("{dist}"); pos != std::string::npos) {
+                path.replace(pos, 6, dist);
+            }
+            auto rd = !path.empty()
+                          ? load_routes_from_file(path, T, cfg.E, cfg.K)
                           : make_routes(T, cfg.E, cfg.K, dist, cfg.local_experts, glm5next);
             if (interleaved && opt.route_ids.empty()) {
                 for (auto& id : rd.ids) { id = logical_id(id); }
@@ -1011,6 +1021,18 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw,
                        DType::FP32, {cfg.K, T}),
             };
 
+            int assignments = T * cfg.K;
+            if (sk == ExpertSubsetKind::MaskOnes && !path.empty()) {
+                std::set<int> active;
+                assignments = 0;
+                for (int id : rd.ids) {
+                    if (h_mask[id]) {
+                        active.insert(id);
+                        ++assignments;
+                    }
+                }
+                rd.unique_experts = static_cast<int>(active.size());
+            }
             const double per_expert_bytes =
                 static_cast<double>(gu_bank.bytes_per_expert + dn_bank.bytes_per_expert) +
                 (calibrated ? 2 * sizeof(float) : 0) + (local ? sizeof(std::uint32_t) : 0);
@@ -1019,7 +1041,7 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw,
             const double routed_io =
                 static_cast<double>(T) * (cfg.H * (2.0 + out_elem_b) + cfg.K * 8.0);
             const double routed_flops =
-                2.0 * static_cast<double>(T) * cfg.K * (3.0 * cfg.H * cfg.I);
+                2.0 * assignments * (3.0 * cfg.H * cfg.I);
 
             if (do_routed) {
                 SharedExpertTerm no_shared_term{};
@@ -1033,7 +1055,7 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw,
                     std::string cname = std::string(cfg.case_name) + "_routed";
                     print_row(hw, bench_hw, audit, cfg.suite, cname.c_str(), cfg.fmt_name, shape_buf,
                               dist.c_str(), T, rd.unique_experts, cold, st, routed_w_bytes + routed_io,
-                              routed_flops, compute_type);
+                              routed_flops, compute_type, false, T * cfg.H * out_elem_b);
                 }
             }
 
@@ -1081,6 +1103,9 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw,
                 for (std::int32_t id : h_probe_ids) {
                     if (id >= 0 && id < cfg.E && h_mask[id]) { actual_uniq.insert(id); }
                 }
+                if (!path.empty() && h_probe_ids != rd.ids) {
+                    throw std::runtime_error("fused router did not reproduce --route-ids");
+                }
                 const int true_uniq = static_cast<int>(actual_uniq.size());
 
                 const double sh_bytes =
@@ -1089,7 +1114,8 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw,
                         : 0.0;
                 const double sh_flops =
                     cfg.has_shared ? (2.0 * static_cast<double>(T) * 3.0 * cfg.H * cfg.shared_I) : 0.0;
-                const double router_bytes = static_cast<double>(router_rows) * cfg.H * 2.0;
+                const double router_bytes = static_cast<double>(router_rows) * cfg.H * 2.0 +
+                    (cfg.route_kind == MoeRoutingKind::TopKSoftmax ? 0.0 : cfg.E * 4.0);
                 const double router_flops = 2.0 * static_cast<double>(T) * router_rows * cfg.H;
                 const double fused_bytes = static_cast<double>(true_uniq) * per_expert_bytes +
                                            sh_bytes + router_bytes +
@@ -1106,7 +1132,7 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw,
                     std::string cname = std::string(cfg.case_name) + "_fused";
                     print_row(hw, bench_hw, audit, cfg.suite, cname.c_str(), cfg.fmt_name, shape_buf,
                               dist.c_str(), T, true_uniq, cold, st, fused_bytes, fused_flops,
-                              compute_type);
+                              compute_type, false, T * cfg.H * 2.0);
                 }
             }
         }

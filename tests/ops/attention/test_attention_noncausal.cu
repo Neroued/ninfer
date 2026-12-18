@@ -178,6 +178,11 @@ TEST_CASE("dense_attention and packed_attention match FP64 across D=64/72/128/96
     run_packed_case(dev, {72, 16, 16}, {257}, false, false, true, false, 104);
     run_packed_case(dev, {72, 16, 16}, {33, 33, 33}, true, false, false, false, 105);
     run_packed_case(dev, {72, 16, 16}, {19, 80, 64, 5}, false, true, true, false, 106);
+    run_packed_case(dev, {64, 16, 16}, {129, 129}, true, false, false, false, 111);
+    run_packed_case(dev, {72, 16, 16}, {1, 63, 129, 9}, false, false, false, false, 112, true);
+    run_packed_case(dev, {72, 16, 16}, {16, 16}, true, false, false, false, 114);
+    run_packed_case(dev, {72, 16, 16}, {31, 31}, true, false, false, false, 115);
+    run_packed_case(dev, {72, 16, 16}, {513, 513}, true, false, false, false, 113);
     run_packed_case(dev, {128, 16, 4}, {96, 96}, true, true, true, false, 107);
     run_packed_case(dev, {96, 8, 2}, {23, 41}, false, true, true, true, 108);
     run_packed_case(dev, {128, 8, 2}, {1, 63, 64, 65, 127, 129}, false, false, true, false, 110,

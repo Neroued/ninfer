@@ -69,8 +69,9 @@ void launch_noncausal_d64(const Tensor& q, const Tensor& k, const Tensor& v,
                                                             uniform_seg, lse_out, out, stream);
             return;
         default:
-            launch_packed_flash_mma<64, 64, 64, 2, 64, C>(q, k, v, desc, g, tiles, query_tiles,
-                                                          uniform_seg, lse_out, out, stream);
+            // Limit registers to keep four non-causal tiles resident per SM.
+            launch_packed_flash_mma<64, 64, 64, C ? 2 : 4, 64, C>(
+                q, k, v, desc, g, tiles, query_tiles, uniform_seg, lse_out, out, stream);
             return;
         }
     };

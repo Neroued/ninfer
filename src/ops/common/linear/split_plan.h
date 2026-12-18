@@ -67,6 +67,10 @@ validate_split_outputs(std::span<const SplitOutputSlice> outputs, std::int32_t e
             throw std::invalid_argument("linear_split: output slice " + std::to_string(i) +
                                         " row_offset/rows out of range");
         }
+        if (slice_rows % 8 || s.dst.ne[0] % 8 || s.row_offset % 8 ||
+            reinterpret_cast<std::uintptr_t>(s.dst.data) % 16) {
+            throw std::invalid_argument("linear_split: slices must be aligned to 16 bytes");
+        }
         if (forbid_input_ptr != nullptr && s.dst.data == forbid_input_ptr) {
             throw std::invalid_argument("linear_split: output aliases input tensor");
         }

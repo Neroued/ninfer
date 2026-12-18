@@ -3,7 +3,7 @@
 NInfer v2 divides performance evaluation into three orthogonal layers:
 
 1. **Layer 1 — Op & Comm Microbenchmarks** (`bench/ops/`, `bench/comm/`): Kernel roofline and collective latency.
-   - SM12x Linear Cost Model Calibration: `fit_sm12x_linear.py`, `run_sm12x_calibration.py`, `run_sm12x_heldout.py`.
+   - [Linear cost calibration](#linear-cost-calibration) uses `gen_linear_suites.py` and `calibrate_linear_v2.py`.
 2. **Layer 2 — Engine Direct Benchmark** (`apps/ninfer-bench`): In-process `EngineRuntime` micro-harness with synthetic token sweeps, `--prefix-hit-ratio`, and `--profile-measured` (`cudaProfilerStart/Stop` + NVTX) for `nsys`.
 3. **Layer 3 — Native End-to-End Serving Benchmark** (`tools/bench/serve/`): Pure Python standard-library suite targeting `ninfer-serve`'s native HTTP/SSE APIs (`GET /v1/system/info`, `GET /stats`, `POST /v1/responses/input_tokens`, and `X-NInfer-Metrics: 1`). Zero log scraping, zero third-party pip dependencies.
 
@@ -74,3 +74,25 @@ Every run writes a self-contained directory under `--out-dir` (or `--run-dir`):
 * Direct point summaries average available repeat values, including per-repeat percentiles. Preemptions are summed. `speculative_acceptance_rate_mean` weights each repeat (direct) or request (serving) with drafts equally. `overall_speculative_acceptance_rate` (direct point) and `wave_speculative_acceptance_rate` (serving wave) divide total accepted drafts by total drafted tokens.
 * Serving `*_stddev` is the sample standard deviation (denominator N − 1), available for two or more observations. A measured zero remains zero. Missing means, percentiles, standard deviations, steady rates, cadence and acceptance ratios use JSON `null`, empty CSV cells and a dash in tables. Raw counters remain numeric.
 * The schema 3 boot report uses `model.ngram_placement` and `model.prefix_cache`. Model load and warmup describe rank 0, with graph count in `warmup_graphs_captured` and milliseconds in `startup_timings_ms`. The loader timer excludes the distributed barrier and warmup. `total_boot` includes distributed coordination.
+
+## Linear cost calibration
+
+Build `ninfer_linear_cost_capi` in a CPU or GPU build tree. The shared object lives at the build root. Python fitting requires NumPy and SciPy. The generator and the ABI check only require the Python standard library.
+
+```bash
+python3 tools/bench/gen_linear_suites.py --arch sm12x --self-check --output out/suites
+python3 tools/bench/check_linear_cost_abi.py build-cpu-rel
+```
+
+The generator expands production tokens before excluding production keys. Use `--production PATH...` to supply the complete production CSV set for a different target. The output directory contains Train, Val and Held-Out manifests. Only use Train and Val during calibration. Each manifest row specifies the SKU, operation, shape, activation policy and whether to pass `--prequantized`.
+
+Capture the target's `ninfer_bench_linear --probe-hw` JSON and use `--sweep-pool --dump-candidates PATH` with cold operands, GraphBody and one invocation per sample. Pass one dtype per fit. Repeat `--samples SKU=PATH` for additional CSVs. For `ivcore30`, supply both `oam` and `pcie` profiles and their respective samples. Spark is calibrated separately from desktop GPUs.
+
+```bash
+python3 tools/bench/calibrate_linear_v2.py --lib build-cpu-rel/libninfer_linear_cost.so \
+  --manifest out/suites --profile 5090=out/probe.json \
+  --samples 5090=out/train.csv --samples 5090=out/val.csv \
+  --emit-header out/coefficients --report out/report.json
+```
+
+The optional CSV columns `retained` (0 or 1) and `baseline_us` specify the final subset and external comparison for each point. Without a pruning decision the full pool is retained. Missing external measurements leave baseline ratios null. The report gives measured costs of the full-pool winner, retained winner and predicted choice, plus the largest timing errors and routing losses. Choose noise bounds from repeated measurements with `--noise-us` and `--noise-fraction`.

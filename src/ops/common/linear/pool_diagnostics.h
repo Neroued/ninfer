@@ -28,6 +28,11 @@ struct PoolCandidateInfo {
     common::RasterPlan raster{};
     std::size_t workspace_bytes = 0;
     bool selected_by_heuristic  = false;
+    KernelMeta meta{};
+    std::int32_t split_row_granularity = 0, dynamic_smem_bytes = 0, real_occ = 0;
+    ScaleLayout scale_layout = ScaleLayout::None;
+    EpilogueMask epilogue_mask = EpilogueMask::None;
+    bool uses_group_w_ratios = false;
 };
 
 struct PoolDescriptorInfo {
@@ -45,6 +50,10 @@ struct PoolDescriptorInfo {
     bool single_k_step         = false;
     bool supports_swiglu       = false;
     bool supports_swiglu_pkt   = false;
+    std::int32_t split_row_granularity = 0, dynamic_smem_bytes = 0, real_occ = 0;
+    ScaleLayout scale_layout = ScaleLayout::None;
+    EpilogueMask epilogue_mask = EpilogueMask::None;
+    bool uses_group_w_ratios = false;
 };
 
 // Target-implemented hooks for bench/ops/linear --sweep-pool and tests/ops/linear/test_linear_pool.
@@ -54,7 +63,8 @@ std::vector<PoolCandidateInfo>
 inspect_linear_pool(QType qtype, QuantLayout layout, std::int32_t n, std::int32_t k,
                     std::int32_t tokens, ActivationPolicy policy, bool has_bias = false,
                     bool has_residual = false, bool prequantized = false,
-                    ProjectionKind kind = ProjectionKind::Linear);
+                    ProjectionKind kind = ProjectionKind::Linear, bool has_bf16_input = true,
+                    std::int32_t split_bm_gcd = 0, ScaleLayout packet_layout = ScaleLayout::None);
 
 void launch_linear_pool_candidate(std::uint32_t kernel_id, const common::SplitKPlan& split_k,
                                   const common::RasterPlan& raster, const Tensor& x,

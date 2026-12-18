@@ -17,7 +17,8 @@ class WorkspaceArena;
 namespace ninfer::ops {
 
 // Describes one contiguous row range [row_offset, row_offset + rows) inside destination tensor dst.
-// When row_offset == 0 && rows == dst.ne[0], writes the full destination tensor.
+// With zero offset, rows == 0 denotes the entire destination. BF16 row counts, leading
+// dimensions and offsets must be multiples of eight. Destination addresses must be 16B aligned.
 struct SplitOutputSlice {
     Tensor dst;
     std::int32_t row_offset = 0;

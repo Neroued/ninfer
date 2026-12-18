@@ -718,6 +718,7 @@ TEST_CASE("Split projections preserve parent bias indices and independent segmen
         {QType::MXFP8, 1024, 129, {64, 128, 320}, 2, a8},
         {QType::BF16, 4096, 192, {63, 65, 128}, 1, a16},
         {QType::BF16, 128, 7, {96, 64, 96}, 2, a16},
+        {QType::BF16, 128, 7, {96, 64, 96}, 8, a16},
         {QType::BF16, 4096, 1, {512, 128, 128}, 0, a16},
         {QType::BF16, 4096, 8, {512, 128, 128, 1536}, 0, a16},
         {QType::BF16, 4096, 64, {512, 128, 128, 1536, 32}, 0, a16},
@@ -739,8 +740,14 @@ TEST_CASE("Split projections preserve parent bias indices and independent segmen
         db.copy_from_host(hb.data(), db.size());
         Tensor x(dx.span(), DType::BF16, {c.k, c.tokens});
         Tensor bias(db.span(), DType::BF16, {n});
-        const auto bytes = linear_split_workspace_capacity_bytes(
-            c.qtype, wb.weight.layout, c.rows, c.k, c.policy, c.tokens, c.tokens, true);
+        const auto capacity = [&] {
+            return linear_split_workspace_capacity_bytes(
+                c.qtype, wb.weight.layout, c.rows, c.k, c.policy, c.tokens, c.tokens, true);
+        };
+        const bool invalid_width = std::any_of(c.rows.begin(), c.rows.end(),
+                                               [](int r) { return r % 8 != 0; });
+        if (invalid_width) { CHECK_THROWS_AS(capacity(), std::invalid_argument); }
+        const auto bytes = invalid_width ? 0 : capacity();
         CanaryDeviceBuffer scratch(dev.device_id(), std::max<std::size_t>(bytes, 256));
         WorkspaceArena ws(scratch.span());
         std::vector<SplitOutputSlice> slices(c.rows.size());
@@ -751,6 +758,11 @@ TEST_CASE("Split projections preserve parent bias indices and independent segmen
             buffers.back().fill(0x55);
             slices[j] = {Tensor(buffers.back().span(), DType::BF16, {ld, c.tokens}),
                          c.padding, c.rows[j]};
+        }
+        if (invalid_width || c.padding % 8) {
+            CHECK_THROWS_AS(linear_split(x, wb.weight, slices, c.policy, ws, exec, &bias),
+                            std::invalid_argument);
+            continue;
         }
         linear_split(x, wb.weight, slices, c.policy, ws, exec, &bias);
         dev.synchronize();

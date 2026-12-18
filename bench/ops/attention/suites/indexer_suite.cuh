@@ -5,6 +5,8 @@
 
 #include <cuda_fp8.h>
 
+#include <optional>
+
 namespace ninfer::ops::bench_attn {
 namespace indexer_bench {
 
@@ -57,27 +59,13 @@ static __global__ void fill_keys(unsigned char* arena, int stride, bool fp8) {
     if (!i) page[2048 + g % 16] = e + 127;
 }
 
-// Match the activity prelude outside the timed graph. Register-only
-// arithmetic avoids touching either the inputs or the L2 flush allocation.
-static __global__ void condition_clocks() {
-    unsigned long long start, now;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(start));
-    float x = threadIdx.x + 1.f;
-    do {
-#pragma unroll
-        for (int i = 0; i < 16; ++i) x = __fmaf_rn(x, 1.000001f, .000001f);
-        asm volatile("" : "+f"(x));
-        asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
-    } while (now - start < 200000);
-}
-
 struct Case {
     int batch, tokens, capacity;
     const char* layout = "dense";
 };
 
 inline void run(DeviceContext& dev, bench::HardwareRoofline hw, const BenchConfig& cfg,
-                std::uint64_t* flush, std::size_t flush_bytes, std::vector<BenchRecord>& records,
+                const bench::L2FlushContext& flush, std::vector<BenchRecord>& records,
                 Case c, bool fp8) {
     const std::string mode = c.layout, fmt = fp8 ? "fp8" : "bf16";
     const bool ragged = mode == "ragged", replay = mode == "replay";
@@ -167,20 +155,9 @@ inline void run(DeviceContext& dev, bench::HardwareRoofline hw, const BenchConfi
     };
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const bool graph = resolve_graph(cfg, true);
-    cudaEvent_t start{}, stop{};
-    cudaGraphExec_t instance{};
-    CUDA_CHECK(cudaEventCreate(&start));
-    CUDA_CHECK(cudaEventCreate(&stop));
-    if (graph) {
-        cudaGraph_t capture{};
-        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-        CUDA_CHECK(cudaEventRecordWithFlags(start, stream, cudaEventRecordExternal));
-        invoke();
-        CUDA_CHECK(cudaEventRecordWithFlags(stop, stream, cudaEventRecordExternal));
-        CUDA_CHECK(cudaStreamEndCapture(stream, &capture));
-        CUDA_CHECK(cudaGraphInstantiate(&instance, capture, nullptr, nullptr, 0));
-        CUDA_CHECK(cudaGraphDestroy(capture));
-    }
+    bench::MeasureConfig mcfg = make_attn_measure_cfg(cfg, graph, /*calls=*/1, /*condition_us=*/200);
+    mcfg.timing = graph ? bench::TimingMode::GraphBody : bench::TimingMode::Eager;
+    std::optional<bench::CapturedGraphRunner> runner;
     const auto lengths = replay ? std::vector<int>{512, 2048, 16384, 131072, 262144, 1048576}
                                 : std::vector<int>{c.capacity};
     for (int length : lengths) {
@@ -205,34 +182,12 @@ inline void run(DeviceContext& dev, bench::HardwareRoofline hw, const BenchConfi
         }
         upload(pos, p);
         upload(valid, live);
-        condition_clocks<<<2 * sms, 256, 0, stream>>>();
-        invoke();
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        std::vector<double> samples;
-        for (int j = -cfg.warmup; j < cfg.repeat; ++j) {
-            condition_clocks<<<2 * sms, 256, 0, stream>>>();
-            if (cfg.cold_cache) {
-                auto* dst = reinterpret_cast<uint4*>(flush);
-                bench::l2_flush_read_kernel<<<1024, 256, 0, stream>>>(
-                    dst + 1024, flush_bytes / sizeof(uint4) - 1024, dst);
-            }
-            if (graph) {
-                CUDA_CHECK(cudaGraphLaunch(instance, stream));
-            } else {
-                CUDA_CHECK(cudaEventRecord(start, stream));
-                invoke();
-                CUDA_CHECK(cudaEventRecord(stop, stream));
-            }
-            CUDA_CHECK(cudaEventSynchronize(stop));
-            float ms = 0;
-            CUDA_CHECK(cudaEventElapsedTime(&ms, start, stop));
-            if (j >= 0) samples.push_back(ms * 1e3);
+        if (graph && !runner.has_value()) {
+            runner = bench::CapturedGraphRunner::capture(dev, mcfg, invoke);
         }
-        std::sort(samples.begin(), samples.end());
-        bench::TimingStats ts{};
-        ts.min_us        = samples.front();
-        ts.median_us     = samples[samples.size() / 2];
-        ts.p95_us        = samples[samples.size() * 95 / 100];
+        const auto ts = graph ? runner->run_samples(flush)
+                              : bench::measure_op(dev, mcfg, flush, invoke);
         hw.dram_spec_gbs = hw.sustained_read_gbs;
         auto r = evaluate_roofline(hw, "indexer", series, series + " L=" + std::to_string(length),
                                    fmt, length, b, t, length, graph, cfg.cold_cache, ts, flops, io,
@@ -241,18 +196,15 @@ inline void run(DeviceContext& dev, bench::HardwareRoofline hw, const BenchConfi
         print_record(r);
         records.push_back(r);
     }
-    if (instance) CUDA_CHECK(cudaGraphExecDestroy(instance));
-    CUDA_CHECK(cudaEventDestroy(start));
-    CUDA_CHECK(cudaEventDestroy(stop));
 }
 
 } // namespace indexer_bench
 
 inline void run_indexer_suite(DeviceContext& dev, const bench::HardwareRoofline& hw,
-                              const BenchConfig& cfg, std::uint64_t* flush, std::size_t bytes,
+                              const BenchConfig& cfg, const bench::L2FlushContext& flush,
                               std::vector<BenchRecord>& records,
                               std::vector<indexer_bench::Case> cases) {
-    if (cfg.repeat < 1 || cfg.warmup < 0)
+    if (cfg.repeat < 1 || cfg.warmup < 1)
         throw std::invalid_argument("invalid indexer timing counts");
     const bool full = cfg.profile == "full";
     if (cases.empty()) {
@@ -272,7 +224,7 @@ inline void run_indexer_suite(DeviceContext& dev, const bench::HardwareRoofline&
         throw std::invalid_argument("indexer format must be bf16 or fp8");
     for (bool fp8 : {false, true}) {
         if (cfg.format != "all" && cfg.format != (fp8 ? "fp8" : "bf16")) continue;
-        for (auto c : cases) indexer_bench::run(dev, hw, cfg, flush, bytes, records, c, fp8);
+        for (auto c : cases) indexer_bench::run(dev, hw, cfg, flush, records, c, fp8);
     }
 }
 } // namespace ninfer::ops::bench_attn

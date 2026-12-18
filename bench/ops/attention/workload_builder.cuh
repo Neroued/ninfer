@@ -21,27 +21,42 @@
 namespace ninfer::ops::bench_attn {
 
 struct BenchConfig {
-    std::string suite   = "all";
-    std::string format  = "all";
-    std::string profile = "quick"; // quick | full
-    std::string graph   = "auto";  // auto | 1 | 0
-    std::string json    = "";
-    bool cold_cache     = true;
-    bool body_timing    = false;
-    int warmup          = 5;
-    int repeat          = 20;
+    std::string suite     = "all";
+    std::string format    = "all";
+    std::string profile   = "quick"; // quick | full
+    std::string graph     = "auto";  // auto | 1 | 0
+    std::string json      = "";
+    bool cold_cache       = true;
+    bool body_timing      = false;
+    int warmup            = 5;
+    int repeat            = 20;
+    std::size_t flush_mib = 0;
 };
+
+[[nodiscard]] inline bench::MeasureConfig make_attn_measure_cfg(const BenchConfig& cfg,
+                                                                bool use_graph, int calls = 1,
+                                                                std::uint32_t condition_us = 0) {
+    const bench::TimingMode timing =
+        !use_graph ? bench::TimingMode::Eager
+                   : (cfg.body_timing ? bench::TimingMode::GraphBody
+                                      : bench::TimingMode::GraphLaunch);
+    return bench::MeasureConfig{
+        .cache            = cfg.cold_cache ? bench::CacheProtocol::ColdPerCall
+                                           : bench::CacheProtocol::WarmUpperBound,
+        .timing           = timing,
+        .warmup           = cfg.warmup,
+        .repeat           = cfg.repeat,
+        .calls_per_sample = calls,
+        .condition_us     = condition_us,
+    };
+}
 
 template <class LaunchFn>
 [[nodiscard]] inline bench::TimingStats
 time_attn_op(const DeviceContext& dev, const BenchConfig& cfg, bool use_graph,
-             std::size_t flush_bytes, std::uint64_t* flush_buf, LaunchFn&& fn) {
-    if (cfg.body_timing && use_graph) {
-        return bench::measure_op_body(dev, true, cfg.cold_cache, cfg.warmup, cfg.repeat,
-                                      flush_bytes, flush_buf, std::forward<LaunchFn>(fn));
-    }
-    return bench::measure_op(dev, use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat, flush_bytes,
-                             flush_buf, std::forward<LaunchFn>(fn));
+             const bench::L2FlushContext& flush, LaunchFn&& fn) {
+    return bench::measure_op(dev, make_attn_measure_cfg(cfg, use_graph), flush,
+                             std::forward<LaunchFn>(fn));
 }
 
 [[nodiscard]] inline bool want_suite(const BenchConfig& cfg, const char* name) {

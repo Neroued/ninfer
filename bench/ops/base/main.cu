@@ -33,25 +33,28 @@ using namespace ninfer::ops::test_util;
 namespace {
 
 void print_row(const char* family, const char* name, const char* shape, double bytes_moved,
-               const TimingStats& s, const HardwareRoofline& rf) {
-    const double gbs = (s.median_us > 0.0) ? (bytes_moved / (s.median_us * 1e3)) : 0.0;
+               const TimingStats& s, const HardwareRoofline& rf, CacheProtocol cache,
+               AuditSummary& audit) {
+    const auto chk = evaluate_roofline_check(rf, s, WorkloadModel::total_io(bytes_moved), cache);
+    audit.record(chk);
+    const char* flag = chk.flag_over_live_bw ? " [CHECK:OVER_LIVE_BW]" : "";
     if (rf.sustained_read_gbs > 0.0) {
-        const double pct = 100.0 * gbs / rf.sustained_read_gbs;
-        std::printf("%-14s %-34s %-22s %8.2f us  %8.2f us  %8.2f us  %7.1f GB/s (%5.1f%%)\n",
-                    family, name, shape, s.median_us, s.min_us, s.p95_us, gbs, pct);
+        const double pct = 100.0 * chk.eff_bw_gbs / rf.sustained_read_gbs;
+        std::printf("%-14s %-34s %-22s %8.2f us  %8.2f us  %8.2f us  %7.1f GB/s (%5.1f%%)%s\n",
+                    family, name, shape, s.median_us, s.min_us, s.p95_us, chk.eff_bw_gbs, pct,
+                    flag);
     } else {
-        std::printf("%-14s %-34s %-22s %8.2f us  %8.2f us  %8.2f us  %7.1f GB/s (  N/A)\n",
-                    family, name, shape, s.median_us, s.min_us, s.p95_us, gbs);
+        std::printf("%-14s %-34s %-22s %8.2f us  %8.2f us  %8.2f us  %7.1f GB/s (  N/A)%s\n",
+                    family, name, shape, s.median_us, s.min_us, s.p95_us, chk.eff_bw_gbs, flag);
     }
 }
 
 std::size_t align_up(std::size_t v, std::size_t a) { return (v + a - 1) & ~(a - 1); }
 
 // The candidate grid is deterministic so graph replay walks the same token rows.
-void bench_selector(const DeviceContext& dev, bool dense, bool cold, bool body_timing,
-                    int rows, int domain, int graph_batch,
-                    bool match_v1_bf16_opt, int warmup, int repeat, std::uint64_t* flush,
-                    std::size_t flush_bytes, const HardwareRoofline& rf) {
+void bench_selector(const DeviceContext& dev, bool dense, const MeasureConfig& cfg,
+                    int rows, int domain, bool match_v1_bf16_opt,
+                    const L2FlushContext& flush, const HardwareRoofline& rf, AuditSummary& audit) {
     constexpr int rank = 256, candidates = 16;
     constexpr int max_batch = 64, max_steps = 15;
     constexpr int columns = max_batch * max_steps;
@@ -115,20 +118,19 @@ void bench_selector(const DeviceContext& dev, bool dense, bool cold, bool body_t
                                                 drafts, q, conf, opt_live, ws, exec);
                     }
                 };
-                const auto st = body_timing
-                                    ? measure_op_body(dev, true, cold, warmup, repeat, flush_bytes,
-                                                      flush, launch_sel, graph_batch)
-                                    : measure_op(dev, true, cold, warmup, repeat, flush_bytes,
-                                                 flush, launch_sel);
+                const auto st = measure_op(dev, cfg, flush, launch_sel);
                 // Per step: 17 codebook rows, hidden, IDs/unary/q, draft and confidence.
                 // Per sequence: anchor, position, live flag, temperature and seed.
                 const double row_bytes = qt == QType::BF16 ? 2 * rank : rank + 2 * (rank / 32);
                 const double bytes = b * (24 + k * ((candidates + 1) * row_bytes +
                                                     rank * 2 + candidates * 12 + 8));
-                const double bw = bytes / (st.median_us * 1e3);
+                const auto chk = evaluate_roofline_check(
+                    rf, st, WorkloadModel::total_io(bytes, 0.0, 0.0, /*intra_call_reuse=*/true),
+                    cfg.cache);
+                audit.record(chk);
                 std::printf("%s,%d,%d,%.3f,%.3f,%.3f,%.2f,%.2f\n",
                             qt == QType::BF16 ? "BF16" : "Q8", k, b, st.median_us, st.min_us,
-                            st.p95_us, bw, 100.0 * bw / rf.sustained_read_gbs);
+                            st.p95_us, chk.eff_bw_gbs, 100.0 * chk.eff_bw_gbs / rf.sustained_read_gbs);
             }
         }
     }
@@ -142,9 +144,10 @@ int main(int argc, char** argv) {
     bool residual_inplace = false;
     bool match_v1_bf16    = true;
     bool selector = false, dense = false, glm5next = false, dgc = false;
-    int graph_batch = 1;
-    int warmup      = 5;
-    int repeat      = 25;
+    int graph_batch       = 1;
+    int warmup            = 5;
+    int repeat            = 25;
+    std::size_t flush_mib = 0;
     for (int i = 1; i < argc; ++i) {
         const std::string a(argv[i]);
         if (a == "--selector") selector = true;
@@ -152,6 +155,7 @@ int main(int argc, char** argv) {
         else if (a == "--glm5next") glm5next = true;
         else if (a == "--dgc") dgc = true;
         else if (a == "--graph-batch" && i + 1 < argc) graph_batch = std::stoi(argv[++i]);
+        else if (a == "--flush-mib" && i + 1 < argc) flush_mib = std::stoull(argv[++i]);
         else if (a == "--warm") cold_cache = false;
         else if (a == "--cold") cold_cache = true;
         else if (a == "--body-timing") body_timing = true;
@@ -161,48 +165,53 @@ int main(int argc, char** argv) {
         else if (a == "--warmup" && i + 1 < argc) warmup = std::atoi(argv[++i]);
     }
 
-    if (graph_batch < 1 || (!body_timing && graph_batch > 1)) {
-        throw std::invalid_argument("positive --graph-batch requires --body-timing for batched runs");
-    }
+    const MeasureConfig mcfg{
+        .cache            = cold_cache ? CacheProtocol::ColdPerCall : CacheProtocol::WarmUpperBound,
+        .timing           = body_timing ? TimingMode::GraphBody : TimingMode::GraphLaunch,
+        .warmup           = warmup,
+        .repeat           = repeat,
+        .calls_per_sample = graph_batch,
+    };
+    validate_unindexed_measure_config(mcfg);
+
     DeviceContext dev(0);
     auto exec             = dev.compute_view();
     const int dev0        = dev.device_id();
-    const auto rf         = detect_roofline(dev);
-    const std::size_t fb  = std::size_t{256} << 20;
-    DeviceBuffer flush_b(dev0, fb);
-    auto* flush_ptr = reinterpret_cast<std::uint64_t*>(flush_b.data());
-    wake_gpu_clocks(dev, flush_ptr, fb);
+    L2FlushContext flush(dev, flush_mib << 20);
+    flush.wake_clocks(dev);
+    const auto rf         = detect_roofline(dev, &flush);
+    AuditSummary audit{};
 
     if (dgc) {
 #ifdef NINFER_BENCH_DGC
-        bench_dgc(dev, cold_cache, body_timing, graph_batch, warmup, repeat, fb, flush_ptr);
+        bench_dgc(dev, mcfg, flush, rf, audit);
+        print_audit_footer(flush, mcfg, rf, audit);
         return 0;
 #else
         throw std::invalid_argument("--dgc requires CMAKE_PROJECT_INCLUDE=bench/ops/base/dgc.cmake");
 #endif
     }
     if (selector) {
-        bench_selector(dev, dense, cold_cache, body_timing, glm5next ? 154880 : 248320,
-                       glm5next ? 154880 : 248077, graph_batch, match_v1_bf16, warmup, repeat,
-                       flush_ptr, fb, rf);
+        bench_selector(dev, dense, mcfg, glm5next ? 154880 : 248320,
+                       glm5next ? 154880 : 248077, match_v1_bf16, flush, rf, audit);
+        print_audit_footer(flush, mcfg, rf, audit);
         return 0;
     }
 
-    std::printf("ninfer_bench_base | GPU=%s (%s, SM=%d.%d, MPs=%d, roof=%.1f GB/s) | %s Graph%s\n",
+    std::printf("ninfer_bench_base | GPU=%s (%s, SM=%d.%d, MPs=%d, live=%.1f GB/s, profile=%.1f GB/s) | %s%s%s %s\n",
                 dev.properties().name.c_str(), rf.name, dev.properties().compute_capability_major,
                 dev.properties().compute_capability_minor, dev.multiprocessor_count(),
-                rf.sustained_read_gbs, cold_cache ? "Cold-L2" : "Warm-L2",
-                body_timing ? " Body" : "");
+                rf.live_read_gbs, rf.sustained_read_gbs, protocol_name(mcfg.cache),
+                mcfg.cache == CacheProtocol::WarmUpperBound ? " " : "", warm_marker(mcfg.cache),
+                timing_name(mcfg.timing));
     std::printf("%-14s %-34s %-22s %11s %11s %11s %19s\n", "Family", "Op", "Shape", "Median",
                 "Min", "P95", "EffBW (%Sustained)");
     std::printf("----------------------------------------------------------------------------------------------------------------\n");
 
     auto run_case = [&](const char* fam, const char* name, const char* shape, double bytes,
                         auto&& fn) {
-        const auto s = body_timing
-                           ? measure_op_body(dev, true, cold_cache, warmup, repeat, fb, flush_ptr, fn, graph_batch)
-                           : measure_op(dev, true, cold_cache, warmup, repeat, fb, flush_ptr, fn);
-        print_row(fam, name, shape, bytes, s, rf);
+        const auto s = measure_op(dev, mcfg, flush, fn);
+        print_row(fam, name, shape, bytes, s, rf, mcfg.cache, audit);
     };
 
     if (glm5next) {
@@ -637,7 +646,7 @@ int main(int argc, char** argv) {
             auto wv = test_util::make_test_weight(dev, mc.qt, kv_rows, hidden, 720ULL, 0.1F, false);
             KvMaterializeLayer layer{wk.weight, wv.weight, t_nw, state, kf, vf, 0, cap, cap};
             KvMaterializeLayer layers[1] = {layer};
-            wake_gpu_clocks(dev, flush_ptr, fb);
+            flush.wake_clocks(dev);
             for (int T : {1, 16, 64, 256, 512, 1024, 2048, 4096}) {
                 const std::int32_t h_cu[2] = {0, T};
                 CUDA_CHECK(cudaMemcpy(d_cu.data(), h_cu, 8, cudaMemcpyHostToDevice));
@@ -725,7 +734,7 @@ int main(int argc, char** argv) {
                 layers[l] = {wks.back().weight, wvs.back().weight, t_nw, state, kf, vf,
                              static_cast<std::uint32_t>(l), cap, cap};
             }
-            wake_gpu_clocks(dev, flush_ptr, fb);
+            flush.wake_clocks(dev);
             const auto widths = glm5next
                 ? std::vector<int>{1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256,
                                    384, 512, 768, 1024, 1536, 2048, 3072, 4096}
@@ -752,5 +761,6 @@ int main(int argc, char** argv) {
         }
     }
 
+    print_audit_footer(flush, mcfg, rf, audit);
     return 0;
 }

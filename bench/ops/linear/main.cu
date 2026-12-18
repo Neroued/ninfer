@@ -36,12 +36,9 @@ using namespace ninfer::ops::bench;
 namespace {
 
 #if defined(NINFER_BENCH_HAS_CUBLASLT) && NINFER_BENCH_HAS_CUBLASLT
-double measure_cublaslt_bf16(const DeviceContext& dev, const Tensor& x,
-                             const std::vector<const Weight*>& w_ring,
-                             Tensor& out, bool use_graph, bool cold_cache, bool body_timing,
-                             int graph_batch, int warmup, int repeat,
-                             std::size_t flush_bytes, std::uint64_t* flush_buf) {
-    const Weight& w = *w_ring.front();
+double measure_cublaslt_bf16(const DeviceContext& dev, const Tensor& x, const Weight& w,
+                             Tensor& out, const MeasureConfig& mcfg,
+                             const L2FlushContext& flush) {
     cublasLtHandle_t handle = nullptr;
     cublasLtCreate(&handle);
 
@@ -74,17 +71,11 @@ double measure_cublaslt_bf16(const DeviceContext& dev, const Tensor& x,
     if (st == CUBLAS_STATUS_SUCCESS && returned > 0) {
         const float alpha = 1.0F, beta = 0.0F;
         const auto stream = ninfer::cuda_stream_of(dev.compute_view());
-        auto launch_idx = [&](int b) {
-            const Weight& wb_i = *w_ring[static_cast<std::size_t>(b) % w_ring.size()];
-            cublasLtMatmul(handle, desc, &alpha, wb_i.qdata, a_desc, x.data,
+        auto stats = measure_op(dev, mcfg, flush, [&]() {
+            cublasLtMatmul(handle, desc, &alpha, w.qdata, a_desc, x.data,
                            b_desc, &beta, out.data, c_desc, out.data,
                            c_desc, &res.algo, ws.data(), ws_size, stream);
-        };
-        auto stats = body_timing
-                         ? measure_op_body_indexed(dev, use_graph, cold_cache, warmup, repeat,
-                                                   flush_bytes, flush_buf, graph_batch, launch_idx)
-                         : measure_op(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
-                                      flush_buf, [&]() { launch_idx(0); });
+        });
         med_us = stats.median_us;
     }
 
@@ -97,9 +88,8 @@ double measure_cublaslt_bf16(const DeviceContext& dev, const Tensor& x,
     return med_us;
 }
 #else
-double measure_cublaslt_bf16(const DeviceContext&, const Tensor&,
-                             const std::vector<const Weight*>&, Tensor&, bool, bool, bool, int,
-                             int, int, std::size_t, std::uint64_t*) {
+double measure_cublaslt_bf16(const DeviceContext&, const Tensor&, const Weight&, Tensor&,
+                             const MeasureConfig&, const L2FlushContext&) {
     throw std::runtime_error("ninfer_bench_linear was built without cuBLASLt support");
 }
 #endif
@@ -190,9 +180,9 @@ int main(int argc, char** argv) {
     bool run_cublaslt = false;
     bool has_bias     = false;
     bool has_residual = false;
-    int warmup        = 3;
-    int repeat        = 15;
-    std::size_t flush_mib = 256;
+    int warmup            = 3;
+    int repeat            = 15;
+    std::size_t flush_mib = 0; // 0 = auto max(3 * device_l2_bytes, 256 MiB)
     std::string csv_out;
     std::string cand_csv_out;
     std::string desc_csv_out;
@@ -270,14 +260,26 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (probe_gap) {
+        L2FlushContext flush(dev, flush_mib << 20);
         const auto& chip = common::target_chip_profile(dev.device_id());
-        const double gap = measure_graph_kernel_gap_us(dev, 256);
+        const double gap = measure_graph_kernel_gap_us(dev, flush, 256);
         std::printf("# GPU=%s SM=%d.%d SMs=%d ref=%s l2_MiB=%zu graph_kernel_gap_us=%.4f\n",
                     dev.properties().name.c_str(), dev.properties().compute_capability_major,
                     dev.properties().compute_capability_minor, dev.multiprocessor_count(),
                     chip.name, chip.l2_bytes >> 20, gap);
         return 0;
     }
+    const TimingMode timing_mode =
+        !use_graph ? TimingMode::Eager
+                   : (body_timing ? TimingMode::GraphBody : TimingMode::GraphLaunch);
+    const MeasureConfig mcfg{
+        .cache            = cold_cache ? CacheProtocol::ColdPerCall : CacheProtocol::WarmUpperBound,
+        .timing           = timing_mode,
+        .warmup           = warmup,
+        .repeat           = repeat,
+        .calls_per_sample = graph_batch,
+    };
+    validate_unindexed_measure_config(mcfg);
     std::int32_t max_t = *std::max_element(tokens.begin(), tokens.end());
     std::int32_t min_t = *std::min_element(tokens.begin(), tokens.end());
 
@@ -316,48 +318,6 @@ int main(int argc, char** argv) {
     };
     prepare_weight(wb);
 
-    const auto& chip_prof = common::target_chip_profile(dev.device_id());
-    std::vector<TestWeightBundle> extra_weights;
-    std::vector<const Weight*> w_ring;
-    w_ring.push_back(&wb.weight);
-    if (cold_cache && body_timing && graph_batch > 1 && wb.dev_buf.size() > 0) {
-        const std::size_t wb_bytes = wb.dev_buf.size();
-        const std::size_t target_ring_bytes =
-            static_cast<std::size_t>(static_cast<double>(chip_prof.l2_bytes) * 2.2);
-        const std::size_t max_ring_bytes = 512ULL << 20;
-        if (wb_bytes < target_ring_bytes && wb_bytes * 2ULL <= max_ring_bytes) {
-            const std::size_t need = (target_ring_bytes + wb_bytes - 1) / wb_bytes;
-            const std::size_t cap  = max_ring_bytes / wb_bytes;
-            const std::size_t ring_len =
-                std::min<std::size_t>({static_cast<std::size_t>(graph_batch), need, cap});
-            extra_weights.reserve(ring_len > 1 ? ring_len - 1 : 0);
-            for (std::size_t ri = 1; ri < ring_len; ++ri) {
-                TestWeightBundle clone{};
-                clone.dev_buf = DeviceBuffer(dev.device_id(), wb_bytes);
-                CUDA_CHECK(cudaMemcpy(clone.dev_buf.data(), wb.dev_buf.data(), wb_bytes,
-                                      cudaMemcpyDeviceToDevice));
-                clone.weight = wb.weight;
-                const auto base_old = reinterpret_cast<std::uintptr_t>(wb.dev_buf.data());
-                const auto base_new = reinterpret_cast<std::uintptr_t>(clone.dev_buf.data());
-                auto rebase = [&](const void* ptr) -> const void* {
-                    if (!ptr) { return nullptr; }
-                    const auto addr = reinterpret_cast<std::uintptr_t>(ptr);
-                    if (addr >= base_old && addr < base_old + wb_bytes) {
-                        return reinterpret_cast<const void*>(base_new + (addr - base_old));
-                    }
-                    return ptr;
-                };
-                clone.weight.payload = rebase(wb.weight.payload);
-                clone.weight.qdata   = rebase(wb.weight.qdata);
-                clone.weight.qhigh   = rebase(wb.weight.qhigh);
-                clone.weight.scales  = rebase(wb.weight.scales);
-                clone.model_weight_bytes = wb.model_weight_bytes;
-                extra_weights.push_back(std::move(clone));
-            }
-            for (const auto& ew : extra_weights) { w_ring.push_back(&ew.weight); }
-        }
-    }
-
     DeviceBuffer d_x(dev.device_id(), static_cast<std::size_t>(k) * max_t * 2ULL);
     DeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(n) * max_t * 2ULL);
     DeviceBuffer d_bias(dev.device_id(), static_cast<std::size_t>(n) * 2ULL);
@@ -367,11 +327,8 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMemset(d_out.data(), 0, d_out.size()));
     CUDA_CHECK(cudaMemset(d_bias.data(), 0, d_bias.size()));
 
-    const std::size_t flush_bytes = cold_cache ? (flush_mib << 20) : 0;
-    DeviceBuffer d_flush(dev.device_id(), std::max<std::size_t>(flush_bytes, 4096));
-    if (cold_cache) { CUDA_CHECK(cudaMemset(d_flush.data(), 0x5a, d_flush.size())); }
+    L2FlushContext flush(dev, flush_mib << 20);
     CUDA_CHECK(cudaDeviceSynchronize());
-    auto* flush_ptr = cold_cache ? reinterpret_cast<std::uint64_t*>(d_flush.data()) : nullptr;
 
     std::size_t ws_cap = linear_workspace_capacity_bytes(
         qtype, wb.weight.layout, n, k, policy, min_t, max_t, has_bias, has_residual);
@@ -384,10 +341,11 @@ int main(int argc, char** argv) {
     DeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_cap, 4096));
     WorkspaceArena ws(d_ws.span());
 
-    wake_gpu_clocks(dev, flush_ptr, flush_bytes);
+    flush.wake_clocks(dev);
 
     std::ofstream csv;
-    const HardwareRoofline hw_rf = detect_roofline(dev);
+    const HardwareRoofline hw_rf = detect_roofline(dev, &flush);
+    AuditSummary audit{};
     const double tc_peak         = roofline_tc_tflops(hw_rf, qtype, policy);
     const bool has_roofline      = hw_rf.sustained_read_gbs > 0.0 && tc_peak > 0.0;
     auto roofline_text = [&](double value, const char* format) -> std::string {
@@ -409,13 +367,14 @@ int main(int argc, char** argv) {
         cand_csv << "qtype,N,K,T,kernel_id,name,archetype,act_path,bm,bn,bk,occ,warps,sk_mode,sk_splits,raster,est_us,actual_us,selected\n";
     }
 
-    std::printf("# GPU=%s SM=%d.%d SMs=%d ref=%s read_GBs=%s tc_TF=%s qtype=%s N=%d K=%d graph=%d cache=%s body=%d batch=%d ring=%zu preq=%d\n",
+    std::printf("# GPU=%s SM=%d.%d SMs=%d ref=%s live_read=%.2f read_GBs=%s tc_TF=%s qtype=%s N=%d K=%d protocol=%s%s%s timing=%s calls=%d flush_MiB=%zu(%.1fx L2) preq=%d\n",
                 dev.properties().name.c_str(), dev.properties().compute_capability_major,
                 dev.properties().compute_capability_minor, dev.multiprocessor_count(),
-                hw_rf.name, roofline_text(hw_rf.sustained_read_gbs, "%.2f").c_str(),
+                hw_rf.name, hw_rf.live_read_gbs, roofline_text(hw_rf.sustained_read_gbs, "%.2f").c_str(),
                 roofline_text(tc_peak, "%.2f").c_str(), qtype_name(qtype), n, k,
-                use_graph ? 1 : 0, cold_cache ? "cold" : "warm", body_timing ? 1 : 0,
-                graph_batch, w_ring.size(), prequantized ? 1 : 0);
+                protocol_name(mcfg.cache), mcfg.cache == CacheProtocol::WarmUpperBound ? " " : "",
+                warm_marker(mcfg.cache), timing_name(mcfg.timing), mcfg.calls_per_sample,
+                flush.bytes() >> 20, flush.l2_multiplier(), prequantized ? 1 : 0);
     if (run_cublaslt && qtype == QType::BF16) {
         std::printf("%-5s %9s %9s %9s %8s %7s %8s %6s %-4s %6s %7s %9s %7s  %s\n",
                     "T", "med_us", "min_us", "p95_us", "eff_GBs", "TFLOPs", "rf_us", "RF%", "reg",
@@ -463,48 +422,28 @@ int main(int argc, char** argv) {
                     DType::BF16, {n, t}));
             }
             LinearEpilogue ep{};
-            auto raw_st = measure_op(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
-                                     flush_ptr, [&]() {
-                                         for (int fi = 0; fi < packet_fanout; ++fi) {
-                                             pws.reset();
-                                             linear(x_t, weights[fi].weight, out_ts[fi], policy,
-                                                    pws, exec, ep);
-                                         }
-                                     });
-            auto pkt_st = measure_op(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
-                                     flush_ptr, [&]() {
-                                         ActivationPacket pkt{};
-                                         pkt.opaque_storage = d_pkt.span();
-                                         pws.reset();
-                                         prepare_activation_packet(x_t, pkt_plan, pkt, pws, exec);
-                                         for (int fi = 0; fi < packet_fanout; ++fi) {
-                                             pws.reset();
-                                             linear(pkt, weights[fi].weight, out_ts[fi], policy,
-                                                    pws, exec, ep);
-                                         }
-                                     });
+            auto raw_st = measure_op(dev, mcfg, flush, [&]() {
+                for (int fi = 0; fi < packet_fanout; ++fi) {
+                    pws.reset();
+                    linear(x_t, weights[fi].weight, out_ts[fi], policy, pws, exec, ep);
+                }
+            });
+            auto pkt_st = measure_op(dev, mcfg, flush, [&]() {
+                ActivationPacket pkt{};
+                pkt.opaque_storage = d_pkt.span();
+                pws.reset();
+                prepare_activation_packet(x_t, pkt_plan, pkt, pws, exec);
+                for (int fi = 0; fi < packet_fanout; ++fi) {
+                    pws.reset();
+                    linear(pkt, weights[fi].weight, out_ts[fi], policy, pws, exec, ep);
+                }
+            });
             std::printf("%-6d %11.3f %11.3f %8.3fx\n", t, raw_st.median_us, pkt_st.median_us,
                         raw_st.median_us / pkt_st.median_us);
         }
+        print_audit_footer(flush, mcfg, hw_rf, audit);
         return 0;
     }
-
-    auto wake_gpu_p0 = [&]() {
-        if (flush_bytes > 1024 * sizeof(uint4) && flush_ptr != nullptr) {
-            const auto* vec_base   = reinterpret_cast<const uint4*>(flush_ptr) + 1024;
-            auto* sink             = reinterpret_cast<uint4*>(flush_ptr);
-            const std::size_t vecs = (flush_bytes / sizeof(uint4)) - 1024;
-            const auto t0          = std::chrono::steady_clock::now();
-            while (std::chrono::duration<double, std::milli>(
-                       std::chrono::steady_clock::now() - t0)
-                       .count() < 200.0) {
-                bench::l2_flush_read_kernel<<<1024, 256, 0, cuda_stream_of(exec)>>>(vec_base, vecs,
-                                                                                    sink);
-                CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
-            }
-        }
-    };
-    wake_gpu_p0();
 
     auto print_derived = [&](int t, const TimingStats& st) {
         std::printf("%-6d %10.3f %10.3f %10.3f\n", t, st.median_us, st.min_us, st.p95_us);
@@ -512,17 +451,6 @@ int main(int argc, char** argv) {
             csv << qtype_name(qtype) << "," << n << "," << k << "," << t << "," << st.median_us
                 << "," << st.min_us << "," << st.p95_us << ",,,,,," << op_mode << ",,,,,,,,\n";
         }
-    };
-    auto time_weighted = [&](auto&& launch) {
-        auto indexed = [&](int b) {
-            const auto idx = static_cast<std::size_t>(b) % w_ring.size();
-            launch(*w_ring[idx], idx);
-        };
-        return body_timing
-                   ? measure_op_body_indexed(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
-                                             flush_ptr, graph_batch, indexed)
-                   : measure_op(dev, use_graph, cold_cache, warmup, repeat, flush_bytes, flush_ptr,
-                                [&] { indexed(0); });
     };
 
     if (op_mode == "pair") {
@@ -533,23 +461,27 @@ int main(int argc, char** argv) {
         DeviceBuffer x2(dev.device_id(), d_x.size()), y2(dev.device_id(), d_out.size());
         fill_bf16_uniform_kernel<<<1024, 256>>>(reinterpret_cast<__nv_bfloat16*>(x2.data()),
                                                 x2.size() / 2, 397ULL, -0.5F, 0.5F);
-        std::vector<TestWeightBundle> second;
-        for (std::size_t i = 0; i < w_ring.size(); ++i) {
-            second.push_back(make_test_weight(dev, qtype, n, k, 723ULL, 0.05F, false));
-            prepare_weight(second.back());
-        }
+        auto second = make_test_weight(dev, qtype, n, k, 723ULL, 0.05F, false);
+        prepare_weight(second);
         CUDA_CHECK(cudaDeviceSynchronize());
         for (int t : tokens) {
             Tensor a(d_x.span(), DType::BF16, {k, t}), b(x2.span(), DType::BF16, {k, t});
             Tensor u(d_out.span(), DType::BF16, {n, t}), v(y2.span(), DType::BF16, {n, t});
-            const auto st = time_weighted([&](const Weight& first, std::size_t i) {
+            const auto st = measure_op(dev, mcfg, flush, [&]() {
                 ws.reset();
-                linear(a, first, u, policy, ws, exec);
+                linear(a, wb.weight, u, policy, ws, exec);
                 ws.reset();
-                linear(b, second[i].weight, v, policy, ws, exec);
+                linear(b, second.weight, v, policy, ws, exec);
             });
+            const double pair_bytes =
+                2.0 * (static_cast<double>(wb.model_weight_bytes) +
+                       static_cast<double>(k) * t * 2.0 + static_cast<double>(n) * t * 2.0);
+            audit.record(evaluate_roofline_check(
+                hw_rf, st, WorkloadModel::total_io(pair_bytes, 4.0 * n * k * t, tc_peak),
+                mcfg.cache));
             print_derived(t, st);
         }
+        print_audit_footer(flush, mcfg, hw_rf, audit);
         return 0;
     }
 
@@ -605,7 +537,7 @@ int main(int argc, char** argv) {
             const Tensor* bptr = has_bias ? &bias_t : nullptr;
             TimingStats st{};
             if (op_mode == "quant" || op_mode == "swiglu_to_packet") {
-                auto launch = [&] {
+                st = measure_op(dev, mcfg, flush, [&]() {
                     ActivationPacket packet{};
                     packet.opaque_storage = packet_storage.span();
                     dws.reset();
@@ -615,12 +547,7 @@ int main(int argc, char** argv) {
                         linear_swiglu_to_packet(x_t, wb.weight, packet_plan, packet, policy, dws,
                                                 exec, bptr, clamp_limit);
                     }
-                };
-                st = body_timing
-                         ? measure_op_body(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
-                                           flush_ptr, launch, cold_cache ? 1 : graph_batch)
-                         : measure_op(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
-                                      flush_ptr, launch);
+                });
             } else if (op_mode == "split") {
                 std::vector<SplitOutputSlice> slices;
                 for (std::size_t si = 0; si < segments.size(); ++si) {
@@ -629,16 +556,16 @@ int main(int argc, char** argv) {
                                 DType::BF16, {segments[si], t});
                     slices.push_back(SplitOutputSlice{st_t, 0, segments[si]});
                 }
-                st = time_weighted([&](const Weight& weight, std::size_t) {
+                st = measure_op(dev, mcfg, flush, [&]() {
                     dws.reset();
-                    linear_split(x_t, weight, slices, policy, dws, exec, bptr);
+                    linear_split(x_t, wb.weight, slices, policy, dws, exec, bptr);
                 });
             } else if (op_mode == "swiglu") {
                 Tensor out_t(d_out.span().subspan(0, static_cast<std::size_t>(n / 2) * t * 2ULL),
                              DType::BF16, {n / 2, t});
-                st = time_weighted([&](const Weight& weight, std::size_t) {
+                st = measure_op(dev, mcfg, flush, [&]() {
                     dws.reset();
-                    linear_swiglu(x_t, weight, out_t, policy, dws, exec, bptr, clamp_limit);
+                    linear_swiglu(x_t, wb.weight, out_t, policy, dws, exec, bptr, clamp_limit);
                 });
             } else {
                 CandidateSpec spec{.kind         = (cand_kind == "top1" ? CandidateKind::Top1
@@ -650,13 +577,20 @@ int main(int argc, char** argv) {
                 Tensor keys_t(d_keys.span().subspan(
                                   0, static_cast<std::size_t>(out_rows) * t * sizeof(std::int64_t)),
                               DType::I64, {out_rows, t});
-                st = time_weighted([&](const Weight& weight, std::size_t) {
+                st = measure_op(dev, mcfg, flush, [&]() {
                     dws.reset();
-                    linear_candidates(x_t, weight, keys_t, spec, policy, dws, exec, bptr);
+                    linear_candidates(x_t, wb.weight, keys_t, spec, policy, dws, exec, bptr);
                 });
             }
+            const double op_bytes =
+                static_cast<double>(wb.model_weight_bytes) + static_cast<double>(k) * t * 2.0 +
+                static_cast<double>(n) * t * 2.0;
+            audit.record(evaluate_roofline_check(
+                hw_rf, st, WorkloadModel::total_io(op_bytes, 2.0 * n * k * t, tc_peak),
+                mcfg.cache));
             print_derived(t, st);
         }
+        print_audit_footer(flush, mcfg, hw_rf, audit);
         return 0;
     }
 
@@ -699,31 +633,26 @@ int main(int argc, char** argv) {
             preq_ptr = &preq_pkt;
         }
 
-        auto run_timed = [&](int w_iters, int r_iters, auto&& fn_idx) -> TimingStats {
-            if (body_timing) {
-                return measure_op_body_indexed(dev, use_graph, cold_cache, w_iters, r_iters,
-                                               flush_bytes, flush_ptr, graph_batch, fn_idx);
-            }
-            return measure_op(dev, use_graph, cold_cache, w_iters, r_iters, flush_bytes, flush_ptr,
-                              [&]() { fn_idx(0); });
+        auto run_timed = [&](int w_iters, int r_iters, auto&& fn) -> TimingStats {
+            MeasureConfig sub_cfg = mcfg;
+            sub_cfg.warmup        = w_iters;
+            sub_cfg.repeat        = r_iters;
+            return measure_op(dev, sub_cfg, flush, std::forward<decltype(fn)>(fn));
         };
 
         ws.reset();
-        auto stats = run_timed(warmup, repeat, [&](int b) {
-            const Weight& wb_i = *w_ring[static_cast<std::size_t>(b) % w_ring.size()];
+        auto stats = run_timed(warmup, repeat, [&]() {
             ws.reset();
             if (preq_ptr) {
-                linear(*preq_ptr, wb_i, out_t, policy, ws, exec, ep);
+                linear(*preq_ptr, wb.weight, out_t, policy, ws, exec, ep);
             } else {
-                linear(x_t, wb_i, out_t, policy, ws, exec, ep);
+                linear(x_t, wb.weight, out_t, policy, ws, exec, ep);
             }
         });
 
         double cublas_us = -1.0;
         if (run_cublaslt && qtype == QType::BF16 && !has_bias && !has_residual) {
-            cublas_us = measure_cublaslt_bf16(dev, x_t, w_ring, out_t, use_graph, cold_cache,
-                                              body_timing, graph_batch, warmup, repeat, flush_bytes,
-                                              flush_ptr);
+            cublas_us = measure_cublaslt_bf16(dev, x_t, wb.weight, out_t, mcfg, flush);
         }
 
         auto fmt_cand_name = [](const std::string& base, const common::SplitKPlan& sk) -> std::string {
@@ -821,12 +750,11 @@ int main(int argc, char** argv) {
 
                     std::string actual_us;
                     if (sweep_pool) {
-                        const auto cs = run_timed(std::min(warmup, 2), std::min(repeat, 8), [&](int b) {
-                            const Weight& wb_i = *w_ring[static_cast<std::size_t>(b) % w_ring.size()];
+                        const auto cs = run_timed(std::min(warmup, 2), std::min(repeat, 8), [&]() {
                             use_ws->reset();
                             common::tuning::launch_linear_pool_candidate(
-                                c.kernel_id, pi.sk, c.raster, x_t, wb_i, out_t, policy, *use_ws,
-                                exec, ep, preq_ptr);
+                                c.kernel_id, pi.sk, c.raster, x_t, wb.weight, out_t, policy,
+                                *use_ws, exec, ep, preq_ptr);
                         });
                         actual_us = std::to_string(cs.median_us);
                         if (cs.median_us < oracle_us) {
@@ -851,6 +779,10 @@ int main(int argc, char** argv) {
                                   static_cast<double>(k) * t * 2.0 +
                                   static_cast<double>(n) * t * 2.0;
         const double flops      = 2.0 * static_cast<double>(n) * k * t;
+        const auto chk          = evaluate_roofline_check(
+            hw_rf, stats, WorkloadModel::total_io(bytes, flops, tc_peak), mcfg.cache);
+        audit.record(chk);
+        const char* check_tag   = chk.flag_over_live_bw ? " [CHECK:OVER_LIVE_BW]" : "";
         const double gbs        = bytes / (stats.median_us * 1e3);
         const double tflops     = flops / (stats.median_us * 1e6);
         const double mem_fl_us  = has_roofline ? bytes / (hw_rf.sustained_read_gbs * 1e3) : 0.0;
@@ -883,15 +815,16 @@ int main(int argc, char** argv) {
                 std::snprintf(cub_buf, sizeof(cub_buf), "%9.3f", cublas_us);
                 std::snprintf(vs_buf, sizeof(vs_buf), "%6.1f%%", 100.0 * cublas_us / stats.median_us);
             }
-            std::printf("%-5d %9.3f %9.3f %9.3f %8.1f %7.2f %8s %6s %-4s %6s %6.1f%% %9s %7s  %s / %s\n",
+            std::printf("%-5d %9.3f %9.3f %9.3f %8.1f %7.2f %8s %6s %-4s %6s %6.1f%% %9s %7s  %s / %s%s\n",
                         t, stats.median_us, stats.min_us, stats.p95_us, gbs, tflops,
                         roofline_text(rf_fl_us, "%.2f").c_str(), roofline_text(rf_pct, "%.1f%%").c_str(),
-                        regime, mono_buf, ratio, cub_buf, vs_buf, heur_name.c_str(), oracle_name.c_str());
+                        regime, mono_buf, ratio, cub_buf, vs_buf, heur_name.c_str(), oracle_name.c_str(),
+                        check_tag);
         } else {
-            std::printf("%-5d %9.3f %9.3f %9.3f %8.1f %7.2f %8s %6s %-4s %6s %6.1f%%  %s / %s\n",
+            std::printf("%-5d %9.3f %9.3f %9.3f %8.1f %7.2f %8s %6s %-4s %6s %6.1f%%  %s / %s%s\n",
                         t, stats.median_us, stats.min_us, stats.p95_us, gbs, tflops,
                         roofline_text(rf_fl_us, "%.2f").c_str(), roofline_text(rf_pct, "%.1f%%").c_str(),
-                        regime, mono_buf, ratio, heur_name.c_str(), oracle_name.c_str());
+                        regime, mono_buf, ratio, heur_name.c_str(), oracle_name.c_str(), check_tag);
         }
         if (csv.is_open()) {
             csv << qtype_name(qtype) << "," << n << "," << k << "," << t << "," << stats.median_us
@@ -908,5 +841,6 @@ int main(int argc, char** argv) {
         std::printf("# SUMMARY avg_RF=%s mono_violations=%d worst_mono=%.3fx\n",
                     roofline_text(rf_pct_sum / rf_pct_count, "%.1f%%").c_str(), mono_violations, worst_mono);
     }
+    print_audit_footer(flush, mcfg, hw_rf, audit);
     return 0;
 }

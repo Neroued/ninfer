@@ -5,8 +5,8 @@
 namespace ninfer::ops::bench_attn {
 
 inline void run_swa_suite(const DeviceContext& dev, const bench::HardwareRoofline& hw,
-                          const BenchConfig& cfg, std::uint64_t* flush_buf,
-                          std::size_t flush_bytes, std::vector<BenchRecord>& out) {
+                          const BenchConfig& cfg, const bench::L2FlushContext& flush,
+                          std::vector<BenchRecord>& out) {
     const auto exec      = dev.compute_view();
     const bool use_graph = resolve_graph(cfg, true);
 
@@ -39,7 +39,7 @@ inline void run_swa_suite(const DeviceContext& dev, const bench::HardwareRooflin
             std::vector<std::int32_t> hpos(static_cast<std::size_t>(B), L);
             auto dpos = DeviceI32::from_host(dev, {1, B}, hpos);
             auto ts   = time_attn_op(
-                dev, cfg, use_graph, flush_bytes, flush_buf,
+                dev, cfg, use_graph, flush,
                 [&]() {
                     ws.reset();
                     causal_paged_attention(dq, empty_t, empty_t, dpos.tensor, empty_t, dtbl.tensor,
@@ -138,7 +138,7 @@ inline void run_swa_suite(const DeviceContext& dev, const bench::HardwareRooflin
                 cyclic_sliding_window_attention(dq, dtk, dtv, anchor, dval.tensor, g, win,
                                                 mode, ring, ws, dout, exec, {});
             };
-            const auto ts = time_attn_op(dev, cfg, use_graph, flush_bytes, flush_buf, launch);
+            const auto ts = time_attn_op(dev, cfg, use_graph, flush, launch);
 
             // Count the union of visible history plus the live block once for traffic.
             // The mask is evaluated per query for the useful QK and PV work.

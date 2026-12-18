@@ -5,12 +5,12 @@
 namespace ninfer::ops::bench_attn {
 
 inline void run_lse_merge_suite(const DeviceContext& dev, const bench::HardwareRoofline& hw,
-                                const BenchConfig& cfg, std::uint64_t* flush_buf,
-                                std::size_t flush_bytes, std::vector<BenchRecord>& out);
+                                const BenchConfig& cfg, const bench::L2FlushContext& flush,
+                                std::vector<BenchRecord>& out);
 
 inline void run_context_suite(const DeviceContext& dev, const bench::HardwareRoofline& hw,
-                              const BenchConfig& cfg, std::uint64_t* flush_buf,
-                              std::size_t flush_bytes, std::vector<BenchRecord>& out) {
+                              const BenchConfig& cfg, const bench::L2FlushContext& flush,
+                              std::vector<BenchRecord>& out) {
     const auto exec      = dev.compute_view();
     const bool use_graph = resolve_graph(cfg, true);
     const AttentionHeadGeometry g{128, 32, 8};
@@ -54,8 +54,8 @@ inline void run_context_suite(const DeviceContext& dev, const bench::HardwareRoo
         DeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_bytes, 256));
         WorkspaceArena ws(ws_buf.span());
 
-        auto ts = bench::measure_op(
-            dev, use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat, flush_bytes, flush_buf,
+        auto ts = time_attn_op(
+            dev, cfg, use_graph, flush,
             [&]() {
                 ws.reset();
                 context_query_attention(dq, dtk, dtv, dctx.tensor, dval.tensor, dtbl.tensor, g,
@@ -129,14 +129,14 @@ inline void run_context_suite(const DeviceContext& dev, const bench::HardwareRoo
                                           L,
                                           L};
                     auto anchor = CyclicWindowAnchor::from_context_lengths(ctx.tensor);
-                    ts          = time_attn_op(dev, cfg, use_graph, flush_bytes, flush_buf, [&]() {
+                    ts          = time_attn_op(dev, cfg, use_graph, flush, [&]() {
                         ws.reset();
                         cyclic_sliding_window_attention(q, k, v, anchor, val.tensor, geom, L, mode,
                                                                  ring, ws, o, exec, {});
                     });
                 } else {
                     auto kv = make_variable_paged_kv(dev, geom, fmt, lengths);
-                    ts      = time_attn_op(dev, cfg, use_graph, flush_bytes, flush_buf, [&]() {
+                    ts      = time_attn_op(dev, cfg, use_graph, flush, [&]() {
                         ws.reset();
                         context_query_attention(q, k, v, ctx.tensor, val.tensor, tbl.tensor, geom,
                                                      kv.track, 0, ws, o, exec, {});
@@ -157,12 +157,12 @@ inline void run_context_suite(const DeviceContext& dev, const bench::HardwareRoo
         }
     }
 
-    run_lse_merge_suite(dev, hw, cfg, flush_buf, flush_bytes, out);
+    run_lse_merge_suite(dev, hw, cfg, flush, out);
 }
 
 inline void run_lse_merge_suite(const DeviceContext& dev, const bench::HardwareRoofline& hw,
-                                const BenchConfig& cfg, std::uint64_t* flush_buf,
-                                std::size_t flush_bytes, std::vector<BenchRecord>& out) {
+                                const BenchConfig& cfg, const bench::L2FlushContext& flush,
+                                std::vector<BenchRecord>& out) {
     const auto exec      = dev.compute_view();
     const bool use_graph = resolve_graph(cfg, true);
     // attention_lse_merge (Context Parallel partial-LSE merge, D=128/256, R=2/4/8, T=1..256)
@@ -185,8 +185,8 @@ inline void run_lse_merge_suite(const DeviceContext& dev, const bench::HardwareR
         Tensor t_pl(pl_b.span(), DType::FP32, {mc.Hq, mc.T, mc.R});
         Tensor t_o(o_b.span(), DType::BF16, {mc.D, mc.Hq, mc.T});
         Tensor t_g(g_b.span(), DType::BF16, {mc.D, mc.Hq, mc.T});
-        auto ts = bench::measure_op(
-            dev, use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat, flush_bytes, flush_buf,
+        auto ts = time_attn_op(
+            dev, cfg, use_graph, flush,
             [&]() { attention_lse_merge(t_po, t_pl, t_o, exec, mc.gated ? &t_g : nullptr); });
         const double min_bytes = static_cast<double>(po_el) * 2.0 + static_cast<double>(pl_el) * 4.0 +
                                  static_cast<double>(out_el) * (mc.gated ? 4.0 : 2.0);

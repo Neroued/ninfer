@@ -29,8 +29,8 @@ inline BenchPagedKv make_variable_paged_kv(const DeviceContext& dev, AttentionHe
 }
 
 inline void run_decode_suite(const DeviceContext& dev, const bench::HardwareRoofline& hw,
-                             const BenchConfig& cfg, std::uint64_t* flush_buf,
-                             std::size_t flush_bytes, std::vector<BenchRecord>& out) {
+                             const BenchConfig& cfg, const bench::L2FlushContext& flush,
+                             std::vector<BenchRecord>& out) {
     const auto exec       = dev.compute_view();
     const bool use_graph  = resolve_graph(cfg, true);
     const std::vector<std::string> fmts = {"bf16", "int8", "fp8", "nvfp4", "k8v4"};
@@ -96,7 +96,7 @@ inline void run_decode_suite(const DeviceContext& dev, const bench::HardwareRoof
                 const Tensor empty_t{};
 
                 auto ts = time_attn_op(
-                    dev, cfg, use_graph, flush_bytes, flush_buf,
+                    dev, cfg, use_graph, flush,
                     [&]() {
                         ws.reset();
                         causal_paged_attention(dq, fused ? dk : empty_t, fused ? dv : empty_t,
@@ -161,7 +161,7 @@ inline void run_decode_suite(const DeviceContext& dev, const bench::HardwareRoof
             AttentionMathOptions opts{};
             opts.hadamard_k     = fmt.hadamard_k;
             opts.hadamard_v     = fmt.hadamard_v;
-            auto ts             = time_attn_op(dev, cfg, use_graph, flush_bytes, flush_buf, [&]() {
+            auto ts             = time_attn_op(dev, cfg, use_graph, flush, [&]() {
                 ws.reset();
                 causal_paged_attention(q, k, v, dp.tensor, dv.tensor, dt.tensor, g, kv.track, 0, ws,
                                                    o, exec, opts);
@@ -204,25 +204,17 @@ inline void run_decode_suite(const DeviceContext& dev, const bench::HardwareRoof
             WorkspaceArena ws(ws_buf.span());
             const Tensor empty_t{};
 
-            // Capture ONCE at L=1024
-            cudaGraph_t graph = nullptr;
-            cudaGraphExec_t gexec = nullptr;
-            ws.reset();
-            causal_paged_attention(dq, empty_t, empty_t, dpos.tensor, empty_t, dtbl.tensor, g,
-                                   kv.track, 0, ws, dout, exec, {});
-            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
-            CUDA_CHECK(cudaStreamBeginCapture(cuda_stream_of(exec), cudaStreamCaptureModeThreadLocal));
-            ws.reset();
-            causal_paged_attention(dq, empty_t, empty_t, dpos.tensor, empty_t, dtbl.tensor, g,
-                                   kv.track, 0, ws, dout, exec, {});
-            CUDA_CHECK(cudaStreamEndCapture(cuda_stream_of(exec), &graph));
-            CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
+            // Capture ONCE at L=1024 and replay across L=1K..128K with zero graph patching.
+            const auto replay_cfg = make_attn_measure_cfg(cfg, /*use_graph=*/true);
+            auto runner = bench::CapturedGraphRunner::capture(dev, replay_cfg, [&]() {
+                ws.reset();
+                causal_paged_attention(dq, empty_t, empty_t, dpos.tensor, empty_t, dtbl.tensor, g,
+                                       kv.track, 0, ws, dout, exec, {});
+            });
 
             for (std::int32_t L : {1024, 4096, 16384, 65536, 131072}) {
                 dpos.buf.copy_from_host(&L, sizeof(L));
-                auto ts = bench::measure_op(dev, false, cfg.cold_cache, cfg.warmup, cfg.repeat,
-                                            flush_bytes, flush_buf,
-                                            [&]() { CUDA_CHECK(cudaGraphLaunch(gexec, cuda_stream_of(exec))); });
+                auto ts = runner.run_samples(flush);
                 const double flops = 4.0 * g.query_heads * g.head_dim * static_cast<double>(L + 1);
                 const double min_bytes = static_cast<double>(L + 1) * g.kv_heads * kvb +
                                          static_cast<double>((L + 64) / 64) * 4.0 + q_el * 4.0;
@@ -234,8 +226,6 @@ inline void run_decode_suite(const DeviceContext& dev, const bench::HardwareRoof
                 print_record(rec);
                 out.push_back(std::move(rec));
             }
-            CUDA_CHECK(cudaGraphExecDestroy(gexec));
-            CUDA_CHECK(cudaGraphDestroy(graph));
         }
     }
 }

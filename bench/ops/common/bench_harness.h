@@ -1,5 +1,6 @@
 #pragma once
 
+#include "bench_audit.h"
 #include "ninfer/core/buffer.h"
 #include "cuda_bridge.h"
 #include "common/target_hardware.h"
@@ -11,15 +12,18 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ninfer::ops::bench {
 
-[[maybe_unused]] static __global__ void fill_bf16_uniform_kernel(__nv_bfloat16* __restrict__ dst, std::size_t n,
-                                                std::uint64_t seed, float lo, float hi) {
+[[maybe_unused]] static __global__ void
+fill_bf16_uniform_kernel(__nv_bfloat16* __restrict__ dst, std::size_t n, std::uint64_t seed,
+                         float lo, float hi) {
     for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
          i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
         std::uint64_t x = (i ^ (seed * 0x9e3779b97f4a7c15ULL)) + 0x9e3779b97f4a7c15ULL;
@@ -31,8 +35,9 @@ namespace ninfer::ops::bench {
     }
 }
 
-[[maybe_unused]] static __global__ void fill_f32_uniform_kernel(float* __restrict__ dst, std::size_t n,
-                                               std::uint64_t seed, float lo, float hi) {
+[[maybe_unused]] static __global__ void
+fill_f32_uniform_kernel(float* __restrict__ dst, std::size_t n, std::uint64_t seed, float lo,
+                        float hi) {
     for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
          i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
         std::uint64_t x = (i ^ (seed * 0x9e3779b97f4a7c15ULL)) + 0x9e3779b97f4a7c15ULL;
@@ -72,116 +77,362 @@ static __global__ void l2_flush_read_kernel(const uint4* __restrict__ buf, std::
     if (threadIdx.x == 0) { sink[blockIdx.x] = sm_buf[0]; }
 }
 
+// Portable register-only clock conditioning kernel (touches neither inputs nor L2 flush buffer).
+static __global__ void condition_clocks_kernel(std::uint64_t target_cycles,
+                                               float* __restrict__ sink) {
+    const auto start = static_cast<std::uint64_t>(clock64());
+    float x          = static_cast<float>(threadIdx.x + 1U);
+    while (static_cast<std::uint64_t>(clock64()) - start < target_cycles) {
+#pragma unroll
+        for (int i = 0; i < 16; ++i) { x = fmaf(x, 1.000001F, 0.000001F); }
+    }
+    if (sink && blockIdx.x == 0 && threadIdx.x == 0 && x == -1.0F) { *sink = x; }
+}
+
 static __global__ void graph_gap_noop_kernel(std::uint32_t* __restrict__ sink, std::uint32_t val) {
     if (threadIdx.x == 0 && blockIdx.x == 0) { *sink = val; }
 }
 
-struct TimingStats {
-    double median_us = 0.0;
-    double min_us    = 0.0;
-    double p95_us    = 0.0;
+struct NoopRestore {
+    void operator()() const noexcept {}
 };
 
-struct HardwareRoofline {
-    const char* name          = "unknown";
-    double dram_spec_gbs      = 0.0;
-    double sustained_read_gbs = 0.0;
-    double bf16_f32_tflops    = 0.0;
-    double fp8_f16_tflops     = 0.0;
-    double fp8_f32_tflops     = 0.0;
-    double mxfp8_f32_tflops   = 0.0;
-    double nvfp4_f32_tflops   = 0.0;
-    double int8_tflops        = 0.0;
+// Authoritative RAII L2 eviction & live-bandwidth calibration context shared across all bench/ops/.
+class L2FlushContext {
+public:
+    static constexpr std::size_t kSinkVecs = 1024;
+    static constexpr std::size_t kMinUsableBytes = (kSinkVecs + 1ULL) * sizeof(uint4);
+
+    explicit L2FlushContext(const DeviceContext& dev, std::size_t requested_bytes = 0)
+        : device_id_(dev.device_id()), sm_count_(std::max(1, dev.multiprocessor_count())) {
+        int attr_l2 = 0;
+        if (cudaDeviceGetAttribute(&attr_l2, cudaDevAttrL2CacheSize, device_id_) != cudaSuccess) {
+            (void)cudaGetLastError();
+            attr_l2 = 0;
+        }
+        int clk_khz = 0;
+        if (cudaDeviceGetAttribute(&clk_khz, cudaDevAttrClockRate, device_id_) != cudaSuccess) {
+            (void)cudaGetLastError();
+            clk_khz = 1500000;
+        }
+        clock_khz_ = clk_khz > 0 ? static_cast<std::uint64_t>(clk_khz) : 1500000ULL;
+
+        const auto& prof            = common::target_chip_profile(device_id_);
+        const std::size_t dev_l2    = std::max<std::size_t>(
+            attr_l2 > 0 ? static_cast<std::size_t>(attr_l2) : 0ULL, prof.l2_bytes);
+        plan_ = plan_l2_flush(dev_l2, requested_bytes);
+        if (plan_.flush_bytes < kMinUsableBytes) {
+            throw std::invalid_argument(
+                "L2FlushContext: requested flush_bytes is smaller than minimum usable buffer size");
+        }
+        if (plan_.under_recommended) {
+            std::fprintf(stderr,
+                         "[WARN] L2FlushContext: flush=%zu MiB (%.2fx of %.1f MiB L2) < 2.0x L2; "
+                         "LLC eviction may be incomplete.\n",
+                         plan_.flush_bytes >> 20, plan_.l2_multiplier,
+                         static_cast<double>(plan_.device_l2_bytes) / (1024.0 * 1024.0));
+        }
+        buf_ = DeviceBuffer(device_id_, plan_.flush_bytes);
+        const auto stream = ninfer::cuda_stream_of(dev.compute_view());
+        fill_f32_uniform_kernel<<<1024, 256, 0, stream>>>(
+            reinterpret_cast<float*>(buf_.data()), plan_.flush_bytes / sizeof(float),
+            0x4c324576ULL, -1.0F, 1.0F);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
+    [[nodiscard]] const FlushPlan& plan() const noexcept { return plan_; }
+    [[nodiscard]] std::size_t bytes() const noexcept { return plan_.flush_bytes; }
+    [[nodiscard]] std::size_t device_l2_bytes() const noexcept { return plan_.device_l2_bytes; }
+    [[nodiscard]] double l2_multiplier() const noexcept { return plan_.l2_multiplier; }
+    [[nodiscard]] double live_read_gbs() const noexcept { return live_read_gbs_; }
+    [[nodiscard]] int sm_count() const noexcept { return sm_count_; }
+
+    void validate_ready() const {
+        validate_cold_flush_storage(buf_.data(), plan_.flush_bytes, kMinUsableBytes);
+    }
+
+    // Evicts LLC (both persisting lines and regular lines). Never silently no-ops.
+    void evict(cudaStream_t stream) const {
+        validate_ready();
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        if (const auto err = cudaCtxResetPersistingL2Cache();
+            err != cudaSuccess && err != cudaErrorNotSupported) {
+            CUDA_CHECK(err);
+        } else if (err == cudaErrorNotSupported) {
+            (void)cudaGetLastError();
+        }
+        const auto* vec_base   = reinterpret_cast<const uint4*>(buf_.data()) + kSinkVecs;
+        auto* sink             = reinterpret_cast<uint4*>(buf_.data());
+        const std::size_t vecs = (plan_.flush_bytes / sizeof(uint4)) - kSinkVecs;
+        l2_flush_read_kernel<<<1024, 256, 0, stream>>>(vec_base, vecs, sink);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    void condition_clocks(cudaStream_t stream, std::uint32_t us) const {
+        if (us == 0U) { return; }
+        const std::uint64_t cycles = (clock_khz_ * static_cast<std::uint64_t>(us)) / 1000ULL;
+        const unsigned blocks      = static_cast<unsigned>(std::max(1, sm_count_ * 2));
+        condition_clocks_kernel<<<blocks, 256, 0, stream>>>(cycles, nullptr);
+        CUDA_CHECK(cudaGetLastError());
+    }
+
+    // Wakes GPU clocks out of idle P-states AND calibrates live sustained DRAM read bandwidth on
+    // this exact GPU at its current clock / overclock state (reusing the wake sweep at ~0 extra cost).
+    double wake_clocks(const DeviceContext& dev, int min_ms = 350) {
+        validate_ready();
+        const auto wake_stream = ninfer::cuda_stream_of(dev.compute_view());
+        const auto* vec_base   = reinterpret_cast<const uint4*>(buf_.data()) + kSinkVecs;
+        auto* sink             = reinterpret_cast<uint4*>(buf_.data());
+        const std::size_t vecs = (plan_.flush_bytes / sizeof(uint4)) - kSinkVecs;
+        const auto t_start     = std::chrono::steady_clock::now();
+        do {
+            for (int wi = 0; wi < 16; ++wi) {
+                l2_flush_read_kernel<<<1024, 256, 0, wake_stream>>>(vec_base, vecs, sink);
+            }
+            CUDA_CHECK(cudaStreamSynchronize(wake_stream));
+        } while (std::chrono::duration_cast<std::chrono::milliseconds>(
+                     std::chrono::steady_clock::now() - t_start)
+                     .count() < min_ms);
+
+        // Only calibrate live DRAM read bandwidth when the flush buffer exceeds 2x LLC;
+        // a smaller explicit override fits in LLC and would measure cache bandwidth instead.
+        if (plan_.under_recommended) {
+            live_read_gbs_ = 0.0;
+            return live_read_gbs_;
+        }
+
+        // Measure 5 streaming read passes to obtain live sustained read bandwidth.
+        cudaEvent_t ev_a = nullptr, ev_b = nullptr;
+        CUDA_CHECK(cudaEventCreate(&ev_a));
+        CUDA_CHECK(cudaEventCreate(&ev_b));
+        constexpr int kCalibPasses = 5;
+        std::vector<double> pass_gbs;
+        pass_gbs.reserve(kCalibPasses);
+        const double read_bytes = static_cast<double>(vecs) * static_cast<double>(sizeof(uint4));
+        for (int p = 0; p < kCalibPasses; ++p) {
+            CUDA_CHECK(cudaEventRecord(ev_a, wake_stream));
+            l2_flush_read_kernel<<<1024, 256, 0, wake_stream>>>(vec_base, vecs, sink);
+            CUDA_CHECK(cudaEventRecord(ev_b, wake_stream));
+            CUDA_CHECK(cudaEventSynchronize(ev_b));
+            float ms = 0.0F;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, ev_a, ev_b));
+            if (ms > 0.0F) { pass_gbs.push_back((read_bytes / 1e9) / (static_cast<double>(ms) * 1e-3)); }
+        }
+        CUDA_CHECK(cudaEventDestroy(ev_a));
+        CUDA_CHECK(cudaEventDestroy(ev_b));
+        if (!pass_gbs.empty()) {
+            std::sort(pass_gbs.begin(), pass_gbs.end());
+            live_read_gbs_ = pass_gbs[pass_gbs.size() / 2];
+        }
+        return live_read_gbs_;
+    }
+
+private:
+    int device_id_            = 0;
+    int sm_count_             = 1;
+    std::uint64_t clock_khz_  = 1500000ULL;
+    FlushPlan plan_{};
+    mutable DeviceBuffer buf_;
+    double live_read_gbs_     = 0.0;
 };
 
-inline HardwareRoofline detect_roofline(const DeviceContext& dev) {
+[[nodiscard]] inline HardwareRoofline detect_roofline(const DeviceContext& dev,
+                                                      const L2FlushContext* flush = nullptr) {
     const auto& hw = common::target_chip_profile(dev.device_id());
     return HardwareRoofline{
-        .name               = hw.name,
-        .dram_spec_gbs      = hw.dram_spec_gbps > 0.0 ? hw.dram_spec_gbps : hw.hbm_bw_gbps,
-        .sustained_read_gbs = hw.hbm_bw_gbps,
-        .bf16_f32_tflops    = hw.bf16_tflops,
-        .fp8_f16_tflops     = hw.fp8_tflops,
-        .fp8_f32_tflops     = hw.fp8_tflops,
-        .mxfp8_f32_tflops   = hw.mxfp8_tflops,
-        .nvfp4_f32_tflops   = hw.fp4_tflops,
-        .int8_tflops        = hw.int8_tflops,
+        .name                = hw.name,
+        .l2_bytes            = flush ? flush->device_l2_bytes() : hw.l2_bytes,
+        .dram_spec_gbs       = hw.dram_spec_gbps > 0.0 ? hw.dram_spec_gbps : hw.hbm_bw_gbps,
+        .sustained_read_gbs  = hw.hbm_bw_gbps,
+        .sustained_write_gbs = hw.hbm_write_bw_gbps,
+        .live_read_gbs       = flush ? flush->live_read_gbs() : 0.0,
+        .bf16_f32_tflops     = hw.bf16_tflops,
+        .fp8_f16_tflops      = hw.fp8_tflops,
+        .fp8_f32_tflops      = hw.fp8_tflops,
+        .mxfp8_f32_tflops    = hw.mxfp8_tflops,
+        .nvfp4_f32_tflops    = hw.fp4_tflops,
+        .int8_tflops         = hw.int8_tflops,
     };
 }
 
-inline void wake_gpu_clocks(const DeviceContext& dev, std::uint64_t* flush_ptr,
-                            std::size_t flush_bytes) {
-    if (!flush_ptr || flush_bytes < 64) { return; }
-    const auto wake_stream = ninfer::cuda_stream_of(dev.compute_view());
-    constexpr std::size_t kSinkVecs = 1024;
-    if (flush_bytes <= kSinkVecs * sizeof(uint4)) { return; }
-    const auto* vec_base   = reinterpret_cast<const uint4*>(flush_ptr) + kSinkVecs;
-    auto* sink             = reinterpret_cast<uint4*>(flush_ptr);
-    const std::size_t vecs = (flush_bytes / sizeof(uint4)) - kSinkVecs;
-    const auto t_start = std::chrono::steady_clock::now();
-    do {
-        for (int wi = 0; wi < 32; ++wi) {
-            l2_flush_read_kernel<<<1024, 256, 0, wake_stream>>>(vec_base, vecs, sink);
+// Reusable single-capture Graph runner supporting cross-parameter replay (e.g. L=512..1M) and
+// interleaved ABBA sampling without bypassing L2FlushContext.
+class CapturedGraphRunner {
+public:
+    CapturedGraphRunner() = default;
+    CapturedGraphRunner(const CapturedGraphRunner&) = delete;
+    CapturedGraphRunner& operator=(const CapturedGraphRunner&) = delete;
+
+    CapturedGraphRunner(CapturedGraphRunner&& other) noexcept
+        : stream_(other.stream_),
+          cfg_(other.cfg_),
+          ev_start_(std::exchange(other.ev_start_, nullptr)),
+          ev_stop_(std::exchange(other.ev_stop_, nullptr)),
+          graph_(std::exchange(other.graph_, nullptr)),
+          graph_exec_(std::exchange(other.graph_exec_, nullptr)),
+          kernel_nodes_(other.kernel_nodes_) {}
+
+    CapturedGraphRunner& operator=(CapturedGraphRunner&& other) noexcept {
+        if (this != &other) {
+            destroy();
+            stream_       = other.stream_;
+            cfg_          = other.cfg_;
+            ev_start_     = std::exchange(other.ev_start_, nullptr);
+            ev_stop_      = std::exchange(other.ev_stop_, nullptr);
+            graph_        = std::exchange(other.graph_, nullptr);
+            graph_exec_   = std::exchange(other.graph_exec_, nullptr);
+            kernel_nodes_ = other.kernel_nodes_;
         }
-        CUDA_CHECK(cudaStreamSynchronize(wake_stream));
-    } while (std::chrono::duration_cast<std::chrono::milliseconds>(
-                 std::chrono::steady_clock::now() - t_start)
-                 .count() < 350);
-}
-
-template <class LaunchFn>
-inline TimingStats measure_op(const DeviceContext& dev, bool use_graph, bool cold_cache,
-                              int warmup, int repeat, std::size_t flush_bytes,
-                              std::uint64_t* flush_buf, LaunchFn&& fn) {
-    const auto stream          = ninfer::cuda_stream_of(dev.compute_view());
-    cudaGraph_t graph          = nullptr;
-    cudaGraphExec_t graph_exec = nullptr;
-
-    if (use_graph) {
-        fn();
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-        fn();
-        CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
-        CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
+        return *this;
     }
 
-    auto run_once = [&]() {
-        if (use_graph) {
-            CUDA_CHECK(cudaGraphLaunch(graph_exec, stream));
+    ~CapturedGraphRunner() { destroy(); }
+
+    template <class LaunchFn>
+    [[nodiscard]] static CapturedGraphRunner capture(const DeviceContext& dev,
+                                                     const MeasureConfig& cfg, LaunchFn&& launch) {
+        validate_unindexed_measure_config(cfg);
+        if (cfg.timing == TimingMode::Eager) {
+            throw std::invalid_argument(
+                "CapturedGraphRunner::capture requires TimingMode::GraphBody or GraphLaunch");
+        }
+        CapturedGraphRunner r;
+        r.stream_ = ninfer::cuda_stream_of(dev.compute_view());
+        r.cfg_    = cfg;
+        CUDA_CHECK(cudaEventCreate(&r.ev_start_));
+        CUDA_CHECK(cudaEventCreate(&r.ev_stop_));
+
+        // Uncaptured prime run so lazy plan/driver init finishes prior to capture.
+        launch();
+        CUDA_CHECK(cudaStreamSynchronize(r.stream_));
+
+        CUDA_CHECK(cudaStreamBeginCapture(r.stream_, cudaStreamCaptureModeThreadLocal));
+        if (cfg.timing == TimingMode::GraphBody) {
+            CUDA_CHECK(cudaEventRecordWithFlags(r.ev_start_, r.stream_, cudaEventRecordExternal));
+        }
+        for (int b = 0; b < cfg.calls_per_sample; ++b) { launch(); }
+        if (cfg.timing == TimingMode::GraphBody) {
+            CUDA_CHECK(cudaEventRecordWithFlags(r.ev_stop_, r.stream_, cudaEventRecordExternal));
+        }
+        CUDA_CHECK(cudaStreamEndCapture(r.stream_, &r.graph_));
+        std::size_t total_nodes = 0;
+        CUDA_CHECK(cudaGraphGetNodes(r.graph_, nullptr, &total_nodes));
+        r.kernel_nodes_ = (cfg.timing == TimingMode::GraphBody && total_nodes >= 2)
+                              ? (total_nodes - 2)
+                              : total_nodes;
+        CUDA_CHECK(cudaGraphInstantiate(&r.graph_exec_, r.graph_, nullptr, nullptr, 0));
+        return r;
+    }
+
+    template <class RestoreFn = NoopRestore>
+    [[nodiscard]] double sample_once(const L2FlushContext& flush, RestoreFn&& restore = {}) const {
+        if (cfg_.cache == CacheProtocol::ColdPerCall) { flush.validate_ready(); }
+        restore();
+        if (cfg_.condition_us > 0U) { flush.condition_clocks(stream_, cfg_.condition_us); }
+        if (cfg_.cache == CacheProtocol::ColdPerCall) { flush.evict(stream_); }
+
+        if (cfg_.timing == TimingMode::GraphBody) {
+            CUDA_CHECK(cudaGraphLaunch(graph_exec_, stream_));
         } else {
-            fn();
+            CUDA_CHECK(cudaEventRecord(ev_start_, stream_));
+            CUDA_CHECK(cudaGraphLaunch(graph_exec_, stream_));
+            CUDA_CHECK(cudaEventRecord(ev_stop_, stream_));
         }
-    };
-
-    auto flush_l2 = [&]() {
-        if (!cold_cache || !flush_buf || flush_bytes < 64) { return; }
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        if (const auto _l2_err = cudaCtxResetPersistingL2Cache(); _l2_err != cudaSuccess && _l2_err != cudaErrorNotSupported) { CUDA_CHECK(_l2_err); } else if (_l2_err == cudaErrorNotSupported) { (void)cudaGetLastError(); }
-        constexpr std::size_t kSinkVecs = 1024;
-        if (flush_bytes <= kSinkVecs * sizeof(uint4)) { return; }
-        const auto* vec_base   = reinterpret_cast<const uint4*>(flush_buf) + kSinkVecs;
-        auto* sink             = reinterpret_cast<uint4*>(flush_buf);
-        const std::size_t vecs = (flush_bytes / sizeof(uint4)) - kSinkVecs;
-        l2_flush_read_kernel<<<1024, 256, 0, stream>>>(vec_base, vecs, sink);
-    };
-
-    for (int i = 0; i < std::max(warmup, 3); ++i) {
-        flush_l2();
-        run_once();
+        CUDA_CHECK(cudaEventSynchronize(ev_stop_));
+        float ms = 0.0F;
+        CUDA_CHECK(cudaEventElapsedTime(&ms, ev_start_, ev_stop_));
+        return (static_cast<double>(ms) * 1000.0) / static_cast<double>(cfg_.calls_per_sample);
     }
-    CUDA_CHECK(cudaStreamSynchronize(stream));
 
+    template <class RestoreFn = NoopRestore>
+    [[nodiscard]] TimingStats run_samples(const L2FlushContext& flush,
+                                          RestoreFn&& restore = {}) const {
+        if (cfg_.cache == CacheProtocol::ColdPerCall) { flush.validate_ready(); }
+        const int warm = std::max(cfg_.warmup, 3);
+        for (int i = 0; i < warm; ++i) { (void)sample_once(flush, restore); }
+        std::vector<double> samples;
+        samples.reserve(static_cast<std::size_t>(cfg_.repeat));
+        for (int i = 0; i < cfg_.repeat; ++i) { samples.push_back(sample_once(flush, restore)); }
+        return summarize_samples(samples);
+    }
+
+    [[nodiscard]] std::size_t kernel_node_count() const noexcept { return kernel_nodes_; }
+    [[nodiscard]] const MeasureConfig& config() const noexcept { return cfg_; }
+
+    static TimingStats summarize_samples(std::vector<double>& samples) {
+        std::sort(samples.begin(), samples.end());
+        TimingStats s{};
+        if (samples.empty()) { return s; }
+        s.min_us    = samples.front();
+        s.median_us = samples[samples.size() / 2];
+        s.p95_us    = samples[std::min(samples.size() - 1, (samples.size() * 95) / 100)];
+        return s;
+    }
+
+private:
+    void destroy() noexcept {
+        if (graph_exec_) {
+            (void)cudaGraphExecDestroy(graph_exec_);
+            graph_exec_ = nullptr;
+        }
+        if (graph_) {
+            (void)cudaGraphDestroy(graph_);
+            graph_ = nullptr;
+        }
+        if (ev_start_) {
+            (void)cudaEventDestroy(ev_start_);
+            ev_start_ = nullptr;
+        }
+        if (ev_stop_) {
+            (void)cudaEventDestroy(ev_stop_);
+            ev_stop_ = nullptr;
+        }
+    }
+
+    cudaStream_t stream_       = nullptr;
+    MeasureConfig cfg_{};
+    cudaEvent_t ev_start_      = nullptr;
+    cudaEvent_t ev_stop_       = nullptr;
+    cudaGraph_t graph_         = nullptr;
+    cudaGraphExec_t graph_exec_ = nullptr;
+    std::size_t kernel_nodes_  = 0;
+};
+
+template <class LaunchFn, class RestoreFn = NoopRestore>
+[[nodiscard]] inline TimingStats measure_op(const DeviceContext& dev, const MeasureConfig& cfg,
+                                            const L2FlushContext& flush, LaunchFn&& launch,
+                                            RestoreFn&& restore = {}) {
+    validate_unindexed_measure_config(cfg);
+    if (cfg.cache == CacheProtocol::ColdPerCall) { flush.validate_ready(); }
+
+    if (cfg.timing != TimingMode::Eager) {
+        auto runner = CapturedGraphRunner::capture(dev, cfg, std::forward<LaunchFn>(launch));
+        return runner.run_samples(flush, std::forward<RestoreFn>(restore));
+    }
+
+    const auto stream    = ninfer::cuda_stream_of(dev.compute_view());
     cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
     CUDA_CHECK(cudaEventCreate(&ev_start));
     CUDA_CHECK(cudaEventCreate(&ev_stop));
-    std::vector<double> samples;
-    samples.reserve(static_cast<std::size_t>(repeat));
 
-    for (int i = 0; i < repeat; ++i) {
-        flush_l2();
+    const int warm = std::max(cfg.warmup, 3);
+    for (int i = 0; i < warm; ++i) {
+        restore();
+        if (cfg.condition_us > 0U) { flush.condition_clocks(stream, cfg.condition_us); }
+        if (cfg.cache == CacheProtocol::ColdPerCall) { flush.evict(stream); }
+        launch();
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+
+    std::vector<double> samples;
+    samples.reserve(static_cast<std::size_t>(cfg.repeat));
+    for (int i = 0; i < cfg.repeat; ++i) {
+        restore();
+        if (cfg.condition_us > 0U) { flush.condition_clocks(stream, cfg.condition_us); }
+        if (cfg.cache == CacheProtocol::ColdPerCall) { flush.evict(stream); }
         CUDA_CHECK(cudaEventRecord(ev_start, stream));
-        run_once();
+        launch();
         CUDA_CHECK(cudaEventRecord(ev_stop, stream));
         CUDA_CHECK(cudaEventSynchronize(ev_stop));
         float ms = 0.0F;
@@ -191,115 +442,65 @@ inline TimingStats measure_op(const DeviceContext& dev, bool use_graph, bool col
 
     CUDA_CHECK(cudaEventDestroy(ev_start));
     CUDA_CHECK(cudaEventDestroy(ev_stop));
-    if (graph_exec) { CUDA_CHECK(cudaGraphExecDestroy(graph_exec)); }
-    if (graph) { CUDA_CHECK(cudaGraphDestroy(graph)); }
-
-    std::sort(samples.begin(), samples.end());
-    TimingStats s{};
-    s.min_us    = samples.front();
-    s.median_us = samples[samples.size() / 2];
-    s.p95_us    = samples[std::min(samples.size() - 1, (samples.size() * 95) / 100)];
-    return s;
+    return CapturedGraphRunner::summarize_samples(samples);
 }
 
-template <class IndexedLaunchFn>
-inline TimingStats measure_op_body_indexed(const DeviceContext& dev, bool use_graph, bool cold_cache,
-                                           int warmup, int repeat, std::size_t flush_bytes,
-                                           std::uint64_t* flush_buf, int graph_batch,
-                                           IndexedLaunchFn&& fn) {
-    const int batch = std::max(1, graph_batch);
-    if (!use_graph) {
-        return measure_op(dev, false, cold_cache, warmup, repeat, flush_bytes, flush_buf,
-                          [&]() { fn(0); });
-    }
-    const auto stream          = ninfer::cuda_stream_of(dev.compute_view());
-    cudaEvent_t ev_start       = nullptr;
-    cudaEvent_t ev_stop        = nullptr;
-    cudaGraph_t graph          = nullptr;
-    cudaGraphExec_t graph_exec = nullptr;
-    CUDA_CHECK(cudaEventCreate(&ev_start));
-    CUDA_CHECK(cudaEventCreate(&ev_stop));
-
-    // One uncaptured warmup run so any lazy driver/plan init is done before capture.
-    fn(0);
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-
-    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
-    CUDA_CHECK(cudaEventRecordWithFlags(ev_start, stream, cudaEventRecordExternal));
-    for (int b = 0; b < batch; ++b) { fn(b); }
-    CUDA_CHECK(cudaEventRecordWithFlags(ev_stop, stream, cudaEventRecordExternal));
-    CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
-    CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
-
-    auto flush_l2 = [&]() {
-        if (!cold_cache || !flush_buf || flush_bytes < 64) { return; }
-        CUDA_CHECK(cudaStreamSynchronize(stream));
-        if (const auto _l2_err = cudaCtxResetPersistingL2Cache();
-            _l2_err != cudaSuccess && _l2_err != cudaErrorNotSupported) {
-            CUDA_CHECK(_l2_err);
-        } else if (_l2_err == cudaErrorNotSupported) {
-            (void)cudaGetLastError();
+// Interleaved A/B/B/A paired comparison using two pre-captured runners to cancel clock drift.
+template <class RestoreFn = NoopRestore>
+[[nodiscard]] inline std::pair<TimingStats, TimingStats>
+measure_paired_interleaved(const CapturedGraphRunner& a, const CapturedGraphRunner& b,
+                           const L2FlushContext& flush, int warmup, int repeat,
+                           RestoreFn&& restore = {}) {
+    std::vector<double> sa, sb;
+    sa.reserve(static_cast<std::size_t>(repeat));
+    sb.reserve(static_cast<std::size_t>(repeat));
+    const int w = std::max(warmup, 3);
+    for (int j = -w; j < repeat; ++j) {
+        const bool b_first = ((j & 1) != 0);
+        if (!b_first) {
+            const double ta = a.sample_once(flush, restore);
+            const double tb = b.sample_once(flush, restore);
+            if (j >= 0) { sa.push_back(ta); sb.push_back(tb); }
+        } else {
+            const double tb = b.sample_once(flush, restore);
+            const double ta = a.sample_once(flush, restore);
+            if (j >= 0) { sa.push_back(ta); sb.push_back(tb); }
         }
-        constexpr std::size_t kSinkVecs = 1024;
-        if (flush_bytes <= kSinkVecs * sizeof(uint4)) { return; }
-        const auto* vec_base   = reinterpret_cast<const uint4*>(flush_buf) + kSinkVecs;
-        auto* sink             = reinterpret_cast<uint4*>(flush_buf);
-        const std::size_t vecs = (flush_bytes / sizeof(uint4)) - kSinkVecs;
-        l2_flush_read_kernel<<<1024, 256, 0, stream>>>(vec_base, vecs, sink);
-    };
-
-    for (int i = 0; i < std::max(warmup, 3); ++i) {
-        flush_l2();
-        CUDA_CHECK(cudaGraphLaunch(graph_exec, stream));
     }
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-
-    std::vector<double> samples;
-    samples.reserve(static_cast<std::size_t>(repeat));
-    for (int i = 0; i < repeat; ++i) {
-        flush_l2();
-        CUDA_CHECK(cudaGraphLaunch(graph_exec, stream));
-        CUDA_CHECK(cudaEventSynchronize(ev_stop));
-        float ms = 0.0F;
-        CUDA_CHECK(cudaEventElapsedTime(&ms, ev_start, ev_stop));
-        samples.push_back((static_cast<double>(ms) * 1000.0) / static_cast<double>(batch));
-    }
-
-    CUDA_CHECK(cudaGraphExecDestroy(graph_exec));
-    CUDA_CHECK(cudaGraphDestroy(graph));
-    CUDA_CHECK(cudaEventDestroy(ev_start));
-    CUDA_CHECK(cudaEventDestroy(ev_stop));
-
-    std::sort(samples.begin(), samples.end());
-    TimingStats s{};
-    s.min_us    = samples.front();
-    s.median_us = samples[samples.size() / 2];
-    s.p95_us    = samples[std::min(samples.size() - 1, (samples.size() * 95) / 100)];
-    return s;
+    return {CapturedGraphRunner::summarize_samples(sa),
+            CapturedGraphRunner::summarize_samples(sb)};
 }
 
-template <class LaunchFn>
-inline TimingStats measure_op_body(const DeviceContext& dev, bool use_graph, bool cold_cache,
-                                   int warmup, int repeat, std::size_t flush_bytes,
-                                   std::uint64_t* flush_buf, LaunchFn&& fn,
-                                   int graph_batch = 1) {
-    if (cold_cache && graph_batch > 1) {
-        throw std::invalid_argument(
-            "measure_op_body: cold_cache=true with graph_batch>1 reuses identical buffers in L2; "
-            "use graph_batch=1 for per-call L2 eviction or measure_op_body_indexed with full buffer rotation");
-    }
-    return measure_op_body_indexed(dev, use_graph, cold_cache, warmup, repeat, flush_bytes,
-                                   flush_buf, graph_batch, [&](int) { fn(); });
-}
-
-inline double measure_graph_kernel_gap_us(const DeviceContext& dev, int chain_len = 256) {
+// Measures graph-internal back-to-back empty kernel gap (explicitly WarmUpperBound).
+[[nodiscard]] inline double measure_graph_kernel_gap_us(const DeviceContext& dev,
+                                                        const L2FlushContext& flush,
+                                                        int chain_len = 256) {
     DeviceBuffer sink_buf(dev.device_id(), sizeof(std::uint32_t));
-    auto* sink = reinterpret_cast<std::uint32_t*>(sink_buf.data());
+    auto* sink        = reinterpret_cast<std::uint32_t*>(sink_buf.data());
     const auto stream = ninfer::cuda_stream_of(dev.compute_view());
-    const auto st = measure_op_body_indexed(
-        dev, true, false, 5, 20, 0, nullptr, chain_len,
-        [&](int b) { graph_gap_noop_kernel<<<1, 32, 0, stream>>>(sink, static_cast<std::uint32_t>(b)); });
+    std::uint32_t seq = 0;
+    const MeasureConfig cfg{
+        .cache            = CacheProtocol::WarmUpperBound,
+        .timing           = TimingMode::GraphBody,
+        .warmup           = 5,
+        .repeat           = 20,
+        .calls_per_sample = std::max(1, chain_len),
+    };
+    const auto st = measure_op(dev, cfg, flush, [&]() {
+        graph_gap_noop_kernel<<<1, 32, 0, stream>>>(sink, seq++);
+    });
     return st.median_us;
+}
+
+inline void print_audit_footer(const L2FlushContext& flush, const MeasureConfig& cfg,
+                               const HardwareRoofline& hw, const AuditSummary& audit) {
+    std::printf(
+        "[BENCH_AUDIT] protocol=%s%s%s timing=%s calls=%d flush=%zuMiB(%.1fx L2) "
+        "live_read=%.1fGB/s profile_read=%.1fGB/s points=%zu check_over_live_bw=%zu\n",
+        protocol_name(cfg.cache), cfg.cache == CacheProtocol::WarmUpperBound ? " " : "",
+        warm_marker(cfg.cache), timing_name(cfg.timing), cfg.calls_per_sample,
+        flush.bytes() >> 20, flush.l2_multiplier(), hw.live_read_gbs, hw.sustained_read_gbs,
+        audit.points, audit.over_live_bw_hits);
 }
 
 inline std::vector<std::int32_t> parse_tokens(const std::string& s) {

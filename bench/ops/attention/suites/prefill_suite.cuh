@@ -5,8 +5,8 @@
 namespace ninfer::ops::bench_attn {
 
 inline void run_prefill_suite(const DeviceContext& dev, const bench::HardwareRoofline& hw,
-                              const BenchConfig& cfg, std::uint64_t* flush_buf,
-                              std::size_t flush_bytes, std::vector<BenchRecord>& out) {
+                              const BenchConfig& cfg, const bench::L2FlushContext& flush,
+                              std::vector<BenchRecord>& out) {
     const auto exec      = dev.compute_view();
     const bool use_graph = resolve_graph(cfg, false);
     const AttentionHeadGeometry g{256, 24, 4};
@@ -61,7 +61,7 @@ inline void run_prefill_suite(const DeviceContext& dev, const bench::HardwareRoo
             const Tensor empty_t{};
 
             auto ts = time_attn_op(
-                dev, cfg, use_graph, flush_bytes, flush_buf,
+                dev, cfg, use_graph, flush,
                 [&]() {
                     ws.reset();
                     causal_paged_attention(dq, dk, dv, dpos.tensor, empty_t, dtbl.tensor, g,

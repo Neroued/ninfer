@@ -10,8 +10,8 @@ struct RaggedScenario {
 };
 
 inline void run_ragged_suite(const DeviceContext& dev, const bench::HardwareRoofline& hw,
-                             const BenchConfig& cfg, std::uint64_t* flush_buf,
-                             std::size_t flush_bytes, std::vector<BenchRecord>& out) {
+                             const BenchConfig& cfg, const bench::L2FlushContext& flush,
+                             std::vector<BenchRecord>& out) {
     const auto exec      = dev.compute_view();
     const bool use_graph = resolve_graph(cfg, false);
     const AttentionHeadGeometry g{256, 24, 4};
@@ -114,8 +114,8 @@ inline void run_ragged_suite(const DeviceContext& dev, const bench::HardwareRoof
             opts.hadamard_k = fmt.hadamard_k;
             opts.hadamard_v = fmt.hadamard_v;
 
-            auto ts = bench::measure_op(
-                dev, use_graph, cfg.cold_cache, cfg.warmup, cfg.repeat, flush_bytes, flush_buf,
+            auto ts = time_attn_op(
+                dev, cfg, use_graph, flush,
                 [&]() {
                     ws.reset();
                     causal_paged_attention(dq, dk, dv, rb, g, kv.track, 0, ws, dout, exec, opts);

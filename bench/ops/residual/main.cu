@@ -38,9 +38,10 @@ struct BenchCfg {
     bool use_graph    = true;
     bool cold_cache   = true;
     bool inplace      = false;
-    int warmup        = 10;
-    int repeat        = 50;
-    int graph_batch   = 1;
+    int warmup            = 10;
+    int repeat            = 50;
+    int graph_batch       = 1;
+    std::size_t flush_mib = 0;
 };
 
 __device__ __forceinline__ std::uint32_t res_hash32(std::uint32_t x) {
@@ -171,21 +172,27 @@ DevWeight make_w(const DeviceContext& dev, QType qt, int N, int K, std::uint32_t
     return dw;
 }
 
+MeasureConfig make_measure_cfg(const BenchCfg& cfg) {
+    return MeasureConfig{
+        .cache            = cfg.cold_cache ? CacheProtocol::ColdPerCall
+                                           : CacheProtocol::WarmUpperBound,
+        .timing           = cfg.use_graph ? TimingMode::GraphBody : TimingMode::Eager,
+        .warmup           = cfg.warmup,
+        .repeat           = cfg.repeat,
+        .calls_per_sample = cfg.graph_batch,
+    };
+}
+
 template <class LaunchFn>
-TimingStats run_timing(const DeviceContext& dev, const BenchCfg& cfg, std::size_t flush_bytes,
-                       std::uint64_t* flush_buf, LaunchFn&& fn) {
-    if (cfg.use_graph) {
-        return measure_op_body(dev, true, cfg.cold_cache, cfg.warmup, cfg.repeat, flush_bytes,
-                               flush_buf, std::forward<LaunchFn>(fn), cfg.graph_batch);
-    }
-    return measure_op(dev, false, cfg.cold_cache, cfg.warmup, cfg.repeat, flush_bytes, flush_buf,
-                      std::forward<LaunchFn>(fn));
+TimingStats run_timing(const DeviceContext& dev, const BenchCfg& cfg, const L2FlushContext& flush,
+                       LaunchFn&& fn) {
+    return measure_op(dev, make_measure_cfg(cfg), flush, std::forward<LaunchFn>(fn));
 }
 
 #include "mhc_suite.cuh"
 
-void bench_hc_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t flush_bytes,
-                    std::uint64_t* flush_buf) {
+void bench_hc_suite(const DeviceContext& dev, const BenchCfg& cfg, const L2FlushContext& flush,
+                    const HardwareRoofline& hw, AuditSummary& audit) {
     const auto exec = dev.compute_view();
     const auto& info = common::target_chip_profile(dev.device_id());
     const double peak_bw = info.hbm_bw_gbps;
@@ -253,7 +260,7 @@ void bench_hc_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t f
                     };
                     launch();
                     CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
-                    const auto st = run_timing(dev, cfg, flush_bytes, flush_buf, launch);
+                    const auto st = run_timing(dev, cfg, flush, launch);
                     // Logical bytes for weights (including FP8 row scales) and external tensors.
                     const double weight_bytes = wd.qbuf.size() + wu.qbuf.size() + wd.sbuf.size() +
                                                 wu.sbuf.size() + (final_mix ? 0 : wi.qbuf.size());
@@ -264,20 +271,25 @@ void bench_hc_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t f
                     const char* op = combine ? (final_mix ? "combine_final" : "combine")
                                              : (final_mix ? "final" : "mix");
                     const double tc_peak   = (c.qt == QType::BF16) ? peak_bf16_tf : peak_fp8_tf;
+                    const auto chk = evaluate_roofline_check(
+                        hw, st, WorkloadModel::total_io(tot_bytes, flops, tc_peak),
+                        make_measure_cfg(cfg).cache);
+                    audit.record(chk);
                     const double rf_us     = std::max(tot_bytes / (peak_bw * 1e3), flops / (tc_peak * 1e6));
                     const double eff_bw    = tot_bytes / (st.median_us * 1e3);
                     const double eff_tf    = flops / (st.median_us * 1e6);
                     const double rf_pct    = 100.0 * rf_us / st.median_us;
-                    std::printf("%-22s %-13s %5d | %8.3f %8.1f %7.2f %7.2f | %5.1f%%\n", c.name, op, M, st.median_us,
-                                eff_bw, eff_tf, rf_us, rf_pct);
+                    std::printf("%-22s %-13s %5d | %8.3f %8.1f %7.2f %7.2f | %5.1f%%%s\n", c.name, op, M, st.median_us,
+                                eff_bw, eff_tf, rf_us, rf_pct,
+                                chk.flag_over_live_bw ? " [CHECK:OVER_LIVE_BW]" : "");
                 }
             }
         }
     }
 }
 
-void bench_ple_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t flush_bytes,
-                     std::uint64_t* flush_buf) {
+void bench_ple_suite(const DeviceContext& dev, const BenchCfg& cfg, const L2FlushContext& flush,
+                     const HardwareRoofline& hw, AuditSummary& audit) {
     const auto exec = dev.compute_view();
     std::printf("\n=== PLE Benchmark (Lookup 3-Format + ple_gate_conv_add Cluster & Large) ===\n");
 
@@ -364,11 +376,15 @@ void bench_ple_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t 
                 before.token_ids_field.per_layer_bytes = 8;
                 before.token_ids_field.layers        = 1;
 
-                const auto st = run_timing(dev, cfg, flush_bytes, flush_buf, [&]() {
+                const auto st = run_timing(dev, cfg, flush, [&]() {
                     ngram_embedding_lookup(dids.t, dval.t, before, hash, 2, shards, demb.t, exec);
                 });
                 // Logical bytes: 16 rows read and one BF16 embedding written per token
                 const double bytes = static_cast<double>(T) * B * 16.0 * (row_bytes + 2.0 * width);
+                const auto chk = evaluate_roofline_check(
+                    hw, st, WorkloadModel::total_io(bytes, 0.0, 0.0, /*intra_call_reuse=*/true),
+                    make_measure_cfg(cfg).cache);
+                audit.record(chk);
                 const double bw    = bytes / (st.median_us * 1e3);
                 std::printf("PLE_lookup %-20s H=%4u T=%4d B=%3d | med=%8.3f us | BW=%7.1f GB/s (%5.1f%%) | MEM\n",
                             lc.name, width * 16, T, B, st.median_us, bw, 100.0 * bw / peak_bw);
@@ -438,7 +454,7 @@ void bench_ple_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t 
             PleGateParameters gp{dnk.t, dnq.t, dnc.t, 1e-6F};
             PleConvNormOutput no{dhcw.t, 1e-6F, dnorm.t};
 
-            const auto st = run_timing(dev, cfg, flush_bytes, flush_buf, [&]() {
+            const auto st = run_timing(dev, cfg, flush, [&]() {
                 ple_gate_conv_add(proj, dres.t, gp, dkern.t, dvc.t, sv_before, nullptr, &sv_after,
                                   &dlv.t, dres_out.t, &no, ws, exec);
             });
@@ -447,9 +463,13 @@ void bench_ple_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t 
             // Per seq state: read history(min(T,9)? no: full 9 cols shift/read) + write after(9 cols) = 18*4H*2B
             // Weights: 4 norm vecs (4*4H) + 4 conv taps (4*4H) = 32*H*2B
             const double bytes = (17.0 * H * T * B + 72.0 * H * B + 32.0 * H) * 2.0;
+            const auto chk     = evaluate_roofline_check(
+                hw, st, WorkloadModel::total_io(bytes), make_measure_cfg(cfg).cache);
+            audit.record(chk);
             const double bw    = bytes / (st.median_us * 1e3);
-            std::printf("PLE_gate_conv_add H=%4d T=%4d B=%3d | med=%8.3f us | BW=%7.1f GB/s (%5.1f%%) | MEM\n",
-                        H, T, B, st.median_us, bw, 100.0 * bw / peak_bw);
+            std::printf("PLE_gate_conv_add H=%4d T=%4d B=%3d | med=%8.3f us | BW=%7.1f GB/s (%5.1f%%) | MEM%s\n",
+                        H, T, B, st.median_us, bw, 100.0 * bw / peak_bw,
+                        chk.flag_over_live_bw ? " [CHECK:OVER_LIVE_BW]" : "");
         }
     }
 
@@ -496,19 +516,23 @@ void bench_ple_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t 
             sv_after.state.src_offsets = d_do.t;
             sv_after.state.dst_offsets = d_do.t;
             PleConvRecordReadView rv{drec.t, d_ro.t};
-            const auto st = run_timing(dev, cfg, flush_bytes, flush_buf, [&]() {
+            const auto st = run_timing(dev, cfg, flush, [&]() {
                 ple_state_extract(sv_before, rv, d_acc.t, sv_after, d_lv.t, exec);
             });
             const double bytes = 18.0 * D * B * 2.0;
+            const auto chk     = evaluate_roofline_check(
+                hw, st, WorkloadModel::total_io(bytes), make_measure_cfg(cfg).cache);
+            audit.record(chk);
             const double bw    = bytes / (st.median_us * 1e3);
-            std::printf("PLE_state_extract H=%4d R=%2d B=%3d | med=%8.3f us | BW=%7.1f GB/s (%5.1f%%) | MEM\n",
-                        H, R, B, st.median_us, bw, 100.0 * bw / peak_bw);
+            std::printf("PLE_state_extract H=%4d R=%2d B=%3d | med=%8.3f us | BW=%7.1f GB/s (%5.1f%%) | MEM%s\n",
+                        H, R, B, st.median_us, bw, 100.0 * bw / peak_bw,
+                        chk.flag_over_live_bw ? " [CHECK:OVER_LIVE_BW]" : "");
         }
     }
 }
 
-void bench_dgc_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t flush_bytes,
-                     std::uint64_t* flush_buf) {
+void bench_dgc_suite(const DeviceContext& dev, const BenchCfg& cfg, const L2FlushContext& flush,
+                     const HardwareRoofline& hw, AuditSummary& audit) {
     const auto exec = dev.compute_view();
     std::printf("\n=== Dynamic Grouped Conv Benchmark (H=5120, W=1..2048, B=1..256, group=16) ===\n");
     const int H = 5120, G = H / 16;
@@ -524,15 +548,19 @@ void bench_dgc_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t 
         opts.side       = 1;
         opts.residual   = &dres.t;
         Tensor& out_t = cfg.inplace ? dres.t : dout.t;
-        const auto st = run_timing(dev, cfg, flush_bytes, flush_buf, [&]() {
+        const auto st = run_timing(dev, cfg, flush, [&]() {
             dynamic_grouped_conv(dx.t, dbase.t, ddel.t, out_t, exec, opts);
         });
         const double peak_bw = common::target_chip_profile(dev.device_id()).hbm_bw_gbps;
         // Read x(H*W*B) + res(H*W*B) + delta(4*G*W*B) + base(4*H) + write out(H*W*B), all BF16
         const double bytes = (3.0 * H * W * B + 4.0 * G * W * B + 4.0 * H) * 2.0;
+        const auto chk     = evaluate_roofline_check(
+            hw, st, WorkloadModel::total_io(bytes), make_measure_cfg(cfg).cache);
+        audit.record(chk);
         const double bw    = bytes / (st.median_us * 1e3);
-        std::printf("dynamic_grouped_conv H=%d W=%4d B=%3d | med=%8.3f us | BW=%7.1f GB/s (%5.1f%%) | MEM\n",
-                    H, W, B, st.median_us, bw, 100.0 * bw / peak_bw);
+        std::printf("dynamic_grouped_conv H=%d W=%4d B=%3d | med=%8.3f us | BW=%7.1f GB/s (%5.1f%%) | MEM%s\n",
+                    H, W, B, st.median_us, bw, 100.0 * bw / peak_bw,
+                    chk.flag_over_live_bw ? " [CHECK:OVER_LIVE_BW]" : "");
     }
 }
 
@@ -548,6 +576,7 @@ int main(int argc, char** argv) {
         else if (a == "--inplace" && i + 1 < argc) { cfg.inplace = (std::stoi(argv[++i]) != 0); }
         else if (a == "--warmup" && i + 1 < argc) { cfg.warmup = std::stoi(argv[++i]); }
         else if (a == "--repeat" && i + 1 < argc) { cfg.repeat = std::stoi(argv[++i]); }
+        else if (a == "--flush-mib" && i + 1 < argc) { cfg.flush_mib = std::stoull(argv[++i]); }
         else if (a == "--mhc-columns" && i + 1 < argc) {
             std::istringstream columns(argv[++i]);
             std::string item;
@@ -564,18 +593,20 @@ int main(int argc, char** argv) {
         else if (a == "--body-timing") { cfg.use_graph = true; }
         else if (a == "--graph-batch" && i + 1 < argc) { cfg.graph_batch = std::stoi(argv[++i]); }
     }
-    DeviceContext dev(0);
-    const auto& info = common::target_chip_profile(dev.device_id());
-    const std::size_t flush_bytes = std::max<std::size_t>(128ULL << 20, info.l2_bytes * 2ULL);
-    DeviceBuffer flush_buf(dev.device_id(), flush_bytes);
-    CUDA_CHECK(cudaMemset(flush_buf.data(), 0, flush_bytes));
-    auto* fptr = reinterpret_cast<std::uint64_t*>(flush_buf.data());
+    const auto mcfg = make_measure_cfg(cfg);
+    validate_unindexed_measure_config(mcfg);
 
-    wake_gpu_clocks(dev, fptr, flush_bytes);
-    if (cfg.suite == "all" || cfg.suite == "mhc") { bench_mhc_suite(dev, cfg, flush_bytes, fptr); }
+    DeviceContext dev(0);
+    L2FlushContext flush(dev, cfg.flush_mib << 20);
+    flush.wake_clocks(dev);
+    const auto hw = detect_roofline(dev, &flush);
+    AuditSummary audit{};
+
+    if (cfg.suite == "all" || cfg.suite == "mhc") { bench_mhc_suite(dev, cfg, flush, hw, audit); }
     const bool has_hc_ple = ops::common::target_capabilities().has_hc_ple;
-    if ((cfg.suite == "all" && has_hc_ple) || cfg.suite == "hc") { bench_hc_suite(dev, cfg, flush_bytes, fptr); }
-    if ((cfg.suite == "all" && has_hc_ple) || cfg.suite == "ple") { bench_ple_suite(dev, cfg, flush_bytes, fptr); }
-    if (cfg.suite == "all" || cfg.suite == "dgc") { bench_dgc_suite(dev, cfg, flush_bytes, fptr); }
+    if ((cfg.suite == "all" && has_hc_ple) || cfg.suite == "hc") { bench_hc_suite(dev, cfg, flush, hw, audit); }
+    if ((cfg.suite == "all" && has_hc_ple) || cfg.suite == "ple") { bench_ple_suite(dev, cfg, flush, hw, audit); }
+    if (cfg.suite == "all" || cfg.suite == "dgc") { bench_dgc_suite(dev, cfg, flush, hw, audit); }
+    print_audit_footer(flush, mcfg, hw, audit);
     return 0;
 }

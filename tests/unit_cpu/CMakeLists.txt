@@ -71,6 +71,10 @@ ninfer_add_unit_test(test_weight_meta
           "${PROJECT_SOURCE_DIR}/src/models/common/dflash/pp_relay.cpp"
           "${PROJECT_SOURCE_DIR}/src/models/common/qwen/vision/preprocessor.cpp"
           "${PROJECT_SOURCE_DIR}/src/models/common/qwen/vision/media_cache.cpp"
+          test_glm_vision.cpp
+          "${PROJECT_SOURCE_DIR}/src/models/glm5next/vision/preprocessor_config.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/glm5next/vision/preprocessor.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/glm5next/vision/media_cache.cpp"
   LIBS ninfer_base ninfer_io ninfer_context ninfer_weight_meta ninfer_model_contract ninfer_media ninfer_artifact ninfer_distributed
   PRIVATE_INCLUDES "${PROJECT_SOURCE_DIR}/src/models"
 )

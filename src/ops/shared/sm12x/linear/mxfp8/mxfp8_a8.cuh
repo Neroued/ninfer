@@ -1,6 +1,7 @@
-#include "shared/sm12x/linear/core/occ_probe.cuh"
-#include "cuda_bridge.h"
 #pragma once
+
+#include "cuda_bridge.h"
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 
 #include "pdl.cuh"
 #include "shared/sm12x/linear/mxfp8/mxfp8_operands.cuh"
@@ -139,8 +140,10 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void mxfp8_a8_mma_
     pdl::wait_for_dependencies();
 #pragma unroll
     for (int slot = 0; slot < ST; ++slot) {
-        stage(slot, slot);
-        common::cp_commit();
+        if (slot < tiles) {
+            stage(slot, slot);
+            common::cp_commit();
+        }
     }
     float acc[S::kMmaRows][S::kMmaTokens][4]{};
 #pragma unroll 1
@@ -224,20 +227,36 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void mxfp8_a8_mma_
         }
     }
     if (tid == 0) { pdl::trigger_dependents(); }
-    native_fp8_finish<S, Full>(output, epilogue, raw, acc, row_begin, token_begin, p.rows,
-                               p.tokens);
+    if constexpr (std::is_same_v<Output, Mxfp8SingleSegOutput>) {
+        const ContiguousBf16Output bound = output.bind(row_begin);
+        const ShiftedContiguousBf16Output shifted{bound.data, bound.ld, -row_begin};
+        const WarpFragmentStoreAdapter<Epilogue, false, true> adapter(epilogue);
+        native_fp8_finish<S, Full>(shifted, adapter, raw, acc, row_begin, token_begin, p.rows,
+                                   p.tokens);
+    } else {
+        native_fp8_finish<S, Full>(output, epilogue, raw, acc, row_begin, token_begin, p.rows,
+                                   p.tokens);
+    }
 }
 
 template <class S, class Output, class Epilogue, class Rows = Fp8IdentityRows>
 void launch_mxfp8_a8_mma(const Mxfp8A8Operands& p, Output output, Epilogue epilogue,
                          int dev, cudaStream_t stream, Rows rows = {}, bool join_pdl = false) {
-    if (sm12x::maybe_capture_occ(
-            mxfp8_a8_mma_kernel<S, true, Output, Epilogue, Rows>,
-            S::kThreads, Mxfp8A8Storage<S, Epilogue>::kBytes)) {
+    const bool is_full = (p.tokens % S::kBlockTokens == 0 && p.rows % S::kBlockRows == 0);
+    if (sm12x::occ_probe_active()) [[unlikely]] {
+        constexpr int bytes     = Mxfp8A8Storage<S, Epilogue>::kBytes;
+        constexpr int dyn_bytes = (bytes > 48 * 1024) ? bytes : 0;
+        if (is_full) {
+            (void)sm12x::maybe_capture_occ(mxfp8_a8_mma_kernel<S, true, Output, Epilogue, Rows>,
+                                           S::kThreads, dyn_bytes);
+        } else {
+            (void)sm12x::maybe_capture_occ(mxfp8_a8_mma_kernel<S, false, Output, Epilogue, Rows>,
+                                           S::kThreads, dyn_bytes);
+        }
         return;
     }
     validate_native_fp8<S>(p);
-    if (!p.x_scales || p.k % S::kBlockK || p.k / S::kBlockK < S::kStages)
+    if (!p.x_scales || p.k % S::kBlockK || p.k / S::kBlockK < 1)
         throw std::invalid_argument("MXFP8 MMA requires complete K tiles and activation scales");
     const int grid =
         common::div_up(p.rows, S::kBlockRows) * common::div_up(p.tokens, S::kBlockTokens);
@@ -254,7 +273,7 @@ void launch_mxfp8_a8_mma(const Mxfp8A8Operands& p, Output output, Epilogue epilo
             CUDA_CHECK(cudaGetLastError());
         }
     };
-    if (p.tokens % S::kBlockTokens == 0 && p.rows % S::kBlockRows == 0)
+    if (is_full)
         launch.template operator()<true>();
     else
         launch.template operator()<false>();

@@ -6,6 +6,8 @@
 #include "shared/sm12x/primitives/mma.cuh"
 #include "shared/sm12x/primitives/pipeline.cuh"
 #include "shared/cuda/primitives/quant/fp8.cuh"
+#include "shared/sm12x/linear/core/tile_scheduler.cuh"
+#include "shared/sm12x/linear/epilogue/single_seg_split.cuh"
 #include "shared/sm12x/linear/fp8_block/fp8_block_operands.cuh"
 #include "shared/sm12x/linear/fp8_common/native_common.cuh"
 #include "shared/sm12x/linear/fp8_common/fp8_tma_map.cuh"
@@ -85,7 +87,7 @@ inline constexpr int fp8_block_tma_scratch_bytes = [] {
 template <class S, bool Full, bool Partial, class O, class E, bool PairedRows = false>
 __device__ __forceinline__ void
 fp8_block_a16_tma_body(const Fp8TmaDescriptors& maps, Fp8BlockA16Operands<> p, O output, E epilogue,
-                       int token_offset, int tile_idx, int first_k_tile, int tiles,
+                       int token_offset, int ri, int ti, int first_k_tile, int tiles,
                        float* partials) {
     constexpr int BR = S::kBlockRows, BT = S::kBlockTokens, BK = S::kBlockK, ST = S::kStages;
     static_assert(!PairedRows || (!Partial && (S::kWarpsRows % 2) == 0));
@@ -94,8 +96,6 @@ fp8_block_a16_tma_body(const Fp8TmaDescriptors& maps, Fp8BlockA16Operands<> p, O
     auto* inputs  = reinterpret_cast<__nv_bfloat16*>(raw + ST * BR * BK);
     auto* full    = reinterpret_cast<std::uint64_t*>(raw + fp8_block_tma_scratch_bytes<S, E>);
     auto* empty   = full + ST;
-    int ri, ti;
-    native_fp8_tile<S>(tile_idx, p.rows, p.tokens, ri, ti);
     const int rb = ri * (PairedRows ? BR / 2 : BR), tb = token_offset + ti * BT,
               K   = S::kStaticK ? S::kStaticK : p.k;
     const int tid = threadIdx.x, lane = tid & 31;
@@ -208,7 +208,7 @@ fp8_block_a16_tma_body(const Fp8TmaDescriptors& maps, Fp8BlockA16Operands<> p, O
             if (lane == 0) common::cta_mbarrier_arrive(empty + slot);
         }
     }
-    __syncthreads();
+    asm volatile("bar.sync 1, %0;" ::"r"(S::kConsumerThreads) : "memory");
 
     if (tid == 0) { pdl::trigger_dependents(); }
     if constexpr (Partial) {
@@ -220,6 +220,12 @@ fp8_block_a16_tma_body(const Fp8TmaDescriptors& maps, Fp8BlockA16Operands<> p, O
                 for (int j = 0; j < 4; ++j)
                     partials[((r * S::kMmaTokens + t) * 4 + j) * S::kConsumerThreads + tid] =
                         accum[r][t][j];
+    } else if constexpr (std::is_same_v<O, SplitBf16Output>) {
+        // Single-segment invariant guaranteed by router (split_bm_gcd % BR == 0).
+        const ContiguousBf16Output bound = SingleSegTileBind{}(output.plan, rb);
+        const ShiftedContiguousBf16Output fast_out{bound.data, bound.ld, -rb};
+        native_fp8_finish<Fp8BlockTmaConsumerSchedule<S>, Full>(
+            fast_out, epilogue, raw, accum, rb, tb, p.rows, token_offset + p.tokens);
     } else {
         native_fp8_finish<Fp8BlockTmaConsumerSchedule<S>, Full>(
             output, epilogue, raw, accum, rb, tb, p.rows, token_offset + p.tokens);
@@ -231,8 +237,21 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void fp8_block_a16
     const __grid_constant__ Fp8TmaDescriptors maps, Fp8BlockA16Operands<> p, O output, E epilogue,
     int token_offset) {
     const int k = S::kStaticK ? S::kStaticK : p.k;
+    int ri = 0, ti = 0;
+    native_fp8_tile<S>(static_cast<int>(blockIdx.x), p.rows, p.tokens, ri, ti);
     fp8_block_a16_tma_body<S, Full, false, O, E, PairedRows>(
-        maps, p, output, epilogue, token_offset, int(blockIdx.x), 0, k / S::kBlockK, nullptr);
+        maps, p, output, epilogue, token_offset, ri, ti, 0, k / S::kBlockK, nullptr);
+}
+
+template <class S, bool Full, class O, class E, bool PairedRows = false>
+__global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void fp8_block_a16_tma_scheduled_kernel(
+    const __grid_constant__ Fp8TmaDescriptors maps, Fp8BlockA16Operands<> p, O output, E epilogue,
+    int token_offset, RuntimeTileSchedule sched) {
+    const int k = S::kStaticK ? S::kStaticK : p.k;
+    int ri = 0, ti = 0;
+    decode_raster_coords(sched, static_cast<int>(blockIdx.x), ri, ti);
+    fp8_block_a16_tma_body<S, Full, false, O, E, PairedRows>(
+        maps, p, output, epilogue, token_offset, ri, ti, 0, k / S::kBlockK, nullptr);
 }
 
 template <class S, bool PairedRows = false>
@@ -252,25 +271,34 @@ inline constexpr int fp8_block_a16_tma_bytes =
 // Descriptors and scratch are launch-owned. Transfer slices cannot split a K128 scale group.
 template <class S, bool PairedRows = false, class O, class E>
 void launch_fp8_block_a16_tma(const Fp8BlockA16Operands<>& p, O output, E epilogue,
-                              int dev, cudaStream_t stream) {
-    if (sm12x::maybe_capture_occ(
-            fp8_block_a16_tma_kernel<S, true, O, E, PairedRows>,
-            S::kThreads, fp8_block_a16_tma_bytes<S, E>)) {
-        return;
-    }
-    const auto maps     = fp8_block_a16_tma_descriptors<S, PairedRows>(p);
+                              const RuntimeTileSchedule& sched, int dev, cudaStream_t stream) {
     constexpr int bytes = fp8_block_a16_tma_bytes<S, E>;
     static_assert(bytes <= 99 * 1024);
+    if (sm12x::occ_probe_active()) [[unlikely]] {
+        const bool full_tokens = (p.tokens % S::kBlockTokens) == 0;
+        if (full_tokens) {
+            (void)sm12x::maybe_capture_occ(
+                fp8_block_a16_tma_scheduled_kernel<S, true, O, E, PairedRows>, S::kThreads, bytes);
+        } else {
+            (void)sm12x::maybe_capture_occ(
+                fp8_block_a16_tma_scheduled_kernel<S, false, O, E, PairedRows>, S::kThreads, bytes);
+        }
+        return;
+    }
+    const auto maps = fp8_block_a16_tma_descriptors<S, PairedRows>(p);
+    const common::RasterPlan rp{sched.raster_order,
+                                sched.group_size > 0 ? sched.group_size : S::kRasterGroupRows};
     common::for_each_token_slice(p.tokens, S::kBlockTokens, [&](int offset, int count) {
-        auto slice        = p;
-        slice.tokens      = count;
-        const auto blocks = common::div_up(p.rows, S::kBlockRows) *
-                            common::div_up(count, S::kBlockTokens);
+        auto slice       = p;
+        slice.tokens     = count;
+        const auto s_sch = make_runtime_schedule(p.rows, count, p.k, S::kBlockRows,
+                                                 S::kBlockTokens, S::kBlockK, rp, {});
+        const auto blocks = static_cast<unsigned>(s_sch.grid_ctas);
         const auto run = [&]<bool Full>() {
-            constexpr auto fn = fp8_block_a16_tma_kernel<S, Full, O, E, PairedRows>;
+            constexpr auto fn = fp8_block_a16_tma_scheduled_kernel<S, Full, O, E, PairedRows>;
             common::prepare_shared<bytes, fn, true>(dev);
-            fn<<<unsigned(blocks), S::kThreads, bytes, stream>>>(maps, slice, output, epilogue,
-                                                                 offset);
+            fn<<<blocks, S::kThreads, bytes, stream>>>(maps, slice, output, epilogue, offset,
+                                                       s_sch);
             CUDA_CHECK(cudaGetLastError());
         };
         if (count % S::kBlockTokens == 0)
@@ -278,5 +306,14 @@ void launch_fp8_block_a16_tma(const Fp8BlockA16Operands<>& p, O output, E epilog
         else
             run.template operator()<false>();
     });
+}
+
+template <class S, bool PairedRows = false, class O, class E>
+void launch_fp8_block_a16_tma(const Fp8BlockA16Operands<>& p, O output, E epilogue,
+                              int dev, cudaStream_t stream) {
+    RuntimeTileSchedule default_sched{};
+    default_sched.raster_order = common::RasterOrder::GroupedRows;
+    default_sched.group_size   = S::kRasterGroupRows;
+    launch_fp8_block_a16_tma<S, PairedRows>(p, output, epilogue, default_sched, dev, stream);
 }
 } // namespace ninfer::ops::sm12x::fp8_block

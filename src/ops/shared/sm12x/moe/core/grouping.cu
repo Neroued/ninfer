@@ -202,11 +202,13 @@ __global__ void scatter_routes_kernel(const std::int32_t* __restrict__ route_ids
 // Single-CTA fused grouping (clear + count + scan + build_jobs + scatter) in SMEM:
 // Replaces 4 serial kernel launches and eliminates all global count/cursor atomics.
 // Dynamic SMEM layout: [s_counts: experts] [s_offsets: experts] [s_ranks: total_a]
-__global__ void moe_group_single_block_kernel(
-    const std::int32_t* route_ids, const float* route_weights,
-    std::int32_t tokens, std::int32_t experts, std::int32_t top_k, std::int32_t tile_n,
-    DeviceSubset subset, DeviceValidity validity, MoeHitCounter hit_counter,
-    GroupedRoutingBuffers buf, bool pdl_wait, bool pdl_trigger) {
+__global__ void moe_group_single_block_kernel(const std::int32_t* route_ids,
+                                              const float* route_weights, std::int32_t tokens,
+                                              std::int32_t experts, std::int32_t top_k,
+                                              std::int32_t tile_n, DeviceSubset subset,
+                                              DeviceValidity validity, MoeHitCounter hit_counter,
+                                              GroupedRoutingBuffers buf, bool pdl_wait,
+                                              bool pdl_trigger, int split) {
     constexpr int kThreads = 256;
     extern __shared__ std::int32_t s_dyn[];
     std::int32_t* s_counts  = s_dyn;
@@ -266,7 +268,11 @@ __global__ void moe_group_single_block_kernel(
     for (int base = 0; base < experts; base += kThreads) {
         const int e          = base + tid;
         const std::int32_t c = (e < experts) ? s_counts[e] : 0;
-        const std::int32_t j = (tile_n > 0) ? ((c + tile_n - 1) / tile_n) : 0;
+        // The single-CTA scratch bounds both counts below 2^15. Scan the
+        // two job counts together and grow the lists from opposite ends
+        // of the expert domain. There is at most one job per expert here.
+        const int j = split ? (c > split ? 1 << 16 : int(c > 0))
+                            : (tile_n > 0 ? (c + tile_n - 1) / tile_n : 0);
 
         std::int32_t wc = c;
         std::int32_t wj = j;
@@ -315,7 +321,13 @@ __global__ void moe_group_single_block_kernel(
             s_offsets[e]   = ex_off;
             buf.counts[e]  = c;
             buf.offsets[e] = ex_off;
-            for (int k = 0; k < j; ++k) {
+            if (split && c) {
+                const int jb        = c > split ? experts - 1 - (ex_job >> 16) : ex_job & 65535;
+                buf.job_experts[jb] = e;
+                buf.job_starts[jb]  = ex_off;
+                buf.job_counts[jb]  = c;
+            }
+            for (int k = 0; k < (split ? 0 : j); ++k) {
                 const std::int32_t jb  = ex_job + k;
                 const std::int32_t rem = c - k * tile_n;
                 buf.job_experts[jb]    = e;
@@ -339,7 +351,13 @@ __global__ void moe_group_single_block_kernel(
     if (tid == 0) {
         buf.counts[experts]  = 0;
         buf.offsets[experts] = s_carry_off;
-        buf.meta[0]          = s_carry_job;
+        if (split) {
+            buf.meta[4] = 0;
+            buf.meta[5] = s_carry_job & 65535;
+            buf.meta[6] = experts - (s_carry_job >> 16);
+            buf.meta[7] = s_carry_job >> 16;
+        }
+        buf.meta[0]          = split ? s_active : s_carry_job;
         buf.meta[1]          = s_carry_off;
         buf.meta[2]          = s_active;
         buf.meta[3]          = s_max_load;
@@ -430,7 +448,8 @@ bool launch_moe_grouping(const std::int32_t* route_ids, const float* route_weigh
                          std::int32_t tokens, std::int32_t experts, std::int32_t top_k,
                          std::int32_t tile_n, DeviceSubset subset, DeviceValidity validity,
                          MoeHitCounter hit_counter, GroupedRoutingBuffers buf, cudaStream_t stream,
-                         bool pdl_wait, bool pdl_trigger) {
+                         bool pdl_wait, bool pdl_trigger, const ExpertTiles* two_buckets) {
+    const int split       = two_buckets ? two_buckets->upper[0] : 0;
     constexpr int kThr    = 256;
     const int total_a     = tokens * top_k;
     const std::size_t dyn_smem =
@@ -441,11 +460,11 @@ bool launch_moe_grouping(const std::int32_t* route_ids, const float* route_weigh
             CUDA_CHECK(pdl::launch_dependent(
                 pdl::LaunchConfig{dim3(1), dim3(kThr), dyn_smem, stream},
                 moe_group_single_block_kernel, route_ids, route_weights, tokens, experts, top_k,
-                tile_n, subset, validity, hit_counter, buf, true, pdl_trigger));
+                tile_n, subset, validity, hit_counter, buf, true, pdl_trigger, split));
         } else {
             moe_group_single_block_kernel<<<1, kThr, dyn_smem, stream>>>(
                 route_ids, route_weights, tokens, experts, top_k, tile_n, subset, validity,
-                hit_counter, buf, false, pdl_trigger);
+                hit_counter, buf, false, pdl_trigger, split);
             CUDA_CHECK(cudaGetLastError());
         }
         return pdl_trigger;
@@ -474,6 +493,7 @@ bool launch_moe_grouping(const std::int32_t* route_ids, const float* route_weigh
             buf.assign_to_packed);
         CUDA_CHECK(cudaGetLastError());
     }
+    if (two_buckets) { launch_expert_tiles(buf, experts, *two_buckets, stream); }
     return false;
 }
 

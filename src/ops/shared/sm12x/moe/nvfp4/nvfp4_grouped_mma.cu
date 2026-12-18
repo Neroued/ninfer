@@ -717,12 +717,16 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
         I % 1024 == 0 && H <= 4096 && I <= 4096) {
         tiles.upper[0] = 2;
     }
-    const bool paired_only      = compact_sm_schedule && tokens <= 2 && tiles.upper[0] == 2;
+    // When all possible assignments fit into the first bucket, grouping
+    // can publish its jobs directly, without a second scan or an empty launch.
+    const int first      = tiles.upper[0] ? 0 : 1;
+    const bool single    = compact_sm_schedule && tokens <= tiles.upper[first];
+    const bool split     = compact_sm_schedule && first == 0 && !single && tokens <= tiles.upper[1];
+    const int group_cols = compact_sm_schedule ? (single ? tiles.columns[first] : 0) : eff_tile_n;
     const bool need_input_quant = !per_assignment && (!preq_codes || !preq_scales);
     const bool grp_armed_pdl    = launch_moe_grouping(
-        route_ids, route_weights, tokens, E, K,
-        compact_sm_schedule ? (paired_only ? 2 : 0) : eff_tile_n, subset, validity, hit_counter,
-        scratch.grp, stream, wait_route_pdl, need_input_quant);
+        route_ids, route_weights, tokens, E, K, group_cols, subset, validity, hit_counter,
+        scratch.grp, stream, wait_route_pdl, need_input_quant, split ? &tiles : nullptr);
 
     const std::uint8_t* in_codes  = preq_codes;
     const std::uint8_t* in_scales = preq_scales;
@@ -753,15 +757,16 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
     const std::int32_t mid_scale_stride = ((I >> 4) + 15) & ~15;
     const bool gu_mul                   = (spec.ffn.gate_up_qtype == QType::NVFP4_MUL);
     const bool dn_mul                   = (spec.ffn.down_qtype == QType::NVFP4_MUL);
-    if (compact_sm_schedule && !paired_only) { launch_expert_tiles(scratch.grp, E, tiles, stream); }
+    if (compact_sm_schedule && !single && !split) {
+        launch_expert_tiles(scratch.grp, E, tiles, stream);
+    }
     if (use_atomic && !sum_is_zeroed) {
         launch_zero_fp32_buffer(scratch.routed_sum, static_cast<std::size_t>(tokens) * H, stream);
     }
     for_each_quant_tile(
-        scratch.grp, tokens, eff_tile_n, compact_sm_schedule,
+        scratch.grp, tokens, group_cols, compact_sm_schedule && !single,
         [&](GroupedRoutingBuffers grp, int width) {
             if (width == 2) {
-                if (paired_only) { grp.bucket = -1; }
                 const ClampedSwiGluAct act{spec.ffn.activation.clamp_limit};
                 const int blocks = sm_count * (I < H / 2 ? 8 : 6);
                 csf_pair::contract<true><<<blocks, 256, H * 4, stream>>>(
@@ -797,7 +802,7 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                         // in a third of L2. Adjacent tiles reuse the packed product.
                         const auto tile_b = std::size_t(tokens) * 128 * sizeof(float);
                         const auto product_bytes = std::size_t(tokens) * K * (I / 16) * 9;
-                        dn_row_win = product_bytes > (2 * l2_bytes / 3)
+                        dn_row_win = (width == 32 || product_bytes > (2 * l2_bytes / 3))
                                          ? std::clamp(int(l2_bytes / (3 * tile_b)), 1, 4)
                                          : 1;
                     } else {
@@ -828,7 +833,9 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                 } else {
                     const int q = (avg_load >= 1) ? 12 : 6;
                     gu_cap      = sm_count * q;
-                    dn_cap      = sm_count * q;
+                    // Keep persistent workers close in the same output window.
+                    // Long queues cross windows before the other routes accumulate.
+                    dn_cap = sm_count * (width == 32 && dn_row_win ? 2 : q);
                 }
             }
             const int gu_blocks = std::max(1, std::min(max_jobs * ((I + 63) / 64), gu_cap));
@@ -908,7 +915,7 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
         tiles);
     if (use_tma) {
         auto dense = scratch;
-        if (compact_sm_schedule) { dense.grp.bucket = kDenseBucket; }
+        if (compact_sm_schedule && !single) { dense.grp.bucket = kDenseBucket; }
         launch_nvfp4_tma_grouped_pair(in_codes, in_scales, in_scale_stride, in_quant_div,
                                       mid_scale_stride, tokens, spec, experts, dense, tiles, tma_cols,
                                       sm_count, l2_bytes, dev, stream, true);

@@ -44,6 +44,16 @@ __device__ __forceinline__ void store_product_nvfp4(float lo, float hi, float di
 }
 
 namespace csf_pair {
+// These two schedules use complete expert matrices with full 128-row
+// tiles and K divisible by 512. Each 128 x 4 tile has eight 32 x 2 blocks.
+// One page spans 32 tiles and adds one sentinel to the offset plane.
+__device__ __forceinline__ common::csf32_dev::BlockLoc locate(const Csf32ScaleView& src,
+                                                              unsigned row, unsigned col) {
+    const auto ordinal = (row >> 7) * (src.columns * 2) + (col >> 1) * 4 + ((row >> 5) & 3);
+    const auto page    = ordinal >> 8;
+    return {ordinal * 32, ordinal + page, page, row, 2};
+}
+
 // E2M1 times a finite nonnegative E4M3 scale is exact in FP16. Native
 // half-input, FP32-accumulator FMA avoids scalar widening without changing
 // the represented operands or the FP32 matrix/calibration factors.
@@ -113,15 +123,13 @@ __device__ void restore(unsigned* scales, const Csf32ScaleView& src, int row0, i
     }
     auto* packed = reinterpret_cast<std::uint8_t*>(scales);
     for (int i = tid; i < quads * 8; i += 256) {
-        const auto loc = common::csf32_dev::locate_block(src, (i & 4) ? rows[1] : rows[0],
-                                                         (i / 8) * 4 + ((i / 2) & 1) * 2);
+        const auto loc = locate(src, (i & 4) ? rows[1] : rows[0], (i / 8) * 4 + ((i / 2) & 1) * 2);
         common::cp_async<16>(packed + i * 16, src.nibbles + loc.nibbles + (i & 1) * 16);
     }
     common::cp_commit();
 
     if (int(tid) < quads * 4) {
-        const auto loc = common::csf32_dev::locate_block(src, (tid & 2) ? rows[1] : rows[0],
-                                                         tid / 4 * 4 + (tid & 1) * 2);
+        const auto loc = locate(src, (tid & 2) ? rows[1] : rows[0], tid / 4 * 4 + (tid & 1) * 2);
         bounds[tid / 4][tid % 4] =
             unsigned(src.offsets[loc.offset]) | (unsigned(src.offsets[loc.offset + 1]) << 16);
     }
@@ -132,7 +140,7 @@ __device__ void restore(unsigned* scales, const Csf32ScaleView& src, int row0, i
         ends[tid]       = 0;
         if (first < quads) {
             const int last = min(quads - 1, int(32 * (1 + (tid & 1)) - skew - 1));
-            const auto loc = common::csf32_dev::locate_block(src, row, last * 4 + 2);
+            const auto loc = locate(src, row, last * 4 + 2);
             starts[tid]    = src.page_bases[loc.page] / 2;
             ends[tid]      = src.offsets[loc.offset + 1];
         }

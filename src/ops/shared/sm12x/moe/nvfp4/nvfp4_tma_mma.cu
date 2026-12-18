@@ -791,7 +791,8 @@ struct Shared {
         unsigned bounds[S::cache ? length / 64 : 1][4], starts[S::cache ? length / 64 : 1][2];
         static constexpr int quads = S::cache ? 1 : S::step / 64;
         alignas(16) std::uint8_t encoded[2][quads][64];
-        unsigned intervals[2][quads][2], pages[2][quads];
+        alignas(4) std::uint16_t intervals[2][quads][2][2];
+        unsigned pages[2][quads];
     } recovery[S::stages];
 
     alignas(16) std::uint8_t bases[2][32];
@@ -818,16 +819,16 @@ __device__ __forceinline__ void restore(typename Shared<S>::Panel& tile, Csf32Sc
     auto* packed           = reinterpret_cast<std::uint8_t*>(tile.scales);
     // A commit group never exceeds 16 asynchronous copies per lane.
     for (int j = lane; j < quads * 8; j += 32) {
-        const auto loc = common::csf32_dev::locate_block(src, (j & 4) ? rows[1] : rows[0],
-                                                         (j / 8) * 4 + ((j / 2) & 1) * 2);
+        const auto loc =
+            csf_pair::locate(src, (j & 4) ? rows[1] : rows[0], (j / 8) * 4 + ((j / 2) & 1) * 2);
         common::cp_async<16>(packed + j * 16, src.nibbles + loc.nibbles + (j & 1) * 16);
     }
     common::cp_commit();
     const unsigned base[2] = {src.bases[src.row_begin + rows[0] + lane],
                               src.bases[src.row_begin + rows[1] + lane]};
     for (int j = lane; j < quads * 4; j += 32) {
-        const auto loc = common::csf32_dev::locate_block(src, (j & 2) ? rows[1] : rows[0],
-                                                         (j / 4) * 4 + (j & 1) * 2);
+        const auto loc =
+            csf_pair::locate(src, (j & 2) ? rows[1] : rows[0], (j / 4) * 4 + (j & 1) * 2);
         tile.bounds[j / 4][j % 4] =
             unsigned(src.offsets[loc.offset]) | (unsigned(src.offsets[loc.offset + 1]) << 16);
         if (!(j & 1)) tile.starts[j / 4][(j / 2) & 1] = src.page_bases[loc.page] / 2;
@@ -881,9 +882,6 @@ __device__ __forceinline__ void produce(Shared<S>& tile, const Maps& maps, int r
             common::cp_async<16>(tile.bases[warp] + lane * 16,
                                  src.bases + src.row_begin + origin + lane * 16);
         common::cp_commit();
-        common::cp_wait<0>();
-        __syncwarp();
-        base = tile.bases[warp][lane];
     }
 #pragma unroll 1
     for (int kt = 0; kt < steps; ++kt) {
@@ -912,40 +910,38 @@ __device__ __forceinline__ void produce(Shared<S>& tile, const Maps& maps, int r
             auto& panel     = tile.recovery[stage];
             const int group = lane / 4, half = (lane / 2) & 1;
             if (group < groups) {
-                const auto loc = common::csf32_dev::locate_block(
-                    src, origin, physical * (S::step / 16) + group * 4 + half * 2);
+                const auto loc =
+                    csf_pair::locate(src, origin, physical * (S::step / 16) + group * 4 + half * 2);
                 const int part = lane & 1;
                 common::cp_async<16>(panel.encoded[warp][group] + half * 32 + part * 16,
                                      src.nibbles + loc.nibbles + part * 16);
                 if (!(lane & 3))
                     common::cp_async<4>(&panel.pages[warp][group], src.page_bases + loc.page);
-                if (!part) {
-                    // A page can put an offset pair on a 16-bit boundary.
-                    panel.intervals[warp][group][half] =
-                        unsigned(src.offsets[loc.offset]) |
-                        (unsigned(src.offsets[loc.offset + 1]) << 16);
-                }
+                // Adjacent lanes fetch the two ends of an interval together.
+                // The source need only be halfword aligned.
+                panel.intervals[warp][group][half][part] = src.offsets[loc.offset + part];
             }
             common::cp_commit();
             common::cp_wait<0>();
             __syncwarp();
+            base = tile.bases[warp][lane];
 #pragma unroll
-            for (int g=0;g<groups;++g) {
+            for (int g = 0; g < groups; ++g) {
                 const unsigned pair = unsigned(panel.encoded[warp][g][lane]) |
-                                     (unsigned(panel.encoded[warp][g][32+lane]) << 8);
-                const auto v=__byte_perm(pair,0,0x1100);
-                auto* dst=panel.scales+g*64+warp*32;
-                dst[lane]=((v & 0x000f000fU) | ((v >> 4) & 0x0f000f00U)) + base*0x01010101U;
-                const unsigned a=panel.intervals[warp][g][0],b=panel.intervals[warp][g][1];
-                if ((a>>16)!=(a & 65535) || (b>>16)!=(b & 65535)) {
+                                      (unsigned(panel.encoded[warp][g][32 + lane]) << 8);
+                const auto v = __byte_perm(pair, 0, 0x1100);
+                auto* dst    = panel.scales + g * 64 + warp * 32;
+                dst[lane]    = ((v & 0x000f000fU) | ((v >> 4) & 0x0f000f00U)) + base * 0x01010101U;
+                const auto& bounds = panel.intervals[warp][g];
+                if (bounds[0][0] != bounds[0][1] || bounds[1][0] != bounds[1][1]) {
                     __syncwarp();
-                    const auto* patch = src.exceptions+panel.pages[warp][g]/2;
+                    const auto* patch = src.exceptions + panel.pages[warp][g] / 2;
 #pragma unroll
-                    for(int j=0;j<2;++j) {
-                        const unsigned interval = j ? b : a;
-                        for (unsigned n=(interval&65535)+lane;n<(interval>>16);n+=32) {
-                            const unsigned rec=patch[n];
-                            reinterpret_cast<std::uint8_t*>(dst)[4*((rec&255)/2)+2*j+(rec&1)]=rec>>8;
+                    for (int j = 0; j < 2; ++j) {
+                        for (unsigned n = bounds[j][0] + lane; n < bounds[j][1]; n += 32) {
+                            const unsigned rec = patch[n];
+                            const int off      = 4 * ((rec & 255) / 2) + 2 * j + (rec & 1);
+                            reinterpret_cast<std::uint8_t*>(dst)[off] = rec >> 8;
                         }
                     }
                 }
@@ -1018,12 +1014,14 @@ __device__ __forceinline__ void consume(Shared<S>& tile, int columns, float (&ac
     }
 }
 
-template <class S>
+template <class S, int StaticK>
 __global__ __launch_bounds__(S::threads, S::min_blocks) void contract(
     const __grid_constant__ Maps maps, ExpertMatrixDeviceView bank,
     const __grid_constant__ ExpertActivationCalibration calibration, GroupedRoutingBuffers grp,
     std::uint8_t* product, std::uint8_t* scales, float* sum, float limit, int hidden,
     int intermediate, int code_pitch, float input_divisor) {
+    if constexpr (StaticK && S::gate) hidden = StaticK;
+    if constexpr (StaticK && !S::gate) intermediate = StaticK;
     const int jobs = grp.select_jobs();
     if (!jobs) return;
     const int tid = threadIdx.x, lane = tid % 32, warp = (tid - S::producer_threads) / 32,
@@ -1054,13 +1052,16 @@ __global__ __launch_bounds__(S::threads, S::min_blocks) void contract(
     auto run           = [&]<int Role>() {
         int sequence = 0;
         for (int task = blockIdx.x; task < jobs * rows; task += gridDim.x) {
-            const int job = task / window % jobs, expert = grp.job_experts[job];
+            const int job    = S::gate ? task / rows : task / window % jobs,
+                      expert = grp.job_experts[job];
             const int count = grp.counts[expert];
 
             const int start = grp.job_starts[job], first = start - grp.offsets[expert];
             const auto phys = resolve_physical_slot(bank, expert);
 
-            const int row0 = (task % window + task / (jobs * window) * window) * S::features;
+            const int row0 =
+                (S::gate ? task % rows : task % window + task / (jobs * window) * window) *
+                S::features;
             if (phys >= bank.physical_count) {
                 if constexpr (Role == 2 && S::gate) {
                     const int cols = min(S::cache ? 4 * S::columns : S::columns, count - first);
@@ -1189,12 +1190,23 @@ void launch(const RoutedMoeSpec& spec, const MoeExpertsView& experts, const Nvfp
                  make_nvfp4_tma_map(Gate ? sc.gathered_scales : sc.mid_scales, k / 16, a, 16,
                                     Columns, CU_TENSOR_MAP_SWIZZLE_NONE, no)};
         auto grp              = sc.grp;
-        grp.bucket            = Bucket;
-        constexpr auto kernel = contract<S>;
-        const int smem        = common::prepare_shared<sizeof(Shared<S>), kernel, true>(dev);
-        kernel<<<S::min_blocks * sms, S::threads, smem, stream>>>(
-            maps, bank, experts.calibration, grp, sc.mid_codes, sc.mid_scales, sc.routed_sum,
-            spec.ffn.activation.clamp_limit, h, i, pitch, 0.F);
+        if (grp.bucket >= 0) { grp.bucket = Bucket; }
+        const auto issue = [&]<int StaticK = 0>() {
+            constexpr auto kernel = contract<S, StaticK>;
+            const int smem        = common::prepare_shared<sizeof(Shared<S>), kernel, true>(dev);
+            kernel<<<S::min_blocks * sms, S::threads, smem, stream>>>(
+                maps, bank, experts.calibration, grp, sc.mid_codes, sc.mid_scales, sc.routed_sum,
+                spec.ffn.activation.clamp_limit, h, i, pitch, 0.F);
+        };
+        if constexpr (Columns <= 64) {
+            constexpr int depth = Gate ? 4096 : 1024;
+            if (k == depth)
+                issue.template operator()<depth>();
+            else
+                issue();
+        } else {
+            issue();
+        }
         CUDA_CHECK(cudaGetLastError());
     };
     run.template operator()<1, 16>();

@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -164,7 +165,8 @@ double roofline_tc_tflops(const HardwareRoofline& rf, QType qtype, ActivationPol
 
 } // namespace
 
-int main(int argc, char** argv) {
+static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context,
+                    int argc, char** argv) {
     QType qtype             = QType::BF16;
     ActivationPolicy policy = ActivationPolicy::A16Only;
     std::int32_t n = 4096, k = 4096;
@@ -230,6 +232,7 @@ int main(int argc, char** argv) {
         else if (arg == "-h" || arg == "--help") {
             std::printf(
                 "Usage: ninfer_bench_linear --qtype BF16|Q4|Q5|Q6|Q8|FP8|NVFP4|NVFP4_MUL|MXFP8|FP8_BLOCK_FP32\n"
+                "  --batch-file PATH runs whitespace-separated argument lists, one per line.\n"
                 "  --policy a16|a8|a4 --n N --k K --tokens T1,T2,...\n"
                 "  [--op linear|pair|split|swiglu|candidates|quant|swiglu_to_packet]\n"
                 "  [--body-timing] [--graph-batch N] [--graph 0|1] [--cache cold|warm] [--sweep-pool] [--cublaslt]\n"
@@ -238,7 +241,6 @@ int main(int argc, char** argv) {
         }
     }
 
-    DeviceContext dev(0);
     auto exec = dev.compute_view();
     if (!desc_csv_out.empty()) {
         const auto descs = common::tuning::dump_linear_pool_descriptors();
@@ -327,7 +329,12 @@ int main(int argc, char** argv) {
     CUDA_CHECK(cudaMemset(d_out.data(), 0, d_out.size()));
     CUDA_CHECK(cudaMemset(d_bias.data(), 0, d_bias.size()));
 
-    L2FlushContext flush(dev, flush_mib << 20);
+    const auto requested = plan_l2_flush(context ? context->device_l2_bytes() : 0, flush_mib << 20);
+    if (!context || context->bytes() != requested.flush_bytes) {
+        context = std::make_unique<L2FlushContext>(dev, flush_mib << 20);
+        context->wake_clocks(dev);
+    }
+    const auto& flush = *context;
     CUDA_CHECK(cudaDeviceSynchronize());
 
     const auto capacity = op_mode == "pair" ? linear_pair_workspace_capacity_bytes
@@ -342,8 +349,6 @@ int main(int argc, char** argv) {
     }
     DeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_cap, 4096));
     WorkspaceArena ws(d_ws.span());
-
-    flush.wake_clocks(dev);
 
     std::ofstream csv;
     const HardwareRoofline hw_rf = detect_roofline(dev, &flush);
@@ -366,7 +371,7 @@ int main(int argc, char** argv) {
     std::ofstream cand_csv;
     if (!cand_csv_out.empty()) {
         cand_csv.open(cand_csv_out);
-        cand_csv << "qtype,N,K,T,kernel_id,name,archetype,act_path,bm,bn,bk,occ,warps,sk_mode,sk_splits,raster,est_us,actual_us,selected\n";
+        cand_csv << "qtype,N,K,T,kernel_id,name,archetype,act_path,bm,bn,bk,occ,warps,sk_mode,sk_splits,raster,est_us,actual_us,selected,min_us,p95_us,full_tiles,tail_tiles,split_ctas\n";
     }
 
     std::printf("# GPU=%s SM=%d.%d SMs=%d ref=%s live_read=%.2f read_GBs=%s tc_TF=%s qtype=%s N=%d K=%d protocol=%s%s%s timing=%s calls=%d flush_MiB=%zu(%.1fx L2) preq=%d\n",
@@ -447,6 +452,14 @@ int main(int argc, char** argv) {
         return 0;
     }
 
+    auto projection_work = [&](int t) {
+        const double reads = wb.model_weight_bytes + 2.0 * k * t + (has_bias ? 2.0 * n : 0.0) +
+                             (has_residual ? 2.0 * n * t : 0.0);
+        const double writes = op_mode == "candidates" ? 8.0 * (cand_kind == "top1_lse" ? 2 : topk) * t
+                            : op_mode == "swiglu" ? 1.0 * n * t : 2.0 * n * t;
+        const int count = op_mode == "pair" ? 2 : 1;
+        return WorkloadModel{count * reads, count * writes, count * 2.0 * n * k * t, tc_peak};
+    };
     auto print_derived = [&](int t, const TimingStats& st) {
         std::printf("%-6d %10.3f %10.3f %10.3f\n", t, st.median_us, st.min_us, st.p95_us);
         if (csv.is_open()) {
@@ -473,12 +486,7 @@ int main(int argc, char** argv) {
                 ws.reset();
                 linear_pair(a, b, wb.weight, second.weight, u, v, policy, ws, exec);
             });
-            const double pair_bytes =
-                2.0 * (static_cast<double>(wb.model_weight_bytes) +
-                       static_cast<double>(k) * t * 2.0 + static_cast<double>(n) * t * 2.0);
-            audit.record(evaluate_roofline_check(
-                hw_rf, st, WorkloadModel::total_io(pair_bytes, 4.0 * n * k * t, tc_peak),
-                mcfg.cache));
+            audit.record(evaluate_roofline_check(hw_rf, st, projection_work(t), mcfg.cache));
             print_derived(t, st);
         }
         print_audit_footer(flush, mcfg, hw_rf, audit);
@@ -582,12 +590,19 @@ int main(int argc, char** argv) {
                     linear_candidates(x_t, wb.weight, keys_t, spec, policy, dws, exec, bptr);
                 });
             }
-            const double op_bytes =
-                static_cast<double>(wb.model_weight_bytes) + static_cast<double>(k) * t * 2.0 +
-                static_cast<double>(n) * t * 2.0;
-            audit.record(evaluate_roofline_check(
-                hw_rf, st, WorkloadModel::total_io(op_bytes, 2.0 * n * k * t, tc_peak),
-                mcfg.cache));
+            auto work = projection_work(t);
+            if (op_mode == "quant" || op_mode == "swiglu_to_packet") {
+                const bool quant = op_mode == "quant";
+                const ActivationConsumerDesc consumer{qtype, wb.weight.layout, policy, quant ? k : n / 2,
+                                                       wb.weight.input_scale, quant ? n : k};
+                work.write_bytes = plan_activation_packet(std::span(&consumer, 1), t, t,
+                                                          {.allow_alias_bf16 = false}).packet_bytes;
+                if (op_mode == "quant") {
+                    work.read_bytes = 2.0 * k * t;
+                    work.flops = 0.0;
+                }
+            }
+            audit.record(evaluate_roofline_check(hw_rf, st, work, mcfg.cache));
             print_derived(t, st);
         }
         print_audit_footer(flush, mcfg, hw_rf, audit);
@@ -748,15 +763,18 @@ int main(int argc, char** argv) {
                         use_ws = tmp_arena.get();
                     }
 
-                    std::string actual_us;
+                    std::string actual_us, min_us, p95_us;
                     if (sweep_pool) {
-                        const auto cs = run_timed(std::min(warmup, 2), std::min(repeat, 8), [&]() {
+                        const auto cs = run_timed(warmup, repeat, [&]() {
                             use_ws->reset();
                             common::tuning::launch_linear_pool_candidate(
                                 c.kernel_id, pi.sk, c.raster, x_t, wb.weight, out_t, policy,
                                 *use_ws, exec, ep, preq_ptr);
                         });
                         actual_us = std::to_string(cs.median_us);
+                        min_us = std::to_string(cs.min_us);
+                        p95_us = std::to_string(cs.p95_us);
+                        audit.record(evaluate_roofline_check(hw_rf, cs, projection_work(t), mcfg.cache));
                         if (cs.median_us < oracle_us) {
                             oracle_us   = cs.median_us;
                             oracle_name = fmt_cand_name(c.name, pi.sk);
@@ -769,18 +787,18 @@ int main(int argc, char** argv) {
                                  << "," << c.bk << "," << c.min_blocks << "," << c.warps_per_cta << ","
                                  << static_cast<int>(pi.sk.mode) << "," << pi.sk.splits << ","
                                  << static_cast<int>(c.raster.order) << "," << c.est_us << ","
-                                 << actual_us << "," << (pi.is_heur ? 1 : 0) << "\n";
+                                 << actual_us << "," << (pi.is_heur ? 1 : 0) << "," << min_us << "," << p95_us
+                                 << "," << pi.sk.full_tiles << "," << pi.sk.tail_tiles << ","
+                                 << pi.sk.split_ctas << "\n";
                     }
                 }
             }
         }
 
-        const double bytes      = static_cast<double>(wb.model_weight_bytes) +
-                                  static_cast<double>(k) * t * 2.0 +
-                                  static_cast<double>(n) * t * 2.0;
-        const double flops      = 2.0 * static_cast<double>(n) * k * t;
-        const auto chk          = evaluate_roofline_check(
-            hw_rf, stats, WorkloadModel::total_io(bytes, flops, tc_peak), mcfg.cache);
+        const auto work         = projection_work(t);
+        const double bytes      = work.total_bytes();
+        const double flops      = work.flops;
+        const auto chk          = evaluate_roofline_check(hw_rf, stats, work, mcfg.cache);
         audit.record(chk);
         const char* check_tag   = chk.flag_over_live_bw ? " [CHECK:OVER_LIVE_BW]" : "";
         const double gbs        = bytes / (stats.median_us * 1e3);
@@ -842,5 +860,33 @@ int main(int argc, char** argv) {
                     roofline_text(rf_pct_sum / rf_pct_count, "%.1f%%").c_str(), mono_violations, worst_mono);
     }
     print_audit_footer(flush, mcfg, hw_rf, audit);
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    DeviceContext dev(0);
+    std::unique_ptr<L2FlushContext> flush;
+    if (argc != 3 || std::string(argv[1]) != "--batch-file") {
+        return run_case(dev, flush, argc, argv);
+    }
+    std::ifstream batch(argv[2]);
+    if (!batch) { throw std::invalid_argument("cannot open --batch-file"); }
+    std::size_t count = 0;
+    for (std::string line; std::getline(batch, line);) {
+        std::istringstream input(line);
+        std::vector<std::string> args;
+        for (std::string word; input >> word;) {
+            if (word.starts_with('#')) { break; }
+            args.push_back(word);
+        }
+        if (args.empty()) { continue; }
+        std::vector<char*> pointers{argv[0]};
+        for (auto& arg : args) { pointers.push_back(arg.data()); }
+        std::printf("# case %zu %s\n", ++count, line.c_str());
+        std::fflush(stdout);
+        const int status = run_case(dev, flush, static_cast<int>(pointers.size()), pointers.data());
+        if (status) { return status; }
+    }
+    if (!count || batch.bad()) { throw std::invalid_argument("empty or unreadable --batch-file"); }
     return 0;
 }

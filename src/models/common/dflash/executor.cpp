@@ -657,4 +657,148 @@ void DFlashExecutor::propose_block(const DFlashProposeInput& in,
                                  in.live_rows, workspace, exec);
 }
 
+DFlashRaggedRelayDeviceWindow
+bind_dflash_ragged_relay_device_window(const DFlashRaggedRelayWindow& window,
+                                       const ops::RaggedBatchView& batch, bool need_clipped_batch,
+                                       WorkspaceArena& workspace, const ExecutionView& exec) {
+    DFlashRaggedRelayDeviceWindow out{};
+    out.clipped          = window.clipped;
+    out.contiguous       = window.contiguous;
+    out.contiguous_begin = window.contiguous_begin;
+    out.total_tokens     = window.total_tokens;
+    if (!window.clipped || window.total_tokens <= 0) { return out; }
+
+    const std::int32_t rows = batch.num_seqs;
+    if (static_cast<std::size_t>(rows + 1) != window.clipped_cu.size() ||
+        static_cast<std::size_t>(rows) != window.src_starts.size()) {
+        throw std::invalid_argument("DFlash PP relay: clipped window row count mismatch");
+    }
+
+    if (!window.contiguous) {
+        out.keep_indices = workspace.alloc_tensor(DType::I32, {window.total_tokens});
+        for (std::int32_t b = 0; b < rows; ++b) {
+            const std::int32_t dst_beg = window.clipped_cu[static_cast<std::size_t>(b)];
+            const std::int32_t n       = window.clipped_cu[static_cast<std::size_t>(b + 1)] - dst_beg;
+            if (n <= 0) { continue; }
+            auto range = out.keep_indices.slice(0, dst_beg, n);
+            ops::fill_i32_positions(range, window.src_starts[static_cast<std::size_t>(b)], exec);
+        }
+    }
+
+    if (need_clipped_batch) {
+        Tensor offsets = workspace.alloc_tensor(DType::I32, {rows + 1});
+        for (std::int32_t b = 0; b <= rows; ++b) {
+            auto off_slot = offsets.slice(0, b, 1);
+            ops::set_i32_scalar(off_slot, window.clipped_cu[static_cast<std::size_t>(b)], exec);
+        }
+        Tensor clipped_pos{};
+        if (window.contiguous) {
+            clipped_pos = batch.positions.slice(0, window.contiguous_begin, window.total_tokens);
+        } else {
+            clipped_pos = workspace.alloc_tensor(DType::I32, {window.total_tokens});
+            auto dst_3d = clipped_pos.view({1, 1, window.total_tokens});
+            ops::gather_batch_rows(batch.positions.view({1, 1, batch.total_tokens}),
+                                   out.keep_indices, dst_3d, exec);
+        }
+        out.clipped_batch              = batch;
+        out.clipped_batch.cu_seqlens   = offsets;
+        out.clipped_batch.positions    = clipped_pos;
+        out.clipped_batch.total_tokens = window.total_tokens;
+        out.clipped_batch.max_seqlen   = window.max_seqlen;
+    }
+    return out;
+}
+
+void capture_dflash_relay_plane(const Tensor& src_h_n, Tensor& relay_buf, std::int32_t plane_idx,
+                                const DFlashRaggedRelayDeviceWindow* window,
+                                const ExecutionView& exec) {
+    if (!relay_buf.data || plane_idx < 0) { return; }
+    if (relay_buf.dtype != DType::BF16 || src_h_n.dtype != DType::BF16 || !relay_buf.is_contiguous() ||
+        !src_h_n.is_contiguous()) {
+        throw std::invalid_argument("DFlash PP relay: capture requires contiguous BF16 tensors");
+    }
+    const std::int32_t H     = relay_buf.ne[0];
+    const std::int32_t T_eff = relay_buf.ne[1];
+    const std::int32_t K_out = relay_buf.ne[2];
+    if (plane_idx >= K_out || src_h_n.ne[0] != H || T_eff <= 0) {
+        throw std::invalid_argument("DFlash PP relay: capture tensor geometry mismatch");
+    }
+    const std::size_t plane_bytes =
+        static_cast<std::size_t>(H) * static_cast<std::size_t>(T_eff) * sizeof(std::uint16_t);
+    const MemorySpan dst_span =
+        relay_buf.memory_span().subspan(static_cast<std::size_t>(plane_idx) * plane_bytes, plane_bytes);
+
+    if (window != nullptr && window->clipped) {
+        if (window->total_tokens != T_eff) {
+            throw std::invalid_argument("DFlash PP relay: clipped token count mismatch");
+        }
+        if (window->contiguous) {
+            if (window->contiguous_begin < 0 || window->contiguous_begin + T_eff > src_h_n.ne[1]) {
+                throw std::invalid_argument("DFlash PP relay: contiguous window out of range");
+            }
+            const std::size_t src_off = static_cast<std::size_t>(window->contiguous_begin) *
+                                        static_cast<std::size_t>(H) * sizeof(std::uint16_t);
+            copy_bytes_async(dst_span, src_h_n.const_memory_span().subspan(src_off, plane_bytes),
+                             exec);
+        } else {
+            if (!window->keep_indices.data || window->keep_indices.ne[0] != T_eff) {
+                throw std::invalid_argument("DFlash PP relay: missing keep_indices for gather");
+            }
+            Tensor src_3d = src_h_n.view({H, 1, src_h_n.ne[1]});
+            Tensor dst_3d(dst_span, DType::BF16, {H, 1, T_eff});
+            ops::gather_batch_rows(src_3d, window->keep_indices, dst_3d, exec);
+        }
+        return;
+    }
+
+    if (src_h_n.ne[1] < T_eff) {
+        throw std::invalid_argument("DFlash PP relay: source columns fewer than relay buffer");
+    }
+    copy_bytes_async(dst_span, src_h_n.const_memory_span().subspan(0U, plane_bytes), exec);
+}
+
+void materialize_dflash_relay_features(const DFlashPpRelayPlan& plan, const Tensor& relay_buf,
+                                       Tensor& dst_features, const ExecutionView& exec) {
+    if (!plan.active || !relay_buf.data || !dst_features.data) { return; }
+    if (!plan.is_last_stage) {
+        throw std::invalid_argument("DFlash PP relay: materialize is only valid on last PP stage");
+    }
+    if (relay_buf.dtype != DType::BF16 || dst_features.dtype != DType::BF16 ||
+        !relay_buf.is_contiguous() || !dst_features.is_contiguous()) {
+        throw std::invalid_argument("DFlash PP relay: materialize requires contiguous BF16 tensors");
+    }
+    const std::int32_t H     = relay_buf.ne[0];
+    const std::int32_t T_eff = relay_buf.ne[1];
+    const std::int32_t K     = relay_buf.ne[2];
+    if (K != static_cast<std::int32_t>(plan.total_targets) ||
+        static_cast<std::size_t>(K) != plan.relay_plane_to_target_idx.size() ||
+        dst_features.ne[0] != K * H || dst_features.ne[1] != T_eff) {
+        throw std::invalid_argument("DFlash PP relay: materialize shape mismatch");
+    }
+    if (K == 0 || T_eff == 0) { return; }
+
+    if (plan.relay_is_identity) {
+        if (T_eff == 1) {
+            copy_bytes_async(dst_features.memory_span(),
+                             relay_buf.const_memory_span().subspan(0U, dst_features.bytes()), exec);
+        } else {
+            ops::concat_outer_to_inner(relay_buf, dst_features, exec);
+        }
+        return;
+    }
+
+    const std::size_t row_bytes   = static_cast<std::size_t>(H) * sizeof(std::uint16_t);
+    const std::size_t plane_bytes = row_bytes * static_cast<std::size_t>(T_eff);
+    const std::size_t dst_pitch   = static_cast<std::size_t>(K) * row_bytes;
+    for (std::int32_t p = 0; p < K; ++p) {
+        const std::uint32_t target_idx = plan.relay_plane_to_target_idx[static_cast<std::size_t>(p)];
+        const std::size_t dst_off      = static_cast<std::size_t>(target_idx) * row_bytes;
+        copy_rows_async(dst_features.memory_span().subspan(dst_off, dst_features.bytes() - dst_off),
+                        dst_pitch,
+                        relay_buf.const_memory_span().subspan(static_cast<std::size_t>(p) * plane_bytes,
+                                                              plane_bytes),
+                        row_bytes, row_bytes, static_cast<std::size_t>(T_eff), exec);
+    }
+}
+
 } // namespace ninfer::models::common::dflash

@@ -98,12 +98,14 @@ struct PrefillOutputs {
 
     template <class Arena>
     static PrefillOutputs allocate(Arena& arena, std::int32_t hidden, std::int32_t tokens,
-                                   bool sample, bool mtp, std::int32_t capture_layers) {
+                                   bool sample, bool mtp, std::int32_t capture_layers,
+                                   std::int32_t capture_tokens = -1) {
         PrefillOutputs out{};
         if (sample) { out.norm = arena.alloc_tensor(DType::BF16, {hidden, tokens}); }
         if (mtp) { out.raw = arena.alloc_tensor(DType::BF16, {hidden, tokens}); }
         if (capture_layers) {
-            out.captures = arena.alloc_tensor(DType::BF16, {capture_layers * hidden, tokens});
+            const std::int32_t cap_toks = (capture_tokens > 0) ? capture_tokens : tokens;
+            out.captures = arena.alloc_tensor(DType::BF16, {capture_layers * hidden, cap_toks});
         }
         return out;
     }
@@ -166,6 +168,7 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     Tensor g_norm_h;
     Tensor g_raw_h;
     Tensor g_dflash_cap;
+    Tensor g_dflash_relay;
     Tensor g_pp_in;
     Tensor g_pp_out;
     Tensor g_out_tokens;
@@ -231,7 +234,8 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     [[nodiscard]] static std::size_t
     required_graph_scratch_bytes(const Qwen35Config& cfg, std::int32_t max_graph_b,
                                  std::int32_t max_w, bool enable_mtp, bool enable_dflash,
-                                 bool enable_pp);
+                                 bool enable_pp,
+                                 const common::dflash::DFlashPpRelayPlan& dflash_relay);
 
     void bind_graph_scratch();
     [[nodiscard]] MemorySpan arena_span(const ArenaBacking& a) const noexcept;
@@ -339,6 +343,7 @@ struct Qwen35InstanceState {
     std::unique_ptr<Qwen35TextExecutor> text_exec;
     std::unique_ptr<Qwen35MtpExecutor> mtp_exec;
     std::unique_ptr<common::dflash::DFlashExecutor> dflash_exec;
+    common::dflash::DFlashPpRelayPlan dflash_relay{};
     std::unique_ptr<common::CoupledVocabExecutor> vocab_exec;
     std::unique_ptr<qwen::vision::QwenVisionEncoder> vision_encoder;
     VisionItemStore vision_store;

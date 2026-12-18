@@ -199,9 +199,23 @@ void Qwen35StepExecutor::run_spec_target_stage(const model::StepCommand& cmd,
 
     Tensor pp_in_wb  = has_pp ? Tensor(g_pp_in.memory_span(), DType::BF16, {H, T}) : Tensor{};
     Tensor pp_out_wb = has_pp ? Tensor(g_pp_out.memory_span(), DType::BF16, {H, T}) : Tensor{};
+    Tensor relay_wb =
+        (has_pp && st.dflash_relay.needs_relay_buffer() && g_dflash_relay.data != nullptr)
+            ? Tensor(g_dflash_relay.memory_span(), DType::BF16,
+                     {H, T, static_cast<std::int32_t>(st.dflash_relay.outgoing_slots)})
+            : Tensor{};
 
     if (has_pp && !st.stage_rt->is_first_stage()) {
-        st.stage_rt->recv_from_prev_stage(cmd.microbatch_id, pp_in_wb, p_exec, exec);
+        if (st.dflash_relay.receives_from_prev()) {
+            const std::array<MemorySpan, 2> fields{
+                pp_in_wb.memory_span(),
+                relay_wb.memory_span().subspan(
+                    0U, st.dflash_relay.incoming_bytes(static_cast<std::size_t>(T))),
+            };
+            st.stage_rt->recv_from_prev_stage_multi(cmd.microbatch_id, fields, p_exec, exec);
+        } else {
+            st.stage_rt->recv_from_prev_stage(cmd.microbatch_id, pp_in_wb, p_exec, exec);
+        }
     }
 
     Tensor anc_b(g_resolved_tok.memory_span(), DType::I32, {B});
@@ -268,6 +282,7 @@ void Qwen35StepExecutor::run_spec_target_stage(const model::StepCommand& cmd,
         bin.state               = b.state_view;
         bin.replay_records      = replay_ptr;
         bin.dflash_captures     = dfc_wb;
+        bin.dflash_relay_buf    = relay_wb;
         bin.external_hidden_in  = pp_in_wb;
         bin.external_hidden_out = pp_out_wb;
         bin.external_pp_io      = has_pp;
@@ -302,7 +317,16 @@ void Qwen35StepExecutor::run_spec_target_stage(const model::StepCommand& cmd,
     }
 
     if (has_pp && !st.stage_rt->is_last_stage()) {
-        st.stage_rt->send_to_next_stage(cmd.microbatch_id, pp_out_wb, exec, p_exec);
+        if (st.dflash_relay.sends_to_next()) {
+            const std::array<ConstMemorySpan, 2> fields{
+                pp_out_wb.const_memory_span(),
+                relay_wb.const_memory_span().subspan(
+                    0U, st.dflash_relay.outgoing_bytes(static_cast<std::size_t>(T))),
+            };
+            st.stage_rt->send_to_next_stage_multi(cmd.microbatch_id, fields, exec, p_exec);
+        } else {
+            st.stage_rt->send_to_next_stage(cmd.microbatch_id, pp_out_wb, exec, p_exec);
+        }
     }
 }
 

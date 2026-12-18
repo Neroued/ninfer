@@ -137,6 +137,20 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
     const std::int32_t N = view.tokens;
     const std::int32_t slot_tokens = si.coupled ? std::max(N, si.max_tokens) : N;
 
+    common::dflash::DFlashRaggedRelayWindow relay_win{};
+    if (st.dflash_relay.active) {
+        std::vector<std::int32_t> h_cu;
+        h_cu.reserve(work_span.size() + 1U);
+        h_cu.push_back(0);
+        std::int32_t cur = 0;
+        for (const auto& w : work_span) {
+            cur += static_cast<std::int32_t>(w.input_tokens.size());
+            h_cu.push_back(cur);
+        }
+        relay_win = common::dflash::plan_dflash_ragged_relay_window(st.dflash_relay, h_cu,
+                                                                    view.max_seqlen);
+    }
+
     const bool use_async_ple = (st.ple_driver != nullptr && st.ple_driver->requires_handoff());
     if (use_async_ple) {
         // Launch background Host/Disk PLE preparation overlapped with Layer 0 GPU prefix!
@@ -184,13 +198,23 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
         }
 
         const bool has_df_cap =
-            (st.weights.owns_lm_head && st.dflash_exec != nullptr &&
-             !st.model_cfg.dflash.target_layer_ids.empty() && ple_dflash_cap_dev.size() > 0U);
+            st.dflash_relay.active
+                ? (st.dflash_relay.needs_relay_buffer() && ple_dflash_cap_dev.size() > 0U)
+                : (st.weights.owns_lm_head && st.dflash_exec != nullptr &&
+                   !st.model_cfg.dflash.target_layer_ids.empty() && ple_dflash_cap_dev.size() > 0U);
         Tensor df_persist{};
+        Tensor df_relay_persist{};
         if (has_df_cap) {
-            const std::int32_t nt =
-                static_cast<std::int32_t>(st.model_cfg.dflash.target_layer_ids.size());
-            df_persist = Tensor(ple_dflash_cap_dev.span(), DType::BF16, {nt * H, N});
+            if (st.dflash_relay.active) {
+                df_relay_persist = Tensor(
+                    ple_dflash_cap_dev.span(), DType::BF16,
+                    {H, relay_win.total_tokens,
+                     static_cast<std::int32_t>(st.dflash_relay.outgoing_slots)});
+            } else {
+                const std::int32_t nt =
+                    static_cast<std::int32_t>(st.model_cfg.dflash.target_layer_ids.size());
+                df_persist = Tensor(ple_dflash_cap_dev.span(), DType::BF16, {nt * H, N});
+            }
         }
 
         if (!claimed &&
@@ -230,6 +254,7 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
             st_wait.ragged_has_vis_history = has_vis_hist;
             st_wait.ragged_vis_hist_cols   = vh_cnt;
             st_wait.ragged_has_dflash_cap  = has_df_cap;
+            st_wait.ragged_relay_win       = std::move(relay_win);
             st_wait.ple_seg_offsets        = std::move(seg_offsets);
             st_wait.ple_tails              = std::move(ple_tails);
             st_wait.ple_flat_ids           = std::move(flat_ids);
@@ -237,7 +262,12 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
             return StepSubmitStatus::InProgress;
         }
 
-        auto cont = bind_ple_continuation(N);
+        auto cont          = bind_ple_continuation(N);
+        const auto dev_win = st.dflash_relay.active
+                                 ? common::dflash::bind_dflash_ragged_relay_device_window(
+                                       relay_win, view.ragged(), /*need_clipped_batch=*/false, ws,
+                                       exec)
+                                 : common::dflash::DFlashRaggedRelayDeviceWindow{};
         RaggedTextStepInput rin{};
         rin.token_ids           = view.token_ids;
         rin.positions           = view.rope_positions;
@@ -249,6 +279,8 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
         rin.vision_features     = vis_chunk.main.features;
         rin.vision_dst_cols     = vis_chunk.main.columns;
         rin.dflash_features_out = df_persist;
+        rin.dflash_relay_buf    = df_relay_persist;
+        rin.dflash_relay_window = dev_win.clipped ? &dev_win : nullptr;
         rin.microbatch_id       = cmd.microbatch_id;
         rin.slot_tokens         = slot_tokens;
         st.text_exec->forward_ragged_prefix(rin, cont, ws, exec);
@@ -264,12 +296,24 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
         st_suf.ragged_has_vis_history = has_vis_hist;
         st_suf.ragged_vis_hist_cols   = vh_cnt;
         st_suf.ragged_has_dflash_cap  = has_df_cap;
+        st_suf.ragged_relay_win       = std::move(relay_win);
         st_suf.cont                   = cont;
         pending_ple[cmd.flight_slot]  = std::move(st_suf);
         return StepSubmitStatus::InProgress;
     }
 
     // Unified single-pass Device PLE (or non-PLE PP stage).
+    const auto relay_dev_win = st.dflash_relay.active
+                                   ? common::dflash::bind_dflash_ragged_relay_device_window(
+                                         relay_win, view.ragged(), st.weights.owns_lm_head, ws,
+                                         exec)
+                                   : common::dflash::DFlashRaggedRelayDeviceWindow{};
+    Tensor dflash_relay_buf{};
+    if (st.dflash_relay.needs_relay_buffer()) {
+        dflash_relay_buf = ws.alloc_tensor(
+            DType::BF16,
+            {H, relay_win.total_tokens, static_cast<std::int32_t>(st.dflash_relay.outgoing_slots)});
+    }
     Tensor norm_h = st.weights.owns_lm_head ? ws.alloc_tensor(DType::BF16, {H, N}) : Tensor{};
     Tensor mtp_cond =
         (st.weights.owns_lm_head && st.mtp_exec != nullptr)
@@ -281,7 +325,8 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
         !st.model_cfg.dflash.target_layer_ids.empty()) {
         const std::int32_t nt =
             static_cast<std::int32_t>(st.model_cfg.dflash.target_layer_ids.size());
-        dflash_cap = ws.alloc_tensor(DType::BF16, {nt * H, N});
+        dflash_cap = ws.alloc_tensor(
+            DType::BF16, {nt * H, st.dflash_relay.active ? relay_win.total_tokens : N});
     }
 
     RaggedTextStepInput rin{};
@@ -296,19 +341,27 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
     rin.vision_dst_cols      = vis_chunk.main.columns;
     rin.mtp_conditioning_out = mtp_cond;
     rin.dflash_features_out  = dflash_cap;
+    rin.dflash_relay_buf     = dflash_relay_buf;
+    rin.dflash_relay_window  = relay_dev_win.clipped ? &relay_dev_win : nullptr;
     rin.microbatch_id        = cmd.microbatch_id;
     rin.slot_tokens          = slot_tokens;
     st.text_exec->forward_ragged(rin, norm_h, ws, exec);
 
     const VisionEmbeddings* vh_ptr =
         (vis_chunk.history.features.data != nullptr) ? &vis_chunk.history : nullptr;
-    return finish_ragged_after_trunk(ctx, si, view, ctx_views, norm_h, mtp_cond, dflash_cap, vh_ptr);
+    return finish_ragged_after_trunk(
+        ctx, si, view, ctx_views, norm_h, mtp_cond, dflash_cap, vh_ptr,
+        relay_dev_win.clipped ? &relay_dev_win.clipped_batch : nullptr,
+        relay_dev_win.clipped ? std::span<const std::int32_t>(relay_win.clipped_cu)
+                              : std::span<const std::int32_t>{});
 }
 
 StepSubmitStatus Qwen4StepExecutor::finish_ragged_after_trunk(
     const GpuStepContext& ctx, const EnvelopeSyncInfo& si, const Qwen4StepView& view,
     const Qwen4ContextViews& ctx_views, const Tensor& norm_h, const Tensor& mtp_cond,
-    const Tensor& dflash_cap, const VisionEmbeddings* vis_hist) {
+    const Tensor& dflash_cap, const VisionEmbeddings* vis_hist,
+    const ops::RaggedBatchView* dflash_batch_override,
+    std::span<const std::int32_t> dflash_cu_override) {
     const auto& cmd  = ctx.command;
     const auto& exec = ctx.compute_stream;
     auto& ws         = ctx.workspace;
@@ -331,7 +384,7 @@ StepSubmitStatus Qwen4StepExecutor::finish_ragged_after_trunk(
 
     const bool materialize_draft = st.dflash_exec && dflash_cap.data;
     std::vector<std::int32_t> draft_offsets;
-    if (materialize_draft && view.batch > 1 &&
+    if (materialize_draft && dflash_batch_override == nullptr && view.batch > 1 &&
         view.max_seqlen > static_cast<int>(st.ctx_layout.dflash_swa_capacity)) {
         draft_offsets.reserve(view.batch + 1);
         draft_offsets.push_back(0);
@@ -361,8 +414,13 @@ StepSubmitStatus Qwen4StepExecutor::finish_ragged_after_trunk(
         ++view_idx;
     }
     if (materialize_draft) {
-        st.dflash_exec->materialize_ragged(dflash_cap, view.ragged(), view.state(ctx_views),
-                                           nullptr, ws, exec, draft_offsets);
+        const ops::RaggedBatchView df_batch =
+            dflash_batch_override != nullptr ? *dflash_batch_override : view.ragged();
+        const std::span<const std::int32_t> df_cu =
+            dflash_batch_override != nullptr ? dflash_cu_override
+                                             : std::span<const std::int32_t>(draft_offsets);
+        st.dflash_exec->materialize_ragged(dflash_cap, df_batch, view.state(ctx_views), nullptr, ws,
+                                           exec, df_cu);
     }
 
     const std::int32_t B_samp = static_cast<std::int32_t>(h_samp_cols.size());

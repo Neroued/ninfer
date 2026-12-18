@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/dflash/executor.h"
 #include "common/stage_program.h"
 #include "ninfer/comm/moe.h"
 #include "ninfer/core/execution_arena.h"
@@ -82,7 +83,9 @@ struct RaggedTextStepInput {
     Tensor external_hidden_in, external_hidden_out; // PP [4H,N]
     Tensor ple_embedding;                           // optional precomputed lookup [Hple,N]
     Tensor mtp_conditioning_out;                    // [4H,N]
-    Tensor dflash_features_out;                     // [H * num_targets,N]
+    Tensor dflash_features_out;                     // [H * num_targets, T_eff]
+    Tensor dflash_relay_buf;                        // [H, T_eff, outgoing_slots]
+    const common::dflash::DFlashRaggedRelayDeviceWindow* dflash_relay_window = nullptr;
     std::uint64_t microbatch_id = 0;
     int slot_tokens             = 0;
     comm::MoeRegime moe_regime  = comm::MoeRegime::Prefill;
@@ -100,6 +103,7 @@ struct BatchedTextStepInput {
     Tensor external_hidden_in, external_hidden_out;
     Tensor ple_embedding;
     Tensor mtp_conditioning_out, dflash_features_out;
+    Tensor dflash_relay_buf; // [H, W * B, outgoing_slots]
     std::uint64_t microbatch_id = 0;
     int slot_tokens             = 0;
     comm::MoeRegime moe_regime  = comm::MoeRegime::Decode;
@@ -111,7 +115,8 @@ class Qwen4TextExecutor {
 public:
     Qwen4TextExecutor(const Qwen4Config&, const Qwen4ContextLayout&, const Qwen4Weights&,
                       const model::ExecutionTopology&, model::RankId, ParallelCommBindings,
-                      int max_tokens, int max_batch);
+                      int max_tokens, int max_batch,
+                      common::dflash::DFlashPpRelayPlan dflash_relay = {});
 
     // max_tokens bounds the flattened tokens N or W*B, including collective padding.
     [[nodiscard]] std::size_t workspace_bytes(int max_tokens, int max_batch) const;
@@ -159,6 +164,7 @@ private:
     model::EpInputSharing sharing_;
     ParallelCommBindings comm_;
     std::vector<std::uint32_t> feature_slot_for_layer_;
+    common::dflash::DFlashPpRelayPlan dflash_relay_{};
     std::vector<std::size_t> moe_workspace_;
 };
 

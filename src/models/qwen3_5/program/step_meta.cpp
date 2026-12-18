@@ -69,7 +69,7 @@ Qwen35StepExecutor::Qwen35StepExecutor(Qwen35InstanceState& state)
 
 std::size_t Qwen35StepExecutor::required_graph_scratch_bytes(
     const Qwen35Config& cfg, std::int32_t max_graph_b, std::int32_t max_w, bool enable_mtp,
-    bool enable_dflash, bool enable_pp) {
+    bool enable_dflash, bool enable_pp, const common::dflash::DFlashPpRelayPlan& dflash_relay) {
     const std::int32_t H = static_cast<std::int32_t>(cfg.text.hidden_size);
     const std::int32_t T = max_graph_b * max_w;
     SizingArena s;
@@ -114,6 +114,10 @@ std::size_t Qwen35StepExecutor::required_graph_scratch_bytes(
             (void)s.alloc_tensor(DType::FP32, {topk, K, max_graph_b});
             (void)s.alloc_tensor(DType::FP32, {K, max_graph_b});
         }
+    }
+    if (dflash_relay.needs_relay_buffer()) {
+        (void)s.alloc_tensor(
+            DType::BF16, {H, T, static_cast<std::int32_t>(dflash_relay.outgoing_slots)});
     }
     return s.peak_bytes(256) + 4096U;
 }
@@ -170,6 +174,10 @@ void Qwen35StepExecutor::bind_graph_scratch() {
             g_df2_pq             = a.alloc_tensor(DType::FP32, {topk, K, max_graph_b});
             g_df2_conf           = a.alloc_tensor(DType::FP32, {K, max_graph_b});
         }
+    }
+    if (st.dflash_relay.needs_relay_buffer()) {
+        g_dflash_relay = a.alloc_tensor(
+            DType::BF16, {H, T, static_cast<std::int32_t>(st.dflash_relay.outgoing_slots)});
     }
 }
 

@@ -132,20 +132,14 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     }
     offload_moe = config.memory.offload_moe_requested();
 
-    // P-06 fail-fast: PP > 1 + DFlash with target_layer_ids spanning earlier stages is unsupported.
-    if (enable_dflash && rid.pp.size > 1U && model_cfg.dflash.present &&
-        !config.parallel.stage_layers.empty()) {
-        const auto& last_stage = config.parallel.stage_layers.back();
-        for (const std::uint32_t lid : model_cfg.dflash.target_layer_ids) {
-            if (lid < last_stage.begin || lid >= last_stage.end) {
-                throw std::invalid_argument(
-                    "Qwen35Instance: DFlash target_layer_ids span multiple PP stages (layer " +
-                    std::to_string(lid) + " outside last stage [" +
-                    std::to_string(last_stage.begin) + "," +
-                    std::to_string(last_stage.end) + ")); cross-stage DFlash is unsupported");
-            }
-        }
-    }
+    const std::uint32_t dflash_swa_cap =
+        (enable_dflash && model_cfg.dflash.present && model_cfg.dflash.num_sliding_layers() > 0U)
+            ? model_cfg.dflash.sliding_window
+            : 0U;
+    dflash_relay = common::dflash::build_dflash_pp_relay_plan(
+        enable_dflash, model_cfg.dflash, model_cfg.text.hidden_size,
+        model_cfg.text.num_hidden_layers, /*capture_layer_offset=*/0U, topo, config.rank,
+        dflash_swa_cap);
 
     // Phase 0: Anchor initial Device + Host snapshot BEFORE any comm, weight, or arena allocations.
     const auto initial_snap = device_memory_snapshot(config.device_id);
@@ -370,7 +364,8 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     const bool has_mtp_weights    = (enable_mtp && weights.mtp.loaded);
     const bool has_dflash_weights = (enable_dflash && weights.dflash.loaded);
     const std::size_t gscratch_bytes = Qwen35StepExecutor::required_graph_scratch_bytes(
-        model_cfg, max_graph_batch, max_w, has_mtp_weights, has_dflash_weights, rid.pp.size > 1U);
+        model_cfg, max_graph_batch, max_w, has_mtp_weights, has_dflash_weights, rid.pp.size > 1U,
+        dflash_relay);
     graph_scratch_dev = DeviceBuffer(config.device_id, gscratch_bytes);
     zero_device_bytes_kernel_async(graph_scratch_dev.span(), upload_exec);
     mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta, graph_scratch_dev.size());
@@ -404,8 +399,22 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
                                          ragged_mtp_previous_hidden.size());
     }
+    const std::int32_t max_prefill_relay_toks = static_cast<std::int32_t>(
+        dflash_relay.max_prefill_relay_tokens(static_cast<std::size_t>(max_tok),
+                                              static_cast<std::size_t>(max_graph_batch)));
+    if (dflash_relay.needs_relay_buffer()) {
+        (void)plan.alloc_tensor(
+            DType::BF16,
+            {hidden, max_prefill_relay_toks, static_cast<std::int32_t>(dflash_relay.outgoing_slots)});
+        if (dflash_relay.is_swa_only) {
+            (void)plan.alloc_tensor(DType::I32, {max_prefill_relay_toks}); // keep_indices
+            (void)plan.alloc_tensor(DType::I32, {static_cast<std::int32_t>(max_seqs + 1U)}); // clipped cu
+            (void)plan.alloc_tensor(DType::I32, {max_prefill_relay_toks}); // clipped positions
+        }
+    }
     (void)PrefillOutputs::allocate(plan, hidden, max_tok, weights.owns_lm_head, has_mtp_weights,
-                                   capture_layers);
+                                   capture_layers,
+                                   dflash_relay.active ? max_prefill_relay_toks : max_tok);
 
     // 5. Optional ExpertCache (explicit or auto-sized within unified budget) + deduplicated MoE backends.
     if (model_cfg.text.is_moe) {
@@ -432,7 +441,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     // 6. Build executors and compute exact Zone 2 workspace + GpuExecutionBackend staging requirements.
     text_exec = std::make_unique<Qwen35TextExecutor>(model_cfg, ctx_layout, weights, topo,
                                                      config.rank, comm_bindings, max_tok,
-                                                     max_graph_batch);
+                                                     max_graph_batch, dflash_relay);
     if (has_mtp_weights) {
         mtp_exec = std::make_unique<Qwen35MtpExecutor>(
             model_cfg, ctx_layout, weights, topo, config.rank, comm_bindings, max_tok,
@@ -716,16 +725,24 @@ void Qwen35InstanceState::init_comm_groups() {
             static_cast<std::size_t>(max_graph_batch) *
                 static_cast<std::size_t>(std::max<std::uint32_t>(8U, config.draft_tokens + 1U)));
         const std::size_t mrope_bytes = (pp_max_toks + max_graph_batch) * 3U * sizeof(std::int32_t);
-        const std::size_t slot_bytes  = align_up(
-            static_cast<std::size_t>(model_cfg.text.hidden_size) * pp_max_toks * 2U + mrope_bytes,
-            4096U);
+        const std::size_t base_slot_bytes =
+            static_cast<std::size_t>(model_cfg.text.hidden_size) * pp_max_toks * 2U + mrope_bytes;
+        const std::size_t max_dflash_relay_toks = std::max<std::size_t>(
+            dflash_relay.max_prefill_relay_tokens(config.max_prefill_tokens,
+                                                  static_cast<std::size_t>(max_graph_batch)),
+            static_cast<std::size_t>(max_graph_batch) *
+                static_cast<std::size_t>(std::max<std::uint32_t>(8U, config.draft_tokens + 1U)));
+        const std::size_t prev_slot_bytes =
+            align_up(base_slot_bytes + dflash_relay.incoming_bytes(max_dflash_relay_toks), 4096U);
+        const std::size_t next_slot_bytes =
+            align_up(base_slot_bytes + dflash_relay.outgoing_bytes(max_dflash_relay_toks), 4096U);
         if (pp_prev_grp != nullptr) {
             pp_prev_link = std::make_unique<comm::PpStageLink>(
-                *pp_prev_grp, 0U, slot_bytes, max_flight_slots, &dev_ctx);
+                *pp_prev_grp, 0U, prev_slot_bytes, max_flight_slots, &dev_ctx);
         }
         if (pp_next_grp != nullptr) {
             pp_next_link = std::make_unique<comm::PpStageLink>(
-                *pp_next_grp, 1U, slot_bytes, max_flight_slots, &dev_ctx);
+                *pp_next_grp, 1U, next_slot_bytes, max_flight_slots, &dev_ctx);
         }
         common::PipelineStageBindings pb{};
         pb.pp_rank   = rid.pp.rank;

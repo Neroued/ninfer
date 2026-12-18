@@ -107,6 +107,7 @@ struct PendingPleState {
     bool ragged_has_vis_history       = false;
     std::int32_t ragged_vis_hist_cols = 0;
     bool ragged_has_dflash_cap        = false;
+    common::dflash::DFlashRaggedRelayWindow ragged_relay_win{};
     // Deferred PLE submission fields (used when WaitingSlot* backpressure defers acquisition):
     std::vector<std::uint32_t> ple_seg_offsets;
     std::vector<ple::TokenTail> ple_tails;
@@ -134,6 +135,7 @@ struct Qwen4StepExecutor final : public GpuStepExecutor {
     Tensor g_norm_h;
     Tensor g_mtp_cond;
     Tensor g_dflash_cap;
+    Tensor g_dflash_relay;
     Tensor g_pp_in;
     Tensor g_pp_out;
     Tensor g_out_tokens;
@@ -180,7 +182,8 @@ struct Qwen4StepExecutor final : public GpuStepExecutor {
     [[nodiscard]] static std::size_t
     required_graph_scratch_bytes(const Qwen4Config& cfg, std::int32_t max_graph_b,
                                  std::int32_t max_w, bool enable_mtp, bool enable_dflash,
-                                 bool enable_pp);
+                                 bool enable_pp,
+                                 const common::dflash::DFlashPpRelayPlan& dflash_relay);
 
     void bind_graph_scratch();
     [[nodiscard]] ResidualContinuation bind_ple_continuation(std::int32_t tokens) const;
@@ -199,13 +202,12 @@ struct Qwen4StepExecutor final : public GpuStepExecutor {
     // Prefill / MixedPacked (prefill.cpp)
     void execute_zero_source_non_spec(const GpuStepContext& ctx, const EnvelopeSyncInfo& si);
     StepSubmitStatus execute_ragged(const GpuStepContext& ctx, const EnvelopeSyncInfo& si);
-    StepSubmitStatus finish_ragged_after_trunk(const GpuStepContext& ctx,
-                                               const EnvelopeSyncInfo& si,
-                                               const Qwen4StepView& view,
-                                               const Qwen4ContextViews& ctx_views,
-                                               const Tensor& norm_h, const Tensor& mtp_cond,
-                                               const Tensor& dflash_cap,
-                                               const VisionEmbeddings* vis_hist);
+    StepSubmitStatus finish_ragged_after_trunk(
+        const GpuStepContext& ctx, const EnvelopeSyncInfo& si, const Qwen4StepView& view,
+        const Qwen4ContextViews& ctx_views, const Tensor& norm_h, const Tensor& mtp_cond,
+        const Tensor& dflash_cap, const VisionEmbeddings* vis_hist,
+        const ops::RaggedBatchView* dflash_batch_override = nullptr,
+        std::span<const std::int32_t> dflash_cu_override  = {});
 
     // Batched Decode (decode.cpp)
     [[nodiscard]] BatchedStepBinding pack_batched_step(const GpuStepContext& ctx,
@@ -295,6 +297,7 @@ struct Qwen4InstanceState {
     std::unique_ptr<Qwen4TextExecutor> text_exec;
     std::unique_ptr<Qwen4MtpExecutor> mtp_exec;
     std::unique_ptr<common::dflash::DFlashExecutor> dflash_exec;
+    common::dflash::DFlashPpRelayPlan dflash_relay{};
     std::unique_ptr<common::CoupledVocabExecutor> vocab_exec;
     VisionItemStore vision_store;
     vision::VisionPoolPlan vision_pool_plan{};
@@ -336,6 +339,8 @@ struct Qwen4InstanceState {
     [[nodiscard]] common::GraphCapturePolicy graph_policy(model::NgramPlacement placement) const {
         return {.ngram_placement = placement, .has_ngram_table = model_cfg.text.ple.has_value()};
     }
+
+    [[nodiscard]] std::size_t ple_dflash_buffer_bytes(bool split_ple) const noexcept;
 
     explicit Qwen4InstanceState(model::ModelLoadOptions opt);
     ~Qwen4InstanceState();

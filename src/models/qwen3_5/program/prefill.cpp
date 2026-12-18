@@ -314,14 +314,27 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
     rin.slot_tokens     = text_slot;
     rin.moe_regime      = moe_regime;
 
+    const auto relay_win =
+        common::dflash::plan_dflash_ragged_relay_window(st.dflash_relay, h_cu, max_seqlen);
+    const auto relay_dev_win = common::dflash::bind_dflash_ragged_relay_device_window(
+        relay_win, batch_act, st.weights.owns_lm_head, ws, exec);
+    Tensor dflash_relay_buf{};
+    if (st.dflash_relay.needs_relay_buffer()) {
+        dflash_relay_buf = ws.alloc_tensor(
+            DType::BF16,
+            {H, relay_win.total_tokens, static_cast<std::int32_t>(st.dflash_relay.outgoing_slots)});
+    }
+
     const auto outputs = PrefillOutputs::allocate(
         ws, H, N, st.weights.owns_lm_head && B_samp > 0, st.mtp_exec != nullptr,
-        st.dflash_exec ? static_cast<std::int32_t>(st.model_cfg.dflash.target_layer_ids.size())
-                       : 0);
-    norm_h              = outputs.norm;
-    raw_h               = outputs.raw;
-    dflash_cap_act      = outputs.captures;
-    rin.dflash_captures = dflash_cap_act;
+        st.dflash_exec ? static_cast<std::int32_t>(st.model_cfg.dflash.target_layer_ids.size()) : 0,
+        st.dflash_relay.active ? relay_win.total_tokens : N);
+    norm_h                  = outputs.norm;
+    raw_h                   = outputs.raw;
+    dflash_cap_act          = outputs.captures;
+    rin.dflash_captures     = dflash_cap_act;
+    rin.dflash_relay_buf    = dflash_relay_buf;
+    rin.dflash_relay_window = relay_dev_win.clipped ? &relay_dev_win : nullptr;
 
     st.text_exec->forward_ragged(rin, norm_h, raw_h.data != nullptr ? &raw_h : nullptr, ws, exec);
 
@@ -390,8 +403,13 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
                                                          local_cp_rank, local_cp_size);
             df_full_ptr = &df_full;
         }
-        st.dflash_exec->materialize_ragged(dflash_cap_act, batch_act, state_view_act, df_full_ptr,
-                                           ws, exec, h_cu);
+        const ops::RaggedBatchView& df_batch =
+            relay_dev_win.clipped ? relay_dev_win.clipped_batch : batch_act;
+        const std::span<const std::int32_t> df_cu =
+            relay_dev_win.clipped ? std::span<const std::int32_t>(relay_win.clipped_cu)
+                                  : std::span<const std::int32_t>(h_cu);
+        st.dflash_exec->materialize_ragged(dflash_cap_act, df_batch, state_view_act, df_full_ptr,
+                                           ws, exec, df_cu);
     }
 
     // Helper: shared compact grammar mask + sampling + logprobs + D2H for Prefill/MixedPacked!

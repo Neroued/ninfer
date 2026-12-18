@@ -2354,6 +2354,37 @@ void run_pair(Qwen35InstanceState& a, Qwen35InstanceState& b, const model::StepC
 TEST_CASE("Qwen3.5 PP and ADP replay commits count every licensed token across restores") {
     const SyntheticArtifact file{build_synthetic_qwen35(
         false, false, {.padded_logits = true, .layers = 3, .first_capture = 1})};
+    {
+        struct ExplicitPpCase {
+            const char* name;
+            std::uint32_t pp_size;
+            std::vector<model::StageLayerRange> ranges;
+            bool valid;
+        };
+        const std::vector<ExplicitPpCase> cases = {
+            {"pp2_exact", 2U, {{0U, 1U}, {1U, 3U}}, true},
+            {"pp2_short", 2U, {{0U, 1U}, {1U, 2U}}, false},
+            {"pp2_over", 2U, {{0U, 1U}, {1U, 4U}}, false},
+            {"pp1_short", 1U, {{0U, 2U}}, false},
+        };
+        for (const auto& tc : cases) {
+            CAPTURE(tc.name);
+            model::ParallelConfig pc{};
+            pc.pp_size      = tc.pp_size;
+            pc.stage_layers = tc.ranges;
+            if (tc.valid) {
+                CHECK_NOTHROW(normalize_qwen35_parallel_config(file.path.string(), pc));
+            } else {
+                CHECK_THROWS_AS(normalize_qwen35_parallel_config(file.path.string(), pc),
+                                std::invalid_argument);
+                auto bad_opt                  = parallel_options(file);
+                bad_opt.parallel.pp_size      = tc.pp_size;
+                bad_opt.parallel.stage_layers = tc.ranges;
+                CHECK_THROWS_AS(static_cast<void>(Qwen35InstanceState{bad_opt}),
+                                std::invalid_argument);
+            }
+        }
+    }
     for (bool adp : {false, true}) {
         auto opt                  = parallel_options(file);
         opt.parallel.pp_size      = 2;

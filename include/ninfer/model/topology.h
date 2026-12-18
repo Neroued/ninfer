@@ -261,6 +261,11 @@ struct ExecutionTopology {
 plan_balanced_stage_layers(std::span<const double> layer_costs, double embed_cost,
                            double head_cost, std::uint32_t pp_size);
 
+// Validates explicit PP stage_layers against actual model depth num_hidden_layers.
+// No-op when stage_layers is empty; throws std::invalid_argument on any mismatch.
+void validate_stage_layers(std::span<const StageLayerRange> stage_layers,
+                           std::uint32_t pp_size, std::uint32_t num_hidden_layers);
+
 // Exact topology-based classification of input replication across an EP group.
 // Never uses arithmetic shortcuts (e.g. ep_size <= tp_size fails on DP2 x TP2 x EP2 x ETP2).
 struct EpInputSharing {

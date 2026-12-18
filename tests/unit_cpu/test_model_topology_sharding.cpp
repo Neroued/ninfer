@@ -564,6 +564,39 @@ TEST_CASE("plan_balanced_stage_layers balances mixed-precision and lm_head stage
     CHECK(lh4[1] == StageLayerRange{17U, 34U});
     CHECK(lh4[2] == StageLayerRange{34U, 51U});
     CHECK(lh4[3] == StageLayerRange{51U, 64U});
+
+    // 3. Explicit stage_layers depth validation table.
+    using ninfer::model::validate_stage_layers;
+    struct StageValidationCase {
+        const char* name;
+        std::vector<StageLayerRange> ranges;
+        std::uint32_t pp_size;
+        std::uint32_t layers;
+        bool valid;
+    };
+    const std::vector<StageValidationCase> cases = {
+        {"empty_noop", {}, 2U, 4U, true},
+        {"pp1_exact", {{0U, 4U}}, 1U, 4U, true},
+        {"pp2_exact", {{0U, 1U}, {1U, 4U}}, 2U, 4U, true},
+        {"pp1_short", {{0U, 3U}}, 1U, 4U, false},
+        {"pp1_over", {{0U, 5U}}, 1U, 4U, false},
+        {"pp2_short", {{0U, 2U}, {2U, 3U}}, 2U, 4U, false},
+        {"pp2_over", {{0U, 2U}, {2U, 5U}}, 2U, 4U, false},
+        {"pp2_gap", {{0U, 1U}, {2U, 4U}}, 2U, 4U, false},
+        {"pp2_empty_stage", {{0U, 0U}, {0U, 4U}}, 2U, 4U, false},
+        {"pp2_nonzero_start", {{1U, 2U}, {2U, 4U}}, 2U, 4U, false},
+        {"count_mismatch", {{0U, 4U}}, 2U, 4U, false},
+        {"zero_depth", {{0U, 1U}}, 1U, 0U, false},
+    };
+    for (const auto& tc : cases) {
+        CAPTURE(tc.name);
+        if (tc.valid) {
+            CHECK_NOTHROW(validate_stage_layers(tc.ranges, tc.pp_size, tc.layers));
+        } else {
+            CHECK_THROWS_AS(validate_stage_layers(tc.ranges, tc.pp_size, tc.layers),
+                            std::invalid_argument);
+        }
+    }
 }
 
 } // namespace

@@ -197,26 +197,8 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     model_cfg = parse_config(reader);
 
     // Validate explicit PP stage_layers against actual model depth BEFORE any planning/rendezvous.
-    if (!config.parallel.stage_layers.empty()) {
-        const auto L = model_cfg.text.num_hidden_layers;
-        if (config.parallel.stage_layers.size() != config.parallel.pp_size) {
-            throw std::invalid_argument("Qwen4Instance: stage_layers count must equal pp_size");
-        }
-        std::uint32_t cursor = 0U;
-        for (const auto& r : config.parallel.stage_layers) {
-            if (r.begin != cursor || r.end <= r.begin || r.end > L) {
-                throw std::invalid_argument(
-                    "Qwen4Instance: explicit stage_layers must be a valid contiguous partition of [0," +
-                    std::to_string(L) + ")");
-            }
-            cursor = r.end;
-        }
-        if (cursor != L) {
-            throw std::invalid_argument(
-                "Qwen4Instance: explicit stage_layers covers [0," + std::to_string(cursor) +
-                "), expected [0," + std::to_string(L) + ")");
-        }
-    }
+    model::validate_stage_layers(config.parallel.stage_layers, config.parallel.pp_size,
+                                 model_cfg.text.num_hidden_layers);
 
     // Fail-fast on requested speculative/proposal capabilities missing from artifact.
     if (config.speculative == model::SpeculativeKind::Mtp && !model_cfg.mtp.present) {

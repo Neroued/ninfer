@@ -562,9 +562,9 @@ struct SyntheticArtifact {
 
 model::KvQuantKind default_test_kv_quant() noexcept {
     return ops::common::target_capabilities().supports_attention_kv(
-               context::KvQuantFormat::Int8Group64F16, context::KvQuantFormat::Int8Group64F16)
-               ? model::KvQuantKind::Int8G64
-               : model::KvQuantKind::Fp8G128;
+               context::KvQuantFormat::Fp8Group128Ue8m0, context::KvQuantFormat::Fp8Group128Ue8m0)
+               ? model::KvQuantKind::Fp8G128
+               : model::KvQuantKind::Int8G64;
 }
 
 model::ModelLoadOptions load_options(const SyntheticArtifact& file) {
@@ -1029,6 +1029,11 @@ TEST_CASE("Qwen3.5 rejects incompatible collectives and capture before attemptin
     opt.parallel.pcp_size = 2;
     CHECK_THROWS_WITH_AS(static_cast<void>(create_qwen3_5_instance(opt)),
                          doctest::Contains("full-attention DFlash"), std::invalid_argument);
+
+    opt                   = load_options(file);
+    opt.index_cache_quant = model::KvQuantKind::Fp8G128;
+    CHECK_THROWS_WITH_AS(static_cast<void>(create_qwen3_5_instance(opt)),
+                         doctest::Contains("--index-cache-quant"), std::invalid_argument);
 }
 
 TEST_CASE("Qwen3.5 pipeline stages share the tied vocabulary shard without repeating embedding") {

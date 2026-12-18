@@ -14,12 +14,15 @@ namespace ninfer::runtime {
 
 TEST_CASE("Launch model flags override TOML and reject malformed input") {
     ServeLaunchConfig cfg;
+    CHECK(cfg.driver.rank0_options.kv_quant == model::KvQuantKind::Fp8G128);
+    CHECK_FALSE(cfg.driver.rank0_options.index_cache_quant.has_value());
     parse_serve_toml(R"(
 [server]
 host = "localhost"
 [model]
 artifact = "/models/base.ninfer"
 ngram_artifact = "/models/override.q8.ninfer"
+index_cache_quant = "fp8"
 linear_state_dtype = "BF16"
 ngram_placement = "disk"
 [engine]
@@ -36,6 +39,9 @@ rdma_hcas = ["hca0", "hca1"]
     CHECK(cfg.serving.http.bind_host == "localhost");
     CHECK(opt.artifact_path == "/models/base.ninfer");
     CHECK(opt.ngram_artifact_path == "/models/override.q8.ninfer");
+    CHECK(opt.kv_quant == model::KvQuantKind::Fp8G128);
+    REQUIRE(opt.index_cache_quant.has_value());
+    CHECK(*opt.index_cache_quant == model::KvQuantKind::Fp8G128);
     CHECK(opt.linear_state_dtype == DType::BF16);
     CHECK(opt.ngram_placement == model::NgramPlacement::Disk);
     CHECK_FALSE(opt.enable_prefix_cache);
@@ -60,6 +66,14 @@ rdma_hcas = ["hca0", "hca1"]
             parse_serve_toml(std::string("[model]\nlinear_state_dtype='") + text + "'", cfg),
             std::invalid_argument);
     }
+    REQUIRE(apply("--index-cache-quant", "bf16"));
+    REQUIRE(opt.index_cache_quant.has_value());
+    CHECK(*opt.index_cache_quant == model::KvQuantKind::Bf16);
+    REQUIRE(apply("--index-cache-quant", "auto"));
+    CHECK_FALSE(opt.index_cache_quant.has_value());
+    CHECK_THROWS_AS(apply("--index-cache-quant", "bogus"), std::invalid_argument);
+    CHECK_THROWS_AS(parse_serve_toml("[model]\nindex_cache_quant='bogus'", cfg),
+                    std::invalid_argument);
     REQUIRE(apply("--ngram-artifact", "/models/override.bf16.ninfer"));
     CHECK(opt.ngram_artifact_path == "/models/override.bf16.ninfer");
     REQUIRE(apply("--prefix-cache", "true"));
@@ -79,6 +93,7 @@ TEST_CASE("Boot report separates rank zero loading, warmup timings and graph cou
     desc.bind_ngram(2U, model::NgramPlacement::Host, "q8_g32_fp16",
                     "/models/override.q8.ninfer", 21846036480ULL);
     desc.enable_prefix_cache = true;
+    desc.index_cache_quant_name = "bf16";
     const distributed::Rank0StartupReport startup{
         .model_load_ms = 75.0,
         .warmup        = {.total_ms        = 16,
@@ -92,9 +107,12 @@ TEST_CASE("Boot report separates rank zero loading, warmup timings and graph cou
         boot.world_size = world;
         populate_model_boot_report(boot, desc, startup);
         const auto pretty = obs::format_boot_summary_pretty(boot);
+        CHECK(pretty.find("KV: fp8  |  IndexCache: bf16") != std::string::npos);
         CHECK(pretty.find("Ngram: host (q8_g32_fp16, override)") != std::string::npos);
         const auto doc  = json::Doc::parse(obs::encode_boot_report_json(boot));
         const auto root = doc.root();
+        CHECK(root.ptr("/model/kv_quant").as_string() == "fp8");
+        CHECK(root.ptr("/model/index_cache_quant").as_string() == "bf16");
         CHECK(root.ptr("/model/ngram_placement").as_string() == "host");
         CHECK(root.ptr("/model/ngram_format").as_string() == "q8_g32_fp16");
         CHECK(root.ptr("/model/ngram_artifact_path").as_string() == "/models/override.q8.ninfer");
@@ -135,6 +153,7 @@ staging_ring_mb = 64
     const auto topo    = model::build_topology(cfg.driver.rank0_options.parallel);
     const auto summary = format_effective_config_summary(cfg, topo);
     CHECK(summary.find("instance=p-0") != std::string::npos);
+    CHECK(summary.find("kv_quant=fp8  index_cache_quant=auto") != std::string::npos);
     CHECK(summary.find("enabled=on") != std::string::npos);
     CHECK(summary.find("pool_role=prefill") != std::string::npos);
     CHECK(summary.find("backends=rdma_gdr,tcp") != std::string::npos);

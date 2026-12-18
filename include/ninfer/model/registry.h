@@ -61,8 +61,9 @@ struct ModelLoadOptions {
     std::int32_t device_id             = 0;
     ParallelConfig parallel{};
     RankId rank                        = 0;
-    KvQuantKind kv_quant               = KvQuantKind::Int8G64;
-    DType linear_state_dtype              = DType::FP32;
+    KvQuantKind kv_quant                        = KvQuantKind::Fp8G128;
+    std::optional<KvQuantKind> index_cache_quant{}; // nullopt = model default
+    DType linear_state_dtype                    = DType::FP32;
     // 0 = auto: min(model.max_position_embeddings, single-sequence physical context capacity).
     std::uint32_t max_context_tokens   = 0;
     std::uint32_t max_batch_size       = 64;
@@ -131,7 +132,8 @@ struct ModelRuntimeDescriptor {
     std::uint32_t draft_tokens          = 0;
     bool enable_prefix_cache            = true;
     bool enable_decode_overlap          = false;
-    std::string kv_quant_name           = "int8";
+    std::string kv_quant_name           = "fp8";
+    std::string index_cache_quant_name  = "none";
     std::string linear_state_dtype_name = "fp32";
     std::string ngram_placement_name      = "none";
     std::string ngram_format_name         = "none";

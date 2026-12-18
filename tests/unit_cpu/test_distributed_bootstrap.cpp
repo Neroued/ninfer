@@ -871,10 +871,15 @@ TEST_CASE("WorkerRuntimeSpec and worker CLI preserve draft and ngram policies") 
              {NgramPlacement::Auto, NgramPlacement::Device, NgramPlacement::Host, NgramPlacement::Disk}) {
             spec.model_options.proposal_head = head;
             spec.model_options.ngram_placement = placement;
+            spec.model_options.index_cache_quant =
+                (head == ProposalHeadMode::Dedicated)
+                    ? std::optional<model::KvQuantKind>{model::KvQuantKind::Fp8G128}
+                    : std::nullopt;
             const auto decoded = decode_worker_runtime_spec(encode_worker_runtime_spec(spec));
             CHECK(decoded.model_options.ngram_artifact_path == "/models/override.q8.ninfer");
             CHECK(decoded.model_options.proposal_head == head);
             CHECK(decoded.model_options.ngram_placement == placement);
+            CHECK(decoded.model_options.index_cache_quant == spec.model_options.index_cache_quant);
 
             const auto args =
                 build_worker_model_args(decoded.model_options, "127.0.0.1", 1234, 5000);
@@ -885,6 +890,12 @@ TEST_CASE("WorkerRuntimeSpec and worker CLI preserve draft and ngram policies") 
                 CHECK(*(it + 1) == expected);
             };
             check_flag("--ngram-artifact", "/models/override.q8.ninfer");
+            check_flag("--kv-quant", "fp8");
+            if (spec.model_options.index_cache_quant.has_value()) {
+                check_flag("--index-cache-quant", "fp8");
+            } else {
+                CHECK(std::find(args.begin(), args.end(), "--index-cache-quant") == args.end());
+            }
             check_flag("--linear-state-dtype", "bf16");
             check_flag("--warmup", "0");
             check_flag("--prefix-cache", "0");
@@ -912,10 +923,15 @@ TEST_CASE("WorkerRuntimeSpec and worker CLI preserve draft and ngram policies") 
     std::uint32_t version = 0;
     REQUIRE(bytes.size() >= 2 * sizeof(version));
     std::memcpy(&version, bytes.data() + sizeof(version), sizeof(version));
-    REQUIRE(version == 10U);
-    version = 9U;
+    REQUIRE(version == 11U);
+    version = 10U;
     std::memcpy(bytes.data() + sizeof(version), &version, sizeof(version));
     CHECK_THROWS_AS((void)decode_worker_runtime_spec(bytes), std::runtime_error);
+
+    spec.model_options.index_cache_quant = static_cast<model::KvQuantKind>(99);
+    bytes                                = encode_worker_runtime_spec(spec);
+    CHECK_THROWS_AS((void)decode_worker_runtime_spec(bytes), std::invalid_argument);
+    spec.model_options.index_cache_quant.reset();
 
     spec.model_options.linear_state_dtype = DType::FP16;
     bytes = encode_worker_runtime_spec(spec);

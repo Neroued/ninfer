@@ -153,9 +153,13 @@ std::string format_boot_summary_pretty(const BootReport& r) {
         if (!r.ngram_artifact_path.empty()) { ngram_label += ", override"; }
         ngram_label += ")";
     }
-    std::string rt1 = "Runtime     KV: " + r.kv_quant + "  |  LinearState: " + r.linear_state_dtype +
-                      "  |  Ngram: " + ngram_label + "  |  Graph: " + (r.graph_enabled ? "on" : "off") +
-                      "  |  Overlap: " + (r.overlap_enabled ? "on" : "off");
+    std::string rt1 = "Runtime     KV: " + r.kv_quant;
+    if (!r.index_cache_quant.empty() && r.index_cache_quant != "none") {
+        rt1 += "  |  IndexCache: " + r.index_cache_quant;
+    }
+    rt1 += "  |  LinearState: " + r.linear_state_dtype +
+           "  |  Ngram: " + ngram_label + "  |  Graph: " + (r.graph_enabled ? "on" : "off") +
+           "  |  Overlap: " + (r.overlap_enabled ? "on" : "off");
     rows.push_back(std::move(rt1));
 
     std::string rt2 = "            Speculative: " + format_speculative(r) +
@@ -313,6 +317,8 @@ void write_boot_report_json(json::Writer& w, const BootReport& r) {
     w.val_u64(r.artifact_bytes);
     w.key("kv_quant");
     w.val_str(r.kv_quant);
+    w.key("index_cache_quant");
+    w.val_str(r.index_cache_quant);
     w.key("linear_state_dtype");
     w.val_str(r.linear_state_dtype);
     w.key("ngram_placement");

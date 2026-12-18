@@ -17,7 +17,7 @@ namespace ninfer::models::qwen3_5 {
 
 struct ContextBuildOptions {
     std::string model_id              = "qwen3_5";
-    model::KvQuantKind kv_quant       = model::KvQuantKind::Int8G64;
+    model::KvQuantKind kv_quant       = model::KvQuantKind::Fp8G128;
     std::uint32_t block_tokens        = 64; // 64 hits SM12x Tier-1 MMA fast path!
     DType linear_state_dtype          = DType::FP32;
     bool enable_mtp                   = false;

@@ -185,7 +185,7 @@ struct StepReplicaKeyHash {
 } // namespace
 
 constexpr std::uint32_t kWorkerSpecMagic   = 0x4E495753U; // "NIWS"
-constexpr std::uint32_t kWorkerSpecVersion = 10U;
+constexpr std::uint32_t kWorkerSpecVersion = 11U;
 
 std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec) {
     const auto& o = spec.model_options;
@@ -200,6 +200,10 @@ std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec)
     append_str(buf, o.ngram_artifact_path);
     append_str(buf, o.model_id);
     append_u8(buf, static_cast<std::uint8_t>(o.kv_quant));
+    append_u8(buf, o.index_cache_quant.has_value() ? 1U : 0U);
+    append_u8(buf, o.index_cache_quant.has_value()
+                       ? static_cast<std::uint8_t>(*o.index_cache_quant)
+                       : 0U);
     append_u8(buf, static_cast<std::uint8_t>(o.linear_state_dtype));
     append_u32(buf, o.max_context_tokens);
     append_u32(buf, o.max_batch_size);
@@ -297,7 +301,24 @@ WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes) {
     o.artifact_path            = read_str(bytes, pos);
     o.ngram_artifact_path      = read_str(bytes, pos);
     o.model_id                 = read_str(bytes, pos);
-    o.kv_quant                 = static_cast<model::KvQuantKind>(read_u8(bytes, pos));
+    const auto kv_q = read_u8(bytes, pos);
+    if (kv_q > static_cast<std::uint8_t>(model::KvQuantKind::K8V4)) {
+        throw std::invalid_argument("WorkerRuntimeSpec: invalid kv_quant");
+    }
+    o.kv_quant = static_cast<model::KvQuantKind>(kv_q);
+    const auto has_icq = read_u8(bytes, pos);
+    if (has_icq > 1U) {
+        throw std::invalid_argument("WorkerRuntimeSpec: invalid index_cache_quant flag");
+    }
+    const auto icq_val = read_u8(bytes, pos);
+    if (has_icq) {
+        if (icq_val > static_cast<std::uint8_t>(model::KvQuantKind::K8V4)) {
+            throw std::invalid_argument("WorkerRuntimeSpec: invalid index_cache_quant");
+        }
+        o.index_cache_quant = static_cast<model::KvQuantKind>(icq_val);
+    } else {
+        o.index_cache_quant.reset();
+    }
     o.linear_state_dtype       = static_cast<DType>(read_u8(bytes, pos));
     if (o.linear_state_dtype != DType::FP32 && o.linear_state_dtype != DType::BF16) {
         throw std::invalid_argument("WorkerRuntimeSpec: invalid linear_state_dtype");
@@ -422,6 +443,9 @@ std::vector<std::string> build_worker_model_args(const model::ModelLoadOptions& 
     if (!opt.ngram_artifact_path.empty()) { push("--ngram-artifact", opt.ngram_artifact_path); }
     if (!opt.model_id.empty()) { push("--model", opt.model_id); }
     push("--kv-quant", std::string(model::kv_quant_kind_name(opt.kv_quant)));
+    if (opt.index_cache_quant.has_value()) {
+        push("--index-cache-quant", std::string(model::kv_quant_kind_name(*opt.index_cache_quant)));
+    }
     push("--linear-state-dtype", opt.linear_state_dtype == DType::BF16 ? "bf16" : "fp32");
     push("--max-context",
          opt.max_context_tokens == 0U ? std::string("auto") : std::to_string(opt.max_context_tokens));

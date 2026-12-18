@@ -54,6 +54,20 @@ void check_clamp_limit(float clamp_limit, const char* op_name) {
 
 } // namespace
 
+std::int32_t validate_split_widths(std::span<const std::int32_t> rows) {
+    if (rows.empty() || rows.size() > kMaxLinearSplitSegments) {
+        throw std::invalid_argument("linear_split_workspace_capacity_bytes: invalid segment count");
+    }
+    std::int32_t total = 0;
+    for (const auto width : rows) {
+        if (width <= 0 || width % 8 || width > INT32_MAX - total) {
+            throw std::invalid_argument("linear_split_workspace_capacity_bytes: invalid segment width");
+        }
+        total += width;
+    }
+    return total;
+}
+
 void validate_token_range(std::int32_t min_tokens, std::int32_t max_tokens, const char* op_name) {
     if (min_tokens <= 0 || max_tokens < min_tokens) {
         throw std::invalid_argument(std::string(op_name) + ": invalid token range [" +
@@ -504,28 +518,6 @@ void validate_linear_candidates_packet_operands(const ActivationPacket& x, const
     }
     validate_optional_bias(bias, w.n, out_keys.memory_kind, out_keys.device_id,
                            "linear_candidates");
-}
-
-double qtype_weight_bytes_per_elem(QType qtype) noexcept {
-    switch (qtype) {
-    case QType::BF16: return 2.0;
-    case QType::Q8_G32_FP16: return 1.0 + 2.0 / 32.0;
-    case QType::Q6_G64_FP16: return 0.75 + 2.0 / 64.0;
-    case QType::Q5_G64_FP16: return 0.625 + 2.0 / 64.0;
-    case QType::Q4_G64_FP16: return 0.5 + 2.0 / 64.0;
-    case QType::FP8_E4M3FN_ROW_BF16: return 1.0;
-    case QType::FP8_E4M3FN_BLOCK128X128_FP32:
-    case QType::FP8_E4M3FN_BLOCK128X128_BF16: return 1.0 + 4.0 / 16384.0;
-    case QType::MXFP8: return 1.0 + 1.0 / 32.0;
-    case QType::FP4_E2M1_G256_FP32: return 0.5 + 4.0 / 256.0;
-    case QType::INT8_ROW_FP32: return 1.0;
-    case QType::INT4_ROW_FP32: return 0.5;
-    case QType::INT4_G128_FP32: return 0.5 + 4.0 / 128.0;
-    case QType::INT4_G256_FP32: return 0.5 + 4.0 / 256.0;
-    case QType::NVFP4:
-    case QType::NVFP4_MUL: return 0.5 + 1.0 / 16.0;
-    default: return 2.0;
-    }
 }
 
 } // namespace ninfer::ops::common

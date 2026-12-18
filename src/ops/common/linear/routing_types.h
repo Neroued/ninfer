@@ -36,6 +36,62 @@ enum class RasterOrder : std::uint8_t {
     GroupedTokens = 3,
 };
 
+enum class ScaleLayout : std::uint8_t { None, RowMajor, Tiled128, Tiled256, Block128, Pack32G256 };
+enum class EpilogueMask : std::uint16_t {
+    None = 0, Pure = 1, Bias = 2, Residual = 4, SingleSegSplit = 8,
+};
+constexpr EpilogueMask operator|(EpilogueMask a, EpilogueMask b) noexcept {
+    return static_cast<EpilogueMask>(static_cast<unsigned>(a) | static_cast<unsigned>(b));
+}
+constexpr bool includes(EpilogueMask mask, EpilogueMask bit) noexcept {
+    return (static_cast<unsigned>(mask) & static_cast<unsigned>(bit)) == static_cast<unsigned>(bit);
+}
+
+// Architecture-specific specs map to a physical prototype for offline calibration.
+enum class CostPrototype : std::uint8_t { Memory, Hybrid, Compute };
+
+struct KernelMeta {
+    std::uint32_t id = 0;
+    CostPrototype prototype = CostPrototype::Compute;
+    ActivationPath act_path = ActivationPath::A16;
+    ScaleLayout scale_layout = ScaleLayout::None;
+    std::int32_t bm = 64, bn = 64, bk = 64, split_row_granularity = 64;
+    std::int32_t k_warps = 1, warps_per_cta = 4;
+    std::int32_t align_m = 1, align_k = 1;
+    std::int32_t min_k = 1, max_k = INT32_MAX, min_tokens = 1, max_tokens = INT32_MAX;
+    SplitKCapability split_k_cap = SplitKCapability::None;
+    EpilogueMask epilogue_mask = EpilogueMask::Pure;
+    std::uint8_t supports_dynamic_raster = 0, is_short_k_unpipelined = 0;
+    std::uint8_t fused_quantize = 0, uses_group_w_ratios = 0;
+    std::int32_t dynamic_smem_bytes = 0, static_smem_bytes = 0, real_occ = 1;
+    std::int32_t fixed_split_k = 1;
+    std::uint64_t internal_partial_bytes = 0;
+};
+
+struct KernelCalibV2 {
+    std::uint32_t id = 0;
+    double bw_eff = 0.85;
+    double comp_eff = 0.70;
+    double deq_eff = 0.70;
+    double occ_overlap_alpha = 0.55;
+    double cta_cycles_per_k = 0.0;
+    double fixed_us = 0.8;
+    std::uint8_t ident_flags = 0; // bit i corresponds to double field i, in declaration order
+};
+
+struct LinearProblemDesc {
+    QType qtype = QType::BF16;
+    QuantLayout layout = QuantLayout::Contiguous;
+    std::int32_t m = 0, n = 0, k = 0; // weight rows, tokens, reduction
+    ActivationPolicy policy = ActivationPolicy::A16Only;
+    std::uint8_t has_bias = 0, has_residual = 0, has_bf16_input = 1;
+    std::int32_t split_bm_gcd = 0;
+    ScaleLayout packet_scale_layout = ScaleLayout::None;
+    std::uint8_t prequantized = 0;
+    ProjectionKind kind = ProjectionKind::Linear;
+    std::uint64_t workspace_limit = UINT64_MAX;
+};
+
 struct SplitKPlan {
     SplitKMode mode         = SplitKMode::None;
     std::int32_t splits     = 1; // Uniform split count

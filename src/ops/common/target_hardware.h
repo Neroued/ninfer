@@ -3,10 +3,25 @@
 #include "ninfer/context/types.h"
 #include "ninfer/types.h"
 
+#include <algorithm>
+#include <array>
+#include <cstdint>
 #include <cstddef>
 #include <span>
 
 namespace ninfer::ops::common {
+
+struct BwSatPoint {
+    double active_sm_frac = 1.0;
+    double bw_frac = 1.0;
+};
+
+struct AuxKernelCostModel {
+    double fixed_us = 0.0;
+    double eff_bw_gbps = 0.0;
+    std::int32_t two_pass_k_threshold = 0;
+    double two_pass_bw_factor = 1.0;
+};
 
 // Pure chip physical hardware profile shared across ALL L1 op domains (linear, attention,
 // linear_attention, moe, comm) and benchmark harnesses. Measured physical constants only;
@@ -28,7 +43,43 @@ struct ChipHardwareProfile {
     double int8_tflops            = 0.0;
     double sm_clock_ghz           = 0.0; // 0.0 -> static SKU clock
     double launch_overhead_us     = 3.0;
+    std::uint16_t bf16_fp32_flops_per_sm_clk = 512;
+    std::array<BwSatPoint, 16> bw_sat_curve{};
+    std::array<BwSatPoint, 16> bw_sat_curve_wide{};
+    std::uint8_t bw_sat_points = 0;
+    std::uint8_t bw_sat_wide_points = 0;
+    double pdl_overlap_frac = 0.0;
+    double mixed_bw_gbps = 0.0;
 };
+
+[[nodiscard]] constexpr double eval_bw_sat(const ChipHardwareProfile& hw, double fraction,
+                                            bool wide = false) noexcept {
+    const bool use_wide = wide && hw.bw_sat_wide_points;
+    const auto& curve = use_wide ? hw.bw_sat_curve_wide : hw.bw_sat_curve;
+    const auto count = use_wide ? hw.bw_sat_wide_points : hw.bw_sat_points;
+    if (!count) return std::clamp(fraction / hw.bw_sat_fraction, 0.0, 1.0);
+    BwSatPoint prev{0, 0};
+    for (int i = 0; i < count; ++i) {
+        const auto point = curve[i];
+        if (fraction <= point.active_sm_frac) {
+            const double t = (fraction - prev.active_sm_frac) /
+                             (point.active_sm_frac - prev.active_sm_frac);
+            return prev.bw_frac + t * (point.bw_frac - prev.bw_frac);
+        }
+        prev = point;
+    }
+    return prev.bw_frac;
+}
+
+[[nodiscard]] constexpr double eval_aux_cost(const ChipHardwareProfile& hw,
+                                             const AuxKernelCostModel& aux, double bytes,
+                                             int active_ctas, int k = 0) noexcept {
+    const double sat = eval_bw_sat(hw, static_cast<double>(active_ctas) / hw.sm_count);
+    const double bw = aux.eff_bw_gbps > 0 ? aux.eff_bw_gbps : hw.hbm_bw_gbps;
+    const double factor = aux.two_pass_k_threshold > 0 && k > aux.two_pass_k_threshold
+                              ? aux.two_pass_bw_factor : 1.0;
+    return hw.launch_overhead_us + aux.fixed_us + bytes / (1000 * sat * bw * factor);
+}
 
 struct LinearFormatSupport {
     QType qtype        = QType::BF16;

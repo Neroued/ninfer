@@ -22,11 +22,22 @@ inline Case parse(const char* text) {
     char format[8] = "all";
     char op[24], mode[24], form[24], extra;
     int b, w, l;
-    const int fields = std::sscanf(text, "%23[^,],%d,%d,%d,%23[^,],%23[a-z-],%7[a-z0-9]%c", op, &b,
-                                   &w, &l, mode, form, format, &extra);
-    if ((fields != 6 && fields != 7) || b < 1 || w < 1 || l < 0 || std::int64_t(b) * w > INT_MAX)
+    int consumed = 0;
+    if (std::sscanf(text, "%23[^,],%d,%d,%d,%23[^,],%23[a-z-]%n", op, &b, &w, &l, mode, form,
+                    &consumed) != 6 ||
+        (text[consumed] && std::sscanf(text + consumed, ",%7[a-z0-9]%c", format, &extra) != 1) ||
+        b < 1 || w < 1 || l < 0 || std::int64_t(b) * w > INT_MAX)
         throw std::invalid_argument("Expected --kpool-case=operation,B,T,L,mode,form[,format]");
     return {op, b, w, l, mode, form, format};
+}
+
+__device__ inline int sample(unsigned x) {
+    x ^= x >> 16;
+    x *= 0x7feb352dU;
+    x ^= x >> 15;
+    x *= 0x846ca68bU;
+    x ^= x >> 16;
+    return int(x % 1025) - 512;
 }
 
 static __global__ void initialize(void* base, std::size_t n, int dim, int stride, unsigned seed,
@@ -34,19 +45,22 @@ static __global__ void initialize(void* base, std::size_t n, int dim, int stride
                                   float bias = 0) {
     for (std::size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n;
          i += std::size_t(blockDim.x) * gridDim.x) {
-        unsigned x = i + seed;
-        x ^= x >> 16;
-        x *= 0x7feb352dU;
-        x ^= x >> 15;
-        x *= 0x846ca68bU;
-        x ^= x >> 16;
-        float v = (int(x % 1025) - 512) * scale + bias;
+        float v = sample(i + seed) * scale + bias;
         auto* p = static_cast<unsigned char*>(base) + (i / dim) * stride;
         if (fp8) {
             p[i % dim] = __nv_fp8_e4m3(v * 256).__x;
             if (i % group == 0) scales[(i / dim) * stride + (i % dim) / group] = 119;
         } else
             reinterpret_cast<__nv_bfloat16*>(p)[i % dim] = __float2bfloat16(v);
+    }
+}
+
+// Phase i%4 at frontier 60+i%4. Keep unused old-tail slots canonical.
+static __global__ void initialize_tail(__nv_bfloat16* words) {
+    const int b = blockIdx.x, kind = threadIdx.y, d = threadIdx.x;
+    for (int r = 0; r < b % 4; ++r) {
+        words[b * 768 + kind * 384 + r * 128 + d] =
+            __float2bfloat16(sample(d + 128 * r + 777 * b + 99 * kind) * (1.f / 512));
     }
 }
 
@@ -156,7 +170,7 @@ struct Run {
     template <class LaunchFn, class RestoreFn = bench::NoopRestore>
     void time(const Case& c, bool fp, bench::WorkloadModel work, std::size_t scratch,
               LaunchFn launch, RestoreFn restore = {}, int queries = 0) {
-        // A window of 256 active queries is already a multi-ms sparse call on Spark.
+        // Limit sampling on wide sparse windows while keeping every sample cold.
         auto m = make_attn_measure_cfg(cfg, true, 1);
         if (queries >= 256) m.repeat = std::min(5, m.repeat);
         auto runner      = bench::CapturedGraphRunner::capture(dev, m, launch);
@@ -275,6 +289,9 @@ struct Run {
         const auto p = buf.upload(positions, {t, b}), valid = buf.upload(lengths, {b}),
                    rows   = buf.upload(table, {b});
         const auto before = buf.state(b, 1), after = buf.state(b, 1);
+        if (b > 1)
+            initialize_tail<<<b, dim3(128, 2), 0, buf.stream>>>(
+                reinterpret_cast<__nv_bfloat16*>(before.state.arena_base.data));
         const auto latent = buf.track(fp, 512, 1, pages, map, map.size()),
                    index  = buf.track(fp, 128, 4, pages, map, map.size());
         std::vector<int> segments;
@@ -296,7 +313,6 @@ struct Run {
         KpoolMlaPrepareParams params{param(512), query ? param(1536) : Tensor{}, param(128),
                                      buf.input(128, 1, 111, 1.f / 2048),
                                      buf.input(512, 1, 811, 1.f / 256).view({128, 4})};
-        params.pdl_dependent = c.op == "prepare";
         KpoolRawRecordWriteView records_view{};
         if (record) {
             std::vector<int> offsets(b);
@@ -323,18 +339,26 @@ struct Run {
                                    (query ? 3072. : 0.) + (full ? 128. : 0.)) +
                               complete * (fp ? 129. : 256.) + (record ? 0. : 1536. * b);
         const double flops = 2. * 4096 * m * n;
-        if (c.op == "post") {
-            split();
-            // Keep projected inputs immutable across replays.
-            if (query) o.query_lowrank = buf.tensor(DType::BF16, {1536, t, b});
-            time(c, fp, {norms + raw, writes}, 0, post);
-        } else if (c.op == "split") {
-            time(c, fp, {proj, raw, flops, hw.bf16_f32_tflops}, cap, split);
-        } else {
-            time(c, fp, {proj + norms, writes, flops, hw.bf16_f32_tflops}, cap, [&] {
+        // Keep the same physical operands for all parts of the breakdown.
+        // Each graph is primed and captured independently and evicted per call.
+        Case part = c;
+        for (const char* op : {"prepare", "ordered", "split", "post"}) {
+            if (c.op != "breakdown" && c.op != op) continue;
+            part.op              = op;
+            params.pdl_dependent = part.op == "prepare";
+            if (part.op == "post") {
                 split();
-                post();
-            });
+                // Keep projected inputs immutable across replays.
+                if (query) o.query_lowrank = buf.tensor(DType::BF16, {1536, t, b});
+                time(part, fp, {norms + raw, writes}, 0, post);
+            } else if (part.op == "split") {
+                time(part, fp, {proj, raw, flops, hw.bf16_f32_tflops}, cap, split);
+            } else {
+                time(part, fp, {proj + norms, writes, flops, hw.bf16_f32_tflops}, cap, [&] {
+                    split();
+                    post();
+                });
+            }
         }
     }
 
@@ -434,6 +458,8 @@ struct Run {
     }
 
     void run(const Case& c) {
+        if (c.format != "all" && cfg.format != "all" && cfg.format != c.format)
+            throw std::invalid_argument("KPool case format conflicts with --format");
         if (c.op == "tail") {
             tail(c);
             return;
@@ -447,7 +473,8 @@ struct Run {
                 continue;
             if (c.op == "sparse" || c.op == "dsa")
                 sparse(c, fp);
-            else if (c.op == "prepare" || c.op == "post" || c.op == "split" || c.op == "ordered")
+            else if (c.op == "prepare" || c.op == "post" || c.op == "split" || c.op == "ordered" ||
+                     c.op == "breakdown")
                 prepare(c, fp);
             else
                 throw std::invalid_argument("Unknown KPool operation");
@@ -480,10 +507,15 @@ inline void suite(Run run, const std::vector<Case>& cases) {
             ++row;
         }
     for (auto mode : {"full", "query-history", "history"})
-        for (auto form : {"update", "record"})
+        for (auto form : {"update", "record"}) {
             for (int t = 1; t <= (full ? 4096 : 8); t *= 2)
-                for (auto op : {"prepare", "ordered", "split", "post"})
-                    run.run({op, 1, t, 0, mode, form});
+                run.run({"breakdown", 1, t, 0, mode, form});
+            if (full) {
+                for (int b = 2; b <= 64; b *= 2) run.run({"breakdown", b, 1, 0, mode, form});
+                run.run({"breakdown", 4, 128, 0, mode, form});
+                run.run({"breakdown", 64, 8, 0, mode, form});
+            }
+        }
     for (auto mode : {"bf16", "mxfp8"})
         for (auto form : {"dense", "ragged"}) {
             run.run({"dsa", 1, 1, 8192, mode, form});

@@ -8,9 +8,34 @@
 
 // Row/tokens tiled Q5 x BF16 MMA. Scaled weights are materialized as BF16;
 // accumulation is FP32. N/K/T stay runtime values and the launcher owns bounds.
+#include "shared/sm12x/linear/q5/q5_operands.cuh"
 #include "shared/sm12x/linear/q5/q5_schedule.cuh"
 
 namespace ninfer::ops::sm12x::q5 {
+
+// Bit-exact I2F-free FP32 decode for Q5_G64_FP16:
+// 0x47000000 | (u << 8) == 32768.0f + u; bias = -32784.0f * scale is exact in FP32 for all FP16 scales
+// (12-bit significand * 11-bit significand = 23 <= 24 bits).
+__device__ __forceinline__ __nv_bfloat162
+q5_mma_decode_pair(const std::uint8_t* staged_codes, const std::uint8_t* staged_high,
+                   const std::uint8_t* scale_ptr, std::int64_t staged_group_index, int lane) {
+    const float scale =
+        __half2float(__ushort_as_half(*reinterpret_cast<const std::uint16_t*>(scale_ptr)));
+    const float bias = -32784.0f * scale;
+    const unsigned packed =
+        staged_codes[staged_group_index * common::Q5RowSplitStorage::kCodeBytesPerGroup + lane];
+    const unsigned nh =
+        (static_cast<unsigned>(
+             staged_high[staged_group_index * common::Q5RowSplitStorage::kHighBytesPerGroup +
+                         (lane >> 2)]) ^
+         0xffu) >>
+        ((lane & 3) * 2);
+    const unsigned u0 = (packed & 0x0fu) | ((nh & 1u) << 4);
+    const unsigned u1 = (packed >> 4) | ((nh & 2u) << 3);
+    const float f0    = __fmaf_rn(__uint_as_float(0x47000000u | (u0 << 8)), scale, bias);
+    const float f1    = __fmaf_rn(__uint_as_float(0x47000000u | (u1 << 8)), scale, bias);
+    return __floats2bfloat162_rn(f0, f1);
+}
 
 // XOR swizzle for a [rows][64] BF16 tile. The eight 16-byte column groups are
 // permuted by the low row bits so ldmatrix reads do not repeatedly hit the same
@@ -27,7 +52,7 @@ void q5_a16_mma_kernel(
     const std::uint8_t* __restrict__ codes,
     const std::uint8_t* __restrict__ high,
     const std::uint8_t* __restrict__ scales,
-    Output output, Epilogue epilogue,
+    const __grid_constant__ Output output, Epilogue epilogue,
     std::int32_t rows,
     std::int32_t k,
     std::int32_t cols,
@@ -266,8 +291,8 @@ void q5_a16_mma_kernel(
                                     ? ((scale_group + group) & 1) *
                                           common::Q5RowSplitStorage::kScaleBytesPerGroup
                                     : 0)];
-                const __nv_bfloat162 weights = common::Q5MmaDecodeAtom::decode_pair(
-                    Cr[stage], Hr[stage], scale_ptr, staged_group, lane);
+                const __nv_bfloat162 weights =
+                    q5_mma_decode_pair(Cr[stage], Hr[stage], scale_ptr, staged_group, lane);
                 const int shared_col = q5_mma_swizzle_k64(
                     local_row, group * common::Q5RowSplitStorage::kGroupK + 2 * lane);
                 common::store_vec(&dst[shared_col], weights);
@@ -386,12 +411,15 @@ void q5_a16_mma_kernel(
         epilogue.template finish_tile<Schedule, Full>(output, smem.ep_scratch, accum, row0,
                                                       token_begin + col0, rows, token_begin + cols);
     } else if constexpr (requires {
-                      epilogue.template finish_tile<Schedule, Full>(
-                          output, Bs[0], accum, row0, token_begin + col0, rows, token_begin + cols);
-                  }) {
-        epilogue.template finish_tile<Schedule, Full>(output, Bs[0], accum, row0,
+                             epilogue.template finish_tile<Schedule, Full>(
+                                 bind_q5_shifted_output(output, row0), Bs[0], accum, row0,
+                                 token_begin + col0, rows, token_begin + cols);
+                         }) {
+        const auto out_tile = bind_q5_shifted_output(output, row0);
+        epilogue.template finish_tile<Schedule, Full>(out_tile, Bs[0], accum, row0,
                                                       token_begin + col0, rows, token_begin + cols);
     } else {
+        const auto out_tile = bind_q5_shifted_output(output, row0);
 #pragma unroll
         for (int mi = 0; mi < MT; ++mi) {
             const int out_row0 = row0 + warp_row * WM + mi * 16 + mma_row;
@@ -401,7 +429,8 @@ void q5_a16_mma_kernel(
                 const auto store = [&](int row, int token, float value) {
                     if (kFull || (row < rows && token < cols)) {
                         const int global_token = token_begin + token;
-                        output.store(row, global_token, epilogue.apply(row, global_token, value));
+                        out_tile.store(row, global_token,
+                                       epilogue.apply(row, global_token, value));
                     }
                 };
                 store(out_row0, token0, accum[mi][ni][0]);

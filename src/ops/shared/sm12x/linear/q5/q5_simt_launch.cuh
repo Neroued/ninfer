@@ -9,6 +9,7 @@
 #include "shared/sm12x/linear/q5/q5_operands.cuh"
 
 namespace ninfer::ops::sm12x::q5 {
+
 template <class Schedule, bool Full, bool FullK, bool TriggerPdl, bool JoinPdl, bool Dependent,
           class Output, class Epilogue>
 void launch_q5_a16_simt_slice(const Q5LinearOperands& operands, Output output, Epilogue epilogue,
@@ -65,13 +66,74 @@ void launch_q5_a16_simt(const Q5LinearOperands& operands, Output output, Epilogu
         });
 }
 
+template <class Schedule, bool Paired = false, class Output, class Epilogue>
+void launch_q5_a16_reg_direct(const Q5LinearOperands& operands, Output output, Epilogue epilogue,
+                              cudaStream_t stream) {
+    constexpr int kOutR = Paired ? (Schedule::kBlockRows == 1 ? 1 : Schedule::kBlockRows / 2)
+                                 : Schedule::kBlockRows;
+    if (sm12x::occ_probe_active()) [[unlikely]] {
+        const int out_rows = Paired ? (operands.rows / 2) : operands.rows;
+        const bool full    = (out_rows % kOutR) == 0 &&
+                             (operands.tokens % Schedule::kBlockTokens) == 0 &&
+                             (operands.k % Schedule::kBlockK) == 0;
+        if (full) {
+            (void)sm12x::maybe_capture_occ(
+                q5_a16_reg_direct_kernel<Schedule, true, true, true, Output, Epilogue, Paired>,
+                Schedule::kThreads, 0);
+        } else {
+            (void)sm12x::maybe_capture_occ(
+                q5_a16_reg_direct_kernel<Schedule, false, false, false, Output, Epilogue, Paired>,
+                Schedule::kThreads, 0);
+        }
+        return;
+    }
+    validate_q5_operands(operands);
+    if (operands.k % 8 != 0) throw std::invalid_argument("Q5 direct SIMT requires K aligned to 8");
+    const int out_rows = Paired ? (operands.rows / 2) : operands.rows;
+    common::for_each_token_slice(
+        operands.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
+            const dim3 grid(common::div_up(out_rows, kOutR),
+                            common::div_up(count, Schedule::kBlockTokens));
+            const dim3 block(Schedule::kThreads);
+            const auto* x_slice  = operands.x + static_cast<std::int64_t>(offset) * operands.k;
+            const bool full_rows = (out_rows % kOutR) == 0;
+            const bool full_toks = (count % Schedule::kBlockTokens) == 0;
+            const bool full_k    = (operands.k % Schedule::kBlockK) == 0;
+            if (full_rows && full_toks && full_k) {
+                q5_a16_reg_direct_kernel<Schedule, true, true, true, Output, Epilogue, Paired>
+                    <<<grid, block, 0, stream>>>(x_slice, operands.codes, operands.high,
+                                                 operands.scales, output, epilogue, operands.rows,
+                                                 operands.k, count, operands.padded_k, offset);
+            } else {
+                q5_a16_reg_direct_kernel<Schedule, false, false, false, Output, Epilogue, Paired>
+                    <<<grid, block, 0, stream>>>(x_slice, operands.codes, operands.high,
+                                                 operands.scales, output, epilogue, operands.rows,
+                                                 operands.k, count, operands.padded_k, offset);
+            }
+            CUDA_CHECK(cudaGetLastError());
+        });
+}
+
 template <class Schedule, bool TriggerPdl = false, bool JoinPdl = false, bool Dependent = false,
           bool Paired = false, class Output, class Epilogue>
 void launch_q5_a16_direct_simt(const Q5LinearOperands& operands, Output output, Epilogue epilogue,
                                cudaStream_t stream) {
-    if (sm12x::maybe_capture_occ(
-            q5_a16_direct_simt_kernel<Schedule, true, true, Output, Epilogue, TriggerPdl, JoinPdl, Paired>,
-            Schedule::kThreads, 0)) {
+    if (sm12x::occ_probe_active()) [[unlikely]] {
+        const bool full_k   = (Schedule::kStaticK > 0)
+                                  ? (Schedule::kStaticK % Schedule::kBlockK == 0)
+                                  : (operands.k % Schedule::kBlockK == 0);
+        const bool full_tok = Schedule::kExactTokens ||
+                              (operands.tokens % Schedule::kBlockTokens == 0);
+        auto cap = [&]<bool FK, bool FT>() {
+            (void)sm12x::maybe_capture_occ(
+                q5_a16_direct_simt_kernel<Schedule, FK, FT, Output, Epilogue, TriggerPdl, JoinPdl,
+                                          Paired>,
+                Schedule::kThreads, 0);
+        };
+        if (full_k && full_tok) cap.template operator()<true, true>();
+        else if (full_k) cap.template operator()<true, false>();
+        else if (full_tok) cap.template operator()<false, true>();
+        else cap.template operator()<false, false>();
         return;
     }
     validate_q5_operands(operands);
@@ -101,9 +163,11 @@ void launch_q5_a16_direct_simt(const Q5LinearOperands& operands, Output output, 
                         operands.rows, operands.k, count, operands.padded_k, offset));
                 } else {
                     q5_a16_direct_simt_kernel<Schedule, FullK, FullTokens, Output, Epilogue,
-                                              TriggerPdl, JoinPdl, Paired><<<grid, block, 0, stream>>>(
-                        x, operands.codes, operands.high, operands.scales, output, epilogue,
-                        operands.rows, operands.k, count, operands.padded_k, offset);
+                                              TriggerPdl, JoinPdl, Paired>
+                        <<<grid, block, 0, stream>>>(x, operands.codes, operands.high,
+                                                     operands.scales, output, epilogue,
+                                                     operands.rows, operands.k, count,
+                                                     operands.padded_k, offset);
                     CUDA_CHECK(cudaGetLastError());
                 }
             };
@@ -123,4 +187,5 @@ void launch_q5_a16_direct_simt(const Q5LinearOperands& operands, Output output, 
                 select_tokens.template operator()<false>();
         });
 }
+
 } // namespace ninfer::ops::sm12x::q5

@@ -1,5 +1,6 @@
 #include "qwen/internal.h"
 #include "qwen4_template.h"
+#include "common/tool_schema_utils.h"
 #include "text_unicode.h"
 
 #include "ninfer/error.h"
@@ -299,72 +300,13 @@ std::vector<std::size_t> prompt_order(const protocol::CanonicalRequest& request,
 }
 
 json::MutVal prompt_function(json::MutDoc& ctx, const protocol::ToolDefinition& tool) {
-    using Field       = protocol::ToolPromptField;
-    auto fn           = ctx.obj();
-    const auto append = [&](Field field) {
-        switch (field) {
-        case Field::Name:
-            ctx.obj_put(fn, "name", ctx.str(tool.name));
-            break;
-        case Field::Description:
-            ctx.obj_put(fn, "description", ctx.str(tool.description));
-            break;
-        case Field::Parameters:
-            ctx.obj_put(fn, "parameters", ctx.copy(json::Doc::parse(tool.parameters_json).root()));
-            break;
-        case Field::Strict:
-            ctx.obj_put(fn, "strict", ctx.boolean(tool.strict));
-            break;
-        case Field::InputExamples:
-            ctx.obj_put(fn, "input_examples",
-                        ctx.copy(json::Doc::parse(*tool.input_examples_json).root()));
-            break;
-        }
-    };
-    if (tool.prompt_fields.empty()) {
-        // Direct C++ callers have no wire member order.
-        append(Field::Name);
-        if (tool.has_description || !tool.description.empty()) append(Field::Description);
-        if (!tool.parameters_json.empty()) append(Field::Parameters);
-        if (tool.input_examples_json) append(Field::InputExamples);
-        if (tool.has_strict || tool.strict) append(Field::Strict);
-    } else {
-        for (auto field : tool.prompt_fields) append(field);
-    }
-    return fn;
+    return detail::build_prompt_tool_function(ctx, tool);
 }
 
 json::MutVal tool_arguments(json::MutDoc& ctx, const protocol::ToolCallRecord& call,
                             std::size_t message, std::size_t index, QwenChatProtocol protocol) {
-    const bool qwen4   = protocol == QwenChatProtocol::Qwen4;
-    const auto invalid = [&](std::string reason) -> json::MutVal {
-        auto diagnostic = "messages[" + std::to_string(message) + "].tool_calls[" +
-                          std::to_string(index) + "] ('" + call.name + "'): arguments " + reason;
-        throw RequestError(RequestErrorKind::InvalidRequest, std::move(diagnostic));
-    };
-    std::string_view bytes = call.arguments_json;
-    if (qwen4) {
-        namespace uni = text::unicode_internal;
-        const auto range =
-            uni::trim_utf8(bytes, true, true, uni::is_python_whitespace, "tool call arguments");
-        bytes = bytes.substr(range.begin, range.end - range.begin);
-    }
-    if (bytes.empty()) return ctx.obj();
-    try {
-        const auto doc   = json::Doc::parse(bytes);
-        const auto value = doc.root();
-        if (value.is_object()) return ctx.copy(value);
-        if (!qwen4) return invalid("must contain a JSON object");
-        if (value.is_array()) {
-            for (auto item : value.array())
-                if (!item.is_object())
-                    return invalid("must contain an object or an array of objects");
-            return ctx.copy(value);
-        }
-        return invalid("must contain an object or an array of objects");
-    } catch (const json::JsonError& e) {
-        return invalid(std::string("contain invalid JSON: ") + e.what());
-    }
+    return detail::parse_history_tool_arguments(ctx, call, message, index,
+                                                protocol == QwenChatProtocol::Qwen4);
 }
 
 std::vector<std::string> resolve_default_stops(const TextFrontendConfig& cfg) {

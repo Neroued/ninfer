@@ -4,20 +4,20 @@
 #include "shared/sm12x/linear/bf16/bf16_sliced_k.cuh"
 #include "shared/sm12x/linear/fp8_common/native_a16_sliced_k.cuh"
 #include "shared/sm12x/linear/mxfp8/mxfp8_operands.cuh"
+#include "shared/sm12x/linear/q4/q4_sliced_k_launch.cuh"
 
 namespace ninfer::ops::sm12x::candidates {
 namespace {
 
-// If the entire panel advances to the merge, a single-token GEMV can
-// publish order keys directly without padding and sorting a token tile.
+// Complete panels publish all keys without padding or a per-panel sort.
 struct KeyOutput {
     CandidateStageParams params;
     std::int64_t* keys;
 
-    __device__ void store(int row, int, float score) const {
+    __device__ void store(int row, int token, float score) const {
         const int id = params.id(row);
-        keys[row] = id == INT_MAX ? 0 : static_cast<std::int64_t>(
-            common::score_id_order_key(params.add_bias(row, score), id));
+        keys[static_cast<std::int64_t>(token) * params.rows + row] =
+            static_cast<std::int64_t>(common::score_id_order_key(params.add_bias(row, score), id));
     }
 };
 
@@ -67,13 +67,20 @@ constexpr GemmKernelSpec kSmallBf16{
 void launch_sliced_candidates(const __nv_bfloat16* x, const Weight& w, const __nv_bfloat16* bias,
                               std::int64_t* out_keys, void* workspace, std::int32_t tokens,
                               const CandidateSpec& spec, int dev, cudaStream_t stream) {
-    const int rows = candidate_panel_rows(w.qtype, w.k, tokens);
+    const int rows = candidate_panel_rows(w.qtype, w.k, tokens, w.n, spec);
     const auto cp = make_candidate_stage_params(w.n, bias, spec, rows);
     auto* partials = static_cast<std::int64_t*>(workspace);
     auto* dst = cp.groups == 1 ? out_keys : partials;
     const PanelEpilogue ep{cp};
     const bool publish_all = tokens == 1 && cp.groups > 1 && cp.eff_k == rows && w.n % rows == 0;
-    if (w.qtype == QType::MXFP8) {
+    if (w.qtype == QType::Q4_G64_FP16) {
+        using Small = q4::Q4A16SlicedKMmaSchedule<16, 16, 8, 2, Cache::cg, Cache::ca, 2>;
+        const q4::Q4LinearOperands operands{
+            x, static_cast<const std::uint8_t*>(w.qdata), static_cast<const std::uint8_t*>(w.scales),
+            w.n, w.k, tokens, w.padded_shape[1]};
+        q4::launch_q4_a16_sliced_k_mma<Small>(operands, KeyOutput{cp, dst},
+                                             IdentityEpilogue{}, stream);
+    } else if (w.qtype == QType::MXFP8) {
         using namespace fp8_native;
         const mxfp8::Mxfp8A16Operands<> input{x, static_cast<const std::uint8_t*>(w.qdata),
                                                static_cast<const std::uint8_t*>(w.scales),

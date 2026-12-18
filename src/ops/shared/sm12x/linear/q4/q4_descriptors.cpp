@@ -54,6 +54,7 @@ constexpr std::array kDefaultQ4Descriptors = std::to_array<KernelDescriptor>({
     mk(kQ4Direct_R4_T1_W4, "q4_direct_r4_t1_w4", KernelArchetype::Gemv, 4, 1, 1024, 4, 6, 0, 1, 128, 1, 1, 0.94, 0.01, 0.5),
     mk(kQ4Direct_R4_T8_W4, "q4_direct_r4_t8_w4", KernelArchetype::Simt, 4, 8, 1024, 4, 4, 0, 1, 128, 4, 16, 0.90, 0.14, 0.6),
     mk(kQ4Simt_R4_T2_W2, "q4_simt_r4_t2_w2", KernelArchetype::Simt, 4, 2, 1024, 2, 1, 8192, 1, 128, 2, 4, 0.90, 0.04, 0.6),
+    mk(kQ4Simt_R4_T3_W2, "q4_simt_r4_t3_w2", KernelArchetype::Simt, 4, 3, 1024, 2, 1, 8704, 1, 128, 3, 6, 0.90, 0.06, 0.6),
     // Sliced-K MMA (T=2..64)
     mk(kQ4Sliced_16x8_W4, "q4_sliced_16x8_w4", KernelArchetype::SlicedKMma, 16, 8, 256, 4, 2, 16384, 1, 128, 1, kMaxT, 0.92, 0.56, 0.7, SplitKCapability::Uniform),
     mk(kQ4Sliced_16x16_W2, "q4_sliced_16x16_w2", KernelArchetype::SlicedKMma, 16, 16, 128, 2, 2, 12288, 1, 128, 1, kMaxT, 0.91, 0.62, 0.8, SplitKCapability::Uniform),

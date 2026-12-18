@@ -54,6 +54,8 @@ bool dispatch_q4_small(std::uint32_t id, const Q4LaunchArgs& a) {
         return go_simt.template operator()<Q4A16SimtSchedule<4, 1, 2, 8, 2, Cache::ca, 1>>();
     case kQ4Simt_R4_T2_W2:
         return go_simt.template operator()<Q4A16SimtSchedule<4, 2, 2, 16, 2, Cache::ca, 1>>();
+    case kQ4Simt_R4_T3_W2:
+        return go_simt.template operator()<Q4A16SimtSchedule<4, 3, 2, 16, 2, Cache::ca, 1>>();
     case kQ4Simt_R4_T4_W2:
         return go_simt.template operator()<Q4A16SimtSchedule<4, 4, 2, 8, 2, Cache::ca, 1>>();
     default: return false;

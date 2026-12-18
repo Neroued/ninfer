@@ -13,8 +13,9 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <tuple>
+#include <initializer_list>
 #include <limits>
+#include <tuple>
 #include <vector>
 
 using namespace ninfer;
@@ -399,9 +400,12 @@ TEST_CASE("NVFP4 & NVFP4_MUL MoE (Swizzled & Csf32, Decode & Grouped MMA, All Ac
                    ExpertSubsetKind::MaskZeros, MoeEpilogue::Write, DType::BF16, false, true, true,
                    false, 303);
 
-    run_nvfp4_case(ctx, 1024, 1024, 4, 2, 4, QType::NVFP4_MUL, QuantLayout::Csf32, clamped,
-                   ExpertSubsetKind::All, MoeEpilogue::Write, DType::BF16, false, true, false, true,
-                   304);
+    // The fifth token raises two of four experts from two to three assignments.
+    for (int tokens : {4, 5}) {
+        run_nvfp4_case(ctx, 1024, 1024, 4, 2, tokens, QType::NVFP4_MUL, QuantLayout::Csf32, clamped,
+                       ExpertSubsetKind::All, MoeEpilogue::Write, DType::BF16, false, true, false,
+                       true, 304);
+    }
     run_nvfp4_case(ctx, 256, 128, 4, 2, 2, QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4,
                    clamped, ExpertSubsetKind::All, MoeEpilogue::Write, DType::BF16, false, false,
                    false, true, 305);
@@ -1117,12 +1121,15 @@ TEST_CASE("MoE poisoned validity and route domain - nvfp4") {
     }
 }
 
-TEST_CASE("Grouped A16 experts reuse weights across changing loads and graph replays") {
-    DeviceContext ctx(0);
+namespace {
+void check_grouped_a16(DeviceContext& ctx, int H, int I, int T, QuantLayout layout, bool fused,
+                       std::initializer_list<int> hot_counts) {
+    CAPTURE(H);
+    CAPTURE(T);
     const auto exec   = ctx.compute_view();
     const auto stream = cuda_stream_of(exec);
     const int dev     = ctx.device_id();
-    constexpr int H = 256, K = 2, E = 4, T = 201, period = 6;
+    constexpr int K = 2, E = 4, period = 6;
     constexpr auto q = QType::NVFP4_MUL;
     constexpr MoeActivationSpec act{MoeActivationKind::ClampedSwiGlu, 10.F};
     auto ctrl =
@@ -1146,110 +1153,112 @@ TEST_CASE("Grouped A16 experts reuse weights across changing loads and graph rep
     opts.validity.active_limit = make_dev_tensor(active, DType::I32, {1});
     test_util::CanaryDeviceBuffer output(dev, T * H * 2);
     Tensor y(output.span(), DType::BF16, {H, T});
-    for (auto layout : {QuantLayout::BatchedBlockScaleK16M128x4, QuantLayout::Csf32}) {
-        for (int I : {1024, 2048}) {
-            CAPTURE(I);
-            INFO("layout=" << static_cast<int>(layout));
-            auto gu = DeviceSyntheticBank::create(ctx, q, layout, E, 2 * I, H, 9103, 0.20F);
-            auto dn = DeviceSyntheticBank::create(ctx, q, layout, E, H, I, 9104, 0.20F);
-            const HostMoeBankRef bank{&gu.host.parent, &dn.host.parent, nullptr, E};
-            FusedMoeSpec spec{};
-            spec.routing = {H, E, K, MoeRoutingKind::TopKSigmoid, false, true, 2.5F, 1e-20F, 1, 1};
-            spec.routed  = {{H, I, q, q, layout, layout, ActivationPolicy::A16Only,
-                             ActivationPolicy::A16Only, act},
-                            E,
-                            K};
-            spec.shared  = {SharedExpertKind::Unscaled,
-                            {H, 128, sh_type, sh_type, sh_layout, sh_layout,
-                             ActivationPolicy::A16Only, ActivationPolicy::A16Only, act}};
-            const FusedMoeWeights fw{
-                {ctrl.dev_single_weight, make_dev_tensor(bias, DType::FP32, {E})},
-                {{gu.dev_matrix_view, dn.dev_matrix_view, E, MemoryKind::Device, dev}, {}},
-                {sg.dev_single_weight, sd.dev_single_weight}};
-            for (bool fused : {false, true}) {
-                CAPTURE(fused);
-                const auto bytes =
-                    fused ? fused_moe_workspace_capacity_bytes(
-                                spec, ExpertSubsetKind::All, DType::BF16, MoeEpilogue::Write, T, T)
-                          : routed_moe_workspace_capacity_bytes(spec.routed, {},
-                                                                ExpertSubsetKind::All, DType::BF16,
-                                                                MoeEpilogue::Write, T, T);
-                test_util::CanaryDeviceBuffer scratch(dev, bytes);
-                WorkspaceArena ws(scratch.span());
-                cudaGraph_t graph{};
-                cudaGraphExec_t replay{};
-                CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
-                if (fused)
-                    fused_moe(x, spec, fw, {}, MoeEpilogue::Write, y, ws, exec, opts);
-                else
-                    routed_moe(x, spec.routed, fw.routed, routes, {}, {}, MoeEpilogue::Write, y, ws,
-                               exec, opts);
-                CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
-                CUDA_CHECK(cudaGraphInstantiate(&replay, graph, nullptr, nullptr, 0));
-                // The diagonal router picks both requested experts. Six distinct
-                // input rows repeat so one FP64 reference covers the full batch.
-                for (int hot : {2, 1, 0}) {
-                    CAPTURE(hot);
-                    std::vector<std::uint16_t> hx(T * H);
-                    for (int t = 0; t < T; ++t) {
-                        for (int h = 0; h < H; ++h)
-                            hx[t * H + h] = float_to_bf16_bits_rn(
-                                h < E ? -1.F
-                                      : test_util::uniform_f32((t % period) * H + h, 9105, -0.8F,
-                                                               0.8F));
-                        for (int j = 0; j < K; ++j) {
-                            const int e = j < hot ? j : hot + (t * (K - hot) + j - hot) % (E - hot);
-                            hx[t * H + e] = float_to_bf16_bits_rn(1.F - j * 0.5F);
-                        }
-                    }
-                    std::vector<int> hi;
-                    std::vector<float> hw;
-                    reference_route_tokens_f64(hx.data(), T, spec.routing, diagonal.data(), nullptr,
-                                               nullptr, 1, T, hi, hw);
-                    input.copy_from_host(hx.data(), input.size());
-                    ids.copy_from_host(hi.data(), ids.size());
-                    weights.copy_from_host(hw.data(), weights.size());
-                    const HostSharedExpertRef sh{fused ? SharedExpertKind::Unscaled
-                                                       : SharedExpertKind::None,
-                                                 &sg.host.parent, &sd.host.parent, nullptr, act};
-                    std::vector<double> ref;
-                    reference_routed_moe_f64(hx.data(), period, spec.routed, bank, hi.data(),
-                                             hw.data(), ExpertSubsetKind::All, nullptr, sh,
-                                             MoeEpilogue::Write, nullptr, nullptr, 1, period, 0,
-                                             ref);
-                    for (int live : {T, 1, 2, 3, 8, 9, 32, 33, 64, 65, 96, 128, 129, 192, 193, 0}) {
-                        if (hot != 2 && live != T && live != 3) continue;
-                        CAPTURE(live);
-                        active.copy_from_host(&live, 4);
-                        test_poison::poison_u8_ff(scratch.span(), stream);
-                        test_poison::poison_bf16_qnan(output.span(), stream);
-                        CUDA_CHECK(cudaGraphLaunch(replay, stream));
-                        CUDA_CHECK(cudaStreamSynchronize(stream));
-                        CHECK(scratch.verify_guards());
-                        CHECK(output.verify_guards());
-                        std::vector<std::uint16_t> got(T * H);
-                        CUDA_CHECK(
-                            cudaMemcpy(got.data(), y.data, T * H * 2, cudaMemcpyDeviceToHost));
-                        CHECK(std::all_of(got.begin() + live * H, got.end(),
-                                          [](auto v) { return v == 0; }));
-                        if (live) {
-                            std::vector<double> expected(live * H);
-                            for (int t = 0; t < live; ++t)
-                                std::copy_n(ref.begin() + (t % period) * H, H,
-                                            expected.begin() + t * H);
-                            got.resize(live * H);
-                            const auto metrics = compare_f64_vs_bf16(expected, got);
-                            CHECK(metrics.nonfinite == 0);
-                            CHECK(metrics.cosine > 0.9995);
-                            CHECK(metrics.rel_l2 < 0.015);
-                        }
-                    }
-                }
-                CUDA_CHECK(cudaGraphExecDestroy(replay));
-                CUDA_CHECK(cudaGraphDestroy(graph));
+    CAPTURE(I);
+    INFO("layout=" << static_cast<int>(layout));
+    auto gu = DeviceSyntheticBank::create(ctx, q, layout, E, 2 * I, H, 9103, 0.20F);
+    auto dn = DeviceSyntheticBank::create(ctx, q, layout, E, H, I, 9104, 0.20F);
+    const HostMoeBankRef bank{&gu.host.parent, &dn.host.parent, nullptr, E};
+    FusedMoeSpec spec{};
+    spec.routing = {H, E, K, MoeRoutingKind::TopKSigmoid, false, true, 2.5F, 1e-20F, 1, 1};
+    spec.routed  = {
+        {H, I, q, q, layout, layout, ActivationPolicy::A16Only, ActivationPolicy::A16Only, act},
+        E,
+        K};
+    spec.shared = {SharedExpertKind::Unscaled,
+                   {H, 128, sh_type, sh_type, sh_layout, sh_layout, ActivationPolicy::A16Only,
+                    ActivationPolicy::A16Only, act}};
+    const FusedMoeWeights fw{
+        {ctrl.dev_single_weight, make_dev_tensor(bias, DType::FP32, {E})},
+        {{gu.dev_matrix_view, dn.dev_matrix_view, E, MemoryKind::Device, dev}, {}},
+        {sg.dev_single_weight, sd.dev_single_weight}};
+    CAPTURE(fused);
+    const auto bytes =
+        fused ? fused_moe_workspace_capacity_bytes(spec, ExpertSubsetKind::All, DType::BF16,
+                                                   MoeEpilogue::Write, T, T)
+              : routed_moe_workspace_capacity_bytes(spec.routed, {}, ExpertSubsetKind::All,
+                                                    DType::BF16, MoeEpilogue::Write, T, T);
+    test_util::CanaryDeviceBuffer scratch(dev, bytes);
+    WorkspaceArena ws(scratch.span());
+    cudaGraph_t graph{};
+    cudaGraphExec_t replay{};
+    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+    if (fused)
+        fused_moe(x, spec, fw, {}, MoeEpilogue::Write, y, ws, exec, opts);
+    else
+        routed_moe(x, spec.routed, fw.routed, routes, {}, {}, MoeEpilogue::Write, y, ws, exec,
+                   opts);
+    CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+    CUDA_CHECK(cudaGraphInstantiate(&replay, graph, nullptr, nullptr, 0));
+    // The diagonal router picks both requested experts. Six distinct
+    // input rows repeat so one FP64 reference covers the full batch.
+    for (int hot : hot_counts) {
+        CAPTURE(hot);
+        std::vector<std::uint16_t> hx(T * H);
+        for (int t = 0; t < T; ++t) {
+            for (int h = 0; h < H; ++h)
+                hx[t * H + h] = float_to_bf16_bits_rn(
+                    h < E ? -1.F : test_util::uniform_f32((t % period) * H + h, 9105, -0.8F, 0.8F));
+            for (int j = 0; j < K; ++j) {
+                const int e   = j < hot ? j : hot + (t * (K - hot) + j - hot) % (E - hot);
+                hx[t * H + e] = float_to_bf16_bits_rn(1.F - j * 0.5F);
+            }
+        }
+        std::vector<int> hi;
+        std::vector<float> hw;
+        reference_route_tokens_f64(hx.data(), T, spec.routing, diagonal.data(), nullptr, nullptr, 1,
+                                   T, hi, hw);
+        input.copy_from_host(hx.data(), input.size());
+        ids.copy_from_host(hi.data(), ids.size());
+        weights.copy_from_host(hw.data(), weights.size());
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        const HostSharedExpertRef sh{fused ? SharedExpertKind::Unscaled : SharedExpertKind::None,
+                                     &sg.host.parent, &sd.host.parent, nullptr, act};
+        std::vector<double> ref;
+        reference_routed_moe_f64(hx.data(), period, spec.routed, bank, hi.data(), hw.data(),
+                                 ExpertSubsetKind::All, nullptr, sh, MoeEpilogue::Write, nullptr,
+                                 nullptr, 1, period, 0, ref);
+        for (int live : {T, 1, 2, 3, 8, 9, 32, 33, 64, 65, 96, 128, 129, 192, 193, 0}) {
+            if (live > T || (hot != 2 && live != T && live != 3)) continue;
+            CAPTURE(live);
+            CUDA_CHECK(cudaMemcpyAsync(active.data(), &live, sizeof(live), cudaMemcpyHostToDevice,
+                                       stream));
+            test_poison::poison_u8_ff(scratch.span(), stream);
+            test_poison::poison_bf16_qnan(output.span(), stream);
+            CUDA_CHECK(cudaGraphLaunch(replay, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CHECK(scratch.verify_guards());
+            CHECK(output.verify_guards());
+            std::vector<std::uint16_t> got(T * H);
+            CUDA_CHECK(cudaMemcpy(got.data(), y.data, T * H * 2, cudaMemcpyDeviceToHost));
+            CHECK(std::all_of(got.begin() + live * H, got.end(), [](auto v) { return v == 0; }));
+            if (live) {
+                std::vector<double> expected(live * H);
+                for (int t = 0; t < live; ++t)
+                    std::copy_n(ref.begin() + (t % period) * H, H, expected.begin() + t * H);
+                got.resize(live * H);
+                const auto metrics = compare_f64_vs_bf16(expected, got);
+                CHECK(metrics.nonfinite == 0);
+                CHECK(metrics.cosine > 0.9995);
+                CHECK(metrics.rel_l2 < 0.015);
             }
         }
     }
+    CUDA_CHECK(cudaGraphExecDestroy(replay));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+}
+} // namespace
+
+TEST_CASE("Grouped A16 experts reuse weights across changing loads and graph replays") {
+    DeviceContext ctx(0);
+    for (auto layout : {QuantLayout::BatchedBlockScaleK16M128x4, QuantLayout::Csf32}) {
+        for (int I : {1024, 2048}) {
+            for (bool fused : {false, true}) {
+                check_grouped_a16(ctx, 256, I, 201, layout, fused, {2, 1, 0});
+            }
+        }
+    }
+    // A full and partial pair of column tiles with the short down projection.
+    check_grouped_a16(ctx, 4096, 1024, 128, QuantLayout::BatchedBlockScaleK16M128x4, false, {2});
 }
 
 TEST_CASE(

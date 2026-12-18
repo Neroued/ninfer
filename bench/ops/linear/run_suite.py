@@ -34,8 +34,8 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--suite", type=Path,
                         default=Path(__file__).parent / "suites/sm12x_glm5next_spark.csv")
-    parser.add_argument("--graph-batch", type=int, default=16)
-    parser.add_argument("--flush-mib", type=int, default=96)
+    parser.add_argument("--graph-batch", type=int, default=1)
+    parser.add_argument("--flush-mib", type=int, default=256)
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--repeat", type=int, default=5)
     parser.add_argument("--sweep-pool", action="store_true", help="Sweep plain linear projections")

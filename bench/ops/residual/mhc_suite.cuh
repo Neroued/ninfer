@@ -1,11 +1,13 @@
 #pragma once
 
 // Logical traffic counts each external operand once, including the projection,
-// tap and coefficient tensors. Graph batches reuse one site's weights and data.
+// tap and coefficient tensors. Cold runs evict L2 before every single call (graph_batch=1).
 void bench_mhc_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t flush_bytes,
                      std::uint64_t* flush_buf) {
     if (cfg.inplace && cfg.suite == "mhc")
         throw std::invalid_argument("mHC sweep requires disjoint replay inputs");
+    if (cfg.cold_cache && cfg.use_graph && cfg.graph_batch > 1)
+        throw std::invalid_argument("mHC cold sweep requires --graph-batch 1 (per-call L2 eviction)");
     const auto exec     = dev.compute_view();
     const auto& profile = common::target_chip_profile(dev.device_id());
     const bool spark    = std::strcmp(profile.name, "dgx_spark") == 0;
@@ -13,7 +15,7 @@ void bench_mhc_suite(const DeviceContext& dev, const BenchCfg& cfg, std::size_t 
     const double copy   = spark ? 236.9 : profile.hbm_bw_gbps;
     std::printf(
         "mHC S=4 alias=disjoint graph=%d batch=%d cold=%d flush_MiB=%zu warmup=%d repeat=%d "
-        "read=%.1f copy=%.1f GB/s (flush before each batch)\n",
+        "read=%.1f copy=%.1f GB/s (flush before each call)\n",
         cfg.use_graph, cfg.use_graph ? cfg.graph_batch : 1, cfg.cold_cache, flush_bytes >> 20,
         cfg.warmup, cfg.repeat, read, copy);
     constexpr int max_m = 4096;

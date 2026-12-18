@@ -42,9 +42,10 @@ struct CandidateStageParams {
     }
 };
 
-template <int Capacity>
+template <int Capacity, int BlockRows = kFusedCandidatesBlockRows>
 struct CandidatesEpilogueStorage {
-    alignas(16) float scores[kFusedCandidatesBlockRows][Capacity];
+    // +1 float padding avoids 32-way SMEM bank conflicts when lanes read across rows for a token.
+    alignas(16) float scores[BlockRows][Capacity + 1];
 };
 
 __device__ __forceinline__ std::uint64_t warp_reduce_max_u64(std::uint64_t val) {
@@ -226,11 +227,11 @@ __device__ __forceinline__ void select_candidates(
     pdl::trigger_dependents();
 }
 
-template <int Capacity>
+template <int Capacity, int BlockRows = kFusedCandidatesBlockRows, int Warps = BlockRows / 16>
 __device__ __forceinline__ void finish_candidates_tile(
-    const CandidatesEpilogueStorage<Capacity>& epi, const CandidateStageParams& cp,
+    const CandidatesEpilogueStorage<Capacity, BlockRows>& epi, const CandidateStageParams& cp,
     std::int64_t* out, int row0, int group, int token0, int cols, int warp, int lane) {
-    select_candidates<kFusedCandidatesBlockRows, 8>(
+    select_candidates<BlockRows, Warps>(
         [&](int r, int t) { return epi.scores[r][t]; }, cp, out, row0, group, token0, cols, warp, lane);
 }
 
@@ -258,5 +259,37 @@ inline CandidateStageParams make_candidate_stage_params(std::int32_t rows,
 void launch_candidates_stage2(const CandidateStageParams& cp,
                               std::int64_t* partials, std::int64_t* out_keys,
                               std::int32_t tokens, cudaStream_t stream);
+
+template <class KernelFn>
+[[nodiscard]] inline CandidatesOccInfo probe_candidates_kernel_attrs(CandidatesKernelId id,
+                                                                     const char* name,
+                                                                     KernelFn kernel, int threads,
+                                                                     int dynamic_smem) {
+    if (dynamic_smem > 48 * 1024) {
+        (void)cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                   dynamic_smem);
+    }
+    cudaFuncAttributes attr{};
+    const bool attr_ok = (cudaFuncGetAttributes(&attr, kernel) == cudaSuccess);
+    int blocks = 0;
+    const bool occ_ok =
+        (cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+             &blocks, kernel, threads, static_cast<std::size_t>(dynamic_smem)) == cudaSuccess);
+    if (!attr_ok || !occ_ok) { (void)cudaGetLastError(); }
+    return CandidatesOccInfo{
+        .id              = id,
+        .name            = name,
+        .max_blocks_sm   = occ_ok ? std::max(0, blocks) : 0,
+        .warps_per_cta   = std::max(1, threads / 32),
+        .num_regs        = attr_ok ? static_cast<std::int32_t>(attr.numRegs) : 0,
+        .static_smem     = attr_ok ? static_cast<std::int32_t>(attr.sharedSizeBytes) : 0,
+        .dynamic_smem    = std::max(0, dynamic_smem),
+        .local_mem_bytes = attr_ok ? static_cast<std::int32_t>(attr.localSizeBytes) : 0,
+        .probed          = attr_ok && occ_ok && blocks > 0,
+    };
+}
+
+void probe_fp8_bf16_mxfp8_candidates_occ(int dev, std::vector<CandidatesOccInfo>& out);
+void probe_q4_and_stage2_candidates_occ(int dev, std::vector<CandidatesOccInfo>& out);
 
 } // namespace ninfer::ops::sm12x::candidates

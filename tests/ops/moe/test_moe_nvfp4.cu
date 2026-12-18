@@ -1209,7 +1209,7 @@ TEST_CASE("Grouped A16 experts reuse weights across changing loads and graph rep
                                              hw.data(), ExpertSubsetKind::All, nullptr, sh,
                                              MoeEpilogue::Write, nullptr, nullptr, 1, period, 0,
                                              ref);
-                    for (int live : {T, 1, 2, 3, 8, 9, 32, 33, 128, 129, 192, 193, 0}) {
+                    for (int live : {T, 1, 2, 3, 8, 9, 32, 33, 64, 65, 96, 128, 129, 192, 193, 0}) {
                         if (hot != 2 && live != T && live != 3) continue;
                         CAPTURE(live);
                         active.copy_from_host(&live, 4);
@@ -1275,7 +1275,8 @@ TEST_CASE(
               {65, ActivationPolicy::AllowA4, false},
               {257, ActivationPolicy::A16Only, false},
               {385, ActivationPolicy::A16Only, true},
-              {512, ActivationPolicy::A16Only, false}}) {
+              {512, ActivationPolicy::A16Only, false},
+              {514, ActivationPolicy::A16Only, true}}) {
             CAPTURE(tokens);
             CAPTURE(separate);
             const RoutedMoeSpec spec{{H, I, q, q, layout, layout, policy, policy, act}, E, K};

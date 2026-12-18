@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/core/module.h"
 #include "shared/sm12x/linear/fp8_block/fp8_block_pool.cuh"
 
 #include <array>
@@ -89,3 +90,9 @@ std::span<const sm12x::KernelDescriptor> default_fp8_block_descriptors() noexcep
 }
 
 } // namespace ninfer::ops::sm12x::fp8_block
+
+namespace ninfer::ops::sm12x {
+const DtypeLinearModule& get_fp8_block_module() {
+    return detail::bind_module<QType::FP8_E4M3FN_BLOCK128X128_FP32, fp8_block::kDefaultFp8BlockDescriptors>();
+}
+} // namespace ninfer::ops::sm12x

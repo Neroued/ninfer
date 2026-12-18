@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/core/module.h"
 #include "shared/sm12x/linear/nvfp4/nvfp4_pool.cuh"
 
 #include <array>
@@ -50,7 +51,7 @@ constexpr std::array kDefaultNvfp4Descriptors = std::to_array<KernelDescriptor>(
     mk(kNvfp4A16Gemv_W8_R2_V16_Stream, "nvfp4_a16_gemv_w8r2_v16_stream", KernelArchetype::Gemv, ActivationPath::A16, 16, 1, 1024, 8, 2, 4096, 128, 1024, 1, 1, 0.91, 0.01, 0.5),
     // A16 SIMT (T=2..4)
     mk(kNvfp4A16Simt_T2_W8_R2_Shared,  "nvfp4_a16_simt_t2_w8r2",         KernelArchetype::Simt, ActivationPath::A16, 16, 2, 1024, 8, 1, 4096, 128, 1024, 2, 2, 0.90, 0.04, 0.6),
-    mk(kNvfp4A16Simt_T2_R4_W2_Staged,  "nvfp4_a16_simt_t2_r4w2_staged",  KernelArchetype::Simt, ActivationPath::A16, 4, 2, 512,  2, 1, 4096, 128, 512,  2, 2, 0.91, 0.04, 0.6),
+    mk(kNvfp4A16Simt_T2_R4_W2_Staged,  "nvfp4_a16_simt_t2_r4w2_staged",  KernelArchetype::Simt, ActivationPath::A16, 16, 2, 512,  2, 1, 4096, 128, 512,  2, 2, 0.91, 0.04, 0.6),
     // A16 Sliced-K MMA (T=2..64)
     mk(kNvfp4A16Sliced_T8_KW16,   "nvfp4_a16_sliced_t8_kw16",   KernelArchetype::SlicedKMma, ActivationPath::A16, 16, 8,  1024, 16, 1, 49152, 128, 1024, 1, kMaxT, 0.91, 0.55, 0.7),
     mk(kNvfp4A16Sliced_T8_KW8,    "nvfp4_a16_sliced_t8_kw8",    KernelArchetype::SlicedKMma, ActivationPath::A16, 16, 8,  512,  8,  2, 32768, 128, 512,  1, kMaxT, 0.91, 0.55, 0.7),
@@ -88,3 +89,9 @@ std::span<const sm12x::KernelDescriptor> default_nvfp4_descriptors() noexcept {
 }
 
 } // namespace ninfer::ops::sm12x::nvfp4
+
+namespace ninfer::ops::sm12x {
+const DtypeLinearModule& get_nvfp4_module() {
+    return detail::bind_module<QType::NVFP4, nvfp4::kDefaultNvfp4Descriptors>();
+}
+} // namespace ninfer::ops::sm12x

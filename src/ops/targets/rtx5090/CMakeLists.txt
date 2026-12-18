@@ -7,7 +7,8 @@ include("${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/sources.cmake")
 include("${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/residual/sources.cmake")
 
 ninfer_init_ops_target(
-  HW_PROFILE_SOURCE hw_profile.cpp)
+  HW_PROFILE_SOURCE hw_profile.cpp
+  EXTRA_PRIVATE_LIBS ninfer_gpu_runtime)
 
 ninfer_add_ops_domain(
   NAME base

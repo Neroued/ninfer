@@ -32,7 +32,9 @@ route_workspace_bytes(const TargetLinearConfig& cfg, QType qtype, const KernelDe
 [[nodiscard]] common::RouteDecision
 resolve_route(const TargetLinearConfig& cfg, QType qtype, QuantLayout layout, std::int32_t m,
               std::int32_t n, std::int32_t k, ActivationPolicy policy, bool prequantized,
-              bool has_workspace, common::ProjectionKind kind = common::ProjectionKind::Linear);
+              bool has_workspace, common::ProjectionKind kind = common::ProjectionKind::Linear,
+              bool has_bias = false, bool has_residual = false, bool has_bf16_input = true,
+              int split_bm_gcd = 0, common::ScaleLayout packet_layout = common::ScaleLayout::None);
 
 [[nodiscard]] SwiGluPacketKind packet_kind_from_runtime_tag(std::uint32_t rt_kind) noexcept;
 [[nodiscard]] double swiglu_out_bytes_per_elem(SwiGluPacketKind pkind) noexcept;

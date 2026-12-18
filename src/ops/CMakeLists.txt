@@ -62,3 +62,11 @@ if(NINFER_HAS_GPU)
     message(FATAL_ERROR "No ops target implementation for NINFER_TARGET=${NINFER_TARGET}")
   endif()
 endif()
+
+# The offline optimizer loads only C++ host scheduling and arithmetic.
+add_library(ninfer_linear_cost_capi SHARED shared/sm12x/linear/core/cost_capi.cpp)
+target_include_directories(ninfer_linear_cost_capi PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(ninfer_linear_cost_capi PUBLIC ninfer_headers)
+set_target_properties(ninfer_linear_cost_capi PROPERTIES
+  OUTPUT_NAME ninfer_linear_cost LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}")
+ninfer_apply_warnings(ninfer_linear_cost_capi)

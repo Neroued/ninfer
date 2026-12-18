@@ -357,6 +357,8 @@ public:
         return summarize_samples(samples);
     }
 
+    // Borrowed until destruction. Inspect launch resources outside timing.
+    [[nodiscard]] cudaGraph_t graph() const noexcept { return graph_; }
     [[nodiscard]] std::size_t kernel_node_count() const noexcept { return kernel_nodes_; }
     [[nodiscard]] const MeasureConfig& config() const noexcept { return cfg_; }
 

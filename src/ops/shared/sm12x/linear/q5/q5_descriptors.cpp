@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/core/module.h"
 #include "shared/sm12x/linear/q5/q5_pool.cuh"
 
 #include <array>
@@ -83,3 +84,9 @@ std::span<const sm12x::KernelDescriptor> default_q5_descriptors() noexcept {
 }
 
 } // namespace ninfer::ops::sm12x::q5
+
+namespace ninfer::ops::sm12x {
+const DtypeLinearModule& get_q5_module() {
+    return detail::bind_module<QType::Q5_G64_FP16, q5::kDefaultQ5Descriptors>();
+}
+} // namespace ninfer::ops::sm12x

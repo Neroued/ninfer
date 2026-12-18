@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/core/module.h"
 #include "shared/sm12x/linear/mxfp8/mxfp8_pool.cuh"
 
 #include <array>
@@ -91,3 +92,9 @@ std::span<const sm12x::KernelDescriptor> default_mxfp8_descriptors() noexcept {
 }
 
 } // namespace ninfer::ops::sm12x::mxfp8
+
+namespace ninfer::ops::sm12x {
+const DtypeLinearModule& get_mxfp8_module() {
+    return detail::bind_module<QType::MXFP8, mxfp8::kDefaultMxfp8Descriptors>();
+}
+} // namespace ninfer::ops::sm12x

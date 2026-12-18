@@ -558,20 +558,36 @@ template <class S, bool PaddedCodes = false, class Output, class Epilogue,
 void launch_mxfp8_a8_tma(const Mxfp8A8Operands& p, Output output, Epilogue epilogue,
                          float* split_partials, const RuntimeTileSchedule& sched,
                          int dev, cudaStream_t stream, Rows rows = {}, bool join_pdl = false) {
-    if (sm12x::occ_probe_active()) [[unlikely]] {
-        if constexpr (!Rows::kPaired) {
-            constexpr int bytes = Mxfp8TmaStorage<S, false>::kSharedBytes;
-            (void)sm12x::maybe_capture_occ(
-                mxfp8_a8_tma_kernel<S, true, false, 0, Output, Epilogue, Rows>,
-                S::kThreads, bytes);
-        }
-        return;
-    }
     constexpr int panel = mxfp8_tma_panel_rows<S, Rows>;
     static_assert(panel > 0 && panel % 8 == 0 && S::kBlockRows % panel == 0);
     validate_native_fp8<S>(p);
     if (!p.x_scales || p.k % S::kBlockK)
         throw std::invalid_argument("MXFP8 TMA requires input scales and complete K tiles");
+    if (sm12x::occ_probe_active()) [[unlikely]] {
+        auto capture = [&]<class ActiveEp, bool Scales, bool Full>(ActiveEp,
+                std::bool_constant<Scales>, std::bool_constant<Full>) {
+            constexpr int bytes = mxfp8_tma_scratch_bytes<S, ActiveEp, Scales> +
+                                  Mxfp8TmaStorage<S, Scales>::kBarrierBytes;
+            (void)sm12x::maybe_capture_occ(
+                mxfp8_a8_tma_kernel<S, Full, Scales, 0, Output, ActiveEp, Rows>,
+                S::kThreads, bytes);
+        };
+        auto probe = [&](auto ep) {
+            auto selected = [&](auto scales) {
+                if (p.tokens % S::kBlockTokens == 0 && p.rows % S::kBlockRows == 0)
+                    capture(ep,scales,std::true_type{});
+                else capture(ep,scales,std::false_type{});
+            };
+            if constexpr (S::kTmaScales) {
+                if (p.k % 512 == 0) return selected(std::true_type{});
+            }
+            selected(std::false_type{});
+        };
+        if constexpr (Rows::kPaired) probe(epilogue);
+        else if ((p.rows & 15) == 0) probe(make_warp_fragment_store<true,true>(epilogue));
+        else probe(epilogue);
+        return;
+    }
     const auto blocks = common::div_up(p.rows, S::kBlockRows) *
                         common::div_up(p.tokens, S::kBlockTokens);
 

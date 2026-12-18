@@ -1,0 +1,34 @@
+#!/usr/bin/env python3
+"""Usage: check_linear_cost_abi.py build-cpu-rel"""
+import ctypes as ct
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from calibrate_linear_v2 import Calib, PRIOR, Sample, library, fill
+
+build = Path(sys.argv[1]).resolve()
+test = build / 'tests/unit_cpu/test_linear_cost_model_v2'
+output = subprocess.check_output([str(test)], text=True,
+                                 env=dict(os.environ, NINFER_PRINT_COST_REFERENCE='1'))
+lib = library(build / 'libninfer_linear_cost.so')
+rows = [line.split() for line in output.splitlines() if line.startswith('plan ')]
+assert len(rows) == 9
+batch = (Sample * len(rows))()
+for s, (_, splits, ref) in zip(batch, rows):
+    fill(s.hw, dict(version=1, arch=1, sm_count=16, sm_clock_ghz=2.65, hbm_bw_gbps=1000,
+                    l2_bw_gbps=4000, l2_bytes=16 << 20, bf16_tflops=100, launch_overhead_us=3,
+                    bw_sat_fraction=.35))
+    fill(s.problem, dict(qtype=4, layout=1, m=256, n=64, k=4096, has_bf16_input=1,
+                         workspace_limit=2**64-1))
+    fill(s.kernel, dict(id=11, prototype=2, bm=64, bn=64, bk=64, split_row_granularity=64,
+                        align_m=1, align_k=1, real_occ=1, fixed_split_k=1, epilogue_mask=1,
+                        max_tokens=2**31-1, max_k=2**31-1, split_k_cap=3))
+    s.calib = Calib(11, *PRIOR, 0)
+    fill(s.plan, dict(mode=int(splits != '1'), splits=splits, group_size=1))
+result = (ct.c_double * len(rows))()
+assert lib.ninfer_cost_batch_eval(batch, len(rows), result) == 0
+for value, (_, splits, ref) in zip(result, rows):
+    assert value.hex() == float.fromhex(ref).hex(), (value.hex(), ref)
+print(len(rows), 'ctypes and inline prices, maximum absolute error 0.0 us')

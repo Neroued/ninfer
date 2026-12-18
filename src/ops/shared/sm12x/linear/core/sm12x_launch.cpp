@@ -17,8 +17,10 @@
 #include "shared/sm12x/linear/epilogue/swiglu_packet.h"
 #include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "shared/sm12x/linear/core/sm12x_launch.h"
+#include "shared/sm12x/linear/core/module.h"
 
 #include <algorithm>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 
@@ -920,60 +922,30 @@ void execute_linear_common(const TargetLinearConfig& cfg,
     };
 
     const auto kind = is_split ? common::ProjectionKind::Split : common::ProjectionKind::Linear;
-    auto dec = resolve_route(cfg, w.qtype, w.layout, w.n, t, w.k, eff_pol, pkt_has_a4, has_ws, kind);
+    int gcd         = 0;
+    for (int i = 0; i < split_plan.count; ++i) gcd = std::gcd(gcd, split_plan.segments[i].rows);
+    auto packet_layout = common::ScaleLayout::None;
+    if (pkt_has_a4) {
+        const auto tag = packet_tag_kind(pkt->opaque_encoding_tag);
+        packet_layout  = tag == kPktTagNvfp4Tiled128   ? common::ScaleLayout::Tiled128
+                         : tag == kPktTagNvfp4Tiled256 ? common::ScaleLayout::Tiled256
+                         : tag == kPktTagFp8BlockA8    ? common::ScaleLayout::Block128
+                                                       : common::ScaleLayout::RowMajor;
+    }
+    auto route = [&](bool space) {
+        return resolve_route(cfg, w.qtype, w.layout, w.n, t, w.k, eff_pol, pkt_has_a4, space, kind,
+                             bias, residual, x_bf16, gcd, packet_layout);
+    };
+    auto dec = route(has_ws);
     if (route_workspace_bytes(cfg, w.qtype, pool[dec.kernel_index], dec.split_k, dec.raster, w.n, t,
                               w.k, desc_uses_packet(pool[dec.kernel_index])) >
         workspace.remaining_bytes()) {
-        dec = resolve_route(cfg, w.qtype, w.layout, w.n, t, w.k, eff_pol, pkt_has_a4, false, kind);
+        dec = route(false);
     }
 
-    if (x_bf16 == nullptr && !desc_uses_packet(pool[dec.kernel_index])) {
-        // Zero-BF16-roundtrip packet path: select the best eligible kernel that consumes the packet directly.
-        const sm12x::ProblemDesc prob{
-            .qtype         = w.qtype,
-            .m             = w.n,
-            .n             = t,
-            .k             = w.k,
-            .policy        = eff_pol,
-            .prequantized  = true,
-            .has_workspace = has_ws,
-            .allow_split_k = has_ws,
-        };
-        common::RouteDecision best{};
-        best.est_us = 1e30;
-        for (std::size_t idx = 0; idx < pool.size(); ++idx) {
-            const auto& cand = pool[idx];
-            if (!desc_uses_packet(cand)) { continue; }
-            const auto ev = sm12x::evaluate_kernel_cost(cfg.hw, cand, prob);
-            if (!ev.eligible) { continue; }
-            auto sk = ev.split_k;
-            if (route_workspace_bytes(cfg, w.qtype, cand, sk, ev.raster, w.n, t, w.k, true) >
-                workspace.remaining_bytes()) {
-                sk = {};
-                if (route_workspace_bytes(cfg, w.qtype, cand, sk, ev.raster, w.n, t, w.k, true) >
-                    workspace.remaining_bytes()) {
-                    continue;
-                }
-            }
-            if (ev.est_us < best.est_us) {
-                best.found        = true;
-                best.kernel_index = idx;
-                best.kernel_id    = cand.id;
-                best.est_us       = ev.est_us;
-                best.split_k      = sk;
-                best.raster       = ev.raster;
-            }
-        }
-        if (!best.found) {
-            throw std::invalid_argument(
-                "linear: ActivationPacket lacks bf16_view required by selected weight/geometry");
-        }
-        dec = best;
-    }
-
-    const auto& final_desc = pool[dec.kernel_index];
-    launch_engine_kernel(cfg, final_desc, dec.split_k, dec.raster, x_bf16, pkt, w, out, is_split,
-                         split_plan, bias, residual, residual_ld, t, workspace, exec);
+    const auto& entry = module_for(w.qtype).linear[dec.kernel_index];
+    entry.launch_fn({cfg, dec.split_k, dec.raster, x_bf16, pkt, w, out, split_plan, bias, residual,
+                     residual_ld, t, workspace, exec});
 }
 
 bool try_execute_fused_swiglu(const TargetLinearConfig& cfg, const __nv_bfloat16* x_bf16,
@@ -1172,15 +1144,186 @@ HwOccInfo*& tls_occ_probe() noexcept {
     return g_probe;
 }
 
-void sm12x_populate_pool_hw_occ(QType qtype, std::span<KernelDescriptor> pool,
-                                int sm_count) noexcept {
+static HwOccInfo probe_shape(QType qtype, const KernelDescriptor& d, int sm_count, int k,
+                             Variant v) {
     alignas(256) static const std::uint8_t kDummy[512]{};
     const auto* dummy_bf16 = reinterpret_cast<const __nv_bfloat16*>(kDummy);
     auto* dummy_out        = const_cast<__nv_bfloat16*>(dummy_bf16);
     const auto* dummy_u8   = kDummy;
     const auto* dummy_f32  = reinterpret_cast<const float*>(kDummy);
-    const auto* dummy_u16  = reinterpret_cast<const std::uint16_t*>(kDummy);
 
+    HwOccInfo info{};
+    OccProbeScope scope(&info);
+    const int m = common::round_up(256, std::lcm(d.bm, d.align_m));
+    const int n = std::clamp(v.full ? d.bn : std::max(1, d.bn - 1), d.min_tokens, d.max_tokens);
+    common::SplitKPlan split{};
+    if (v.split == SplitKMode::Uniform) split = {v.split, 2};
+    if (v.split == SplitKMode::TailWave) split = {v.split, 1, m / d.bm - 1, 1, 2};
+    const auto sched = make_runtime_schedule(m, n, k, d.bm, d.bn, d.bk, {}, split);
+    auto bind        = [&](auto& a) {
+        if (v.epilogue == common::EpilogueMask::Bias) a.bias = dummy_bf16;
+        if (v.epilogue == common::EpilogueMask::Residual) {
+            a.residual    = dummy_bf16;
+            a.residual_ld = m;
+        }
+        a.is_split = v.epilogue == common::EpilogueMask::SingleSegSplit;
+        if constexpr (requires { a.split_k; }) a.split_k = split;
+        if constexpr (requires { a.split_partials; })
+            if (v.split != SplitKMode::None) a.split_partials = const_cast<float*>(dummy_f32);
+    };
+    switch (qtype) {
+    case QType::BF16: {
+        bf16::Bf16LaunchArgs a{
+            .x        = dummy_bf16,
+            .w        = dummy_bf16,
+            .out      = dummy_out,
+            .m        = m,
+            .n        = n,
+            .k        = k,
+            .sched    = sched,
+            .sm_count = sm_count,
+        };
+        bind(a);
+        (void)(bf16::dispatch_bf16_gemv(d.id, a) || bf16::dispatch_bf16_simt(d.id, a) ||
+               bf16::dispatch_bf16_sliced_k(d.id, a) || bf16::dispatch_bf16_cpasync(d.id, a) ||
+               bf16::dispatch_bf16_tma_warpspec(d.id, a) ||
+               bf16::dispatch_bf16_tma_regb_persist(d.id, a));
+        break;
+            }
+            case QType::NVFP4:
+            case QType::NVFP4_MUL: {
+                nvfp4::Nvfp4LaunchArgs a{};
+                a.x = dummy_bf16; a.codes = dummy_u8; a.scales = dummy_u8; a.out = dummy_out;
+                a.m = m; a.n = n; a.k = k; a.a4_prequantized = true;
+                a.a4_ws.codes = const_cast<std::uint8_t*>(dummy_u8); a.a4_ws.scales = const_cast<std::uint8_t*>(dummy_u8);
+                bind(a);
+                (void)(nvfp4::dispatch_nvfp4_a16_small(d.id, a) ||
+                       nvfp4::dispatch_nvfp4_a16_mma(d.id, a) ||
+                       nvfp4::dispatch_nvfp4_a4_mma(d.id, a) ||
+                       nvfp4::dispatch_nvfp4_a4_tma(d.id, a));
+                break;
+            }
+            case QType::Q8_G32_FP16: {
+                q8::Q8LaunchArgs a{};
+                a.x = dummy_bf16; a.codes = dummy_u8; a.scales = dummy_u8; a.out = dummy_out;
+                a.rows = m; a.k = k; a.padded_k = k; a.tokens = n; a.sched = sched;
+                bind(a);
+                (void)(q8::dispatch_q8_small(d.id, a) || q8::dispatch_q8_sliced(d.id, a) ||
+                       q8::dispatch_q8_mma(d.id, a) || q8::dispatch_q8_tma(d.id, a) ||
+                       q8::dispatch_q8_tma_k32_pref(d.id, a));
+                break;
+            }
+            case QType::FP8_E4M3FN_ROW_BF16: {
+                fp8_row::Fp8RowLaunchArgs a{};
+                a.x = dummy_bf16; a.codes = dummy_u8; a.scales = dummy_bf16; a.out = dummy_out;
+                a.m = m; a.n = n; a.k = k; a.a8_prequantized = true;
+                a.a8_ws = {const_cast<std::uint8_t*>(dummy_u8), const_cast<float*>(dummy_f32), nullptr};
+                a.sched = sched; a.sm_count = sm_count;
+                bind(a);
+                (void)(fp8_row::dispatch_fp8_row_a16_small(d.id, a) ||
+                       fp8_row::dispatch_fp8_row_a16_mma(d.id, a) ||
+                       fp8_row::dispatch_fp8_row_a8_mma(d.id, a) ||
+                       fp8_row::dispatch_fp8_row_a8_tma(d.id, a));
+                break;
+            }
+            case QType::MXFP8: {
+                mxfp8::Mxfp8LaunchArgs a{};
+                a.x = dummy_bf16; a.codes = dummy_u8; a.scales = dummy_u8; a.out = dummy_out;
+                a.m = m; a.n = n; a.k = k; a.a8_prequantized = true;
+                a.a8_ws = {const_cast<std::uint8_t*>(dummy_u8), const_cast<std::uint8_t*>(dummy_u8)};
+                a.sched = sched;
+                bind(a);
+                (void)(mxfp8::dispatch_mxfp8_a16(d.id, a) || mxfp8::dispatch_mxfp8_a8_mma(d.id, a) ||
+                       mxfp8::dispatch_mxfp8_a8_tma(d.id, a));
+                break;
+            }
+            case QType::FP8_E4M3FN_BLOCK128X128_FP32:
+            case QType::FP8_E4M3FN_BLOCK128X128_BF16: {
+                fp8_block::Fp8BlockLaunchArgs a{};
+                a.x = dummy_bf16; a.codes = dummy_u8; a.scales = dummy_f32; a.out = dummy_out;
+                a.m = m; a.n = n; a.k = k; a.a8_prequantized = true;
+                a.a8_ws = {const_cast<std::uint8_t*>(dummy_u8), const_cast<float*>(dummy_f32)};
+                a.sched = sched;
+                bind(a);
+                (void)(fp8_block::dispatch_fp8_block_a16(d.id, a) ||
+                       fp8_block::dispatch_fp8_block_tma(d.id, a) ||
+                       fp8_block::dispatch_fp8_block_a8_tma(d.id, a));
+                break;
+            }
+            case QType::Q4_G64_FP16: {
+                q4::Q4LaunchArgs a{
+                    .x = dummy_bf16, .codes = dummy_u8, .scales = dummy_u8, .out = dummy_out,
+                    .rows = m, .k = k, .padded_k = k, .tokens = n, .sched = sched,
+                };
+                bind(a);
+                (void)(q4::dispatch_q4_small(d.id, a) || q4::dispatch_q4_sliced(d.id, a) ||
+                       q4::dispatch_q4_mma(d.id, a) || q4::dispatch_q4_tma(d.id, a));
+                break;
+            }
+            case QType::Q5_G64_FP16: {
+                q5::Q5LaunchArgs a{
+                    .x = dummy_bf16, .codes = dummy_u8, .high = dummy_u8, .scales = dummy_u8,
+                    .out = dummy_out, .rows = m, .k = k, .padded_k = k, .tokens = n, .sched = sched,
+                };
+                bind(a);
+                (void)(q5::dispatch_q5_small(d.id, a) || q5::dispatch_q5_sliced(d.id, a) ||
+                       q5::dispatch_q5_mma(d.id, a) || q5::dispatch_q5_tma(d.id, a));
+                break;
+            }
+            case QType::Q6_G64_FP16: {
+                q6::Q6LaunchArgs a{
+                    .x = dummy_bf16, .codes = dummy_u8, .high = dummy_u8, .scales = dummy_u8,
+                    .out = dummy_out, .rows = m, .k = k, .padded_k = k, .tokens = n, .sched = sched,
+                };
+                bind(a);
+                (void)(q6::dispatch_q6_small(d.id, a) || q6::dispatch_q6_sliced(d.id, a) ||
+                       q6::dispatch_q6_mma(d.id, a) || q6::dispatch_q6_tma(d.id, a));
+                break;
+            }
+            default: break;
+            }
+            return info;
+}
+
+OccLadder detail::probe_descriptor(QType qtype, const KernelDescriptor& d) {
+    OccLadder out;
+    const auto& hw  = common::target_chip_profile();
+    const auto meta = kernel_meta(qtype, d, 1024, hw.sm_count);
+    const bool dynamic =
+        kernel_meta(qtype, d, 2048, hw.sm_count).dynamic_smem_bytes != meta.dynamic_smem_bytes;
+    const bool tiled = qtype == QType::MXFP8 && d.act_path == ActivationPath::A8 &&
+                       d.archetype == KernelArchetype::TmaMma;
+    for (bool full : {true, false}) {
+        if (!full && d.bn == 1) continue;
+        for (auto sk : {SplitKMode::None, SplitKMode::Uniform, SplitKMode::TailWave}) {
+            if (sk != SplitKMode::None && !(int(sk) & int(d.split_k_cap))) continue;
+            for (auto ep : {common::EpilogueMask::Pure, common::EpilogueMask::Bias,
+                            common::EpilogueMask::Residual, common::EpilogueMask::SingleSegSplit}) {
+                auto record = [&](int k, int end, bool scales) {
+                    Variant v{full, sk, ep, false, scales};
+                    const auto info = probe_shape(qtype, d, hw.sm_count, k, v);
+                    if (!info.probed)
+                        throw std::runtime_error(std::string("no occupancy for ") + d.name);
+                    out.steps.push_back({v, end, info.max_blocks_per_sm, 0, info.dynamic_smem});
+                };
+                if (dynamic) {
+                    const int max_k = std::min(d.max_k, int(hw.smem_per_sm_bytes * 16 / d.bm));
+                    for (int k = common::round_up(std::max(1, d.min_k), d.align_k); k <= max_k;
+                         k += d.align_k)
+                        record(k, k, false);
+                } else {
+                    const int k = common::round_up(std::max(1024, d.min_k), d.align_k);
+                    record(tiled ? 1024 + d.align_k : std::min(k, d.max_k), d.max_k, false);
+                    if (tiled && sk == SplitKMode::None) record(1024, d.max_k, true);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+void sm12x_populate_pool_hw_occ(QType qtype, std::span<KernelDescriptor> pool,
+                                int sm_count) noexcept {
     for (auto& d : pool) {
         if (d.archetype == KernelArchetype::Gemv || d.archetype == KernelArchetype::Simt) {
             d.supports_raster = false;
@@ -1204,119 +1347,10 @@ void sm12x_populate_pool_hw_occ(QType qtype, std::span<KernelDescriptor> pool,
                                  d.archetype == KernelArchetype::TmaMma ||
                                  d.archetype == KernelArchetype::PersistentTmaMma);
         }
-        HwOccInfo info{};
-        OccProbeScope scope(&info);
-        try {
-            const std::int32_t m = std::max<std::int32_t>(256, std::max(d.bm, d.align_m) * 2);
-            const std::int32_t k = std::clamp<std::int32_t>(
-                std::max<std::int32_t>(1024, d.align_k), d.min_k > 0 ? d.min_k : 256,
-                d.max_k < 1000000 ? d.max_k : 4096);
-            const std::int32_t n = std::clamp<std::int32_t>(
-                1, d.min_tokens, std::max(d.min_tokens, d.max_tokens));
-            const auto sched = make_runtime_schedule(
-                m, n, k, std::max(1, d.bm), std::max(1, d.bn), std::max(1, d.bk),
-                common::RasterPlan{}, common::SplitKPlan{});
-
-            switch (qtype) {
-            case QType::BF16: {
-                bf16::Bf16LaunchArgs a{
-                    .x = dummy_bf16, .w = dummy_bf16, .out = dummy_out,
-                    .m = m, .n = n, .k = k, .sched = sched, .sm_count = sm_count,
-                };
-                (void)(bf16::dispatch_bf16_gemv(d.id, a) || bf16::dispatch_bf16_simt(d.id, a) ||
-                       bf16::dispatch_bf16_sliced_k(d.id, a) || bf16::dispatch_bf16_cpasync(d.id, a) ||
-                       bf16::dispatch_bf16_tma_warpspec(d.id, a) ||
-                       bf16::dispatch_bf16_tma_regb_persist(d.id, a));
-                break;
-            }
-            case QType::NVFP4:
-            case QType::NVFP4_MUL: {
-                nvfp4::Nvfp4LaunchArgs a{};
-                a.x = dummy_bf16; a.codes = dummy_u8; a.scales = dummy_u8; a.out = dummy_out;
-                a.m = m; a.n = n; a.k = k; a.a4_prequantized = true;
-                a.a4_ws.codes = const_cast<std::uint8_t*>(dummy_u8); a.a4_ws.scales = const_cast<std::uint8_t*>(dummy_u8);
-                (void)(nvfp4::dispatch_nvfp4_a16_small(d.id, a) ||
-                       nvfp4::dispatch_nvfp4_a16_mma(d.id, a) ||
-                       nvfp4::dispatch_nvfp4_a4_mma(d.id, a) ||
-                       nvfp4::dispatch_nvfp4_a4_tma(d.id, a));
-                break;
-            }
-            case QType::Q8_G32_FP16: {
-                q8::Q8LaunchArgs a{};
-                a.x = dummy_bf16; a.codes = dummy_u8; a.scales = dummy_u8; a.out = dummy_out;
-                a.rows = m; a.k = k; a.padded_k = k; a.tokens = n; a.sched = sched;
-                (void)(q8::dispatch_q8_small(d.id, a) || q8::dispatch_q8_sliced(d.id, a) ||
-                       q8::dispatch_q8_mma(d.id, a) || q8::dispatch_q8_tma(d.id, a) ||
-                       q8::dispatch_q8_tma_k32_pref(d.id, a));
-                break;
-            }
-            case QType::FP8_E4M3FN_ROW_BF16: {
-                fp8_row::Fp8RowLaunchArgs a{};
-                a.x = dummy_bf16; a.codes = dummy_u8; a.scales = dummy_bf16; a.out = dummy_out;
-                a.m = m; a.n = n; a.k = k; a.a8_prequantized = true;
-                a.a8_ws = {const_cast<std::uint8_t*>(dummy_u8), const_cast<float*>(dummy_f32), nullptr};
-                a.sched = sched; a.sm_count = sm_count;
-                (void)(fp8_row::dispatch_fp8_row_a16_small(d.id, a) ||
-                       fp8_row::dispatch_fp8_row_a16_mma(d.id, a) ||
-                       fp8_row::dispatch_fp8_row_a8_mma(d.id, a) ||
-                       fp8_row::dispatch_fp8_row_a8_tma(d.id, a));
-                break;
-            }
-            case QType::MXFP8: {
-                mxfp8::Mxfp8LaunchArgs a{};
-                a.x = dummy_bf16; a.codes = dummy_u8; a.scales = dummy_u8; a.out = dummy_out;
-                a.m = m; a.n = n; a.k = k; a.a8_prequantized = true;
-                a.a8_ws = {const_cast<std::uint8_t*>(dummy_u8), const_cast<std::uint8_t*>(dummy_u8)};
-                a.sched = sched;
-                (void)(mxfp8::dispatch_mxfp8_a16(d.id, a) || mxfp8::dispatch_mxfp8_a8_mma(d.id, a) ||
-                       mxfp8::dispatch_mxfp8_a8_tma(d.id, a));
-                break;
-            }
-            case QType::FP8_E4M3FN_BLOCK128X128_FP32:
-            case QType::FP8_E4M3FN_BLOCK128X128_BF16: {
-                fp8_block::Fp8BlockLaunchArgs a{};
-                a.x = dummy_bf16; a.codes = dummy_u8; a.scales = dummy_f32; a.out = dummy_out;
-                a.m = m; a.n = n; a.k = k; a.a8_prequantized = true;
-                a.a8_ws = {const_cast<std::uint8_t*>(dummy_u8), const_cast<float*>(dummy_f32)};
-                a.sched = sched;
-                (void)(fp8_block::dispatch_fp8_block_a16(d.id, a) ||
-                       fp8_block::dispatch_fp8_block_tma(d.id, a) ||
-                       fp8_block::dispatch_fp8_block_a8_tma(d.id, a));
-                break;
-            }
-            case QType::Q4_G64_FP16: {
-                q4::Q4LaunchArgs a{
-                    .x = dummy_bf16, .codes = dummy_u8, .scales = dummy_u8, .out = dummy_out,
-                    .rows = m, .k = k, .padded_k = k, .tokens = n, .sched = sched,
-                };
-                (void)(q4::dispatch_q4_small(d.id, a) || q4::dispatch_q4_sliced(d.id, a) ||
-                       q4::dispatch_q4_mma(d.id, a) || q4::dispatch_q4_tma(d.id, a));
-                break;
-            }
-            case QType::Q5_G64_FP16: {
-                q5::Q5LaunchArgs a{
-                    .x = dummy_bf16, .codes = dummy_u8, .high = dummy_u8, .scales = dummy_u8,
-                    .out = dummy_out, .rows = m, .k = k, .padded_k = k, .tokens = n, .sched = sched,
-                };
-                (void)(q5::dispatch_q5_small(d.id, a) || q5::dispatch_q5_sliced(d.id, a) ||
-                       q5::dispatch_q5_mma(d.id, a) || q5::dispatch_q5_tma(d.id, a));
-                break;
-            }
-            case QType::Q6_G64_FP16: {
-                q6::Q6LaunchArgs a{
-                    .x = dummy_bf16, .codes = dummy_u8, .high = dummy_u8, .scales = dummy_u8,
-                    .out = dummy_out, .rows = m, .k = k, .padded_k = k, .tokens = n, .sched = sched,
-                };
-                (void)(q6::dispatch_q6_small(d.id, a) || q6::dispatch_q6_sliced(d.id, a) ||
-                       q6::dispatch_q6_mma(d.id, a) || q6::dispatch_q6_tma(d.id, a));
-                break;
-            }
-            default: break;
-            }
-        } catch (...) {
-            // Keep static fallback if any descriptor constraint rejected dummy shape.
-        }
-        (void)dummy_u16;
+        const int k = std::clamp(std::max(1024, d.align_k), d.min_k, d.max_k);
+        const auto info =
+            probe_shape(qtype, d, sm_count, k,
+                        {true, SplitKMode::None, common::EpilogueMask::Pure, false, false});
         if (info.probed) {
             d.min_blocks_per_sm = info.max_blocks_per_sm;
             d.warps_per_cta     = info.warps_per_cta;

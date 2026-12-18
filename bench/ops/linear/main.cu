@@ -13,9 +13,8 @@
 #include "common/linear/pool_diagnostics.h"
 #include "common/testing/linear/weight_factory.h"
 
-#if defined(NINFER_BENCH_HAS_CUBLASLT) && NINFER_BENCH_HAS_CUBLASLT
-#include <cublasLt.h>
-#endif
+#include "backend.h"
+#include <numeric>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -37,72 +36,13 @@ using namespace ninfer::ops::bench;
 
 namespace {
 
-#if defined(NINFER_BENCH_HAS_CUBLASLT) && NINFER_BENCH_HAS_CUBLASLT
-double measure_cublaslt_bf16(const DeviceContext& dev, const Tensor& x, const Weight& w,
-                             Tensor& out, const MeasureConfig& mcfg,
-                             const L2FlushContext& flush) {
-    cublasLtHandle_t handle = nullptr;
-    cublasLtCreate(&handle);
-
-    cublasLtMatmulDesc_t desc = nullptr;
-    cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F);
-    cublasOperation_t trans_a = CUBLAS_OP_T;
-    cublasOperation_t trans_b = CUBLAS_OP_N;
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a));
-    cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b));
-
-    const int m = w.n, n = x.ne[1], k = w.k;
-    // Column-major: W is [K, M] (transposed -> [M, K]), X is [K, N], Out is [M, N]
-    cublasLtMatrixLayout_t a_desc = nullptr, b_desc = nullptr, c_desc = nullptr;
-    cublasLtMatrixLayoutCreate(&a_desc, CUDA_R_16BF, k, m, k);
-    cublasLtMatrixLayoutCreate(&b_desc, CUDA_R_16BF, k, n, k);
-    cublasLtMatrixLayoutCreate(&c_desc, CUDA_R_16BF, m, n, m);
-
-    cublasLtMatmulPreference_t pref = nullptr;
-    cublasLtMatmulPreferenceCreate(&pref);
-    const std::size_t ws_size = 32ULL << 20;
-    cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_size,
-                                         sizeof(ws_size));
-    DeviceBuffer ws(dev.device_id(), ws_size);
-
-    cublasLtMatmulHeuristicResult_t res{};
-    int returned = 0;
-    const auto st = cublasLtMatmulAlgoGetHeuristic(handle, desc, a_desc, b_desc, c_desc, c_desc,
-                                                   pref, 1, &res, &returned);
-    double med_us = -1.0;
-    if (st == CUBLAS_STATUS_SUCCESS && returned > 0) {
-        const float alpha = 1.0F, beta = 0.0F;
-        const auto stream = ninfer::cuda_stream_of(dev.compute_view());
-        auto stats = measure_op(dev, mcfg, flush, [&]() {
-            cublasLtMatmul(handle, desc, &alpha, w.qdata, a_desc, x.data,
-                           b_desc, &beta, out.data, c_desc, out.data,
-                           c_desc, &res.algo, ws.data(), ws_size, stream);
-        });
-        med_us = stats.median_us;
-    }
-
-    cublasLtMatmulPreferenceDestroy(pref);
-    cublasLtMatrixLayoutDestroy(a_desc);
-    cublasLtMatrixLayoutDestroy(b_desc);
-    cublasLtMatrixLayoutDestroy(c_desc);
-    cublasLtMatmulDescDestroy(desc);
-    cublasLtDestroy(handle);
-    return med_us;
-}
-#else
-double measure_cublaslt_bf16(const DeviceContext&, const Tensor&, const Weight&, Tensor&,
-                             const MeasureConfig&, const L2FlushContext&) {
-    throw std::runtime_error("ninfer_bench_linear was built without cuBLASLt support");
-}
-#endif
-
 QType parse_qtype(const std::string& s) {
     if (s == "bf16" || s == "BF16") return QType::BF16;
     if (s == "q4" || s == "Q4") return QType::Q4_G64_FP16;
     if (s == "q5" || s == "Q5") return QType::Q5_G64_FP16;
     if (s == "q6" || s == "Q6") return QType::Q6_G64_FP16;
     if (s == "q8" || s == "Q8") return QType::Q8_G32_FP16;
-    if (s == "fp8" || s == "FP8") return QType::FP8_E4M3FN_ROW_BF16;
+    if (s == "fp8" || s == "FP8" || s == "fp8_row" || s == "FP8_ROW") return QType::FP8_E4M3FN_ROW_BF16;
     if (s == "nvfp4" || s == "NVFP4") return QType::NVFP4;
     if (s == "nvfp4_mul" || s == "NVFP4_MUL") return QType::NVFP4_MUL;
     if (s == "mxfp8" || s == "MXFP8") return QType::MXFP8;
@@ -174,7 +114,7 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
     std::vector<std::int32_t> tokens = {1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024};
     bool use_graph    = true;
     bool cold_cache   = true;
-    bool body_timing  = false;
+    bool body_timing  = true;
     int graph_batch   = 1;
     bool prequantized = false;
     bool probe_gap    = false;
@@ -202,7 +142,8 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
             if (i + 1 >= argc) { throw std::invalid_argument("missing value for " + arg); }
             return argv[++i];
         };
-        if (arg == "--qtype") qtype = parse_qtype(next());
+        if (arg == "--probe-hw") return probe_hardware(dev);
+        else if (arg == "--qtype") qtype = parse_qtype(next());
         else if (arg == "--policy") policy = parse_policy(next());
         else if (arg == "--n") n = std::stoi(next());
         else if (arg == "--k") k = std::stoi(next());
@@ -232,7 +173,7 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
         else if (arg == "--packet-fanout") packet_fanout = std::stoi(next());
         else if (arg == "-h" || arg == "--help") {
             std::printf(
-                "Usage: ninfer_bench_linear --qtype BF16|Q4|Q5|Q6|Q8|FP8|NVFP4|NVFP4_MUL|MXFP8|FP8_BLOCK_FP32\n"
+                "Usage: ninfer_bench_linear --probe-hw | --qtype BF16|Q4|Q5|Q6|Q8|FP8|NVFP4|NVFP4_MUL|MXFP8|FP8_BLOCK_FP32\n"
                 "  --batch-file PATH runs whitespace-separated argument lists, one per line.\n"
                 "  --policy a16|a8|a4 --n N --k K --tokens T1,T2,...\n"
                 "  [--op linear|pair|split|swiglu|candidates|quant|swiglu_to_packet]\n"
@@ -248,7 +189,7 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
         std::ofstream df(desc_csv_out);
         df << "qtype,kernel_id,name,archetype,act_path,bm,bn,bk,k_warps,occ,warps,"
               "align_m,align_k,min_k,max_k,min_t,max_t,sk_cap,internal_tw,fixed_sk,"
-              "fused_q,single_k,swiglu,swiglu_pkt\n";
+              "fused_q,single_k,swiglu,swiglu_pkt,split_row_granularity,dynamic_smem_bytes,real_occ,scale_layout,epilogue_mask,uses_group_w_ratios\n";
         for (const auto& d : descs) {
             df << d.qtype_name << "," << d.kernel_id << "," << d.name << "," << d.archetype << ","
                << static_cast<int>(d.act_path) << "," << d.bm << "," << d.bn << "," << d.bk << ","
@@ -257,7 +198,9 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
                << d.min_tokens << "," << d.max_tokens << "," << static_cast<int>(d.split_k_cap)
                << "," << (d.internal_tail_split_k ? 1 : 0) << "," << d.fixed_split_k << ","
                << (d.fused_quantize ? 1 : 0) << "," << (d.single_k_step ? 1 : 0) << ","
-               << (d.supports_swiglu ? 1 : 0) << "," << (d.supports_swiglu_pkt ? 1 : 0) << "\n";
+               << (d.supports_swiglu ? 1 : 0) << "," << (d.supports_swiglu_pkt ? 1 : 0) << "," << d.split_row_granularity
+               << "," << d.dynamic_smem_bytes << "," << d.real_occ << "," << int(d.scale_layout)
+               << "," << int(d.epilogue_mask) << "," << d.uses_group_w_ratios << "\n";
         }
         std::printf("Dumped %zu descriptors -> %s\n", descs.size(), desc_csv_out.c_str());
         return 0;
@@ -320,6 +263,9 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
         weight_preparer->prepare_device_weight(parent, bytes, exec);
     };
     prepare_weight(wb);
+    if (qtype == QType::NVFP4_MUL) wb.weight.input_scale = 16.0F;
+    if (run_cublaslt && (op_mode != "linear" || has_bias || has_residual || packet_fanout))
+        throw std::invalid_argument("--cublaslt requires a pure projection");
 
     DeviceBuffer d_x(dev.device_id(), static_cast<std::size_t>(k) * max_t * 2ULL);
     DeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(n) * max_t * 2ULL);
@@ -328,12 +274,21 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
                                             static_cast<std::size_t>(k) * max_t, 101ULL, -0.5F,
                                             0.5F);
     CUDA_CHECK(cudaMemset(d_out.data(), 0, d_out.size()));
-    CUDA_CHECK(cudaMemset(d_bias.data(), 0, d_bias.size()));
+    fill_bf16_uniform_kernel<<<128,256>>>(reinterpret_cast<__nv_bfloat16*>(d_bias.data()),
+                                           n, 257ULL, -0.1F, 0.1F);
+    DeviceBuffer residual;
+    if (has_residual) {
+        residual=DeviceBuffer(dev.device_id(),d_out.size());
+        fill_bf16_uniform_kernel<<<1024,256>>>(reinterpret_cast<__nv_bfloat16*>(residual.data()),
+                                              d_out.size()/2,303ULL,-0.5F,0.5F);
+    }
+    CUDA_CHECK(cudaGetLastError());
 
     const auto requested = plan_l2_flush(context ? context->device_l2_bytes() : 0, flush_mib << 20);
     if (!context || context->bytes() != requested.flush_bytes) {
         context = std::make_unique<L2FlushContext>(dev, flush_mib << 20);
-        context->wake_clocks(dev);
+        (void)loaded_clock_mhz();
+        context->wake_clocks(dev,1300);
     }
     const auto& flush = *context;
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -356,19 +311,20 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
     } else if (kind == ProjectionKind::SwiGlu) {
         ws_cap = linear_swiglu_workspace_capacity_bytes(qtype, wb.weight.layout, n, k, policy,
                                                         min_t, max_t, has_bias);
+    } else if (op_mode == "pair") {
+#ifdef NINFER_BENCH_PAIR
+        if (qtype != QType::BF16 || has_bias || has_residual)
+            throw std::invalid_argument("pair requires BF16 without epilogues");
+        ws_cap=pair_capacity(wb.weight,policy,min_t,max_t);
+#else
+        throw std::invalid_argument("pair is not available on this target");
+#endif
     } else {
-        const auto capacity = op_mode == "pair" ? linear_pair_workspace_capacity_bytes
-                                                 : linear_workspace_capacity_bytes;
-        ws_cap = capacity(qtype, wb.weight.layout, n, k, policy, min_t, max_t, has_bias, has_residual);
+        ws_cap=linear_workspace_capacity_bytes(qtype,wb.weight.layout,n,k,policy,min_t,max_t,
+                                                has_bias,has_residual);
     }
-    if (sweep_pool) {
-        const std::size_t max_sweep_ws =
-            static_cast<std::size_t>(n) * static_cast<std::size_t>(max_t) * 8ULL * sizeof(float) +
-            static_cast<std::size_t>(max_t) * static_cast<std::size_t>(k) * 2ULL + (16ULL << 20);
-        ws_cap = std::max<std::size_t>(ws_cap, std::max<std::size_t>(512ULL << 20, max_sweep_ws));
-    }
-    DeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_cap, 4096));
-    WorkspaceArena ws(d_ws.span());
+    DeviceBuffer d_ws(dev.device_id(),std::max<std::size_t>(ws_cap,256));
+    WorkspaceArena ws(d_ws.span().subspan(0,ws_cap));
 
     std::ofstream csv;
     const HardwareRoofline hw_rf = detect_roofline(dev, &flush);
@@ -383,16 +339,22 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
     };
 
     if (!csv_out.empty()) {
+        csv.exceptions(std::ios::failbit | std::ios::badbit);
         csv.open(csv_out);
         csv << "qtype,N,K,T,median_us,min_us,p95_us,eff_gbs,tflops,cublaslt_us,oracle_us,"
                "oracle_name,heur_name,heur_vs_oracle_pct,mem_floor_us,comp_floor_us,"
-               "roofline_floor_us,roofline_pct,dram_read_pct,tc_peak_pct,regime,mono_ratio\n";
+               "roofline_floor_us,roofline_pct,dram_read_pct,tc_peak_pct,regime,mono_ratio,clock_mhz,workspace_limit\n";
     }
     std::ofstream cand_csv;
     if (!cand_csv_out.empty()) {
+        cand_csv.exceptions(std::ios::failbit | std::ios::badbit);
         cand_csv.open(cand_csv_out);
         cand_csv << "qtype,N,K,T,kernel_id,name,archetype,act_path,bm,bn,bk,occ,warps,sk_mode,sk_splits,raster,est_us,actual_us,selected,min_us,p95_us,full_tiles,tail_tiles,split_ctas,"
-                    "policy,protocol,timing,calls,flush_mib,warmup,repeat,live_read_gbs,op\n";
+                    "policy,protocol,timing,calls,flush_mib,warmup,repeat,live_read_gbs,op,group_size,clock_mhz,workspace_bytes,workspace_limit,"
+                    "has_bias,has_residual,has_bf16_input,split_bm_gcd,packet_scale_layout,prequantized,kind,"
+                    "prototype,scale_layout,split_row_granularity,k_warps,align_m,align_k,min_k,max_k,min_tokens,max_tokens,"
+                    "split_k_cap,epilogue_mask,supports_dynamic_raster,is_short_k_unpipelined,fused_quantize,"
+                    "uses_group_w_ratios,dynamic_smem_bytes,static_smem_bytes,fixed_split_k,internal_partial_bytes,baseline_us\n";
     }
 
     std::printf("# GPU=%s SM=%d.%d SMs=%d ref=%s live_read=%.2f read_GBs=%s tc_TF=%s qtype=%s N=%d K=%d protocol=%s%s%s timing=%s calls=%d flush_MiB=%zu(%.1fx L2) preq=%d\n",
@@ -403,7 +365,7 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
                 protocol_name(mcfg.cache), mcfg.cache == CacheProtocol::WarmUpperBound ? " " : "",
                 warm_marker(mcfg.cache), timing_name(mcfg.timing), mcfg.calls_per_sample,
                 flush.bytes() >> 20, flush.l2_multiplier(), prequantized ? 1 : 0);
-    if (run_cublaslt && qtype == QType::BF16) {
+    if (run_cublaslt) {
         std::printf("%-5s %9s %9s %9s %8s %7s %8s %6s %-4s %6s %7s %9s %7s  %s\n",
                     "T", "med_us", "min_us", "p95_us", "eff_GBs", "TFLOPs", "rf_us", "RF%", "reg",
                     "mono", "H/Or%", "cuB_us", "vs_cuB", "heur_kernel / oracle_kernel");
@@ -432,10 +394,9 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
         }
         const auto pkt_plan = plan_activation_packet(consumers, min_t, max_t, ActivationPacketPlanOptions{.allow_alias_bf16 = true});
         DeviceBuffer d_pkt(dev.device_id(), std::max<std::size_t>(pkt_plan.packet_bytes, 4096));
-        const std::size_t pws_cap = std::max<std::size_t>(
-            std::max(ws_cap, pkt_plan.prepare_scratch_bytes) + 4096ULL, 64ULL << 20);
-        DeviceBuffer d_pws(dev.device_id(), pws_cap);
-        WorkspaceArena pws(d_pws.span());
+        const std::size_t pws_cap=std::max(ws_cap,pkt_plan.prepare_scratch_bytes);
+        DeviceBuffer d_pws(dev.device_id(),std::max<std::size_t>(pws_cap,256));
+        WorkspaceArena pws(d_pws.span().subspan(0,pws_cap));
 
         std::printf("# PACKET_FANOUT=%d qtype=%s N=%d K=%d packet_bytes=%zu\n",
                     packet_fanout, qtype_name(qtype), n, k, pkt_plan.packet_bytes);
@@ -489,30 +450,17 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
         }
     };
 
-    if (op_mode == "pair") {
-        // Two independent projections with distinct input, weight and output storage.
-        if (qtype != QType::BF16 || has_bias || has_residual) {
-            throw std::invalid_argument("pair requires BF16 without epilogues");
+#ifdef NINFER_BENCH_PAIR
+    if (op_mode=="pair") {
+        const auto samples=measure_pair(dev,wb.weight,d_x,d_out,tokens,policy,ws,mcfg,flush);
+        for (std::size_t i=0;i<tokens.size();++i) {
+            audit.record(evaluate_roofline_check(hw_rf,samples[i],projection_work(tokens[i]),mcfg.cache));
+            print_derived(tokens[i],samples[i]);
         }
-        DeviceBuffer x2(dev.device_id(), d_x.size()), y2(dev.device_id(), d_out.size());
-        fill_bf16_uniform_kernel<<<1024, 256>>>(reinterpret_cast<__nv_bfloat16*>(x2.data()),
-                                                x2.size() / 2, 397ULL, -0.5F, 0.5F);
-        auto second = make_test_weight(dev, qtype, n, k, 723ULL, 0.05F, false);
-        prepare_weight(second);
-        CUDA_CHECK(cudaDeviceSynchronize());
-        for (int t : tokens) {
-            Tensor a(d_x.span(), DType::BF16, {k, t}), b(x2.span(), DType::BF16, {k, t});
-            Tensor u(d_out.span(), DType::BF16, {n, t}), v(y2.span(), DType::BF16, {n, t});
-            const auto st = measure_op(dev, mcfg, flush, [&]() {
-                ws.reset();
-                linear_pair(a, b, wb.weight, second.weight, u, v, policy, ws, exec);
-            });
-            audit.record(evaluate_roofline_check(hw_rf, st, projection_work(t), mcfg.cache));
-            print_derived(t, st);
-        }
-        print_audit_footer(flush, mcfg, hw_rf, audit);
+        print_audit_footer(flush,mcfg,hw_rf,audit);
         return 0;
     }
+#endif
 
     if (op_mode != "linear" && kind == ProjectionKind::Linear) {
         std::size_t derived_ws = ws_cap;
@@ -617,7 +565,12 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
         }
         LinearEpilogue ep{};
         if (has_bias) { ep.bias = &bias_t; }
-        if (has_residual) { ep.residual = &out_t; }
+        if (has_residual) ep.residual=&out_t;
+        auto restore = [&] {
+            if (has_residual) CUDA_CHECK(cudaMemcpyAsync(out_t.data,residual.data(),
+                std::size_t(n)*t*2,cudaMemcpyDeviceToDevice,cuda_stream_of(exec)));
+        };
+        restore();
 
         // Optional prequantized ActivationPacket for pure GEMM timing
         DeviceBuffer d_preq_pkt;
@@ -646,7 +599,7 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
             MeasureConfig sub_cfg = mcfg;
             sub_cfg.warmup        = w_iters;
             sub_cfg.repeat        = r_iters;
-            return measure_op(dev, sub_cfg, flush, std::forward<decltype(fn)>(fn));
+            return measure_op(dev, sub_cfg, flush, std::forward<decltype(fn)>(fn),restore);
         };
 
         ws.reset();
@@ -663,9 +616,10 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
             }
         });
 
+        const auto clock_mhz=loaded_clock_mhz();
         double cublas_us = -1.0;
-        if (run_cublaslt && qtype == QType::BF16 && !has_bias && !has_residual) {
-            cublas_us = measure_cublaslt_bf16(dev, x_t, wb.weight, out_t, mcfg, flush);
+        if (run_cublaslt && !has_bias && !has_residual) {
+            cublas_us = measure_external(dev,x_t,wb.weight,out_t,mcfg,flush,prequantized);
         }
 
         auto fmt_cand_name = [](const std::string& base, const common::SplitKPlan& sk) -> std::string {
@@ -682,126 +636,76 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
         std::string oracle_name = "-";
         std::string heur_name   = "-";
         if (sweep_pool || cand_csv.is_open()) {
-            int sm_c = 1;
-            cudaDeviceGetAttribute(&sm_c, cudaDevAttrMultiProcessorCount, dev.device_id());
-            const auto cands = common::tuning::inspect_linear_pool(
-                qtype, wb.weight.layout, n, k, t, policy, has_bias, has_residual, prequantized, kind);
-            if (sweep_pool && !cands.empty()) { oracle_us = 1e30; }
-            std::unique_ptr<DeviceBuffer> extra_ws_buf;
-            for (const auto& c : cands) {
-                if (c.selected_by_heuristic) { heur_name = fmt_cand_name(c.name, c.split_k); }
-
-                struct PlanItem {
-                    common::SplitKPlan sk;
-                    bool is_heur;
-                };
-                std::vector<PlanItem> plans;
-                plans.push_back({c.split_k, c.selected_by_heuristic});
-                if (c.split_k.mode != common::SplitKMode::None) {
-                    plans.push_back({common::SplitKPlan{}, false});
+            int gcd=0;
+            for (auto rows:segments) gcd=std::gcd(gcd,rows);
+            const auto layout=packet_layout(preq_ptr);
+            const bool bf16=!preq_ptr || preq_ptr->bf16_view.data;
+            const auto cands=common::tuning::inspect_linear_pool(qtype,wb.weight.layout,n,k,t,
+                policy,has_bias,has_residual,prequantized,kind,bf16,gcd,layout);
+            if (cands.empty()) throw std::runtime_error("empty candidate pool");
+            if (sweep_pool) oracle_us=1e30;
+            std::size_t legal=0;
+            for (const auto& c:cands) {
+                if (c.workspace_bytes>ws_cap) {
+                    if (c.selected_by_heuristic) throw std::logic_error("selected plan exceeds workspace");
+                    continue;
                 }
-                if (sweep_pool && c.split_k_cap != common::SplitKCapability::None &&
-                    c.bm > 0 && c.bn > 0 && c.bk > 0) {
-                    const int tm = (n + c.bm - 1) / c.bm;
-                    const int tn = (t + c.bn - 1) / c.bn;
-                    const int active_tiles = tm * tn;
-                    const int k_tiles = k / c.bk;
-                    if (active_tiles < sm_c && k_tiles >= 4) {
-                        for (int sp : {2, 4, 8, 16}) {
-                            if (k_tiles < sp * 2) { continue; }
-                            if (active_tiles * sp > sm_c * 4) { continue; }
-                            if (c.split_k.mode == common::SplitKMode::Uniform &&
-                                c.split_k.splits == sp) {
-                                continue;
-                            }
-                            plans.push_back({common::SplitKPlan{.mode = common::SplitKMode::Uniform, .splits = sp}, false});
-                        }
+                ++legal;
+                const auto& sk=c.split_k;
+                const auto label=fmt_cand_name(c.name,sk)+"[r"+std::to_string(int(c.raster.order))+
+                    "g"+std::to_string(c.raster.group_size)+"]";
+                if(c.selected_by_heuristic) heur_name=label;
+                auto d=c.meta;
+                std::string actual_us,min_us,p95_us;
+                if(sweep_pool) {
+                    const auto launch=[&] {
+                        ws.reset();
+                        if(kind==ProjectionKind::Linear)
+                            common::tuning::launch_linear_pool_candidate(c.kernel_id,sk,c.raster,
+                                x_t,wb.weight,out_t,policy,ws,exec,ep,preq_ptr);
+                        else common::tuning::launch_derived_pool_candidate(c,x_t,wb.weight,out_t,
+                                slices,policy,ws,exec,ep.bias,clamp_limit);
+                    };
+                    TimingStats cs;
+                    if (mcfg.timing==TimingMode::Eager) {
+                        cs=run_timed(warmup,repeat,launch);
+                    } else {
+                        auto runner=CapturedGraphRunner::capture(dev,mcfg,launch);
+                        observe_kernel(runner,d,prequantized,layout);
+                        cs=runner.run_samples(flush,restore);
                     }
-                    const int wave_slots = sm_c * std::max(1, c.min_blocks);
-                    const int tail_tiles = active_tiles % wave_slots;
-                    if ((c.split_k_cap == common::SplitKCapability::Both ||
-                         c.split_k_cap == common::SplitKCapability::TailWave) &&
-                        active_tiles > wave_slots && tail_tiles > 0 &&
-                        tail_tiles <= wave_slots / 2 && k_tiles >= 4 &&
-                        c.split_k.mode != common::SplitKMode::TailWave) {
-                        const int avail = std::min(8, k_tiles / 2);
-                        const int s_ctas = std::min(wave_slots, tail_tiles * avail);
-                        if (s_ctas > tail_tiles) {
-                            plans.push_back({common::SplitKPlan{
-                                .mode = common::SplitKMode::TailWave,
-                                .splits = 1,
-                                .full_tiles = active_tiles - tail_tiles,
-                                .tail_tiles = tail_tiles,
-                                .split_ctas = s_ctas}, false});
-                        }
+                    actual_us=std::to_string(cs.median_us);
+                    min_us=std::to_string(cs.min_us);
+                    p95_us=std::to_string(cs.p95_us);
+                    audit.record(evaluate_roofline_check(hw_rf,cs,projection_work(t),mcfg.cache));
+                    if(cs.median_us<oracle_us) {
+                        oracle_us=cs.median_us;
+                        oracle_name=label;
                     }
                 }
-
-                for (const auto& pi : plans) {
-                    std::size_t need_ws = std::max<std::size_t>(ws_cap, c.workspace_bytes);
-                    if (pi.sk.mode == common::SplitKMode::Uniform && pi.sk.splits > 1) {
-                        const std::size_t pb_sz =
-                            static_cast<std::size_t>(pi.sk.splits) * static_cast<std::size_t>(n) *
-                            static_cast<std::size_t>(t) * 4ULL + (16ULL << 20);
-                        need_ws = std::max(need_ws, pb_sz);
-                    } else if (pi.sk.mode == common::SplitKMode::TailWave) {
-                        const std::size_t pb_sz =
-                            static_cast<std::size_t>(sm_c) *
-                            static_cast<std::size_t>(std::max(1, c.bm)) *
-                            static_cast<std::size_t>(std::max(1, c.bn)) * 4ULL + (16ULL << 20);
-                        need_ws = std::max(need_ws, pb_sz);
-                    }
-                    WorkspaceArena* use_ws = &ws;
-                    std::unique_ptr<WorkspaceArena> tmp_arena;
-                    if (need_ws > d_ws.size()) {
-                        if (!extra_ws_buf || extra_ws_buf->size() < need_ws) {
-                            extra_ws_buf = std::make_unique<DeviceBuffer>(dev.device_id(), need_ws);
-                        }
-                        tmp_arena = std::make_unique<WorkspaceArena>(extra_ws_buf->span());
-                        use_ws = tmp_arena.get();
-                    }
-
-                    std::string actual_us, min_us, p95_us;
-                    if (sweep_pool) {
-                        const auto cs = run_timed(warmup, repeat, [&]() {
-                            use_ws->reset();
-                            if (kind == ProjectionKind::Linear) {
-                                common::tuning::launch_linear_pool_candidate(
-                                    c.kernel_id, pi.sk, c.raster, x_t, wb.weight, out_t, policy,
-                                    *use_ws, exec, ep, preq_ptr);
-                            } else {
-                                auto plan = c;
-                                plan.split_k = pi.sk;
-                                common::tuning::launch_derived_pool_candidate(
-                                    plan, x_t, wb.weight, out_t, slices, policy, *use_ws,
-                                    exec, ep.bias, clamp_limit);
-                            }
-                        });
-                        actual_us = std::to_string(cs.median_us);
-                        min_us = std::to_string(cs.min_us);
-                        p95_us = std::to_string(cs.p95_us);
-                        audit.record(evaluate_roofline_check(hw_rf, cs, projection_work(t), mcfg.cache));
-                        if (cs.median_us < oracle_us) {
-                            oracle_us   = cs.median_us;
-                            oracle_name = fmt_cand_name(c.name, pi.sk);
-                        }
-                    }
-                    if (cand_csv.is_open()) {
-                        cand_csv << qtype_name(qtype) << "," << n << "," << k << "," << t << ","
-                                 << c.kernel_id << "," << c.name << "," << c.archetype
-                                 << "," << static_cast<int>(c.act_path) << "," << c.bm << "," << c.bn
-                                 << "," << c.bk << "," << c.min_blocks << "," << c.warps_per_cta << ","
-                                 << static_cast<int>(pi.sk.mode) << "," << pi.sk.splits << ","
-                                 << static_cast<int>(c.raster.order) << "," << c.est_us << ","
-                                 << actual_us << "," << (pi.is_heur ? 1 : 0) << "," << min_us << "," << p95_us
-                                 << "," << pi.sk.full_tiles << "," << pi.sk.tail_tiles << ","
-                                 << pi.sk.split_ctas << "," << static_cast<int>(policy) << ","
-                                 << protocol_name(mcfg.cache) << "," << timing_name(mcfg.timing) << ","
-                                 << mcfg.calls_per_sample << "," << (flush.bytes() >> 20) << ","
-                                 << mcfg.warmup << "," << mcfg.repeat << "," << hw_rf.live_read_gbs << "," << op_mode << "\n";
-                    }
+                if(cand_csv.is_open()) {
+                    cand_csv<<qtype_name(qtype)<<","<<n<<","<<k<<","<<t<<","<<c.kernel_id<<","
+                        <<c.name<<","<<c.archetype<<","<<int(c.act_path)<<","<<c.bm<<","<<c.bn<<","
+                        <<c.bk<<","<<d.real_occ<<","<<d.warps_per_cta<<","<<int(sk.mode)<<","
+                        <<sk.splits<<","<<int(c.raster.order)<<","<<c.est_us<<","<<actual_us<<","
+                        <<c.selected_by_heuristic<<","<<min_us<<","<<p95_us<<","<<sk.full_tiles<<","
+                        <<sk.tail_tiles<<","<<sk.split_ctas<<","<<int(policy)<<","<<protocol_name(mcfg.cache)
+                        <<","<<timing_name(mcfg.timing)<<","<<mcfg.calls_per_sample<<","<<(flush.bytes()>>20)
+                        <<","<<warmup<<","<<repeat<<","<<hw_rf.live_read_gbs<<","<<op_mode<<","
+                        <<c.raster.group_size<<","<<loaded_clock_mhz()<<","<<c.workspace_bytes<<","<<ws_cap<<","
+                        <<has_bias<<","<<has_residual<<","<<bf16<<","<<gcd<<","<<int(layout)<<","
+                        <<prequantized<<","<<int(kind)<<","<<int(d.prototype)<<","<<int(d.scale_layout)<<","
+                        <<d.split_row_granularity<<","<<d.k_warps<<","<<d.align_m<<","<<d.align_k<<","
+                        <<d.min_k<<","<<d.max_k<<","<<d.min_tokens<<","<<d.max_tokens<<","
+                        <<int(d.split_k_cap)<<","<<int(d.epilogue_mask)<<","<<int(d.supports_dynamic_raster)
+                        <<","<<int(d.is_short_k_unpipelined)<<","<<int(d.fused_quantize)<<","
+                        <<int(d.uses_group_w_ratios)<<","<<d.dynamic_smem_bytes<<","<<d.static_smem_bytes
+                        <<","<<d.fixed_split_k<<","<<d.internal_partial_bytes<<",";
+                    if(cublas_us>0) cand_csv<<cublas_us;
+                    cand_csv<<"\n";
                 }
             }
+            if (!legal) throw std::runtime_error("no candidate within production workspace");
         }
 
         const auto work         = projection_work(t);
@@ -835,7 +739,7 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
         rf_pct_sum += rf_pct;
         ++rf_pct_count;
 
-        if (run_cublaslt && qtype == QType::BF16) {
+        if (run_cublaslt) {
             char cub_buf[16] = "-";
             char vs_buf[16]  = "-";
             if (cublas_us > 0.0) {
@@ -860,7 +764,7 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
                 << ratio << "," << roofline_text(mem_fl_us, "%g") << ","
                 << roofline_text(comp_fl_us, "%g") << "," << roofline_text(rf_fl_us, "%g") << ","
                 << roofline_text(rf_pct, "%g") << "," << roofline_text(dram_pct, "%g") << ","
-                << roofline_text(tc_pct, "%g") << "," << regime << "," << mono_ratio
+                << roofline_text(tc_pct, "%g") << "," << regime << "," << mono_ratio << "," << clock_mhz << "," << ws_cap
                 << "\n";
         }
     }
@@ -872,7 +776,7 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
     return 0;
 }
 
-int main(int argc, char** argv) {
+int main(int argc, char** argv) try {
     DeviceContext dev(0);
     std::unique_ptr<L2FlushContext> flush;
     if (argc != 3 || std::string(argv[1]) != "--batch-file") {
@@ -906,4 +810,7 @@ int main(int argc, char** argv) {
     }
     if (!count || batch.bad()) { throw std::invalid_argument("empty or unreadable --batch-file"); }
     return failed ? 1 : 0;
+} catch (const std::exception& e) {
+    std::fprintf(stderr,"linear bench: %s\n",e.what());
+    return 1;
 }

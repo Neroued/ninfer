@@ -8,6 +8,7 @@
 #include "suites/vision_suite.cuh"
 #include "suites/qsa_suite.cuh"
 #include "suites/indexer_suite.cuh"
+#include "suites/kpool_mla_suite.cuh"
 
 #include <cstdio>
 #include <cstring>
@@ -26,9 +27,13 @@ bool starts_with(const char* s, const char* prefix) {
 void print_usage() {
     std::printf(
         "Usage: ninfer_bench_attention [options]\n"
-        "  --suite=all|decode|verify|prefill|ragged|swa|context|lse_merge|vision|qsa|indexer\n"
+        "  --suite=all|decode|verify|prefill|ragged|swa|context|lse_merge|vision|qsa|indexer|kpool_mla\n"
         "  --format=all|bf16|int8|fp8|nvfp4|k8v4\n"
         "  --profile=quick|full\n"
+        "  --kpool-case=op,B,T,L,mode,form[,format] (repeatable, cold graph body only)\n"
+        "    sparse|dsa with bf16|mxfp8 and dense|ragged|skew\n"
+        "    prepare|ordered|split|post with full|query-history|history and update|record\n"
+        "    tail with all|one|mixed|zero and [ragged-]alias|disjoint (L=layers)\n"
         "  --indexer-shape=B,T,L  (repeat to select specific dense points)\n"
         "  --cold-cache=1|0\n"
         "  --body-timing=1|0\n"
@@ -41,6 +46,8 @@ void print_usage() {
 
 int main(int argc, char** argv) {
     BenchConfig cfg{};
+    std::vector<kpool_bench::Case> kpool_shapes;
+    bool explicit_timing = false;
     std::vector<indexer_bench::Case> indexer_shapes;
     for (int i = 1; i < argc; ++i) {
         const char* a = argv[i];
@@ -55,6 +62,13 @@ int main(int argc, char** argv) {
             cfg.format = a + 9;
         } else if (starts_with(a, "--profile=")) {
             cfg.profile = a + 10;
+        } else if (starts_with(a, "--kpool-case=")) {
+            try {
+                kpool_shapes.push_back(kpool_bench::parse(a + 13));
+            } catch (const std::invalid_argument& e) {
+                std::fprintf(stderr, "%s\n", e.what());
+                return 2;
+            }
         } else if (starts_with(a, "--indexer-shape=")) {
             indexer_bench::Case c{};
             char extra;
@@ -67,6 +81,7 @@ int main(int argc, char** argv) {
         } else if (starts_with(a, "--cold-cache=")) {
             cfg.cold_cache = std::atoi(a + 13) != 0;
         } else if (starts_with(a, "--body-timing=")) {
+            explicit_timing = true;
             cfg.body_timing = std::atoi(a + 14) != 0;
         } else if (std::strcmp(a, "--body-timing") == 0) {
             cfg.body_timing = true;
@@ -87,6 +102,10 @@ int main(int argc, char** argv) {
         }
     }
 
+    if (cfg.suite == "kpool_mla") {
+        if (!explicit_timing) { cfg.body_timing = true; }
+        if (!cfg.flush_mib) { cfg.flush_mib = 256; }
+    }
     DeviceContext dev(0);
     ops::bench::L2FlushContext flush(dev, cfg.flush_mib << 20);
     flush.wake_clocks(dev);
@@ -120,6 +139,14 @@ int main(int argc, char** argv) {
     if (want_suite(cfg, "context")) { run_context_suite(dev, hw, cfg, flush, records); }
     if (cfg.suite == "lse_merge")   { run_lse_merge_suite(dev, hw, cfg, flush, records); }
     if (want_suite(cfg, "vision"))  { run_vision_suite(dev, hw, cfg, flush, records); }
+    if (cfg.suite == "kpool_mla") {
+        try {
+            kpool_bench::suite({dev, hw, cfg, flush, records}, kpool_shapes);
+        } catch (const std::invalid_argument& e) {
+            std::fprintf(stderr, "%s\n", e.what());
+            return 2;
+        }
+    }
     if (want_suite(cfg, "indexer")) {
         run_indexer_suite(dev, hw, cfg, flush, records, indexer_shapes);
     }

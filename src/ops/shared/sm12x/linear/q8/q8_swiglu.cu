@@ -239,6 +239,10 @@ bool dispatch_q8_swiglu(std::uint32_t id, const Q8LaunchArgs& a, float clamp_lim
         return go_sk.template operator()<Q8A16SlicedKMmaSchedule<
             24, 8, 1, 1, Q8ScaleAccess::Shared, Cache::ca, Cache::cg, Q8ActivationStage::PaddedZero>>();
     case kQ8Sliced_T32_KW4:
+        if (a.k == 4096) {
+            return go_sk.template operator()<Q8A16SlicedKMmaSchedule<
+                32, 4, 1, 1, Q8ScaleAccess::Shared, Cache::ca, Cache::cg, Q8ActivationStage::PaddedZero, 4096>>();
+        }
         return go_sk.template operator()<Q8A16SlicedKMmaSchedule<
             32, 4, 2, 1, Q8ScaleAccess::Shared, Cache::ca, Cache::cg, Q8ActivationStage::PaddedZero>>();
     case kQ8Sliced_T32_KW8:
@@ -277,6 +281,10 @@ bool dispatch_q8_swiglu(std::uint32_t id, const Q8LaunchArgs& a, float clamp_lim
         return go_mma.template operator()<Q8A16MmaSchedule<128, 80, 64, 64, 16, 2, 2>>();
 
     case kQ8Tma_32x64_K128:
+        if (a.k == 4096) {
+            return go_tma.template operator()<Q8A16TmaMmaSchedule<
+                32, 64, 32, 16, 1, 8, 4096, 128, true, true, true>>();
+        }
         return go_tma.template operator()<Q8A16TmaMmaSchedule<32, 64, 16, 16, 2, 0, 0, 128>>();
     case kQ8Tma_64x32_K64:
         return go_tma.template operator()<Q8A16TmaMmaSchedule<64, 32, 32, 16, 3, 8, 0, 64, true, true, true, true>>();

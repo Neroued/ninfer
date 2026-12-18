@@ -24,6 +24,10 @@
 
 namespace ninfer::ops::sm12x {
 
+namespace mxfp8 {
+bool dispatch_mxfp8_vector_split(std::uint32_t id, const Mxfp8LaunchArgs& a);
+} // namespace mxfp8
+
 namespace detail {
 
 using common::encode_packet_tag;
@@ -84,7 +88,7 @@ void launch_bf16_kernel_by_id(const TargetLinearConfig& cfg, const sm12x::Kernel
         !is_split && !residual) {
         const auto l2 = cfg.hw.l2_bytes;
         const auto row_bytes = static_cast<std::size_t>(k) * sizeof(__nv_bfloat16);
-        if (row_bytes * n > l2 * 4 / 5 &&
+        if (row_bytes * n >= l2 * 2 / 3 &&
             static_cast<std::size_t>(m) * n * sizeof(__nv_bfloat16) > l2 * 4) {
             const int tiles = static_cast<int>((l2 * 2 / 3) / (row_bytes * desc.bn));
             const int slab = std::max(1, tiles) * desc.bn;
@@ -340,6 +344,7 @@ void launch_mxfp8_kernel_by_id(const sm12x::KernelDescriptor& desc, const common
     };
     const bool ok = mxfp8::dispatch_mxfp8_a16(desc.id, args) ||
                     mxfp8::dispatch_mxfp8_a8_mma(desc.id, args) ||
+                    (is_split && mxfp8::dispatch_mxfp8_vector_split(desc.id, args)) ||
                     mxfp8::dispatch_mxfp8_a8_tma(desc.id, args);
     if (!ok) {
         throw std::logic_error("MXFP8 dispatch: unknown kernel id " + std::to_string(desc.id));

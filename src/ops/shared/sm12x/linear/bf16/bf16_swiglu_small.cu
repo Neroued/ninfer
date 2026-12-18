@@ -20,6 +20,22 @@ bool dispatch_bf16_swiglu_small(std::uint32_t id, const Bf16LaunchArgs& a, float
     };
     auto go_sk = [&]<GemmKernelSpec Spec>() {
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
+            // Use four K warps on wider token strips. This doubles the
+            // number of reductions that fit on an SM for the short gate.
+            if constexpr (Spec.tile.m == 16 && Spec.warp.k_warps == 8) {
+                if (a.k == 1024) {
+                    constexpr auto fixed = [] {
+                        auto s = Spec;
+                        if (s.tile.n >= 16) { s.warp.k_warps = 4; }
+                        s.static_k = 1024;
+                        return s;
+                    }();
+                    launch_bf16_sliced_k_mma<fixed, true>(
+                        a.x, a.w, out, SwiGluPairEpilogue<decltype(prod)>{prod}, a.sched, a.m, a.k,
+                        a.n, a.device_id, a.stream);
+                    return;
+                }
+            }
             launch_bf16_sliced_k_mma<Spec, true>(
                 a.x, a.w, out, SwiGluPairEpilogue<decltype(prod)>{prod}, a.sched, a.m, a.k, a.n,
                 a.device_id, a.stream);
@@ -50,6 +66,7 @@ bool dispatch_bf16_swiglu_small(std::uint32_t id, const Bf16LaunchArgs& a, float
 
     case kBf16Sliced_16x8_KW16:  return go_sk.template operator()<kSpecSliced_16x8_KW16>();
     case kBf16Sliced_16x8_KW8:   return go_sk.template operator()<kSpecSliced_16x8_KW8>();
+    case kBf16Sliced_16x16_KW4:  return go_sk.template operator()<kSpecSliced_16x16_KW4>();
     case kBf16Sliced_16x16_KW8:  return go_sk.template operator()<kSpecSliced_16x16_KW8>();
     case kBf16Sliced_16x32_KW8:  return go_sk.template operator()<kSpecSliced_16x32_KW8>();
     case kBf16Sliced_32x8_KW4:   return go_sk.template operator()<kSpecSliced_32x8_KW4>();

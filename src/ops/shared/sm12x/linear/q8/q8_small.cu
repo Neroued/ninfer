@@ -96,7 +96,13 @@ bool dispatch_q8_small(std::uint32_t id, const Q8LaunchArgs& a) {
     case kQ8Gemv_R4_W2: return go_gemv.template operator()<Q8A16GemvSchedule<4, 2, 2, 0, 4>>();
     case kQ8Gemv_R4_W4: return go_gemv.template operator()<Q8A16GemvSchedule<4, 4, 2, 0, 4>>();
     case kQ8Gemv_R8_W1: return go_gemv.template operator()<Q8A16GemvSchedule<8, 1, 2, 0, 8>>();
-    case kQ8Gemv_R2_W8: return go_gemv.template operator()<Q8A16GemvSchedule<2, 8, 2, 0, 4>>();
+    case kQ8Gemv_R2_W8:
+        if (a.k == 16384 && !a.is_split && !a.bias && !a.residual) {
+            launch_gemv<Q8A16GemvSchedule<2, 8, 2, 16384, 4>>(
+                ops, ContiguousBf16Output{a.out, a.rows}, IdentityEpilogue{}, a.stream);
+            return true;
+        }
+        return go_gemv.template operator()<Q8A16GemvSchedule<2, 8, 2, 0, 4>>();
 
     case kQ8Simt_R4_T2_W2:
         return go_simt.template operator()<Q8A16SimtSchedule<4, 2, 2, 16, 2, Cache::cg, 2>>();

@@ -30,6 +30,7 @@ set(NINFER_SM12X_LINEAR_NON_RDC_SOURCES
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/mxfp8/mxfp8_a8_mma.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/mxfp8/mxfp8_a8_tma.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/mxfp8/mxfp8_a8_tma_large.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/mxfp8/mxfp8_a8_split.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/mxfp8/mxfp8_a8_tma_xl.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/fp8_block/fp8_block_a16.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/fp8_block/fp8_block_tma.cu"

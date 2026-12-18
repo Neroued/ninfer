@@ -64,6 +64,7 @@ constexpr std::array kDefaultMxfp8Descriptors = std::to_array<KernelDescriptor>(
     // A8 MMA (MXFP8 Tensor Core)
     mk(kMxfp8A8Mma_32x8_K128,    "mxfp8_a8_mma_32x8_k128",    KernelArchetype::CpAsyncMma, ActivationPath::A8, 32,  8,   128, 1, 2, 12288, 1, 128, 1, kMaxT,    0.88, 0.55, 1.0),
     mk(kMxfp8A8Mma_32x32_K128,   "mxfp8_a8_mma_32x32_k128",   KernelArchetype::CpAsyncMma, ActivationPath::A8, 32,  32,  128, 1, 2, 16384, 1, 128, 1, kMaxT, 0.87, 0.62, 1.1),
+    mk(kMxfp8A8Mma_64x64_K128,   "mxfp8_a8_mma_64x64_k128",   KernelArchetype::CpAsyncMma, ActivationPath::A8, 64,  64,  128, 1, 1, 33792, 1, 256, 1, kMaxT, 0.89, 0.72, 1.1),
     // A8 TMA MMA (MXFP8 Tensor Core + UE8M0 TMA scales)
     mk(kMxfp8A8Tma_16x64_K256,      "mxfp8_a8_tma_16x64_k256",     KernelArchetype::TmaMma, ActivationPath::A8, 16,  64,  256, 1, 1, 49152, 1, 256, 1, kMaxT, 0.91, 0.72, 1.2, SplitKCapability::Both),
     mk(kMxfp8A8Tma_32x32_K256,      "mxfp8_a8_tma_32x32_k256",     KernelArchetype::TmaMma, ActivationPath::A8, 32,  32,  256, 1, 1, 40960, 1, 256, 1, kMaxT, 0.91, 0.72, 1.2, SplitKCapability::Both),

@@ -50,7 +50,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bench", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--graph-batch", type=int, default=8)
+    ap.add_argument("--graph-batch", type=int, default=1)
     ap.add_argument("--qtypes", default="all", help="Comma-separated QType names or 'all'")
     ap.add_argument("--profile", choices=("full", "fast"), default="full")
     args = ap.parse_args()

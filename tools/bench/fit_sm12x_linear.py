@@ -891,9 +891,62 @@ def cold_tree(points, limit=0.035):
     return nodes
 
 
-def spark_schedule_tables(path, prune_set):
+def bound_sliced_passes(nodes, points, widths):
+    """Keep a short sliced reduction from adding another complete weight pass."""
+    # The usual feature splits also partition on N*T and K*T. A smaller N
+    # can therefore reach a leaf with too few token columns. For each column
+    # interval, choose a one-pass alternative by worst relative measured cost
+    # across all calibration geometries. Wider inputs keep their fitted rank.
+    alternatives = []
+    previous = 0
+    for width in sorted(set(widths.values())):
+        samples = [costs for (_, t, _), costs in points.items() if previous < t <= width]
+        previous = width
+        if not samples:
+            continue
+        choices = [p for p, cap in widths.items() if cap >= width and
+                   all(p in sample for sample in samples)]
+        if choices:
+            best = [min(costs.values()) for costs in samples]
+
+            def loss(plan):
+                return max(costs[plan] / optimum for costs, optimum in zip(samples, best)), plan
+
+            alternatives.append((width, min(choices, key=loss)))
+
+    def visit(i, lo, hi):
+        feature, value, left, right = nodes[i]
+        if feature is not None:
+            visit(left, lo, min(hi, value) if feature == 0 else hi)
+            visit(right, max(lo, value + 1) if feature == 0 else lo, hi)
+            return
+        capacity = widths.get((value, left, right))
+        if capacity is None or hi <= capacity:
+            return
+        wider = [(cap, plan) for cap, plan in alternatives if cap > capacity and cap >= lo]
+        if not wider:
+            return
+        leaf = nodes[i]
+        if lo <= capacity:
+            nodes[i] = (0, capacity, len(nodes), len(nodes) + 1)
+            i = len(nodes) + 1
+            nodes.extend([leaf, leaf])
+        for cap, plan in wider:
+            if cap >= hi:
+                nodes[i] = (None, *plan)
+                break
+            nodes[i] = (0, cap, len(nodes), len(nodes) + 1)
+            i = len(nodes) + 1
+            nodes.extend([(None, *plan), leaf])
+
+    visit(0, 1, max(t for _, t, _ in points))
+
+
+def spark_schedule_tables(path, prune_set, refine_path=None):
     families = defaultdict(lambda: defaultdict(dict))
-    with path.open() as source:
+    sliced_widths = defaultdict(dict)
+
+    def add(source, refine):
         for r in csv.DictReader(source):
             protocol = tuple(r.get(k) for k in ('protocol', 'timing', 'calls'))
             if protocol != ('ColdPerCall', 'GraphBody', '1') or int(r['flush_mib']) < 256:
@@ -914,10 +967,23 @@ def spark_schedule_tables(path, prune_set):
             # and a very wide prefill case. Avoid transferring the latter's
             # epilogue plan to intervening, unmeasured geometries.
             band = (shape[0].bit_length(), shape[2].bit_length()) if op != 'linear' else ()
-            row = families[r['qtype'], int(r['policy']), op, band][shape]
+            if refine:
+                if op != 'linear':
+                    raise ValueError('local schedule refinement requires plain projection sweeps')
+                band = (shape[0], shape[2])
+            family = r['qtype'], int(r['policy']), op, band
+            if r['qtype'] == 'Q8' and op == 'linear' and r['archetype'] == 'sliced_k':
+                sliced_widths[family][plan] = int(r['bn'])
+            row = families[family][shape]
             if plan in row:
                 raise ValueError(f'duplicate schedule {shape} {plan}')
             row[plan] = value
+
+    with path.open() as source:
+        add(source, False)
+    if refine_path:
+        with refine_path.open() as source:
+            add(source, True)
     qtypes = dict(BF16='BF16', Q4='Q4_G64_FP16', Q5='Q5_G64_FP16', Q6='Q6_G64_FP16',
                   Q8='Q8_G32_FP16', FP8='FP8_E4M3FN_ROW_BF16', MXFP8='MXFP8',
                   FP8_BLOCK_FP32='FP8_E4M3FN_BLOCK128X128_FP32',
@@ -926,11 +992,17 @@ def spark_schedule_tables(path, prune_set):
     lines = ['// Per-format cold schedules. Each branch tests one of the physical dimensions',
              '// in cold_features. A leaf contains a descriptor ID, split mode and partition count.']
     tables = []
-    for (qtype, policy, op, band), points in sorted(families.items()):
+    # Try the measured refinement intervals first. The original tree still
+    # covers other shapes and token ranges without moving their split points.
+    ordered = sorted(families.items(), key=lambda item: (*item[0][:3], not item[0][3], item[0][3]))
+    for (qtype, policy, op, band), points in ordered:
         # Direct epilogue measurements cover a smaller range. Keep those
         # local transitions instead of merging them with adjacent tiles.
-        nodes = cold_tree(points, 0.035 if op == 'linear' else 0.01)
+        nodes = cold_tree(points, 0.01 if band else 0.035)
         kind = {'linear': 'Linear', 'split': 'Split', 'swiglu': 'SwiGlu'}[op]
+        widths = sliced_widths.get((qtype, policy, op, band))
+        if widths:
+            bound_sliced_passes(nodes, points, widths)
         tag = f'k{qtype}_{policy}'
         if band:
             tag += f'_{kind}_{band[0]}_{band[1]}'
@@ -1059,6 +1131,8 @@ def main():
     ap.add_argument("--repo", default=".")
     ap.add_argument("--target", choices=("rtx5090", "spark"), required=True)
     ap.add_argument("--cal-csv", required=True)
+    ap.add_argument("--refine-csv", type=Path,
+                    help="Spark cold sweeps for locally remeasured plain projection intervals")
     ap.add_argument("--other-csv", default="")
     ap.add_argument("--descriptors-csv", default="")
     ap.add_argument("--emit-prune-ids", default="")
@@ -1090,6 +1164,12 @@ def main():
         print(f"Loaded {len(desc_flags)} C++ descriptor flags; target={args.target}", flush=True)
 
     rows_by_prob, metas = load_csv(Path(args.cal_csv), desc_flags)
+    if args.refine_csv:
+        if args.target != 'spark':
+            ap.error('--refine-csv is only available for Spark')
+        updated, local_metas = load_csv(args.refine_csv, desc_flags)
+        rows_by_prob.update(updated)
+        metas.update(local_metas)
     print(f"Loaded {len(rows_by_prob)} calibration (qtype,N,K,T) points across {len(metas)} kernels", flush=True)
 
     prune_set = set()
@@ -1139,7 +1219,7 @@ def main():
     if args.target == "spark":
         # Refit the prior from scratch and partition the *measured* schedule
         # rankings, keeping A16 and A8 permission sets independent.
-        tables = spark_schedule_tables(Path(args.cal_csv), prune_set)
+        tables = spark_schedule_tables(Path(args.cal_csv), prune_set, args.refine_csv)
         if args.write_pools:
             emit_pools_h(Path(args.write_pools), None, s1_params, metas, cold_tables=tables)
         return

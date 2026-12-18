@@ -12,6 +12,13 @@ namespace ninfer::ops::target_linear {
 
 // Per-format cold schedules. Each branch tests one of the physical dimensions
 // in cold_features. A leaf contains a descriptor ID, split mode and partition count.
+inline constexpr ColdNode kBF16_0_Linear_1024_4096[] = {
+    branch(0, 56, 1, 2),
+    leaf(1023, 0, 1),
+    branch(0, 96, 3, 4),
+    leaf(1027, 0, 1),
+    leaf(1029, 0, 1),
+};
 inline constexpr ColdNode kBF16_0_Linear_3072_4096[] = {
     branch(0, 160, 1, 2),
     leaf(1029, 0, 1),
@@ -2167,6 +2174,7 @@ inline constexpr ColdNode kQ8_0_SwiGlu_13_13[] = {
     leaf(3066, 0, 1),
 };
 inline constexpr ColdTable kColdTables[] = {
+    {QType::BF16, ActivationPolicy::A16Only, 1024, 1024, 49, 128, 4096, 4096, kBF16_0_Linear_1024_4096, common::ProjectionKind::Linear},
     {QType::BF16, ActivationPolicy::A16Only, 3072, 3072, 96, 192, 4096, 4096, kBF16_0_Linear_3072_4096, common::ProjectionKind::Linear},
     {QType::BF16, ActivationPolicy::A16Only, 4096, 4096, 384, 768, 2048, 2048, kBF16_0_Linear_4096_2048, common::ProjectionKind::Linear},
     {QType::BF16, ActivationPolicy::A16Only, 128, 154880, 1, 4096, 128, 20480, kBF16_0, common::ProjectionKind::Linear},
@@ -2395,11 +2403,11 @@ inline constexpr std::array kCalibrations = std::to_array<KernelCalibration>({
     {6022U, 0.8660, 0.5950, 4.700, 2, 0.150, 3.3200}, // FP8_BLOCK_BF16 fp8_block_mma_16x32_k128
     {6023U, 0.9950, 0.2197, 9.178, 2, 0.950, 0.0000}, // FP8_BLOCK_BF16 fp8_block_mma_32x16_k128
     {6024U, 0.9950, 0.2950, 7.850, 1, 0.550, 2.0800}, // FP8_BLOCK_BF16 fp8_block_mma_32x32_k128
-    {6025U, 0.9950, 0.9800, 0.000, 1, 0.550, 0.0000}, // FP8_BLOCK_BF16 fp8_block_mma_48x32_k128
+    {6025U, 0.9500, 0.3600, 7.850, 1, 0.550, 0.0000}, // FP8_BLOCK_BF16 fp8_block_mma_48x32_k128
     {6026U, 0.9950, 0.4592, 4.399, 1, 0.550, 0.0000}, // FP8_BLOCK_BF16 fp8_block_mma_48x64_k128
     {6027U, 0.9950, 0.4050, 8.461, 1, 0.550, 0.0000}, // FP8_BLOCK_BF16 fp8_block_mma_64x32_k128
     {6028U, 0.9950, 0.5550, 9.210, 2, 0.950, 0.0000}, // FP8_BLOCK_BF16 fp8_block_mma_64x64_k128
-    {6029U, 0.9950, 0.9800, 0.000, 1, 0.550, 0.0000}, // FP8_BLOCK_FP32 fp8_block_mma_96x64_k128
+    {6029U, 0.9500, 0.5500, 8.200, 1, 0.550, 0.0000}, // FP8_BLOCK_FP32 fp8_block_mma_96x64_k128
     {6030U, 0.9200, 0.5716, 6.910, 1, 0.550, 0.0000}, // FP8_BLOCK_BF16 fp8_block_mma_128x64_k128
     {6041U, 0.9950, 0.6000, 7.852, 2, 0.950, 0.0000}, // FP8_BLOCK_BF16 fp8_block_tma_64x64_k128_rg8
     {6042U, 0.9950, 0.6550, 7.289, 1, 0.550, 0.0000}, // FP8_BLOCK_BF16 fp8_block_tma_128x64_k128_rg8

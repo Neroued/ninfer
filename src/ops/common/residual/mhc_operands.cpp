@@ -57,11 +57,14 @@ Plan select(Form form, MhcGeometry g, int columns) {
     }
     case Form::Post:
         if (columns <= 32) return post(128, 8, 32);
-        if (columns <= 64) return post(128, 4, 64);
+        // Two elements per lane spread the cold reads over twice as many
+        // CTAs without a shared coefficient staging barrier.
+        if (columns <= 64) return post(128, 2, 64);
         if (columns <= 128) return post(128, 8, 128);
         if (columns <= 256) return post(256, 4, 256);
         if (kHidden == 4096 && columns <= 384) return post(128, 8, 384, Method::StreamingPost);
         if (kHidden == 4096 && columns <= 512) return post(256, 4, 512, Method::StreamingPost);
+        if (kHidden == 4096 && columns <= 1024) return post(256, 4, 1024);
         return post(512, 1, Unlimited);
     case Form::PostMeanNorm:
         if (columns <= 4) return {Method::SplitMean, 128, kHidden / 128, 128, 4, 4};

@@ -9,15 +9,16 @@ __global__ void post_mean_norm_vector_kernel(Operands o) {
     constexpr int Groups = D / (Threads * Values);
     const auto m         = std::int64_t(blockIdx.x);
     const int tid        = threadIdx.x;
-    __shared__ float coeff[20], sums[Threads / 32], inverse;
-    if (tid < 4) coeff[tid] = o.post[m * 4 + tid];
-    if (tid < 16) coeff[4 + tid] = o.mix[m * 16 + tid];
-    __syncthreads();
+    __shared__ float sums[Threads / 32], inverse;
+    // The coefficients are uniform across a warp. Issue them alongside X
+    // and the block output, then reuse them across feature groups.
+    const auto post = common::F32Vector<4>::load(o.post + m * 4);
+    const auto mix  = common::F32Vector<16>::load(o.mix + m * 16);
     float values[Groups][Values], square = 0;
 #pragma unroll
     for (int group = 0; group < Groups; ++group) {
         common::Bf16Vector<Values> residual[4];
-        mixed_vectors<D>(o, m, (group * Threads + tid) * Values, coeff, coeff + 4, residual);
+        mixed_vectors<D>(o, m, (group * Threads + tid) * Values, post.word, mix.word, residual);
 #pragma unroll
         for (int v = 0; v < Values; ++v) {
             float mean = 0;

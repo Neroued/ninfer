@@ -268,7 +268,7 @@ __launch_bounds__(WarpsPerCta * 32, 2) __global__
     // Each K+V buffer takes 16 KiB. The prologue reuses the first buffer to stage Q.
     // Keep each 128-byte sector aligned independently of split metadata
     // placement by the compiler.
-    constexpr int alignment = Vis == ContextSwaVis::CyclicSymmetric ? 128 : 16;
+    constexpr int alignment = IsPaged ? 16 : 128;
     __shared__ __align__(alignment) __nv_bfloat16 smem_kv[(DoubleBuffer ? 4 : 2) * KeyBlock * D];
     __nv_bfloat16* k_s = smem_kv;
     std::uint16_t* v_s = reinterpret_cast<std::uint16_t*>(smem_kv + KeyBlock * D);
@@ -605,8 +605,10 @@ __launch_bounds__(WarpsPerCta * 32, 2) __global__
 
         // Issue the next ring read before mask evaluation and softmax.
         // V has its own stage so it remains live through the value product.
-        constexpr bool early_key = Vis == ContextSwaVis::CyclicSymmetric && GroupSize == 4 &&
-                                   WarpsPerCta == 4 && !DoubleBuffer;
+        constexpr bool early_key = !DoubleBuffer &&
+            ((Vis == ContextSwaVis::CyclicSymmetric && GroupSize == 4 && WarpsPerCta == 4) ||
+             (Vis == ContextSwaVis::CyclicCausal && GroupSize == 8 && WarpsPerCta == 4) ||
+             (Vis == ContextSwaVis::CyclicBlockWide && GroupSize == 3 && WarpsPerCta == 3));
         if constexpr (early_key) {
             common::cp_wait<0>();
             __syncthreads();

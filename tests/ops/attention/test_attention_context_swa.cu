@@ -259,6 +259,10 @@ TEST_CASE("cyclic_sliding_window_attention matches FP64 across Symmetric, Causal
                         {50, 2050, 5000}, {8, 6, 0}, true, 203);
     run_cyclic_swa_case(dev, {128, 24, 8}, 1024, 1024, CyclicWindowMode::BlockWide, true, 8,
                         {0, 512, 1024, 3000}, {3, 8, 8, 0}, true, 204);
+    run_cyclic_swa_case(dev, {128, 16, 2}, 128, 128, CyclicWindowMode::Causal, true, 16,
+                        {128, 257, 0}, {16, 7, 0}, true, 207);
+    run_cyclic_swa_case(dev, {128, 24, 8}, 128, 128, CyclicWindowMode::BlockWide, true, 16,
+                        {131, 0, 64}, {16, 0, 13}, true, 208);
     // Partial group and a complete inactive tile after a full ring page.
     run_cyclic_swa_case(dev, {256, 16, 2}, 129, 129, CyclicWindowMode::Symmetric, false, 19,
                         {128, 129}, {3, 0}, true, 206);

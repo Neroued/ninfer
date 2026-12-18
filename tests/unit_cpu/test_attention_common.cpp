@@ -2,6 +2,8 @@
 #include "ninfer/ops/attention/geometry.h"
 #include "ninfer/ops/attention/indexer.h"
 #include "ninfer/ops/attention/kpool_mla.h"
+#include "common/attention/kpool_mla_operands.h"
+#include "common/testing/attention/kpool_mla_reference.h"
 #include "ninfer/ops/attention/sliding_window.h"
 #include "common/attention/operands.h"
 #include "common/attention/partition.h"
@@ -386,4 +388,135 @@ TEST_CASE("attention_common: weighted index selection freezes the exclusive toke
     REQUIRE(ids.size() == 2);
     CHECK(ids[0] == 1);
     CHECK(ids[1] == 2);
+}
+
+TEST_CASE("KPool MLA workspace range, paged operands and geometry") {
+    KpoolMlaGeometry g{};
+    KpoolMlaKvFormat fmt{};
+    auto bytes = [&](int n) {
+        return kpool::capacity(g, fmt, QType::BF16, QType::MXFP8, 1, 1, n, 48);
+    };
+    for (auto q : {context::KvQuantFormat::None, context::KvQuantFormat::Fp8Group128Ue8m0}) {
+        fmt.latent_quant = q;
+        for (int pool : {1, 4}) {
+            g.block_tokens = pool;
+            CHECK(bytes(1) > 0);
+            CHECK(bytes(1024) == bytes(1 << 20));
+            CHECK(bytes(1024) >= bytes(21));
+            fmt.page_tokens = 128;
+            CHECK(bytes(1024) == bytes(262144));
+        }
+    }
+    CHECK_THROWS_AS(bytes(0), std::invalid_argument);
+    g.block_tokens = 2;
+    CHECK_THROWS_AS(bytes(1), std::invalid_argument);
+    g.block_tokens = 4;
+    CHECK_THROWS_AS(kpool::capacity(g, fmt, QType::MXFP8, QType::Q4_G64_FP16, 1, 1, 2, 48),
+                    std::invalid_argument);
+    alignas(256) std::array<std::byte, 65536> storage{};
+    PagedKvTrackView t{};
+    t.arena_base               = {storage.data(), storage.size(), MemoryKind::Device, 0};
+    t.page_table               = Tensor(t.arena_base, DType::I32, {1, 1});
+    t.num_planes               = 1;
+    t.max_pages_per_seq        = 1;
+    t.planes[0].leading_extent = 512;
+    CHECK_NOTHROW(kpool::track(t, 0, 512));
+    CHECK_THROWS_AS(kpool::track(t, 1, 512), std::invalid_argument);
+    t.planes[0].dtype = DType::FP8_E4M3FN;
+    t.planes[0].quant = context::KvQuantFormat::Fp8Group128Ue8m0;
+    CHECK_THROWS_AS(kpool::track(t, 0, 512), std::invalid_argument);
+    t.num_planes = 2;
+    t.planes[1]  = {32768, 0, DType::U8, t.planes[0].quant, 4};
+    CHECK_NOTHROW(kpool::track(t, 0, 512));
+    CHECK_THROWS_AS(
+        kpool::batch(t.page_table, Tensor(t.arena_base, DType::I32, {2}), t.page_table, nullptr),
+        std::invalid_argument);
+}
+
+TEST_CASE("KPool references normalize, pool and restore accepted BF16 words") {
+    using W     = std::uint16_t;
+    auto tensor = [](void* p, DType dt, std::initializer_list<int> dims) {
+        return Tensor(p, MemoryKind::Cpu, -1, dt, dims);
+    };
+    std::vector<W> ones(2048, float_to_bf16_bits_rn(1)), zeros(512), records(1024),
+        tail(768, 0xffff);
+    std::vector<W> latent(64 * 512), index(16 * 128);
+    int off = 0, valid = 4;
+    std::int64_t state_offset = 0;
+    int positions[]           = {0, 1, 2, 3};
+    auto track                = [&](W* data, int n) {
+        PagedKvTrackView t{};
+        t.arena_base        = {reinterpret_cast<std::byte*>(data), std::size_t(n) * 2};
+        t.max_pages_per_seq = 1;
+        t.page_table        = tensor(&off, DType::I32, {1});
+        return t;
+    };
+    KpoolMlaPrepareInput i{tensor(ones.data(), DType::BF16, {512, 4}),
+                           tensor(ones.data(), DType::BF16, {128, 4}),
+                           tensor(zeros.data(), DType::BF16, {128, 4})};
+    KpoolMlaPrepareParams p{tensor(ones.data(), DType::BF16, {512}),
+                            {},
+                            tensor(ones.data(), DType::BF16, {128}),
+                            tensor(ones.data(), DType::BF16, {128}),
+                            i.pool_gate_raw};
+    KpoolRawRecordWriteView r{tensor(records.data(), DType::BF16, {128, 4}),
+                              tensor(records.data() + 512, DType::BF16, {128, 4}),
+                              tensor(&off, DType::I32, {1})};
+    KpoolMlaPrepareOutput out{};
+    reference_kpool_prepare_f64({positions, {&off, 1}, {}, {}}, i, p, {}, {},
+                                track(latent.data(), latent.size()),
+                                track(index.data(), index.size()), 0, r, out);
+    CHECK(latent[2047] == ones[0]);
+    CHECK(index[127] == ones[0]);
+    CHECK(records[511] == ones[0]);
+    CHECK(records[512] == 0);
+    const auto offsets = tensor(&state_offset, DType::I64, {1});
+    KpoolTailStateView state{
+        {{reinterpret_cast<std::byte*>(tail.data()), 1536}, offsets, offsets, 1536, 1},
+        {0, 0, 768, DType::BF16},
+        {768, 0, 768, DType::BF16}};
+    records[0] = 0xff81;
+    for (const int n : {0, 2, 4}) {
+        reference_kpool_extract(
+            state, {r.raw_keys, r.raw_gates, r.offsets, tensor(&valid, DType::I32, {1})}, {&n, 1},
+            state);
+        CHECK(tail.front() == (n == 0 ? 0xffff : n == 2 ? 0xff81 : 0));
+        CHECK(tail.back() == (n == 0 ? 0xffff : 0));
+    }
+}
+
+TEST_CASE("KPool sparse reference uses frozen endpoint, empty set and distinct DSA IDs") {
+    auto t            = [](void* p, DType dt) { return Tensor(p, MemoryKind::Cpu, -1, dt, {1}); };
+    std::uint16_t one = float_to_bf16_bits_rn(1), zero = 0;
+    int row = 0, last = 7, end = 6, count = 1, id = 0;
+    std::vector<std::uint16_t> latent(64);
+    for (int j = 0; j < 8; ++j) latent[j] = float_to_bf16_bits_rn(float(j + 1));
+    PagedKvTrackView track{};
+    track.page_table        = t(&row, DType::I32);
+    track.arena_base        = {reinterpret_cast<std::byte*>(latent.data()), 128};
+    track.max_pages_per_seq = 1;
+    KpoolMlaGeometry g{};
+    g.query_heads = g.latent_dim = g.query_dim = g.value_dim = 1;
+    Weight w{};
+    w.qdata = &one;
+    w.qtype = QType::BF16;
+    w.n = w.k = 1;
+    w.layout  = QuantLayout::Contiguous;
+    SparseBlockSelection s{t(&id, DType::I32), t(&count, DType::I32), t(&end, DType::I32)};
+    double y, lse;
+    auto run = [&]() {
+        reference_kpool_sparse_f64({{&last, 1}, {&row, 1}, {}, {}}, t(&zero, DType::BF16), {w, w},
+                                   track, 0, s, {}, g, 0, {&y, 1}, {&lse, 1});
+    };
+    run();
+    CHECK(y == doctest::Approx(3.5));
+    CHECK(lse == doctest::Approx(std::log(6.)));
+    g.block_tokens = 1;
+    id             = 4;
+    run();
+    CHECK(y == 5.);
+    count = 0;
+    run();
+    CHECK(y == 0.);
+    CHECK(lse < 0);
 }

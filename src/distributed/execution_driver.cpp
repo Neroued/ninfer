@@ -1209,6 +1209,7 @@ struct DistributedExecutionDriver::Impl {
             local_bootstrap.close();
             owned_local_instance.reset();
             launcher.teardown_all(2000);
+            media_hub.reset();
             if (coordinator) { coordinator->stop(); }
             throw;
         }
@@ -1224,6 +1225,7 @@ struct DistributedExecutionDriver::Impl {
         owned_local_instance.reset();
         local_bootstrap.close();
         launcher.teardown_all(2500);
+        media_hub.reset();
         owned_hbus.reset();
         owned_remote_tx.reset();
         owned_mux_client.reset();
@@ -1270,6 +1272,15 @@ struct DistributedExecutionDriver::Impl {
                 record_fatal("DistributedExecutionDriver: worker rank " + std::to_string(r) +
                              " disconnected");
                 return;
+            }
+        }
+        if (media_hub) {
+            for (std::uint32_t dp = 1U; dp < topo.config.dp_size; ++dp) {
+                if (!media_hub->peer_alive(dp)) {
+                    record_fatal("DistributedExecutionDriver: DP " + std::to_string(dp) +
+                                 " vision media channel disconnected");
+                    return;
+                }
             }
         }
     }

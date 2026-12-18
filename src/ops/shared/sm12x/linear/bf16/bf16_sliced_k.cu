@@ -20,6 +20,7 @@ bool dispatch_bf16_sliced_k(std::uint32_t id, const Bf16LaunchArgs& a) {
     case kBf16Sliced_16x8_KW16: return go.template operator()<kSpecSliced_16x8_KW16>();
     case kBf16Sliced_16x8_KW8: return go.template operator()<kSpecSliced_16x8_KW8>();
     case kBf16Sliced_16x16_KW4: return go.template operator()<kSpecSliced_16x16_KW4>();
+    case kBf16Sliced_16x16_KW4_K64: return go.template operator()<kSpecSliced_16x16_KW4_K64>();
     case kBf16Sliced_16x16_KW8: return go.template operator()<kSpecSliced_16x16_KW8>();
     case kBf16Sliced_16x32_KW8: return go.template operator()<kSpecSliced_16x32_KW8>();
     case kBf16Sliced_32x8_KW4: return go.template operator()<kSpecSliced_32x8_KW4>();

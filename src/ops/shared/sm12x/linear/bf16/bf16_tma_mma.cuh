@@ -11,7 +11,7 @@
 #include "common/numeric/math.h"
 #include "shared/sm12x/linear/core/spec.cuh"
 #include "shared/sm12x/linear/core/tile_scheduler.cuh"
-#include "shared/sm12x/linear/epilogue/epilogue.cuh"
+#include "shared/sm12x/linear/bf16/bf16_dispatch_helper.cuh"
 
 #include <cuda.h>
 #include <cuda_bf16.h>
@@ -47,10 +47,12 @@ inline CUtensorMap make_bf16_tma_map(const __nv_bfloat16* ptr, int rows, int k, 
         box[1]     = static_cast<std::uint32_t>(block_rows);
     }
     const std::uint32_t steps[3]{1, 1, 1};
+    const auto l2_promo = (BlockK >= 128) ? CU_TENSOR_MAP_L2_PROMOTION_L2_128B
+                                          : CU_TENSOR_MAP_L2_PROMOTION_NONE;
     const auto status = cuTensorMapEncodeTiled(
         &result, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, PredicatedK ? 2 : 3,
         const_cast<__nv_bfloat16*>(ptr), dims, strides, box, steps,
-        CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_NONE,
+        CU_TENSOR_MAP_INTERLEAVE_NONE, CU_TENSOR_MAP_SWIZZLE_128B, l2_promo,
         CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE);
     if (status != CUDA_SUCCESS) {
         const char* name = nullptr;
@@ -232,7 +234,8 @@ bf16_tma_compute_stage(const __nv_bfloat16* as, const __nv_bfloat16* bs,
                 }
             }
         }
-    } else if constexpr (kMmaM * kMmaN >= 16 && WideUnroll != 4) {
+    } else if constexpr (kMmaM * kMmaN >= 16 && (Spec.pipe.min_blocks >= 2 || WideUnroll == 1) &&
+                         WideUnroll != 4) {
         unsigned a_frag[kMmaM][4];
         unsigned b_frag[kMmaN][2];
         // Limit live fragments on schedules without register redistribution.
@@ -271,14 +274,16 @@ bf16_tma_compute_stage(const __nv_bfloat16* as, const __nv_bfloat16* bs,
     }
 }
 
-// Eight consumer warps holding 128 FP32 accumulators can also keep both
+// Eight consumer warps holding 104-128 FP32 accumulators can also keep both
 // operand buffers live if a full producer warpgroup donates its registers.
 // The CTA then needs 128 * 40 + 256 * 232 = 64512 registers.
+// Works across ALL 4 epilogues (Identity/Bias/Residual/BiasResidual) and CTA-bound SingleSegSplit!
 template <GemmKernelSpec Spec, class Output, class Epilogue, bool Paired>
 inline constexpr bool kRedistributeBf16Registers =
-    !Paired && std::is_same_v<Output, ContiguousBf16Output> &&
-    std::is_same_v<Epilogue, IdentityEpilogue> && Spec.consumer_warps() == 8 &&
-    Spec.mma_m() * Spec.mma_n() == 32 && Spec.tile.k == 64 && Spec.pipe.stages == 2 &&
+    !Paired &&
+    (std::is_same_v<Output, ContiguousBf16Output> || kIsBf16SingleSegOutput<Output>) &&
+    Spec.consumer_warps() == 8 && Spec.mma_m() * Spec.mma_n() >= 24 &&
+    Spec.mma_m() * Spec.mma_n() <= 32 && Spec.tile.k == 64 && Spec.pipe.stages == 2 &&
     Spec.tma_pipe == TmaPipeMode::WarpSpecialized &&
     Spec.archetype == sm12x::KernelArchetype::TmaMma &&
     Spec.split_k == common::SplitKCapability::None;
@@ -294,9 +299,9 @@ template <GemmKernelSpec Spec, bool FullTokens, bool PredicatedRows, bool Predic
           bool ShiftTail, bool IsSplitK, class Output, class Epilogue, bool Paired = false>
 __global__ __launch_bounds__((kBf16TmaThreads<Spec, Output, Epilogue, Paired>),
                              Spec.pipe.min_blocks) void bf16_tma_warpspec_kernel(
-    const __grid_constant__ Bf16TmaDescriptors desc, Output output, Epilogue epilogue,
-    float* __restrict__ split_partials, RuntimeTileSchedule sched, std::int32_t rows,
-    std::int32_t tokens) {
+    const __grid_constant__ Bf16TmaDescriptors desc, const __grid_constant__ Output output,
+    Epilogue epilogue, float* __restrict__ split_partials, RuntimeTileSchedule sched,
+    std::int32_t rows, std::int32_t tokens) {
     constexpr int BM              = Spec.tile.m;
     constexpr int BN              = Spec.tile.n;
     constexpr int BK              = Spec.tile.k;
@@ -306,7 +311,7 @@ __global__ __launch_bounds__((kBf16TmaThreads<Spec, Output, Epilogue, Paired>),
     constexpr int kConsumerWarps  = Spec.consumer_warps();
     constexpr bool kIsPersistent  = (Spec.archetype == sm12x::KernelArchetype::PersistentTmaMma);
     constexpr bool kUseDirectWarpStore =
-        !Paired && std::is_same_v<Output, ContiguousBf16Output> && (!PredicatedRows || kRedistribute);
+        !Paired && (std::is_same_v<Output, ContiguousBf16Output> || kIsBf16SingleSegOutput<Output>);
     static_assert(kProdThreads == 32 || kRedistribute);
     static_assert(bf16_tma_total_smem_bytes_ex<Spec, kUseDirectWarpStore, Output, Epilogue, Paired>() <=
                   99 * 1024);
@@ -393,7 +398,7 @@ __global__ __launch_bounds__((kBf16TmaThreads<Spec, Output, Epilogue, Paired>),
             asm volatile("setmaxnreg.inc.sync.aligned.u32 232;" ::: "memory");
         }
         float acc[Spec.mma_m()][Spec.mma_n()][4] = {};
-        if constexpr ((Spec.mma_m() * Spec.mma_n() >= 32) && (S == 2)) {
+        if constexpr ((Spec.mma_m() * Spec.mma_n() >= 24) && (S == 2)) {
 #pragma unroll 1
             for (int i = 0; i < k_count; ++i) {
                 const int s = i & 1;
@@ -405,14 +410,33 @@ __global__ __launch_bounds__((kBf16TmaThreads<Spec, Output, Epilogue, Paired>),
                 if (lane == 0) { common::cta_mbarrier_arrive(empty + s); }
             }
         } else {
+            constexpr bool kHasRes = []() constexpr {
+                if constexpr (requires { Epilogue::kHasResidual; }) {
+                    return Epilogue::kHasResidual;
+                } else {
+                    return false;
+                }
+            }();
+            constexpr bool kHasBias = []() constexpr {
+                if constexpr (requires { Epilogue::kHasBias; }) {
+                    return Epilogue::kHasBias;
+                } else {
+                    return false;
+                }
+            }();
+            constexpr int kStageUnroll =
+                (Paired || (Spec.mma_m() * Spec.mma_n() >= 20 && (kHasBias || kHasRes)) ||
+                 (Spec.mma_m() * Spec.mma_n() >= 16 && ShiftTail && kHasRes))
+                    ? 1
+                    : 0;
             int i        = 0;
             unsigned par = 0U;
             for (; i + S <= k_count; i += S) {
 #pragma unroll
                 for (int s = 0; s < S; ++s) {
                     common::cta_mbarrier_wait(full + s, par);
-                    bf16_tma_compute_stage<Spec>(a_smem + s * BM * BK, b_smem + s * BN * BK, acc,
-                                                 warp, lane);
+                    bf16_tma_compute_stage<Spec, kStageUnroll>(
+                        a_smem + s * BM * BK, b_smem + s * BN * BK, acc, warp, lane);
                     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                     __syncwarp();
                     if (lane == 0) { common::cta_mbarrier_arrive(empty + s); }
@@ -421,8 +445,8 @@ __global__ __launch_bounds__((kBf16TmaThreads<Spec, Output, Epilogue, Paired>),
             }
             for (int s = 0; i < k_count; ++i, ++s) {
                 common::cta_mbarrier_wait(full + s, par);
-                bf16_tma_compute_stage<Spec>(a_smem + s * BM * BK, b_smem + s * BN * BK, acc, warp,
-                                             lane);
+                bf16_tma_compute_stage<Spec, kStageUnroll>(
+                    a_smem + s * BM * BK, b_smem + s * BN * BK, acc, warp, lane);
                 asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                 __syncwarp();
                 if (lane == 0) { common::cta_mbarrier_arrive(empty + s); }
@@ -433,29 +457,38 @@ __global__ __launch_bounds__((kBf16TmaThreads<Spec, Output, Epilogue, Paired>),
                                                   FullTokens && !PredicatedRows>(
                 output, storage, acc, row0, tok0, rows, tokens, first_tok);
         } else {
-            const int wm  = warp / Spec.warps_n();
-            const int wn  = warp - wm * Spec.warps_n();
-            const int gid = lane >> 2;
-            const int lid = lane & 3;
+            // Prevent compiler from hoisting bias/residual loads or tile-bind ahead of the K-loop.
+            asm volatile("" ::: "memory");
+            const ContiguousBf16Output tile_out = bind_bf16_tile_output(output, row0);
+            const int out_row0                  = kIsBf16SingleSegOutput<Output> ? 0 : row0;
+            const int out_rows                  = kIsBf16SingleSegOutput<Output> ? BM : rows;
+            const int wm                        = warp / Spec.warps_n();
+            const int wn                        = warp - wm * Spec.warps_n();
+            const int gid                       = lane >> 2;
+            const int lid                       = lane & 3;
 #pragma unroll
             for (int mi = 0; mi < Spec.mma_m(); ++mi) {
-                const int gr = row0 + wm * Spec.warp.m + mi * 16 + gid;
+                const int lr    = wm * Spec.warp.m + mi * 16 + gid;
+                const int out_r = out_row0 + lr;
+                const int ep_r  = row0 + lr;
 #pragma unroll
                 for (int ni = 0; ni < Spec.mma_n(); ++ni) {
                     const int gt = tok0 + wn * Spec.warp.n + ni * 8 + 2 * lid;
-                    // Large token tiles stream the output to keep input stripes resident.
-                    store_mma_fragment_warp_bf16<(BN >= 256 || BM >= 256), ShiftTail, PredicatedRows>(
-                        output, epilogue, gr, gt,
+                    // Large tiles stream output stores to keep activation/weight stripes resident.
+                    store_bf16_mma_fragment_warp<(BN >= 208 || BM >= 256), ShiftTail,
+                                                 PredicatedRows>(
+                        tile_out, epilogue, out_r, ep_r, gt,
                         make_float4(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3]),
-                        rows, tokens, first_tok);
+                        out_rows, rows, tokens, first_tok);
                 }
             }
         }
         return;
     }
 
-    // Monotonic iteration counter keeps mbarrier phases valid across multiple tiles in Persistent mode!
-    int global_iter = 0;
+    // Carried (stage, par) keeps mbarrier phases valid across Persistent tiles with ZERO % S / S!
+    int p_stage        = 0;
+    unsigned p_par     = 0U;
     const int start_cta = static_cast<int>(blockIdx.x);
     const int cta_step  = kIsPersistent ? static_cast<int>(gridDim.x) : sched.grid_ctas;
 
@@ -517,17 +550,19 @@ __global__ __launch_bounds__((kBf16TmaThreads<Spec, Output, Epilogue, Paired>),
                                                     k_sector, tok0, full + s);
                     }
                 } else {
+                    int oi = phase;
                     for (int i = 0; i < k_count; ++i) {
-                        const int it    = global_iter + i;
-                        const int stage = it % S;
-                        common::cta_mbarrier_wait(empty + stage, 1U ^ ((it / S) & 1U));
-                        common::cta_mbarrier_arrive_expect_tx(full + stage, (BM + BN) * BK * 2);
-                        int oi = i + phase;
-                        if (oi >= k_count) { oi -= k_count; }
+                        common::cta_mbarrier_wait(empty + p_stage, 1U ^ p_par);
+                        common::cta_mbarrier_arrive_expect_tx(full + p_stage, (BM + BN) * BK * 2);
                         const int k_sector = (k_begin + oi) * (BK / 64);
-                        issue_weight(a_smem + stage * BM * BK, k_sector, full + stage);
-                        issue_bf16_tma<PredicatedK>(b_smem + stage * BN * BK, &desc.activation,
-                                                    k_sector, tok0, full + stage);
+                        issue_weight(a_smem + p_stage * BM * BK, k_sector, full + p_stage);
+                        issue_bf16_tma<PredicatedK>(b_smem + p_stage * BN * BK, &desc.activation,
+                                                    k_sector, tok0, full + p_stage);
+                        if (++oi == k_count) { oi = 0; }
+                        if (++p_stage == S) {
+                            p_stage = 0;
+                            p_par ^= 1U;
+                        }
                     }
                 }
             }
@@ -535,19 +570,33 @@ __global__ __launch_bounds__((kBf16TmaThreads<Spec, Output, Epilogue, Paired>),
                 return;
             }
         } else {
-            if constexpr (!kIsPersistent && (Spec.mma_m() * Spec.mma_n() >= 32) && (S == 2)) {
-                // Non-unrolled power-of-2 stage loop for 128-acc tiles: zero div/mod AND zero register bloat!
+            constexpr bool kHasRes = []() constexpr {
+                if constexpr (requires { Epilogue::kHasResidual; }) {
+                    return Epilogue::kHasResidual;
+                } else {
+                    return false;
+                }
+            }();
+            constexpr bool kHasBias = []() constexpr {
+                if constexpr (requires { Epilogue::kHasBias; }) {
+                    return Epilogue::kHasBias;
+                } else {
+                    return false;
+                }
+            }();
+            constexpr int kLoopUnroll =
+                (Paired || (Spec.mma_m() * Spec.mma_n() >= 20 && (kHasBias || kHasRes || ShiftTail)) ||
+                 (Spec.mma_m() * Spec.mma_n() >= 16 && ShiftTail && kHasRes))
+                    ? 1
+                    : 0;
+            if constexpr (!kIsPersistent && (Spec.mma_m() * Spec.mma_n() >= 24) && (S == 2)) {
+                // Non-unrolled power-of-2 stage loop for 104-128-acc tiles: zero div/mod AND zero register bloat!
 #pragma unroll 1
                 for (int i = 0; i < k_count; ++i) {
                     const int s = i & 1;
                     common::cta_mbarrier_wait(full + s, (i >> 1) & 1U);
-                    // A row-tail epilogue needs more live addresses. Keep
-                    // one sequential fragment bank in this specialization.
-                    constexpr int unroll = PredicatedRows && std::is_same_v<Output, ContiguousBf16Output> &&
-                                                   std::is_same_v<Epilogue, IdentityEpilogue>
-                                               ? 1 : 0;
-                    bf16_tma_compute_stage<Spec, unroll>(a_smem + s * BM * BK, b_smem + s * BN * BK,
-                                                         acc, warp, lane);
+                    bf16_tma_compute_stage<Spec, 0>(a_smem + s * BM * BK, b_smem + s * BN * BK, acc,
+                                                    warp, lane);
                     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                     __syncwarp();
                     if (lane == 0) { common::cta_mbarrier_arrive(empty + s); }
@@ -560,8 +609,8 @@ __global__ __launch_bounds__((kBf16TmaThreads<Spec, Output, Epilogue, Paired>),
 #pragma unroll
                     for (int s = 0; s < S; ++s) {
                         common::cta_mbarrier_wait(full + s, par);
-                        bf16_tma_compute_stage<Spec>(a_smem + s * BM * BK, b_smem + s * BN * BK,
-                                                     acc, warp, lane);
+                        bf16_tma_compute_stage<Spec, kLoopUnroll>(
+                            a_smem + s * BM * BK, b_smem + s * BN * BK, acc, warp, lane);
                         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                         __syncwarp();
                         if (lane == 0) { common::cta_mbarrier_arrive(empty + s); }
@@ -570,26 +619,44 @@ __global__ __launch_bounds__((kBf16TmaThreads<Spec, Output, Epilogue, Paired>),
                 }
                 for (int s = 0; i < k_count; ++i, ++s) {
                     common::cta_mbarrier_wait(full + s, par);
-                    bf16_tma_compute_stage<Spec>(a_smem + s * BM * BK, b_smem + s * BN * BK, acc,
-                                                 warp, lane);
+                    bf16_tma_compute_stage<Spec, kLoopUnroll>(
+                        a_smem + s * BM * BK, b_smem + s * BN * BK, acc, warp, lane);
                     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                     __syncwarp();
                     if (lane == 0) { common::cta_mbarrier_arrive(empty + s); }
                 }
-            } else {
+            } else if constexpr (S == 2) {
                 for (int i = 0; i < k_count; ++i) {
-                    const int it    = global_iter + i;
-                    const int stage = it % S;
-                    common::cta_mbarrier_wait(full + stage, (it / S) & 1U);
-                    bf16_tma_compute_stage<Spec>(a_smem + stage * BM * BK, b_smem + stage * BN * BK,
-                                                 acc, warp, lane);
+                    common::cta_mbarrier_wait(full + p_stage, p_par);
+                    bf16_tma_compute_stage<Spec, kLoopUnroll>(
+                        a_smem + p_stage * BM * BK, b_smem + p_stage * BN * BK, acc, warp, lane);
                     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
                     __syncwarp();
-                    if (lane == 0) { common::cta_mbarrier_arrive(empty + stage); }
+                    if (lane == 0) { common::cta_mbarrier_arrive(empty + p_stage); }
+                    p_stage ^= 1;
+                    if (p_stage == 0) { p_par ^= 1U; }
+                }
+            } else {
+                const auto* a_ptr = a_smem + p_stage * BM * BK;
+                const auto* b_ptr = b_smem + p_stage * BN * BK;
+                for (int i = 0; i < k_count; ++i) {
+                    common::cta_mbarrier_wait(full + p_stage, p_par);
+                    bf16_tma_compute_stage<Spec, kLoopUnroll>(a_ptr, b_ptr, acc, warp, lane);
+                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+                    __syncwarp();
+                    if (lane == 0) { common::cta_mbarrier_arrive(empty + p_stage); }
+                    if (++p_stage == S) {
+                        p_stage = 0;
+                        p_par ^= 1U;
+                        a_ptr = a_smem;
+                        b_ptr = b_smem;
+                    } else {
+                        a_ptr += BM * BK;
+                        b_ptr += BN * BK;
+                    }
                 }
             }
         }
-        global_iter += k_count;
 
         if constexpr (kUseDirectWarpStore) {
             if (static_cast<int>(threadIdx.x) >= kProdThreads) {
@@ -609,7 +676,7 @@ __global__ __launch_bounds__((kBf16TmaThreads<Spec, Output, Epilogue, Paired>),
 #pragma unroll
                                 for (int ni = 0; ni < Spec.mma_n(); ++ni) {
                                     const int gt = tok0 + wn * Spec.warp.n + ni * 8 + 2 * lid;
-                                    store_mma_fragment_scalar<true, FullTokens, ShiftTail>(
+                                    store_mma_fragment_scalar<!PredicatedRows, FullTokens, ShiftTail>(
                                         po, IdentityEpilogue{}, gr, gt,
                                         make_float4(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2],
                                                     acc[mi][ni][3]),
@@ -625,7 +692,7 @@ __global__ __launch_bounds__((kBf16TmaThreads<Spec, Output, Epilogue, Paired>),
 #pragma unroll
                                 for (int ni = 0; ni < Spec.mma_n(); ++ni) {
                                     const int gt = tok0 + wn * Spec.warp.n + ni * 8 + 2 * lid;
-                                    store_mma_fragment_scalar<true, FullTokens, ShiftTail>(
+                                    store_mma_fragment_scalar<!PredicatedRows, FullTokens, ShiftTail>(
                                         po, IdentityEpilogue{}, gr, gt,
                                         make_float4(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2],
                                                     acc[mi][ni][3]),
@@ -636,17 +703,23 @@ __global__ __launch_bounds__((kBf16TmaThreads<Spec, Output, Epilogue, Paired>),
                         return;
                     }
                 }
+                asm volatile("" ::: "memory");
+                const ContiguousBf16Output tile_out = bind_bf16_tile_output(output, row0);
+                const int out_row0                  = kIsBf16SingleSegOutput<Output> ? 0 : row0;
+                const int out_rows                  = kIsBf16SingleSegOutput<Output> ? BM : rows;
 #pragma unroll
                 for (int mi = 0; mi < Spec.mma_m(); ++mi) {
-                    const int gr = row0 + wm * Spec.warp.m + mi * 16 + gid;
+                    const int lr    = wm * Spec.warp.m + mi * 16 + gid;
+                    const int out_r = out_row0 + lr;
+                    const int ep_r  = row0 + lr;
 #pragma unroll
                     for (int ni = 0; ni < Spec.mma_n(); ++ni) {
                         const int gt = tok0 + wn * Spec.warp.n + ni * 8 + 2 * lid;
-                        store_mma_fragment_warp_bf16<false, ShiftTail>(
-                            output, epilogue, gr, gt,
+                        store_bf16_mma_fragment_warp<false, ShiftTail, PredicatedRows>(
+                            tile_out, epilogue, out_r, ep_r, gt,
                             make_float4(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2],
                                         acc[mi][ni][3]),
-                            rows, tokens, first_tok);
+                            out_rows, rows, tokens, first_tok);
                     }
                 }
             }
@@ -655,6 +728,7 @@ __global__ __launch_bounds__((kBf16TmaThreads<Spec, Output, Epilogue, Paired>),
             if constexpr (IsSplitK) {
                 if (tw.is_split_partial) {
                     if (static_cast<int>(threadIdx.x) >= kProdThreads) {
+                        if (tid == 0) { pdl::trigger_dependents(); }
                         const int wm  = warp / Spec.warps_n();
                         const int wn  = warp - wm * Spec.warps_n();
                         const int gid = lane >> 2;
@@ -727,9 +801,9 @@ __global__ __launch_bounds__((kBf16TmaThreads<Spec, Output, Epilogue, Paired>),
 template <GemmKernelSpec Spec, bool FullTokens, bool PredicatedRows, bool PredicatedK,
           bool ShiftTail, class Output, class Epilogue, bool Paired = false>
 __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_tma_regb_kernel(
-    const __grid_constant__ Bf16TmaDescriptors desc, Output output, Epilogue epilogue,
-    float* __restrict__ split_partials, RuntimeTileSchedule sched, std::int32_t rows,
-    std::int32_t tokens) {
+    const __grid_constant__ Bf16TmaDescriptors desc, const __grid_constant__ Output output,
+    Epilogue epilogue, float* __restrict__ split_partials, RuntimeTileSchedule sched,
+    std::int32_t rows, std::int32_t tokens) {
     constexpr int BM      = Spec.tile.m;
     constexpr int BN      = Spec.tile.n;
     constexpr int BK      = Spec.tile.k;
@@ -741,7 +815,7 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_tma
     constexpr int kKSteps = BK / 16;
     static_assert(Spec.producer_warps() == 0);
     constexpr bool kUseDirectWarpStore =
-        !Paired && std::is_same_v<Output, ContiguousBf16Output> && !PredicatedRows;
+        !Paired && (std::is_same_v<Output, ContiguousBf16Output> || kIsBf16SingleSegOutput<Output>);
     static_assert(bf16_tma_total_smem_bytes_ex<Spec, kUseDirectWarpStore, Output, Epilogue, Paired>() <=
                   99 * 1024);
 
@@ -899,6 +973,7 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_tma
             output, storage, acc, row0, tok0, rows, tokens, first_tok);
     } else {
         if (tw.is_split_partial) {
+            if (threadIdx.x == 0) { pdl::trigger_dependents(); }
             const int gid = lane >> 2;
             const int lid = lane & 3;
             if (sched.split_k_mode == common::SplitKMode::Uniform) {
@@ -933,27 +1008,25 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_tma
             return;
         }
 
-        if constexpr (std::is_same_v<Output, ContiguousBf16Output> && !PredicatedRows) {
-            const int wm  = warp / Spec.warps_n();
-            const int wn  = warp - wm * Spec.warps_n();
-            const int gid = lane >> 2;
-            const int lid = lane & 3;
+        asm volatile("" ::: "memory");
+        const ContiguousBf16Output tile_out = bind_bf16_tile_output(output, row0);
+        const int out_row0                  = kIsBf16SingleSegOutput<Output> ? 0 : row0;
+        const int out_rows                  = kIsBf16SingleSegOutput<Output> ? BM : rows;
+        const int gid                       = lane >> 2;
+        const int lid                       = lane & 3;
 #pragma unroll
-            for (int mi = 0; mi < Spec.mma_m(); ++mi) {
-                const int gr = row0 + wm * WM + mi * 16 + gid;
+        for (int mi = 0; mi < Spec.mma_m(); ++mi) {
+            const int lr    = wm * WM + mi * 16 + gid;
+            const int out_r = out_row0 + lr;
+            const int ep_r  = row0 + lr;
 #pragma unroll
-                for (int ni = 0; ni < Spec.mma_n(); ++ni) {
-                    const int gt = tok0 + wn * WN + ni * 8 + 2 * lid;
-                    store_mma_fragment_warp_bf16<false, ShiftTail>(
-                        output, epilogue, gr, gt,
-                        make_float4(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3]),
-                        rows, tokens, first_tok);
-                }
+            for (int ni = 0; ni < Spec.mma_n(); ++ni) {
+                const int gt = tok0 + wn * WN + ni * 8 + 2 * lid;
+                store_bf16_mma_fragment_warp<false, ShiftTail, PredicatedRows>(
+                    tile_out, epilogue, out_r, ep_r, gt,
+                    make_float4(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2], acc[mi][ni][3]),
+                    out_rows, rows, tokens, first_tok);
             }
-        } else {
-            finish_mma_tile_vectorized<BM, BN, WM, WN, 0, Spec.threads(), FullTokens, PredicatedRows,
-                                       ShiftTail>(output, epilogue, storage, acc, row0, tok0, rows,
-                                                  tokens, first_tok);
         }
     }
 }
@@ -963,22 +1036,12 @@ inline void launch_bf16_tma_mma(const __nv_bfloat16* x, const __nv_bfloat16* w, 
                                 Epilogue epilogue, float* split_partials,
                                 const RuntimeTileSchedule& sched, std::int32_t m, std::int32_t k,
                                 std::int32_t n, int sm_count, int dev, cudaStream_t stream) {
-    constexpr int BK = Spec.tile.k;
+    constexpr int BK       = Spec.tile.k;
     constexpr int kThreads = kBf16TmaThreads<Spec, Output, Epilogue, Paired>;
-    if (sm12x::occ_probe_active()) [[unlikely]] {
-        constexpr bool kDirect = !Paired && std::is_same_v<Output, ContiguousBf16Output>;
-        constexpr int kSmem    = bf16_tma_total_smem_bytes_ex<Spec, kDirect, Output, Epilogue, Paired>();
-        if constexpr (Spec.tma_pipe == TmaPipeMode::RegisterB) {
-            (void)sm12x::maybe_capture_occ(
-                bf16_tma_regb_kernel<Spec, true, false, false, false, Output, Epilogue, Paired>,
-                kThreads, kSmem);
-        } else {
-            (void)sm12x::maybe_capture_occ(
-                bf16_tma_warpspec_kernel<Spec, true, false, false, false, false, Output, Epilogue, Paired>,
-                kThreads, kSmem);
-        }
-        return;
-    }
+    constexpr bool kDirect =
+        !Paired && (std::is_same_v<Output, ContiguousBf16Output> || kIsBf16SingleSegOutput<Output>);
+    constexpr int kSmem = bf16_tma_total_smem_bytes_ex<Spec, kDirect, Output, Epilogue, Paired>();
+
     const bool pred_rows = (m % Spec.tile.m) != 0;
     const bool pred_k    = (k % BK) != 0;
     const bool full_toks = (n % Spec.tile.n) == 0;
@@ -993,45 +1056,35 @@ inline void launch_bf16_tma_mma(const __nv_bfloat16* x, const __nv_bfloat16* w, 
     const dim3 grid(grid_x, 1, 1);
     const dim3 block(static_cast<unsigned>(kThreads), 1, 1);
 
+    bool probed   = false;
     auto dispatch = [&]<bool FT, bool PR, bool PK, bool ST>() {
-        const Bf16TmaDescriptors desc{
-            make_bf16_tma_map<BK, PK>(w, m, k, Paired ? (Spec.tile.m / 2) : Spec.tile.m),
-            make_bf16_tma_map<BK, PK>(x, n, k, Spec.tile.n),
+        auto launch_kernel = [&]<auto Kernel>() {
+            if (sm12x::maybe_capture_occ(Kernel, kThreads, kSmem)) {
+                probed = true;
+                return;
+            }
+            const Bf16TmaDescriptors desc{
+                make_bf16_tma_map<BK, PK>(w, m, k, Paired ? (Spec.tile.m / 2) : Spec.tile.m),
+                make_bf16_tma_map<BK, PK>(x, n, k, Spec.tile.n),
+            };
+            common::prepare_shared<kSmem, Kernel, true>(dev);
+            Kernel<<<grid, block, kSmem, stream>>>(desc, output, epilogue, split_partials, sched, m,
+                                                   n);
+            CUDA_CHECK(cudaGetLastError());
         };
         if constexpr (Spec.tma_pipe == TmaPipeMode::RegisterB) {
-            constexpr bool kDirect = !Paired && std::is_same_v<Output, ContiguousBf16Output> &&
-                                     (!PR || kRedistributeBf16Registers<Spec, Output, Epilogue, Paired>);
-            constexpr int kSmem    = bf16_tma_total_smem_bytes_ex<Spec, kDirect, Output, Epilogue, Paired>();
-            constexpr auto kernel =
-                bf16_tma_regb_kernel<Spec, FT, PR, PK, ST, Output, Epilogue, Paired>;
-            common::prepare_shared<kSmem, kernel, true>(dev);
-            kernel<<<grid, block, kSmem, stream>>>(desc, output, epilogue, split_partials, sched, m,
-                                                   n);
+            launch_kernel.template operator()<
+                bf16_tma_regb_kernel<Spec, FT, PR, PK, ST, Output, Epilogue, Paired>>();
+        } else if constexpr (Spec.split_k == common::SplitKCapability::None) {
+            launch_kernel.template operator()<
+                bf16_tma_warpspec_kernel<Spec, FT, PR, PK, ST, false, Output, Epilogue, Paired>>();
+        } else if (sched.split_k_mode == common::SplitKMode::None) {
+            launch_kernel.template operator()<
+                bf16_tma_warpspec_kernel<Spec, FT, PR, PK, ST, false, Output, Epilogue, Paired>>();
         } else {
-            constexpr bool kDirect = !Paired && std::is_same_v<Output, ContiguousBf16Output> &&
-                                     (!PR || kRedistributeBf16Registers<Spec, Output, Epilogue, Paired>);
-            constexpr int kSmem    = bf16_tma_total_smem_bytes_ex<Spec, kDirect, Output, Epilogue, Paired>();
-            if constexpr (Spec.split_k == common::SplitKCapability::None) {
-                constexpr auto kernel =
-                    bf16_tma_warpspec_kernel<Spec, FT, PR, PK, ST, false, Output, Epilogue, Paired>;
-                common::prepare_shared<kSmem, kernel, true>(dev);
-                kernel<<<grid, block, kSmem, stream>>>(desc, output, epilogue, split_partials, sched,
-                                                       m, n);
-            } else if (sched.split_k_mode == common::SplitKMode::None) {
-                constexpr auto kernel =
-                    bf16_tma_warpspec_kernel<Spec, FT, PR, PK, ST, false, Output, Epilogue, Paired>;
-                common::prepare_shared<kSmem, kernel, true>(dev);
-                kernel<<<grid, block, kSmem, stream>>>(desc, output, epilogue, split_partials, sched,
-                                                       m, n);
-            } else {
-                constexpr auto kernel =
-                    bf16_tma_warpspec_kernel<Spec, FT, PR, PK, ST, true, Output, Epilogue, Paired>;
-                common::prepare_shared<kSmem, kernel, true>(dev);
-                kernel<<<grid, block, kSmem, stream>>>(desc, output, epilogue, split_partials, sched,
-                                                       m, n);
-            }
+            launch_kernel.template operator()<
+                bf16_tma_warpspec_kernel<Spec, FT, PR, PK, ST, true, Output, Epilogue, Paired>>();
         }
-        CUDA_CHECK(cudaGetLastError());
     };
 
     if (!pred_rows && !pred_k) {
@@ -1059,14 +1112,15 @@ inline void launch_bf16_tma_mma(const __nv_bfloat16* x, const __nv_bfloat16* w, 
             throw std::invalid_argument("BF16 TMA BK>64 requires K % BK == 0");
         }
     }
+    if (probed) { return; }
 
     if (sched.split_k_mode != common::SplitKMode::None) {
         if constexpr (Paired) {
             launch_split_k_swiglu_reduce(sched, split_partials, m / 2, n, Spec.tile.m, Spec.tile.n,
                                          output.data, epilogue.product, stream);
         } else {
-            launch_split_k_reduce(sched, split_partials, m, n, Spec.tile.m, Spec.tile.n, output,
-                                  epilogue, stream);
+            launch_bf16_split_k_reduce<Spec.tile.m, Spec.tile.n>(
+                sched, split_partials, m, n, output, epilogue, stream);
             CUDA_CHECK(cudaGetLastError());
         }
     }

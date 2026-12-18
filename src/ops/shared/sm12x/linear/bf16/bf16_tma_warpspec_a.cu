@@ -12,8 +12,11 @@ bool dispatch_bf16_tma_warpspec_a(std::uint32_t id, const Bf16LaunchArgs& a) {
         return true;
     };
     switch (id) {
+    case kBf16Tma_16x8_K128: return go.template operator()<kSpecTma_16x8_K128>();
+    case kBf16Tma_16x16_K128: return go.template operator()<kSpecTma_16x16_K128>();
     case kBf16Tma_32x32_K256: return go.template operator()<kSpecTma_32x32_K256>();
     case kBf16Tma_32x128_K64: return go.template operator()<kSpecTma_32x128_K64>();
+    case kBf16Tma_32x256_K64: return go.template operator()<kSpecTma_32x256_K64>();
     case kBf16Tma_64x32_K64: return go.template operator()<kSpecTma_64x32_K64>();
     case kBf16Tma_48x64_K64: return go.template operator()<kSpecTma_48x64_K64>();
     case kBf16Tma_64x64_K64: return go.template operator()<kSpecTma_64x64_K64>();

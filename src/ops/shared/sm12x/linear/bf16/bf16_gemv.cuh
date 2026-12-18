@@ -8,7 +8,7 @@
 #include "shared/cuda/primitives/convert.cuh"
 #include "common/numeric/math.h"
 #include "shared/sm12x/linear/core/spec.cuh"
-#include "shared/sm12x/linear/epilogue/epilogue.cuh"
+#include "shared/sm12x/linear/bf16/bf16_dispatch_helper.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -40,16 +40,10 @@ __device__ __forceinline__ Bf16VecPack<Values> load_bf16_vec(const __nv_bfloat16
         }
     } else {
         if constexpr (Values == 4) {
-            uint2 b;
-            asm volatile("ld.global.cg.v2.u32 {%0, %1}, [%2];\n"
-                         : "=r"(b.x), "=r"(b.y)
-                         : "l"(p));
+            const uint2 b = __ldcg(reinterpret_cast<const uint2*>(p));
             return common::load_vec<Bf16VecPack<4>>(&b);
         } else if constexpr (Values == 8) {
-            uint4 b;
-            asm volatile("ld.global.cg.v4.u32 {%0, %1, %2, %3}, [%4];\n"
-                         : "=r"(b.x), "=r"(b.y), "=r"(b.z), "=r"(b.w)
-                         : "l"(p));
+            const uint4 b = __ldcg(reinterpret_cast<const uint4*>(p));
             return common::load_vec<Bf16VecPack<8>>(&b);
         } else {
             Bf16VecPack<16> r;
@@ -72,22 +66,22 @@ __device__ __forceinline__ void mac_bf16_vec(const Bf16VecPack<Values>& w,
     constexpr int kMask = Chains - 1;
 #pragma unroll
     for (int i = 0; i < Values / 2; ++i) {
-        const float2 wf        = common::bf16x2_bits_to_float2(w.words[i]);
-        const float2 xf        = common::bf16x2_bits_to_float2(x.words[i]);
-        acc[(2 * i) & kMask]   = fmaf(wf.x, xf.x, acc[(2 * i) & kMask]);
+        const float2 wf          = common::bf16x2_bits_to_float2(w.words[i]);
+        const float2 xf          = common::bf16x2_bits_to_float2(x.words[i]);
+        acc[(2 * i) & kMask]     = fmaf(wf.x, xf.x, acc[(2 * i) & kMask]);
         acc[(2 * i + 1) & kMask] = fmaf(wf.y, xf.y, acc[(2 * i + 1) & kMask]);
     }
 }
 
 // Unified BF16 GEMV / SIMT kernel (T = 1..Spec.tile.n, handles arbitrary N, K, T).
-// For T=1 (Gemv) and T=2..4 (Simt): loads each weight pack ONCE and multiplies against
+// For T=1 (Gemv) and T=2..8 (Simt): loads and unpacks each weight pack ONCE and multiplies against
 // all ActiveTokens in registers, reducing K across k_warps in SMEM with 0 global workspace.
-template <GemmKernelSpec Spec, int ActiveTokens, bool FullK, class Output, class Epilogue,
-          bool Paired = false>
+template <GemmKernelSpec Spec, int ActiveTokens, bool FullK, bool FullTokens, class Output,
+          class Epilogue, bool Paired = false>
 __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_gemv_simt_kernel(
-    const __nv_bfloat16* x, const __nv_bfloat16* __restrict__ w, Output output,
-    Epilogue epilogue, std::int32_t rows, std::int32_t runtime_k, std::int32_t tokens,
-    std::int32_t k_phase_stride) {
+    const __nv_bfloat16* x, const __nv_bfloat16* __restrict__ w,
+    const __grid_constant__ Output output, Epilogue epilogue, std::int32_t rows,
+    std::int32_t runtime_k, std::int32_t tokens, std::int32_t k_phase_stride) {
     static_assert(ActiveTokens >= 1 && ActiveTokens <= 8);
     static_assert(!Paired || (Spec.tile.m >= 2 && (Spec.tile.m % 2) == 0));
     constexpr int kRowsPerWarp   = Spec.rows_per_warp;
@@ -137,8 +131,13 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_gem
         pdl::wait_for_dependencies();
     }
 
-    const int active_t = (tok_base + ActiveTokens <= tokens) ? ActiveTokens : (tokens - tok_base);
-    if (active_t <= 0) { return; }
+    const int active_t = FullTokens
+                             ? ActiveTokens
+                             : ((tok_base + ActiveTokens <= tokens) ? ActiveTokens
+                                                                    : (tokens - tok_base));
+    if constexpr (!FullTokens) {
+        if (active_t <= 0) { return; }
+    }
 
     float acc[kRowsPerWarp][ActiveTokens][kChains];
 #pragma unroll
@@ -153,46 +152,174 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_gem
         (k_phase_stride > 0 && full_iters > 1)
             ? static_cast<int>((static_cast<std::int64_t>(blockIdx.x) * k_phase_stride) % full_iters)
             : 0;
+    const int base_col           = k_warp * kStep + lane * kValues;
+    const __nv_bfloat16* x_base  = x + static_cast<std::int64_t>(tok_base) * k;
 
     // Main vectorized K loop
+    if constexpr (kRowsPerWarp == 1) {
+        int out_r = 0;
+        const int gr = map_weight_row(0, out_r);
+        if (out_r < row_limit) {
+            const __nv_bfloat16* const w_row = w + static_cast<std::int64_t>(gr) * k;
+            int oit                          = phase;
 #pragma unroll Spec.phase_unroll
-    for (int it = 0; it < full_iters; ++it) {
-        int oit = it + phase;
-        if (oit >= full_iters) { oit -= full_iters; }
-        const int col = oit * kCtaKStep + k_warp * kStep + lane * kValues;
-
-        Bf16VecPack<kValues> xv[ActiveTokens];
+            for (int it = 0; it < full_iters; ++it) {
+                const int col = oit * kCtaKStep + base_col;
+                if (++oit == full_iters) { oit = 0; }
+                const auto wv = load_bf16_vec<Spec.weight_cache, kValues>(w_row + col);
+                if constexpr (ActiveTokens == 1) {
+                    const auto xv = load_bf16_vec<Cache::ca, kValues>(x_base + col);
+                    mac_bf16_vec<kValues, kChains>(wv, xv, acc[0][0]);
+                } else if constexpr (ActiveTokens <= 4) {
+                    Bf16VecPack<kValues> xv[ActiveTokens];
 #pragma unroll
-        for (int t = 0; t < ActiveTokens; ++t) {
-            if (t < active_t) {
-                xv[t] = load_bf16_vec<Cache::ca, kValues>(
-                    x + static_cast<std::int64_t>(tok_base + t) * k + col);
+                    for (int t = 0; t < ActiveTokens; ++t) {
+                        if (FullTokens || t < active_t) {
+                            xv[t] = load_bf16_vec<Cache::ca, kValues>(
+                                x_base + static_cast<std::int64_t>(t) * k + col);
+                        }
+                    }
+#pragma unroll
+                    for (int t = 0; t < ActiveTokens; ++t) {
+                        if (FullTokens || t < active_t) {
+                            mac_bf16_vec<kValues, kChains>(wv, xv[t], acc[0][t]);
+                        }
+                    }
+                } else {
+#pragma unroll
+                    for (int tb = 0; tb < ActiveTokens; tb += 4) {
+                        Bf16VecPack<kValues> xv[4];
+#pragma unroll
+                        for (int dt = 0; dt < 4; ++dt) {
+                            if (FullTokens || tb + dt < active_t) {
+                                xv[dt] = load_bf16_vec<Cache::ca, kValues>(
+                                    x_base + static_cast<std::int64_t>(tb + dt) * k + col);
+                            }
+                        }
+#pragma unroll
+                        for (int dt = 0; dt < 4; ++dt) {
+                            if (FullTokens || tb + dt < active_t) {
+                                mac_bf16_vec<kValues, kChains>(wv, xv[dt], acc[0][tb + dt]);
+                            }
+                        }
+                    }
+                }
             }
         }
+    } else {
+        int oit = phase;
+#pragma unroll Spec.phase_unroll
+        for (int it = 0; it < full_iters; ++it) {
+            const int col = oit * kCtaKStep + base_col;
+            if (++oit == full_iters) { oit = 0; }
+            Bf16VecPack<kValues> xv[ActiveTokens];
 #pragma unroll
-        for (int r = 0; r < kRowsPerWarp; ++r) {
-            int out_r    = 0;
-            const int gr = map_weight_row(r, out_r);
-            if (out_r < row_limit) {
-                const auto wv = load_bf16_vec<Spec.weight_cache, kValues>(
-                    w + static_cast<std::int64_t>(gr) * k + col);
+            for (int t = 0; t < ActiveTokens; ++t) {
+                if (FullTokens || t < active_t) {
+                    xv[t] = load_bf16_vec<Cache::ca, kValues>(
+                        x_base + static_cast<std::int64_t>(t) * k + col);
+                }
+            }
 #pragma unroll
-                for (int t = 0; t < ActiveTokens; ++t) {
-                    if (t < active_t) { mac_bf16_vec<kValues, kChains>(wv, xv[t], acc[r][t]); }
+            for (int r = 0; r < kRowsPerWarp; ++r) {
+                int out_r    = 0;
+                const int gr = map_weight_row(r, out_r);
+                if (out_r < row_limit) {
+                    const auto wv = load_bf16_vec<Spec.weight_cache, kValues>(
+                        w + static_cast<std::int64_t>(gr) * k + col);
+#pragma unroll
+                    for (int t = 0; t < ActiveTokens; ++t) {
+                        if (FullTokens || t < active_t) {
+                            mac_bf16_vec<kValues, kChains>(wv, xv[t], acc[r][t]);
+                        }
+                    }
                 }
             }
         }
     }
 
-    // Remainder K tail (handles arbitrary non-multiple K cleanly!)
+    // Remainder K tail (16-byte vectorized path for K % 8 == 0, scalar fallback for < 8)
     if constexpr (!FullK) {
         const int rem_base = full_iters * kCtaKStep;
-        for (int col = rem_base + k_warp * 32 + lane; col < k; col += kKWarps * 32) {
+        const int tid_k    = k_warp * 32 + lane;
+        const int vec_end  = ((k & 7) == 0) ? k : rem_base;
+        for (int col = rem_base + tid_k * 8; col < vec_end; col += kKWarps * 32 * 8) {
+            if constexpr (kRowsPerWarp == 1) {
+                int out_r    = 0;
+                const int gr = map_weight_row(0, out_r);
+                if (out_r < row_limit) {
+                    const auto wv = load_bf16_vec<Spec.weight_cache, 8>(
+                        w + static_cast<std::int64_t>(gr) * k + col);
+                    if constexpr (ActiveTokens == 1) {
+                        const auto xv = load_bf16_vec<Cache::ca, 8>(x_base + col);
+                        mac_bf16_vec<8, kChains>(wv, xv, acc[0][0]);
+                    } else if constexpr (ActiveTokens <= 4) {
+                        Bf16VecPack<8> xv[ActiveTokens];
+#pragma unroll
+                        for (int t = 0; t < ActiveTokens; ++t) {
+                            if (FullTokens || t < active_t) {
+                                xv[t] = load_bf16_vec<Cache::ca, 8>(
+                                    x_base + static_cast<std::int64_t>(t) * k + col);
+                            }
+                        }
+#pragma unroll
+                        for (int t = 0; t < ActiveTokens; ++t) {
+                            if (FullTokens || t < active_t) {
+                                mac_bf16_vec<8, kChains>(wv, xv[t], acc[0][t]);
+                            }
+                        }
+                    } else {
+#pragma unroll
+                        for (int tb = 0; tb < ActiveTokens; tb += 4) {
+                            Bf16VecPack<8> xv[4];
+#pragma unroll
+                            for (int dt = 0; dt < 4; ++dt) {
+                                if (FullTokens || tb + dt < active_t) {
+                                    xv[dt] = load_bf16_vec<Cache::ca, 8>(
+                                        x_base + static_cast<std::int64_t>(tb + dt) * k + col);
+                                }
+                            }
+#pragma unroll
+                            for (int dt = 0; dt < 4; ++dt) {
+                                if (FullTokens || tb + dt < active_t) {
+                                    mac_bf16_vec<8, kChains>(wv, xv[dt], acc[0][tb + dt]);
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                Bf16VecPack<8> xv[ActiveTokens];
+#pragma unroll
+                for (int t = 0; t < ActiveTokens; ++t) {
+                    if (FullTokens || t < active_t) {
+                        xv[t] = load_bf16_vec<Cache::ca, 8>(
+                            x_base + static_cast<std::int64_t>(t) * k + col);
+                    }
+                }
+#pragma unroll
+                for (int r = 0; r < kRowsPerWarp; ++r) {
+                    int out_r    = 0;
+                    const int gr = map_weight_row(r, out_r);
+                    if (out_r < row_limit) {
+                        const auto wv = load_bf16_vec<Spec.weight_cache, 8>(
+                            w + static_cast<std::int64_t>(gr) * k + col);
+#pragma unroll
+                        for (int t = 0; t < ActiveTokens; ++t) {
+                            if (FullTokens || t < active_t) {
+                                mac_bf16_vec<8, kChains>(wv, xv[t], acc[r][t]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (int col = vec_end + tid_k; col < k; col += kKWarps * 32) {
             float xf[ActiveTokens];
 #pragma unroll
             for (int t = 0; t < ActiveTokens; ++t) {
-                xf[t] = (t < active_t)
-                            ? __bfloat162float(x[static_cast<std::int64_t>(tok_base + t) * k + col])
+                xf[t] = (FullTokens || t < active_t)
+                            ? __bfloat162float(x_base[static_cast<std::int64_t>(t) * k + col])
                             : 0.0F;
             }
 #pragma unroll
@@ -203,7 +330,7 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_gem
                     const float wf = __bfloat162float(w[static_cast<std::int64_t>(gr) * k + col]);
 #pragma unroll
                     for (int t = 0; t < ActiveTokens; ++t) {
-                        if (t < active_t) { acc[r][t][0] = fmaf(wf, xf[t], acc[r][t][0]); }
+                        if (FullTokens || t < active_t) { acc[r][t][0] = fmaf(wf, xf[t], acc[r][t][0]); }
                     }
                 }
             }
@@ -225,11 +352,20 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_gem
 
     if constexpr (kKWarps == 1 && !Paired) {
         if (lane == 0) {
+            const int cta_row0  = static_cast<int>(blockIdx.x) * Spec.tile.m;
+            const auto dst      = bind_bf16_tile_output(output, cta_row0);
+            const int row_shift = kIsBf16SingleSegOutput<Output> ? cta_row0 : 0;
 #pragma unroll
             for (int r = 0; r < kRowsPerWarp; ++r) {
                 const int gr = row_base + r;
                 if (gr < rows) {
-                    finish_scalar_row(output, epilogue, gr, tok_base, warp_sum[r], active_t);
+#pragma unroll
+                    for (int t = 0; t < ActiveTokens; ++t) {
+                        if (t < active_t) {
+                            const int gt = tok_base + t;
+                            dst.store(gr - row_shift, gt, epilogue.apply(gr, gt, warp_sum[r][t]));
+                        }
+                    }
                 }
             }
         }
@@ -288,19 +424,25 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_gem
             }
         } else {
             if (k_warp == 0 && lane == 0) {
+                const int cta_row0  = static_cast<int>(blockIdx.x) * Spec.tile.m;
+                const auto dst      = bind_bf16_tile_output(output, cta_row0);
+                const int row_shift = kIsBf16SingleSegOutput<Output> ? cta_row0 : 0;
 #pragma unroll
                 for (int r = 0; r < kRowsPerWarp; ++r) {
                     const int gr = row_base + r;
                     if (gr < rows) {
-                        float final_v[ActiveTokens];
 #pragma unroll
                         for (int t = 0; t < ActiveTokens; ++t) {
-                            float s = smem[row_grp][0][r][t];
+                            if (t < active_t) {
+                                float s = smem[row_grp][0][r][t];
 #pragma unroll
-                            for (int kw = 1; kw < kKWarps; ++kw) { s += smem[row_grp][kw][r][t]; }
-                            final_v[t] = s;
+                                for (int kw = 1; kw < kKWarps; ++kw) {
+                                    s += smem[row_grp][kw][r][t];
+                                }
+                                const int gt = tok_base + t;
+                                dst.store(gr - row_shift, gt, epilogue.apply(gr, gt, s));
+                            }
                         }
-                        finish_scalar_row(output, epilogue, gr, tok_base, final_v, active_t);
                     }
                 }
             }
@@ -323,34 +465,48 @@ inline void launch_bf16_gemv_simt(const __nv_bfloat16* x, const __nv_bfloat16* w
     const unsigned grid_n    = static_cast<unsigned>(common::div_up(n, kTileN));
     const dim3 grid(grid_m, grid_n, 1);
     const dim3 block(static_cast<unsigned>(Spec.threads()), 1, 1);
-    if (sm12x::maybe_capture_occ(
-            bf16_gemv_simt_kernel<Spec, kTileN, true, Output, Epilogue, Paired>,
-            Spec.threads(), 0)) {
-        return;
-    }
     const bool full_k = (k % kCtaKStep) == 0;
+    const bool full_t = (kTileN == 1) || ((n % kTileN) == 0);
 
-    if (full_k) {
+    auto dispatch = [&]<bool FK, bool FT>() {
+        if (sm12x::maybe_capture_occ(
+                bf16_gemv_simt_kernel<Spec, kTileN, FK, FT, Output, Epilogue, Paired>,
+                Spec.threads(), 0)) {
+            return;
+        }
         if constexpr (Spec.enable_pdl) {
             pdl::LaunchConfig cfg{grid, block, 0, stream};
             CUDA_CHECK(pdl::launch_dependent(
-                cfg, bf16_gemv_simt_kernel<Spec, kTileN, true, Output, Epilogue, Paired>,
+                cfg, bf16_gemv_simt_kernel<Spec, kTileN, FK, FT, Output, Epilogue, Paired>,
                 x, w, output, epilogue, m, k, n, k_phase_stride));
         } else {
-            bf16_gemv_simt_kernel<Spec, kTileN, true, Output, Epilogue, Paired>
+            bf16_gemv_simt_kernel<Spec, kTileN, FK, FT, Output, Epilogue, Paired>
                 <<<grid, block, 0, stream>>>(x, w, output, epilogue, m, k, n, k_phase_stride);
+        }
+    };
+
+    if constexpr (kTileN == 1) {
+        if (full_k) {
+            dispatch.template operator()<true, true>();
+        } else {
+            dispatch.template operator()<false, true>();
         }
     } else {
-        if constexpr (Spec.enable_pdl) {
-            pdl::LaunchConfig cfg{grid, block, 0, stream};
-            CUDA_CHECK(pdl::launch_dependent(
-                cfg, bf16_gemv_simt_kernel<Spec, kTileN, false, Output, Epilogue, Paired>,
-                x, w, output, epilogue, m, k, n, k_phase_stride));
+        if (full_k) {
+            if (full_t) {
+                dispatch.template operator()<true, true>();
+            } else {
+                dispatch.template operator()<true, false>();
+            }
         } else {
-            bf16_gemv_simt_kernel<Spec, kTileN, false, Output, Epilogue, Paired>
-                <<<grid, block, 0, stream>>>(x, w, output, epilogue, m, k, n, k_phase_stride);
+            if (full_t) {
+                dispatch.template operator()<false, true>();
+            } else {
+                dispatch.template operator()<false, false>();
+            }
         }
     }
+    if (sm12x::occ_probe_active()) { return; }
     CUDA_CHECK(cudaGetLastError());
 }
 

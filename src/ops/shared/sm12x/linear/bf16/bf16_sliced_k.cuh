@@ -11,7 +11,7 @@
 #include "common/numeric/math.h"
 #include "shared/sm12x/linear/core/spec.cuh"
 #include "shared/sm12x/linear/core/tile_scheduler.cuh"
-#include "shared/sm12x/linear/epilogue/epilogue.cuh"
+#include "shared/sm12x/linear/bf16/bf16_dispatch_helper.cuh"
 
 #include <cuda_bf16.h>
 #include <cstdint>
@@ -34,9 +34,9 @@ constexpr int bf16_sliced_k_smem_bytes() {
 template <GemmKernelSpec Spec, bool FullM, bool FullN, bool FullK, class Output, class Epilogue,
           bool Paired = false>
 __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_sliced_k_mma_kernel(
-    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w, Output output,
-    Epilogue epilogue, RuntimeTileSchedule sched, std::int32_t rows, std::int32_t runtime_k,
-    std::int32_t tokens) {
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
+    const __grid_constant__ Output output, Epilogue epilogue, RuntimeTileSchedule sched,
+    std::int32_t rows, std::int32_t runtime_k, std::int32_t tokens) {
     constexpr int BM       = Spec.tile.m;
     constexpr int BN       = Spec.tile.n;
     constexpr int kWarpK   = Spec.tile.k;
@@ -234,16 +234,9 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_sli
         }
     } else {
         if (tid == 0) { pdl::trigger_dependents(); }
-        // A thread reduces the same output row in each pass. Segment
-        // boundaries may be inside the CTA, so bind at row granularity.
-        static_assert(kThreads % BM == 0);
-        const auto& dst = [&]() -> decltype(auto) {
-            if constexpr (std::is_same_v<Output, SplitBf16Output>) {
-                return output.bind_tile(row0 + tid % BM, 1).as_shifted();
-            } else {
-                return output;
-            }
-        }();
+        // CTA-entry single-segment bind: writes local row lr while epilogue stays in parent row gr.
+        const auto dst          = bind_bf16_tile_output(output, row0);
+        const int dst_row_shift = kIsBf16SingleSegOutput<Output> ? row0 : 0;
         for (int idx = tid; idx < kTileElems; idx += kThreads) {
             const int lt = idx / BM;
             const int lr = idx - lt * BM;
@@ -253,7 +246,7 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_sli
                 float sum = partial[idx];
 #pragma unroll
                 for (int kw = 1; kw < kKWarps; ++kw) { sum += partial[kw * kTileElems + idx]; }
-                dst.store(gr, gt, epilogue.apply(gr, gt, sum));
+                dst.store(gr - dst_row_shift, gt, epilogue.apply(gr, gt, sum));
             }
         }
     }
@@ -266,11 +259,6 @@ inline void launch_bf16_sliced_k_mma(const __nv_bfloat16* x, const __nv_bfloat16
                                      int dev, cudaStream_t stream) {
     constexpr int kBlockK  = Spec.tile.k * Spec.warp.k_warps;
     constexpr int kSmem    = bf16_sliced_k_smem_bytes<Spec>();
-    if (sm12x::maybe_capture_occ(
-            bf16_sliced_k_mma_kernel<Spec, true, true, true, Output, Epilogue, Paired>,
-            Spec.threads(), kSmem)) {
-        return;
-    }
     const bool full_m      = (m % Spec.tile.m) == 0;
     const bool full_n      = (n % Spec.tile.n) == 0;
     const bool full_k      = (k % kBlockK) == 0;
@@ -280,6 +268,7 @@ inline void launch_bf16_sliced_k_mma(const __nv_bfloat16* x, const __nv_bfloat16
     auto run = [&]<bool FM, bool FN, bool FK>() {
         constexpr auto kernel =
             bf16_sliced_k_mma_kernel<Spec, FM, FN, FK, Output, Epilogue, Paired>;
+        if (sm12x::maybe_capture_occ(kernel, Spec.threads(), kSmem)) { return; }
         common::prepare_shared<kSmem, kernel>(dev);
         kernel<<<grid, block, kSmem, stream>>>(x, w, output, epilogue, sched, m, k, n);
         CUDA_CHECK(cudaGetLastError());

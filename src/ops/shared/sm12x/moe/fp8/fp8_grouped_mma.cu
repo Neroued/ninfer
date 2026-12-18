@@ -111,6 +111,9 @@ void launch_fp8_quantize_input(const __nv_bfloat16* x, std::int32_t tokens, std:
 // ============================================================================
 template <int TileN>
 struct Fp8MmaSmem {
+    // A narrow panel fits four weight stages in one resident CTA. Two
+    // stages suffice once storing more token columns would exceed shared memory.
+    static constexpr int kPipe     = TileN <= 32 ? 4 : 2;
     static constexpr int kThreads  = (TileN >= 64) ? 256 : 128;
     static constexpr int kWarps    = kThreads / 32;
     static constexpr int kWarpCols = (TileN >= 64) ? (TileN / 2) : TileN;
@@ -118,9 +121,9 @@ struct Fp8MmaSmem {
 
     union {
         struct {
-            alignas(16) std::uint8_t w[kStages][128][kKStep];
-            alignas(16) std::uint8_t x[kStages][TileN][kKStep];
-            alignas(16) float x_scales[kStages][TileN][2]; // 2 x 64-K input scales per 128-K stage
+            alignas(16) std::uint8_t w[kPipe][128][kKStep];
+            alignas(16) std::uint8_t x[kPipe][TileN][kKStep];
+            alignas(16) float x_scales[kPipe][TileN][2]; // 2 x 64-K input scales per 128-K stage
         } pipe;
         alignas(16) float mid[TileN][64]; // Reused in GateUp epilogue for fused Act + per-64 FP8 quant!
     };
@@ -225,7 +228,8 @@ __device__ __forceinline__ void contract_fp8_tile(
     const int warp_n        = (TileN >= 64) ? (warp >> 2) : 0;
     const int k_tiles       = (k_dim + kKStep - 1) / kKStep;
 
-    for (int s = 0; s < kStages; ++s) {
+    constexpr int stages = Fp8MmaSmem<TileN>::kPipe;
+    for (int s = 0; s < stages; ++s) {
         if (s < k_tiles) {
             stage_fp8_tile<TileN, Gate>(tile, s, s, row0, mat, x_codes, x_scales, x_scale_group_k,
                                         k_dim, total_rows, intermediate, active_cols, stream_pol,
@@ -237,8 +241,8 @@ __device__ __forceinline__ void contract_fp8_tile(
 
 #pragma unroll 1
     for (int kt = 0; kt < k_tiles; ++kt) {
-        const int st = kt % kStages;
-        common::cp_wait<kStages - 1>();
+        const int st = kt % stages;
+        common::cp_wait<stages - 1>();
         __syncthreads();
 
         // Two 64-K sub-segments per 128-K stage (each runs 2 x m16n8k32 atoms)
@@ -314,7 +318,7 @@ __device__ __forceinline__ void contract_fp8_tile(
         }
         __syncthreads();
 
-        const int next = kt + kStages;
+        const int next = kt + stages;
         if (next < k_tiles) {
             stage_fp8_tile<TileN, Gate>(tile, st, next, row0, mat, x_codes, x_scales, x_scale_group_k,
                                         k_dim, total_rows, intermediate, active_cols, stream_pol,
@@ -1249,7 +1253,9 @@ void launch_fp8_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* pre
     const bool dynamic = compact_sm_schedule && !is_mxfp8;
     const bool use_tma = can_use_fp8_tma_grouped(spec, experts.bank, tokens, use_atomic, dynamic);
     const int eff_tile_n = use_tma ? 128 : ((tile_n >= 128) ? 128 : (tile_n >= 64 ? 64 : (tile_n >= 32 ? 32 : (tile_n >= 16 ? 16 : 8))));
-    launch_moe_grouping(route_ids, route_weights, tokens, E, K, dynamic ? 0 : eff_tile_n, subset, validity,
+    const bool single    = dynamic && tokens <= kQuantTiles.upper[1];
+    const int group_cols = dynamic ? (single ? kQuantTiles.columns[1] : 0) : eff_tile_n;
+    launch_moe_grouping(route_ids, route_weights, tokens, E, K, group_cols, subset, validity,
                         hit_counter, scratch.grp, stream);
 
     const std::uint8_t* in_codes = preq_codes;
@@ -1267,9 +1273,10 @@ void launch_fp8_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* pre
         launch_zero_fp32_buffer(scratch.routed_sum, static_cast<std::size_t>(tokens) * H, stream);
     }
 
-    if (dynamic) { launch_expert_tiles(scratch.grp, E, kQuantTiles, stream); }
+    if (dynamic && !single) { launch_expert_tiles(scratch.grp, E, kQuantTiles, stream); }
     for_each_quant_tile(
-        scratch.grp, tokens, eff_tile_n, dynamic, [&](GroupedRoutingBuffers grp, int width) {
+        scratch.grp, tokens, group_cols, dynamic && !single,
+        [&](GroupedRoutingBuffers grp, int width) {
             if (use_tma && width == 128) return;
             const int max_jobs  = std::min(tokens * K, (tokens * K) / width + E);
             const int block_cap = sm_count * (dynamic ? 6 : grouped_waves_per_sm);

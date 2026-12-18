@@ -554,6 +554,52 @@ TEST_CASE("rope: 1D (SplitHalf/Interleaved/partial/inv_freq/YaRN), 2D Vision, 3D
         }
     }
 
+    // Fused axial Q/K with independent direct gains and distinct height/width coordinates.
+    for (int d : {64, 72}) {
+        CAPTURE(d);
+        constexpr int h = 16, t = 29;
+        constexpr float eps     = 1e-5F;
+        const std::size_t count = static_cast<std::size_t>(d) * h * t;
+        const auto q            = make_host_bf16(count, 4401, 2.0F);
+        const auto k            = make_host_bf16(count, 4402, 2.0F);
+        const auto qw           = make_host_bf16(d, 4403, 1.5F);
+        const auto kw           = make_host_bf16(d, 4404, 1.5F);
+        std::vector<std::int32_t> pos(2 * t);
+        for (int i = 0; i < t; ++i) {
+            pos[i]     = i / 7;
+            pos[t + i] = 11 + 3 * (i % 7);
+        }
+        DeviceBuffer dp(dev0, pos.size() * 4), dqw(dev0, d * 2), dkw(dev0, d * 2);
+        CanaryDeviceBuffer dq(dev0, count * 2), dk(dev0, count * 2);
+        h2d_sync(dp.data(), pos.data(), pos.size() * 4);
+        h2d_sync(dqw.data(), qw.data(), d * 2);
+        h2d_sync(dkw.data(), kw.data(), d * 2);
+        h2d_sync(dq.span().data, q.data(), count * 2);
+        h2d_sync(dk.span().data, k.data(), count * 2);
+        Tensor tp(dp.span(), DType::I32, {t, 2});
+        Tensor tqw(dqw.span(), DType::BF16, {d}), tkw(dkw.span(), DType::BF16, {d});
+        Tensor tq(dq.span(), DType::BF16, {d, h, t}), tk(dk.span(), DType::BF16, {d, h, t});
+        const RopeSpec spec{
+            .layout = RopeLayout::SplitHalf, .theta = 10000.F, .vision_2d_swap_axes = false};
+        capture_and_replay_graph(cuda_stream_of(exec), [&]() {
+            rmsnorm_rope(tp, tqw, tkw, eps, spec, tq, tk, exec, false);
+        });
+        const auto check = [&](const Tensor& out, const auto& input, const auto& gain) {
+            std::vector<std::uint16_t> got(count);
+            CUDA_CHECK(cudaMemcpy(got.data(), out.data, count * 2, cudaMemcpyDeviceToHost));
+            std::vector<double> w(d), ref;
+            for (int i = 0; i < d; ++i) { w[i] = bf16_bits_to_float(gain[i]); }
+            reference_rmsnorm_rope_f64(input, w, false, eps, pos, 2, d, h, t, spec, nullptr, ref);
+            const auto err = compare_bf16_vs_f64(got, ref);
+            CHECK(err.rel_l2 < 0.003);
+            CHECK(err.max_abs < 0.016);
+        };
+        check(tq, q, qw);
+        check(tk, k, kw);
+        CHECK(dq.verify_guards());
+        CHECK(dk.verify_guards());
+    }
+
     // 5. Negative error checks
     {
         DeviceBuffer d_bad(dev0, 256);

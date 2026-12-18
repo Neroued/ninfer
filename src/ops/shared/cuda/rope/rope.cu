@@ -204,6 +204,44 @@ __device__ __forceinline__ float2 load_norm_w2(const void* w, int pair_idx, bool
     return v;
 }
 
+// One half warp owns the two BF16 pairs per lane of a split-half D64 head.
+// Overlap Q/K and gain loads with the first warp's axial phase calculation.
+__launch_bounds__(128) __global__
+    void rmsnorm_rope_axial64_kernel(__nv_bfloat162* q, std::size_t q_stride, int hq,
+                                     const __nv_bfloat162* qw, __nv_bfloat162* k,
+                                     std::size_t k_stride, const __nv_bfloat162* kw,
+                                     const std::int32_t* positions, int tokens, int groups,
+                                     float exponent, float eps) {
+    __shared__ float sine[32], cosine[32];
+    const int tok    = static_cast<int>(blockIdx.x) / groups;
+    const int head   = (static_cast<int>(blockIdx.x) - tok * groups) * 8 + threadIdx.x / 16;
+    const int lane   = threadIdx.x % 16;
+    const bool key   = head >= hq;
+    auto* data       = key ? k + tok * k_stride + (head - hq) * 32 : q + tok * q_stride + head * 32;
+    const auto* gain = key ? kw : qw;
+    float2 a         = __bfloat1622float2(data[lane]);
+    float2 b         = __bfloat1622float2(data[lane + 16]);
+    const float2 wa  = __bfloat1622float2(gain[lane]);
+    const float2 wb  = __bfloat1622float2(gain[lane + 16]);
+
+    if (threadIdx.x < 32) {
+        const int pos = positions[tok + (threadIdx.x / 16) * tokens];
+        sincosf(static_cast<float>(pos) * exp2f(exponent * lane), &sine[threadIdx.x],
+                &cosine[threadIdx.x]);
+    }
+    const float ss  = a.x * a.x + a.y * a.y + b.x * b.x + b.y * b.y;
+    const float inv = rsqrtf(common::warp_sum<16>(ss) * (1.0F / 64.0F) + eps);
+    a.x *= inv * wa.x;
+    a.y *= inv * wa.y;
+    b.x *= inv * wb.x;
+    b.y *= inv * wb.y;
+    __syncthreads();
+    const float c0 = cosine[2 * lane], s0 = sine[2 * lane];
+    const float c1 = cosine[2 * lane + 1], s1 = sine[2 * lane + 1];
+    data[lane]      = __floats2bfloat162_rn(a.x * c0 - b.x * s0, a.y * c1 - b.y * s1);
+    data[lane + 16] = __floats2bfloat162_rn(b.x * c0 + a.x * s0, b.y * c1 + a.y * s1);
+}
+
 // Fast token-shared SMEM fused RMSNorm + RoPE for head_dim <= 256:
 // 1 CTA (256 threads = 8 warps) processes 8 heads of ONE token:
 //   - computes cos/sin[0..half_r) ONCE in SMEM (8x less SFU math!)
@@ -567,6 +605,23 @@ void rmsnorm_rope_impl(const Tensor& positions, const Tensor& qw, const Tensor* 
         common::check_disjoint(*k, *kw, "k and k_norm_weight", "rmsnorm_rope");
     }
     if (p.tokens == 0) { return; }
+
+    if (p.pos_mode == static_cast<int>(PosMode::Vision2D) && p.head_dim == 64 &&
+        p.rotary_dim == 64 && !p.interleaved && !p.vision_2d_swap && !p.inv_freq &&
+        p.attention_scale == 1.0F && !unit_offset && qw.dtype == DType::BF16 &&
+        (hq + hk) % 8 == 0 && (q_str | k_str) % 4 == 0 && common::is_aligned_ptr(q.data, 4) &&
+        common::is_aligned_ptr(qw.data, 4) &&
+        (!k || (common::is_aligned_ptr(k->data, 4) && common::is_aligned_ptr(kw->data, 4)))) {
+        const int groups = (hq + hk) / 8;
+        rmsnorm_rope_axial64_kernel<<<p.tokens * groups, 128, 0, cuda_stream_of(exec)>>>(
+            static_cast<__nv_bfloat162*>(q.data), q_str / 4, hq,
+            static_cast<const __nv_bfloat162*>(qw.data),
+            k ? static_cast<__nv_bfloat162*>(k->data) : nullptr, k_str / 4,
+            kw ? static_cast<const __nv_bfloat162*>(kw->data) : nullptr, p.positions, p.tokens,
+            groups, -std::log2(spec.theta) / 16.0F, epsilon);
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
 
     const std::int64_t total_rows = static_cast<std::int64_t>(p.tokens) * (hq + hk);
     auto launch                   = [&]<bool FW>() {

@@ -108,6 +108,10 @@ bool dispatch_mxfp8_swiglu(std::uint32_t id, const Mxfp8LaunchArgs& a, float cla
         return go_sk.template operator()<NativeFp8A16SlicedKSchedule<8, 4, 8, 128, 1>>();
     case kMxfp8A16Sliced_8x4_KW8_K256:
         return go_sk.template operator()<NativeFp8A16SlicedKSchedule<8, 4, 8, 256, 2>>();
+    case kMxfp8A16Sliced_8x4_KW8_K256_S1:
+        return go_sk.template operator()<NativeFp8A16SlicedKSchedule<8, 4, 8, 256, 1>>();
+    case kMxfp8A16Sliced_8x8_KW8_K256:
+        return go_sk.template operator()<NativeFp8A16SlicedKSchedule<8, 8, 8, 256, 1>>();
     case kMxfp8A16Sliced_8x8_KW8:
         return go_sk.template operator()<NativeFp8A16SlicedKSchedule<8, 8, 8, 128, 1>>();
     case kMxfp8A16Sliced_16x8_KW4:

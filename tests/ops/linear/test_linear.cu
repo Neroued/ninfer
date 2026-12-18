@@ -701,7 +701,7 @@ TEST_CASE("Split projections preserve parent bias indices and independent segmen
     struct Shape {
         QType qtype;
         int k, tokens;
-        std::array<int, 3> rows;
+        std::vector<int> rows;
         int padding;
         ActivationPolicy policy;
     };
@@ -715,12 +715,16 @@ TEST_CASE("Split projections preserve parent bias indices and independent segmen
         {QType::MXFP8, 1024, 129, {64, 128, 320}, 2, a8},
         {QType::BF16, 4096, 192, {63, 65, 128}, 1, a16},
         {QType::BF16, 128, 7, {96, 64, 96}, 2, a16},
+        {QType::BF16, 4096, 1, {512, 128, 128}, 0, a16},
+        {QType::BF16, 4096, 8, {512, 128, 128, 1536}, 0, a16},
+        {QType::BF16, 4096, 64, {512, 128, 128, 1536, 32}, 0, a16},
+        {QType::BF16, 4096, 256, {512, 128, 128, 1536, 32}, 0, a16},
         {QType::Q8_G32_FP16, 1024, 127, {129, 254, 129}, 1, a16},
         {QType::FP8_E4M3FN_BLOCK128X128_FP32, 1024, 128, {160, 192, 160}, 0, a8},
         {QType::NVFP4, 1024, 128, {160, 192, 160}, 0, ActivationPolicy::AllowA4},
     };
     for (const auto& c : cases) {
-        const int n = c.rows[0] + c.rows[1] + c.rows[2];
+        const int n = std::accumulate(c.rows.begin(), c.rows.end(), 0);
         CAPTURE(n);
         CAPTURE(c.tokens);
         auto wb = make_test_weight(dev, c.qtype, n, c.k, 0x6348ULL);
@@ -736,9 +740,9 @@ TEST_CASE("Split projections preserve parent bias indices and independent segmen
             c.qtype, wb.weight.layout, c.rows, c.k, c.policy, c.tokens, c.tokens, true);
         CanaryDeviceBuffer scratch(dev.device_id(), std::max<std::size_t>(bytes, 256));
         WorkspaceArena ws(scratch.span());
-        std::array<SplitOutputSlice, 3> slices{};
+        std::vector<SplitOutputSlice> slices(c.rows.size());
         std::vector<DeviceBuffer> buffers;
-        for (int j = 0; j < 3; ++j) {
+        for (std::size_t j = 0; j < slices.size(); ++j) {
             const int ld = c.rows[j] + 2 * c.padding;
             buffers.emplace_back(dev.device_id(), static_cast<std::size_t>(ld) * c.tokens * 2);
             buffers.back().fill(0x55);
@@ -749,7 +753,7 @@ TEST_CASE("Split projections preserve parent bias indices and independent segmen
         dev.synchronize();
         REQUIRE(scratch.verify_guards());
         int begin = 0;
-        for (int j = 0; j < 3; ++j) {
+        for (std::size_t j = 0; j < slices.size(); ++j) {
             const int ld = slices[j].dst.ne[0];
             std::vector<std::uint16_t> data(static_cast<std::size_t>(ld) * c.tokens);
             buffers[j].copy_to_host(data.data(), buffers[j].size());

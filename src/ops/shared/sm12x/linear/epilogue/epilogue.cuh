@@ -72,11 +72,20 @@ __device__ __forceinline__ void finish_scalar_row(const Output& output, const Ep
                                                   int row, int token_begin,
                                                   const float (&values)[Tokens],
                                                   int active_tokens) {
+    // A GEMV lane owns one row across all active tokens. Resolve the
+    // destination once, keeping the parent row for bias and residual reads.
+    const auto& dst = [&]() -> decltype(auto) {
+        if constexpr (std::is_same_v<Output, SplitBf16Output>) {
+            return output.bind_tile(row, 1).as_shifted();
+        } else {
+            return output;
+        }
+    }();
 #pragma unroll
     for (int t = 0; t < Tokens; ++t) {
         if (t < active_tokens) {
             const int gt = token_begin + t;
-            output.store(row, gt, epilogue.apply(row, gt, values[t]));
+            dst.store(row, gt, epilogue.apply(row, gt, values[t]));
         }
     }
 }
@@ -380,7 +389,8 @@ make_warp_fragment_store(const BaseEpilogue& ep) {
 // Supports ContiguousBf16Output (full uint4 vector store) AND SplitBf16Output (auto-resolves
 // single-segment tiles to the exact same uint4 vector store!).
 template <int BR, int BT, int WR, int WT, int ProducerThreads, int TotalThreads,
-          bool FullTokens, bool PredicatedRows, bool TokenWindow, class Output, class Epilogue>
+          bool FullTokens, bool PredicatedRows, bool TokenWindow, bool Streaming = false,
+          bool ConsumerSubset = false, class Output, class Epilogue>
 __device__ __forceinline__ void
 finish_mma_tile_vectorized(const Output& output, const Epilogue& epilogue, unsigned char* scratch,
                            float (&accum)[WR / 16][WT / 8][4], int row_begin, int token_begin,
@@ -397,7 +407,9 @@ finish_mma_tile_vectorized(const Output& output, const Epilogue& epilogue, unsig
 
     if (static_cast<int>(threadIdx.x) >= ProducerThreads) {
         const int tid  = static_cast<int>(threadIdx.x) - ProducerThreads;
-        if (tid == 0) { pdl::trigger_dependents(); }
+        if constexpr (!ConsumerSubset) {
+            if (tid == 0) { pdl::trigger_dependents(); }
+        }
         const int warp = tid >> 5;
         const int lane = tid & 31;
         const int wm   = warp / kWarpsN;
@@ -444,7 +456,11 @@ finish_mma_tile_vectorized(const Output& output, const Epilogue& epilogue, unsig
             }
         }
     }
-    __syncthreads();
+    if constexpr (ConsumerSubset) {
+        asm volatile("bar.sync 1, %0;" ::"r"(TotalThreads) : "memory");
+    } else {
+        __syncthreads();
+    }
 
     if constexpr (std::is_same_v<Output, ContiguousBf16Output>) {
         const bool vec_ok = (!PredicatedRows) || output.can_vector_store(row_begin, BR, rows);
@@ -454,7 +470,14 @@ finish_mma_tile_vectorized(const Output& output, const Epilogue& epilogue, unsig
             const int gt = token_begin + lt;
             if ((FullTokens || gt < tokens) && (!TokenWindow || gt >= first_token)) {
                 if (vec_ok) {
-                    output.store_vector(row_begin + lr, gt, common::load_vec<uint4>(at(lr, lt)));
+                    const auto v = common::load_vec<uint4>(at(lr, lt));
+                    if constexpr (Streaming) {
+                        asm volatile("st.global.cs.v4.u32 [%0], {%1,%2,%3,%4};"
+                                     : : "l"(output.at(row_begin + lr, gt)), "r"(v.x), "r"(v.y),
+                                         "r"(v.z), "r"(v.w) : "memory");
+                    } else {
+                        output.store_vector(row_begin + lr, gt, v);
+                    }
                 } else {
                     const __nv_bfloat16* src = at(lr, lt);
 #pragma unroll
@@ -469,15 +492,20 @@ finish_mma_tile_vectorized(const Output& output, const Epilogue& epilogue, unsig
     } else if constexpr (std::is_same_v<Output, SplitBf16Output>) {
         ContiguousBf16Output fast_out{};
         int fast_row0 = 0;
-        const bool is_fast = (!PredicatedRows || row_begin + BR <= rows) &&
-                             output.try_resolve_contiguous(row_begin, BR, fast_out, fast_row0);
+        // A partial CTA can still contain only complete vectors in the
+        // final segment. Bind just the live rows and skip the padded vectors.
+        const int valid = PredicatedRows ? min(BR, rows - row_begin) : BR;
+        const bool is_fast = (valid & 7) == 0 &&
+                             output.try_resolve_contiguous(row_begin, valid, fast_out, fast_row0);
         for (int vec = static_cast<int>(threadIdx.x); vec < BT * (BR / 8); vec += TotalThreads) {
             const int lt = vec / (BR / 8);
             const int lr = (vec - lt * (BR / 8)) * 8;
             const int gt = token_begin + lt;
             if ((FullTokens || gt < tokens) && (!TokenWindow || gt >= first_token)) {
                 if (is_fast) {
-                    fast_out.store_vector(fast_row0 + lr, gt, common::load_vec<uint4>(at(lr, lt)));
+                    if (!PredicatedRows || lr < valid) {
+                        fast_out.store_vector(fast_row0 + lr, gt, common::load_vec<uint4>(at(lr, lt)));
+                    }
                 } else {
                     const __nv_bfloat16* src = at(lr, lt);
 #pragma unroll

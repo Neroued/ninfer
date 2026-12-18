@@ -176,7 +176,7 @@ TEST_CASE("BF16 EVERY generic pool kernel + Uniform Split-K + TailWave Split-K m
 namespace {
 
 bool verify_pool(DeviceContext& dev, QType qtype, int n, int k, int t, ActivationPolicy policy,
-                 double a16_tol, double quantized_tol, int uniform_splits = 0) {
+                 double a16_tol, double quantized_tol, int uniform_splits = 0, bool with_bias = false) {
     if (!common::target_capabilities().supports_linear_qtype(qtype)) { return false; }
     const auto exec = dev.compute_view();
     auto wb = make_test_weight(dev, qtype, n, k, 0x555ULL ^ t);
@@ -184,15 +184,20 @@ bool verify_pool(DeviceContext& dev, QType qtype, int n, int k, int t, Activatio
         wb.weight.input_scale = 16.0F;
     }
     prepare_test_weight(wb, exec);
-    const auto candidates = tuning::inspect_linear_pool(qtype, wb.weight.layout, n, k, t, policy);
+    const auto candidates = tuning::inspect_linear_pool(qtype, wb.weight.layout, n, k, t, policy, with_bias);
     if (candidates.empty()) { return false; }
 
     const auto h_x = make_host_bf16(static_cast<std::size_t>(k) * t, 0x666ULL ^ t);
     DeviceBuffer d_x(dev.device_id(), h_x.size() * sizeof(h_x[0]));
     CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x.data(), d_x.size(), cudaMemcpyHostToDevice, cuda_stream_of(exec)));
     const Tensor x(d_x.span(), DType::BF16, {k, t});
+    const auto bias = make_host_bf16(n, 0xBA5ULL);
+    DeviceBuffer d_bias(dev.device_id(), bias.size() * sizeof(bias[0]));
+    if (with_bias) { d_bias.copy_from_host(bias.data(), d_bias.size()); }
+    const Tensor b(d_bias.span(), DType::BF16, {n});
     std::vector<double> ref;
-    reference_linear_f64(wb.host_view, h_x.data(), t, nullptr, nullptr, {}, ref);
+    reference_linear_f64(wb.host_view, h_x.data(), t, with_bias ? bias.data() : nullptr,
+                         nullptr, {}, ref);
 
     std::vector<std::uint16_t> got(ref.size());
     CanaryDeviceBuffer d_out(dev.device_id(), got.size() * sizeof(got[0]));
@@ -211,7 +216,8 @@ bool verify_pool(DeviceContext& dev, QType qtype, int n, int k, int t, Activatio
         CanaryDeviceBuffer workspace(dev.device_id(), workspace_bytes);
         WorkspaceArena ws(workspace.span());
         tuning::launch_linear_pool_candidate(candidate.kernel_id, split_k, candidate.raster, x,
-                                              wb.weight, out, policy, ws, exec);
+                                              wb.weight, out, policy, ws, exec,
+                                              {.bias = with_bias ? &b : nullptr});
         dev.synchronize();
         CHECK(workspace.verify_guards());
         CHECK(d_out.verify_guards());
@@ -247,6 +253,10 @@ TEST_CASE("Quantized linear pool candidates match the FP64 reference") {
         covered += verify_pool(dev, QType::INT4_G256_FP32, 256, 1024, t, a8, 3.0e-2, 8.0e-2) ? 1 : 0;
     }
     (void)verify_pool(dev, QType::FP8_E4M3FN_BLOCK128X128_FP32, 192, 128, 129, a16, 2.0e-2, 0.0);
+    for (bool with_bias : {false, true}) {
+        covered += verify_pool(dev, QType::MXFP8, 256, 1024, 128, a8, 2.0e-2, 8.0e-2,
+                               0, with_bias) ? 1 : 0;
+    }
     (void)verify_pool(dev, QType::MXFP8, 128, 128, 33, a16, 2.0e-2, 0.0);
     for (int t : {1, 3, 17, 65}) {
         (void)verify_pool(dev, QType::Q8_G32_FP16, 96, 192, t, a16, 1.5e-2, 0.0);

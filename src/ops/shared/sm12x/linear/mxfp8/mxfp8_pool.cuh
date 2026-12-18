@@ -91,6 +91,8 @@ enum Mxfp8KernelId : std::uint32_t {
     kMxfp8A16Sliced_32x8_KW4   = 5020,
     kMxfp8A16Sliced_32x16_KW4  = 5021,
     kMxfp8A16Sliced_32x32_KW4  = 5022,
+    kMxfp8A16Sliced_8x4_KW8_K256_S1 = 5024,
+    kMxfp8A16Sliced_8x8_KW8_K256 = 5025,
     // A16 MMA (T=1..inf, universal fallback K % 128 == 0 + A16Only engine)
     kMxfp8A16Mma_32x8_K128     = 5031,
     kMxfp8A16Mma_32x32_K128    = 5032,
@@ -124,6 +126,7 @@ enum Mxfp8KernelId : std::uint32_t {
     kMxfp8A8Tma_96x256_K128_S2_LDG  = 5068,
     kMxfp8A8Tma_192x128_K128_S2_LDG = 5069,
     kMxfp8A8Tma_128x192_K128_S2_LDG = 5070,
+    kMxfp8A8Tma_128x128_K128_W64 = 5071,
 };
 
 struct Mxfp8LaunchArgs {

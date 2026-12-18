@@ -536,8 +536,20 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void mxfp8_a8_tma_
                 return;
             }
         }
-        native_fp8_finish<Consumer, Full>(output, epilogue, storage, accum, row_begin, token_begin,
-                                          p.rows, p.tokens);
+        // The retired staging area is large enough to transpose a complete
+        // square tile. Only the consumer warps participate in this barrier.
+        if constexpr (SplitMode == 0 && Full && BR == 128 && BT == 128 &&
+                      std::is_same_v<Output, ContiguousBf16Output> &&
+                      (std::is_base_of_v<IdentityEpilogue, Epilogue> ||
+                       std::is_base_of_v<BiasEpilogue, Epilogue>)) {
+            static_assert(Storage::kStorageBytes >= BR * BT * sizeof(__nv_bfloat16));
+            finish_mma_tile_vectorized<BR, BT, S::kWarpRows, S::kWarpTokens, 0,
+                                       S::kConsumerThreads, true, false, false, true, true>(
+                output, epilogue, storage, accum, row_begin, token_begin, p.rows, p.tokens);
+        } else {
+            native_fp8_finish<Consumer, Full>(output, epilogue, storage, accum, row_begin, token_begin,
+                                              p.rows, p.tokens);
+        }
     }
 }
 
@@ -682,7 +694,12 @@ void launch_mxfp8_a8_tma(const Mxfp8A8Operands& p, Output output, Epilogue epilo
             }
         };
         const auto selected = [&]<bool TmaScales>(std::bool_constant<TmaScales> ts) {
-            if (p.tokens % S::kBlockTokens == 0 && p.rows % S::kBlockRows == 0)
+            bool full = p.tokens % S::kBlockTokens == 0 && p.rows % S::kBlockRows == 0;
+            if constexpr (S::kBlockRows == 128 && S::kBlockTokens == 128 &&
+                          std::is_same_v<Output, ContiguousBf16Output>) {
+                full = full && (reinterpret_cast<std::uintptr_t>(output.data) & 15) == 0;
+            }
+            if (full)
                 launch(ts, std::true_type{});
             else
                 launch(ts, std::false_type{});

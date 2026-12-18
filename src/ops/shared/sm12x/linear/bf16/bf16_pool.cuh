@@ -53,7 +53,7 @@ enum Bf16KernelId : std::uint32_t {
     kBf16Tma_64x32_K64      = 1042,
     kBf16Tma_64x64_K64      = 1043, // 4 compute warps (WM=32, WN=32), S=3, 2 CTAs/SM!
     kBf16Tma_64x64_K64_S2   = 1053, // 8 compute warps (WM=32, WN=16), S=2, 32 KiB SMEM, 3 CTAs/SM!
-    kBf16Tma_64x64_K128     = 1044, // 4 compute warps (WM=32, WN=32), S=2, BK=128!
+    kBf16Tma_64x64_K128     = 1044, // 8 compute warps, 3 stages, 96 KiB
     kBf16Tma_64x80_K64      = 1045,
     kBf16Tma_64x96_K64      = 1046,
     kBf16Tma_64x128_K64     = 1047, // WM=32, WN=32, S=2, 2 CTAs/SM!
@@ -260,8 +260,8 @@ inline constexpr GemmKernelSpec kSpecTma_64x64_K64{
 inline constexpr GemmKernelSpec kSpecTma_64x64_K128{
     .archetype = sm12x::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,
     .tma_pipe = TmaPipeMode::WarpSpecialized,
-    .tile = {.m = 64, .n = 64, .k = 128}, .warp = {.m = 32, .n = 32, .k_warps = 1},
-    .pipe = {.stages = 2, .min_blocks = 1},
+    .tile = {.m = 64, .n = 64, .k = 128}, .warp = {.m = 32, .n = 16, .k_warps = 1},
+    .pipe = {.stages = 3, .min_blocks = 1},
 };
 inline constexpr GemmKernelSpec kSpecTma_64x80_K64{
     .archetype = sm12x::KernelArchetype::TmaMma, .split_k = common::SplitKCapability::Both,

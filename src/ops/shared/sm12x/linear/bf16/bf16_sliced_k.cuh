@@ -234,6 +234,16 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_sli
         }
     } else {
         if (tid == 0) { pdl::trigger_dependents(); }
+        // A thread reduces the same output row in each pass. Segment
+        // boundaries may be inside the CTA, so bind at row granularity.
+        static_assert(kThreads % BM == 0);
+        const auto& dst = [&]() -> decltype(auto) {
+            if constexpr (std::is_same_v<Output, SplitBf16Output>) {
+                return output.bind_tile(row0 + tid % BM, 1).as_shifted();
+            } else {
+                return output;
+            }
+        }();
         for (int idx = tid; idx < kTileElems; idx += kThreads) {
             const int lt = idx / BM;
             const int lr = idx - lt * BM;
@@ -243,7 +253,7 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_sli
                 float sum = partial[idx];
 #pragma unroll
                 for (int kw = 1; kw < kKWarps; ++kw) { sum += partial[kw * kTileElems + idx]; }
-                output.store(gr, gt, epilogue.apply(gr, gt, sum));
+                dst.store(gr, gt, epilogue.apply(gr, gt, sum));
             }
         }
     }

@@ -40,7 +40,7 @@ inline constexpr auto kDefaultBf16Descriptors = std::to_array<sm12x::KernelDescr
     make_kernel_descriptor(kBf16Tma_64x32_K64,    "bf16_tma_64x32_k64",    kSpecTma_64x32_K64,    36992, 1, 8,   1, kMaxT, 0.90, 0.78, 1.1),
     make_kernel_descriptor(kBf16Tma_64x64_K64,    "bf16_tma_64x64_k64",    kSpecTma_64x64_K64,    49280, 1, 8,   1, kMaxT, 0.93, 0.86, 1.1),
     make_kernel_descriptor(kBf16Tma_64x64_K64_S2, "bf16_tma_64x64_k64_s2", kSpecTma_64x64_K64_S2, 32896, 1, 8,   1, kMaxT, 0.93, 0.88, 1.1),
-    make_kernel_descriptor(kBf16Tma_64x64_K128,   "bf16_tma_64x64_k128",   kSpecTma_64x64_K128,   65664, 1, 128, 1, kMaxT, 0.92, 0.88, 1.1),
+    make_kernel_descriptor(kBf16Tma_64x64_K128,   "bf16_tma_64x64_k128",   kSpecTma_64x64_K128,   98432, 1, 128, 1, kMaxT, 0.92, 0.88, 1.1),
     make_kernel_descriptor(kBf16Tma_64x80_K64,    "bf16_tma_64x80_k64",    kSpecTma_64x80_K64,    36992, 1, 8,   1, kMaxT, 0.90, 0.86, 1.1),
     make_kernel_descriptor(kBf16Tma_64x96_K64,    "bf16_tma_64x96_k64",    kSpecTma_64x96_K64,    41088, 1, 8,   1, kMaxT, 0.90, 0.87, 1.1),
     make_kernel_descriptor(kBf16Tma_64x128_K64,   "bf16_tma_64x128_k64",   kSpecTma_64x128_K64,   49280, 1, 8,   1, kMaxT, 0.93, 0.92, 1.1),

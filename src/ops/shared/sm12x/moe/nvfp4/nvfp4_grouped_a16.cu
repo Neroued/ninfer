@@ -384,7 +384,7 @@ __device__ __forceinline__ void contract(Tile<S>& tile, int row0, Matrix weight,
     common::cp_wait<0>();
 }
 
-template <class S, bool Compressed, int Subtiles>
+template <class S, bool Compressed, int Subtiles, int StaticHidden = 0>
 __global__
 __launch_bounds__(S::threads,
                   S::fp16_product&& S::columns == 64 && S::k_step == 128 && S::stages == 1
@@ -393,6 +393,10 @@ __launch_bounds__(S::threads,
                                         GroupedRoutingBuffers groups, Product product, float* sum,
                                         int hidden, ClampedSwiGluAct activation, int row_window) {
     constexpr bool Gate = S::gate;
+    if constexpr (StaticHidden) {
+        hidden        = StaticHidden;
+        product.width = StaticHidden / 4;
+    }
     const int jobs      = groups.select_jobs();
     const int row_tiles = (Gate ? product.width : hidden) / S::feature_rows;
     // Keep the full down projection together for short, imbalanced
@@ -630,9 +634,12 @@ void launch_nvfp4_grouped_a16(const __nv_bfloat16* x, int tokens, const RoutedMo
     constexpr ExpertTiles ordinary{{2, 8, 32, 128, 192}, {2, 8, 32, 64, 64, 64}};
     auto tiles      = ordinary;
     const bool wide = half && i >= h / 2;
-    if (wide) {
-        // Only the wide path has a bucket whose every job contains
-        // two nonempty halves. Keep both in one descriptor.
+    // For the short 4:1 projection, specialize the two-panel contraction
+    // so both strides are constants in the dequantization and MMA loop.
+    constexpr int short_hidden = 4096;
+    const bool paired          = wide || (half && h == short_hidden && i == h / 4 && tokens <= 128);
+    if (paired) {
+        // Both 64-column halves are live. Keep them in a single descriptor.
         tiles.upper[2] = tiles.columns[2] = 64;
         tiles.columns[3]                  = 128;
     } else if (half) {
@@ -652,19 +659,20 @@ void launch_nvfp4_grouped_a16(const __nv_bfloat16* x, int tokens, const RoutedMo
             vector_down<Compressed><<<6 * sms, 128, 0, stream>>>(weights, grp, product, h, sum);
         CUDA_CHECK(cudaGetLastError());
         auto run = [&]<int B, int Rows, int KStep, int Stages, int Columns = 0, int Subtiles = 1,
-                       bool Reg = false>() {
+                       bool Reg = false, int Hidden = 0>() {
             if (tokens <= tiles.upper[B - 1]) return;
             constexpr int width   = Columns ? Columns : ordinary.columns[B];
             using S               = Schedule<Gate, Rows, width, KStep, Stages, Fp16, Reg>;
-            constexpr auto kernel = grouped<S, Compressed, Subtiles>;
-            const int shared      = common::prepare_shared<sizeof(Tile<S>), kernel>(dev);
+
             grp.bucket            = B;
             // Keep related column tiles close in L2. Rotate partial jobs
             // across CTAs when the number of columns is not a tile multiple.
             const int queue = Subtiles == 2 ? 6 : B >= 4 || (B == 3 && i < h / 2) ? 3 : 6;
-            constexpr int window = B == 3 && Subtiles == 2 ? 8 : 4;
-            kernel<<<queue * sms - (B >= 3), S::threads, shared, stream>>>(x, weights, grp, product,
-                                                                           sum, h, activation, window);
+            const int window      = B == 3 && Subtiles == 2 && wide ? 8 : 4;
+            constexpr auto kernel = grouped<S, Compressed, Subtiles, Hidden>;
+            const int shared      = common::prepare_shared<sizeof(Tile<S>), kernel>(dev);
+            kernel<<<queue * sms - (B >= 3), S::threads, shared, stream>>>(
+                x, weights, grp, product, sum, h, activation, window);
             CUDA_CHECK(cudaGetLastError());
         };
         if (tokens <= 8 && h >= 256 && i >= 256)
@@ -672,9 +680,12 @@ void launch_nvfp4_grouped_a16(const __nv_bfloat16* x, int tokens, const RoutedMo
         else
             run.template operator()<1, 128, 128, 1>();
         if constexpr (Fp16) {
-            if (wide) {
+            if (paired) {
                 run.template operator()<2, 128, 128, 1, 64>();
-                run.template operator()<3, 128, 128, 1, 64, 2, Gate>();
+                if (wide)
+                    run.template operator()<3, 128, 128, 1, 64, 2, Gate>();
+                else
+                    run.template operator()<3, 128, 128, 1, 64, 2, false, short_hidden>();
             } else {
                 run.template operator()<2, 128, 128, 1>();
                 run.template operator()<3, 128, 128, 1>();

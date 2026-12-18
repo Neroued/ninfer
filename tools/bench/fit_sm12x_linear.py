@@ -468,8 +468,13 @@ def fit_single_kernel_stage1(args):
             pred = eval_single_plan(hw, km, m, n, k, skm, sks, p[0], p[1], p[2], p[3], p[4])
             r = math.log(max(pred, 1e-6) / max(actual, 1e-6))
             s += w * huber(r, 0.06)
-        # Gentle tie-breaking prior on cta_lat_ns_per_k (allows true 5+ ns/K single-CTA latency)
-        return (s / tot_w) + 0.00004 * p[4] * p[4]
+        # Gentle tie-breaking priors prevent unidentifiable mma_eff / fixed_us
+        # from drifting to degenerate ceiling/zero values when L2/HBM dominates.
+        mma_anchor = 0.08 if km.archetype in ("gemv", "simt") else 0.50
+        return ((s / tot_w)
+                + 0.00004 * p[4] * p[4]
+                + 1e-4 * (p[1] - mma_anchor) ** 2
+                + 1e-5 * (p[2] - 4.0) ** 2)
 
     # Coarse multi-start over (bw, mma, fixed_us, cta_lat_ns_per_k)
     best_l = loss(best_p)

@@ -77,7 +77,15 @@ template <Traffic Mode>
 __global__ void stream_kernel(const uint4* src, uint4* dst, unsigned* checksum, unsigned* ids,
                               int count) {
     const int tid    = blockIdx.x * blockDim.x + threadIdx.x;
-    const int stride = gridDim.x * blockDim.x;
+    // The saturation experiment fixes the number of CTAs. Divide whole
+    // coalesced loads evenly and give each block one contiguous interval.
+    const int width = blockDim.x;
+    const int tiles = (count + width - 1) / width;
+    const int share = tiles / int(gridDim.x);
+    const int extra = tiles % int(gridDim.x);
+    const int block = blockIdx.x;
+    const int begin = (block * share + min(block, extra)) * width;
+    const int end = min(count, begin + (share + (block < extra)) * width);
     if (!threadIdx.x) {
         unsigned id;
         asm volatile("mov.u32 %0, %%smid;" : "=r"(id));
@@ -85,7 +93,7 @@ __global__ void stream_kernel(const uint4* src, uint4* dst, unsigned* checksum, 
     }
     uint4 sum{};
 #pragma unroll 8
-    for (int i = tid; i < count; i += stride) {
+    for (int i = begin + threadIdx.x; i < end; i += width) {
         if constexpr (Mode == Traffic::Write) {
             const unsigned x = i * 2654435761u;
             dst[i]           = make_uint4(x, x ^ 0xb24d08d9u, ~x, x + 17u);
@@ -258,8 +266,16 @@ struct Probe {
             sink.copy_to_host(v.data(), v.size() * sizeof(unsigned));
             return std::accumulate(v.begin(), v.end(), 0u, std::bit_xor<>{});
         };
-        const auto read = run.template operator()<Traffic::Read>(sm * 8, bytes);
-        const auto ref  = checksum(sm * 8);
+        constexpr int read_blocks = bytes / (sizeof(uint4) * kReadThreads);
+        const auto us = time([&] {
+            l2_flush_read_kernel<<<read_blocks, kReadThreads, 0, stream>>>(
+                src, bytes / sizeof(uint4), sums);
+            CUDA_CHECK(cudaGetLastError());
+        });
+        const double read = bytes / (1e3 * us);
+        std::vector<unsigned> checks(read_blocks);
+        sink.copy_to_host(checks.data(), checks.size() * sizeof(unsigned));
+        const auto ref = std::accumulate(checks.begin(), checks.end(), 0u, std::bit_xor<>{});
         if (!ref) throw std::runtime_error("missing read checksum");
         const auto write_short = run.template operator()<Traffic::Write>(sm * 8, bytes);
         const auto write       = run.template operator()<Traffic::Write>(sm * 8, write_bytes);

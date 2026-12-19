@@ -126,8 +126,11 @@ double measure_external(const DeviceContext& dev, const Tensor& x, const Weight&
         CUDA_CHECK(cudaGetLastError());
     };
     if (!bf) {
-        packed          = DeviceBuffer(dev.device_id(), common::align_up<256>(std::size_t(n) * k) +
-                                                            std::size_t(n) * (4 + k / 16));
+        const auto bytes = row     ? fp8_row::fp8_a8_packet_bytes(n, k)
+                           : block ? fp8_block::fp8_block_a8_packet_bytes(n, k)
+                           : mx    ? mxfp8::mxfp8_a8_packet_bytes(n, k)
+                                   : nvfp4::nvfp4_a4_packet_bytes(n, k, nvfp4::Nvfp4ScaleLayout::RowMajor);
+        packed = DeviceBuffer(dev.device_id(), bytes);
         b               = packed.data();
         const auto mode = row     ? CUBLASLT_MATMUL_MATRIX_SCALE_OUTER_VEC_32F
                           : block ? CUBLASLT_MATMUL_MATRIX_SCALE_BLK128x128_32F

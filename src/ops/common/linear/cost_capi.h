@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define NINFER_LINEAR_COST_CAPI_VERSION 1
+#define NINFER_LINEAR_COST_CAPI_VERSION 2
 #define NINFER_COST_ARCH_SM12X 1
 #define NINFER_COST_ARCH_IVCORE30 2
 
@@ -16,6 +16,7 @@ extern "C" {
 typedef struct {
     double fixed_us, eff_bw_gbps, two_pass_bw_factor;
     int32_t two_pass_k_threshold;
+    double resident_eff_bw_gbps;
 } NinferCostAux;
 
 typedef struct {
@@ -80,6 +81,8 @@ typedef struct {
  * Workspace is the maximum over legal plans at this exact problem size. */
 int ninfer_cost_eval_plan(const NinferCostSample* sample, double* us);
 int ninfer_cost_batch_eval(const NinferCostSample* samples, uint32_t count, double* us);
+/* One byte per sample, true only for the raster used by production routing. */
+int ninfer_cost_batch_raster_match(const NinferCostSample* samples, uint32_t count, uint8_t* matches);
 int ninfer_cost_enumerate_legal_plans(const NinferCostHardware* hw, const NinferCostProblem* problem,
     const NinferCostKernel* kernels, uint32_t count, NinferCostPlan* plans,
     uint32_t capacity, uint32_t* required);

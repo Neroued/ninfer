@@ -95,8 +95,9 @@ constexpr std::array kDefaultQ6Descriptors = std::to_array<KernelDescriptor>({
     mk(kQ6TmaPref_128x128_K64, "q6_tma_pref_128x128_k64", KernelArchetype::TmaMma, 128, 128,  64, 1, 1, 58368, 128, 128, 65, kMaxT, 0.68, 0.80, 1.80, SplitKCapability::Both, 16, true),
 });
 
-// Independent curated 8-kernel Q6 SwiGLU specialist pool.
+// Independent curated specialist Q6 SwiGLU specialist pool.
 constexpr std::array kQ6SwigluDescriptors = std::to_array<KernelDescriptor>({
+    mk(kQ6Sliced_32x32_W4_S2, "q6_swiglu_sliced_32x32_w4_s2", KernelArchetype::SlicedKMma, 32, 32, 256, 4, 2, 45568, 2, 128,  1, kMaxT, 0.92, 0.74, 0.90, SplitKCapability::None, 4, false),
     mk(kQ6Direct_R2_T4_W4,    "q6_swiglu_direct_r2_t4_w4",    KernelArchetype::Simt,        2,   4, 1024, 4, 8,     0,  2, 128, 1,     8, 0.92, 0.08, 0.60, SplitKCapability::None, 4, false),
     mk(kQ6Sliced_16x8_W4,     "q6_swiglu_sliced_16x8_w4",     KernelArchetype::SlicedKMma, 16,   8,  256, 4, 5, 16384,  2, 128, 1, kMaxT, 0.91, 0.56, 0.70, SplitKCapability::None, 4, false),
     mk(kQ6Sliced_32x16_W4,    "q6_swiglu_sliced_32x16_w4",    KernelArchetype::SlicedKMma, 32,  16,  256, 4, 3, 29184,  2, 128, 9, kMaxT, 0.92, 0.68, 0.80, SplitKCapability::None, 4, false),

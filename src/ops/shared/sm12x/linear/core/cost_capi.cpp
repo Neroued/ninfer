@@ -1,4 +1,5 @@
 #include "common/linear/cost_capi.h"
+#include "shared/sm12x/linear/fp8_common/native_raster.h"
 #include "shared/sm12x/linear/core/cost_model_v2.h"
 
 namespace {
@@ -68,7 +69,7 @@ LinearProblemDesc convert(const NinferCostProblem& x) {
             x.workspace_limit};
 }
 
-KernelMeta convert(const NinferCostKernel& x) {
+KernelMeta convert(const NinferCostKernel& x, const NinferCostProblem& p) {
     return {x.id,
             CostPrototype(x.prototype),
             ActivationPath(x.act_path),
@@ -95,7 +96,13 @@ KernelMeta convert(const NinferCostKernel& x) {
             x.static_smem_bytes,
             x.real_occ,
             x.fixed_split_k,
-            x.internal_partial_bytes};
+            x.internal_partial_bytes,
+            static_cast<uint8_t>(sm12x::fp8_native::fixed_row_group(
+                QType(p.qtype), CostPrototype(x.prototype), ActivationPath(x.act_path), x.bm, x.bn,
+                ProjectionKind(p.kind) == ProjectionKind::SwiGlu, x.id)),
+            sm12x::fp8_native::fixed_raster_order(
+                QType(p.qtype), CostPrototype(x.prototype), ActivationPath(x.act_path), x.bm, x.bn,
+                ProjectionKind(p.kind) == ProjectionKind::SwiGlu, x.id)};
 }
 
 KernelCalibV2 convert(const NinferCostCalib& x) {
@@ -110,7 +117,8 @@ KernelCalibV2 convert(const NinferCostCalib& x) {
 }
 
 AuxKernelCostModel convert(const NinferCostAux& a) {
-    return {a.fixed_us, a.eff_bw_gbps, a.two_pass_k_threshold, a.two_pass_bw_factor};
+    return {a.fixed_us, a.eff_bw_gbps, a.two_pass_k_threshold, a.two_pass_bw_factor,
+            a.resident_eff_bw_gbps};
 }
 
 PathMeasurements measured(const NinferCostKernel& x) {
@@ -132,15 +140,15 @@ NinferCostPlan encode(uint32_t i, Plan x) {
 
 template <class Emit>
 int visit(const NinferCostHardware* hw, const NinferCostProblem* p, const NinferCostKernel* kernels,
-          uint32_t count, Emit emit) {
+          uint32_t count, Emit emit, bool all_rasters = true) {
     if (int r = check(hw, p)) return r;
     if (!kernels && count) return -1;
     const auto h       = convert(*hw);
     const auto problem = convert(*p);
     for (uint32_t i = 0; i < count; ++i) {
         if (!valid(kernels[i])) return -1;
-        const auto meta = convert(kernels[i]);
-        enumerate(h, problem, meta, [&](Plan plan) { emit(i, plan, h, problem, meta); });
+        const auto meta = convert(kernels[i], *p);
+        enumerate(h, problem, meta, [&](Plan plan) { emit(i, plan, h, problem, meta); }, all_rasters);
     }
     return 0;
 }
@@ -154,7 +162,7 @@ int ninfer_cost_eval_plan(const NinferCostSample* s, double* us) {
                     {RasterOrder(p.raster), p.group_size},
                     p.workspace_bytes};
     if (p.group_size <= 0 || (p.mode == 2 && p.tail_tiles <= 0)) return -1;
-    *us = evaluate(convert(s->hw), convert(s->problem), convert(s->kernel), convert(s->calib), plan,
+    *us = evaluate(convert(s->hw), convert(s->problem), convert(s->kernel, s->problem), convert(s->calib), plan,
                    measured(s->kernel))
               .total_us;
     return std::isfinite(*us) ? 0 : -1;
@@ -164,6 +172,18 @@ int ninfer_cost_batch_eval(const NinferCostSample* s, uint32_t n, double* us) {
     if (n && (!s || !us)) return -1;
     for (uint32_t i = 0; i < n; ++i)
         if (int r = ninfer_cost_eval_plan(s + i, us + i)) return r;
+    return 0;
+}
+
+int ninfer_cost_batch_raster_match(const NinferCostSample* samples, uint32_t n, uint8_t* matches) {
+    if (n && (!samples || !matches)) return -1;
+    for (uint32_t i = 0; i < n; ++i) {
+        const auto& s = samples[i];
+        if (!valid(s.kernel)) return -1;
+        if (int r = check(&s.hw, &s.problem)) return r;
+        const auto choice = choose_raster(convert(s.hw), convert(s.problem), convert(s.kernel, s.problem));
+        matches[i] = int(choice.order) == s.plan.raster && choice.group_size == s.plan.group_size;
+    }
     return 0;
 }
 
@@ -194,7 +214,7 @@ int ninfer_cost_select_best(const NinferCostHardware* hw, const NinferCostProble
                       *us   = cost;
                       *plan = encode(i, x);
                   }
-              });
+              }, false);
     if (rc) return rc;
     return std::isfinite(*us) ? 0 : -4;
 }

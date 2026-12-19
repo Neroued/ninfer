@@ -61,6 +61,7 @@ bool dispatch_bf16_swiglu_small(std::uint32_t id, const Bf16LaunchArgs& a, float
     case kBf16Sliced_32x16_KW4:    return go_sk.template operator()<kSpecSliced_32x16_KW4>();
 
     case kBf16CpAsync_32x16_K64:  return go_cpasync.template operator()<kSpecCpAsync_32x16_K64>();
+    case kBf16CpAsync_32x64_K256:  return go_cpasync.template operator()<kSpecCpAsync_32x64_K256>();
     default: return false;
     }
 }

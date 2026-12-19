@@ -21,6 +21,7 @@ struct AuxKernelCostModel {
     double eff_bw_gbps = 0.0;
     std::int32_t two_pass_k_threshold = 0;
     double two_pass_bw_factor = 1.0;
+    double resident_eff_bw_gbps = 0.0;
 };
 
 // Pure chip physical hardware profile shared across ALL L1 op domains (linear, attention,
@@ -79,6 +80,23 @@ struct ChipHardwareProfile {
     const double factor = aux.two_pass_k_threshold > 0 && k > aux.two_pass_k_threshold
                               ? aux.two_pass_bw_factor : 1.0;
     return hw.launch_overhead_us + aux.fixed_us + bytes / (1000 * sat * bw * factor);
+}
+
+// Measured helper intercepts exclude the common graph launch increment.
+// A producer's intermediate can still be resident when the consumer starts.
+[[nodiscard]] constexpr double eval_aux_l2_blended(const ChipHardwareProfile& hw,
+                                                     const AuxKernelCostModel& aux, double bytes,
+                                                     int k = 0) noexcept {
+    if (bytes <= 0) return aux.fixed_us;
+    double bw = aux.eff_bw_gbps > 0 ? aux.eff_bw_gbps : hw.hbm_bw_gbps;
+    if (aux.resident_eff_bw_gbps > aux.eff_bw_gbps && aux.eff_bw_gbps > 0) {
+        const double capacity = 0.45 * hw.l2_bytes;
+        const double miss = std::clamp((bytes - capacity) / capacity, 0., 1.);
+        bw = aux.resident_eff_bw_gbps * (1. - miss) + aux.eff_bw_gbps * miss;
+    }
+    const double factor = aux.two_pass_k_threshold > 0 && k > aux.two_pass_k_threshold
+                              ? aux.two_pass_bw_factor : 1.;
+    return aux.fixed_us + bytes / (1000. * bw * factor);
 }
 
 struct LinearFormatSupport {

@@ -11,11 +11,11 @@ import math
 from pathlib import Path
 
 SUITES = Path(__file__).resolve().parents[2] / 'bench/ops/linear/suites'
-# SM/CU, L2 MiB, nominal FLOP/byte for BF16, FP8 and FP4.
+# SM/CU, L2 MiB and measured FLOP/byte for BF16, FP8 and FP4 on SM12x.
 # ivcore30 values are sampling priors at 4096 BF16 FLOP/CU/clk, not fit inputs.
 CHIPS = {
-    '5090': (170, 96, 134.5, 538, 2*302/(9/16)),
-    'spark': (48, 24, 468.5, 930, 1856),
+    '5090': (170, 96, 255491.548816/1787.85341648, 1018472.74923/1787.85341648, 2026572.81881/1787.85341648),
+    'spark': (48, 24, 122871.719082/269.301537342, 245417.347201/269.301537342, 490937.572518/269.301537342),
     'oam': (20, 16, 20 * 1.5 * 4096 / 1540, 20 * 1.5 * 8192 / 1540, 0),
     'pcie': (18, 16, 18 * 1.1 * 4096 / 1540, 18 * 1.1 * 8192 / 1540, 0),
 }
@@ -29,9 +29,9 @@ FORMATS = {
     'mxfp8': (13, 9, 1 + 1/32, 'a8', 128),
     'nvfp4': (7, 2, 9/16, 'a4', 128),
     'nvfp4_mul': (12, 2, 9/16, 'a4', 128),
-    'q4': (0, 0, 17/32, 'a16', 64),
+    'q4': (0, 0, 17/32, 'a16', 128),
     'q5': (1, 0, 21/32, 'a16', 64),
-    'q6': (2, 0, 25/32, 'a16', 64),
+    'q6': (2, 0, 25/32, 'a16', 128),
     'q8': (3, 0, 17/16, 'a16', 32),
     'int4_row': (18, 3, 0.5, 'a8', 32),
     'fp4_g256': (15, 9, 0.5 + 4/256, 'a8', 256),
@@ -63,6 +63,41 @@ def regime(sku, dtype, policy, n, k, t, *, packets=False):
     if k >= 4096 and tiles < sm:
         return 'serial'
     return 'waves'
+
+
+def production_matrix(paths, arch):
+    if arch != 'sm12x':
+        return
+    # Legacy frozen acceptance inputs remain reserved in the exclusion set.
+    for path in paths:
+        with path.open() as f:
+            first = f.readline()
+            if 'held-out' in first.lower():
+                continue
+            f.seek(0)
+            for row in csv.reader(line for line in f if not line.startswith('#')):
+                if not row or row[0] == 'label':
+                    continue
+                dtype = ALIASES.get(row[1].lower(), row[1].lower())
+                op, bias, clamp, topk = row[6:10] or ('linear', '0', '0', '0')
+                cand = ('top1' if topk == '1' else 'topk') if op == 'candidates' else ''
+                for t in row[5].split(','):
+                    yield (dtype, row[2].lower(), int(row[3]), int(row[4]), int(t), 0, op,
+                           int(bias), 0, float(clamp), cand, int(topk), '')
+    # QSA fused6 packs K,V,index K,Q,gate,index Q. GDN partitions V and Z.
+    for t in (1, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192):
+        for segments in ((512, 512, 128, 4096, 4096, 512), (4096, 4096)):
+            yield ('fp8_row', 'a8', sum(segments), 2048, t, 0, 'split', 0, 0, 0., '', 0,
+                   ','.join(map(str, segments)))
+        for bias, residual in ((1, 0), (0, 1), (1, 1)):
+            yield ('bf16', 'a16', 4096, 4096, t, 0, 'linear', bias, residual, 0., '', 0, '')
+        for dtype in ('fp8_row', 'fp8_block', 'mxfp8', 'nvfp4'):
+            yield (dtype, FORMATS[dtype][3], 4096, 4096, t, 1, 'linear', 0, 0, 0., '', 0, '')
+        for dtype in ('bf16', 'fp8_row', 'q4', 'mxfp8'):
+            yield (dtype, FORMATS[dtype][3], 32768, 4096, t, 0, 'candidates', 0, 0, 0.,
+                   'top1_lse', 1, '')
+    for n, k, t in ((4096, 4096, 1024), (4096, 4096, 2048), (8192, 8192, 1024)):
+        yield ('fp8_block', 'a8', n, k, t, 0, 'linear', 0, 0, 0., '', 0, '')
 
 
 def production(paths):
@@ -128,11 +163,31 @@ def generate(arch, prod):
                             continue
                         reg = regime(sku, dtype, policy, n, k, t, packets=pq)
                         ops = ['linear']
-                        if not pq and axis in ('aspect', 'validation', 'blind') and t in (1, 32, 128, 512):
-                            if 2048 <= n <= 65536:
+                        if not pq and axis in ('aspect', 'validation', 'blind'):
+                            specialist = (1, 32, 128, 512)
+                            if arch == 'sm12x' and fold in ('Train', 'Val'):
+                                specialist += (2, 4, 8, 16, 24, 40, 48, 64)
+                            if 2048 <= n <= 65536 and t in specialist:
                                 ops.append('swiglu')
-                            if n >= 16384:
+                            if n >= 16384 and t in (1, 32, 128, 512):
                                 ops.append('candidates')
+                        # The aspect sweep alone has one training shape for the
+                        # paired kernels. Include deep single-wave, bandwidth
+                        # and saturated compute samples for their separate fit.
+                        if arch == 'sm12x' and fold == 'Train' and not pq:
+                            # Paired 192-row MXFP8 tiles need a separate aligned
+                            # depth and wave sample within the existing families.
+                            sm, l2, *_ = CHIPS[sku]
+                            aligned_mx = (dtype == 'mxfp8' and policy == 'a8' and n % 192 == 0 and
+                                          (axis == 'aspect' and n < 512 or
+                                           axis == 'waves' and sm*128 <= n <= sm*256 and
+                                           n*k*FORMATS[dtype][2] > .8*l2*2**20))
+                            if (aligned_mx and t in (1, 32, 64, 128, 512, 1024, 2048) or
+                                (n, k) == (256, 16384) and t in (1, 4, 8, 24, 32, 64) or
+                                (n, k) == (8192, 5376) and t in (16, 64, 128, 512, 1024, 2048) or
+                                axis == 'l2' and n*k*FORMATS[dtype][2] > 2*CHIPS[sku][1]*2**20
+                                and t in (1, 2, 4, 8, 16, 32)):
+                                ops.append('swiglu')
                         for op in ops:
                             ident = (sku, key, pq, op)
                             if ident in held:
@@ -156,18 +211,29 @@ def main():
     if not args.output and not args.self_check:
         ap.error('specify --output DIR or --self-check')
     paths = args.production or sorted(p for p in SUITES.glob('*.csv') if 'calibration' not in p.name)
+    matrix = list(dict.fromkeys(production_matrix(paths, args.arch)))
     prod = production(paths)
+    prod.update((*FORMATS[q][:2], policy, n, k, t) for q, policy, n, k, t, *_ in matrix)
     rows = list(generate(args.arch, prod))
     if args.self_check:
-        for sku, expected in [('5090', [134.5, 269, 302]), ('spark', [468.5, 465, 522])]:
-            for d, ref in zip(('bf16', 'fp8_row', 'nvfp4'), expected):
-                assert knee(sku, d, FORMATS[d][3]) == ref
+        for sku, expected in [('5090', (142.9041, 284.8312, 318.8033)),
+                              ('spark', (456.2607, 455.6553, 512.7197))]:
+            for dtype, ref in zip(('bf16', 'fp8_row', 'nvfp4'), expected):
+                assert math.isclose(knee(sku, dtype, FORMATS[dtype][3]), ref, abs_tol=1e-4)
+            assert regime(sku, 'bf16', 'a16', 8192, 5376, 1024) == 'compute'
             assert regime(sku, 'bf16', 'a16', 8192, 128, 4096) != 'compute'
         for sku in SKUS[args.arch]:
             assert {r[3] for r in rows if r[0] == sku} == {'bandwidth', 'serial', 'compute', 'waves'}
         print(args.arch, len(rows), 'expanded samples,', len(prod), 'production keys, disjoint')
     if args.output:
         args.output.mkdir(parents=True, exist_ok=True)
+        if matrix:
+            with (args.output / 'Production.csv').open('w') as f:
+                out = csv.writer(f)
+                out.writerow('sku qtype layout policy N K T prequantized op bias residual clamp cand_kind topk segments'.split())
+                for sku in SKUS[args.arch]:
+                    for q, *rest in matrix:
+                        out.writerow((sku, q, FORMATS[q][1], *rest))
         for fold in ('Train', 'Val', 'Held-Out'):
             with (args.output / (fold + '.csv')).open('w') as f:
                 out = csv.writer(f)

@@ -31,7 +31,7 @@ using Mma64x96K64    = Nvfp4A16MmaSchedule<64, 96, 64, 16, 96, 2, 2, Cache::cg, 
                                            Nvfp4MmaFragmentPipeline::PingPong, true, 8, true>;
 using Mma64x128K64   = Nvfp4A16MmaSchedule<64, 128, 64, 16, 64, 2, 2, Cache::cg, Cache::cg,
                                            Nvfp4MmaFragmentPipeline::PingPong, true, 0, true>;
-using Mma128x128K64  = Nvfp4A16MmaSchedule<128, 128, 64, 32, 64, 2, 1, Cache::cg, Cache::cg,
+using Mma128x128K64  = Nvfp4A16MmaSchedule<128, 128, 64, 32, 64, 2, 2, Cache::cg, Cache::cg,
                                            Nvfp4MmaFragmentPipeline::PingPong, true, 8, false>;
 
 constexpr std::array<int, 1> kUnboundedK{std::numeric_limits<int>::max()};

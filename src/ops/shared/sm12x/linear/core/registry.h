@@ -13,6 +13,7 @@ struct Variant {
     common::EpilogueMask epilogue;
     bool group_w_ratios;
     bool tma_scales;
+    bool partial_k = false;
     bool operator==(const Variant&) const = default;
 };
 
@@ -26,7 +27,11 @@ struct Occupancy {
 
 struct OccLadder {
     std::vector<Occupancy> steps;
+    // Zero for kernels whose launch does not specialize the final K tile.
+    int k_tile = 0;
+
     const Occupancy* find(Variant v, int k) const {
+        if (k_tile) v.partial_k = k % k_tile != 0;
         for (const auto& step : steps)
             if (step.variant == v && k <= step.max_k) return &step;
         return nullptr;

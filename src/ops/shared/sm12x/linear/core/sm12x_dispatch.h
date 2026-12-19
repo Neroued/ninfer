@@ -149,7 +149,8 @@ sm12x_inspect_linear_pool(const TargetLinearConfig& cfg, QType qtype, QuantLayou
                           std::int32_t n, std::int32_t k, std::int32_t tokens,
                           ActivationPolicy policy, bool has_bias, bool has_residual,
                           bool prequantized, common::ProjectionKind kind, bool has_bf16_input,
-                          std::int32_t split_bm_gcd, common::ScaleLayout packet_layout);
+                          std::int32_t split_bm_gcd, common::ScaleLayout packet_layout,
+                          std::size_t workspace_limit);
 
 void sm12x_launch_linear_pool_candidate(const TargetLinearConfig& cfg, std::uint32_t kernel_id,
                                         const common::SplitKPlan& split_k,

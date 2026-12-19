@@ -27,7 +27,7 @@ using common::SplitKCapability;
                                                        bool measured_tail = false) noexcept {
     SplitKPlan plan{};
     if (wave_slots <= 1 || base_tiles <= wave_slots || k_tiles < 4 ||
-        (!measured_tail && (base_tiles > 3 * wave_slots || k_tiles < 12))) {
+        (!measured_tail && (base_tiles > 4 * wave_slots || k_tiles < 8))) {
         return plan;
     }
     const std::int32_t tail = base_tiles % wave_slots;
@@ -64,7 +64,7 @@ inline void for_each_split(int tiles, int slots, int sm_count, int kt,
     }
     if (cap == SplitKCapability::TailWave || cap == SplitKCapability::Both) {
         const auto tail = compute_tail_wave_plan(tiles, slots, kt, 8,
-                                                 tail_cap ? tail_cap : sm_count, measured_tail);
+                                                 tail_cap ? tail_cap : slots, measured_tail);
         if (tail.mode == SplitKMode::TailWave) emit(tail);
     }
 }

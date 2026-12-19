@@ -60,7 +60,12 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
     const int lid  = lane & 3;
 
     int row_tile = static_cast<int>(blockIdx.x), token_tile = static_cast<int>(blockIdx.y);
-    if constexpr (Schedule::kRasterGroupRows > 0) {
+    // At two resident CTAs the 64-accumulator tile has 128 registers per
+    // lane. A predicated bias store needs the index registers through the
+    // epilogue. Use the direct grid and a single fragment slot in that case.
+    constexpr bool compact = MT * NT == 16 && !FullTokens &&
+                             std::is_same_v<Epilogue, BiasEpilogue>;
+    if constexpr (Schedule::kRasterGroupRows > 0 && !compact) {
         const int linear     = token_tile * static_cast<int>(gridDim.x) + row_tile;
         const int group_span = Schedule::kRasterGroupRows * static_cast<int>(gridDim.y);
         const int first_row  = linear / group_span * Schedule::kRasterGroupRows;
@@ -154,7 +159,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
     stage_codes(0);
     common::cp_commit();
 
-    const int kTiles = K / BK;
+    const int kTiles = MT * NT == 16 ? static_cast<int>(static_cast<unsigned>(K) / BK) : K / BK;
 #pragma unroll 1
     for (int k_tile = 0; k_tile < kTiles; ++k_tile) {
         const int stage = k_tile % Schedule::kActivationStages;
@@ -176,7 +181,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
         }
 
         constexpr int kSlots =
-            Schedule::kFragmentPipeline == Nvfp4MmaFragmentPipeline::PingPong ? 2 : 1;
+            !compact && Schedule::kFragmentPipeline == Nvfp4MmaFragmentPipeline::PingPong ? 2 : 1;
         unsigned a_fragments[kSlots][MT][4];
         unsigned b_fragments[kSlots][NT][2];
         const auto* tile_codes =
@@ -223,7 +228,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
         };
 
         load_fragments(0, 0);
-#pragma unroll
+#pragma unroll (compact ? 2 : KSUB)
         for (int k_step = 0; k_step < KSUB; ++k_step) {
             const int slot = k_step % kSlots;
             if constexpr (kSlots == 2) {
@@ -295,7 +300,9 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
                 const auto& v    = accumulators[mi][ni];
                 const auto scaled = make_float4(v[0] * scale0, v[1] * scale0,
                                                 v[2] * scale1, v[3] * scale1);
-                if constexpr (Schedule::kStaticK && WM == 16 && WN == 64 && BK == 64) {
+                if constexpr ((Schedule::kStaticK && WM == 16 && WN == 64 && BK == 64) ||
+                              (MT * NT == 16 && (std::is_same_v<Output, SingleSegBf16Output> ||
+                                                  std::is_same_v<Epilogue, BiasEpilogue>))) {
                     // This wide fragment stays in registers. Direct stores
                     // avoid four shuffles per fragment and omit tail checks
                     // when the token strip is complete.

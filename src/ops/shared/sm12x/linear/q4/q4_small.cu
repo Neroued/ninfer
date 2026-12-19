@@ -79,7 +79,7 @@ sm12x::OccLadder probe_gemv_occ() {
 
 template <class S>
 sm12x::OccLadder probe_direct_occ() {
-    return sm12x::probe_occ_ladder(kSmallVariants, kUnboundedK, [](sm12x::Variant v, int) {
+    return sm12x::probe_direct_ladder<S>(kSmallVariants, kUnboundedK, [](sm12x::Variant v, int) {
         auto res = [&]<bool Full>() -> std::tuple<const void*, int, int> {
             switch (v.epilogue) {
             case common::EpilogueMask::Bias:
@@ -104,7 +104,7 @@ sm12x::OccLadder probe_direct_occ() {
                         S::kThreads, 0};
             }
         };
-        return v.full ? res.template operator()<true>() : res.template operator()<false>();
+        return v.full && !v.partial_k ? res.template operator()<true>() : res.template operator()<false>();
     });
 }
 

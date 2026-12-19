@@ -69,12 +69,6 @@ void launch_sliced_candidates_for_panel(const __nv_bfloat16* x, const Weight& w,
                                         void* workspace, std::int32_t tokens,
                                         const CandidateSpec& spec, int rows, int dev,
                                         cudaStream_t stream) {
-    if (w.qtype == QType::MXFP8 && rows == kFusedCandidatesMxfp8BlockRows) {
-        launch_fused_mxfp8_candidates(x, static_cast<const std::uint8_t*>(w.qdata),
-                                      static_cast<const std::uint8_t*>(w.scales), bias, out_keys,
-                                      workspace, w.n, w.k, tokens, spec, dev, stream);
-        return;
-    }
     const auto cp          = make_candidate_stage_params(w.n, bias, spec, rows);
     auto* partials         = static_cast<std::int64_t*>(workspace);
     auto* dst              = cp.groups == 1 ? out_keys : partials;
@@ -144,7 +138,9 @@ void launch_fused_candidates_by_panel(const __nv_bfloat16* x, const Weight& w,
                                       void* workspace, std::int32_t tokens,
                                       const CandidateSpec& spec, int panel_rows, int dev,
                                       cudaStream_t stream) {
-    if (panel_rows != kFusedCandidatesBlockRows) {
+    const int grouped_rows =
+        w.qtype == QType::MXFP8 ? kFusedCandidatesMxfp8BlockRows : kFusedCandidatesBlockRows;
+    if (panel_rows != grouped_rows) {
         launch_sliced_candidates_for_panel(x, w, bias, out_keys, workspace, tokens, spec,
                                            panel_rows, dev, stream);
         return;

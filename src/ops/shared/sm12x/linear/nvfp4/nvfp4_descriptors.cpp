@@ -82,7 +82,7 @@ constexpr std::array kDefaultNvfp4Descriptors = std::to_array<KernelDescriptor>(
     mk(kNvfp4A16Mma_64x64_K128_RegW,   "nvfp4_a16_mma_64x64_k128_rw",    KernelArchetype::CpAsyncMma, ActivationPath::A16, 64,  64,  128, 1, 2, 41984, 128, 128, 1, kMaxT, 0.92, 0.85, 1.00, 8),
     mk(kNvfp4A16Mma_64x96_K64_RegW,    "nvfp4_a16_mma_64x96_k64_rw",     KernelArchetype::CpAsyncMma, ActivationPath::A16, 64,  96,  64,  1, 2, 29184, 128, 64,  1, kMaxT, 0.91, 0.86, 1.00, 4),
     mk(kNvfp4A16Mma_64x128_K64_RegW,   "nvfp4_a16_mma_64x128_k64_rw",    KernelArchetype::CpAsyncMma, ActivationPath::A16, 64,  128, 64,  1, 2, 37376, 128, 64,  1, kMaxT, 0.92, 0.89, 1.10, 8),
-    mk(kNvfp4A16Mma_128x128_K64_RegW,  "nvfp4_a16_mma_128x128_k64_rw8",  KernelArchetype::CpAsyncMma, ActivationPath::A16, 128, 128, 64,  1, 1, 41984, 128, 64,  1, kMaxT, 0.93, 0.92, 1.10, 8),
+    mk(kNvfp4A16Mma_128x128_K64_RegW,  "nvfp4_a16_mma_128x128_k64_rw8",  KernelArchetype::CpAsyncMma, ActivationPath::A16, 128, 128, 64,  1, 2, 41984, 128, 64,  1, kMaxT, 0.93, 0.92, 1.10, 8),
 
     // A4 MMA (FP4 Tensor Core, RowMajor scales, PDL-chained; min_k = kBlockK * kStages)
     mk(kNvfp4A4Mma_T16_R64_K512,       "nvfp4_a4_mma_t16_r64_k512",      KernelArchetype::CpAsyncMma, ActivationPath::A4, 64,  16,  512, 1, 2, 46080, 128, 512, 1, kMaxT, 0.87, 0.48, 1.00, 4, 1024),
@@ -106,14 +106,22 @@ constexpr std::array kDefaultNvfp4Descriptors = std::to_array<KernelDescriptor>(
     []() constexpr { auto d = mk(kNvfp4A4Tma_T128_R256_K256,      "nvfp4_a4_tma_t128_r256_k256",      KernelArchetype::TmaMma, ActivationPath::A4, 256, 128, 256, 1, 1, 84064, 256, 256, 65,  kMaxT, 0.94, 0.94, 1.30, 12); d.split_k_cap = SplitKCapability::Both; d.supports_raster = true; return d; }(),
 });
 
-// Independent curated 8-kernel NVFP4 SwiGLU pool (5 A16 + 3 A4; PacketOutput instantiated
-// on the 3 A4 kernels + Nvfp4RowMajor on 2034 for A16/T=1 packet chains).
+// Staged scales require 128-row alignment in each branch of a paired projection.
 constexpr std::array kNvfp4SwigluDescriptors = std::to_array<KernelDescriptor>({
+    mk(kNvfp4A4Mma_T64_R128_K256,      "nvfp4_swiglu_a4_mma_t64_r128_k256",     KernelArchetype::CpAsyncMma, ActivationPath::A4, 128, 64,  256, 1, 1, 55296, 128, 256, 1, kMaxT, 0.89, 0.72, 1.10, 8, 512),
+    mk(kNvfp4A16Mma_64x24_K128_RegW,   "nvfp4_swiglu_a16_mma_64x24_k128_rw",    KernelArchetype::CpAsyncMma, ActivationPath::A16, 64,  24,  128, 1, 2, 21504, 128, 128, 1, kMaxT, 0.92, 0.78, 0.90, 4),
+    mk(kNvfp4A16Sliced_T8_KW8_Vec,     "nvfp4_swiglu_a16_sliced_t8_kw8_vec",    KernelArchetype::SlicedKMma, ActivationPath::A16, 16, 8,  512,  8,  2, 25600, 128, 512,  1, kMaxT, 0.92, 0.56, 0.70, 8),
+    mk(kNvfp4A16Simt_T2_W8_R2_Shared,  "nvfp4_swiglu_a16_simt_t2_w8r2",         KernelArchetype::Simt, ActivationPath::A16, 16, 2, 512,  1, 2, 4096, 256, 512, 2, 2, 0.90,  0.04, 0.60, 8),
+    mk(kNvfp4A16Sliced_T32_KW4,        "nvfp4_swiglu_a16_sliced_t32_kw4",       KernelArchetype::SlicedKMma, ActivationPath::A16, 16, 32, 256,  4,  2, 37376, 128, 256,  1, kMaxT, 0.91, 0.68, 0.90, 4),
+    mk(kNvfp4A16Mma_64x32_K128_RegW,   "nvfp4_swiglu_a16_mma_64x32_k128_rw",    KernelArchetype::CpAsyncMma, ActivationPath::A16, 64,  32,  128, 1, 2, 25600, 128, 128, 1, kMaxT, 0.90, 0.78, 1.00, 4),
     mk(kNvfp4A16Gemv_W8_R2_V16_Staged, "nvfp4_swiglu_a16_gemv_w8r2_v16", KernelArchetype::Gemv,       ActivationPath::A16, 16,  1,   512, 1, 2, 4096,  256, 512, 1, 1,     0.91, 0.01, 0.50, 8),
     mk(kNvfp4A16Gemv_W4_R2_V8_Direct,  "nvfp4_swiglu_a16_gemv_w4r2_v8",  KernelArchetype::Gemv,       ActivationPath::A16, 8,   1,   256, 1, 2, 0,     128, 256, 1, 1,     0.88, 0.01, 0.50, 4),
     mk(kNvfp4SwigluSimt_T4_W4_R2,  "nvfp4_swiglu_a16_simt_t4_w4r2",  KernelArchetype::Simt,       ActivationPath::A16, 8,   4,   512, 1, 2, 0,     128, 512, 2, 4,     0.89, 0.05, 0.60, 4),
     mk(kNvfp4A16Sliced_T16_KW4,        "nvfp4_swiglu_a16_sliced_t16_kw4",KernelArchetype::SlicedKMma, ActivationPath::A16, 16,  16,  256, 4, 2, 20992, 128, 256, 1, kMaxT, 0.92, 0.58, 0.70, 4),
     mk(kNvfp4A16Mma_64x64_K64,         "nvfp4_swiglu_a16_mma_64x64_k64", KernelArchetype::CpAsyncMma, ActivationPath::A16, 64,  64,  64,  1, 2, 20992, 128, 64,  1, kMaxT, 0.91, 0.82, 1.00, 4),
+    mk(kNvfp4A16Mma_64x128_K64_RegW,   "nvfp4_swiglu_a16_mma_64x128_k64_rw", KernelArchetype::CpAsyncMma, ActivationPath::A16, 64, 128, 64, 1, 2, 37376, 64, 64, 1, kMaxT, 0.92, 0.89, 1.1, 8),
+    mk(kNvfp4A16Mma_128x128_K64_RegW,  "nvfp4_swiglu_a16_mma_128x128_k64_rw", KernelArchetype::CpAsyncMma, ActivationPath::A16, 128, 128, 64, 1, 2, 41984, 128, 64, 1, kMaxT, 0.93, 0.92, 1.1, 8),
+    mk(kNvfp4A4Mma_T64_R64_K256,       "nvfp4_swiglu_a4_mma_t64_r64_k256", KernelArchetype::CpAsyncMma, ActivationPath::A4, 64, 64, 256, 1, 1, 55296, 128, 256, 1, kMaxT, 0.89, 0.72, 1.1, 8, 768),
     mk(kNvfp4A4Mma_T64_R128_K128,      "nvfp4_swiglu_a4_mma_t64_r128",   KernelArchetype::CpAsyncMma, ActivationPath::A4,  128, 64,  128, 1, 1, 27648, 128, 128, 1, kMaxT, 0.86, 0.65, 1.10, 8, 256),
     []() constexpr { auto d = mk(kNvfp4A4Tma_T128_R128_K256, "nvfp4_swiglu_a4_tma_t128_r128", KernelArchetype::TmaMma, ActivationPath::A4, 128, 128, 256, 1, 1, 79936, 128, 256, 1, kMaxT, 0.93, 0.90, 1.25, 9);  d.supports_raster = true; return d; }(),
     []() constexpr { auto d = mk(kNvfp4A4Tma_T256_R128_K256, "nvfp4_swiglu_a4_tma_t256_r128", KernelArchetype::TmaMma, ActivationPath::A4, 128, 256, 256, 1, 1, 88112, 128, 256, 1, kMaxT, 0.94, 0.94, 1.30, 12); d.supports_raster = true; return d; }(),
@@ -139,15 +147,6 @@ constexpr std::array kNvfp4SwigluDescriptors = std::to_array<KernelDescriptor>({
     return is_a4 ? (w.weight_scale / w.input_scale) : w.weight_scale;
 }
 
-sm12x::OccLadder probe_nvfp4_linear_occ(std::uint32_t id) {
-    if (id <= kNvfp4A16Sliced_T16_KW4) { return probe_nvfp4_a16_small_occ(id); }
-    if (id <= kNvfp4A16Mma_64x128_K64_RG8 || id == kNvfp4A16Mma_64x24_K128_RegW) {
-        return probe_nvfp4_a16_mma_occ(id);
-    }
-    if (id <= kNvfp4A4Mma_T64_R64_K256) { return probe_nvfp4_a4_mma_occ(id); }
-    return probe_nvfp4_a4_tma_occ(id);
-}
-
 template <std::size_t I>
 struct Nvfp4LinearSpec {
     static constexpr auto& desc = kDefaultNvfp4Descriptors[I];
@@ -158,7 +157,16 @@ struct Nvfp4LinearSpec {
         return sm12x::detail::kernel_meta(QType::NVFP4, desc, k, 0).dynamic_smem_bytes;
     }
 
-    static sm12x::OccLadder probe_occ_variants() { return probe_nvfp4_linear_occ(desc.id); }
+    static sm12x::OccLadder probe_occ_variants() {
+        if constexpr (desc.act_path == ActivationPath::A4) {
+            if constexpr (desc.archetype == KernelArchetype::CpAsyncMma)
+                return probe_nvfp4_a4_mma_occ(desc.id);
+            return probe_nvfp4_a4_tma_occ(desc.id);
+        }
+        if constexpr (desc.archetype == KernelArchetype::CpAsyncMma)
+            return probe_nvfp4_a16_mma_occ(desc.id);
+        return probe_nvfp4_a16_small_occ(desc.id);
+    }
 
     static void launch(const sm12x::LaunchParams& a) {
         auto ws_scope          = a.workspace.scope();
@@ -229,7 +237,9 @@ constexpr common::KernelMeta make_swiglu_meta(const KernelDescriptor& d) {
 template <std::size_t I>
 struct Nvfp4SwigluSpec {
     static constexpr auto& desc = kNvfp4SwigluDescriptors[I];
-    static constexpr bool packet_output = desc.act_path == ActivationPath::A4;
+    static constexpr bool packet_output = desc.id == kNvfp4A4Mma_T64_R128_K128 ||
+                                          desc.id == kNvfp4A4Tma_T128_R128_K256 ||
+                                          desc.id == kNvfp4A4Tma_T256_R128_K256;
     static constexpr auto meta  = make_swiglu_meta(desc);
     static constexpr auto name  = desc.name;
 

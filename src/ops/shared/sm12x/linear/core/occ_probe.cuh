@@ -5,6 +5,7 @@
 
 #include <cuda_runtime.h>
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -29,6 +30,21 @@ OccLadder probe_occ_ladder(std::span<const Variant> variants, std::span<const in
             ladder.steps.push_back({v,k,blocks,static_cast<int>(attr.sharedSizeBytes),smem});
         }
     }
+    return ladder;
+}
+
+// Direct dot products may specialize the final K tile independently of T.
+// Bind both launch variants once, using the same K step as the kernel.
+template<class Schedule, std::size_t N, class Resolve>
+OccLadder probe_direct_ladder(const std::array<Variant, N>& base, std::span<const int> k_steps,
+                              Resolve resolve) {
+    std::array<Variant, 2 * N> variants{};
+    for (std::size_t i = 0; i < N; ++i) {
+        variants[i] = variants[i + N] = base[i];
+        variants[i + N].partial_k = true;
+    }
+    auto ladder = probe_occ_ladder(variants, k_steps, resolve);
+    ladder.k_tile = Schedule::kBlockK;
     return ladder;
 }
 

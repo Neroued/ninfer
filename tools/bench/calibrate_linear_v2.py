@@ -35,22 +35,34 @@ def bindings():
                 f, size = re.fullmatch(r'(\w+)(?:\[(\d+)\])?', field.strip()).groups()
                 fields.append((f, types[base] * int(size) if size else types[base]))
         types[name] = type(name, (ct.Structure,), {'_fields_': fields})
-    return types
+    version = re.search(r'#define NINFER_LINEAR_COST_CAPI_VERSION (\d+)', header)
+    return types, int(version[1])
 
 
-TYPES = bindings()
+TYPES, ABI_VERSION = bindings()
 Sample = TYPES['NinferCostSample']
 Calib = TYPES['NinferCostCalib']
 PARAMS = [field for field, typ in Calib._fields_ if typ == ct.c_double]
 PRIOR = [0.85, 0.7, 0.7, 0.55, 0., 0.8]
-LIMIT = [1., 1., 1., 1., math.inf, math.inf]
-ISOLATE = [('bandwidth', [0]), ('compute', [1, 2]), ('serial', [4, 5]), ('waves', [3])]
+# Historical sweeps recorded all MMA variants under prototype 2.
+PROTOTYPES = {'gemv': 0, 'simt': 0, 'sliced_k': 1, 'cpasync_mma': 2,
+              'tma_mma': 3, 'persistent_tma': 4}
+
+
+def hardware_profile(path):
+    hw = json.loads(Path(path).read_text())
+    if hw.get('name') == 'dgx_spark':
+        curve = hw['bw_sat_curve']
+        plateau = curve[-1][1]
+        hw['bw_sat_curve'] = [(sm, min(1., bw/plateau)) for sm, bw in curve]
+    return hw
 
 
 def library(path):
     lib = ct.CDLL(str(Path(path).resolve()))
     lib.ninfer_cost_eval_plan.argtypes = [ct.POINTER(Sample), ct.POINTER(ct.c_double)]
     lib.ninfer_cost_batch_eval.argtypes = [ct.POINTER(Sample), ct.c_uint32, ct.POINTER(ct.c_double)]
+    lib.ninfer_cost_batch_raster_match.argtypes = [ct.POINTER(Sample), ct.c_uint32, ct.POINTER(ct.c_uint8)]
     return lib
 
 
@@ -75,7 +87,7 @@ def sample(sku, hw, row):
         raise ValueError('insufficient eviction')
     s = Sample()
     fill(s.hw, hw)
-    s.hw.version, s.hw.arch = 1, 1 if sku in SKUS['sm12x'] else 2
+    s.hw.version, s.hw.arch = ABI_VERSION, 1 if sku in SKUS['sm12x'] else 2
     s.hw.bw_sat_points = len(hw.get('bw_sat_curve', []))
     s.hw.bw_sat_wide_points = len(hw.get('bw_sat_curve_wide', []))
     live = float(row['clock_mhz']) / 1000
@@ -91,8 +103,12 @@ def sample(sku, hw, row):
     dtype = canonical(row['qtype'])
     qt, layout = FORMATS[dtype][:2]
     fill(s.problem, dict(row, qtype=qt, layout=layout, m=row['N'], n=row['T'], k=row['K'],
-                         workspace_limit=2**64-1))
+                         workspace_limit=int(row['workspace_limit'])))
+    if int(row['workspace_bytes']) > s.problem.workspace_limit:
+        raise ValueError('sample exceeds production workspace')
     fill(s.kernel, dict(row, id=row['kernel_id'], real_occ=row['occ'], warps_per_cta=row['warps']))
+    if sku in SKUS['sm12x']:
+        s.kernel.prototype = PROTOTYPES[row['archetype']]
     s.kernel.deq_telements_per_s = hw.get('deq_telements_per_s', {}).get(dtype, 0)*scale
     aux = hw['aux']
     quant = 'quantize_' + dtype
@@ -108,6 +124,9 @@ def sample(sku, hw, row):
         fill(s.kernel.quantize, aux[quant])
     fill(s.kernel.uniform_reduce, aux['uniform_splitk_reduce'])
     fill(s.kernel.tail_reduce, aux['tailwave_reduce'])
+    # The compact tail probe fits in L2 and provides only one bandwidth.
+    if 'resident_eff_bw_gbps' not in aux['tailwave_reduce']:
+        s.kernel.tail_reduce.resident_eff_bw_gbps = s.kernel.tail_reduce.eff_bw_gbps
     fill(s.plan, dict(row, mode=row['sk_mode'], splits=row['sk_splits']))
     return s
 
@@ -127,9 +146,11 @@ def load_rows(args):
                     raise ValueError('geometry shared across folds')
                 key = (r['sku'], r['qtype'], *geom, int(r['T']), r['policy'], int(r['prequantized']), r['op'])
                 manifest[key] = fold
-    hw = {sku: json.loads(Path(path).read_text()) for sku, path in args.profile}
+    hw = {sku: hardware_profile(path) for sku, path in args.profile}
     rows = []
-    for sku, path in args.samples:
+    for sku, path in sorted(args.samples):
+        if re.search(r'held[-_ ]?out', Path(path).name, re.IGNORECASE):
+            raise ValueError('held-out samples cannot be used for calibration')
         with open(path) as f:
             for r in csv.DictReader(f):
                 q = canonical(r['qtype'])
@@ -137,8 +158,8 @@ def load_rows(args):
                 n, k, t, pq = (int(r[x]) for x in ('N', 'K', 'T', 'prequantized'))
                 key = sku, q, n, k, t, policy, pq, r['op']
                 fold = manifest[key]
-                if r['op'] != 'linear':
-                    raise ValueError('fit derived domains independently')
+                if r['op'] not in ('linear', 'swiglu'):
+                    raise ValueError('only linear and independent swiglu samples are fit inputs')
                 s = sample(sku, hw[sku], r)
                 path_policy = ['a16', 'a8', 'a4'][s.kernel.act_path]
                 reg = regime(sku, q, path_policy, n, k, t, packets=pq)
@@ -150,167 +171,300 @@ def load_rows(args):
                 us = float(r['actual_us'])
                 if not (0 < us < math.inf):
                     raise ValueError('invalid candidate measurement')
-                noise = max(args.noise_us, args.noise_fraction*us,
+                minimum = float(r['min_us'])
+                if not 0 < minimum <= us:
+                    raise ValueError('invalid sample minimum')
+                burst = (sku == 'spark' and int(r['repeat']) == 3 and
+                         us/minimum > args.burst_guard_ratio)
+                fit_us = minimum if fold == 'Train' and burst else us
+                noise = max(args.noise_us, args.noise_fraction*fit_us,
                             (float(r['p95_us'])-float(r['min_us']))/2)
                 rows.append(dict(key=key+(s.problem.has_bias, s.problem.has_residual,
                                           s.problem.has_bf16_input, s.problem.packet_scale_layout),
-                                 fold=fold, sku=sku, dtype=q, reg=reg, id=s.kernel.id, s=s,
-                                 us=us, noise=noise, retained=bool(int(r.get('retained', 1))),
+                                 fold=fold, sku=sku, dtype={'nvfp4_mul': 'nvfp4',
+                                     'fp8_block_bf16': 'fp8_block'}.get(q, q),
+                                 op=r['op'], reg=reg, id=s.kernel.id, s=s,
+                                 us=us, min_us=minimum, fit_us=fit_us, burst=burst,
+                                 noise=noise, retained=bool(int(r.get('retained', 1))),
                                  baseline=float(r['baseline_us']) if r.get('baseline_us') else None))
     skus = {r['sku'] for r in rows}
     if not any(skus <= set(family) for family in SKUS.values()) or {'spark', '5090'} <= skus:
         raise ValueError('incompatible hardware families')
     if {r['fold'] for r in rows} != {'Train', 'Val'} or len({r['dtype'] for r in rows}) != 1:
         raise ValueError('expected one dtype with Train and Val samples')
-    return rows
+    return rows, hw
 
 
-def predict(lib, rows, params):
-    batch = (Sample * len(rows))()
-    for i, row in enumerate(rows):
-        batch[i] = row['s']
-        batch[i].calib = Calib(row['id'], *params[row['id']], 0)
-    result = (ct.c_double * len(rows))()
-    code = lib.ninfer_cost_batch_eval(batch, len(rows), result)
-    if code:
-        raise ValueError(f'batch evaluation failed ({code})')
-    return np.ctypeslib.as_array(result)
+class Predictions:
+    """Pack the invariant POD fields once per optimization problem."""
+    def __init__(self, lib, rows):
+        self.lib = lib
+        self.batch = (Sample * len(rows))()
+        self.ids, self.index = np.unique([row['id'] for row in rows], return_inverse=True)
+        for i, row in enumerate(rows):
+            self.batch[i] = row['s']
+            self.batch[i].calib.id = row['id']
+        # Calib's adjacent doubles are declared in cost_capi.h. Keep the sample stride,
+        # including all native padding, instead of materializing each ctypes row per step.
+        self.coeffs = np.ndarray((len(rows), len(PARAMS)), dtype=np.float64, buffer=self.batch,
+                                 offset=Sample.calib.offset + Calib.bw_eff.offset,
+                                 strides=(ct.sizeof(Sample), ct.sizeof(ct.c_double)))
 
-
-def weights(rows):
-    counts = Counter((r['sku'], r['reg']) for r in rows)
-    regimes = Counter(sku for sku, reg in counts)
-    return np.array([1/(len(regimes)*regimes[r['sku']]*counts[r['sku'], r['reg']]) for r in rows])
-
-
-def huber_residual(err, w, delta=0.04):
-    a = np.abs(err)
-    return np.sign(err)*np.sqrt(w*np.where(a <= delta, a*a, delta*(2*a-delta)))
-
-
-def fit_one(lib, rows, params):
-    kid = rows[0]['id']
-    active = []
-    for group, dims in ISOLATE:
-        subset = [r for r in rows if r['reg'] == group]
-        if not subset:
-            continue
-        y = np.array([r['us'] for r in subset])
-        sigma = np.array([r['noise']/r['us'] for r in subset])
-        w = weights(subset)
-        prior = params[kid].copy()
-        if group == 'serial' and subset[0]['s'].kernel.prototype != 2:
-            # A max() serial roof at zero has zero local derivative.
-            prior[4] = np.median([r['us']*1000*r['s'].hw.sm_clock_ghz/r['s'].problem.k for r in subset])
-        elif group == 'serial':
-            dims = [5]
-
-        def residual(x):
-            params[kid][dims] = x
-            return np.log(predict(lib, subset, params)/y)
-
-        x = prior[dims]
-        base = residual(x)
-        jac = np.empty((len(subset), len(dims)))
-        for i in range(len(dims)):
-            step = max(0.01, x[i]*0.01)
-            perturbed = x.copy()
-            perturbed[i] += step
-            jac[:, i] = (residual(perturbed)-base)/sigma * max(1., x[i])/step
-        _, tri, order = qr(jac * np.sqrt(w[:, None]), pivoting=True, mode='economic')
-        diag = abs(np.diag(tri))
-        rank = int(np.sum(diag > max(1., 1e-3*diag.max())))
-        params[kid][dims] = np.array(PRIOR)[dims]
-        dims = [dims[i] for i in order[:rank]]
-        if not dims:
-            continue
-        fit = least_squares(lambda v: huber_residual(residual(v), w), prior[dims],
-                            method='dogbox', ftol=1e-6, max_nfev=1500,
-                            bounds=(1e-8, np.array(LIMIT)[dims]))
-        if not fit.success:
-            raise RuntimeError(f'isolation failed for {kid} {group}')
-        params[kid][dims] = fit.x
-        active.extend(dims)
-    return sorted(active)
+    def __call__(self, params):
+        self.coeffs[:] = np.asarray([params[k] for k in self.ids])[self.index]
+        result = (ct.c_double * len(self.batch))()
+        code = self.lib.ninfer_cost_batch_eval(self.batch, len(self.batch), result)
+        if code:
+            raise ValueError(f'batch evaluation failed ({code})')
+        out = np.ctypeslib.as_array(result)
+        if not np.all(np.isfinite(out) & (out > 0)):
+            raise ValueError('invalid cost prediction')
+        return out
 
 
 def group_by(rows, key):
     groups = defaultdict(list)
-    for r in rows:
-        groups[r[key]].append(r)
+    for row in rows:
+        groups[row[key]].append(row)
     return groups
 
 
-def align(lib, rows, params, active):
-    # Compare each measured loser with the measured winner of the same
-    # invocation. Rasters and split variants remain distinct candidates.
-    pairs = []
-    index = {id(r): i for i, r in enumerate(rows)}
+def choose_rows(lib, rows):
+    # Filter only for fitting and runtime selection. The oracle must keep all
+    # measured rasters, including those not chosen by the runtime policy.
+    for offset in range(0, len(rows), 8192):
+        chunk = rows[offset:offset+8192]
+        batch = (Sample * len(chunk))(*(row['s'] for row in chunk))
+        matches = (ct.c_uint8 * len(chunk))()
+        if lib.ninfer_cost_batch_raster_match(batch, len(chunk), matches):
+            raise ValueError('C++ raster selection failed')
+        for row, match in zip(chunk, matches):
+            row['eligible'] = bool(match) and row['retained']
     for group in group_by(rows, 'key').values():
-        best = min(group, key=lambda r: r['us'])
-        for r in group:
-            margin = r['us']-best['us']-best['noise']-r['noise']
-            if margin > 0:
-                pairs.append((index[id(best)], index[id(r)], math.log1p(margin/best['us'])))
-    dims = [(kid, i) for kid, mask in active.items() for i in mask]
-    if not pairs or not dims:
-        return
+        if not any(r['eligible'] for r in group):
+            raise ValueError(f'missing production raster for {group[0]["key"]}')
+        oracle = min(r['fit_us'] for r in group if r['retained'])
+        for row in group:
+            row['train_oracle'] = oracle
+
+
+def weights(rows):
+    # Equal mass per SKU, regime and problem. A problem with many legal
+    # split counts should not outweigh a problem having only one.
+    counts = Counter((r['sku'], r['reg'], r['key']) for r in rows)
+    problems = Counter((sku, reg) for sku, reg, _ in counts)
+    regimes = Counter(sku for sku, _ in problems)
+    return np.array([1/(len(regimes)*regimes[r['sku']]*problems[r['sku'], r['reg']]*
+                        counts[r['sku'], r['reg'], r['key']]) for r in rows])
+
+
+def huber(err, delta=.10):
+    a = np.abs(err)
+    return np.where(a <= delta, err*err, delta*(2*a-delta))
+
+
+def bounds(row):
+    kernel = row['s'].kernel
+    memory = kernel.prototype == 0
+    # Bound the SIMT issue rate separately from Tensor Core throughput.
+    comp_limit = .35 if memory else 1.
+    return (np.array([.05, .003 if memory else .03, .03, .10, 0., 0.]),
+            np.array([1., comp_limit, 1., .98, 120., 25.]))
+
+
+def fit_kernel(lib, rows):
+    """Jointly fit all observable roofs, including the serial cost of MMA."""
+    kid = rows[0]['id']
+    kernel = rows[0]['s'].kernel
+    memory = kernel.prototype == 0
+    has_deq = kernel.deq_telements_per_s > 0
+    low, high = bounds(rows[0])
+    dims = [0, 3, 4, 5] if memory else [0, 1, 3, 4, 5]
+    if has_deq:
+        dims.append(2)
+        dims.sort()
     w = weights(rows)
-    a, b, margin = map(np.array, zip(*pairs))
-    pw = weights([rows[i] for i in b])
-    y = np.array([r['us'] for r in rows])
-    x = np.array([params[k][i] for k, i in dims])
+    y = np.array([r['fit_us'] for r in rows])
+    # A slow split with many legal variants should not set the efficiency
+    # of a competitive tile. Preserve every observation and the scale of
+    # the prior, weighting by squared relative throughput on Train only.
+    if rows[0]['sku'] in SKUS['sm12x']:
+        w *= (np.array([r['train_oracle'] for r in rows])/y)**2
+        w /= w.sum()
+    predict = Predictions(lib, rows)
+    prior = np.array([.85, .15 if memory else .70, .70, .55, 4., .8])
+    scale = np.array([0., .015, .015 if has_deq else 0., .015, .0005, 0.])
+    if rows[0]['sku'] in SKUS['sm12x']:
+        # Soft priors constrain the trade between serial latency and either
+        # bandwidth or issue rate when a kernel seldom exposes one roof.
+        prior[1] = .04 if memory else .76
+        scale = np.array([.06, .12, .06 if has_deq else 0., .045, .001, .01])
+    value = prior.copy()
 
     def residual(v):
-        for (k, i), value in zip(dims, v):
-            params[k][i] = value
-        pred = predict(lib, rows, params)
-        rank_loss = np.maximum(0., np.minimum(margin, 0.06)-np.log(pred[b]/pred[a]))
-        return np.r_[huber_residual(np.log(pred/y), w), huber_residual(rank_loss, pw)]
+        value[dims] = v
+        diff = np.log(predict({kid: value})/y)
+        return np.r_[np.sign(diff)*np.sqrt(w*huber(diff)), (value-prior)*scale]
 
-    bounds = (0.94*x, np.minimum(1.06*x, [LIMIT[i] for _, i in dims]))
-    fit = least_squares(residual, x, bounds=bounds)
-    if not fit.success:
-        raise RuntimeError('pairwise alignment failed')
-    residual(fit.x)
+    # Distinct starts activate the memory, compute and serial branches of the
+    # smooth roof. Inactive coefficients stay at their prototype priors.
+    best = None
+    for seed in (prior, [.65, .35, .35, .85, 16., 2.], [.97, .92, .90, .22, 36., .15]):
+        x = np.clip(seed, low, high)[dims]
+        fit = least_squares(residual, x, bounds=(low[dims], high[dims]), method='trf',
+                            ftol=1e-6, max_nfev=250, x_scale='jac')
+        if fit.success and (best is None or fit.cost < best.cost):
+            best = fit
+    if best is None:
+        raise RuntimeError(f'joint fit failed for kernel {kid}')
+    value[dims] = best.x
+    # Preserve the joint solution. Replacing weak columns by their priors
+    # after fitting would also invalidate the coupled, observable directions.
+    return value, sorted(dims)
 
 
-def report(lib, rows, params):
-    for r, p in zip(rows, predict(lib, rows, params)):
+def nominal(predict, rows, profiles):
+    for r, sample in zip(rows, predict.batch):
+        hw = profiles[r['sku']]
+        for field in ('sm_clock_ghz', 'bf16_tflops', 'fp8_tflops', 'mxfp8_tflops',
+                      'fp4_tflops', 'int8_tflops', 'l2_bw_gbps'):
+            setattr(sample.hw, field, hw.get(field, 0))
+        sample.kernel.deq_telements_per_s = hw.get('deq_telements_per_s', {}).get(r['dtype'], 0)
+    return predict
+
+
+def refine(lib, rows, params, active, profiles):
+    """Refine steady-clock decisions against the measured full-raster oracle.
+
+    Only one kernel changes in each coordinate step. Cache the best other
+    plan per problem and re-evaluate that kernel alone at both clock settings.
+    """
+    groups = group_by(rows, 'key')
+    keys = {key: i for i, key in enumerate(groups)}
+    problem = np.array([keys[r['key']] for r in rows])
+    y = np.array([r['fit_us'] for r in rows])
+    oracle = np.array([group[0]['train_oracle'] for group in groups.values()])
+    w = weights(rows)
+    mass = np.bincount(problem, weights=w)
+    index = np.arange(len(rows))
+    ids = np.array([r['id'] for r in rows])
+    prices = nominal(Predictions(lib, rows), rows, profiles)(params)
+    anchors = {kid: v.copy() for kid, v in params.items()}
+
+    def winners(i, pred):
+        price = np.full(len(keys), np.inf)
+        np.minimum.at(price, problem[i], pred)
+        choice = np.full(len(keys), len(rows))
+        tied = pred == price[problem[i]]
+        np.minimum.at(choice, problem[i[tied]], i[tied])
+        return price, choice
+
+    fraction = np.array([.12, .12, .12, .25, .35, .50])
+    pad = np.array([0., 0., 0., 0., 1.5, .8])
+    for step in (1., .5, .25):
+        for kid in sorted(params):
+            i = index[ids == kid]
+            others = index[ids != kid]
+            other_cost, other = winners(others, prices[others])
+            subset = [rows[j] for j in i]
+            live = Predictions(lib, subset)
+            steady = nominal(Predictions(lib, subset), subset, profiles)
+            lo, hi = bounds(subset[0])
+            center = anchors[kid]
+            radius = fraction*center + pad
+            lo, hi = np.maximum(lo, center-radius), np.minimum(hi, center+radius)
+            value = params[kid]
+
+            def objective():
+                pred = steady(params)
+                price, choice = winners(i, pred)
+                # Ties retain descriptor and split enumeration order, as in rank().
+                take = (price < other_cost) | ((price == other_cost) & (choice < other))
+                selected = np.where(take, choice, other)
+                regret = y[selected]/oracle - 1.
+                error = np.log(live(params)/y[i])
+                return mass @ (regret*regret) + .15*(w[i] @ huber(error)), pred
+
+            score, chosen = objective()
+            for dim in active[kid]:
+                initial = best = value[dim]
+                for direction in (-1., 1.):
+                    trial = np.clip(initial+direction*radius[dim]*step, lo[dim], hi[dim])
+                    if trial == initial:
+                        continue
+                    value[dim] = trial
+                    loss, pred = objective()
+                    if loss < score:
+                        best, score, chosen = trial, loss, pred
+                value[dim] = best
+            prices[i] = chosen
+
+
+def report(lib, rows, params, profiles):
+    evaluate = Predictions(lib, rows)
+    for r, p in zip(rows, evaluate(params)):
         r['pred'] = float(p)
+    # Residuals use the clock measured at each launch. The runtime ranks all
+    # variants of one problem at the same steady clock from the target profile.
+    nominal(evaluate, rows, profiles)
+    for r, p in zip(rows, evaluate(params)):
+        r['route_us'] = float(p)
     points = []
     for key, group in group_by(rows, 'key').items():
         f = min(r['us'] for r in group)
         kept = [r for r in group if r['retained']]
         p = min(r['us'] for r in kept)
-        selected = min(kept, key=lambda r: r['pred'])
+        choices = [r for r in kept if r['eligible']]
+        selected = min(choices, key=lambda r: r['route_us'])
         s, b = selected['us'], selected['baseline']
+        winner = min(kept, key=lambda r: r['us'])
+        def plan(row):
+            sk = row['s'].plan
+            return [row['id'], sk.mode, sk.splits, sk.raster, sk.group_size]
         points.append(dict(key=key, fold=selected['fold'], selected=selected['id'],
-                           B=b, F=f, P=p, S=s, F_B=f/b if b else None, P_F=p/f,
+                           selected_plan=plan(selected), oracle_plan=plan(winner),
+                           S_min=selected['min_us'], P_min=min(r['min_us'] for r in kept),
+                           S_min_P_min=selected['min_us']/min(r['min_us'] for r in kept),
+                           raster_floor=min(r['us'] for r in choices), B=b, F=f, P=p, S=s,
+                           F_B=f/b if b else None, P_F=p/f,
                            S_P=s/p, S_B=s/b if b else None))
-    errors = sorted(rows, key=lambda r: abs(math.log(r['pred']/r['us'])), reverse=True)
-    return dict(attribution=points, worst_regret=sorted(points, key=lambda r: -r['S_P'])[:20],
-                top_residuals=[{**{k: v for k, v in r.items() if k != 's'},
-                                'plan': {k: getattr(r['s'].plan, k) for k, _ in r['s'].plan._fields_}}
-                               for r in errors[:20]])
+    result = dict(attribution=points, burst_adjusted_train=sum(
+        r['burst'] and r['fold'] == 'Train' and r['eligible'] for r in rows))
+    for fold in ('Train', 'Val'):
+        samples = [r for r in rows if r['fold'] == fold]
+        by_regret = sorted((p for p in points if p['fold'] == fold), key=lambda r: -r['S_P'])
+        prefix = 'train_' if fold == 'Train' else ''
+        result[prefix+'worst_regret'] = by_regret[:20]
+        result[prefix+'worst_min_regret'] = sorted(
+            by_regret, key=lambda r: -r['S_min_P_min'])[:20]
+        for field, label in (('us', 'top_residuals'), ('min_us', 'top_min_residuals')):
+            errors = sorted(samples, key=lambda r: abs(math.log(r['pred']/r[field])), reverse=True)
+            result[prefix+label] = [
+                {**{k: v for k, v in r.items() if k != 's'},
+                 'plan': {k: getattr(r['s'].plan, k) for k, _ in r['s'].plan._fields_}}
+                for r in errors[:20]]
+    return result
 
 
-def emit(folder, dtype, params, active):
+def emit(folder, dtype, tables):
     folder.mkdir(exist_ok=True, parents=True)
     with (folder / f'calib_{dtype}.h').open('w') as out:
         print('#pragma once\n#include "common/linear/routing_types.h"\n#include <array>\n', file=out)
         print('namespace ninfer::ops::target_linear {', file=out)
-        print(f'inline constexpr std::array<common::KernelCalibV2, {len(params)}> k_{dtype} = {{{{', file=out)
-        for kid, p in sorted(params.items()):
-            flags = sum(1 << i for i in active[kid])
-            print('    {' + ', '.join(map(str, [kid, *p, flags])) + '},', file=out)
-        print('}};\n}', file=out)
+        for op in ('linear', 'swiglu'):
+            params, active = tables.get(op, ({}, {}))
+            suffix = '_swiglu' if op == 'swiglu' else ''
+            print(f'inline constexpr std::array<common::KernelCalibV2, {len(params)}> k_{dtype}{suffix} = {{{{', file=out)
+            for kid, p in sorted(params.items()):
+                flags = sum(1 << i for i in active[kid])
+                print('    {' + ', '.join(map(str, [kid, *p, flags])) + '},', file=out)
+            print('}};', file=out)
+        print('}', file=out)
 
 
 def main():
-    global np, qr, least_squares
+    global np, least_squares
     import numpy as np
-    from scipy.linalg import qr
     from scipy.optimize import least_squares
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--lib', type=Path, required=True)
@@ -321,20 +475,37 @@ def main():
     ap.add_argument('--report', type=Path, required=True)
     ap.add_argument('--noise-us', type=float, default=0.05)
     ap.add_argument('--noise-fraction', type=float, default=0.01)
+    ap.add_argument('--burst-guard-ratio', type=float, default=1.08,
+                    help='Spark 3-repeat Train samples above this median/min ratio use min')
     args = ap.parse_args()
-    rows = load_rows(args)
-    train = [r for r in rows if r['fold'] == 'Train']
+    if args.burst_guard_ratio < 1:
+        ap.error('--burst-guard-ratio must be at least 1')
+    rows, profiles = load_rows(args)
     lib = library(args.lib)
-    params = {r['id']: np.array(PRIOR) for r in rows}
-    active = {kid: fit_one(lib, group, params) for kid, group in group_by(train, 'id').items()}
-    if params.keys() != active.keys():
-        raise ValueError('kernel present only in validation')
-    align(lib, train, params, active)
-    result = report(lib, rows, params)
-    result['identified'] = {k: [PARAMS[i] for i in v] for k, v in active.items()}
-    args.report.write_text(json.dumps(result, indent=2, allow_nan=False))
+    choose_rows(lib, rows)
+    tables = {}
+    reports = {}
+    for op, domain in group_by(rows, 'op').items():
+        if {r['fold'] for r in domain} != {'Train', 'Val'}:
+            raise ValueError(f'expected Train and Val for {op}')
+        train = [r for r in domain if r['fold'] == 'Train' and r['eligible']]
+        kernels = group_by(train, 'id')
+        params, active = {}, {}
+        for kid in sorted(kernels):
+            params[kid], active[kid] = fit_kernel(lib, kernels[kid])
+        unseen = {r['id'] for r in domain} - params.keys()
+        if unseen:
+            raise ValueError(f'kernel absent from eligible training samples: {sorted(unseen)}')
+        refine(lib, train, params, active, profiles)
+        result = report(lib, domain, params, profiles)
+        result['identified'] = {k: [PARAMS[i] for i in v] for k, v in active.items()}
+        reports[op] = result
+        tables[op] = params, active
+        for name in ('top_residuals', 'top_min_residuals', 'worst_regret', 'worst_min_regret'):
+            print(op, 'Val', name, json.dumps(result[name], allow_nan=False))
+    args.report.write_text(json.dumps(reports, indent=2, allow_nan=False))
     if args.emit_header:
-        emit(args.emit_header, rows[0]['dtype'], params, active)
+        emit(args.emit_header, rows[0]['dtype'], tables)
 
 
 if __name__ == '__main__':

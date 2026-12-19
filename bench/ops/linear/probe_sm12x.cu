@@ -10,6 +10,8 @@
 #include "shared/sm12x/linear/mxfp8/mxfp8_pool.cuh"
 
 #include <nvml.h>
+#include <chrono>
+#include <thread>
 #include <dlfcn.h>
 #include <set>
 #include <iostream>
@@ -63,9 +65,13 @@ public:
     }
 
     unsigned mhz(nvmlClockType_t type = NVML_CLOCK_SM) const {
-        const unsigned value = optional_mhz(type);
-        if (!value) throw std::runtime_error("NVML SM clock unavailable");
-        return value;
+        // A transient zero can occur at a telemetry refresh. Query again
+        // outside the graph, never substitute a previous or nominal clock.
+        for (int attempt = 0; attempt < 3; ++attempt) {
+            if (attempt) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (const unsigned value = optional_mhz(type)) return value;
+        }
+        throw std::runtime_error("NVML SM clock unavailable");
     }
 };
 

@@ -91,7 +91,7 @@ constexpr std::array kDefaultQ8Descriptors = std::to_array<KernelDescriptor>({
     mk(kQ8Tma_64x128_K64, "q8_tma_64x128_k64", KernelArchetype::TmaMma, 64,  128, 64,  1, 8, 2, 50176, 64,  128, 128, 1, kMaxT, 0.94, 0.89, 1.0),
     mk(kQ8Tma_128x64_K64, "q8_tma_128x64_k64", KernelArchetype::TmaMma, 128, 64,  64,  1, 8, 2, 50176, 128, 128, 128, 1, kMaxT, 0.93, 0.87, 1.0),
     // TMA K32 & TMA Prefetch (Uniform + TailWave Split-K, dynamic Raster, _G2 preserved)
-    mk(kQ8TmaK32_128x128_R8_Bias, "q8_tma_k32_128x128_r8_bias", KernelArchetype::TmaMma, 128, 128, 32, 1, 8, 2, 46080, 128, 32,  96,  1, kMaxT, 0.94, 0.94, 1.0, SplitKCapability::Both),
+    mk(kQ8TmaK32_128x128_R8_Bias, "q8_tma_k32_128x128_r8_bias", KernelArchetype::TmaMma, 128, 128, 32, 1, 8, 2, 46080, 128, 128, 128, 1, kMaxT, 0.94, 0.94, 1.0, SplitKCapability::Both),
     mk(kQ8TmaK32Pref_128x128_R8,  "q8_tma_k32_pref_128x128_r8", KernelArchetype::TmaMma, 128, 128, 32, 1, 8, 2, 50176, 128, 128, 256, 1, kMaxT, 0.95, 0.95, 1.0, SplitKCapability::Both),
     mk(kQ8TmaPref_64x128_K64_G2,  "q8_tma_pref_64x128_k64_g2",  KernelArchetype::TmaMma, 64,  128, 64, 1, 8, 1, 58368, 64,  256, 256, 1, kMaxT, 0.94, 0.91, 1.0, SplitKCapability::Both),
     mk(kQ8TmaPref_32x64_K64,      "q8_tma_pref_32x64_k64",      KernelArchetype::TmaMma, 32,  64,  64, 1, 4, 3, 25600, 32,  128, 256, 1, kMaxT, 0.92, 0.86, 1.0, SplitKCapability::Both),
@@ -100,15 +100,19 @@ constexpr std::array kDefaultQ8Descriptors = std::to_array<KernelDescriptor>({
     mk(kQ8TmaPref_32x128_K64,     "q8_tma_pref_32x128_k64",     KernelArchetype::TmaMma, 32,  128, 64, 1, 8, 2, 41984, 32,  128, 256, 129, kMaxT, 0.99, 0.90, 2.40, SplitKCapability::Both, 0.40),
 });
 
-// Independent curated 8-kernel Q8 SwiGLU pool (3053 & 3056 also instantiate PacketOutput).
+// Independent curated specialist Q8 SwiGLU pool (3053 & 3056 also instantiate PacketOutput).
 constexpr std::array kQ8SwigluDescriptors = std::to_array<KernelDescriptor>({
-    mk(kQ8Sliced_T8_KW8,      "q8_swiglu_sliced_t8_kw8",       KernelArchetype::SlicedKMma, 16, 8,   512, 8, 8, 2, 33792, 16, 8,   0,   1,  8,     0.95, 0.60, 0.7),
+    mk(kQ8Tma_64x64_K128, "q8_swiglu_tma_64x64_k128", KernelArchetype::TmaMma, 64,  64,  128, 1, 4, 1, 66560, 64,  256, 256, 1, kMaxT, 0.93, 0.86, 1.0),
+    mk(kQ8TmaPref_64x128_K64,     "q8_swiglu_tma_pref_64x128_k64",     KernelArchetype::TmaMma, 64,  128, 64, 1, 8, 2, 50176, 64,  128, 256, 1, kMaxT, 0.95, 0.93, 1.0),
+    mk(kQ8Sliced_T8_KW8,      "q8_swiglu_sliced_t8_kw8",       KernelArchetype::SlicedKMma, 16, 8,   512, 8, 8, 2, 33792, 16, 8,   0,   1,  kMaxT, 0.95, 0.60, 0.7),
     mk(kQ8Sliced_T16_KW4,     "q8_swiglu_sliced_t16_kw4",      KernelArchetype::SlicedKMma, 16, 16,  256, 4, 4, 3, 25088, 16, 8,   0,   1,  kMaxT, 0.95, 0.68, 0.7),
-    mk(kQ8Sliced_T24_KW4,     "q8_swiglu_sliced_t24_kw4",      KernelArchetype::SlicedKMma, 16, 24,  256, 4, 4, 4, 16640, 16, 8,   0,   17, kMaxT, 0.95, 0.72, 0.8),
+    mk(kQ8Sliced_T16_KW8,     "q8_swiglu_sliced_t16_kw8",      KernelArchetype::SlicedKMma, 16, 16,  512, 8, 8, 2, 50176, 16, 8,   0,   2,  kMaxT, 0.95, 0.68, 0.8),
+    mk(kQ8Sliced_T24_KW4,     "q8_swiglu_sliced_t24_kw4",      KernelArchetype::SlicedKMma, 16, 24,  256, 4, 4, 4, 16640, 16, 8,   0,   2,  kMaxT, 0.95, 0.72, 0.8),
     mk(kQ8Sliced_T32_KW4,     "q8_swiglu_sliced_t32_kw4",      KernelArchetype::SlicedKMma, 16, 32,  256, 4, 4, 2, 41472, 16, 8,   0,   25, kMaxT, 0.95, 0.76, 0.9),
     mk(kQ8Mma_Fallback_Pred,  "q8_swiglu_mma_fallback_pred",   KernelArchetype::CpAsyncMma, 32, 32,  64,  1, 4, 6, 15360, 2,  8,   0,   1,  kMaxT, 0.82, 0.62, 1.0),
     mk(kQ8TmaPref_32x64_K64,  "q8_swiglu_tma_pref_32x64_k64",  KernelArchetype::TmaMma,     32, 64,  64,  1, 4, 3, 25600, 32, 128, 256, 1,  kMaxT, 0.94, 0.88, 1.0),
     mk(kQ8Tma_64x64_K64,      "q8_swiglu_tma_64x64_k64",       KernelArchetype::TmaMma,     64, 64,  64,  1, 4, 2, 33792, 64, 128, 128, 1,  kMaxT, 0.93, 0.88, 1.0),
+    mk(kQ8Tma_64x96_K64,      "q8_swiglu_tma_64x96_k64",       KernelArchetype::TmaMma,     64, 96,  64,  1, 6, 2, 41984, 64, 128, 128, 1,  kMaxT, 0.93, 0.88, 1.0),
     mk(kQ8Tma_64x128_K64,     "q8_swiglu_tma_64x128_k64",      KernelArchetype::TmaMma,     64, 128, 64,  1, 8, 2, 50176, 64, 128, 128, 1,  kMaxT, 0.95, 0.93, 1.0),
 });
 

@@ -48,7 +48,9 @@ constexpr bool includes(EpilogueMask mask, EpilogueMask bit) noexcept {
 }
 
 // Architecture-specific specs map to a physical prototype for offline calibration.
-enum class CostPrototype : std::uint8_t { Memory, Hybrid, Compute };
+enum class CostPrototype : std::uint8_t {
+    Memory = 0, Hybrid = 1, Compute = 2, TmaCompute = 3, PersistentCompute = 4,
+};
 
 struct KernelMeta {
     std::uint32_t id = 0;
@@ -66,6 +68,8 @@ struct KernelMeta {
     std::int32_t dynamic_smem_bytes = 0, static_smem_bytes = 0, real_occ = 1;
     std::int32_t fixed_split_k = 1;
     std::uint64_t internal_partial_bytes = 0;
+    std::uint8_t fixed_group_rows = 0; // Nonzero for a statically grouped CTA raster.
+    RasterOrder fixed_raster = RasterOrder::TokenFast; // Static raster when supports_dynamic_raster == 0.
 };
 
 struct KernelCalibV2 {

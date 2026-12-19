@@ -64,7 +64,8 @@ inspect_linear_pool(QType qtype, QuantLayout layout, std::int32_t n, std::int32_
                     std::int32_t tokens, ActivationPolicy policy, bool has_bias = false,
                     bool has_residual = false, bool prequantized = false,
                     ProjectionKind kind = ProjectionKind::Linear, bool has_bf16_input = true,
-                    std::int32_t split_bm_gcd = 0, ScaleLayout packet_layout = ScaleLayout::None);
+                    std::int32_t split_bm_gcd = 0, ScaleLayout packet_layout = ScaleLayout::None,
+                    std::size_t workspace_limit = SIZE_MAX);
 
 void launch_linear_pool_candidate(std::uint32_t kernel_id, const common::SplitKPlan& split_k,
                                   const common::RasterPlan& raster, const Tensor& x,

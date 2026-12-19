@@ -96,13 +96,19 @@ constexpr std::array kDefaultFp8RowDescriptors = std::to_array<KernelDescriptor>
     []() constexpr { auto d = mk(kFp8RowA8Tma_T256_R128_K128,   "fp8_row_a8_tma_t256_r128_k128",   KernelArchetype::TmaMma, ActivationPath::A8, 128, 256, 128, 1, 1, 98336, 1, 128, 1, kMaxT, 0.94, 0.94, 1.3);  d.split_k_cap = SplitKCapability::Both; d.warps_per_cta = 9;  return d; }(),
 });
 
-// Independent curated 8-kernel SwiGLU pool (5-8 kernels; A8 TMA kernels include runtime sm_count
+// Independent SwiGLU pool (A8 TMA kernels include runtime sm_count
 // Paired TailWave Split-K, and 4053/4056/4059 also support fused SwiGLU->Packet outputs).
 constexpr std::array kFp8RowSwigluDescriptors = std::to_array<KernelDescriptor>({
+    mk(kFp8RowA16Mma_64x64_K64,  "fp8_row_swiglu_a16_mma_64x64_k64",  KernelArchetype::CpAsyncMma, ActivationPath::A16, 64,  64,  64,  1, 2, 28672, 64,  64,  1, kMaxT, 0.90, 0.80, 1.0),
+    mk(kFp8RowA16Mma_64x32_K128, "fp8_row_swiglu_a16_mma_64x32_k128", KernelArchetype::CpAsyncMma, ActivationPath::A16, 64,  32,  128, 1, 2, 32768, 64,  128, 1, kMaxT, 0.90, 0.78, 1.0),
+    mk(kFp8RowA16Sliced_T16_KW8, "fp8_row_swiglu_a16_sliced_t16_kw8", KernelArchetype::SlicedKMma, ActivationPath::A16, 16, 16, 512,  8,  2, 49152, 16, 512,  1, kMaxT, 0.93, 0.66, 0.8),
+    []() constexpr { auto d = mk(kFp8RowA16Sliced_T32_KW4, "fp8_row_swiglu_a16_sliced_t32_kw4", KernelArchetype::SlicedKMma, ActivationPath::A16, 16, 32, 256,  4,  2, 40960, 16, 256,  1, kMaxT, 0.72, 0.45, 1.8); d.warps_per_cta = 4; return d; }(),
+    []() constexpr { auto d = mk(kFp8RowA16Mma_64x64_K128, "fp8_row_swiglu_a16_mma_64x64_k128", KernelArchetype::CpAsyncMma, ActivationPath::A16, 64,  64,  128, 1, 2, 57344, 64,  128, 1, kMaxT, 0.91, 0.82, 1.0); d.warps_per_cta = 8; return d; }(),
     []() constexpr { auto d = mk(kFp8RowA16Gemv_W2_R2_V8,         "fp8_row_swiglu_a16_gemv_w2r2_v8",      KernelArchetype::Gemv,       ActivationPath::A16, 4,   1,   256, 1, 4, 0,     4,   256, 1, 1,     0.99, 0.25, 0.45); d.warps_per_cta = 2; return d; }(),
     []() constexpr { auto d = mk(kFp8RowA16Simt_T4_W4,            "fp8_row_swiglu_a16_simt_t4_w4",        KernelArchetype::Simt,       ActivationPath::A16, 8,   4,   512, 4, 1, 8192,  8,   512, 2, 4,     0.90, 0.05, 0.6);  d.warps_per_cta = 4; return d; }(),
     []() constexpr { auto d = mk(kFp8RowA16Sliced_T16_KW2,        "fp8_row_swiglu_a16_sliced_t16_kw2",    KernelArchetype::SlicedKMma, ActivationPath::A16, 16,  16,  128, 2, 2, 12288, 16,  128, 1, kMaxT, 0.91, 0.62, 0.8);  d.warps_per_cta = 2; return d; }(),
     []() constexpr { auto d = mk(kFp8RowA16Mma_32x32_K64,         "fp8_row_swiglu_a16_mma_32x32_k64",     KernelArchetype::CpAsyncMma, ActivationPath::A16, 32,  32,  64,  1, 2, 16384, 32,  64,  1, kMaxT, 0.86, 0.68, 1.0);  d.warps_per_cta = 4; return d; }(),
+    []() constexpr { auto d = mk(kFp8RowA16Mma_64x128_K64,        "fp8_row_swiglu_a16_mma_64x128_k64",    KernelArchetype::CpAsyncMma, ActivationPath::A16, 64, 128,  64,  1, 2, 45056, 64,  64,  1, kMaxT, 0.91, 0.86, 1.0);  d.warps_per_cta = 8; return d; }(),
     []() constexpr { auto d = mk(kFp8RowA8Tma_T64_R64_K128,       "fp8_row_swiglu_a8_tma_t64_r64_k128",   KernelArchetype::TmaMma,     ActivationPath::A8,  64,  64,  128, 1, 2, 49200, 64,  128, 1, kMaxT, 0.93, 0.85, 1.15); d.split_k_cap = SplitKCapability::TailWave; d.warps_per_cta = 5; d.supports_raster = true; return d; }(),
     []() constexpr { auto d = mk(kFp8RowA8Tma_T64_R128_K128_S3,   "fp8_row_swiglu_a8_tma_t64_r128_k128",  KernelArchetype::TmaMma,     ActivationPath::A8,  128, 64,  128, 1, 1, 73776, 128, 128, 1, kMaxT, 0.93, 0.86, 1.2);  d.split_k_cap = SplitKCapability::TailWave; d.warps_per_cta = 9; d.supports_raster = true; return d; }(),
     []() constexpr { auto d = mk(kFp8RowA8Tma_T128_R128_K128,     "fp8_row_swiglu_a8_tma_t128_r128_k128", KernelArchetype::TmaMma,     ActivationPath::A8,  128, 128, 128, 1, 1, 98352, 128, 128, 1, kMaxT, 0.94, 0.92, 1.3);  d.split_k_cap = SplitKCapability::TailWave; d.warps_per_cta = 9; d.supports_raster = true; return d; }(),

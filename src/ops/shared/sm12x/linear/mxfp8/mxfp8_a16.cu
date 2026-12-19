@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/fp8_common/native_raster.h"
 #include "shared/sm12x/linear/fp8_common/native_a16.cuh"
 #include "shared/sm12x/linear/fp8_common/native_a16_sliced_k.cuh"
 #include "shared/sm12x/linear/mxfp8/mxfp8_operands.cuh"
@@ -129,6 +130,8 @@ bool dispatch_mxfp8_a16(std::uint32_t id, const Mxfp8LaunchArgs& a) {
         return true;
     };
     auto go_mma = [&]<class S>() {
+        static_assert(S::kRasterGroupRows == row_group(
+            QType::MXFP8, S::kBlockRows, S::kBlockTokens, false));
         with_mxfp8_output_epilogue(a, [&](auto out, auto ep) {
             launch_mxfp8_a16_mma<S>(ops, out, ep, a.device_id, a.stream);
         });

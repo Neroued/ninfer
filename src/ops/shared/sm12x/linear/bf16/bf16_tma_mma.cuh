@@ -968,8 +968,10 @@ __global__ __launch_bounds__(Spec.threads(), Spec.pipe.min_blocks) void bf16_tma
             }
             return;
         }
-        epilogue.template finish_token_window<Bf16TmaSpecSchedule<Spec, 0>,
-                                              FullTokens && !PredicatedRows>(
+        // The predicated store shortens the 128x128 gate/up live ranges
+        // enough to sustain two RegB CTAs per SM without register spills.
+        constexpr bool full_store = FullTokens && !PredicatedRows && BN != 128;
+        epilogue.template finish_token_window<Bf16TmaSpecSchedule<Spec, 0>, full_store>(
             output, storage, acc, row0, tok0, rows, tokens, first_tok);
     } else {
         if (tw.is_split_partial) {

@@ -17,6 +17,9 @@ namespace {
 //   - 5058 (64x128_S3):  BF16 only (M%128!=0 large-T)
 //   - 5060 (128x128_S2): BF16 + Mxfp8Packet + Nvfp4RowMajor (mid/large-T general)
 //   - 5064 (192x128):    BF16 + Mxfp8Packet + Nvfp4RowMajor (M%192==0 large-T >=160)
+using SwigluTma32x32K256 = Mxfp8A8TmaSchedule<32, 32, 256, 16, 16, 2, 1, 2, false, 2>;
+using SwigluTma64x64K128S3 = Mxfp8A8TmaSchedule<64, 64, 128, 32, 16, 3>;
+using SwigluTma64x64K256 = Mxfp8A8TmaSchedule<64, 64, 256, 32, 16, 2, 1, 2>;
 using SwigluTma64x64S2   = Mxfp8A8TmaSchedule<64, 64, 128, 32, 16, 2, 1, 2, false, 2>;
 using SwigluTma64x128S3  = Mxfp8A8TmaSchedule<64, 128, 128, 32, 32, 3, 1, 8, true>;
 using SwigluTma128x128S2 = Mxfp8A8TmaSchedule<128, 128, 128, 64, 32, 2, 1, 2, true, 2>;
@@ -146,6 +149,9 @@ bool dispatch_mxfp8_tma_swiglu(std::uint32_t id, const Mxfp8LaunchArgs& a, float
                                const SwiGluPacketDesc* pkt) {
     const std::int32_t half_rows = a.m / 2;
     switch (id) {
+    case kMxfp8A8Tma_32x32_K256: return run_swiglu_a8_tma<SwigluTma32x32K256, false>(a, half_rows, clamp_limit, pkt);
+    case kMxfp8A8Tma_64x64_K128_S3: return run_swiglu_a8_tma<SwigluTma64x64K128S3, false>(a, half_rows, clamp_limit, pkt);
+    case kMxfp8A8Tma_64x64_K256: return run_swiglu_a8_tma<SwigluTma64x64K256, false>(a, half_rows, clamp_limit, pkt);
     case kMxfp8A8Tma_64x64_K128_S2: return run_swiglu_a8_tma<SwigluTma64x64S2, false>(a, half_rows, clamp_limit, pkt);
     case kMxfp8A8Tma_64x128_K128_S3: return run_swiglu_a8_tma<SwigluTma64x128S3, false>(a, half_rows, clamp_limit, pkt);
     case kMxfp8A8Tma_128x128_K128_S2: return run_swiglu_a8_tma<SwigluTma128x128S2, true>(a, half_rows, clamp_limit, pkt);
@@ -156,6 +162,9 @@ bool dispatch_mxfp8_tma_swiglu(std::uint32_t id, const Mxfp8LaunchArgs& a, float
 
 sm12x::OccLadder probe_mxfp8_tma_swiglu_occ(std::uint32_t id) {
     switch (id) {
+    case kMxfp8A8Tma_32x32_K256: return probe_tma_swiglu_schedule_occ<SwigluTma32x32K256>();
+    case kMxfp8A8Tma_64x64_K128_S3: return probe_tma_swiglu_schedule_occ<SwigluTma64x64K128S3>();
+    case kMxfp8A8Tma_64x64_K256: return probe_tma_swiglu_schedule_occ<SwigluTma64x64K256>();
     case kMxfp8A8Tma_64x64_K128_S2: return probe_tma_swiglu_schedule_occ<SwigluTma64x64S2>();
     case kMxfp8A8Tma_64x128_K128_S3: return probe_tma_swiglu_schedule_occ<SwigluTma64x128S3>();
     case kMxfp8A8Tma_128x128_K128_S2: return probe_tma_swiglu_schedule_occ<SwigluTma128x128S2>();

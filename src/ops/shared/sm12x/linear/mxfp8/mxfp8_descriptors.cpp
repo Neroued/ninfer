@@ -112,12 +112,20 @@ constexpr std::array kDefaultMxfp8Descriptors = std::to_array<KernelDescriptor>(
     mk(kMxfp8A8Tma_128x256_K64_S3,     "mxfp8_a8_tma_128x256_k64_s3",     KernelArchetype::TmaMma, ActivationPath::A8, 128, 256, 128, 1, 1, 86096, 1, 128, 1, kMaxT, 0.95, 0.98, 1.2, SplitKCapability::Both,  8),
 });
 
-// Independent curated 8-kernel MXFP8 SwiGLU pool (3 A16 + 1 A8 MMA + 4 A8 TMA;
-// PacketOutput instantiated only for 5042 / 5060 / 5064).
+// Only the large MMA and TMA packet producers instantiate packet epilogues.
 constexpr std::array kMxfp8SwigluDescriptors = std::to_array<KernelDescriptor>({
+    mk(kMxfp8A8Tma_64x64_K256,         "mxfp8_swiglu_a8_tma_64x64_k256",         KernelArchetype::TmaMma, ActivationPath::A8,  64,  64, 256, 1, 1, 69696, 64, 256, 1, kMaxT, 0.92, 0.87, 1.2, SplitKCapability::None,  9),
+    mk(kMxfp8A8Tma_64x64_K128_S3,      "mxfp8_swiglu_a8_tma_64x64_k128_s3",      KernelArchetype::TmaMma, ActivationPath::A8,  64,  64, 128, 1, 1, 57344, 64, 128, 1, kMaxT, 0.93, 0.85, 1.2, SplitKCapability::None,  9),
+    mk(kMxfp8A8Tma_32x32_K256,         "mxfp8_swiglu_a8_tma_32x32_k256",         KernelArchetype::TmaMma, ActivationPath::A8,  32,  32, 256, 1, 1, 40960, 32, 256, 1, kMaxT, 0.91, 0.72, 1.2, SplitKCapability::None,  5),
+    mk(kMxfp8A16Sliced_32x32_KW4,       "mxfp8_swiglu_a16_sliced_32x32_kw4",      KernelArchetype::SlicedKMma, ActivationPath::A16, 32, 32,  512,  4, 1, 49152, 32, 128, 1, kMaxT, 0.91, 0.72, 0.9, SplitKCapability::None,  4),
+    mk(kMxfp8A16Sliced_32x8_KW4,        "mxfp8_swiglu_a16_sliced_32x8_kw4",       KernelArchetype::SlicedKMma, ActivationPath::A16, 32,  8,  512,  4, 2, 32768, 32, 128, 1, kMaxT, 0.92, 0.66, 0.8, SplitKCapability::None,  4),
+    mk(kMxfp8A16Sliced_16x8_KW4,        "mxfp8_swiglu_a16_sliced_16x8_kw4",       KernelArchetype::SlicedKMma, ActivationPath::A16, 16,  8,  512,  4, 2, 24576, 16, 128, 1, kMaxT, 0.92, 0.62, 0.8, SplitKCapability::None,  4),
     mk(kMxfp8A16Simt_T1_W8,         "mxfp8_swiglu_a16_simt_t1_w8",         KernelArchetype::Gemv,       ActivationPath::A16,   8,   1,  512, 1, 1,     0,   8, 128, 1,     1, 0.91, 0.01, 0.5, SplitKCapability::None, 8),
     mk(kMxfp8A16Sliced_8x4_KW8,     "mxfp8_swiglu_a16_sliced_8x4_kw8",     KernelArchetype::SlicedKMma, ActivationPath::A16,   8,   4, 1024, 8, 4, 16896,   8, 128, 1, kMaxT, 0.92, 0.55, 0.7, SplitKCapability::None, 8),
     mk(kMxfp8A16Sliced_16x16_KW4,   "mxfp8_swiglu_a16_sliced_16x16_kw4",   KernelArchetype::SlicedKMma, ActivationPath::A16,  16,  16,  512, 4, 2, 32768,  16, 128, 1, kMaxT, 0.92, 0.68, 0.8, SplitKCapability::None, 4),
+    mk(kMxfp8A16Mma_64x32_K128,      "mxfp8_swiglu_a16_mma_64x32_k128",    KernelArchetype::CpAsyncMma, ActivationPath::A16, 64, 32, 128, 1, 2, 49664, 2, 128, 1, kMaxT, 0.91, 0.79, 1.0, SplitKCapability::None, 4),
+    mk(kMxfp8A16Mma_64x64_K128,      "mxfp8_swiglu_a16_mma_64x64_k128",    KernelArchetype::CpAsyncMma, ActivationPath::A16, 64, 64, 128, 1, 1, 66048, 2, 128, 1, kMaxT, 0.91, 0.83, 1.0, SplitKCapability::None, 8),
+    mk(kMxfp8A16Mma_64x128_K128,     "mxfp8_swiglu_a16_mma_64x128_k128",   KernelArchetype::CpAsyncMma, ActivationPath::A16, 64, 128, 128, 1, 1, 98816, 2, 128, 1, kMaxT, 0.91, 0.86, 1.1, SplitKCapability::None, 8),
     mk(kMxfp8A8Mma_64x64_K128,      "mxfp8_swiglu_a8_mma_64x64_k128",      KernelArchetype::CpAsyncMma, ActivationPath::A8,   64,  64,  128, 1, 2, 33792,  64, 128, 1, kMaxT, 0.91, 0.78, 1.0, SplitKCapability::None, 8),
     mk(kMxfp8A8Tma_64x64_K128_S2,   "mxfp8_swiglu_a8_tma_64x64_k128_s2",   KernelArchetype::TmaMma,     ActivationPath::A8,   64,  64,  128, 1, 2, 40960,  64, 128, 1, kMaxT, 0.92, 0.84, 1.2, SplitKCapability::None, 9),
     mk(kMxfp8A8Tma_64x128_K128_S3,  "mxfp8_swiglu_a8_tma_64x128_k128_s3",  KernelArchetype::TmaMma,     ActivationPath::A8,   64, 128,  128, 1, 1, 81920,  64, 128, 1, kMaxT, 0.93, 0.89, 1.3, SplitKCapability::None, 9),
@@ -202,7 +210,7 @@ struct Mxfp8LinearSpec {
 };
 
 constexpr common::KernelMeta make_swiglu_meta(const KernelDescriptor& d) {
-    auto m          = sm12x::detail::kernel_meta(QType::MXFP8, d, 0, 0);
+    auto m          = sm12x::detail::kernel_meta(QType::MXFP8, d, 0, 0, true);
     m.epilogue_mask = common::EpilogueMask::Pure | common::EpilogueMask::Bias;
     return m;
 }

@@ -134,8 +134,11 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q4_a16_tm
     constexpr int Group             = Cfg::kCodeGroup;
     constexpr int Stages            = Cfg::kCodeStages;
     constexpr int kGroupsPerChunk   = (Group == 1) ? 2 : 1;
+    // A group of one packs two K steps into every scheduler chunk. Direct
+    // raster decoding reduces the live state of the 64x256 loop. Keep the
+    // general decoder for 128x96 where direct decoding spills registers.
     constexpr bool kFastG1None =
-        (SplitMode == common::SplitKMode::None && Group == 1 && MT * NT < 12);
+        SplitMode == common::SplitKMode::None && Group == 1 && (MT * NT < 12 || BN == 256);
 
     const int cta_id      = static_cast<int>(blockIdx.x);
     int tile_m            = 0;
@@ -265,110 +268,9 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q4_a16_tm
     };
 
     constexpr int ScaleVecs  = (BM * (BK / 8) + Cfg::kThreads - 1) / Cfg::kThreads;
-    constexpr int ScalePacks = (ScaleVecs + 1) / 2;
-
-    if constexpr (!Paired && MT * NT >= 16 && Cfg::kInputStages == 1 && Group == 1 &&
-                  ScalePacks == 1) {
-        // High-accumulator-footprint path (e.g. 64x256: 64 acc regs): single-body runtime-slot
-        // loop with packed u32 scale pairs and streaming reg_b[NT][2] guarantees 0-spill occ=2.
-        const auto load_scale_pack = [&](int kt) -> std::uint32_t {
-            if (kt >= nkt) { return 0U; }
-            const int k_tile = k_index(kt);
-            const int kg     = (Cfg::kStaticK > 0 ? Cfg::kStaticK : operands.k) / 64;
-            const auto ld_s  = [&](int v) -> std::uint16_t {
-                const int item = tid + v * Cfg::kThreads;
-                if (item >= BM * (BK / 8)) { return 0; }
-                const int row   = item / (BK / 8);
-                const int chunk = item - row * (BK / 8);
-                return common::load_ldg<std::uint16_t>(
-                    operands.scales +
-                    (std::int64_t(m0 + row) * kg + k_tile * (BK / 64) + (chunk >> 3)) * 2);
-            };
-            return static_cast<std::uint32_t>(ld_s(0)) |
-                   ((ScaleVecs > 1 ? static_cast<std::uint32_t>(ld_s(1)) : 0U) << 16);
-        };
-        std::uint32_t sc0 = load_scale_pack(0);
-        std::uint32_t sc1 = load_scale_pack(1);
-        if (0 < nkt) { issue_x(0, 0); }
-        for (int stage = 0; stage < Stages; ++stage) {
-            if (stage < part_groups) { issue_codes(stage, stage); }
-        }
-#pragma unroll 1
-        for (int kt = 0; kt < nkt; ++kt) {
-            const int slot     = kt & 1;
-            const int warp     = tid >> 5;
-            const int lane     = tid & 31;
-            const int wm       = warp / Cfg::kWarpGridTokens;
-            const int wn       = warp % Cfg::kWarpGridTokens;
-            const int b_rin    = lane & 7;
-            const int b_koff   = ((lane >> 3) & 1) << 3;
-            const int a_mat    = lane >> 3;
-            const int a_rowoff = (lane & 7) + ((a_mat & 1) << 3);
-            const int a_coloff = (a_mat >> 1) << 3;
-            if (tid == 0) {
-                common::cta_mbarrier_wait(&ready[0], kt & 1);
-                common::cta_mbarrier_wait(&codes_ready[slot], (kt >> 1) & 1);
-            }
-            __syncthreads();
-            const std::uint32_t cur_sc  = slot ? sc1 : sc0;
-            constexpr int kChunksPerRow = BK / 8;
-#pragma unroll
-            for (int v = 0; v < ScaleVecs; ++v) {
-                const int item = tid + v * Cfg::kThreads;
-                if (item >= BM * kChunksPerRow) { continue; }
-                const int row         = item / kChunksPerRow;
-                const int chunk       = item - row * kChunksPerRow;
-                const int col         = chunk * 8;
-                const unsigned packed = *reinterpret_cast<const unsigned*>(
-                    &Cr[slot][row * (BK / 2) + col / 2]);
-                const std::uint16_t sc = static_cast<std::uint16_t>(cur_sc >> ((v & 1) * 16));
-                common::store_vec(&As[q4_tma_shared_index<BK, BM>(row, col)],
-                                  q4_tma_decode_eight(packed, sc));
-            }
-            if (kt + 2 < nkt) {
-                const std::uint32_t nxt = load_scale_pack(kt + 2);
-                if (slot) { sc1 = nxt; }
-                else { sc0 = nxt; }
-            }
-            asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-            __syncthreads();
-            if (kt + Stages < part_groups) { issue_codes(slot, kt + Stages); }
-#pragma unroll 1
-            for (int ks = 0; ks < KSUB; ++ks) {
-                unsigned reg_b[NT][2];
-#pragma unroll
-                for (int ni = 0; ni < NT; ++ni) {
-                    const int br = wn * WN + ni * 8 + b_rin;
-                    const int bc = ks * 16 + b_koff;
-                    common::ldmatrix_x2(
-                        reg_b[ni][0], reg_b[ni][1],
-                        common::smem_addr(&Bs[0][q4_tma_shared_index<BK, BN>(br, bc)]));
-                }
-                if (ks == KSUB - 1) {
-                    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-                    __syncthreads();
-                    if (kt + 1 < nkt) { issue_x(0, kt + 1); }
-                }
-                unsigned af[4];
-#pragma unroll
-                for (int mi = 0; mi < MT; ++mi) {
-                    const int ar = wm * WM + mi * 16 + a_rowoff;
-                    const int ac = ks * 16 + a_coloff;
-                    common::ldmatrix_x4(af[0], af[1], af[2], af[3],
-                                        common::smem_addr(&As[q4_tma_shared_index<BK, BM>(ar, ac)]));
-#pragma unroll
-                    for (int ni = 0; ni < NT; ++ni) {
-                        common::mma_bf16(acc[mi][ni][0], acc[mi][ni][1], acc[mi][ni][2],
-                                         acc[mi][ni][3], af[0], af[1], af[2], af[3],
-                                         reg_b[ni][0], reg_b[ni][1]);
-                    }
-                }
-            }
-        }
-    } else {
-        // Fast full-overlap pipeline for MT * NT < 16 schedules & SwiGLU:
-        // precomputed addresses, unpacked u16 scale registers, and stage_scales after __syncthreads()
-        // so global scale loads overlap 100% with the MMA loop without delaying ldmatrix or TMA.
+    {
+        // Consume the whole X stage before letting TMA refill it. Ping-pong
+        // the weight fragments while the next input and codes are in flight.
         const auto* __restrict__ scales = operands.scales;
         const int half_m                = operands.rows >> 1;
         const int kg                    = (Cfg::kStaticK > 0 ? Cfg::kStaticK : operands.k) / 64;
@@ -507,7 +409,7 @@ __global__ __launch_bounds__(Cfg::kThreads, Cfg::kMinBlocksPerSm) void q4_a16_tm
 #pragma unroll 1
         for (int kt = 0; kt < nkt; kt += 2) {
             compute.template operator()<0>(kt);
-            if constexpr (Group == 1 && MT * NT < 12) {
+            if constexpr (Group == 1 && (MT * NT < 12 || BN == 256)) {
                 compute.template operator()<1>(kt + 1);
             } else {
                 if (kt + 1 < nkt) { compute.template operator()<1>(kt + 1); }

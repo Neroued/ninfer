@@ -120,7 +120,7 @@ void project_dense_scores(const __nv_bfloat16* x, const __nv_bfloat16* weights, 
     // projections K reductions stay inside the CTA.
     if (tokens == 1) {
         constexpr auto gemv = bf16::kSpecGemv_R4_KW4_V8;
-        bf16::bf16_gemv_simt_kernel<gemv, 1, true><<<rows / 4, gemv.threads(), 0, stream>>>(
+        bf16::bf16_gemv_simt_kernel<gemv, 1, true, true><<<rows / 4, gemv.threads(), 0, stream>>>(
             x, weights, dst, IdentityEpilogue{}, rows, hidden, tokens, 0);
     } else if (tokens <= 16)
         sliced.template operator()<bf16::kSpecSliced_16x8_KW16>();

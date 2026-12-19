@@ -15,10 +15,14 @@ common::ScaleLayout packet_layout(const ActivationPacket* packet);
 double measure_external(const DeviceContext& dev, const Tensor& x, const Weight& w, Tensor& y,
                         const MeasureConfig& cfg, const L2FlushContext& flush, bool prequantized);
 #ifdef NINFER_BENCH_PAIR
+struct PairSample {
+    TimingStats stats;
+    unsigned clock_mhz;
+};
 std::size_t pair_capacity(const Weight& weight, ActivationPolicy policy, int first, int last);
-std::vector<TimingStats> measure_pair(DeviceContext& dev, const Weight& weight, DeviceBuffer& input,
+std::vector<PairSample> measure_pair(DeviceContext& dev, const Weight& weight, DeviceBuffer& input,
                                       DeviceBuffer& output, const std::vector<int>& tokens,
                                       ActivationPolicy policy, WorkspaceArena& ws,
-                                      const MeasureConfig& cfg, const L2FlushContext& flush);
+                                      const MeasureConfig& cfg, L2FlushContext& flush);
 #endif
 } // namespace ninfer::ops::bench

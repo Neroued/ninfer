@@ -1,27 +1,37 @@
 #pragma once
+#include "pdl.cuh"
 #include "shared/sm12x/primitives/pipeline.cuh"
 
 #include "shared/cuda/primitives/memory.cuh"
 #include "shared/sm12x/primitives/mma.cuh"
 
+#include "shared/sm12x/linear/epilogue/single_seg_split.cuh"
+#include "shared/sm12x/linear/q6/q6_operands.cuh"
 #include "shared/sm12x/linear/q6/q6_schedule.cuh"
+
+#include <type_traits>
 
 namespace ninfer::ops::sm12x::q6 {
 
-// Q6 integers are exactly representable in BF16. Scaling each 64-element
-// contraction in FP32 avoids a scaled-weight BF16 materialization.
+// Q6 integers [-32, 31] are exactly representable in BF16 (128 + (q + 32) - 160).
+// Scaling each 64-element contraction in FP32 avoids scaled-weight BF16 materialization
+// and eliminates I2F / F2FP conversion instructions in the inner K loop.
 __device__ __forceinline__ unsigned q6_sliced_k_integer_pair(std::uint8_t code, std::uint8_t high,
                                                              int shift) {
-    const int q0 = ((int(code & 15) | (((high >> shift) & 3) << 4)) ^ 32) - 32;
-    const int q1 = ((int(code >> 4) | (((high >> (shift + 2)) & 3) << 4)) ^ 32) - 32;
+    const unsigned h  = static_cast<unsigned>(high) >> shift;
+    const unsigned u0 = ((static_cast<unsigned>(code) & 0x0fu) | ((h & 3u) << 4)) ^ 0x20u;
+    const unsigned u1 = ((static_cast<unsigned>(code) >> 4) | ((h & 0x0cu) << 2)) ^ 0x20u;
 
-    union {
+    union PairBits {
         __nv_bfloat162 value;
         unsigned bits;
-    } pair;
+    };
 
-    pair.value = __floats2bfloat162_rn(float(q0), float(q1));
-    return pair.bits;
+    PairBits biased, bias, result;
+    biased.bits  = (u0 | 0x4300u) | ((u1 | 0x4300u) << 16);
+    bias.bits    = 0x43204320u;
+    result.value = __hsub2_rn(biased.value, bias.value);
+    return result.bits;
 }
 
 __device__ __forceinline__ int q6_sliced_k_swizzle(int row, int col) {
@@ -43,9 +53,10 @@ template <class Schedule, bool Full, class Output, class Epilogue,
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q6_a16_sliced_k_mma_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
-    const std::uint8_t* __restrict__ high, const std::uint8_t* __restrict__ scales, Output output,
-    Epilogue epilogue, int rows, int k, int tokens, int padded_k, int token_begin,
-    RowPolicy row_policy = {}, float* __restrict__ split_partials = nullptr, int total_tokens = 0) {
+    const std::uint8_t* __restrict__ high, const std::uint8_t* __restrict__ scales,
+    const __grid_constant__ Output output, Epilogue epilogue, int rows, int k, int tokens,
+    int padded_k, int token_begin, RowPolicy row_policy = {},
+    float* __restrict__ split_partials = nullptr, int total_tokens = 0) {
     constexpr int R  = Schedule::kBlockRows;
     constexpr int T  = Schedule::kBlockTokens;
     constexpr int W  = Schedule::kKWarps;
@@ -202,7 +213,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q6_a16_sli
             }
         }
         __syncthreads();
-        if (tile + S < tiles)
+        if (tile + S < tile_end)
             stage_inputs(slot, tile + S);
         else
             common::cp_commit();
@@ -219,7 +230,16 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q6_a16_sli
         }
     }
     __syncthreads();
+    if (tid == 0) { pdl::trigger_dependents(); }
     if (warp == 0) {
+        constexpr bool kRowPaired = []() constexpr {
+            if constexpr (requires { RowPolicy::kPaired; }) return RowPolicy::kPaired;
+            else return false;
+        }();
+        ContiguousBf16Output bound_split{};
+        if constexpr (!SplitK && !kRowPaired && std::is_same_v<Output, Q6SingleSegOutput>) {
+            bound_split = SingleSegTileBind{}(output.plan, row_begin);
+        }
 #pragma unroll
         for (int mi = 0; mi < MT; ++mi) {
 #pragma unroll
@@ -234,10 +254,6 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q6_a16_sli
                     sum.z += value.z;
                     sum.w += value.w;
                 }
-                constexpr bool kRowPaired = []() constexpr {
-                    if constexpr (requires { RowPolicy::kPaired; }) return RowPolicy::kPaired;
-                    else return false;
-                }();
                 const int r0        = row_begin + mi * (kRowPaired ? 8 : 16) + gid;
                 const int t0        = token0 + ni * 8 + 2 * lid;
                 const int token_end = token_begin + min(tokens, token0 + T);
@@ -259,8 +275,12 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q6_a16_sli
                                                static_cast<std::int64_t>(global_token) * rows +
                                                row] = value;
                             } else {
-                                output.store(row, global_token,
-                                             epilogue.apply(row, global_token, value));
+                                const float v = epilogue.apply(row, global_token, value);
+                                if constexpr (std::is_same_v<Output, Q6SingleSegOutput>) {
+                                    bound_split.store(row - row_begin, global_token, v);
+                                } else {
+                                    output.store(row, global_token, v);
+                                }
                             }
                         }
                     };

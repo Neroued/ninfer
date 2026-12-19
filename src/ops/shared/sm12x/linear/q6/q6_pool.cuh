@@ -15,10 +15,8 @@ namespace ninfer::ops::sm12x::q6 {
 
 // Stable Q6_G64_FP16 generic pool kernel IDs (9000..9099)
 enum Q6KernelId : std::uint32_t {
-    // GEMV & SIMT (T=1..4)
-    kQ6Gemv_R4_W2_G16 = 9001,
-    kQ6Simt_R8_T4     = 9002,
-    // Direct zero-SMEM register-reusing SIMT (T=1..8)
+    // Direct zero-SMEM register-reusing SIMT & Staged SIMT (T=1..16)
+    kQ6Simt_R8_T4      = 9002,
     kQ6Direct_R1_T1_W4 = 9003,
     kQ6Direct_R2_T1_W4 = 9004,
     kQ6Direct_R2_T2_W4 = 9005,
@@ -26,7 +24,8 @@ enum Q6KernelId : std::uint32_t {
     kQ6Direct_R4_T4_W4 = 9007,
     kQ6Direct_R4_T8_W4 = 9008,
     kQ6Direct_R4_T1_W4 = 9009,
-    // Sliced-K MMA (T=2..64)
+
+    // Sliced-K MMA (T=1..inf, align_m=1, align_k=128)
     kQ6Sliced_16x8_W4     = 9021,
     kQ6Sliced_16x24_W4    = 9022,
     kQ6Sliced_16x32_W4    = 9023,
@@ -34,25 +33,33 @@ enum Q6KernelId : std::uint32_t {
     kQ6Sliced_32x32_W4_S1 = 9025,
     kQ6Sliced_32x32_W4_S2 = 9026,
     kQ6Sliced_32x64_W2_S1 = 9027,
-    // CpAsync MMA (T=1..inf, universal fallback)
-    kQ6Mma_32x32_K64      = 9040,
-    kQ6Mma_64x40_K128     = 9041,
-    kQ6Mma_64x48_K128     = 9042,
-    kQ6Mma_64x56_K128     = 9043,
-    kQ6Mma_64x64_K128     = 9044,
-    kQ6Mma_64x72_K128     = 9045,
-    kQ6Mma_64x80_K128     = 9046,
-    kQ6Mma_64x96_K128     = 9047,
-    kQ6Mma_64x112_K64     = 9048,
-    kQ6Mma_64x128_K64     = 9049,
-    kQ6TmaPref_32x48_K128     = 9061U,
-    kQ6TmaPref_32x64_K64      = 9062U,
-    kQ6TmaPref_64x96_K128     = 9063U,
-    kQ6TmaPref_64x128_K64     = 9064U,
-    kQ6TmaPref_128x96_K64     = 9065U,
-    kQ6TmaPref_64x256_K64_R16 = 9066U,
-    kQ6TmaPref_32x32_K128      = 9067U,
-    kQ6TmaPref_64x64_K128      = 9068U,
+    kQ6Sliced_16x16_W4    = 9028,
+    kQ6Sliced_32x16_W4_S1 = 9029,
+    kQ6Sliced_32x24_W4_S1 = 9030,
+
+    // CpAsync MMA (universal align_m=1, align_k=128 fallback)
+    kQ6Mma_32x32_K64  = 9040,
+    kQ6Mma_64x128_K64 = 9049,
+
+    // TMA Prefetch (runtime-K, dynamic Raster, Uniform + TailWave Split-K)
+    kQ6TmaPref_32x48_K128  = 9061U,
+    kQ6TmaPref_32x64_K64   = 9062U,
+    kQ6TmaPref_64x96_K64   = 9063U,
+    kQ6TmaPref_64x128_K64  = 9064U,
+    kQ6TmaPref_64x256_K64  = 9066U,
+    kQ6TmaPref_32x32_K128  = 9067U,
+    kQ6TmaPref_64x64_K128  = 9068U,
+    kQ6TmaPref_32x40_K128  = 9069U,
+    kQ6TmaPref_32x56_K128  = 9070U,
+    kQ6TmaPref_32x128_K64  = 9071U,
+    kQ6TmaPref_64x32_K128  = 9072U,
+    kQ6TmaPref_64x40_K128  = 9073U,
+    kQ6TmaPref_64x48_K128  = 9074U,
+    kQ6TmaPref_64x56_K128  = 9075U,
+    kQ6TmaPref_128x128_K64 = 9076U,
+
+    // SwiGLU-only curated specialist IDs
+    kQ6Direct_R2_T4_W4 = 9090U,
 };
 
 struct Q6LaunchArgs {

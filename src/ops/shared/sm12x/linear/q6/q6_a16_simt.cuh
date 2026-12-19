@@ -8,7 +8,11 @@
 #include "shared/cuda/primitives/convert.cuh"
 #include "shared/cuda/primitives/quant/integer.cuh"
 
+#include "shared/sm12x/linear/epilogue/single_seg_split.cuh"
+#include "shared/sm12x/linear/q6/q6_operands.cuh"
 #include "shared/sm12x/linear/q6/q6_schedule.cuh"
+
+#include <type_traits>
 
 namespace ninfer::ops::sm12x::q6 {
 
@@ -136,8 +140,9 @@ q6_simt_consume_stage(const __nv_bfloat16* __restrict__ x, std::int32_t k, int c
 template <class Schedule, class Output, class Epilogue, bool Paired = false>
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q6_a16_simt_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
-    const std::uint8_t* __restrict__ high, const std::uint8_t* __restrict__ scales, Output output,
-    Epilogue epilogue, int rows, int k, int tokens, int padded_k, int token_begin) {
+    const std::uint8_t* __restrict__ high, const std::uint8_t* __restrict__ scales,
+    const __grid_constant__ Output output, Epilogue epilogue, int rows, int k, int tokens,
+    int padded_k, int token_begin) {
     static_assert(!Paired || (Schedule::kBlockRows >= 2 && (Schedule::kBlockRows % 2) == 0));
     constexpr int R      = Schedule::kBlockRows;
     constexpr int kHalfR = Paired ? (R / 2) : R;
@@ -226,13 +231,24 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         __syncthreads(); // All staged reads and asynchronous writes finish before reuse.
     }
     if (threadIdx.x == 0) { pdl::trigger_dependents(); }
+    ContiguousBf16Output bound_split{};
+    if constexpr (!Paired && std::is_same_v<Output, Q6SingleSegOutput>) {
+        if ((W == 1 || split == 0) && lane == 0) {
+            bound_split = SingleSegTileBind{}(output.plan, static_cast<int>(blockIdx.x) * R);
+        }
+    }
 #pragma unroll
     for (int token = 0; token < T; ++token) {
         const float sum = common::warp_reduce_sum(acc[token]);
         if constexpr (!Paired && W == 1) {
             if (lane == 0 && token < active_tokens) {
                 const int global_token = token_begin + token0 + token;
-                output.store(row, global_token, epilogue.apply(row, global_token, sum));
+                const float val        = epilogue.apply(row, global_token, sum);
+                if constexpr (std::is_same_v<Output, Q6SingleSegOutput>) {
+                    bound_split.store(local_row, global_token, val);
+                } else {
+                    output.store(row, global_token, val);
+                }
             }
         } else {
             if (lane == 0) shared.partial[local_row][split][token] = sum;
@@ -268,7 +284,12 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
                     for (int part = 1; part < W; ++part)
                         sum += shared.partial[local_row][part][token];
                     const int global_token = token_begin + token0 + token;
-                    output.store(row, global_token, epilogue.apply(row, global_token, sum));
+                    const float val        = epilogue.apply(row, global_token, sum);
+                    if constexpr (std::is_same_v<Output, Q6SingleSegOutput>) {
+                        bound_split.store(local_row, global_token, val);
+                    } else {
+                        output.store(row, global_token, val);
+                    }
                 }
             }
         }

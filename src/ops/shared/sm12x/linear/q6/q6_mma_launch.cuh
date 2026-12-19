@@ -18,9 +18,20 @@ namespace ninfer::ops::sm12x::q6 {
 template <class Schedule, bool Paired = false, class Output, class Epilogue = IdentityEpilogue>
 void launch_q6_a16_mma(const Q6LinearOperands& operands, Output output, Epilogue epilogue,
                        cudaStream_t stream, common::RasterPlan raster = {}) {
-    if (sm12x::maybe_capture_occ(
-            q6_a16_mma_kernel<Schedule, true, Output, Epilogue, Paired>,
-            Schedule::kThreads, 0)) {
+    if (sm12x::occ_probe_active()) [[unlikely]] {
+        const bool full =
+            operands.rows % Schedule::kBlockRows == 0 &&
+            operands.tokens % Schedule::kBlockTokens == 0 &&
+            operands.k == operands.padded_k && operands.k % Schedule::kBlockK == 0;
+        if (full) {
+            (void)sm12x::maybe_capture_occ(
+                q6_a16_mma_kernel<Schedule, true, Output, Epilogue, Paired>,
+                Schedule::kThreads, 0);
+        } else {
+            (void)sm12x::maybe_capture_occ(
+                q6_a16_mma_kernel<Schedule, false, Output, Epilogue, Paired>,
+                Schedule::kThreads, 0);
+        }
         return;
     }
     validate_q6_operands(operands);

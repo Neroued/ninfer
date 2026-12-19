@@ -36,12 +36,4 @@ void launch_q6_a16_simt(const Q6LinearOperands& operands, Output output, Epilogu
         });
 }
 
-template <class Schedule, bool Paired = false, class Output, class Epilogue = IdentityEpilogue>
-void launch_q6_a16_gemv(const Q6LinearOperands& operands, Output output, Epilogue epilogue,
-                        cudaStream_t stream) {
-    static_assert(Schedule::kBlockTokens == 1);
-    if (operands.tokens != 1) throw std::invalid_argument("Q6 GEMV requires T=1");
-    launch_q6_a16_simt<Schedule, Paired>(operands, output, epilogue, stream);
-}
-
 } // namespace ninfer::ops::sm12x::q6

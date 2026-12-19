@@ -8,7 +8,11 @@
 
 // Row/tokens tiled Q6 x BF16 MMA. Scaled weights are materialized as BF16;
 // accumulation is FP32. N/K/T stay runtime values and the launcher owns bounds.
+#include "shared/sm12x/linear/epilogue/single_seg_split.cuh"
+#include "shared/sm12x/linear/q6/q6_operands.cuh"
 #include "shared/sm12x/linear/q6/q6_schedule.cuh"
+
+#include <type_traits>
 
 namespace ninfer::ops::sm12x::q6 {
 
@@ -27,7 +31,7 @@ void q6_a16_mma_kernel(
     const std::uint8_t* __restrict__ codes,
     const std::uint8_t* __restrict__ high,
     const std::uint8_t* __restrict__ scales,
-    Output output, Epilogue epilogue,
+    const __grid_constant__ Output output, Epilogue epilogue,
     std::int32_t rows,
     std::int32_t k,
     std::int32_t cols,
@@ -396,6 +400,14 @@ void q6_a16_mma_kernel(
         epilogue.template finish_tile<Schedule, Full>(output, smem.ep_scratch, accum, row0,
                                                       token_begin + col0, rows, token_begin + cols);
     } else {
+        const auto dst = [&]() {
+            if constexpr (std::is_same_v<Output, Q6SingleSegOutput>) {
+                const ContiguousBf16Output bound = SingleSegTileBind{}(output.plan, row0);
+                return ShiftedContiguousBf16Output{bound.data, bound.ld, -row0};
+            } else {
+                return output;
+            }
+        }();
 #pragma unroll
         for (int mi = 0; mi < MT; ++mi) {
             const int out_row0 = row0 + warp_row * WM + mi * 16 + mma_row;
@@ -403,7 +415,7 @@ void q6_a16_mma_kernel(
             for (int ni = 0; ni < NT; ++ni) {
                 const int token0 = col0 + warp_col * WN + ni * 8 + 2 * mma_col;
                 dispatch_store_mma_fragment<false, kFull, false>(
-                    output, epilogue, out_row0, token_begin + token0,
+                    dst, epilogue, out_row0, token_begin + token0,
                     make_float4(accum[mi][ni][0], accum[mi][ni][1], accum[mi][ni][2],
                                 accum[mi][ni][3]),
                     rows, token_begin + cols, 0);

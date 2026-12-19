@@ -22,16 +22,45 @@ void launch_q6_a16_sliced_k_mma(const Q6LinearOperands& operands, Output output,
                                 cudaStream_t stream, RowPolicy row_policy = {},
                                 float* split_partials = nullptr,
                                 const RuntimeTileSchedule* sched = nullptr) {
-    if (sm12x::maybe_capture_occ(
-            q6_a16_sliced_k_mma_kernel<Schedule, true, Output, Epilogue, RowPolicy, false>,
-            Schedule::kThreads, 0)) {
-        return;
-    }
-    validate_q6_operands(operands);
     constexpr bool kRowPaired = []() constexpr {
         if constexpr (requires { RowPolicy::kPaired; }) return RowPolicy::kPaired;
         else return false;
     }();
+    if (sm12x::occ_probe_active()) [[unlikely]] {
+        const bool want_sk = !kRowPaired && sched != nullptr &&
+                             sched->split_k_mode == common::SplitKMode::Uniform &&
+                             sched->uniform_splits > 1;
+        const bool full = (operands.rows % Schedule::kBlockRows == 0) &&
+                          (operands.tokens % Schedule::kBlockTokens == 0) &&
+                          (operands.k % Schedule::kBlockK == 0);
+        if constexpr (!kRowPaired) {
+            if (want_sk) {
+                if (full) {
+                    (void)sm12x::maybe_capture_occ(
+                        q6_a16_sliced_k_mma_kernel<Schedule, true, Q6SlicedNullTag, Q6SlicedNullTag,
+                                                   RowPolicy, true>,
+                        Schedule::kThreads, 0);
+                } else {
+                    (void)sm12x::maybe_capture_occ(
+                        q6_a16_sliced_k_mma_kernel<Schedule, false, Q6SlicedNullTag,
+                                                   Q6SlicedNullTag, RowPolicy, true>,
+                        Schedule::kThreads, 0);
+                }
+                return;
+            }
+        }
+        if (full) {
+            (void)sm12x::maybe_capture_occ(
+                q6_a16_sliced_k_mma_kernel<Schedule, true, Output, Epilogue, RowPolicy, false>,
+                Schedule::kThreads, 0);
+        } else {
+            (void)sm12x::maybe_capture_occ(
+                q6_a16_sliced_k_mma_kernel<Schedule, false, Output, Epilogue, RowPolicy, false>,
+                Schedule::kThreads, 0);
+        }
+        return;
+    }
+    validate_q6_operands(operands);
     const int total_tiles = (operands.k / 64 + Schedule::kKWarps - 1) / Schedule::kKWarps;
     int eff_splits        = 1;
     if constexpr (!kRowPaired) {
@@ -94,9 +123,9 @@ void launch_q6_a16_sliced_k_mma(const Q6LinearOperands& operands, Output output,
             RuntimeTileSchedule eff_sched = *sched;
             eff_sched.split_k_mode        = common::SplitKMode::Uniform;
             eff_sched.uniform_splits      = eff_splits;
-            launch_split_k_reduce(eff_sched, split_partials, operands.rows, operands.tokens,
-                                  Schedule::kBlockRows, Schedule::kBlockTokens, output, epilogue,
-                                  stream);
+            launch_q6_split_k_reduce<Schedule::kBlockRows, Schedule::kBlockTokens>(
+                eff_sched, split_partials, operands.rows, operands.tokens, output, epilogue,
+                stream);
             CUDA_CHECK(cudaGetLastError());
         }
     }

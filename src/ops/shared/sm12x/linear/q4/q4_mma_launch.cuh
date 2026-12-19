@@ -14,9 +14,20 @@ namespace ninfer::ops::sm12x::q4 {
 template <class Schedule, bool Paired = false, class Output, class Epilogue = IdentityEpilogue>
 void launch_q4_a16_mma(const Q4LinearOperands& operands, Output output, Epilogue epilogue,
                        cudaStream_t stream) {
-    if (sm12x::maybe_capture_occ(
-            q4_a16_mma_kernel<Schedule, true, Output, Epilogue, false, Paired>,
-            Schedule::kThreads, 0)) {
+    if (sm12x::occ_probe_active()) [[unlikely]] {
+        const bool full_rows_k = (operands.rows % Schedule::kBlockRows) == 0 &&
+                                 operands.k == operands.padded_k &&
+                                 (operands.k % Schedule::kBlockK) == 0;
+        const bool full_tokens = (operands.tokens % Schedule::kBlockTokens) == 0;
+        if (full_rows_k && full_tokens) {
+            (void)sm12x::maybe_capture_occ(
+                q4_a16_mma_kernel<Schedule, true, Output, Epilogue, true, Paired>,
+                Schedule::kThreads, 0);
+        } else {
+            (void)sm12x::maybe_capture_occ(
+                q4_a16_mma_kernel<Schedule, false, Output, Epilogue, false, Paired>,
+                Schedule::kThreads, 0);
+        }
         return;
     }
     validate_q4_operands(operands);

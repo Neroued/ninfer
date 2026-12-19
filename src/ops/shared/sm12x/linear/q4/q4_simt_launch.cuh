@@ -36,9 +36,23 @@ template <class Schedule, bool TriggerPdl = false, bool JoinPdl = false, bool De
           bool Paired = false, class Output, class Epilogue>
 void launch_q4_a16_simt(const Q4LinearOperands& operands, Output output, Epilogue epilogue,
                         cudaStream_t stream) {
-    if (sm12x::maybe_capture_occ(
-            q4_a16_simt_kernel<Schedule, false, false, Output, Epilogue, TriggerPdl, JoinPdl, Paired>,
-            Schedule::kThreads, 0)) {
+    if (sm12x::occ_probe_active()) [[unlikely]] {
+        constexpr int W   = Schedule::kWarpsPerRow;
+        const bool full_k = !Schedule::kPredicated && (operands.k / 128) % W == 0 &&
+                            (operands.k / 64 / W) % Schedule::kGroupsPerWarpStage == 0;
+        const bool full = !Schedule::kPredicated && (operands.rows % Schedule::kBlockRows) == 0 &&
+                          (operands.tokens % Schedule::kBlockTokens) == 0;
+        if (full && full_k) {
+            (void)sm12x::maybe_capture_occ(
+                q4_a16_simt_kernel<Schedule, true, true, Output, Epilogue, TriggerPdl, JoinPdl,
+                                   Paired>,
+                Schedule::kThreads, 0);
+        } else {
+            (void)sm12x::maybe_capture_occ(
+                q4_a16_simt_kernel<Schedule, false, false, Output, Epilogue, TriggerPdl, JoinPdl,
+                                   Paired>,
+                Schedule::kThreads, 0);
+        }
         return;
     }
     validate_q4_operands(operands);

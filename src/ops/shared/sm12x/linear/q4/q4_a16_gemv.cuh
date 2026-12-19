@@ -8,6 +8,7 @@
 #include "shared/cuda/primitives/quant/integer.cuh"
 #include "pdl.cuh"
 #include "shared/sm12x/linear/epilogue/compat.cuh"
+#include "shared/sm12x/linear/q4/q4_operands.cuh"
 #include "shared/sm12x/linear/q4/q4_schedule.cuh"
 
 namespace ninfer::ops::sm12x::q4 {
@@ -288,8 +289,9 @@ template <class Schedule, class Output, class Epilogue, bool TriggerPdl = false,
           bool JoinPdl = false, bool Paired = false>
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q4_a16_gemv_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
-    const std::uint8_t* __restrict__ scales, Output output, Epilogue epilogue, std::int32_t rows,
-    std::int32_t k, std::int32_t padded_k) {
+    const std::uint8_t* __restrict__ scales, const __grid_constant__ Output output,
+    const __grid_constant__ Epilogue epilogue, std::int32_t rows, std::int32_t k,
+    std::int32_t padded_k) {
     // clang-format on
     constexpr int kBlockRows   = Schedule::kBlockRows;
     constexpr int kWarpsPerRow = Schedule::kWarpsPerRow;
@@ -393,8 +395,10 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
         }
     } else if constexpr (kWarpsPerRow == 1) {
         if (lane == 0 && row < rows) {
+            const auto output_tile =
+                q4_bind_output(output, static_cast<int>(blockIdx.x) * kBlockRows);
             const float values[1]{accumulator};
-            linear_finish_row(output, epilogue, row, 0, values, 1);
+            linear_finish_row(output_tile, epilogue, row, 0, values, 1);
         }
     } else {
         if (lane == 0) { row_partials[row_in_cta][warp_in_row] = accumulator; }
@@ -406,8 +410,10 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
             for (int warp = 0; warp < kWarpsPerRow; ++warp) {
                 row_accumulator += row_partials[row_in_cta][warp];
             }
+            const auto output_tile =
+                q4_bind_output(output, static_cast<int>(blockIdx.x) * kBlockRows);
             const float values[1]{row_accumulator};
-            linear_finish_row(output, epilogue, row, 0, values, 1);
+            linear_finish_row(output_tile, epilogue, row, 0, values, 1);
         }
     }
     if constexpr (JoinPdl) { pdl::wait_for_dependencies(); }

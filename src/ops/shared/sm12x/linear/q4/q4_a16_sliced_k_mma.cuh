@@ -1,9 +1,11 @@
 #pragma once
+#include "pdl.cuh"
 #include "shared/sm12x/primitives/pipeline.cuh"
 
 #include "shared/cuda/primitives/memory.cuh"
 #include "shared/sm12x/primitives/mma.cuh"
 
+#include "shared/sm12x/linear/q4/q4_operands.cuh"
 #include "shared/sm12x/linear/q4/q4_schedule.cuh"
 
 namespace ninfer::ops::sm12x::q4 {
@@ -43,9 +45,10 @@ template <class Schedule, bool Full, bool FullTokens, class Output, class Epilog
 __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q4_a16_sliced_k_mma_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
-    const std::uint8_t* __restrict__ scales, Output output, Epilogue epilogue, int rows, int k,
-    int tokens, int padded_k, int token_begin, RowPolicy row_policy,
-    float* __restrict__ split_partials = nullptr, int total_tokens = 0) {
+    const std::uint8_t* __restrict__ scales, const __grid_constant__ Output output,
+    const __grid_constant__ Epilogue epilogue, int rows, int k, int tokens, int padded_k,
+    int token_begin, RowPolicy row_policy, float* __restrict__ split_partials = nullptr,
+    int total_tokens = 0) {
     constexpr int R  = Schedule::kBlockRows;
     constexpr int T  = Schedule::kBlockTokens;
     constexpr int W  = Schedule::kKWarps;
@@ -244,6 +247,10 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q4_a16_sli
         __syncthreads();
     }
     if (warp == 0) {
+        if constexpr (SplitK) {
+            if (lane == 0) { pdl::trigger_dependents(); }
+        }
+        const auto output_tile = q4_bind_output(output, row_begin);
 #pragma unroll
         for (int mi = 0; mi < MT; ++mi) {
 #pragma unroll
@@ -284,19 +291,20 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q4_a16_sli
                     store_part(r0 + 8, t0, sum.z);
                     store_part(r0 + 8, t0 + 1, sum.w);
                 } else if constexpr (requires {
-                                  epilogue.store_fragment(output, r0, token_begin + t0, sum, rows,
-                                                          token_end);
+                                  epilogue.store_fragment(output_tile, r0, token_begin + t0, sum,
+                                                          rows, token_end);
                               }) {
                     // Fully reduced m16n8 fragment: x/y belong to r0, z/w to
                     // r0+8. The owning Op receives absolute bounds for its store.
-                    epilogue.store_fragment(output, r0, token_begin + t0, sum, rows, token_end);
+                    epilogue.store_fragment(output_tile, r0, token_begin + t0, sum, rows,
+                                            token_end);
                 } else {
                     const auto store = [&](int row, int token, float value) {
                         if (token - token0 < Schedule::kTokenCapacity && (Full || row < rows) &&
                             (FullTokens || token < tokens)) {
                             const int global_token = token_begin + token;
-                            output.store(row, global_token,
-                                         epilogue.apply(row, global_token, value));
+                            output_tile.store(row, global_token,
+                                              epilogue.apply(row, global_token, value));
                         }
                     };
                     store(r0, t0, sum.x);

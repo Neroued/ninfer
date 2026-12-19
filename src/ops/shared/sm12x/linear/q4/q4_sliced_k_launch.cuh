@@ -22,9 +22,39 @@ void launch_q4_a16_sliced_k_mma(const Q4LinearOperands& operands, Output output,
                                 cudaStream_t stream, RowPolicy row_policy = {},
                                 float* split_partials = nullptr,
                                 const RuntimeTileSchedule* sched = nullptr) {
-    if (sm12x::maybe_capture_occ(
-            q4_a16_sliced_k_mma_kernel<Schedule, true, true, Output, Epilogue, RowPolicy, false>,
-            Schedule::kThreads, 0)) {
+    constexpr bool kRowPaired = []() constexpr {
+        if constexpr (requires { RowPolicy::kPaired; }) { return RowPolicy::kPaired; }
+        else { return false; }
+    }();
+    if (sm12x::occ_probe_active()) [[unlikely]] {
+        const int output_rows = row_policy.output_rows(operands.rows);
+        const bool full       = (operands.rows % Schedule::kBlockRows) == 0 &&
+                                (output_rows % RowPolicy::kOutputRowsPerCta) == 0 &&
+                                operands.k == operands.padded_k &&
+                                (operands.k % Schedule::kBlockK) == 0;
+        const bool full_tokens = (operands.tokens % Schedule::kTokenCapacity) == 0;
+        const bool split_k     = !kRowPaired && sched != nullptr &&
+                                 sched->split_k_mode == common::SplitKMode::Uniform &&
+                                 sched->uniform_splits > 1;
+        auto probe = [&]<bool Full, bool FullTokens>() {
+            if constexpr (!kRowPaired) {
+                if (split_k) {
+                    (void)sm12x::maybe_capture_occ(
+                        q4_a16_sliced_k_mma_kernel<Schedule, Full, FullTokens, Q4SlicedNullTag,
+                                                   Q4SlicedNullTag, RowPolicy, true>,
+                        Schedule::kThreads, 0);
+                    return;
+                }
+            }
+            (void)sm12x::maybe_capture_occ(
+                q4_a16_sliced_k_mma_kernel<Schedule, Full, FullTokens, Output, Epilogue, RowPolicy,
+                                           false>,
+                Schedule::kThreads, 0);
+        };
+        if (full && full_tokens) probe.template operator()<true, true>();
+        else if (full) probe.template operator()<true, false>();
+        else if (full_tokens) probe.template operator()<false, true>();
+        else probe.template operator()<false, false>();
         return;
     }
     validate_q4_operands(operands);
@@ -32,10 +62,6 @@ void launch_q4_a16_sliced_k_mma(const Q4LinearOperands& operands, Output output,
         if (operands.k != Schedule::kStaticK || operands.padded_k != Schedule::kStaticK)
             throw std::invalid_argument("Q4 sliced-K static geometry requires K == padded K");
     }
-    constexpr bool kRowPaired = []() constexpr {
-        if constexpr (requires { RowPolicy::kPaired; }) { return RowPolicy::kPaired; }
-        else { return false; }
-    }();
     const int total_tiles = (operands.k / 64 + Schedule::kKWarps - 1) / Schedule::kKWarps;
     int eff_splits        = 1;
     if constexpr (!kRowPaired) {
@@ -93,9 +119,9 @@ void launch_q4_a16_sliced_k_mma(const Q4LinearOperands& operands, Output output,
             RuntimeTileSchedule eff_sched = *sched;
             eff_sched.split_k_mode        = common::SplitKMode::Uniform;
             eff_sched.uniform_splits      = eff_splits;
-            launch_split_k_reduce(eff_sched, split_partials, operands.rows, operands.tokens,
-                                  Schedule::kBlockRows, Schedule::kTokenCapacity, output, epilogue,
-                                  stream);
+            launch_q4_split_k_reduce<Schedule::kBlockRows, Schedule::kTokenCapacity>(
+                eff_sched, split_partials, operands.rows, operands.tokens, output, epilogue,
+                stream);
             CUDA_CHECK(cudaGetLastError());
         }
     }

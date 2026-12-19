@@ -143,6 +143,7 @@ constexpr common::KernelMeta make_swiglu_meta(const KernelDescriptor& d) {
 template <std::size_t I>
 struct Fp8RowSwigluSpec {
     static constexpr auto& desc = kFp8RowSwigluDescriptors[I];
+    static constexpr bool packet_output = desc.act_path == ActivationPath::A8 && desc.bm == 128;
     static constexpr auto meta  = make_swiglu_meta(desc);
     static constexpr auto name  = desc.name;
 
@@ -151,52 +152,7 @@ struct Fp8RowSwigluSpec {
     static sm12x::OccLadder probe_occ_variants() { return probe_fp8_row_swiglu_occ(desc.id); }
 
     static void launch(const sm12x::LaunchParams& a) {
-        auto ws_scope    = a.workspace.scope();
-        const bool is_a8 = (desc.act_path == ActivationPath::A8);
-        Fp8A8Workspace a8_ws{};
-        bool prequant = false;
-        if (is_a8) {
-            std::size_t psz = 0;
-            if (a.split.mode == common::SplitKMode::TailWave) {
-                psz = static_cast<std::size_t>(a.cfg.hw.sm_count) *
-                      static_cast<std::size_t>(desc.bm) * static_cast<std::size_t>(desc.bn) *
-                      sizeof(float);
-            }
-            if (a.packet && a.packet->opaque_storage.data &&
-                common::packet_tag_kind(a.packet->opaque_encoding_tag) == common::kPktTagFp8RowA8) {
-                a8_ws    = bind_fp8_a8_packet_storage(a.packet->opaque_storage, a.tokens, a.w.k);
-                prequant = true;
-                if (psz > 0 && a.workspace.remaining_bytes() >= psz + 256) {
-                    a8_ws.partials =
-                        reinterpret_cast<float*>(a.workspace.alloc_bytes(psz, 256).data);
-                }
-            } else {
-                const std::size_t pkt_need = fp8_a8_packet_bytes(a.tokens, a.w.k);
-                const std::size_t eff_psz =
-                    (psz > 0 && a.workspace.remaining_bytes() >= pkt_need + psz + 512) ? psz : 0;
-                a8_ws = allocate_fp8_a8_workspace(a.workspace, a.tokens, a.w.k, eff_psz);
-            }
-        }
-        const Fp8RowLaunchArgs args{
-            .x               = a.x,
-            .codes           = static_cast<const std::uint8_t*>(a.w.qdata),
-            .scales          = static_cast<const __nv_bfloat16*>(a.w.scales),
-            .out             = a.output,
-            .bias            = a.bias,
-            .a8_ws           = a8_ws,
-            .a8_prequantized = prequant,
-            .m               = a.w.n,
-            .n               = a.tokens,
-            .k               = a.w.k,
-            .sm_count        = a.cfg.hw.sm_count,
-            .device_id       = a.exec.device_id(),
-            .stream          = cuda_stream_of(a.exec),
-            .raster          = a.raster,
-        };
-        if (!dispatch_fp8_row_swiglu(desc.id, args, 0.0F, nullptr)) {
-            throw std::logic_error("FP8_ROW SwiGLU dispatch failed for id " +
-                                   std::to_string(desc.id));
-        }
+        sm12x::detail::launch_swiglu(desc, a);
     }
 };
 

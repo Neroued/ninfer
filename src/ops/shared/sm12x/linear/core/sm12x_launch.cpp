@@ -83,30 +83,7 @@ void launch_bf16_kernel_by_id(const TargetLinearConfig& cfg, const sm12x::Kernel
         .stream         = cuda_stream_of(exec),
     };
 
-    // A large output competes with the activation stripe for cache. For
-    // unsplit wide tiles, keep two thirds of L2 available for that stripe
-    // and handle the final partial strip without a separate tiny launch.
-    if ((desc.id == bf16::kBf16Tma_128x256_K64 || desc.id == bf16::kBf16Tma_256x128_K64) &&
-        !is_split && !residual) {
-        const auto l2 = cfg.hw.l2_bytes;
-        const auto row_bytes = static_cast<std::size_t>(k) * sizeof(__nv_bfloat16);
-        if (row_bytes * n >= l2 * 2 / 3 &&
-            static_cast<std::size_t>(m) * n * sizeof(__nv_bfloat16) > l2 * 4) {
-            const int tiles = static_cast<int>((l2 * 2 / 3) / (row_bytes * desc.bn));
-            const int slab = std::max(1, tiles) * desc.bn;
-            for (int first = 0; first < n;) {
-                const int count = n - first < slab + desc.bn ? n - first : slab;
-                args.x = x + static_cast<std::size_t>(first) * k;
-                args.out = out + static_cast<std::size_t>(first) * m;
-                args.n = count;
-                args.sched = make_runtime_schedule(m, count, k, desc.bm, desc.bn, desc.bk,
-                                                   {common::RasterOrder::TokenFast, 1}, {});
-                bf16::dispatch_bf16_tma_warpspec(desc.id, args);
-                first += count;
-            }
-            return;
-        }
-    }
+    // Execute exactly the chosen schedule. L2 reuse is priced through the raster plan.
     const bool ok = bf16::dispatch_bf16_gemv(desc.id, args) ||
                     bf16::dispatch_bf16_simt(desc.id, args) ||
                     bf16::dispatch_bf16_sliced_k(desc.id, args) ||
@@ -129,12 +106,8 @@ void launch_nvfp4_kernel_by_id(const sm12x::KernelDescriptor& desc, const common
     auto ws_scope          = workspace.scope();
     const bool is_a4       = (desc.act_path == common::ActivationPath::A4);
     const auto a4_layout   = nvfp4::nvfp4_required_scale_layout(desc.id);
-    const int fixed_parts  = nvfp4::nvfp4_tma_split_partitions(desc.id);
-    const int req_parts    = fixed_parts > 1
-                                 ? fixed_parts
-                                 : (sk.mode == common::SplitKMode::Uniform ? sk.splits : 1);
-    const int eff_parts    = req_parts > 1 ? std::min(req_parts, std::max<int>(1, w.k / 256)) : 1;
-    const std::size_t p_sz = nvfp4::nvfp4_a4_split_k_partial_bytes(w.n, n, eff_parts);
+    const auto sched = make_runtime_schedule(w.n, n, w.k, desc.bm, desc.bn, desc.bk, rast, sk);
+    const std::size_t p_sz = split_k_partial_bytes(sched, w.n, n, desc.bm, desc.bn);
 
     nvfp4::Nvfp4A4Workspace a4_ws{};
     bool prequantized = false;
@@ -549,8 +522,8 @@ bool launch_fused_swiglu_kernel(const TargetLinearConfig& cfg, const sm12x::Kern
     if (w.qtype == QType::NVFP4 || w.qtype == QType::NVFP4_MUL) {
         const bool is_a4      = (desc.act_path == common::ActivationPath::A4);
         const auto a4_layout  = nvfp4::nvfp4_required_scale_layout(desc.id);
-        const int split_parts = nvfp4::nvfp4_tma_split_partitions(desc.id);
-        const std::size_t psz = nvfp4::nvfp4_a4_split_k_partial_bytes(w.n, t, split_parts);
+        const auto sched = make_runtime_schedule(w.n, t, w.k, desc.bm, desc.bn, desc.bk, rast, sk);
+        const auto psz = split_k_partial_bytes(sched, w.n, t, desc.bm, desc.bn);
         nvfp4::Nvfp4A4Workspace a4_ws{};
         bool prequant = false;
         if (is_a4) {
@@ -594,8 +567,8 @@ bool launch_fused_swiglu_kernel(const TargetLinearConfig& cfg, const sm12x::Kern
     }
     if (w.qtype == QType::FP8_E4M3FN_ROW_BF16) {
         const bool is_a8 = (desc.act_path == common::ActivationPath::A8);
-        const std::size_t psz =
-            is_a8 ? fp8_row::fp8_row_tma_split_partial_bytes(desc.id, cfg.hw.sm_count) : 0ULL;
+        const auto sched = make_runtime_schedule(w.n, t, w.k, desc.bm, desc.bn, desc.bk, rast, sk);
+        const auto psz = split_k_partial_bytes(sched, w.n, t, desc.bm, desc.bn);
         fp8_row::Fp8A8Workspace a8_ws{};
         bool prequant = false;
         if (is_a8) {
@@ -626,6 +599,7 @@ bool launch_fused_swiglu_kernel(const TargetLinearConfig& cfg, const sm12x::Kern
             .device_id = exec.device_id(),
             .stream          = cuda_stream_of(exec),
             .raster          = rast,
+            .sched           = sched,
         };
         return fp8_row::dispatch_fp8_row_swiglu(desc.id, args, clamp_limit, out_pkt);
     }
@@ -813,6 +787,12 @@ bool launch_fused_swiglu_kernel(const TargetLinearConfig& cfg, const sm12x::Kern
 
 } // namespace
 
+void launch_swiglu(const KernelDescriptor& desc, const LaunchParams& a) {
+    if (!launch_fused_swiglu_kernel(a.cfg, desc, a.split, a.raster, a.x, a.packet, a.w,
+            a.output, a.bias, a.clamp_limit, a.output_packet, a.tokens, a.workspace, a.exec))
+        throw std::logic_error(std::string("missing SwiGLU implementation for ") + desc.name);
+}
+
 void launch_engine_kernel(const TargetLinearConfig& cfg, const sm12x::KernelDescriptor& desc,
                           const common::SplitKPlan& sk, const common::RasterPlan& rast,
                           const __nv_bfloat16* x_bf16, const ActivationPacket* pkt, const Weight& w,
@@ -870,17 +850,8 @@ void launch_engine_kernel(const TargetLinearConfig& cfg, const sm12x::KernelDesc
     throw std::invalid_argument("linear: unsupported QType");
 }
 
-void execute_linear_common(const TargetLinearConfig& cfg,
-                           const __nv_bfloat16* x_bf16, const ActivationPacket* pkt,
-                           const Weight& w, __nv_bfloat16* out, bool is_split,
-                           const common::LinearSplitPlan& split_plan, const __nv_bfloat16* bias,
-                           const __nv_bfloat16* residual, std::int32_t residual_ld, std::int32_t t,
-                           ActivationPolicy policy, WorkspaceArena& workspace,
-                           const ExecutionView& exec) {
-    const auto eff_pol = effective_policy_for_weight(w.qtype, policy, w.input_scale);
-    const auto pool    = pool_for_qtype(cfg, w.qtype, w.layout);
-    const bool has_ws  = workspace.remaining_bytes() > 0;
-
+static common::ScaleLayout input_layout(const Weight& w, const ActivationPacket* pkt,
+                                       ActivationPolicy eff_pol) {
     // Detect if ActivationPacket holds a ready prequantized A4 payload matching this weight
     bool pkt_has_a4 = false;
     if (pkt && pkt->opaque_storage.data && pkt->opaque_storage.bytes > 0) {
@@ -906,24 +877,6 @@ void execute_linear_common(const TargetLinearConfig& cfg,
         }
     }
 
-    auto desc_uses_packet = [&](const sm12x::KernelDescriptor& d) noexcept {
-        return ((w.qtype == QType::NVFP4 || w.qtype == QType::NVFP4_MUL) &&
-                d.act_path == common::ActivationPath::A4 &&
-                packet_matches_nvfp4_a4(pkt, w, nvfp4::nvfp4_required_scale_layout(d.id))) ||
-               (w.qtype == QType::FP8_E4M3FN_ROW_BF16 && d.act_path == common::ActivationPath::A8 &&
-                pkt && pkt->opaque_storage.data &&
-                packet_tag_kind(pkt->opaque_encoding_tag) == kPktTagFp8RowA8) ||
-               (w.qtype == QType::MXFP8 && d.act_path == common::ActivationPath::A8 &&
-                pkt && pkt->opaque_storage.data &&
-                packet_tag_kind(pkt->opaque_encoding_tag) == kPktTagMxfp8A8) ||
-               ((w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 || w.qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16) &&
-                d.act_path == common::ActivationPath::A8 && pkt && pkt->opaque_storage.data &&
-                packet_tag_kind(pkt->opaque_encoding_tag) == kPktTagFp8BlockA8);
-    };
-
-    const auto kind = is_split ? common::ProjectionKind::Split : common::ProjectionKind::Linear;
-    int gcd         = 0;
-    for (int i = 0; i < split_plan.count; ++i) gcd = std::gcd(gcd, split_plan.segments[i].rows);
     auto packet_layout = common::ScaleLayout::None;
     if (pkt_has_a4) {
         const auto tag = packet_tag_kind(pkt->opaque_encoding_tag);
@@ -932,17 +885,24 @@ void execute_linear_common(const TargetLinearConfig& cfg,
                          : tag == kPktTagFp8BlockA8    ? common::ScaleLayout::Block128
                                                        : common::ScaleLayout::RowMajor;
     }
-    auto route = [&](bool space) {
-        return resolve_route(cfg, w.qtype, w.layout, w.n, t, w.k, eff_pol, pkt_has_a4, space, kind,
-                             bias, residual, x_bf16, gcd, packet_layout);
-    };
-    auto dec = route(has_ws);
-    if (route_workspace_bytes(cfg, w.qtype, pool[dec.kernel_index], dec.split_k, dec.raster, w.n, t,
-                              w.k, desc_uses_packet(pool[dec.kernel_index])) >
-        workspace.remaining_bytes()) {
-        dec = route(false);
-    }
+    return packet_layout;
+}
 
+void execute_linear_common(const TargetLinearConfig& cfg,
+                           const __nv_bfloat16* x_bf16, const ActivationPacket* pkt,
+                           const Weight& w, __nv_bfloat16* out, bool is_split,
+                           const common::LinearSplitPlan& split_plan, const __nv_bfloat16* bias,
+                           const __nv_bfloat16* residual, std::int32_t residual_ld, std::int32_t t,
+                           ActivationPolicy policy, WorkspaceArena& workspace,
+                           const ExecutionView& exec) {
+    const auto eff_pol = effective_policy_for_weight(w.qtype, policy, w.input_scale);
+    const auto kind = is_split ? common::ProjectionKind::Split : common::ProjectionKind::Linear;
+    int gcd         = 0;
+    for (int i = 0; i < split_plan.count; ++i) gcd = std::gcd(gcd, split_plan.segments[i].rows);
+    const auto layout = input_layout(w, pkt, eff_pol);
+    const auto dec = resolve_route(cfg, w.qtype, w.layout, w.n, t, w.k, eff_pol,
+        layout != common::ScaleLayout::None, workspace.remaining_bytes(), kind,
+        bias, residual, x_bf16, gcd, layout);
     const auto& entry = module_for(w.qtype).linear[dec.kernel_index];
     entry.launch_fn({cfg, dec.split_k, dec.raster, x_bf16, pkt, w, out, split_plan, bias, residual,
                      residual_ld, t, workspace, exec});
@@ -954,64 +914,29 @@ bool try_execute_fused_swiglu(const TargetLinearConfig& cfg, const __nv_bfloat16
                               std::int32_t t, ActivationPolicy policy, WorkspaceArena& workspace,
                               const ExecutionView& exec, const Tensor* bias, float clamp_limit) {
     const auto eff_pol = effective_policy_for_weight(gate_up_w.qtype, policy, gate_up_w.input_scale);
-    const auto pool    = pool_for_qtype(cfg, gate_up_w.qtype, gate_up_w.layout);
-    const bool has_ws  = workspace.remaining_bytes() > 0;
-    const SwiGluPacketKind want_pkt = out_pkt ? out_pkt->kind : SwiGluPacketKind::None;
-
-    bool pkt_has_quant = false;
-    if (in_pkt && in_pkt->opaque_storage.data && in_pkt->opaque_storage.bytes > 0) {
-        const auto kind = packet_tag_kind(in_pkt->opaque_encoding_tag);
-        if ((gate_up_w.qtype == QType::NVFP4 || gate_up_w.qtype == QType::NVFP4_MUL) &&
-            eff_pol == ActivationPolicy::AllowA4 && cuda_detail::is_nvfp4_packet_kind(kind)) {
-            pkt_has_quant = (packet_tag_scale(in_pkt->opaque_encoding_tag) == gate_up_w.input_scale);
-        } else if (gate_up_w.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
-                   common::policy_allows_path(eff_pol, common::ActivationPath::A8) &&
-                   kind == kPktTagFp8RowA8) {
-            pkt_has_quant = true;
-        } else if (gate_up_w.qtype == QType::MXFP8 &&
-                   common::policy_allows_path(eff_pol, common::ActivationPath::A8) &&
-                   kind == kPktTagMxfp8A8) {
-            pkt_has_quant = true;
-        } else if ((gate_up_w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 || gate_up_w.qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16) &&
-                   common::policy_allows_path(eff_pol, common::ActivationPath::A8) &&
-                   kind == kPktTagFp8BlockA8) {
-            pkt_has_quant = true;
+    const auto layout = input_layout(gate_up_w, in_pkt, eff_pol);
+    const bool prequantized = layout != common::ScaleLayout::None;
+    const auto dec = resolve_route(cfg, gate_up_w.qtype, gate_up_w.layout, gate_up_w.n, t,
+        gate_up_w.k, eff_pol, prequantized, workspace.remaining_bytes(),
+        common::ProjectionKind::SwiGlu, bias, false, x_bf16, 0, layout,
+        out_pkt ? out_pkt->kind : SwiGluPacketKind::None);
+    if (!dec.found) return false;
+    if (!out_pkt) {
+        const auto logits = common::align_up<256>(std::size_t(gate_up_w.n) * t * 2);
+        if (workspace.remaining_bytes() >= logits) {
+            const auto linear = resolve_route(cfg, gate_up_w.qtype, gate_up_w.layout,
+                gate_up_w.n, t, gate_up_w.k, eff_pol, prequantized, workspace.remaining_bytes() - logits,
+                common::ProjectionKind::Linear, bias, false, x_bf16, 0, layout);
+            const double post = common::eval_aux_cost(cfg.hw, cfg.swiglu_post,
+                3. * gate_up_w.n * t, common::div_up(gate_up_w.n / 2, 256) * t);
+            if (linear.est_us + post < dec.est_us) return false;
         }
     }
-
-    auto desc_uses_in_packet = [&](const sm12x::KernelDescriptor& d) noexcept {
-        return ((gate_up_w.qtype == QType::NVFP4 || gate_up_w.qtype == QType::NVFP4_MUL) &&
-                d.act_path == common::ActivationPath::A4 &&
-                packet_matches_nvfp4_a4(in_pkt, gate_up_w,
-                                        nvfp4::nvfp4_required_scale_layout(d.id))) ||
-               (gate_up_w.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
-                d.act_path == common::ActivationPath::A8 && in_pkt &&
-                in_pkt->opaque_storage.data &&
-                packet_tag_kind(in_pkt->opaque_encoding_tag) == kPktTagFp8RowA8) ||
-               (gate_up_w.qtype == QType::MXFP8 && d.act_path == common::ActivationPath::A8 &&
-                in_pkt && in_pkt->opaque_storage.data &&
-                packet_tag_kind(in_pkt->opaque_encoding_tag) == kPktTagMxfp8A8) ||
-               ((gate_up_w.qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 || gate_up_w.qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16) &&
-                d.act_path == common::ActivationPath::A8 && in_pkt &&
-                in_pkt->opaque_storage.data &&
-                packet_tag_kind(in_pkt->opaque_encoding_tag) == kPktTagFp8BlockA8);
-    };
-
-    auto pred = [&](const sm12x::KernelDescriptor& d) noexcept {
-        if (x_bf16 == nullptr && !desc_uses_in_packet(d)) { return false; }
-        return swiglu_route_workspace_bytes(cfg, gate_up_w.qtype, d, {}, {}, gate_up_w.n, t,
-                                            gate_up_w.k, desc_uses_in_packet(d)) <=
-               workspace.remaining_bytes();
-    };
-
-    auto dec = resolve_swiglu_route_pred(cfg, gate_up_w.qtype, gate_up_w.layout, gate_up_w.n, t,
-                                         gate_up_w.k, eff_pol, pkt_has_quant, has_ws, want_pkt,
-                                         pred);
-    if (!dec.found) { return false; }
-    return launch_fused_swiglu_kernel(
-        cfg, pool[dec.kernel_index], dec.split_k, dec.raster, x_bf16, in_pkt, gate_up_w, out_bf16,
-        bias ? static_cast<const __nv_bfloat16*>(bias->data) : nullptr, clamp_limit, out_pkt, t,
-        workspace, exec);
+    const auto& entry = module_for(gate_up_w.qtype).swiglu[dec.kernel_index];
+    entry.launch_fn({cfg, dec.split_k, dec.raster, x_bf16, in_pkt, gate_up_w, out_bf16, {},
+                     bias ? static_cast<const __nv_bfloat16*>(bias->data) : nullptr, nullptr,
+                     0, t, workspace, exec, clamp_limit, out_pkt});
+    return true;
 }
 
 void execute_linear_swiglu_to_packet_common(const TargetLinearConfig& cfg,
@@ -1117,12 +1042,19 @@ void execute_linear_swiglu_to_packet_common(const TargetLinearConfig& cfg,
 
     // Fallback: fused linear_swiglu -> mid BF16 + prepare_activation_packet
     auto ws_scope = workspace.scope();
-    Tensor mid    = (out_plan.requires_bf16 && out_packet.bf16_view.data != nullptr)
-                        ? out_packet.bf16_view
-                        : workspace.alloc_tensor(DType::BF16, {half_n, t}, 256);
+    // An alias returned to the consumer must outlive this workspace scope.
+    Tensor mid{};
+    if (out_plan.aliases_bf16 && out_plan.requires_bf16) {
+        if (!out_packet.bf16_view.data)
+            throw std::invalid_argument("linear_swiglu_to_packet: missing BF16 destination for alias");
+        mid = out_packet.bf16_view;
+    } else {
+        mid = workspace.alloc_tensor(DType::BF16, {half_n, t}, 256);
+    }
     if (!try_execute_fused_swiglu(cfg, x_bf16, in_pkt, gate_up_w,
                                   static_cast<__nv_bfloat16*>(mid.data), nullptr, t, policy,
                                   workspace, exec, bias, clamp_limit)) {
+        auto tmp_scope = workspace.scope();
         Tensor tmp = workspace.alloc_tensor(DType::BF16, {gate_up_w.n, t}, 256);
         execute_linear_common(
             cfg, x_bf16, in_pkt, gate_up_w,
@@ -1133,7 +1065,9 @@ void execute_linear_swiglu_to_packet_common(const TargetLinearConfig& cfg,
                                       static_cast<__nv_bfloat16*>(mid.data), half_n, t, clamp_limit,
                                       cuda_stream_of(exec));
     }
-    sm12x_prepare_activation_packet(cfg, mid, out_plan, out_packet, workspace, exec);
+    auto prepare = out_plan;
+    if (!prepare.requires_bf16) prepare.aliases_bf16 = false;
+    sm12x_prepare_activation_packet(cfg, mid, prepare, out_packet, workspace, exec);
 }
 
 } // namespace detail
@@ -1322,66 +1256,28 @@ OccLadder detail::probe_descriptor(QType qtype, const KernelDescriptor& d) {
     return out;
 }
 
-void sm12x_populate_pool_hw_occ(QType qtype, std::span<KernelDescriptor> pool,
-                                int sm_count) noexcept {
-    for (auto& d : pool) {
-        if (d.archetype == KernelArchetype::Gemv || d.archetype == KernelArchetype::Simt) {
-            d.supports_raster = false;
-        } else if (qtype == QType::BF16) {
-            d.supports_raster = true;
-        } else if (qtype == QType::FP8_E4M3FN_ROW_BF16 || qtype == QType::MXFP8 ||
-                   qtype == QType::FP8_E4M3FN_BLOCK128X128_FP32 ||
-                   qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16) {
-            d.supports_raster = (d.archetype == KernelArchetype::TmaMma ||
-                                 d.archetype == KernelArchetype::PersistentTmaMma) &&
-                                d.act_path == common::ActivationPath::A8;
-        } else if (qtype == QType::NVFP4 || qtype == QType::NVFP4_MUL) {
-            d.supports_raster = (d.archetype == KernelArchetype::TmaMma ||
-                                 d.archetype == KernelArchetype::PersistentTmaMma) &&
-                                d.act_path == common::ActivationPath::A4;
-        } else if (qtype == QType::Q8_G32_FP16 || qtype == QType::Q4_G64_FP16) {
-            d.supports_raster = (d.archetype == KernelArchetype::TmaMma ||
-                                 d.archetype == KernelArchetype::PersistentTmaMma);
-        } else {
-            d.supports_raster = (d.archetype == KernelArchetype::CpAsyncMma ||
-                                 d.archetype == KernelArchetype::TmaMma ||
-                                 d.archetype == KernelArchetype::PersistentTmaMma);
-        }
-        const int k = std::clamp(std::max(1024, d.align_k), d.min_k, d.max_k);
-        const auto info =
-            probe_shape(qtype, d, sm_count, k,
-                        {true, SplitKMode::None, common::EpilogueMask::Pure, false, false});
-        if (info.probed) {
-            d.min_blocks_per_sm = info.max_blocks_per_sm;
-            d.warps_per_cta     = info.warps_per_cta;
-            if (info.dynamic_smem > 0) { d.smem_bytes = info.dynamic_smem; }
-        }
-    }
-}
-
 void sm12x_launch_derived_pool_candidate(const TargetLinearConfig& cfg,
                                    const common::tuning::PoolCandidateInfo& plan, const Tensor& x, const Weight& w,
                                    Tensor& out, std::span<const SplitOutputSlice> split,
                                    ActivationPolicy policy, WorkspaceArena& workspace,
                                    const ExecutionView& exec, const Tensor* bias, float clamp_limit) {
-    const auto pool = detail::pool_for_qtype(cfg, w.qtype, w.layout);
+    const auto pool = detail::pool_for_qtype(cfg, w.qtype, w.layout,
+        split.empty() ? common::ProjectionKind::SwiGlu : common::ProjectionKind::Split);
     const auto* d = detail::find_descriptor(pool, plan.kernel_id);
-    if (!d || !common::policy_allows_path(policy, d->act_path)) {
+    if (!d || !common::policy_allows_path(policy, d->entry->meta.act_path)) {
         throw std::invalid_argument("invalid derived projection candidate");
     }
     const auto* input = static_cast<const __nv_bfloat16*>(x.data);
     const auto* b = bias ? static_cast<const __nv_bfloat16*>(bias->data) : nullptr;
+    common::LinearSplitPlan outputs{};
     if (split.empty()) {
         common::validate_linear_swiglu_operands(x, w, out, bias, clamp_limit, exec.device_id());
-        if (!detail::launch_fused_swiglu_kernel(cfg, *d, plan.split_k, plan.raster, input, nullptr, w,
-                static_cast<__nv_bfloat16*>(out.data), b, clamp_limit, nullptr, x.ne[1], workspace, exec)) {
-            throw std::invalid_argument("missing fused projection candidate");
-        }
     } else {
-        const auto outputs = common::validate_linear_split_operands(x, w, split, bias, exec.device_id());
-        detail::launch_engine_kernel(cfg, *d, plan.split_k, plan.raster, input, nullptr, w, nullptr,
-                                     true, outputs, b, nullptr, 0, x.ne[1], workspace, exec);
+        outputs = common::validate_linear_split_operands(x, w, split, bias, exec.device_id());
     }
+    d->entry->launch_fn({cfg, plan.split_k, plan.raster, input, nullptr, w,
+        split.empty() ? static_cast<__nv_bfloat16*>(out.data) : nullptr, outputs, b, nullptr,
+        0, static_cast<int>(x.ne[1]), workspace, exec, clamp_limit});
 }
 
 void sm12x_launch_linear_pool_candidate(const TargetLinearConfig& cfg, std::uint32_t kernel_id,
@@ -1396,15 +1292,15 @@ void sm12x_launch_linear_pool_candidate(const TargetLinearConfig& cfg, std::uint
     const auto* d   = detail::find_descriptor(pool, kernel_id);
     if (!d) { throw std::invalid_argument("launch_linear_pool_candidate: unknown kernel_id"); }
     const auto eff_pol = detail::effective_policy_for_weight(w.qtype, policy, w.input_scale);
-    if (!common::policy_allows_path(eff_pol, d->act_path)) {
+    if (!common::policy_allows_path(eff_pol, d->entry->meta.act_path)) {
         throw std::invalid_argument("launch_linear_pool_candidate: policy disallows kernel act_path");
     }
-    detail::launch_engine_kernel(
-        cfg, *d, split_k, raster, static_cast<const __nv_bfloat16*>(x.data), prequantized_packet, w,
-        static_cast<__nv_bfloat16*>(out.data), false, common::LinearSplitPlan{},
+    d->entry->launch_fn({
+        cfg, split_k, raster, static_cast<const __nv_bfloat16*>(x.data), prequantized_packet, w,
+        static_cast<__nv_bfloat16*>(out.data), common::LinearSplitPlan{},
         epilogue.bias ? static_cast<const __nv_bfloat16*>(epilogue.bias->data) : nullptr,
         epilogue.residual ? static_cast<const __nv_bfloat16*>(epilogue.residual->data) : nullptr,
-        epilogue.residual ? epilogue.residual->ne[0] : 0, x.ne[1], workspace, exec);
+        epilogue.residual ? int(epilogue.residual->ne[0]) : 0, int(x.ne[1]), workspace, exec});
 }
 
 } // namespace ninfer::ops::sm12x

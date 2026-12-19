@@ -210,6 +210,7 @@ constexpr common::KernelMeta make_swiglu_meta(const KernelDescriptor& d) {
 template <std::size_t I>
 struct Mxfp8SwigluSpec {
     static constexpr auto& desc = kMxfp8SwigluDescriptors[I];
+    static constexpr bool packet_output = desc.id == kMxfp8A8Mma_64x64_K128 || desc.id == kMxfp8A8Tma_128x128_K128_S2 || desc.id == kMxfp8A8Tma_192x128_K128;
     static constexpr auto meta  = make_swiglu_meta(desc);
     static constexpr auto name  = desc.name;
 
@@ -218,40 +219,7 @@ struct Mxfp8SwigluSpec {
     static sm12x::OccLadder probe_occ_variants() { return probe_mxfp8_swiglu_occ(desc.id); }
 
     static void launch(const sm12x::LaunchParams& a) {
-        auto ws_scope    = a.workspace.scope();
-        const bool is_a8 = (desc.act_path == ActivationPath::A8);
-        Mxfp8A8Workspace a8_ws{};
-        bool prequant = false;
-        if (is_a8) {
-            if (a.packet && a.packet->opaque_storage.data &&
-                common::packet_tag_kind(a.packet->opaque_encoding_tag) == common::kPktTagMxfp8A8) {
-                a8_ws    = bind_mxfp8_a8_packet_storage(a.packet->opaque_storage, a.tokens, a.w.k);
-                prequant = true;
-            } else {
-                a8_ws = allocate_mxfp8_a8_workspace(a.workspace, a.tokens, a.w.k);
-            }
-        }
-        const auto sched = make_runtime_schedule(a.w.n, a.tokens, a.w.k, desc.bm, desc.bn, desc.bk,
-                                                 a.raster, {});
-        const Mxfp8LaunchArgs args{
-            .x               = a.x,
-            .codes           = static_cast<const std::uint8_t*>(a.w.qdata),
-            .scales          = static_cast<const std::uint8_t*>(a.w.scales),
-            .out             = a.output,
-            .bias            = a.bias,
-            .a8_ws           = a8_ws,
-            .a8_prequantized = prequant,
-            .m               = a.w.n,
-            .n               = a.tokens,
-            .k               = a.w.k,
-            .device_id       = a.exec.device_id(),
-            .stream          = cuda_stream_of(a.exec),
-            .sched           = sched,
-        };
-        if (!dispatch_mxfp8_swiglu(desc.id, args, 0.0F, nullptr)) {
-            throw std::logic_error("MXFP8 SwiGLU dispatch failed for id " +
-                                   std::to_string(desc.id));
-        }
+        sm12x::detail::launch_swiglu(desc, a);
     }
 };
 

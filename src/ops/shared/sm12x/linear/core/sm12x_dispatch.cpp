@@ -165,47 +165,24 @@ void sm12x_linear_swiglu_packet_to_packet(const TargetLinearConfig& cfg, const A
 
 namespace {
 
-bool try_launch_fused_candidates(const __nv_bfloat16* x_bf16, const Weight& w,
+bool try_launch_fused_candidates(const TargetLinearConfig& cfg, const __nv_bfloat16* x_bf16, const Weight& w,
                                  std::int64_t* out_keys, const CandidateSpec& spec,
                                  ActivationPolicy policy, std::int32_t t,
                                  WorkspaceArena& workspace, const ExecutionView& exec,
                                  const Tensor* bias) {
-    if (!x_bf16 ||
-        !candidates::can_fuse_linear_candidates(w.qtype, w.layout, w.n, w.k, spec, policy, t)) {
-        return false;
-    }
-    const std::size_t ws_bytes = candidates::fused_candidates_workspace_bytes(w.qtype, w.k, w.n, t, spec);
-    if (ws_bytes > workspace.remaining_bytes()) { return false; }
-    void* ws_ptr            = ws_bytes ? workspace.alloc_bytes(ws_bytes, 256).data : nullptr;
-    const auto* bias_ptr    = bias ? static_cast<const __nv_bfloat16*>(bias->data) : nullptr;
-    const cudaStream_t strm = cuda_stream_of(exec);
-    if (candidates::candidate_panel_rows(w.qtype, w.k, t, w.n, spec) !=
-        candidates::kFusedCandidatesBlockRows) {
-        candidates::launch_sliced_candidates(x_bf16, w, bias_ptr, out_keys, ws_ptr, t, spec,
-                                             exec.device_id(), strm);
-        return true;
-    }
-    if (w.qtype == QType::Q4_G64_FP16) {
-        candidates::launch_fused_q4_candidates(
-            x_bf16, static_cast<const std::uint8_t*>(w.qdata),
-            static_cast<const std::uint8_t*>(w.scales), bias_ptr, out_keys, ws_ptr, w.n, w.k,
-            w.padded_shape[1], t, spec, exec.device_id(), strm);
-        return true;
-    }
-    if (w.qtype == QType::FP8_E4M3FN_ROW_BF16) {
-        candidates::launch_fused_fp8_row_candidates(
-            x_bf16, static_cast<const std::uint8_t*>(w.qdata),
-            static_cast<const __nv_bfloat16*>(w.scales), bias_ptr, out_keys, ws_ptr, w.n, w.k, t,
-            spec, exec.device_id(), strm);
-        return true;
-    }
-    if (w.qtype == QType::BF16) {
-        candidates::launch_fused_bf16_candidates(
-            x_bf16, static_cast<const __nv_bfloat16*>(w.qdata), bias_ptr, out_keys, ws_ptr, w.n,
-            w.k, t, spec, exec.device_id(), strm);
-        return true;
-    }
-    return false;
+    if (!x_bf16 || !candidates::can_fuse_linear_candidates_legal(
+            w.qtype, w.layout, w.n, w.k, spec, t)) return false;
+    const auto estimate = detail::estimate_linear(cfg, w.qtype, w.layout, w.n, t, w.k, policy, bias);
+    const auto route = candidates::decide_linear_candidates_route(
+        cfg.hw, w.qtype, w.layout, policy, w.n, w.k, t, spec, estimate.linear_us,
+        true, cfg.candidates_occ);
+    if (!route.use_fused) return false;
+    auto* partials = route.workspace_bytes ? workspace.alloc_bytes(route.workspace_bytes, 256).data
+                                           : nullptr;
+    candidates::launch_fused_candidates_by_panel(
+        x_bf16, w, bias ? static_cast<const __nv_bfloat16*>(bias->data) : nullptr,
+        out_keys, partials, t, spec, route.panel_rows, exec.device_id(), cuda_stream_of(exec));
+    return true;
 }
 
 } // namespace
@@ -218,7 +195,7 @@ void sm12x_linear_candidates(const TargetLinearConfig& cfg, const Tensor& x, con
     common::validate_linear_candidates_operands(x, w, out_keys, spec, bias, exec.device_id());
     const std::int32_t t = x.ne[1];
     auto ws_scope        = workspace.scope();
-    if (try_launch_fused_candidates(static_cast<const __nv_bfloat16*>(x.data), w,
+    if (try_launch_fused_candidates(cfg, static_cast<const __nv_bfloat16*>(x.data), w,
                                     static_cast<std::int64_t*>(out_keys.data), spec, policy, t,
                                     workspace, exec, bias)) {
         return;
@@ -250,7 +227,7 @@ void sm12x_linear_candidates_packet(const TargetLinearConfig& cfg, const Activat
     auto ws_scope        = workspace.scope();
     const auto* x_bf16 =
         x.bf16_view.data ? static_cast<const __nv_bfloat16*>(x.bf16_view.data) : nullptr;
-    if (try_launch_fused_candidates(x_bf16, w, static_cast<std::int64_t*>(out_keys.data), spec,
+    if (try_launch_fused_candidates(cfg, x_bf16, w, static_cast<std::int64_t*>(out_keys.data), spec,
                                     policy, t, workspace, exec, bias)) {
         return;
     }

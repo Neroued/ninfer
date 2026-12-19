@@ -31,7 +31,7 @@ using Tma64x128S3Base  = Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 3, 1>;
 using Tma128x128S3Base = Fp8A8TmaMmaSchedule<128, 128, 128, 2, 4, 3, 1>;
 using Tma256x128S2Base = Fp8A8TmaMmaSchedule<256, 128, 128, 2, 4, 2, 1>;
 
-// WaveCtas=1 is only a compile-time Split-K enable flag; runtime a.sm_count overrides wave_ctas.
+// The runtime schedule supplies all tail partitions.
 using SwigluTma64x64S3   = Fp8A8TmaSplitKSchedule<Tma64x64S3Base, 1, 4, 2>;
 using SwigluTma64x128S3  = Fp8A8TmaSplitKSchedule<Tma64x128S3Base, 1, 4, 4>;
 using SwigluTma128x128S3 = Fp8A8TmaSplitKSchedule<Tma128x128S3Base, 1, 4, 4>;
@@ -121,7 +121,8 @@ bool run_swiglu_a8_tma(const Fp8RowLaunchArgs& a, std::int32_t half_rows, float 
     auto launch_with_out = [&](auto out) {
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
             launch_fp8_a8_tma_mma<S>(ops8, out, SwiGluTokenMajorMmaEpilogue<decltype(prod)>{prod},
-                                     a.device_id, a.stream, a.a8_ws.partials, a.sm_count,
+                                     a.device_id, a.stream, a.a8_ws.partials,
+                                     {a.sched.full_tiles, a.sched.tail_tiles, a.sched.split_ctas},
                                      SwiGluTokenMajorMmaRows<S>{}, raster_order, group_size,
                                      join_pdl);
         });
@@ -205,79 +206,14 @@ bool dispatch_fp8_row_swiglu(std::uint32_t id, const Fp8RowLaunchArgs& a, float 
     };
 
     switch (id) {
-    // Curated 8 SwiGLU kernels + compatibility mapping for legacy linear-pool SwiGLU routing
-    case kFp8RowA16Gemv_W2_R2_V8:
-    case kFp8RowA16Gemv_W4_R2_V8:
-        return go_gemv();
-
-    case kFp8RowA16Simt_T2_W4:
-    case kFp8RowA16Simt_T4_W4:
-        return go_simt();
-
-    case kFp8RowA16Sliced_T8_KW4:
-    case kFp8RowA16Sliced_T8_KW8:
-    case kFp8RowA16Sliced_T8_KW16:
-    case kFp8RowA16Sliced_T16_KW2:
-    case kFp8RowA16Sliced_T16_KW4:
-    case kFp8RowA16Sliced_T16_KW8:
-    case kFp8RowA16Sliced_T32_KW4:
-    case kFp8RowA16Sliced_T32_KW8:
-    case kFp8RowA16Sliced_T64_KW2:
-        return go_sliced();
-
-    case kFp8RowA16Mma_32x32_K64:
-    case kFp8RowA16Mma_32x64_K128:
-    case kFp8RowA16Mma_64x32_K128:
-    case kFp8RowA16Mma_64x64_K64:
-    case kFp8RowA16Mma_64x64_K128:
-    case kFp8RowA16Mma_64x96_K64:
-    case kFp8RowA16Mma_64x96_K128:
-    case kFp8RowA16Mma_64x128_K64:
-    case kFp8RowA16Mma_128x64_K64:
-        return go_a16_mma();
-
-    case kFp8RowA8Tma_T256_R96_K128:
-        if ((a.m % 128) == 0) {
-            return run_swiglu_a8_tma<SwigluTma256x128S2, true>(a, half_rows, clamp_limit, pkt);
-        }
-        if ((a.m % 64) == 0) {
-            return run_swiglu_a8_tma<SwigluTma64x64S3, false>(a, half_rows, clamp_limit, pkt);
-        }
-        return (a.x != nullptr && !want_pkt) ? go_a16_mma() : false;
-
-    case kFp8RowA8Tma_T256_R32_K128:
-    case kFp8RowA8Tma_T128_R32_K128:
-    case kFp8RowA8Tma_T32_R32_K128:
-        if ((a.m % 64) == 0) {
-            return run_swiglu_a8_tma<SwigluTma64x64S3, false>(a, half_rows, clamp_limit, pkt);
-        }
-        return (a.x != nullptr && !want_pkt) ? go_a16_mma() : false;
-
-    case kFp8RowA8Mma_T32_R64_K64:
-    case kFp8RowA8Tma_T256_R64_K128:
-    case kFp8RowA8Tma_T128_R64_K128:
-    case kFp8RowA8Tma_T64_R64_K128:
-    case kFp8RowA8Tma_T32_R64_K128:
-        return run_swiglu_a8_tma<SwigluTma64x64S3, false>(a, half_rows, clamp_limit, pkt);
-
-    case kFp8RowA8Mma_T64_R128_K128:
-    case kFp8RowA8Tma_T64_R128_K128_S2:
-    case kFp8RowA8Tma_T64_R128_K128_S3:
-        return run_swiglu_a8_tma<SwigluTma64x128S3, true>(a, half_rows, clamp_limit, pkt);
-
-    case kFp8RowA8Tma_T128_R128_K128:
-        return run_swiglu_a8_tma<SwigluTma128x128S3, true>(a, half_rows, clamp_limit, pkt);
-
-    case kFp8RowA8Tma_T128_R256_K128:
-        if (a.n >= 192) {
-            return run_swiglu_a8_tma<SwigluTma256x128S2, true>(a, half_rows, clamp_limit, pkt);
-        }
-        return run_swiglu_a8_tma<SwigluTma128x128S3, true>(a, half_rows, clamp_limit, pkt);
-
-    case kFp8RowA8Tma_T192_R128_K128:
-    case kFp8RowA8Tma_T256_R128_K128:
-        return run_swiglu_a8_tma<SwigluTma256x128S2, true>(a, half_rows, clamp_limit, pkt);
-
+    case kFp8RowA16Gemv_W2_R2_V8: return go_gemv();
+    case kFp8RowA16Simt_T4_W4: return go_simt();
+    case kFp8RowA16Sliced_T16_KW2: return go_sliced();
+    case kFp8RowA16Mma_32x32_K64: return go_a16_mma();
+    case kFp8RowA8Tma_T64_R64_K128: return run_swiglu_a8_tma<SwigluTma64x64S3, false>(a, half_rows, clamp_limit, pkt);
+    case kFp8RowA8Tma_T64_R128_K128_S3: return run_swiglu_a8_tma<SwigluTma64x128S3, true>(a, half_rows, clamp_limit, pkt);
+    case kFp8RowA8Tma_T128_R128_K128: return run_swiglu_a8_tma<SwigluTma128x128S3, true>(a, half_rows, clamp_limit, pkt);
+    case kFp8RowA8Tma_T256_R128_K128: return run_swiglu_a8_tma<SwigluTma256x128S2, true>(a, half_rows, clamp_limit, pkt);
     default: return false;
     }
 }

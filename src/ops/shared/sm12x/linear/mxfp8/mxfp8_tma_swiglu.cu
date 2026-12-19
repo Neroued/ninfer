@@ -145,71 +145,11 @@ bool run_swiglu_a8_tma(const Mxfp8LaunchArgs& a, std::int32_t half_rows, float c
 bool dispatch_mxfp8_tma_swiglu(std::uint32_t id, const Mxfp8LaunchArgs& a, float clamp_limit,
                                const SwiGluPacketDesc* pkt) {
     const std::int32_t half_rows = a.m / 2;
-    const bool want_pkt          = (pkt != nullptr && pkt->kind != SwiGluPacketKind::None);
-
-    auto pick_large = [&]() -> bool {
-        if (a.n <= 64 && !want_pkt && (a.m % 64) == 0) {
-            return run_swiglu_a8_tma<SwigluTma64x64S2, false>(a, half_rows, clamp_limit, pkt);
-        }
-        if (a.n >= 160 && (a.m % 192) == 0) {
-            return run_swiglu_a8_tma<SwigluTma192x128, true>(a, half_rows, clamp_limit, pkt);
-        }
-        if ((a.m % 128) == 0) {
-            return run_swiglu_a8_tma<SwigluTma128x128S2, true>(a, half_rows, clamp_limit, pkt);
-        }
-        if (!want_pkt && (a.m % 64) == 0) {
-            return run_swiglu_a8_tma<SwigluTma64x128S3, false>(a, half_rows, clamp_limit, pkt);
-        }
-        return false;
-    };
-
     switch (id) {
-    // Explicit curated specialist IDs
-    case kMxfp8A8Tma_64x64_K128_S2:
-        if (want_pkt) { return false; }
-        return run_swiglu_a8_tma<SwigluTma64x64S2, false>(a, half_rows, clamp_limit, pkt);
-    case kMxfp8A8Tma_64x128_K128_S3:
-        if (want_pkt) { return pick_large(); }
-        if (a.n <= 64) {
-            return run_swiglu_a8_tma<SwigluTma64x64S2, false>(a, half_rows, clamp_limit, pkt);
-        }
-        return run_swiglu_a8_tma<SwigluTma64x128S3, false>(a, half_rows, clamp_limit, pkt);
-    case kMxfp8A8Tma_128x128_K128_S2:
-    case kMxfp8A8Tma_192x128_K128: return pick_large();
-
-    // Compatibility mapping when linear-pool router selects other A8 TMA schedules
-    case kMxfp8A8Tma_128x64_K128_S3:
-    case kMxfp8A8Tma_128x128_K128_RG8:
-    case kMxfp8A8Tma_128x128_K128_W64:
-    case kMxfp8A8Tma_128x128_K128_S3_LDG:
-    case kMxfp8A8Tma_128x128_K64_S3:
-    case kMxfp8A8Tma_128x192_K128:
-    case kMxfp8A8Tma_128x192_K128_S2_LDG:
-    case kMxfp8A8Tma_192x128_K128_S2_LDG:
-    case kMxfp8A8Tma_256x96_K128_S2_LDG:
-    case kMxfp8A8Tma_96x256_K128_S2_LDG:
-    case kMxfp8A8Tma_128x256_K64_S3:
-    case kMxfp8A8Tma_256x128_K64_S3:
-    case kMxfp8A8Tma_96x128_K64_S3: return pick_large();
-
-    case kMxfp8A8Tma_64x64_K128_S3:
-    case kMxfp8A8Tma_64x64_K256:
-    case kMxfp8A8Mma_32x8_K128:
-    case kMxfp8A8Mma_32x32_K128:
-    case kMxfp8A8Tma_16x64_K256:
-    case kMxfp8A8Tma_32x32_K256:
-    case kMxfp8A8Tma_32x64_K128_S2:
-    case kMxfp8A8Tma_32x128_K128_S2:
-    case kMxfp8A8Tma_32x128_K256:
-    case kMxfp8A8Tma_48x64_K256:
-        if ((a.m % 64) == 0) {
-            if (!want_pkt && a.n <= 64) {
-                return run_swiglu_a8_tma<SwigluTma64x64S2, false>(a, half_rows, clamp_limit, pkt);
-            }
-            return pick_large();
-        }
-        return false;
-
+    case kMxfp8A8Tma_64x64_K128_S2: return run_swiglu_a8_tma<SwigluTma64x64S2, false>(a, half_rows, clamp_limit, pkt);
+    case kMxfp8A8Tma_64x128_K128_S3: return run_swiglu_a8_tma<SwigluTma64x128S3, false>(a, half_rows, clamp_limit, pkt);
+    case kMxfp8A8Tma_128x128_K128_S2: return run_swiglu_a8_tma<SwigluTma128x128S2, true>(a, half_rows, clamp_limit, pkt);
+    case kMxfp8A8Tma_192x128_K128: return run_swiglu_a8_tma<SwigluTma192x128, true>(a, half_rows, clamp_limit, pkt);
     default: return false;
     }
 }

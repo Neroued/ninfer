@@ -34,8 +34,11 @@ struct OccLadder {
 };
 
 struct LaunchParams;
+struct KernelDescriptor;
 struct KernelEntry {
+    const KernelDescriptor* descriptor;
     common::KernelMeta meta;
+    bool packet_output;
     const char* name;
     int (*dynamic_smem_bytes)(int m, int n, int k) noexcept;
     OccLadder (*probe_occ_variants)();
@@ -45,7 +48,12 @@ struct KernelEntry {
 template<class Spec>
 consteval KernelEntry make_kernel_entry() {
     static_assert(Spec::meta.split_row_granularity > 0);
-    return {Spec::meta,Spec::name,Spec::dynamic_smem_bytes,Spec::probe_occ_variants,Spec::launch};
+    constexpr bool packet_output = [] {
+        if constexpr (requires { Spec::packet_output; }) return Spec::packet_output;
+        else return false;
+    }();
+    return {&Spec::desc, Spec::meta, packet_output, Spec::name, Spec::dynamic_smem_bytes,
+            Spec::probe_occ_variants, Spec::launch};
 }
 
 struct DtypeLinearModule {

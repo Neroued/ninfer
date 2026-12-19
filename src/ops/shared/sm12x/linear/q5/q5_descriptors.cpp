@@ -187,27 +187,7 @@ struct Q5SwigluSpec {
     static sm12x::OccLadder probe_occ_variants() { return probe_q5_swiglu_occ(desc.id); }
 
     static void launch(const sm12x::LaunchParams& a) {
-        const auto sched = make_runtime_schedule(a.w.n / 2, a.tokens, a.w.k, desc.bm / 2, desc.bn,
-                                                 desc.bk, a.raster, {});
-        const Q5LaunchArgs args{
-            .x         = a.x,
-            .codes     = static_cast<const std::uint8_t*>(a.w.qdata),
-            .high      = static_cast<const std::uint8_t*>(a.w.qhigh),
-            .scales    = static_cast<const std::uint8_t*>(a.w.scales),
-            .out       = a.output,
-            .bias      = a.bias,
-            .rows      = a.w.n,
-            .k         = a.w.k,
-            .padded_k  = a.w.padded_shape[1],
-            .tokens    = a.tokens,
-            .device_id = a.exec.device_id(),
-            .stream    = cuda_stream_of(a.exec),
-            .raster    = a.raster,
-            .sched     = sched,
-        };
-        if (!dispatch_q5_swiglu(desc.id, args, 0.0F)) {
-            throw std::logic_error("Q5 SwiGLU dispatch failed for id " + std::to_string(desc.id));
-        }
+        sm12x::detail::launch_swiglu(desc, a);
     }
 };
 

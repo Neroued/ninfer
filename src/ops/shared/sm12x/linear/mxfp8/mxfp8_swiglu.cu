@@ -113,21 +113,12 @@ bool dispatch_mxfp8_swiglu(std::uint32_t id, const Mxfp8LaunchArgs& a, float cla
     const SwiGluPacketKind pkind = pkt ? pkt->kind : SwiGluPacketKind::None;
     const bool want_pkt          = (pkind != SwiGluPacketKind::None);
 
-    // For small-T packet output (T <= 64), cp.async A8 MMA avoids TMA out-of-bounds fill overhead.
-    if (want_pkt && a.n <= 64 && (a.m % 64) == 0 && id >= kMxfp8A8Mma_32x8_K128) {
-        return run_swiglu_a8_mma_64x64(a, half_rows, clamp_limit, pkt);
-    }
-
     if (dispatch_mxfp8_tma_swiglu(id, a, clamp_limit, pkt)) { return true; }
 
     // Direct A8 MMA 64x64 specialist (handles both BF16 and PacketOutput for M % 64 == 0).
     if (id == kMxfp8A8Mma_64x64_K128) {
         return run_swiglu_a8_mma_64x64(a, half_rows, clamp_limit, pkt);
     }
-    if (want_pkt && (a.m % 64) == 0 && id >= kMxfp8A8Mma_32x8_K128) {
-        return run_swiglu_a8_mma_64x64(a, half_rows, clamp_limit, pkt);
-    }
-
     if (want_pkt || a.x == nullptr) { return false; }
 
     const ContiguousBf16Output bf16_out{a.out, half_rows};
@@ -151,60 +142,9 @@ bool dispatch_mxfp8_swiglu(std::uint32_t id, const Mxfp8LaunchArgs& a, float cla
     };
 
     switch (id) {
-    case kMxfp8A16Simt_T1_W8:
-    case kMxfp8A16Simt_T4_W8: return go_simt();
-
-    case kMxfp8A16Sliced_8x1_KW16:
-        if (a.n == 1) { return go_simt(); }
-        return go_sk.template operator()<SwigluSliced8x4>();
-    case kMxfp8A16Sliced_8x2_KW8:
-    case kMxfp8A16Sliced_8x2_KW8_K256:
-    case kMxfp8A16Sliced_8x4_KW8:
-    case kMxfp8A16Sliced_8x4_KW8_K256:
-    case kMxfp8A16Sliced_8x4_KW8_K256_S1:
-    case kMxfp8A16Sliced_8x8_KW8:
-    case kMxfp8A16Sliced_8x8_KW8_K256: return go_sk.template operator()<SwigluSliced8x4>();
-
-    case kMxfp8A16Sliced_16x8_KW4:
-    case kMxfp8A16Sliced_16x8_KW8:
-    case kMxfp8A16Sliced_16x16_KW2:
-    case kMxfp8A16Sliced_16x16_KW4:
-    case kMxfp8A16Sliced_32x8_KW4:
-    case kMxfp8A16Sliced_32x16_KW4:
-    case kMxfp8A16Sliced_32x32_KW4:
-    case kMxfp8A16Mma_32x8_K128:
-    case kMxfp8A16Mma_32x32_K128:
-    case kMxfp8A16Mma_64x16_K128:
-    case kMxfp8A16Mma_64x32_K128:
-    case kMxfp8A16Mma_64x64_K128:
-    case kMxfp8A16Mma_64x128_K128:
-        if ((a.m % SwigluSliced16x16::kBlockRows) == 0) {
-            return go_sk.template operator()<SwigluSliced16x16>();
-        }
-        if ((a.m % SwigluSliced8x4::kBlockRows) == 0) {
-            return go_sk.template operator()<SwigluSliced8x4>();
-        }
-        return false;
-
-    // A8 linear IDs whose M was not 64-aligned for TMA SwiGLU fall back cleanly to A16 Sliced-K.
-    case kMxfp8A8Mma_32x8_K128:
-    case kMxfp8A8Mma_32x32_K128:
-    case kMxfp8A8Tma_16x64_K256:
-    case kMxfp8A8Tma_32x32_K256:
-    case kMxfp8A8Tma_32x64_K128_S2:
-    case kMxfp8A8Tma_32x128_K128_S2:
-    case kMxfp8A8Tma_32x128_K256:
-    case kMxfp8A8Tma_48x64_K256:
-    case kMxfp8A8Tma_96x256_K128_S2_LDG:
-    case kMxfp8A8Tma_96x128_K64_S3:
-        if ((a.m % SwigluSliced16x16::kBlockRows) == 0) {
-            return go_sk.template operator()<SwigluSliced16x16>();
-        }
-        if ((a.m % SwigluSliced8x4::kBlockRows) == 0) {
-            return go_sk.template operator()<SwigluSliced8x4>();
-        }
-        return false;
-
+    case kMxfp8A16Simt_T1_W8: return go_simt();
+    case kMxfp8A16Sliced_8x4_KW8: return go_sk.template operator()<SwigluSliced8x4>();
+    case kMxfp8A16Sliced_16x16_KW4: return go_sk.template operator()<SwigluSliced16x16>();
     default: return false;
     }
 }

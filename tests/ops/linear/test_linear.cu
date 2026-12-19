@@ -407,6 +407,25 @@ TEST_CASE("Fused single-pass linear_candidates: Q4/FP8_ROW/BF16/MXFP8, Top1/Top1
         const Tensor* bias_ptr   = c.with_bias ? &b_t : nullptr;
         const std::uint16_t* hb  = c.with_bias ? h_b.data() : nullptr;
 
+        // The single-pass path ranks FP32 scores. The two-pass path ranks
+        // materialized BF16 logits. Resolve the latter's ties by global ID.
+        std::vector<double> scores;
+        reference_linear_f64(wb.host_view, h_x.data(), c.t, hb, nullptr, {}, scores);
+        auto check_winner = [&](int tok, std::uint64_t got, std::uint64_t ref, bool mapped) {
+            if (unpack_candidate_id(got) == unpack_candidate_id(ref)) {
+                CHECK(std::abs(unpack_candidate_score(got) - unpack_candidate_score(ref)) <=
+                      0.01F * std::max(1.0F, std::abs(unpack_candidate_score(ref))));
+                return;
+            }
+            std::uint64_t best = 0;
+            for (int row = 0; row < (mapped ? c.n : c.n - 5); ++row) {
+                const float value = bf16_bits_to_float(float_to_bf16_bits_rn(
+                    static_cast<float>(scores[std::size_t(tok) * c.n + row])));
+                best = std::max(best, pack_candidate_order_key(value, mapped ? h_map[row] : row + 100));
+            }
+            CHECK(got == best);
+        };
+
         // 1. Top1
         {
             CandidateSpec spec{.kind = CandidateKind::Top1,
@@ -431,8 +450,7 @@ TEST_CASE("Fused single-pass linear_candidates: Q4/FP8_ROW/BF16/MXFP8, Top1/Top1
                                   cudaMemcpyDeviceToHost));
             reference_linear_candidates_f64(wb.host_view, h_x.data(), c.t, hb, spec, nullptr, h_ref);
             for (int tok = 0; tok < c.t; ++tok) {
-                CHECK(unpack_candidate_id(static_cast<std::uint64_t>(h_got[tok])) ==
-                      unpack_candidate_id(static_cast<std::uint64_t>(h_ref[tok])));
+                check_winner(tok, h_got[tok], h_ref[tok], false);
             }
         }
 
@@ -506,8 +524,7 @@ TEST_CASE("Fused single-pass linear_candidates: Q4/FP8_ROW/BF16/MXFP8, Top1/Top1
             reference_linear_candidates_f64(wb.host_view, h_x.data(), c.t, hb, spec, h_map.data(),
                                             h_ref);
             for (int tok = 0; tok < c.t; ++tok) {
-                CHECK(unpack_candidate_id(static_cast<std::uint64_t>(h_got[tok * topk])) ==
-                      unpack_candidate_id(static_cast<std::uint64_t>(h_ref[tok * topk])));
+                check_winner(tok, h_got[tok * topk], h_ref[tok * topk], true);
                 for (int r = 1; r < topk; ++r) {
                     CHECK(static_cast<std::uint64_t>(h_got[tok * topk + r - 1]) >
                           static_cast<std::uint64_t>(h_got[tok * topk + r]));
@@ -2583,47 +2600,55 @@ TEST_CASE("linear_swiglu_all_qtypes_workspace_sweep_no_overflow") {
     }
 }
 
-TEST_CASE("FP8_BLOCK A8-only packet SwiGLU 2-pass workspace sizing on non-128-aligned half_n") {
+TEST_CASE("FP8_BLOCK opaque A8 SwiGLU covers paired and two-pass workspace at row boundaries") {
     const auto& caps = common::target_capabilities();
     if (!caps.supports_linear(QType::FP8_E4M3FN_BLOCK128X128_FP32, QuantLayout::BlockScaleM128K128)) {
         return;
     }
     auto& dev = gpu();
     auto exec = dev.compute_view();
-    constexpr std::int32_t gate_up_rows = 1600, k = 4096, t = 48;
-    auto wb = make_test_weight(dev, QType::FP8_E4M3FN_BLOCK128X128_FP32, gate_up_rows, k, 0xF816ULL, 0.08F);
-    prepare_test_weight(wb, exec);
-    auto h_x = make_host_bf16(static_cast<std::size_t>(k) * t, 0xF817ULL, 0.3F);
-    DeviceBuffer d_x(dev.device_id(), h_x.size() * 2U);
-    CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), h_x.size() * 2U, cudaMemcpyHostToDevice));
-    Tensor x_t(d_x.span(), DType::BF16, {k, t});
+    for (int gate_up_rows : {1568, 1600}) {
+        CAPTURE(gate_up_rows);
+        constexpr std::int32_t k = 4096, t = 48;
+        auto wb = make_test_weight(dev, QType::FP8_E4M3FN_BLOCK128X128_FP32, gate_up_rows, k, 0xF816ULL, 0.08F);
+        prepare_test_weight(wb, exec);
+        auto h_x = make_host_bf16(static_cast<std::size_t>(k) * t, 0xF817ULL, 0.3F);
+        DeviceBuffer d_x(dev.device_id(), h_x.size() * 2U);
+        CUDA_CHECK(cudaMemcpyAsync(d_x.data(), h_x.data(), h_x.size() * 2U, cudaMemcpyHostToDevice, cuda_stream_of(exec)));
+        Tensor x_t(d_x.span(), DType::BF16, {k, t});
 
-    const ActivationConsumerDesc cons[] = {{
-        .weight_qtype  = QType::FP8_E4M3FN_BLOCK128X128_FP32,
-        .weight_layout = QuantLayout::BlockScaleM128K128,
-        .policy        = ActivationPolicy::AllowA8,
-        .k             = k,
-        .n             = gate_up_rows,
-    }};
-    const auto plan = plan_activation_packet(cons, t, t, ActivationPacketPlanOptions{false, false});
-    DeviceBuffer d_pkt(dev.device_id(), std::max<std::size_t>(plan.packet_bytes, 4096U));
-    DeviceBuffer d_prep(dev.device_id(), std::max<std::size_t>(plan.prepare_scratch_bytes, 4096U));
-    WorkspaceArena prep_ws(d_prep.span());
-    ActivationPacket pkt{};
-    pkt.opaque_storage = d_pkt.span();
-    prepare_activation_packet(x_t, plan, pkt, prep_ws, exec);
+        const ActivationConsumerDesc cons[] = {{
+            .weight_qtype  = QType::FP8_E4M3FN_BLOCK128X128_FP32,
+            .weight_layout = QuantLayout::BlockScaleM128K128,
+            .policy        = ActivationPolicy::AllowA8,
+            .k             = k,
+            .n             = gate_up_rows,
+        }};
+        const auto plan = plan_activation_packet(cons, t, t, ActivationPacketPlanOptions{false, false});
+        DeviceBuffer d_pkt(dev.device_id(), std::max<std::size_t>(plan.packet_bytes, 4096U));
+        DeviceBuffer d_prep(dev.device_id(), std::max<std::size_t>(plan.prepare_scratch_bytes, 4096U));
+        WorkspaceArena prep_ws(d_prep.span());
+        ActivationPacket pkt{};
+        pkt.opaque_storage = d_pkt.span();
+        prepare_activation_packet(x_t, plan, pkt, prep_ws, exec);
 
-    const std::size_t exact_ws = linear_swiglu_workspace_capacity_bytes(
-        QType::FP8_E4M3FN_BLOCK128X128_FP32, QuantLayout::BlockScaleM128K128, gate_up_rows, k,
-        ActivationPolicy::AllowA8, t, t, false);
-    CHECK(exact_ws >= static_cast<std::size_t>(gate_up_rows) * static_cast<std::size_t>(t) * 2U);
-    CanaryDeviceBuffer d_ws(dev.device_id(), exact_ws);
-    WorkspaceArena ws(d_ws.span());
-    CanaryDeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(gate_up_rows / 2) * t * 2U);
-    Tensor out_t(d_out.span(), DType::BF16, {gate_up_rows / 2, t});
+        const std::size_t exact_ws = linear_swiglu_workspace_capacity_bytes(
+            QType::FP8_E4M3FN_BLOCK128X128_FP32, QuantLayout::BlockScaleM128K128, gate_up_rows, k,
+            ActivationPolicy::AllowA8, t, t, false);
+        pkt.bf16_view = {};
+        CanaryDeviceBuffer d_ws(dev.device_id(), exact_ws);
+        WorkspaceArena ws(d_ws.span());
+        CanaryDeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(gate_up_rows / 2) * t * 2U);
+        Tensor out_t(d_out.span(), DType::BF16, {gate_up_rows / 2, t});
 
-    CHECK_NOTHROW(linear_swiglu(pkt, wb.weight, out_t, ActivationPolicy::AllowA8, ws, exec));
-    dev.synchronize();
-    CHECK(d_ws.verify_guards());
-    CHECK(d_out.verify_guards());
+        CHECK_NOTHROW(linear_swiglu(pkt, wb.weight, out_t, ActivationPolicy::AllowA8, ws, exec));
+        dev.synchronize();
+        CHECK(d_ws.verify_guards());
+        CHECK(d_out.verify_guards());
+        std::vector<std::uint16_t> got(std::size_t(gate_up_rows / 2) * t);
+        CUDA_CHECK(cudaMemcpy(got.data(), out_t.data, got.size() * 2, cudaMemcpyDeviceToHost));
+        std::vector<double> ref;
+        reference_linear_swiglu_f64(wb.host_view, h_x.data(), t, nullptr, 0.0F, {}, ref);
+        CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 0.055);
+    }
 }

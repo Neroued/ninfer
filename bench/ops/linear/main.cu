@@ -117,6 +117,7 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
     bool body_timing  = true;
     int graph_batch   = 1;
     bool prequantized = false;
+    bool opaque_only = false;
     bool probe_gap    = false;
     std::string cand_kind = "topk";
     bool sweep_pool   = false;
@@ -153,6 +154,7 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
         else if (arg == "--body-timing") body_timing = true;
         else if (arg == "--graph-batch") graph_batch = std::max(1, std::stoi(next()));
         else if (arg == "--prequantized") prequantized = true;
+        else if (arg == "--opaque-only") opaque_only = prequantized = true;
         else if (arg == "--probe-gap") probe_gap = true;
         else if (arg == "--cand-kind") cand_kind = next();
         else if (arg == "--sweep-pool") sweep_pool = true;
@@ -177,7 +179,7 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
                 "  --batch-file PATH runs whitespace-separated argument lists, one per line.\n"
                 "  --policy a16|a8|a4 --n N --k K --tokens T1,T2,...\n"
                 "  [--op linear|pair|split|swiglu|candidates|quant|swiglu_to_packet]\n"
-                "  [--body-timing] [--graph-batch N] [--graph 0|1] [--cache cold|warm] [--sweep-pool] [--cublaslt]\n"
+                "  [--prequantized|--opaque-only] [--body-timing] [--graph-batch N] [--graph 0|1] [--cache cold|warm] [--sweep-pool] [--cublaslt]\n"
                 "  [--bias] [--residual] [--warmup N] [--repeat N] [--flush-mib M] [--csv-out PATH]\n");
             return 0;
         }
@@ -488,7 +490,7 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
             throw std::invalid_argument("unknown --op: " + op_mode);
         }
         DeviceBuffer d_dws(dev.device_id(), std::max<std::size_t>(derived_ws, 4096));
-        WorkspaceArena dws(d_dws.span());
+        WorkspaceArena dws(d_dws.span().subspan(0, derived_ws));
         DeviceBuffer d_keys(dev.device_id(),
                             static_cast<std::size_t>(std::max<std::int32_t>(topk, 2)) * max_t *
                                 sizeof(std::int64_t));
@@ -591,6 +593,7 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
             preq_pkt.opaque_storage = d_preq_pkt.span();
             ws.reset();
             prepare_activation_packet(x_t, pkt_plan, preq_pkt, ws, exec);
+            if (opaque_only) preq_pkt.bf16_view = {};
             CUDA_CHECK(cudaStreamSynchronize(ninfer::cuda_stream_of(exec)));
             preq_ptr = &preq_pkt;
         }

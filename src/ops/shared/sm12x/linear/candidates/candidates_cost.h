@@ -458,7 +458,8 @@ struct FusedCandidatesBreakdown {
 
 [[nodiscard]] inline FusedCandidatesBreakdown
 estimate_fused_candidates_cost(const common::ChipHardwareProfile& hw, QType qtype, int rows, int k,
-                               int tokens, const CandidateSpec& spec, int panel_rows) noexcept {
+                               int tokens, const CandidateSpec& spec, int panel_rows,
+                               std::span<const CandidatesOccInfo> occupancy = {}) noexcept {
     FusedCandidatesBreakdown out{};
     out.panel_rows = panel_rows;
     const auto* meta = detail::select_fused_kernel_meta(qtype, rows, k, tokens, spec, panel_rows);
@@ -472,7 +473,17 @@ estimate_fused_candidates_cost(const common::ChipHardwareProfile& hw, QType qtyp
     const int groups     = common::div_up(rows, bm);
     const int tiles_n    = common::div_up(tokens, bn);
     const int total_ctas = groups * tiles_n;
-    const int occ        = std::max(1, meta->min_blocks_sm);
+    int occ = meta->min_blocks_sm;
+    for (const auto& item : occupancy) {
+        if (item.id == meta->id && item.probed) {
+            occ = item.max_blocks_sm;
+            break;
+        }
+    }
+    if (occ <= 0) {
+        out.total_us = std::numeric_limits<double>::infinity();
+        return out;
+    }
     const int slots      = hw.sm_count * occ;
     const int active_sms = std::min(total_ctas, hw.sm_count);
     const double sat =
@@ -727,7 +738,8 @@ struct CandidatesRouteDecision {
 decide_linear_candidates_route(const common::ChipHardwareProfile& hw, QType qtype,
                                QuantLayout layout, ActivationPolicy policy, int rows, int k,
                                int tokens, const CandidateSpec& spec, double two_pass_linear_us,
-                               bool require_fp32_lse = false) noexcept {
+                               bool require_fp32_lse = false,
+                               std::span<const CandidatesOccInfo> occupancy = {}) noexcept {
     CandidatesRouteDecision dec{};
     dec.two_pass_logits_bytes = two_pass_candidates_logits_bytes(rows, tokens);
     dec.two_pass_post_us      = estimate_two_pass_candidates_post_us(hw, rows, tokens, spec);
@@ -768,7 +780,7 @@ decide_linear_candidates_route(const common::ChipHardwareProfile& hw, QType qtyp
     best.total_us = std::numeric_limits<double>::infinity();
     for (int i = 0; i < n_cands; ++i) {
         const auto est =
-            estimate_fused_candidates_cost(hw, qtype, rows, k, tokens, spec, panel_cands[i]);
+            estimate_fused_candidates_cost(hw, qtype, rows, k, tokens, spec, panel_cands[i], occupancy);
         if (est.total_us < best.total_us) { best = est; }
     }
 
@@ -811,13 +823,14 @@ candidates_workspace_envelope_bytes(const common::ChipHardwareProfile& hw, QType
                                     const CandidateSpec& spec, int min_tokens, int max_tokens,
                                     LinearEstimateFn&& linear_est_fn,
                                     bool require_fp32_lse = false,
-                                    bool allow_opaque_packet_fallback = false) noexcept {
+                                    bool allow_opaque_packet_fallback = false,
+                                    std::span<const CandidatesOccInfo> occupancy = {}) {
     if (rows < 1 || min_tokens < 1 || max_tokens < min_tokens) { return 0; }
     std::size_t peak = 0;
     auto check_t = [&](int t) {
         const LinearRouteEstimate est = linear_est_fn(t);
         const auto dec = decide_linear_candidates_route(hw, qtype, layout, policy, rows, k, t, spec,
-                                                        est.linear_us, require_fp32_lse);
+                                                        est.linear_us, require_fp32_lse, occupancy);
         if (dec.use_fused) {
             peak = std::max(peak, dec.workspace_bytes);
         }
@@ -828,64 +841,9 @@ candidates_workspace_envelope_bytes(const common::ChipHardwareProfile& hw, QType
         }
     };
 
-    // Exact scan up to 256 (covers all decode / MTP / graph capture crossovers cleanly),
-    // plus tile-aligned checkpoints and exact endpoints for large prefill ranges.
-    const int dense_end = std::min(max_tokens, 256);
-    for (int t = min_tokens; t <= dense_end; ++t) { check_t(t); }
-    if (max_tokens > dense_end) {
-        for (int t = common::round_up(dense_end + 1, 64); t < max_tokens; t += 64) { check_t(t); }
-        check_t(max_tokens);
-    }
+    // The chosen route can change at an arbitrary token count.
+    for (int t = min_tokens; t <= max_tokens; ++t) check_t(t);
     return peak;
-}
-
-// Backward-compatible overload using the internal fallback linear estimator + fixed linear_ws bound.
-[[nodiscard]] inline std::size_t
-candidates_workspace_envelope_bytes(const common::ChipHardwareProfile& hw, QType qtype,
-                                    QuantLayout layout, ActivationPolicy policy, int rows, int k,
-                                    const CandidateSpec& spec, int min_tokens, int max_tokens,
-                                    std::size_t max_linear_ws_bytes = 0,
-                                    bool require_fp32_lse = false,
-                                    bool allow_opaque_packet_fallback = false) noexcept {
-    return candidates_workspace_envelope_bytes(
-        hw, qtype, layout, policy, rows, k, spec, min_tokens, max_tokens,
-        [max_linear_ws_bytes](int) noexcept -> LinearRouteEstimate {
-            return {0.0, max_linear_ws_bytes};
-        },
-        require_fp32_lse, allow_opaque_packet_fallback);
-}
-
-// Legacy compatibility wrapper retained for unmodified sm12x_route.cpp / sm12x_dispatch.cpp
-// prior to Wave B Hub wiring. Hub wiring switches directly to `decide_linear_candidates_route`.
-[[nodiscard]] constexpr int candidate_token_limit(QType qtype, int k, int rows,
-                                                  const CandidateSpec& spec) noexcept {
-    if (spec.kind == CandidateKind::Top1WithLse) {
-        // Grouped 64/128-row fused kernels with Cap=64 + TokenFast beat single-CTA BF16 LSE
-        // and preserve full FP32 scores + FP64 LSE precision.
-        return kSlicedTokens;
-    }
-    if (qtype == QType::Q4_G64_FP16) { return 32; }
-    if (qtype == QType::BF16) {
-        return (rows > 4096 && !spec.row_to_global_ids && spec.kind == CandidateKind::TopK &&
-                spec.k > 1 && k < 1024)
-                   ? 32
-                   : kSlicedTokens;
-    }
-    if (qtype == QType::FP8_E4M3FN_ROW_BF16 || qtype == QType::MXFP8) {
-        if (rows > 4096 && !spec.row_to_global_ids) { return 32; }
-        return kSlicedTokens;
-    }
-    return 32;
-}
-
-[[nodiscard]] constexpr bool can_fuse_linear_candidates(QType qtype, QuantLayout layout,
-                                                        std::int32_t rows, std::int32_t k,
-                                                        const CandidateSpec& spec,
-                                                        ActivationPolicy policy,
-                                                        std::int32_t tokens) noexcept {
-    (void)policy;
-    if (!can_fuse_linear_candidates_legal(qtype, layout, rows, k, spec, tokens)) { return false; }
-    return tokens <= candidate_token_limit(qtype, k, rows, spec);
 }
 
 } // namespace ninfer::ops::sm12x::candidates

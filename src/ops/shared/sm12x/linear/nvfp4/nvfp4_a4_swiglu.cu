@@ -242,31 +242,9 @@ bool dispatch_nvfp4_a4_swiglu(std::uint32_t id, const Nvfp4LaunchArgs& a, float 
     };
 
     switch (id) {
-    // RowMajor A4 schedules map to curated SwigluA4Mma (matching a.a4_layout == RowMajor).
-    case kNvfp4A4Mma_T32_R128_K256:
-    case kNvfp4A4Mma_T64_R128_K256:
-    case kNvfp4A4Mma_T128_R128_K256_S2:
-    case kNvfp4A4Mma_T32_R128_K64:
-    case kNvfp4A4Mma_T64_R128_K128:
-    case kNvfp4A4Mma_T16_R64_K512:
-    case kNvfp4A4Mma_T32_R64_K256:
-    case kNvfp4A4Mma_T64_R64_K256:
-    case kNvfp4A4Tma_T64_R128_K256:
-    case kNvfp4A4Tma_T64_R64_K256:
-    case kNvfp4A4Tma_T128_R128_K256_RM:
-        return go_a4_mma();
-
-    // Tiled128 A4 TMA schedules map to curated SwigluTma128 (matching a.a4_layout == Tiled128).
-    case kNvfp4A4Tma_T128_R128_K256:
-        return go_a4_tma.template operator()<SwigluTma128>();
-
-    // Tiled256 A4 TMA schedules map to curated SwigluTma256 (matching a.a4_layout == Tiled256).
-    case kNvfp4A4Tma_T256_R128_K256:
-    case kNvfp4A4Tma_T128_R256_K256:
-    case kNvfp4A4Tma_T128_R64_K256:
-    case kNvfp4A4Tma_T128_R128_K256_T256:
-        return go_a4_tma.template operator()<SwigluTma256>();
-
+    case kNvfp4A4Mma_T64_R128_K128: return go_a4_mma();
+    case kNvfp4A4Tma_T128_R128_K256: return go_a4_tma.template operator()<SwigluTma128>();
+    case kNvfp4A4Tma_T256_R128_K256: return go_a4_tma.template operator()<SwigluTma256>();
     default: return false;
     }
 }

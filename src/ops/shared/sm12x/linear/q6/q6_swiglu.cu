@@ -135,26 +135,7 @@ bool dispatch_q6_swiglu(std::uint32_t id, const Q6LaunchArgs& a, float clamp_lim
         });
         return true;
     };
-    auto can_tma = [&]<class S>() {
-        constexpr int kAlignK =
-            (S::kCodeGroup == 1) ? (2 * S::kBlockK) : (S::kBlockK * S::kCodeGroup);
-        return (a.rows % S::kBlockRows) == 0 && a.padded_k == a.k && a.k >= kAlignK &&
-               (a.k % kAlignK) == 0;
-    };
     auto go_tma = [&]<class S>() {
-        if (!can_tma.template operator()<S>()) {
-            if constexpr (S::kBlockRows > 32) {
-                if (can_tma.template operator()<Q6TmaSched_32x64_K64>()) {
-                    with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
-                        launch_q6_a16_tma_prefetch<Q6TmaSched_32x64_K64, true>(
-                            ops, out, SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod}, nullptr,
-                            a.sched, a.device_id, a.stream);
-                    });
-                    return true;
-                }
-            }
-            return go_sk.template operator()<SwiSliced16x8>();
-        }
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
             launch_q6_a16_tma_prefetch<S, true>(
                 ops, out, SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod}, nullptr, a.sched,
@@ -164,65 +145,14 @@ bool dispatch_q6_swiglu(std::uint32_t id, const Q6LaunchArgs& a, float clamp_lim
     };
 
     switch (id) {
-    // Decode GEMV / SIMT -> Direct_R2_T4 (occ=8, dedicated T=1/T=2/T=4 fast loops)
-    case kQ6Direct_R1_T1_W4:
-    case kQ6Direct_R2_T1_W4:
-    case kQ6Direct_R4_T1_W4:
-    case kQ6Direct_R2_T2_W4:
-    case kQ6Direct_R4_T2_W4:
-    case kQ6Simt_R8_T4:
-    case kQ6Direct_R4_T4_W4:
-    case kQ6Direct_R2_T4_W4:
-        return go_direct.template operator()<SwiDirectR2T4>();
-
-    // Universal align_m=2 & T=5..16 Sliced-K (BN=8 for T<=8, BN=16 for T=9..16)
-    case kQ6Direct_R4_T8_W4:
-    case kQ6Sliced_16x8_W4:
-        return go_sk.template operator()<SwiSliced16x8>();
-    case kQ6Sliced_16x16_W4:
-    case kQ6Sliced_32x16_W4:
-    case kQ6Sliced_32x16_W4_S1:
-        if (a.tokens <= 8) { return go_sk.template operator()<SwiSliced16x8>(); }
-        return go_sk.template operator()<SwiSliced32x16>();
-
-    // Mid-T Sliced-K / CpAsync / TMA (T=17..32)
-    case kQ6Sliced_16x24_W4:
-    case kQ6Sliced_16x32_W4:
-    case kQ6Sliced_32x24_W4_S1:
-    case kQ6Sliced_32x32_W4_S1:
-    case kQ6Sliced_32x32_W4_S2:
-        if (a.tokens <= 8) { return go_sk.template operator()<SwiSliced16x8>(); }
-        if (a.tokens <= 16) { return go_sk.template operator()<SwiSliced32x16>(); }
-        return go_tma.template operator()<Q6TmaSched_32x32_K128>();
-    case kQ6Mma_32x32_K64:
-    case kQ6TmaPref_32x32_K128:
-    case kQ6TmaPref_64x32_K128:
-        return go_tma.template operator()<Q6TmaSched_32x32_K128>();
-
-    // Transition band (T=33..48) -> TmaPref_32x48_K128
-    case kQ6TmaPref_32x40_K128:
-    case kQ6TmaPref_32x48_K128:
-    case kQ6TmaPref_64x40_K128:
-    case kQ6TmaPref_64x48_K128:
-        return go_tma.template operator()<Q6TmaSched_32x48_K128>();
-
-    // Transition band (T=49..64) -> TmaPref_32x64_K64; medium-N T=65..128 -> TmaPref_64x64_K128
-    case kQ6Sliced_32x64_W2_S1:
-    case kQ6TmaPref_32x56_K128:
-    case kQ6TmaPref_32x64_K64:
-    case kQ6TmaPref_64x56_K128:
-        return go_tma.template operator()<Q6TmaSched_32x64_K64>();
-    case kQ6TmaPref_64x64_K128:
-        return go_tma.template operator()<Q6TmaSched_64x64_K128>();
-
-    // Compute-bound (T >= 96) -> TmaPref_64x128_K64
-    case kQ6Mma_64x128_K64:
-    case kQ6TmaPref_32x128_K64:
-    case kQ6TmaPref_64x96_K64:
-    case kQ6TmaPref_64x128_K64:
-    case kQ6TmaPref_64x256_K64:
-    case kQ6TmaPref_128x128_K64:
-        return go_tma.template operator()<Q6TmaSched_64x128_K64>();
+    case kQ6Direct_R2_T4_W4: return go_direct.template operator()<SwiDirectR2T4>();
+    case kQ6Sliced_16x8_W4: return go_sk.template operator()<SwiSliced16x8>();
+    case kQ6Sliced_32x16_W4: return go_sk.template operator()<SwiSliced32x16>();
+    case kQ6TmaPref_32x32_K128: return go_tma.template operator()<Q6TmaSched_32x32_K128>();
+    case kQ6TmaPref_32x48_K128: return go_tma.template operator()<Q6TmaSched_32x48_K128>();
+    case kQ6TmaPref_32x64_K64: return go_tma.template operator()<Q6TmaSched_32x64_K64>();
+    case kQ6TmaPref_64x64_K128: return go_tma.template operator()<Q6TmaSched_64x64_K128>();
+    case kQ6TmaPref_64x128_K64: return go_tma.template operator()<Q6TmaSched_64x128_K64>();
     default: return false;
     }
 }

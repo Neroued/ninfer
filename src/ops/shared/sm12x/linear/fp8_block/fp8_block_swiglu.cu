@@ -201,60 +201,7 @@ bool dispatch_fp8_block_swiglu(std::uint32_t id, const Fp8BlockLaunchArgs& a, fl
         }
     };
 
-    switch (id) {
-    case kFp8BlockSimt_T1_W8:
-    case kFp8BlockSimt_T2_W4:
-    case kFp8BlockSimt_T2_W8:
-    case kFp8BlockSimt_T4_W8:
-        return run_specialist((a.m % 8) == 0 ? kFp8BlockSimt_T1_W8 : kFp8BlockMma_64x32_K128);
-
-    case kFp8BlockSliced_8x2_KW16:
-    case kFp8BlockSliced_8x8_KW8_256:
-    case kFp8BlockSliced_16x8_KW4:
-    case kFp8BlockSliced_16x8_KW8:
-    case kFp8BlockSliced_16x16_KW4:
-        return run_specialist((a.m % 16) == 0 ? kFp8BlockSliced_16x8_KW4 : kFp8BlockMma_64x32_K128);
-    case kFp8BlockSliced_32x16_KW4:
-        return run_specialist(kFp8BlockSliced_32x16_KW4);
-
-    case kFp8BlockMma_16x16_K128:
-    case kFp8BlockMma_16x32_K128:
-    case kFp8BlockMma_32x16_K128:
-    case kFp8BlockMma_32x32_K128:
-    case kFp8BlockMma_48x32_K128:
-    case kFp8BlockMma_64x32_K128:
-        return run_specialist(kFp8BlockMma_64x32_K128);
-
-    case kFp8BlockMma_48x64_K128:
-    case kFp8BlockMma_64x64_K128:
-    case kFp8BlockMma_96x64_K128:
-    case kFp8BlockMma_128x64_K128:
-        return run_specialist(kFp8BlockMma_64x64_K128);
-
-    case kFp8BlockTma_64x64_K128_RG8:
-    case kFp8BlockTma_128x64_K128_RG8:
-    case kFp8BlockTma_128x128_K64_S3:
-    case kFp8BlockTma_128x128_K128_RG8:
-        return run_specialist(kFp8BlockTma_128x128_K128_RG8);
-
-    case kFp8BlockA8Tma_32x64_K128_S3:
-    case kFp8BlockA8Tma_32x128_K128_S2:
-    case kFp8BlockA8Tma_64x32_K128_S3:
-    case kFp8BlockA8Tma_64x64_K128_S3:
-    case kFp8BlockA8Tma_64x128_K128_S2:
-        return run_specialist(kFp8BlockA8Tma_64x64_K128_S3);
-
-    case kFp8BlockA8Tma_128x64_K128_S2:
-    case kFp8BlockA8Tma_128x128_K128_S2:
-    case kFp8BlockA8Tma_128x128_K128_S3:
-    case kFp8BlockA8Tma_192x96_K128_S2:
-    case kFp8BlockA8Tma_128x144_K128_S2:
-    case kFp8BlockA8Tma_192x128_K128_S2:
-    case kFp8BlockA8Tma_128x192_K128_S2:
-        return run_specialist((a.m % 128) == 0 ? kFp8BlockA8Tma_128x128_K128_S2
-                                               : kFp8BlockA8Tma_64x64_K128_S3);
-    default: return false;
-    }
+    return run_specialist(id);
 }
 
 sm12x::OccLadder probe_fp8_block_swiglu_occ(const sm12x::KernelDescriptor& d) {

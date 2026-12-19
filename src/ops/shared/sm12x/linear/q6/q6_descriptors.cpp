@@ -100,10 +100,10 @@ constexpr std::array kQ6SwigluDescriptors = std::to_array<KernelDescriptor>({
     mk(kQ6Direct_R2_T4_W4,    "q6_swiglu_direct_r2_t4_w4",    KernelArchetype::Simt,        2,   4, 1024, 4, 8,     0,  2, 128, 1,     8, 0.92, 0.08, 0.60, SplitKCapability::None, 4, false),
     mk(kQ6Sliced_16x8_W4,     "q6_swiglu_sliced_16x8_w4",     KernelArchetype::SlicedKMma, 16,   8,  256, 4, 5, 16384,  2, 128, 1, kMaxT, 0.91, 0.56, 0.70, SplitKCapability::None, 4, false),
     mk(kQ6Sliced_32x16_W4,    "q6_swiglu_sliced_32x16_w4",    KernelArchetype::SlicedKMma, 32,  16,  256, 4, 3, 29184,  2, 128, 9, kMaxT, 0.92, 0.68, 0.80, SplitKCapability::None, 4, false),
-    mk(kQ6TmaPref_32x32_K128, "q6_swiglu_tma_pref_32x32_k128",KernelArchetype::TmaMma,     32,  32,  128, 1, 3, 29696, 32, 128, 1, kMaxT, 0.93, 0.84, 1.00, SplitKCapability::None, 4, true),
-    mk(kQ6TmaPref_32x48_K128, "q6_swiglu_tma_pref_32x48_k128",KernelArchetype::TmaMma,     32,  48,  128, 1, 2, 37888, 32, 128, 1, kMaxT, 0.93, 0.86, 1.00, SplitKCapability::None, 6, true),
-    mk(kQ6TmaPref_32x64_K64,  "q6_swiglu_tma_pref_32x64_k64", KernelArchetype::TmaMma,     32,  64,  128, 1, 3, 25600, 32, 128, 1, kMaxT, 0.93, 0.87, 1.00, SplitKCapability::None, 4, true),
-    mk(kQ6TmaPref_64x64_K128, "q6_swiglu_tma_pref_64x64_k128",KernelArchetype::TmaMma,     64,  64,  128, 1, 2, 41984, 64, 128, 1, kMaxT, 0.94, 0.89, 1.00, SplitKCapability::None, 8, true),
+    mk(kQ6TmaPref_32x32_K128, "q6_swiglu_tma_pref_32x32_k128",KernelArchetype::TmaMma,     32,  32,  128, 1, 3, 29696, 32, 256, 1, kMaxT, 0.93, 0.84, 1.00, SplitKCapability::None, 4, true),
+    mk(kQ6TmaPref_32x48_K128, "q6_swiglu_tma_pref_32x48_k128",KernelArchetype::TmaMma,     32,  48,  128, 1, 2, 37888, 32, 256, 1, kMaxT, 0.93, 0.86, 1.00, SplitKCapability::None, 6, true),
+    mk(kQ6TmaPref_32x64_K64,  "q6_swiglu_tma_pref_32x64_k64", KernelArchetype::TmaMma,     32,  64,   64, 1, 3, 25600, 32, 128, 1, kMaxT, 0.93, 0.87, 1.00, SplitKCapability::None, 4, true),
+    mk(kQ6TmaPref_64x64_K128, "q6_swiglu_tma_pref_64x64_k128",KernelArchetype::TmaMma,     64,  64,  128, 1, 2, 41984, 64, 256, 1, kMaxT, 0.94, 0.89, 1.00, SplitKCapability::None, 8, true),
     mk(kQ6TmaPref_64x128_K64, "q6_swiglu_tma_pref_64x128_k64",KernelArchetype::TmaMma,     64, 128,   64, 1, 2, 46080, 64, 128, 1, kMaxT, 0.94, 0.92, 1.00, SplitKCapability::None, 8, true),
 });
 
@@ -154,7 +154,7 @@ struct Q6LinearSpec {
         if (sched.split_k_mode != common::SplitKMode::None) {
             const std::size_t pbytes =
                 split_k_partial_bytes(sched, a.w.n, a.tokens, desc.bm, desc.bn);
-            if (pbytes > 0 && a.workspace.remaining_bytes() >= common::align_up<256>(pbytes)) {
+            if (pbytes > 0) {
                 partials = reinterpret_cast<float*>(a.workspace.alloc_bytes(pbytes, 256).data);
             }
         }
@@ -200,28 +200,7 @@ struct Q6SwigluSpec {
     static sm12x::OccLadder probe_occ_variants() { return probe_q6_swiglu_occ(desc.id); }
 
     static void launch(const sm12x::LaunchParams& a) {
-        const auto sched = make_runtime_schedule(a.w.n, a.tokens, a.w.k, desc.bm, desc.bn, desc.bk,
-                                                 a.raster, {});
-        const Q6LaunchArgs args{
-            .x              = a.x,
-            .codes          = static_cast<const std::uint8_t*>(a.w.qdata),
-            .high           = static_cast<const std::uint8_t*>(a.w.qhigh),
-            .scales         = static_cast<const std::uint8_t*>(a.w.scales),
-            .out            = a.output,
-            .bias           = a.bias,
-            .rows           = a.w.n,
-            .k              = a.w.k,
-            .padded_k       = a.w.padded_shape[1],
-            .tokens         = a.tokens,
-            .device_id      = a.exec.device_id(),
-            .stream         = cuda_stream_of(a.exec),
-            .raster         = a.raster,
-            .split_partials = nullptr,
-            .sched          = sched,
-        };
-        if (!dispatch_q6_swiglu(desc.id, args, 0.0F)) {
-            throw std::logic_error("Q6 SwiGLU dispatch failed for id " + std::to_string(desc.id));
-        }
+        sm12x::detail::launch_swiglu(desc, a);
     }
 };
 

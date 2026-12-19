@@ -37,21 +37,6 @@ struct Fp8TmaSplitKPlan {
     }
 };
 
-template <class Schedule>
-inline Fp8TmaSplitKPlan fp8_tma_split_k_plan(int tiles, int k, int wave_ctas = Schedule::kSplitWaveCtas) {
-    Fp8TmaSplitKPlan plan{tiles, 0, 0};
-    if constexpr (Schedule::kSplitWaveCtas > 0) {
-        const int w = wave_ctas > 0 ? wave_ctas : Schedule::kSplitWaveCtas;
-        const int tail = tiles % w;
-        if (tail && tail <= w / 2) {
-            const int max_parts = std::min(Schedule::kMaxParts, k / Schedule::kBlockK);
-            if (max_parts >= 2)
-                plan = {tiles - tail, tail, std::min(w, tail * max_parts)};
-        }
-    }
-    return plan;
-}
-
 template <class Schedule, class Epilogue>
 inline constexpr int fp8_tma_scratch_bytes = [] {
     constexpr int epilogue_bytes = [] {
@@ -694,7 +679,7 @@ __global__ void fp8_a8_tma_split_k_reduce(Fp8A8Operands p, const float* partials
 template <class Schedule, class Output, class Epilogue, class RowPolicy = Fp8IdentityRows>
 void launch_fp8_a8_tma_mma(const Fp8A8Operands& p, Output output, Epilogue epilogue,
                            int dev, cudaStream_t stream, float* partials = nullptr,
-                           int wave_ctas = Schedule::kSplitWaveCtas,
+                           Fp8TmaSplitKPlan plan = {},
                            RowPolicy row_policy = {}, int raster_order = -1,
                            int group_size = 1, bool join_pdl = false) {
     constexpr bool kCanSplit =
@@ -733,7 +718,7 @@ void launch_fp8_a8_tma_mma(const Fp8A8Operands& p, Output output, Epilogue epilo
     common::for_each_token_slice(p.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
         const int blocks =
             p.rows / Schedule::kBlockRows * common::div_up(count, Schedule::kBlockTokens);
-        const auto plan   = fp8_tma_split_k_plan<Schedule>(blocks, p.k, wave_ctas);
+
         const auto launch = [&]<bool Full, bool Split>() {
             constexpr auto kernel =
                 fp8_a8_tma_mma_kernel<Schedule, Full, Output, Epilogue, Split, RowPolicy>;

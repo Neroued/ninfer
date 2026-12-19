@@ -175,7 +175,7 @@ bool try_launch_fused_candidates(const TargetLinearConfig& cfg, const __nv_bfloa
     const auto estimate = detail::estimate_linear(cfg, w.qtype, w.layout, w.n, t, w.k, policy, bias);
     const auto route = candidates::decide_linear_candidates_route(
         cfg.hw, w.qtype, w.layout, policy, w.n, w.k, t, spec, estimate.linear_us,
-        true, cfg.candidates_occ);
+        cfg.candidates_occ);
     if (!route.use_fused) return false;
     auto* partials = route.workspace_bytes ? workspace.alloc_bytes(route.workspace_bytes, 256).data
                                            : nullptr;

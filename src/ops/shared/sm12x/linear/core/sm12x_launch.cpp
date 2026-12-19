@@ -927,8 +927,8 @@ bool try_execute_fused_swiglu(const TargetLinearConfig& cfg, const __nv_bfloat16
             const auto linear = resolve_route(cfg, gate_up_w.qtype, gate_up_w.layout,
                 gate_up_w.n, t, gate_up_w.k, eff_pol, prequantized, workspace.remaining_bytes() - logits,
                 common::ProjectionKind::Linear, bias, false, x_bf16, 0, layout);
-            const double post = common::eval_aux_cost(cfg.hw, cfg.swiglu_post,
-                3. * gate_up_w.n * t, common::div_up(gate_up_w.n / 2, 256) * t);
+            const double post = common::eval_aux_l2_blended(cfg.hw, cfg.swiglu_post,
+                3. * gate_up_w.n * t);
             if (linear.est_us + post < dec.est_us) return false;
         }
     }
@@ -1233,14 +1233,19 @@ OccLadder detail::probe_descriptor(QType qtype, const KernelDescriptor& d) {
             if (sk != SplitKMode::None && !(int(sk) & int(d.split_k_cap))) continue;
             for (auto ep : {common::EpilogueMask::Pure, common::EpilogueMask::Bias,
                             common::EpilogueMask::Residual, common::EpilogueMask::SingleSegSplit}) {
-                auto record = [&](int k, int end, bool scales) {
-                    Variant v{full, sk, ep, false, scales};
+                auto record = [&](int k, int end, bool scales, bool partial_k = false) {
+                    Variant v{full, sk, ep, false, scales, partial_k};
                     const auto info = probe_shape(qtype, d, hw.sm_count, k, v);
                     if (!info.probed)
                         throw std::runtime_error(std::string("no occupancy for ") + d.name);
                     out.steps.push_back({v, end, info.max_blocks_per_sm, 0, info.dynamic_smem});
                 };
-                if (dynamic) {
+                if (qtype == QType::BF16 && meta.prototype == common::CostPrototype::Memory) {
+                    out.k_tile = d.bk;
+                    record(d.bk, d.max_k, false);
+                    if (d.align_k < d.bk && d.min_k != d.max_k)
+                        record(d.bk + d.align_k, d.max_k, false, true);
+                } else if (dynamic) {
                     const int max_k = std::min(d.max_k, int(hw.smem_per_sm_bytes * 16 / d.bm));
                     for (int k = common::round_up(std::max(1, d.min_k), d.align_k); k <= max_k;
                          k += d.align_k)

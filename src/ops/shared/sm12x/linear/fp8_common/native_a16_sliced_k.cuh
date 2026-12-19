@@ -404,9 +404,10 @@ void launch_native_fp8_a16_sliced_k(const Operands& p, Output output, Epilogue e
         "native FP8 sliced-K requires BF16 or FP32 input storage");
     using Input = typename Operands::InputType;
     using Scale = typename Operands::ScaleType;
+    constexpr int bytes = NativeFp8SlicedKStorage<S, Input, Scale>::kBytes;
     if (sm12x::maybe_capture_occ(
             native_fp8_a16_sliced_k_kernel<S, Input, Scale, Output, Epilogue, Rows>,
-            S::kThreads, NativeFp8SlicedKStorage<S, Input, Scale>::kBytes)) {
+            S::kThreads, bytes > 48 * 1024 ? bytes : 0)) {
         return;
     }
     static_assert(std::is_same_v<Input, __nv_bfloat16> || std::is_same_v<Input, float>);
@@ -417,7 +418,6 @@ void launch_native_fp8_a16_sliced_k(const Operands& p, Output output, Epilogue e
     const auto blocks = common::div_up(p.rows, S::kBlockRows) *
                         common::div_up(p.tokens, S::kBlockTokens);
     constexpr auto kernel = native_fp8_a16_sliced_k_kernel<S, Input, Scale, Output, Epilogue, Rows>;
-    constexpr int bytes   = NativeFp8SlicedKStorage<S, Input, Scale>::kBytes;
     const auto shared     = common::prepare_shared<bytes, kernel>(dev);
     kernel<<<static_cast<unsigned>(blocks), S::kThreads, shared, stream>>>(
         p.x, p.codes, static_cast<const Scale*>(p.scales), p.rows, p.k, p.tokens, output, epilogue,

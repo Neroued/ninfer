@@ -3,6 +3,7 @@
 #include "common/testing/linear/weight_factory.h"
 #include "common/linear/pool_diagnostics.h"
 #include "common/target_hardware.h"
+#include <utility>
 
 using namespace ninfer;
 using namespace ninfer::ops;
@@ -213,6 +214,7 @@ bool verify_pool(DeviceContext& dev, QType qtype, int n, int k, int t, Activatio
     std::vector<std::uint16_t> got(ref.size());
     CanaryDeviceBuffer d_out(dev.device_id(), got.size() * sizeof(got[0]));
     Tensor out(d_out.span(), DType::BF16, {gate ? n / 2 : n, t});
+    bool verified = false;
     for (const auto& candidate : candidates) {
         auto split_k = candidate.split_k;
         auto workspace_bytes = candidate.workspace_bytes;
@@ -244,8 +246,9 @@ bool verify_pool(DeviceContext& dev, QType qtype, int n, int k, int t, Activatio
         CAPTURE(split_k.splits);
         const auto tolerance = candidate.act_path == ActivationPath::A16 ? a16_tol : quantized_tol;
         CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < tolerance);
+        verified = true;
     }
-    return true;
+    return verified;
 }
 
 } // namespace
@@ -268,8 +271,12 @@ TEST_CASE("Quantized linear pool candidates match the FP64 reference") {
         covered += verify_pool(dev, QType::INT4_G128_FP32, 256, 1024, t, a8, 3.0e-2, 8.0e-2) ? 1 : 0;
         covered += verify_pool(dev, QType::INT4_G256_FP32, 256, 1024, t, a8, 3.0e-2, 8.0e-2) ? 1 : 0;
     }
-    for (int t : {1, 8, 17}) {
-        REQUIRE(verify_pool(dev, QType::Q8_G32_FP16, 64, 16384, t, a16, 1.5e-2, 0.0));
+    // RowSplit K=320 has a padded stride of 384. Every advertised plan
+    // must honor that stride even when all output tiles are complete.
+    for (const auto& [n, k] : {std::pair{64, 16384}, std::pair{256, 320}}) {
+        for (int t : {1, 8, 17, 128}) {
+            REQUIRE(verify_pool(dev, QType::Q8_G32_FP16, n, k, t, a16, 1.5e-2, 0.0));
+        }
     }
     for (int t : {48, 64}) {
         REQUIRE(verify_pool(dev, QType::MXFP8, 256, 4096, t, a8, 2.0e-2, 0.12, 0, false,
@@ -296,6 +303,9 @@ TEST_CASE("Quantized linear pool candidates match the FP64 reference") {
             covered += verify_pool(dev, qt, 256, 1024, t, a16, 1.5e-2, 0.0) ? 1 : 0;
         }
     }
+    for (int t : {1, 2, 4}) {
+        REQUIRE(verify_pool(dev, QType::Q4_G64_FP16, 128, 18944, t, a16, 1.5e-2, 0.0, 6));
+    }
     for (int t : {1, 4, 33}) {
         covered += verify_pool(dev, QType::NVFP4, 256, 1024, t, a16, 2.0e-2, 0.0) ? 1 : 0;
     }
@@ -308,9 +318,42 @@ TEST_CASE("Quantized linear pool candidates match the FP64 reference") {
     CHECK(covered >= 16);
 }
 
+TEST_CASE("Large SwiGLU tiles preserve paired rows and token tails") {
+    DeviceContext dev(0);
+    // Each half of a paired projection can start in a different scale tile.
+    for (int t : {1, 2, 16}) {
+        for (int n : {256, 384}) {
+            REQUIRE(verify_pool(dev, QType::NVFP4_MUL, n, 1024, t, ActivationPolicy::AllowA4,
+                                2.0e-2, 0.18, 0, false, ProjectionKind::SwiGlu));
+            REQUIRE(verify_pool(dev, QType::Q4_G64_FP16, n, 1024, t, ActivationPolicy::A16Only,
+                                2.0e-2, 0., 0, true, ProjectionKind::SwiGlu));
+        }
+    }
+    for (auto q : {QType::FP8_E4M3FN_BLOCK128X128_FP32, QType::MXFP8}) {
+        REQUIRE(verify_pool(dev, q, 256, 1024, 33, ActivationPolicy::AllowA8,
+                            2.0e-2, 0.12, 0, false, ProjectionKind::SwiGlu));
+    }
+    // Match the public A4 SwiGLU contract for the product of two projections.
+    for (int t : {64, 65}) {
+        REQUIRE(verify_pool(dev, QType::NVFP4, 256, 1024, t, ActivationPolicy::AllowA4,
+                            2.0e-2, 0.18, 0, t == 65, ProjectionKind::SwiGlu));
+    }
+    for (auto q : {QType::BF16, QType::FP8_E4M3FN_ROW_BF16, QType::FP8_E4M3FN_BLOCK128X128_FP32,
+                   QType::MXFP8, QType::NVFP4, QType::NVFP4_MUL, QType::Q6_G64_FP16,
+                   QType::Q8_G32_FP16}) {
+        for (int t : {128, 129}) {
+            REQUIRE(verify_pool(dev, q, 256, 512, t, ActivationPolicy::A16Only, 2.0e-2, 0.0, 0,
+                                t == 129, ProjectionKind::SwiGlu));
+        }
+    }
+}
+
 TEST_CASE("Linear token strips preserve full and partial outputs against FP64") {
     DeviceContext dev(0);
     constexpr auto policy = ActivationPolicy::A16Only;
+    for (int t : {256, 257}) {
+        REQUIRE(verify_pool(dev, QType::Q4_G64_FP16, 256, 512, t, policy, 2.0e-2, 0.0));
+    }
     // Force every legal reduction on a small weight bank, including partial
     // token strips. Then exercise production dispatch at realistic grid sizes.
     for (auto q : {QType::BF16, QType::NVFP4_MUL}) {

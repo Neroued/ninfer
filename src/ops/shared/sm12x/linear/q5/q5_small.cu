@@ -39,38 +39,42 @@ constexpr std::array<sm12x::Variant, 8> kSmallVariants{{
 
 template <class S>
 sm12x::OccLadder probe_direct_occ() {
-    return sm12x::probe_occ_ladder(kSmallVariants, kUnboundedK, [](sm12x::Variant v, int) {
-        auto resolve = [&]<bool Full>() -> std::tuple<const void*, int, int> {
+    return sm12x::probe_direct_ladder<S>(kSmallVariants, kUnboundedK, [](sm12x::Variant v, int) {
+        auto resolve = [&]<bool FullK, bool FullTokens>() -> std::tuple<const void*, int, int> {
             switch (v.epilogue) {
             case common::EpilogueMask::Bias:
                 return {reinterpret_cast<const void*>(
-                            q5_a16_direct_simt_kernel<S, Full, Full, ContiguousBf16Output,
+                            q5_a16_direct_simt_kernel<S, FullK, FullTokens, ContiguousBf16Output,
                                                       BiasEpilogue>),
                         S::kThreads, 0};
             case common::EpilogueMask::Residual:
                 return {reinterpret_cast<const void*>(
-                            q5_a16_direct_simt_kernel<S, Full, Full, ContiguousBf16Output,
+                            q5_a16_direct_simt_kernel<S, FullK, FullTokens, ContiguousBf16Output,
                                                       ResidualEpilogue>),
                         S::kThreads, 0};
             case common::EpilogueMask::SingleSegSplit:
                 return {reinterpret_cast<const void*>(
-                            q5_a16_direct_simt_kernel<S, Full, Full, Q5SingleSegOutput,
+                            q5_a16_direct_simt_kernel<S, FullK, FullTokens, Q5SingleSegOutput,
                                                       IdentityEpilogue>),
                         S::kThreads, 0};
             default:
                 return {reinterpret_cast<const void*>(
-                            q5_a16_direct_simt_kernel<S, Full, Full, ContiguousBf16Output,
+                            q5_a16_direct_simt_kernel<S, FullK, FullTokens, ContiguousBf16Output,
                                                       IdentityEpilogue>),
                         S::kThreads, 0};
             }
         };
-        return v.full ? resolve.template operator()<true>() : resolve.template operator()<false>();
+        if (v.partial_k)
+            return v.full ? resolve.template operator()<false, true>()
+                          : resolve.template operator()<false, false>();
+        return v.full ? resolve.template operator()<true, true>()
+                      : resolve.template operator()<true, false>();
     });
 }
 
 template <class S>
 sm12x::OccLadder probe_reg_direct_occ() {
-    return sm12x::probe_occ_ladder(kSmallVariants, kUnboundedK, [](sm12x::Variant v, int) {
+    return sm12x::probe_direct_ladder<S>(kSmallVariants, kUnboundedK, [](sm12x::Variant v, int) {
         auto resolve = [&]<bool Full>() -> std::tuple<const void*, int, int> {
             switch (v.epilogue) {
             case common::EpilogueMask::Bias:
@@ -95,7 +99,7 @@ sm12x::OccLadder probe_reg_direct_occ() {
                         S::kThreads, 0};
             }
         };
-        return v.full ? resolve.template operator()<true>() : resolve.template operator()<false>();
+        return v.full && !v.partial_k ? resolve.template operator()<true>() : resolve.template operator()<false>();
     });
 }
 

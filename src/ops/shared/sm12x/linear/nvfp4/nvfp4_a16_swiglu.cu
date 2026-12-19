@@ -21,12 +21,12 @@ sm12x::OccLadder probe_nvfp4_a4_swiglu_occ(std::uint32_t id);
 
 namespace {
 
-// Curated A16 SwiGLU schedules (5 of the 8-kernel NVFP4 SwiGLU pool):
-//   2002: StagedRaw paired GEMV (T=1, half_n % 128 == 0, K % 512 == 0)
-//   2005: Direct paired GEMV    (T=1, half_n % 64 == 0,  K % 256 == 0)
-//   2063: Direct paired SIMT    (T=2..4, K % 512 == 0)
-//   2029: Sliced-K paired MMA   (T=2..32, K % 256 == 0)
-//   2034: RegW A16 paired MMA   (universal K % 64 == 0 + NVFP4_MUL large-T + Nvfp4RowMajor packet)
+using SwigluMma64x24 = Nvfp4A16MmaSchedule<64, 24, 128, 16, 24, 2, 2, Cache::cg, Cache::cg,
+                                           Nvfp4MmaFragmentPipeline::PingPong, true, 0, true>;
+using SwigluSliced8 = Nvfp4A16SlicedKMmaSchedule<8, 8, 2, Cache::ca, Cache::cg, Nvfp4ActivationStage::PaddedZero, 2, true>;
+using SwigluSimtT2 = Nvfp4A16SimtSchedule<8, 1, 2, 16, 2, 2, Nvfp4SimtActivationAccess::TokenPacked,
+                                              Nvfp4ScaleAccess::StagedRaw, Nvfp4CodeCache::Default, 1,
+                                              Nvfp4SimtBlockOrder::RowsContiguous, 2>;
 using SwigluGemvStaged =
     Nvfp4A16GemvSchedule<8, 2, 16, 4, Nvfp4ScaleAccess::StagedRaw, Nvfp4CodeCache::Default, 2>;
 using SwigluGemvDirect =
@@ -37,9 +37,21 @@ using SwigluSimtDirect =
                          Nvfp4SimtBlockOrder::RowsContiguous, 2>;
 using SwigluSlicedK = Nvfp4A16SlicedKMmaSchedule<4, 16, 2, Cache::ca, Cache::cg,
                                                  Nvfp4ActivationStage::PaddedZero, 2>;
+using SwigluSliced32 = Nvfp4A16SlicedKMmaSchedule<4, 32, 2, Cache::ca, Cache::cg,
+                                                  Nvfp4ActivationStage::PaddedZero, 2>;
+using SwigluMma64x32 =
+    Nvfp4A16MmaSchedule<64, 32, 128, 16, 32, 2, 2, Cache::cg, Cache::cg,
+                        Nvfp4MmaFragmentPipeline::PingPong, true, 8, true>;
 using SwigluA16Mma =
     Nvfp4A16MmaSchedule<64, 64, 64, 16, 64, 2, 2, Cache::cg, Cache::cg,
                         Nvfp4MmaFragmentPipeline::PingPong, true, 8, true>;
+
+using SwigluMma64x128 =
+    Nvfp4A16MmaSchedule<64, 128, 64, 16, 64, 2, 2, Cache::cg, Cache::cg,
+                        Nvfp4MmaFragmentPipeline::PingPong, true, 0, true>;
+using SwigluMma128x128 =
+    Nvfp4A16MmaSchedule<128, 128, 64, 32, 64, 2, 2, Cache::cg, Cache::cg,
+                        Nvfp4MmaFragmentPipeline::PingPong, true, 8, false>;
 
 constexpr std::array<int, 1> kUnboundedK{std::numeric_limits<int>::max()};
 constexpr std::array<int, 5> kStagedKSteps{4096, 8192, 16384, 32768, 65536};
@@ -129,7 +141,7 @@ sm12x::OccLadder probe_swiglu_gemv_occ() {
 
 template <class S, int ActiveTokens>
 sm12x::OccLadder probe_swiglu_simt_occ() {
-    return sm12x::probe_occ_ladder(kSwigluMultiTokVariants, kUnboundedK, [](sm12x::Variant v, int) {
+    auto resolve = [](sm12x::Variant v, int k) {
         const void* fn =
             (v.epilogue == common::EpilogueMask::Bias)
                 ? reinterpret_cast<const void*>(
@@ -138,8 +150,14 @@ sm12x::OccLadder probe_swiglu_simt_occ() {
                 : reinterpret_cast<const void*>(
                       nvfp4_a16_simt_rt_kernel<S, ActiveTokens, ContiguousBf16Output,
                                                SwiGluPairEpilogue<SwiGluPlainProduct>, true>);
-        return std::tuple<const void*, int, int>{fn, S::kThreads, 0};
-    });
+        const int bytes = S::kScaleAccess == Nvfp4ScaleAccess::StagedRaw ? S::kBlockRows * (k / 16) : 0;
+        return std::tuple<const void*, int, int>{fn, S::kThreads, bytes};
+    };
+    if constexpr (S::kScaleAccess == Nvfp4ScaleAccess::StagedRaw) {
+        return sm12x::probe_occ_ladder(kSwigluMultiTokVariants, kStagedKSteps, resolve);
+    } else {
+        return sm12x::probe_occ_ladder(kSwigluMultiTokVariants, kUnboundedK, resolve);
+    }
 }
 
 template <class S>
@@ -215,7 +233,8 @@ bool dispatch_nvfp4_swiglu(std::uint32_t id, const Nvfp4LaunchArgs& a, float cla
     };
     auto go_mma = [&]<class S>() {
         if (pkt != nullptr && pkt->kind != SwiGluPacketKind::None) {
-            if (pkt->kind == SwiGluPacketKind::Nvfp4RowMajor) {
+            if constexpr (std::is_same_v<S, SwigluA16Mma>) {
+                if (pkt->kind != SwiGluPacketKind::Nvfp4RowMajor) return false;
                 Nvfp4PacketOutput<Nvfp4ScaleLayout::RowMajor> out{
                     pkt->codes, pkt->scales, pkt->opt_bf16, pkt->half_rows,
                     pkt->tokens, pkt->padded_tokens, pkt->input_scale};
@@ -238,9 +257,16 @@ bool dispatch_nvfp4_swiglu(std::uint32_t id, const Nvfp4LaunchArgs& a, float cla
     switch (id) {
     case kNvfp4A16Gemv_W8_R2_V16_Staged: return go_gemv.template operator()<SwigluGemvStaged>();
     case kNvfp4A16Gemv_W4_R2_V8_Direct: return go_gemv.template operator()<SwigluGemvDirect>();
+    case kNvfp4A16Simt_T2_W8_R2_Shared: return go_simt.template operator()<SwigluSimtT2, 2>();
     case kNvfp4SwigluSimt_T4_W4_R2: return go_simt.template operator()<SwigluSimtDirect, 4>();
+    case kNvfp4A16Sliced_T8_KW8_Vec: return go_sliced.template operator()<SwigluSliced8>();
     case kNvfp4A16Sliced_T16_KW4: return go_sliced.template operator()<SwigluSlicedK>();
+    case kNvfp4A16Sliced_T32_KW4: return go_sliced.template operator()<SwigluSliced32>();
     case kNvfp4A16Mma_64x64_K64: return go_mma.template operator()<SwigluA16Mma>();
+    case kNvfp4A16Mma_64x128_K64_RegW: return go_mma.template operator()<SwigluMma64x128>();
+    case kNvfp4A16Mma_64x24_K128_RegW: return go_mma.template operator()<SwigluMma64x24>();
+    case kNvfp4A16Mma_64x32_K128_RegW: return go_mma.template operator()<SwigluMma64x32>();
+    case kNvfp4A16Mma_128x128_K64_RegW: return go_mma.template operator()<SwigluMma128x128>();
     default: return false;
     }
 }
@@ -249,9 +275,18 @@ sm12x::OccLadder probe_nvfp4_swiglu_occ(std::uint32_t id) {
     switch (id) {
     case kNvfp4A16Gemv_W8_R2_V16_Staged: return probe_swiglu_gemv_occ<SwigluGemvStaged>();
     case kNvfp4A16Gemv_W4_R2_V8_Direct:  return probe_swiglu_gemv_occ<SwigluGemvDirect>();
+    case kNvfp4A16Simt_T2_W8_R2_Shared:  return probe_swiglu_simt_occ<SwigluSimtT2, 2>();
     case kNvfp4SwigluSimt_T4_W4_R2:  return probe_swiglu_simt_occ<SwigluSimtDirect, 4>();
+    case kNvfp4A16Sliced_T8_KW8_Vec:        return probe_swiglu_sliced_occ<SwigluSliced8>();
     case kNvfp4A16Sliced_T16_KW4:        return probe_swiglu_sliced_occ<SwigluSlicedK>();
+    case kNvfp4A16Sliced_T32_KW4:        return probe_swiglu_sliced_occ<SwigluSliced32>();
     case kNvfp4A16Mma_64x64_K64:         return probe_swiglu_mma_occ<SwigluA16Mma>();
+    case kNvfp4A16Mma_64x128_K64_RegW: return probe_swiglu_mma_occ<SwigluMma64x128>();
+    case kNvfp4A16Mma_64x24_K128_RegW: return probe_swiglu_mma_occ<SwigluMma64x24>();
+    case kNvfp4A16Mma_64x32_K128_RegW: return probe_swiglu_mma_occ<SwigluMma64x32>();
+    case kNvfp4A16Mma_128x128_K64_RegW: return probe_swiglu_mma_occ<SwigluMma128x128>();
+    case kNvfp4A4Mma_T64_R128_K256:
+    case kNvfp4A4Mma_T64_R64_K256:
     case kNvfp4A4Mma_T64_R128_K128:
     case kNvfp4A4Tma_T128_R128_K256:
     case kNvfp4A4Tma_T256_R128_K256:     return probe_nvfp4_a4_swiglu_occ(id);

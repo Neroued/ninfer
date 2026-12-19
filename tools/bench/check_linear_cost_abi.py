@@ -1,23 +1,23 @@
 #!/usr/bin/env python3
 """Usage: check_linear_cost_abi.py build-cpu-rel"""
 import ctypes as ct
-import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 
-from calibrate_linear_v2 import Calib, PRIOR, Sample, library, fill
+from calibrate_linear_v2 import ABI_VERSION, Calib, PRIOR, Sample, library, fill, hardware_profile
 
 build = Path(sys.argv[1]).resolve()
 test = build / 'tests/unit_cpu/test_linear_cost_model_v2'
-hw = dict(version=1, arch=1, sm_count=16, sm_clock_ghz=2.65, hbm_bw_gbps=1000,
+hw = dict(version=ABI_VERSION, arch=1, sm_count=16, sm_clock_ghz=2.65, hbm_bw_gbps=1000,
           l2_bw_gbps=4000, l2_bytes=16 << 20, bf16_tflops=100, launch_overhead_us=3,
           bw_sat_fraction=.35)
 env = dict(os.environ, NINFER_PRINT_COST_REFERENCE='1')
 profile = None
 if len(sys.argv) > 2:
-    hw.update(json.loads(Path(sys.argv[2]).read_text()))
+    hw.update(hardware_profile(sys.argv[2]))
+    hw['version'] = ABI_VERSION
     hw['bw_sat_points'] = len(hw['bw_sat_curve'])
     fields = ('sm_count sm_clock_ghz l2_bytes hbm_bw_gbps hbm_write_bw_gbps mixed_bw_gbps '
               'l2_bw_gbps bf16_tflops launch_overhead_us pdl_overlap_frac bw_sat_points')

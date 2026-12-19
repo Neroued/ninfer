@@ -16,11 +16,14 @@
 namespace ninfer::ops::sm12x::nvfp4 {
 namespace {
 
-// Curated A4 SwiGLU schedules (3 of the 8-kernel NVFP4 SwiGLU pool; PacketOutput
+// Curated A4 SwiGLU schedules (PacketOutput
 // instantiated exclusively on these 3 mid/large-T schedules to avoid template bloat):
 //   2047: A4 MMA T64_R128_K128   (RowMajor, K % 128 == 0, mid-T + PacketOutput)
 //   2051: A4 TMA T128_R128_K256  (Tiled128, K % 256 == 0, mid/large-T + PacketOutput)
 //   2052: A4 TMA T256_R128_K256  (Tiled256, K % 256 == 0, large-T + PacketOutput)
+// The narrower row panel uses the same packed row-major scales.
+using SwigluA4Mma128 = Nvfp4A4MmaSchedule<64, 128, 256, 4, 2, 2, 1>;
+using SwigluA4Mma64 = Nvfp4A4MmaSchedule<64, 64, 256, 2, 4, 3, 1>;
 using SwigluA4Mma = Nvfp4A4MmaSchedule<64, 128, 128, 4, 2, 2, 1>;
 using SwigluTma128 = Nvfp4A4TmaMmaSchedule<128, 128, 4, 2, 4, 1, Nvfp4ScaleLayout::Tiled128,
                                            CU_TENSOR_MAP_L2_PROMOTION_L2_128B, true>;
@@ -242,6 +245,20 @@ bool dispatch_nvfp4_a4_swiglu(std::uint32_t id, const Nvfp4LaunchArgs& a, float 
     };
 
     switch (id) {
+    case kNvfp4A4Mma_T64_R128_K256:
+        if (pkind != SwiGluPacketKind::None) return false;
+        with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
+            launch_a4_mma_swiglu<SwigluA4Mma128>(
+                a, bf16_out, SwiGluTokenMajorMmaEpilogue<decltype(prod)>{prod});
+        });
+        return true;
+    case kNvfp4A4Mma_T64_R64_K256:
+        if (pkind != SwiGluPacketKind::None) return false;
+        with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
+            launch_a4_mma_swiglu<SwigluA4Mma64>(
+                a, bf16_out, SwiGluTokenMajorMmaEpilogue<decltype(prod)>{prod});
+        });
+        return true;
     case kNvfp4A4Mma_T64_R128_K128: return go_a4_mma();
     case kNvfp4A4Tma_T128_R128_K256: return go_a4_tma.template operator()<SwigluTma128>();
     case kNvfp4A4Tma_T256_R128_K256: return go_a4_tma.template operator()<SwigluTma256>();
@@ -251,6 +268,8 @@ bool dispatch_nvfp4_a4_swiglu(std::uint32_t id, const Nvfp4LaunchArgs& a, float 
 
 sm12x::OccLadder probe_nvfp4_a4_swiglu_occ(std::uint32_t id) {
     switch (id) {
+    case kNvfp4A4Mma_T64_R128_K256: return probe_swiglu_a4_mma_occ<SwigluA4Mma128>();
+    case kNvfp4A4Mma_T64_R64_K256:   return probe_swiglu_a4_mma_occ<SwigluA4Mma64>();
     case kNvfp4A4Mma_T64_R128_K128:  return probe_swiglu_a4_mma_occ<SwigluA4Mma>();
     case kNvfp4A4Tma_T128_R128_K256: return probe_swiglu_a4_tma_occ<SwigluTma128>();
     case kNvfp4A4Tma_T256_R128_K256: return probe_swiglu_a4_tma_occ<SwigluTma256>();

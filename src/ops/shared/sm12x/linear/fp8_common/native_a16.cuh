@@ -500,9 +500,12 @@ void launch_native_fp8_a16_simt(const Operands& p, Output output, Epilogue epilo
 template <class S, class Operands, class Output, class Epilogue, class Rows = Fp8IdentityRows>
 void launch_native_fp8_a16_mma(const Operands& p, Output output, Epilogue epilogue,
                                int dev, cudaStream_t stream, Rows rows = {}) {
-    if (sm12x::maybe_capture_occ(
-            native_fp8_a16_mma_kernel<S, true, Operands, Output, Epilogue, Rows>,
-            S::kThreads, NativeFp8A16Storage<S, Operands, Epilogue>::kBytes)) {
+    const bool full = p.tokens % S::kBlockTokens == 0 && p.rows % S::kBlockRows == 0;
+    if (sm12x::occ_probe_active()) [[unlikely]] {
+        constexpr int bytes = NativeFp8A16Storage<S, Operands, Epilogue>::kBytes;
+        const auto kernel = full ? native_fp8_a16_mma_kernel<S, true, Operands, Output, Epilogue, Rows>
+                                 : native_fp8_a16_mma_kernel<S, false, Operands, Output, Epilogue, Rows>;
+        (void)sm12x::maybe_capture_occ(kernel, S::kThreads, bytes > 48 * 1024 ? bytes : 0);
         return;
     }
     validate_native_fp8<S>(p);
@@ -518,7 +521,7 @@ void launch_native_fp8_a16_mma(const Operands& p, Output output, Epilogue epilog
         kernel<<<grid, S::kThreads, shared, stream>>>(p, output, epilogue, rows);
         CUDA_CHECK(cudaGetLastError());
     };
-    if (p.tokens % S::kBlockTokens == 0 && p.rows % S::kBlockRows == 0)
+    if (full)
         launch.template operator()<true>();
     else
         launch.template operator()<false>();

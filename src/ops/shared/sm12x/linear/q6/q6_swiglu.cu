@@ -15,15 +15,10 @@
 namespace ninfer::ops::sm12x::q6 {
 namespace {
 
-// Curated 8-kernel Q6 SwiGLU specialist pool covering T=1..inf without regressions:
-// - Decode SIMT: Direct_R2_T4_W4 (9090, T=1..4 with occ=8 & dedicated T=1/T=2 fast loops)
-// - Universal align_m=2 & T=5..16 Sliced-K: Sliced_16x8_W4 (9021, T<=8), Sliced_32x16_W4 (9024, T=9..16)
-// - Transition & compute-bound TMA: TmaPref_32x32_K128 (9067), TmaPref_32x48_K128 (9061),
-//                                   TmaPref_32x64_K64 (9062), TmaPref_64x64_K128 (9068),
-//                                   TmaPref_64x128_K64 (9064)
 using SwiDirectR2T4  = Q6DirectSimtSchedule<2, 4, 4, 8>;
 using SwiSliced16x8  = Q6A16SlicedKMmaSchedule<16, 8, 4, 2, Cache::cg, Cache::ca, 2>;
 using SwiSliced32x16 = Q6A16SlicedKMmaSchedule<32, 16, 4, 2, Cache::cg, Cache::ca, 2>;
+using SwiSliced32x32 = Q6A16SlicedKMmaSchedule<32, 32, 4, 2, Cache::cg, Cache::ca, 2>;
 
 constexpr std::array<int, 1> kUnboundedK{std::numeric_limits<int>::max()};
 
@@ -148,6 +143,7 @@ bool dispatch_q6_swiglu(std::uint32_t id, const Q6LaunchArgs& a, float clamp_lim
     case kQ6Direct_R2_T4_W4: return go_direct.template operator()<SwiDirectR2T4>();
     case kQ6Sliced_16x8_W4: return go_sk.template operator()<SwiSliced16x8>();
     case kQ6Sliced_32x16_W4: return go_sk.template operator()<SwiSliced32x16>();
+    case kQ6Sliced_32x32_W4_S2: return go_sk.template operator()<SwiSliced32x32>();
     case kQ6TmaPref_32x32_K128: return go_tma.template operator()<Q6TmaSched_32x32_K128>();
     case kQ6TmaPref_32x48_K128: return go_tma.template operator()<Q6TmaSched_32x48_K128>();
     case kQ6TmaPref_32x64_K64: return go_tma.template operator()<Q6TmaSched_32x64_K64>();
@@ -162,6 +158,7 @@ sm12x::OccLadder probe_q6_swiglu_occ(std::uint32_t id) {
     case kQ6Direct_R2_T4_W4:    return probe_swiglu_direct_occ<SwiDirectR2T4>();
     case kQ6Sliced_16x8_W4:     return probe_swiglu_sliced_occ<SwiSliced16x8>();
     case kQ6Sliced_32x16_W4:    return probe_swiglu_sliced_occ<SwiSliced32x16>();
+    case kQ6Sliced_32x32_W4_S2:    return probe_swiglu_sliced_occ<SwiSliced32x32>();
     case kQ6TmaPref_32x32_K128: return probe_swiglu_tma_occ<Q6TmaSched_32x32_K128>();
     case kQ6TmaPref_32x48_K128: return probe_swiglu_tma_occ<Q6TmaSched_32x48_K128>();
     case kQ6TmaPref_32x64_K64:  return probe_swiglu_tma_occ<Q6TmaSched_32x64_K64>();

@@ -20,31 +20,42 @@ __device__ __forceinline__ unsigned q4_pair_to_bf16x2(std::uint8_t code) {
 }
 
 // Generalized runtime-K, arbitrary-T single-pass Q4_G64_FP16 128-row grouped MMA + CTA-end Top-K.
-// 8 warps each own 16 complete rows (128 rows/CTA), loading full 128B cache lines (kBlockK=256)
-// with 2-stage cp.async, zero cross-warp K-reduction, and zero [N, T] HBM logits write.
+// Warp-local FP32 accumulators keep each row intact up to the FP64 reduction.
+// Narrow panels can stage a full 128-byte weight line. K64 instead
+// shares an aligned pair of G64 scales across consecutive K steps.
+template <int Capacity>
+struct Q4CandidateStage {
+    static constexpr int kDepth     = Capacity <= 16 ? 256 : Capacity <= 32 ? 128 : 64;
+    static constexpr int kScalePack = kDepth == 256 ? 4 : 2;
+    static constexpr int kStages    = kDepth == 64 ? 3 : 2;
+    alignas(16) std::uint8_t codes[kStages][128][kDepth / 2];
+    alignas(16) std::uint16_t scales[2][128][kScalePack];
+    alignas(16) __nv_bfloat16 x[kStages][kDepth / 64][Capacity][64];
+};
+
+template <int Capacity>
+union Q4CandidateStorage {
+    Q4CandidateStage<Capacity> staging;
+    CandidatesEpilogueStorage<Capacity> epilogue;
+};
+
 template <int Capacity, Cache WeightCache>
-__global__ __launch_bounds__(256, Capacity <= 8 ? 2 : 1) void q4_fused_candidates_kernel(
+__global__ __launch_bounds__(256, Capacity == 16 ? 1 : 2) void q4_fused_candidates_kernel(
     const __nv_bfloat16* __restrict__ hidden, const std::uint8_t* __restrict__ codes,
     const std::uint8_t* __restrict__ scales, std::int64_t* __restrict__ out_or_partials,
     CandidateStageParams cp, std::int32_t k, std::int32_t padded_k, std::int32_t tokens,
-    std::int32_t tok_tiles) {
+    std::int32_t tok_tiles, int tok_group_size) {
     constexpr int kWarps         = 8;
     constexpr int kThreads       = kWarps * 32;
     constexpr int kRowsPerWarp   = 16;
     constexpr int kBlockRows     = kWarps * kRowsPerWarp; // 128
-    constexpr int kBlockK        = 256;                   // 4 Q4 groups = 128B full cache line/row
-    constexpr int kGroupsPerStep = kBlockK / 64;          // 4
-    constexpr int kStages        = 2;
+    constexpr int kBlockK        = Q4CandidateStage<Capacity>::kDepth;
+    constexpr int kScalePack     = Q4CandidateStage<Capacity>::kScalePack;
+    constexpr int kGroupsPerStep = kBlockK / 64;
+    constexpr int kStages        = Q4CandidateStage<Capacity>::kStages;
     constexpr int kTokenMmas     = Capacity / 8;
-
-    union ReusableStorage {
-        struct {
-            alignas(16) std::uint8_t codes[kStages][kBlockRows][kBlockK / 2];
-            alignas(16) std::uint16_t scales[kStages][kBlockRows][kGroupsPerStep];
-            alignas(16) __nv_bfloat16 x[kStages][kGroupsPerStep][Capacity][64];
-        } staging;
-        CandidatesEpilogueStorage<Capacity> epilogue;
-    };
+    constexpr int kChunks        = kBlockK / 32;
+    using ReusableStorage = Q4CandidateStorage<Capacity>;
 
     extern __shared__ __align__(16) unsigned char shared_bytes[];
     auto& reusable = *reinterpret_cast<ReusableStorage*>(shared_bytes);
@@ -54,44 +65,42 @@ __global__ __launch_bounds__(256, Capacity <= 8 ? 2 : 1) void q4_fused_candidate
     const int lane       = tid & 31;
     const int gid        = lane >> 2;
     const int lid        = lane & 3;
-    const int linear_id  = static_cast<int>(blockIdx.x);
-    const int group      = (tok_tiles == 1) ? linear_id : (linear_id / tok_tiles);
-    const int tok_tile   = (tok_tiles == 1) ? 0 : (linear_id - group * tok_tiles);
+    const auto [group, tok_tile] = candidate_tile(cp.groups, tok_tiles, tok_group_size);
     const int cta_row0   = group * kBlockRows;
     const int token_base = tok_tile * Capacity;
     const int col_count  = min(Capacity, tokens - token_base);
     if (col_count <= 0) { return; }
 
-    const int k_tiles          = k / kBlockK;
+    const int k_tiles          = static_cast<unsigned>(k) / kBlockK;
     const std::int64_t code_ld = static_cast<std::int64_t>(padded_k / 2);
     const std::int64_t sc_ld   = static_cast<std::int64_t>(padded_k / 64) * 2LL;
 
     const auto stage_tile = [&](int slot, int k_tile) {
         const std::int64_t code_col0 = static_cast<std::int64_t>(k_tile) * (kBlockK / 2);
 #pragma unroll
-        for (int pass = 0; pass < 4; ++pass) {
+        for (int pass = 0; pass < kChunks / 2; ++pass) {
             const int item   = tid + pass * kThreads;
-            const int row    = item >> 3;
-            const int chunk  = item & 7;
+            const int row    = item / kChunks;
+            const int chunk  = item % kChunks;
             const int g_row      = cta_row0 + row;
             const bool valid     = g_row < cp.rows;
-            const int swiz_chunk = chunk ^ (row & 7);
+            const int swiz_chunk = chunk ^ ((row / (8 / kChunks)) % kChunks);
             common::cp_async_zfill<16, WeightCache>(
                 &reusable.staging.codes[slot][row][swiz_chunk * 16],
                 codes + (valid ? static_cast<std::int64_t>(g_row) * code_ld + code_col0 + chunk * 16
                                : 0),
                 valid ? 16 : 0);
         }
-        if (tid < kBlockRows) {
+        if (tid < kBlockRows && (k_tile * kGroupsPerStep) % kScalePack == 0) {
             const int g_row  = cta_row0 + tid;
             const bool valid = g_row < cp.rows;
-            common::cp_async_zfill<8, Cache::ca>(
-                &reusable.staging.scales[slot][tid][0],
+            common::cp_async_zfill<2 * kScalePack, Cache::ca>(
+                &reusable.staging.scales[(k_tile * kGroupsPerStep / kScalePack) % 2][tid][0],
                 scales +
                     (valid ? static_cast<std::int64_t>(g_row) * sc_ld +
                                  static_cast<std::int64_t>(k_tile) * (kGroupsPerStep * 2)
                            : 0),
-                valid ? 8 : 0);
+                valid ? 2 * kScalePack : 0);
         }
         constexpr int kXItems = kGroupsPerStep * Capacity * 8;
         for (int item = tid; item < kXItems; item += kThreads) {
@@ -104,7 +113,7 @@ __global__ __launch_bounds__(256, Capacity <= 8 ? 2 : 1) void q4_fused_candidate
                                                    static_cast<std::int64_t>(k_tile) * kBlockK +
                                                    g * 64 + k8
                                              : 0;
-            common::cp_async_zfill<16, Cache::ca>(
+            common::cp_async_zfill<16, (Capacity <= 16 ? Cache::ca : Cache::cg)>(
                 &reusable.staging.x[slot][g][tok][q4_cand_swizzle(tok, k8)], hidden + index,
                 valid ? 16 : 0);
         }
@@ -119,13 +128,16 @@ __global__ __launch_bounds__(256, Capacity <= 8 ? 2 : 1) void q4_fused_candidate
 
 #pragma unroll 1
     for (int k_tile = 0; k_tile < k_tiles; ++k_tile) {
-        const int slot = k_tile & 1;
+        const int slot = k_tile % kStages;
         if (k_tile + 1 < k_tiles) {
             common::cp_wait<1>();
         } else {
             common::cp_wait<0>();
         }
         __syncthreads();
+        if constexpr (kStages == 3) {
+            if (k_tile + 2 < k_tiles) stage_tile((k_tile + 2) % kStages, k_tile + 2);
+        }
 
 #pragma unroll
         for (int g = 0; g < kGroupsPerStep; ++g) {
@@ -136,7 +148,7 @@ __global__ __launch_bounds__(256, Capacity <= 8 ? 2 : 1) void q4_fused_candidate
                 const int chunk     = byte0 >> 4;
                 const int in_chunk  = byte0 & 15;
                 const auto load_c   = [&](int r, int add4) -> std::uint8_t {
-                    return reusable.staging.codes[slot][r][((chunk ^ (r & 7)) << 4) + in_chunk + add4];
+                    return reusable.staging.codes[slot][r][((chunk ^ ((r / (8 / kChunks)) % kChunks)) << 4) + in_chunk + add4];
                 };
                 const unsigned a0 = q4_pair_to_bf16x2(load_c(row0 + gid, 0));
                 const unsigned a1 = q4_pair_to_bf16x2(load_c(row0 + gid + 8, 0));
@@ -155,10 +167,11 @@ __global__ __launch_bounds__(256, Capacity <= 8 ? 2 : 1) void q4_fused_candidate
                                      group_acc[ni][3], a0, a1, a2, a3, b0, b1);
                 }
             }
-            const float top =
-                __half2float(__ushort_as_half(reusable.staging.scales[slot][row0 + gid][g]));
-            const float bottom =
-                __half2float(__ushort_as_half(reusable.staging.scales[slot][row0 + gid + 8][g]));
+            const int scale_id = k_tile * kGroupsPerStep + g;
+            const auto& scales_tile = reusable.staging.scales[(scale_id / kScalePack) % 2];
+            const int col = scale_id % kScalePack;
+            const float top = __half2float(__ushort_as_half(scales_tile[row0 + gid][col]));
+            const float bottom = __half2float(__ushort_as_half(scales_tile[row0 + gid + 8][col]));
 #pragma unroll
             for (int ni = 0; ni < kTokenMmas; ++ni) {
                 acc[ni][0] = fmaf(group_acc[ni][0], top, acc[ni][0]);
@@ -168,7 +181,7 @@ __global__ __launch_bounds__(256, Capacity <= 8 ? 2 : 1) void q4_fused_candidate
             }
         }
 
-        if (k_tile + kStages < k_tiles) {
+        if (kStages == 2 && k_tile + kStages < k_tiles) {
             __syncthreads();
             stage_tile(slot, k_tile + kStages);
         }
@@ -193,14 +206,7 @@ __global__ __launch_bounds__(256, Capacity <= 8 ? 2 : 1) void q4_fused_candidate
 
 template <int Capacity>
 constexpr int q4_cand_smem_bytes() noexcept {
-    struct St {
-        alignas(16) std::uint8_t c[2][128][128];
-        alignas(16) std::uint16_t s[2][128][4];
-        alignas(16) __nv_bfloat16 x[2][4][Capacity][64];
-    };
-    const std::size_t a = sizeof(St);
-    const std::size_t b = sizeof(CandidatesEpilogueStorage<Capacity, 128>);
-    return static_cast<int>(a > b ? a : b);
+    return sizeof(Q4CandidateStorage<Capacity>);
 }
 
 template <int Capacity, Cache WeightCache>
@@ -213,10 +219,11 @@ void launch_q4_impl(const __nv_bfloat16* x, const std::uint8_t* codes, const std
     if (sm12x::maybe_capture_occ(kernel, 256, kSmem)) { return; }
     (void)common::prepare_shared<kSmem, kernel>(dev);
     const std::int32_t tok_tiles = common::div_up(tokens, Capacity);
+    const int width = candidate_token_group_size(common::target_chip_profile(dev), Capacity, k, tok_tiles);
     const dim3 grid(static_cast<unsigned>(cp.groups * tok_tiles));
     std::int64_t* stage1_dst = (cp.groups == 1) ? out_keys : partials;
     kernel<<<grid, 256, kSmem, stream>>>(x, codes, scales, stage1_dst, cp, k, padded_k, tokens,
-                                         tok_tiles);
+                                         tok_tiles, width);
     CUDA_CHECK(cudaGetLastError());
     launch_candidates_stage2(cp, partials, out_keys, tokens, stream);
 }
@@ -243,8 +250,10 @@ void launch_fused_q4_candidates(const __nv_bfloat16* x, const std::uint8_t* code
         run.template operator()<8>();
     } else if (tokens <= 16) {
         run.template operator()<16>();
-    } else {
+    } else if (tokens <= 32) {
         run.template operator()<32>();
+    } else {
+        run.template operator()<64>();
     }
 }
 
@@ -486,6 +495,8 @@ void probe_q4_and_stage2_candidates_occ(int dev, std::vector<CandidatesOccInfo>&
                                      "cand_q4_grouped_128x16");
     probe_q4.template operator()<32>(CandidatesKernelId::kQ4Grouped128_T32,
                                      "cand_q4_grouped_128x32");
+    probe_q4.template operator()<64>(CandidatesKernelId::kQ4Grouped128_T64,
+                                     "cand_q4_grouped_128x64");
 
     out.push_back(probe_candidates_kernel_attrs(
         CandidatesKernelId::kStage2Top1, "cand_stage2_top1", candidates_stage2_top1_kernel, 256,

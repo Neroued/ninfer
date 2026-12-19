@@ -64,14 +64,14 @@ sm12x::OccLadder probe_direct_occ() {
                                               IdentityEpilogue, false>);
             }
         };
-        const void* fn = v.full ? pick.template operator()<true>()
+        const void* fn = v.full && !v.partial_k ? pick.template operator()<true>()
                                 : pick.template operator()<false>();
         return {fn, S::kThreads, 0};
     };
     if constexpr (S::kBlockTokens == 1) {
-        return sm12x::probe_occ_ladder(kSingleTokVariants, kUnboundedK, resolve);
+        return sm12x::probe_direct_ladder<S>(kSingleTokVariants, kUnboundedK, resolve);
     } else {
-        return sm12x::probe_occ_ladder(kMultiTokVariants, kUnboundedK, resolve);
+        return sm12x::probe_direct_ladder<S>(kMultiTokVariants, kUnboundedK, resolve);
     }
 }
 

@@ -13,18 +13,21 @@ namespace ninfer::ops::sm12x::fp8_row {
 
 namespace {
 
-// Curated 8-kernel FP8_ROW SwiGLU pool:
-//  - A16: 4004 (GEMV T=1), 4012 (SIMT T=2..4), 4024 (Sliced-K T=5..32), 4031 (A16 MMA fallback)
-//  - A8 TMA (all with runtime sm_count Paired TailWave Split-K):
-//    4050 (T64xR64, occ=2), 4053 (T64xR128 + Packet), 4056 (T128xR128 + Packet),
-//    4059 (T256xR128 + Packet)
+using SwigluMma64x64K64 = Fp8A16MmaSchedule<64, 64, 64, 32, 16, 2, 2>;
+using SwigluMma64x32K128 = Fp8A16MmaSchedule<64, 32, 128, 16, 16, 2, 2>;
+using SwigluSlicedT16KW8 = Fp8A16SlicedKMmaSchedule<8, 16, 2, Cache::ca, Cache::cg, Fp8ActivationStage::PaddedZero, 2>;
 using SwigluGemvW2R2V8   = Fp8A16GemvSchedule<2, 2, 8, 4, Fp8CodeCache::Default, 2, 4>;
 using SwigluSimtT4W4     = Fp8A16SimtSchedule<4, 2, 16, 4, 1, Fp8SimtActivationAccess::TokenPacked,
                                               Fp8CodeCache::Default, 1,
                                               Fp8SimtBlockOrder::RowsContiguous, 1>;
 using SwigluSlicedT16KW2 = Fp8A16SlicedKMmaSchedule<2, 16, 2, Cache::ca, Cache::cg,
                                                     Fp8ActivationStage::PaddedZero, 2>;
+using SwigluSlicedT32KW4 = Fp8A16SlicedKMmaSchedule<4, 32, 2, Cache::ca, Cache::cg,
+                                                    Fp8ActivationStage::PaddedZero, 2>;
+using SwigluMma64x64K128 = Fp8A16MmaSchedule<64, 64, 128, 32, 16, 2, 2>;
 using SwigluMma32x32K64  = Fp8A16MmaSchedule<32, 32, 64, 16, 16, 2, 2>;
+
+using SwigluMma64x128K64 = Fp8A16MmaSchedule<64, 128, 64, 64, 16, 2, 2>;
 
 using Tma64x64S3Base   = Fp8A8TmaMmaSchedule<64, 64, 128, 2, 2, 3, 2>;
 using Tma64x128S3Base  = Fp8A8TmaMmaSchedule<64, 128, 128, 2, 4, 3, 1>;
@@ -61,6 +64,50 @@ constexpr std::array<sm12x::Variant, 8> kSwigluTmaVariants{{
     {false, common::SplitKMode::TailWave, common::EpilogueMask::Pure, false, false},
     {false, common::SplitKMode::TailWave, common::EpilogueMask::Bias, false, false},
 }};
+
+template <class S>
+sm12x::OccLadder probe_swiglu_sliced_occ() {
+    return sm12x::probe_occ_ladder(kSwigluA16Variants, kUnboundedK, [](sm12x::Variant v, int) {
+        using Rows     = SwiGluBranchRows<S::kBlockRows / 2>;
+        constexpr int kDyn =
+            (S::kSharedBytes > 48 * 1024) ? S::kSharedBytes : 0;
+        const void* fn =
+            v.epilogue == common::EpilogueMask::Bias
+                ? reinterpret_cast<const void*>(
+                      fp8_a16_sliced_k_mma_kernel<S, ContiguousBf16Output,
+                                                  SwiGluPairEpilogue<SwiGluGeneralProduct>,
+                                                  Rows>)
+                : reinterpret_cast<const void*>(
+                      fp8_a16_sliced_k_mma_kernel<S, ContiguousBf16Output,
+                                                  SwiGluPairEpilogue<SwiGluPlainProduct>, Rows>);
+        return std::tuple<const void*, int, int>{fn, S::kThreads, kDyn};
+    });
+}
+
+template <class S>
+sm12x::OccLadder probe_swiglu_a16_mma_occ() {
+    return sm12x::probe_occ_ladder(kSwigluA16Variants, kUnboundedK, [](sm12x::Variant v, int) {
+        using Rows = SwiGluRowMajorMmaRows<S>;
+        auto resolve = [&]<bool Full>() -> std::tuple<const void*, int, int> {
+            if (v.epilogue == common::EpilogueMask::Bias) {
+                using Ep = SwiGluRowMajorMmaEpilogue<SwiGluGeneralProduct>;
+                return {reinterpret_cast<const void*>(
+                            fp8_a16_mma_kernel<S, Full, ContiguousBf16Output,
+                                               Ep, Rows, false>),
+                        S::kThreads,
+                        linear_mma_shared_bytes<S, Ep>};
+            }
+            using Ep = SwiGluRowMajorMmaEpilogue<SwiGluPlainProduct>;
+            return {reinterpret_cast<const void*>(
+                        fp8_a16_mma_kernel<S, Full, ContiguousBf16Output, Ep,
+                                           Rows, false>),
+                    S::kThreads,
+                    linear_mma_shared_bytes<S, Ep>};
+        };
+        return v.full ? resolve.template operator()<true>()
+                      : resolve.template operator()<false>();
+    });
+}
 
 template <class S>
 sm12x::OccLadder probe_swiglu_tma_occ() {
@@ -186,21 +233,21 @@ bool dispatch_fp8_row_swiglu(std::uint32_t id, const Fp8RowLaunchArgs& a, float 
         });
         return true;
     };
-    auto go_sliced = [&]() {
+    auto go_sliced = [&]<class S>() {
         if (want_pkt) { return false; }
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
-            launch_fp8_a16_sliced_k_mma<SwigluSlicedT16KW2>(
+            launch_fp8_a16_sliced_k_mma<S>(
                 ops16, bf16_out, SwiGluPairEpilogue<decltype(prod)>{prod}, a.device_id, a.stream,
-                SwiGluBranchRows<SwigluSlicedT16KW2::kBlockRows / 2>{});
+                SwiGluBranchRows<S::kBlockRows / 2>{});
         });
         return true;
     };
-    auto go_a16_mma = [&]() {
+    auto go_a16_mma = [&]<class S>() {
         if (want_pkt) { return false; }
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
-            launch_fp8_a16_mma<SwigluMma32x32K64>(
+            launch_fp8_a16_mma<S>(
                 ops16, bf16_out, SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod}, a.device_id,
-                a.stream, SwiGluRowMajorMmaRows<SwigluMma32x32K64>{});
+                a.stream, SwiGluRowMajorMmaRows<S>{});
         });
         return true;
     };
@@ -208,8 +255,14 @@ bool dispatch_fp8_row_swiglu(std::uint32_t id, const Fp8RowLaunchArgs& a, float 
     switch (id) {
     case kFp8RowA16Gemv_W2_R2_V8: return go_gemv();
     case kFp8RowA16Simt_T4_W4: return go_simt();
-    case kFp8RowA16Sliced_T16_KW2: return go_sliced();
-    case kFp8RowA16Mma_32x32_K64: return go_a16_mma();
+    case kFp8RowA16Sliced_T16_KW8: return go_sliced.template operator()<SwigluSlicedT16KW8>();
+    case kFp8RowA16Sliced_T16_KW2: return go_sliced.template operator()<SwigluSlicedT16KW2>();
+    case kFp8RowA16Sliced_T32_KW4: return go_sliced.template operator()<SwigluSlicedT32KW4>();
+    case kFp8RowA16Mma_32x32_K64: return go_a16_mma.template operator()<SwigluMma32x32K64>();
+    case kFp8RowA16Mma_64x128_K64: return go_a16_mma.template operator()<SwigluMma64x128K64>();
+    case kFp8RowA16Mma_64x32_K128: return go_a16_mma.template operator()<SwigluMma64x32K128>();
+    case kFp8RowA16Mma_64x64_K64: return go_a16_mma.template operator()<SwigluMma64x64K64>();
+    case kFp8RowA16Mma_64x64_K128: return go_a16_mma.template operator()<SwigluMma64x64K128>();
     case kFp8RowA8Tma_T64_R64_K128: return run_swiglu_a8_tma<SwigluTma64x64S3, false>(a, half_rows, clamp_limit, pkt);
     case kFp8RowA8Tma_T64_R128_K128_S3: return run_swiglu_a8_tma<SwigluTma64x128S3, true>(a, half_rows, clamp_limit, pkt);
     case kFp8RowA8Tma_T128_R128_K128: return run_swiglu_a8_tma<SwigluTma128x128S3, true>(a, half_rows, clamp_limit, pkt);
@@ -246,44 +299,14 @@ sm12x::OccLadder probe_fp8_row_swiglu_occ(std::uint32_t id) {
                                               SwiGluPairEpilogue<SwiGluPlainProduct>, Rows>);
             return std::tuple<const void*, int, int>{fn, SwigluSimtT4W4::kThreads, 0};
         });
-    case kFp8RowA16Sliced_T16_KW2:
-        return sm12x::probe_occ_ladder(kSwigluA16Variants, kUnboundedK, [](sm12x::Variant v, int) {
-            using Rows     = SwiGluBranchRows<SwigluSlicedT16KW2::kBlockRows / 2>;
-            constexpr int kDyn =
-                (SwigluSlicedT16KW2::kSharedBytes > 48 * 1024) ? SwigluSlicedT16KW2::kSharedBytes : 0;
-            const void* fn =
-                v.epilogue == common::EpilogueMask::Bias
-                    ? reinterpret_cast<const void*>(
-                          fp8_a16_sliced_k_mma_kernel<SwigluSlicedT16KW2, ContiguousBf16Output,
-                                                      SwiGluPairEpilogue<SwiGluGeneralProduct>,
-                                                      Rows>)
-                    : reinterpret_cast<const void*>(
-                          fp8_a16_sliced_k_mma_kernel<SwigluSlicedT16KW2, ContiguousBf16Output,
-                                                      SwiGluPairEpilogue<SwiGluPlainProduct>, Rows>);
-            return std::tuple<const void*, int, int>{fn, SwigluSlicedT16KW2::kThreads, kDyn};
-        });
-    case kFp8RowA16Mma_32x32_K64:
-        return sm12x::probe_occ_ladder(kSwigluA16Variants, kUnboundedK, [](sm12x::Variant v, int) {
-            using Rows = SwiGluRowMajorMmaRows<SwigluMma32x32K64>;
-            auto resolve = [&]<bool Full>() -> std::tuple<const void*, int, int> {
-                if (v.epilogue == common::EpilogueMask::Bias) {
-                    using Ep = SwiGluRowMajorMmaEpilogue<SwiGluGeneralProduct>;
-                    return {reinterpret_cast<const void*>(
-                                fp8_a16_mma_kernel<SwigluMma32x32K64, Full, ContiguousBf16Output,
-                                                   Ep, Rows, false>),
-                            SwigluMma32x32K64::kThreads,
-                            linear_mma_shared_bytes<SwigluMma32x32K64, Ep>};
-                }
-                using Ep = SwiGluRowMajorMmaEpilogue<SwiGluPlainProduct>;
-                return {reinterpret_cast<const void*>(
-                            fp8_a16_mma_kernel<SwigluMma32x32K64, Full, ContiguousBf16Output, Ep,
-                                               Rows, false>),
-                        SwigluMma32x32K64::kThreads,
-                        linear_mma_shared_bytes<SwigluMma32x32K64, Ep>};
-            };
-            return v.full ? resolve.template operator()<true>()
-                          : resolve.template operator()<false>();
-        });
+    case kFp8RowA16Sliced_T16_KW8: return probe_swiglu_sliced_occ<SwigluSlicedT16KW8>();
+    case kFp8RowA16Sliced_T16_KW2: return probe_swiglu_sliced_occ<SwigluSlicedT16KW2>();
+    case kFp8RowA16Sliced_T32_KW4: return probe_swiglu_sliced_occ<SwigluSlicedT32KW4>();
+    case kFp8RowA16Mma_32x32_K64: return probe_swiglu_a16_mma_occ<SwigluMma32x32K64>();
+    case kFp8RowA16Mma_64x128_K64: return probe_swiglu_a16_mma_occ<SwigluMma64x128K64>();
+    case kFp8RowA16Mma_64x32_K128: return probe_swiglu_a16_mma_occ<SwigluMma64x32K128>();
+    case kFp8RowA16Mma_64x64_K64: return probe_swiglu_a16_mma_occ<SwigluMma64x64K64>();
+    case kFp8RowA16Mma_64x64_K128: return probe_swiglu_a16_mma_occ<SwigluMma64x64K128>();
     case kFp8RowA8Tma_T64_R64_K128:
         return probe_swiglu_tma_occ<SwigluTma64x64S3>();
     case kFp8RowA8Tma_T64_R128_K128_S3:

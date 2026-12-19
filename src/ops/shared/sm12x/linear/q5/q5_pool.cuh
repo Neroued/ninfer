@@ -21,7 +21,6 @@ enum Q5KernelId : std::uint32_t {
     kQ5Direct_R1_T2_W2   = 8004,
     kQ5Direct_R1_T3_W4   = 8005,
     kQ5Direct_R1_T3_W2   = 8006,
-    kQ5Direct_R1_T4_W2   = 8007, // Retained enum sentinel for sm12x_route R1 range check
     kQ5Direct_R2_T4_W2   = 8008,
     kQ5Direct_R2_T4_W4   = 8009,
     kQ5Direct_R2_T1_W4   = 8010,

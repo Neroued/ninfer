@@ -343,6 +343,40 @@ TEST_CASE("BF16 linear_split, linear_swiglu, linear_candidates, and ActivationPa
     }
 }
 
+// Independently round the allowed activation representation before the
+// FP64 dot product. A row scale stays in FP32 until after accumulation.
+static std::vector<double> a8_candidate_logits(const HostWeightView& w,
+                                             std::vector<std::uint16_t> x, int tokens,
+                                             const std::uint16_t* bias) {
+    const bool rowwise = w.qtype == QType::FP8_E4M3FN_ROW_BF16;
+    const int group = rowwise ? w.k : 32;
+    std::vector<float> scales(tokens, 1.0F);
+    for (std::size_t i = 0; i < x.size(); i += group) {
+        float maximum = 0;
+        for (int j = 0; j < group; ++j)
+            maximum = std::max(maximum, std::abs(bf16_bits_to_float(x[i + j])));
+        if (maximum == 0) continue;
+        const float scale = rowwise ? maximum / 448.0F
+                                    : std::exp2(std::ceil(std::log2(maximum / 448.0F)));
+        if (rowwise) scales[i / group] = scale;
+        for (int j = 0; j < group; ++j) {
+            const auto code = test_util::detail::float_to_fp8_e4m3fn_rn(
+                bf16_bits_to_float(x[i + j]) * (1.0F / scale));
+            const float value = fp8_e4m3fn_to_float(code);
+            x[i + j] = float_to_bf16_bits_rn(rowwise ? value : value * scale);
+        }
+    }
+    std::vector<double> scores;
+    reference_linear_f64(w, x.data(), tokens, nullptr, nullptr, {}, scores);
+    for (int t = 0; t < tokens; ++t) {
+        for (int row = 0; row < w.n; ++row) {
+            auto& score = scores[std::size_t(t) * w.n + row];
+            score = score * scales[t] + (bias ? bf16_bits_to_float(bias[row]) : 0.0F);
+        }
+    }
+    return scores;
+}
+
 TEST_CASE("Fused single-pass linear_candidates: Q4/FP8_ROW/BF16/MXFP8, Top1/Top1WithLse/TopK, arbitrary T, partial rows, bias, Graph") {
     auto& dev = gpu();
     auto exec = dev.compute_view();
@@ -411,19 +445,47 @@ TEST_CASE("Fused single-pass linear_candidates: Q4/FP8_ROW/BF16/MXFP8, Top1/Top1
         // materialized BF16 logits. Resolve the latter's ties by global ID.
         std::vector<double> scores;
         reference_linear_f64(wb.host_view, h_x.data(), c.t, hb, nullptr, {}, scores);
-        auto check_winner = [&](int tok, std::uint64_t got, std::uint64_t ref, bool mapped) {
-            if (unpack_candidate_id(got) == unpack_candidate_id(ref)) {
-                CHECK(std::abs(unpack_candidate_score(got) - unpack_candidate_score(ref)) <=
-                      0.01F * std::max(1.0F, std::abs(unpack_candidate_score(ref))));
-                return;
+        std::vector<double> a8_scores;
+        if (c.qtype == QType::MXFP8 || c.qtype == QType::FP8_E4M3FN_ROW_BF16) {
+            a8_scores = a8_candidate_logits(wb.host_view, h_x, c.t, hb);
+        }
+        auto check_winners = [&](const auto& actual, const auto& expected, int stride,
+                                 const CandidateSpec& spec) {
+            const bool mapped = spec.row_to_global_ids != nullptr;
+            const int limit = mapped ? c.n : spec.token_domain - spec.token_begin;
+            auto matches = [](std::uint64_t got, std::uint64_t ref) {
+                const float score = unpack_candidate_score(ref);
+                return unpack_candidate_id(got) == unpack_candidate_id(ref) &&
+                       std::abs(unpack_candidate_score(got) - score) <=
+                           0.01F * std::max(1.0F, std::abs(score));
+            };
+            auto materialized = [&](const std::vector<double>& logits) {
+                if (logits.empty()) return false;
+                // Resolve ties after rounding. Only the score comparison
+                // allows differences from parallel reduction order.
+                for (int tok = 0; tok < c.t; ++tok) {
+                    std::uint64_t best = 0;
+                    for (int row = 0; row < limit; ++row) {
+                        const float value = bf16_bits_to_float(float_to_bf16_bits_rn(
+                            static_cast<float>(logits[std::size_t(tok) * c.n + row])));
+                        best = std::max(best, pack_candidate_order_key(
+                            value, mapped ? h_map[row] : row + spec.token_begin));
+                    }
+                    const auto got = static_cast<std::uint64_t>(actual[tok * stride]);
+                    const float value = unpack_candidate_score(got);
+                    if (bf16_bits_to_float(float_to_bf16_bits_rn(value)) != value ||
+                        !matches(got, best)) return false;
+                }
+                return true;
+            };
+            bool fused = true;
+            for (int tok = 0; tok < c.t; ++tok) {
+                fused &= matches(actual[tok * stride], expected[tok * stride]);
             }
-            std::uint64_t best = 0;
-            for (int row = 0; row < (mapped ? c.n : c.n - 5); ++row) {
-                const float value = bf16_bits_to_float(float_to_bf16_bits_rn(
-                    static_cast<float>(scores[std::size_t(tok) * c.n + row])));
-                best = std::max(best, pack_candidate_order_key(value, mapped ? h_map[row] : row + 100));
-            }
-            CHECK(got == best);
+            // A single numerical path must explain the entire batch.
+            CAPTURE(stride);
+            const bool valid = fused || materialized(scores) || materialized(a8_scores);
+            CHECK(valid);
         };
 
         // 1. Top1
@@ -449,9 +511,7 @@ TEST_CASE("Fused single-pass linear_candidates: Q4/FP8_ROW/BF16/MXFP8, Top1/Top1
             CUDA_CHECK(cudaMemcpy(h_got.data(), d_out.span().data, h_got.size() * 8,
                                   cudaMemcpyDeviceToHost));
             reference_linear_candidates_f64(wb.host_view, h_x.data(), c.t, hb, spec, nullptr, h_ref);
-            for (int tok = 0; tok < c.t; ++tok) {
-                check_winner(tok, h_got[tok], h_ref[tok], false);
-            }
+            check_winners(h_got, h_ref, 1, spec);
         }
 
         // 2. Top1WithLse
@@ -477,9 +537,8 @@ TEST_CASE("Fused single-pass linear_candidates: Q4/FP8_ROW/BF16/MXFP8, Top1/Top1
             CUDA_CHECK(cudaMemcpy(h_got.data(), d_out.span().data, h_got.size() * 8,
                                   cudaMemcpyDeviceToHost));
             reference_linear_candidates_f64(wb.host_view, h_x.data(), c.t, hb, spec, nullptr, h_ref);
+            check_winners(h_got, h_ref, 2, spec);
             for (int tok = 0; tok < c.t; ++tok) {
-                CHECK(unpack_candidate_id(static_cast<std::uint64_t>(h_got[tok * 2])) ==
-                      unpack_candidate_id(static_cast<std::uint64_t>(h_ref[tok * 2])));
                 const double g_lse = std::bit_cast<double>(h_got[tok * 2 + 1]);
                 const double r_lse = std::bit_cast<double>(h_ref[tok * 2 + 1]);
                 CHECK(std::abs(g_lse - r_lse) < 0.08);
@@ -523,8 +582,8 @@ TEST_CASE("Fused single-pass linear_candidates: Q4/FP8_ROW/BF16/MXFP8, Top1/Top1
                                   cudaMemcpyDeviceToHost));
             reference_linear_candidates_f64(wb.host_view, h_x.data(), c.t, hb, spec, h_map.data(),
                                             h_ref);
+            check_winners(h_got, h_ref, topk, spec);
             for (int tok = 0; tok < c.t; ++tok) {
-                check_winner(tok, h_got[tok * topk], h_ref[tok * topk], true);
                 for (int r = 1; r < topk; ++r) {
                     CHECK(static_cast<std::uint64_t>(h_got[tok * topk + r - 1]) >
                           static_cast<std::uint64_t>(h_got[tok * topk + r]));
@@ -1884,6 +1943,78 @@ TEST_CASE("NVFP4 requantizes packets when the activation scales differ") {
     CHECK(d_ws.verify_guards());
 }
 
+TEST_CASE("Top1WithLse covers the last partial token band against FP64") {
+    auto& dev = gpu();
+    const auto exec = dev.compute_view();
+    constexpr int n = 384, k = 4096, max_t = 6145, patterns = 7;
+    constexpr auto policy = ActivationPolicy::A16Only;
+    const CandidateSpec spec{.kind = CandidateKind::Top1WithLse};
+    // A signed power-of-two impulse makes the dot product exact in FP32.
+    // A non-tile-sized cycle makes any repetition or shift at a band boundary visible.
+    std::vector<std::uint16_t> hx(std::size_t(k) * max_t);
+    for (int i = 0; i < max_t; ++i) {
+        const int pattern = i % patterns;
+        hx[std::size_t(i) * k + 503 * pattern] =
+            float_to_bf16_bits_rn(pattern % 2 ? -2.0F : 1.0F);
+    }
+    DeviceBuffer dx(dev.device_id(), hx.size() * sizeof(hx[0]));
+    dx.copy_from_host(hx.data(), dx.size());
+    for (auto q : {QType::BF16, QType::FP8_E4M3FN_ROW_BF16, QType::MXFP8, QType::Q4_G64_FP16}) {
+        CAPTURE(q);
+        auto wb = make_test_weight(dev, q, n, k, 0x2E57ULL, 0.125F);
+        prepare_test_weight(wb, exec);
+        std::vector<std::int64_t> ref;
+        reference_linear_candidates_f64(wb.host_view, hx.data(), patterns, nullptr, spec, nullptr, ref);
+        // An exact impulse lets us independently check both FP32 scores and
+        // the BF16 logits materialized by a two-pass route, including ID ties.
+        std::vector<double> scores;
+        reference_linear_f64(wb.host_view, hx.data(), patterns, nullptr, nullptr, {}, scores);
+        std::array<double, patterns> rounded_lse{};
+        std::array<std::uint64_t, patterns> rounded_best{};
+        for (int pattern = 0; pattern < patterns; ++pattern) {
+            double sum = 0.;
+            for (int row = 0; row < n; ++row) {
+                const float value = bf16_bits_to_float(float_to_bf16_bits_rn(
+                    static_cast<float>(scores[pattern * n + row])));
+                sum += std::exp(double(value));
+                rounded_best[pattern] = std::max(rounded_best[pattern],
+                                                  pack_candidate_order_key(value, row));
+            }
+            rounded_lse[pattern] = std::log(sum);
+        }
+        for (int t : {8, 15, 32, 33, max_t}) {
+            CAPTURE(t);
+            const Tensor x(dx.span(), DType::BF16, {k, t});
+            const auto size = linear_candidates_workspace_capacity_bytes(
+                q, wb.weight.layout, n, k, spec, policy, t, t, false);
+            CanaryDeviceBuffer scratch(dev.device_id(), size);
+            WorkspaceArena ws(scratch.span());
+            std::vector<std::int64_t> got(2 * t);
+            CanaryDeviceBuffer dy(dev.device_id(), got.size() * sizeof(got[0]));
+            Tensor out(dy.span(), DType::I64, {2, t});
+            linear_candidates(x, wb.weight, out, spec, policy, ws, exec);
+            dev.synchronize();
+            CHECK(scratch.verify_guards());
+            CHECK(dy.verify_guards());
+            CUDA_CHECK(cudaMemcpy(got.data(), out.data, got.size() * sizeof(got[0]),
+                                  cudaMemcpyDeviceToHost));
+            bool fused = true, materialized = true;
+            for (int i = 0; i < t; ++i) {
+                const int p = i % patterns;
+                const auto id = unpack_candidate_id(got[2 * i]);
+                const double actual = std::bit_cast<double>(got[2 * i + 1]);
+                const double expected = std::bit_cast<double>(ref[2 * p + 1]);
+                fused &= id == unpack_candidate_id(ref[2 * p]) &&
+                         std::abs(actual - expected) < 1e-12;
+                materialized &= id == unpack_candidate_id(rounded_best[p]) &&
+                                std::abs(actual - rounded_lse[p]) < 1e-12 &&
+                                std::abs(actual - expected) < 0.05;
+            }
+            REQUIRE((fused || materialized));
+        }
+    }
+}
+
 TEST_CASE("Candidate keys and log-sum-exp agree on NaNs, signed zero and infinities") {
     auto& dev = gpu();
     const auto exec = dev.compute_view();
@@ -1976,14 +2107,35 @@ TEST_CASE("ActivationPacket requires_bf16=false executes cleanly with empty bf16
         .k             = k,
         .n             = n,
     }};
-    if (use_mxfp8) {
-        // Decode T=1 routes to A16 GEMV -> must keep BF16 available
-        const auto plan_decode = plan_activation_packet(
-            cons, 1, 1, ActivationPacketPlanOptions{.allow_alias_bf16 = false, .require_bf16 = false});
-        CHECK(plan_decode.requires_bf16);
-    }
+    // The selected decode route may consume either a packed activation or
+    // the BF16 view. Exercise the consumer using exactly the planned storage.
+    const auto decode = plan_activation_packet(
+        cons, 1, 1, ActivationPacketPlanOptions{.allow_alias_bf16 = false, .require_bf16 = false});
+    DeviceBuffer storage(dev.device_id(), decode.packet_bytes);
+    ActivationPacket packet{};
+    packet.opaque_storage = storage.span();
+    const auto capacity = std::max(
+        decode.prepare_scratch_bytes,
+        linear_workspace_capacity_bytes(pkt_qt, pkt_lay, n, k, ActivationPolicy::AllowA8, 1, 1));
+    CanaryDeviceBuffer scratch(dev.device_id(), capacity);
+    WorkspaceArena decode_ws(scratch.span());
+    const Tensor x_one(d_x.span().subspan(0, k * 2), DType::BF16, {k, 1});
+    prepare_activation_packet(x_one, decode, packet, decode_ws, exec);
+    CHECK((packet.bf16_view.data != nullptr) == decode.requires_bf16);
+    CanaryDeviceBuffer y(dev.device_id(), n * 2);
+    Tensor y_one(y.span(), DType::BF16, {n, 1});
+    decode_ws.reset();
+    linear(packet, wb.weight, y_one, ActivationPolicy::AllowA8, decode_ws, exec);
+    dev.synchronize();
+    CHECK(y.verify_guards());
+    CHECK(scratch.verify_guards());
+    std::vector<std::uint16_t> actual(n);
+    CUDA_CHECK(cudaMemcpy(actual.data(), y_one.data, n * 2, cudaMemcpyDeviceToHost));
+    std::vector<double> expected;
+    reference_linear_f64(wb.host_view, h_x.data(), 1, nullptr, nullptr, {}, expected);
+    CHECK(compare_bf16_vs_f64(actual, expected).rel_l2 < 0.035);
 
-    // Compute-bound T=256 routes strictly to A8 -> can omit BF16 writeback completely
+    // Exercise a packed-only plan at prefill.
     const auto plan_no_bf16 = plan_activation_packet(
         cons, t, t, ActivationPacketPlanOptions{.allow_alias_bf16 = false, .require_bf16 = false});
     CHECK_FALSE(plan_no_bf16.requires_bf16);

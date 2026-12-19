@@ -1,3 +1,4 @@
+#include "shared/sm12x/linear/fp8_common/native_raster.h"
 #include "shared/sm12x/linear/epilogue/swiglu_epilogue.cuh"
 #include "shared/sm12x/linear/fp8_block/fp8_block_a16_tma.cuh"
 #include "shared/sm12x/linear/fp8_block/fp8_block_a8_tma.cuh"
@@ -37,14 +38,6 @@ struct PairWarps : S {
     static constexpr bool kPairAcrossWarps = true;
 };
 
-// Streamlined 8-kernel FP8_BLOCK SwiGLU specialist pool:
-//   A16 SIMT:     6001 (T1_W8)
-//   A16 Sliced-K: 6013 (16x8_KW4), 6016 (32x16_KW4)
-//   A16 RegW MMA: 6027 (64x32_K128), 6028 (64x64_K128)
-//   A16 TMA:      6045 (128x128_K128_RG8, BF16 + SwiGLU->Packet)
-//   A8  TMA:      6052 (64x64_K128_S3), 6055 (128x128_K128_S2) (BF16 + SwiGLU->Packet)
-// Legacy non-specialist linear IDs routed by sm12x_route are bridged onto the matching
-// specialist without instantiating redundant SwiGLU templates.
 bool dispatch_fp8_block_swiglu(std::uint32_t id, const Fp8BlockLaunchArgs& a, float clamp_limit,
                                const SwiGluPacketDesc* pkt) {
     const SwiGluPacketKind pkind = pkt ? pkt->kind : SwiGluPacketKind::None;
@@ -79,6 +72,8 @@ bool dispatch_fp8_block_swiglu(std::uint32_t id, const Fp8BlockLaunchArgs& a, fl
         return true;
     };
     auto go_mma = [&]<class S>() -> bool {
+        static_assert(S::kRasterGroupRows == row_group(
+            QType::FP8_E4M3FN_BLOCK128X128_FP32, S::kBlockRows, S::kBlockTokens, true));
         if (pkind != SwiGluPacketKind::None) { return false; }
         if constexpr (S::kBlockTokens == 32) {
             if (a.k == 4096 && !a.bias && clamp_limit > 0.0F && !a.scale_is_bf16) {
@@ -104,7 +99,7 @@ bool dispatch_fp8_block_swiglu(std::uint32_t id, const Fp8BlockLaunchArgs& a, fl
         });
         return true;
     };
-    auto go_a16_tma = [&]<class S>() -> bool {
+    auto go_a16_tma = [&]<class S, bool Packet = false>() -> bool {
         if (pkind == SwiGluPacketKind::None) {
             with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
                 launch_fp8_block_a16_tma<S, true>(
@@ -113,30 +108,32 @@ bool dispatch_fp8_block_swiglu(std::uint32_t id, const Fp8BlockLaunchArgs& a, fl
             });
             return true;
         }
-        if (pkind == SwiGluPacketKind::Mxfp8) {
-            const Mxfp8PacketOutput out{pkt->codes, pkt->scales, pkt->opt_bf16, pkt->half_rows,
-                                        pkt->tokens};
-            with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
-                launch_fp8_block_a16_tma<S, true>(
-                    ops16, out, SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod}, a.sched,
-                    a.device_id, a.stream);
-            });
-            return true;
-        }
-        if (pkind == SwiGluPacketKind::Nvfp4RowMajor) {
-            const Nvfp4PacketOutput<nvfp4::Nvfp4ScaleLayout::RowMajor> out{
-                pkt->codes, pkt->scales, pkt->opt_bf16, pkt->half_rows,
-                pkt->tokens, pkt->padded_tokens, pkt->input_scale};
-            with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
-                launch_fp8_block_a16_tma<S, true>(
-                    ops16, out, SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod}, a.sched,
-                    a.device_id, a.stream);
-            });
-            return true;
+        if constexpr (Packet) {
+            if (pkind == SwiGluPacketKind::Mxfp8) {
+                const Mxfp8PacketOutput out{pkt->codes, pkt->scales, pkt->opt_bf16, pkt->half_rows,
+                                            pkt->tokens};
+                with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
+                    launch_fp8_block_a16_tma<S, true>(
+                        ops16, out, SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod}, a.sched,
+                        a.device_id, a.stream);
+                });
+                return true;
+            }
+            if (pkind == SwiGluPacketKind::Nvfp4RowMajor) {
+                const Nvfp4PacketOutput<nvfp4::Nvfp4ScaleLayout::RowMajor> out{
+                    pkt->codes, pkt->scales, pkt->opt_bf16, pkt->half_rows,
+                    pkt->tokens, pkt->padded_tokens, pkt->input_scale};
+                with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
+                    launch_fp8_block_a16_tma<S, true>(
+                        ops16, out, SwiGluRowMajorMmaEpilogue<decltype(prod)>{prod}, a.sched,
+                        a.device_id, a.stream);
+                });
+                return true;
+            }
         }
         return false;
     };
-    auto go_a8_tma = [&]<class S>() -> bool {
+    auto go_a8_tma = [&]<class S, bool Packet = false>() -> bool {
         const bool join_pdl = !a.a8_prequantized;
         if (join_pdl && !sm12x::occ_probe_active()) {
             launch_fp8_block_a8_quantize(a.x, a.n, a.k, a.a8_ws, a.stream);
@@ -153,32 +150,46 @@ bool dispatch_fp8_block_swiglu(std::uint32_t id, const Fp8BlockLaunchArgs& a, fl
             });
             return true;
         }
-        if (pkind == SwiGluPacketKind::Mxfp8) {
-            const Mxfp8PacketOutput out{pkt->codes, pkt->scales, pkt->opt_bf16, pkt->half_rows,
-                                        pkt->tokens};
-            with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
-                launch_fp8_block_a8_tma<S, true>(
-                    ops8, out, SwiGluTokenMajorSplitWarpEpilogue<decltype(prod)>{prod}, nullptr,
-                    no_split, a.device_id, a.stream, join_pdl);
-            });
-            return true;
-        }
-        if (pkind == SwiGluPacketKind::Nvfp4RowMajor) {
-            const Nvfp4PacketOutput<nvfp4::Nvfp4ScaleLayout::RowMajor> out{
-                pkt->codes, pkt->scales, pkt->opt_bf16, pkt->half_rows,
-                pkt->tokens, pkt->padded_tokens, pkt->input_scale};
-            with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
-                launch_fp8_block_a8_tma<S, true>(
-                    ops8, out, SwiGluTokenMajorSplitWarpEpilogue<decltype(prod)>{prod}, nullptr,
-                    no_split, a.device_id, a.stream, join_pdl);
-            });
-            return true;
+        if constexpr (Packet) {
+            if (pkind == SwiGluPacketKind::Mxfp8) {
+                const Mxfp8PacketOutput out{pkt->codes, pkt->scales, pkt->opt_bf16, pkt->half_rows,
+                                            pkt->tokens};
+                with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
+                    launch_fp8_block_a8_tma<S, true>(
+                        ops8, out, SwiGluTokenMajorSplitWarpEpilogue<decltype(prod)>{prod}, nullptr,
+                        no_split, a.device_id, a.stream, join_pdl);
+                });
+                return true;
+            }
+            if (pkind == SwiGluPacketKind::Nvfp4RowMajor) {
+                const Nvfp4PacketOutput<nvfp4::Nvfp4ScaleLayout::RowMajor> out{
+                    pkt->codes, pkt->scales, pkt->opt_bf16, pkt->half_rows,
+                    pkt->tokens, pkt->padded_tokens, pkt->input_scale};
+                with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
+                    launch_fp8_block_a8_tma<S, true>(
+                        ops8, out, SwiGluTokenMajorSplitWarpEpilogue<decltype(prod)>{prod}, nullptr,
+                        no_split, a.device_id, a.stream, join_pdl);
+                });
+                return true;
+            }
         }
         return false;
     };
 
     auto run_specialist = [&](std::uint32_t spec_id) -> bool {
         switch (spec_id) {
+        case kFp8BlockSliced_16x16_KW4:
+            return go_sk.template operator()<NativeFp8A16SlicedKSchedule<16, 16, 4, 128, 2>>();
+        case kFp8BlockMma_16x16_K128:
+            return go_mma.template operator()<NativeFp8MmaSchedule<16, 16, 128, 16, 8, 2, 2, 2>>();
+        case kFp8BlockMma_32x16_K128:
+            return go_mma.template operator()<NativeFp8MmaSchedule<32, 16, 128, 16, 8, 2, 2, 2>>();
+        case kFp8BlockA8Tma_64x32_K128_S3:
+            return go_a8_tma.template operator()<
+                Fp8BlockA8TmaSchedule<64, 32, 32, 16, 3, 2, 1, 1, Fp8BlockPingPong::CrossKt>>();
+        case kFp8BlockA8Tma_128x64_K128_S2:
+            return go_a8_tma.template operator()<
+                Fp8BlockA8TmaSchedule<128, 64, 32, 32, 2, 2, 1, 0, Fp8BlockPingPong::Pipelined>>();
         case kFp8BlockSimt_T1_W8:
             return go_simt.template operator()<NativeFp8A16SimtSchedule<1, 8, 1, 16, 4, 1, true>>();
         case kFp8BlockSliced_16x8_KW4:
@@ -189,14 +200,18 @@ bool dispatch_fp8_block_swiglu(std::uint32_t id, const Fp8BlockLaunchArgs& a, fl
             return go_mma.template operator()<NativeFp8MmaSchedule<64, 32, 128, 32, 16, 2, 2, 2>>();
         case kFp8BlockMma_64x64_K128:
             return go_mma.template operator()<NativeFp8MmaSchedule<64, 64, 128, 32, 32, 2, 2, 8>>();
+        case kFp8BlockTma_64x64_K128_RG8:
+            return go_a16_tma.template operator()<Fp8BlockA16TmaSchedule<64, 64, 128, 32, 32, 2, 8>>();
+        case kFp8BlockTma_128x128_K64_S3:
+            return go_a16_tma.template operator()<Fp8BlockA16TmaSchedule<128, 128, 64, 16, 128, 3, 8>>();
         case kFp8BlockTma_128x128_K128_RG8:
-            return go_a16_tma.template operator()<Fp8BlockA16TmaSchedule<128, 128, 128, 32, 64, 2, 8>>();
+            return go_a16_tma.template operator()<Fp8BlockA16TmaSchedule<128, 128, 128, 32, 64, 2, 8>, true>();
         case kFp8BlockA8Tma_64x64_K128_S3:
             return go_a8_tma.template operator()<
-                Fp8BlockA8TmaSchedule<64, 64, 32, 32, 3, 2, 1, 1, Fp8BlockPingPong::CrossKt>>();
+                Fp8BlockA8TmaSchedule<64, 64, 32, 32, 3, 2, 1, 1, Fp8BlockPingPong::CrossKt>, true>();
         case kFp8BlockA8Tma_128x128_K128_S2:
             return go_a8_tma.template operator()<
-                Fp8BlockA8TmaSchedule<128, 128, 64, 32, 2, 1, 2, 4, Fp8BlockPingPong::CrossKt>>();
+                Fp8BlockA8TmaSchedule<128, 128, 64, 32, 2, 1, 2, 4, Fp8BlockPingPong::CrossKt>, true>();
         default: return false;
         }
     };

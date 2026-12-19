@@ -27,6 +27,12 @@ inline constexpr int kQ4SlicedTokens   = 8;
 inline constexpr int kSlicedTokens     = 64;
 inline constexpr int kMergeKeys        = 4096;
 
+// Keep the activation tiles shared by all row panels within the L2 budget.
+[[nodiscard]] inline int candidate_token_group_size(const common::ChipHardwareProfile& hw,
+                                                     int capacity, int k, int tiles) noexcept {
+    return std::clamp(int((.45 * hw.l2_bytes) / (double(capacity) * k * 2.)), 1, tiles);
+}
+
 enum class CandidatesKernelId : std::uint32_t {
     kBf16Sliced16x16     = 9001,
     kBf16Sliced64x32     = 9002,
@@ -50,6 +56,7 @@ enum class CandidatesKernelId : std::uint32_t {
     kQ4Grouped128_T8     = 9042,
     kQ4Grouped128_T16    = 9043,
     kQ4Grouped128_T32    = 9044,
+    kQ4Grouped128_T64    = 9045,
     kStage2Top1          = 9091,
     kStage2Top1Lse       = 9092,
     kStage2TopK          = 9093,
@@ -87,7 +94,7 @@ struct CandidatesOccInfo {
     bool probed                  = false;
 };
 
-inline constexpr std::array<CandidatesKernelMeta, 25> kCandidatesKernelMetas{{
+inline constexpr std::array<CandidatesKernelMeta, 26> kCandidatesKernelMetas{{
     // BF16 fused candidates
     {CandidatesKernelId::kBf16Sliced16x16, "cand_bf16_sliced_16x16_kw16", QType::BF16,
      QuantLayout::Contiguous, 16, 16, 512, 16, 16, 2, 64, 1024, 65536, 1, true, false, false},
@@ -114,9 +121,9 @@ inline constexpr std::array<CandidatesKernelMeta, 25> kCandidatesKernelMetas{{
      QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, 128, 32, 128, 8, 1, 2, 128, 128, 49152, 2,
      true, false, false},
     {CandidatesKernelId::kFp8RowGrouped128_T64, "cand_fp8_row_grouped_128x64",
-     QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, 128, 64, 128, 8, 1, 2, 128, 128, 65536, 1,
+     QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, 128, 64, 64, 8, 1, 3, 128, 128, 49152, 2,
      true, false, false},
-    // MXFP8 fused candidates (64-row 2-stage grouped + small-V sliced-K fallbacks)
+    // MXFP8 fused candidates (64-row grouped K128 2-stage + narrow sliced-K panels)
     {CandidatesKernelId::kMxfp8Grouped64_T8, "cand_mxfp8_grouped_64x8", QType::MXFP8,
      QuantLayout::RowGroupScale, 64, 8, 128, 4, 1, 2, 128, 128, 20992, 4, true, false, false},
     {CandidatesKernelId::kMxfp8Grouped64_T16, "cand_mxfp8_grouped_64x16", QType::MXFP8,
@@ -139,7 +146,9 @@ inline constexpr std::array<CandidatesKernelMeta, 25> kCandidatesKernelMetas{{
     {CandidatesKernelId::kQ4Grouped128_T16, "cand_q4_grouped_128x16", QType::Q4_G64_FP16,
      QuantLayout::RowSplit, 128, 16, 256, 8, 1, 2, 256, 256, 51200, 1, true, false, false},
     {CandidatesKernelId::kQ4Grouped128_T32, "cand_q4_grouped_128x32", QType::Q4_G64_FP16,
-     QuantLayout::RowSplit, 128, 32, 256, 8, 1, 2, 256, 256, 67584, 1, true, false, false},
+     QuantLayout::RowSplit, 128, 32, 128, 8, 1, 2, 256, 256, 33792, 2, true, false, false},
+    {CandidatesKernelId::kQ4Grouped128_T64, "cand_q4_grouped_128x64", QType::Q4_G64_FP16,
+     QuantLayout::RowSplit, 128, 64, 64, 8, 1, 3, 256, 256, 37888, 2, true, false, false},
     // Stage-2 merge kernels
     {CandidatesKernelId::kStage2Top1, "cand_stage2_top1", QType::BF16, QuantLayout::Contiguous, 1,
      1, 1, 8, 1, 1, 1, 1, 256, 4, false, false, true},
@@ -191,9 +200,11 @@ default_candidates_kernel_metas() noexcept {
         rows % 16 == 0 && spec.kind == CandidateKind::TopK && spec.k == 16) {
         return 16;
     }
-    if (qtype == QType::MXFP8) { return kFusedCandidatesMxfp8BlockRows; }
     if (qtype == QType::BF16 && rows < 8192 && k >= 1024) {
         return tokens <= kSmallPanelTokens ? 16 : 64;
+    }
+    if (qtype == QType::MXFP8) {
+        return kFusedCandidatesMxfp8BlockRows;
     }
     return kFusedCandidatesBlockRows;
 }
@@ -248,6 +259,12 @@ namespace detail {
 
 [[nodiscard]] constexpr double eff_write_bw_gbps(const common::ChipHardwareProfile& hw) noexcept {
     return hw.hbm_write_bw_gbps > 0.0 ? hw.hbm_write_bw_gbps : hw.hbm_bw_gbps;
+}
+
+// BF16 FLOPs per streamed byte at the two measured hardware profiles.
+[[nodiscard]] inline double bandwidth_balance(const common::ChipHardwareProfile& hw) noexcept {
+    const double balance = hw.bf16_tflops * 1000. / hw.hbm_bw_gbps;
+    return std::clamp((balance - 135.) / (456. - 135.), 0., 1.);
 }
 
 // SM12x GeForce (512 BF16 FLOPs/SM/clk) and GB10/workstation (1024) share 1:64 FP64
@@ -354,7 +371,8 @@ select_fused_kernel_meta(QType qtype, int rows, int k, int tokens, const Candida
         }
         const auto id = tokens <= 8    ? CandidatesKernelId::kQ4Grouped128_T8
                         : tokens <= 16 ? CandidatesKernelId::kQ4Grouped128_T16
-                                       : CandidatesKernelId::kQ4Grouped128_T32;
+                        : tokens <= 32 ? CandidatesKernelId::kQ4Grouped128_T32
+                                       : CandidatesKernelId::kQ4Grouped128_T64;
         for (const auto& m : kCandidatesKernelMetas) {
             if (m.id == id) return &m;
         }
@@ -509,40 +527,47 @@ estimate_fused_candidates_cost(const common::ChipHardwareProfile& hw, QType qtyp
         static_cast<double>(rows) * k * bpe + (qtype == QType::FP8_E4M3FN_ROW_BF16 ? 2.0 * rows : 0.0);
     const double x_bytes = 2.0 * static_cast<double>(k) * tokens;
 
-    // With TokenFast grid, `tiles_n` paired CTAs step through K-tiles in lockstep,
-    // so the live L2 working set per stripe is bounded by a small K-window (~8*bk), not full K.
-    double w_dram_passes = 1.0;
-    if (tiles_n > 1) {
-        if (meta->token_fast_grid) {
-            const int live_k          = std::min(k, meta->bk * 8);
-            const double stripe_bytes = static_cast<double>(bm) * live_k * bpe;
-            const int active_stripes  = common::div_up(std::min(total_ctas, slots), tiles_n);
-            const double working_set  = static_cast<double>(active_stripes) * stripe_bytes;
-            const double l2_cap       = static_cast<double>(hw.l2_bytes);
-            const double miss_frac =
-                std::clamp((working_set - 0.65 * l2_cap) / (0.55 * l2_cap), 0.0, 1.0);
-            // Asynchronous CTA skew across SMs causes a small (~15%) L2 miss tail even when fitting L2.
-            w_dram_passes = 1.0 + static_cast<double>(tiles_n - 1) * std::max(0.15, miss_frac);
-        } else {
-            w_dram_passes = (w_bytes > static_cast<double>(hw.l2_bytes)) ? static_cast<double>(tiles_n) : 1.0;
+    const bool banded = (bm == kFusedCandidatesBlockRows) ||
+                        (qtype == QType::MXFP8 && bm == kFusedCandidatesMxfp8BlockRows);
+    double w_dram_passes = 1.;
+    double x_dram_passes = 1.;
+    if (banded) {
+        const int width = candidate_token_group_size(hw, bn, k, tiles_n);
+        w_dram_passes = common::div_up(tiles_n, width);
+    } else {
+        if (x_bytes > hw.l2_bytes) x_dram_passes = groups;
+        if (tiles_n > 1 && meta->token_fast_grid) {
+            const int live_k = std::min(k, meta->bk * 8);
+            const int stripes = common::div_up(std::min(total_ctas, slots), tiles_n);
+            const double working_set = double(stripes) * bm * live_k * bpe;
+            const double miss = std::clamp((working_set - .65 * hw.l2_bytes) /
+                                               (.55 * hw.l2_bytes), 0., 1.);
+            w_dram_passes += (tiles_n - 1) * std::max(meta->k_warps > 1 ? .02 : .15, miss);
+        } else if (w_bytes > hw.l2_bytes) {
+            w_dram_passes = tiles_n;
         }
     }
-    const double r_bytes =
-        w_bytes * w_dram_passes +
-        x_bytes * (x_bytes > static_cast<double>(hw.l2_bytes) ? static_cast<double>(groups) : 1.0);
+    const double r_bytes = w_bytes * w_dram_passes + x_bytes * x_dram_passes;
     const double l2_traffic = w_bytes * tiles_n + x_bytes * groups;
     const double z_bytes =
         groups <= 1 ? static_cast<double>(tokens) * per_group_elems * 8.0
                     : static_cast<double>(out.partial_bytes);
 
-    // Effective DRAM bandwidth utilization by kernel family (stages=1 occ=1 stalls cp.async;
-    // narrow 4-warp occ=2 = 8 warps/SM at bn=32 has slight latency-hiding headroom loss).
-    const double bw_eff =
-        (meta->stages == 1 && occ == 1) ? 0.86
-        : (qtype == QType::Q4_G64_FP16 && bm == 16) ? 0.72
-        : (qtype == QType::MXFP8 && bm == 64 && bn == 32) ? 0.93
-        : (qtype == QType::Q4_G64_FP16) ? 0.98
-        : 1.00;
+    // Use the measured compute-to-streaming ratio to interpolate between
+    // the discrete and UMA profiles. Narrow panels sustain a higher fraction
+    // of the UMA read plateau, while large panels amortize dequantization.
+    const double uma = detail::bandwidth_balance(hw);
+    const bool sliced = meta->k_warps > 1;
+    const double discrete_bw = meta->stages == 1 && occ == 1 ? .86
+                             : qtype == QType::Q4_G64_FP16 ? (bm == 16 ? .72 : .98) : 1.;
+    // K64 Q4 streams 32 bytes per row. A single token panel leaves
+    // half of each 64-byte UMA transaction unused until the next K step.
+    const double q4_row_fraction = std::min(1., meta->bk * .5 / 64.);
+    const double uma_bw = qtype == QType::BF16 ? (bm == 128 ? .81 : bm == 64 ? .96 : 1.)
+                        : qtype == QType::MXFP8 ? (bm == 64 ? .94 : bm == 32 ? .90 : .99)
+                        : qtype == QType::Q4_G64_FP16 ? (bm == 16 ? .90 : .83 * q4_row_fraction)
+                        : discrete_bw;
+    const double bw_eff = discrete_bw + uma * (uma_bw - discrete_bw);
     const double read_us  = r_bytes / (1e3 * hw.hbm_bw_gbps * bw_eff * sat);
     const double write_us = z_bytes / (1e3 * write_bw);
     // Blend pure-read BW (`hbm_bw_gbps * bw_eff`) into `mixed_bw_gbps` by actual write share
@@ -556,7 +581,7 @@ estimate_fused_candidates_cost(const common::ChipHardwareProfile& hw, QType qtyp
     const double rw_us    = eff_mix > 0.0
                                 ? std::max({read_us, write_us, total_rw / (1e3 * eff_mix * sat)})
                                 : (read_us + write_us);
-    const double mem_us   = std::max(rw_us, l2_traffic / (1e3 * hw.l2_bw_gbps * 0.85));
+    const double mem_us   = std::max(rw_us, l2_traffic / (1e3 * hw.l2_bw_gbps));
 
     // 2. Stage-1 A16 BF16 Tensor Core compute & dequant roof with wave quantization and SM fill.
     // Integer wave quantization: partial final waves still occupy full CTA execution latency.
@@ -573,15 +598,19 @@ estimate_fused_candidates_cost(const common::ChipHardwareProfile& hw, QType qtyp
     // unless kTokenMmas >= 8 (Cap=64) supplies intra-warp ILP.
     const double warp_ilp_factor =
         (meta->warps_per_cta <= 4 && layers_per_sm < 1.5 && bn < 64) ? 0.65 : 1.0;
-    const double eff_tc    = hw.bf16_tflops * sm_frac;
+    // On SM121 (GB10, 1024 BF16-FP32 FLOPs/SM/clk vs SM120's 512 with unchanged per-SM
+    // SMEM/issue bandwidth), cp.async+ldmatrix fused kernels saturate below raw TC peak:
+    // ~0.62x with 16 warps/SM (8-warp CTAs x 2) and ~0.52x with 8 warps/SM (4-warp CTAs x 2).
+    const double uma_tc_scale = (warps_per_sm <= 8.5) ? 0.52 : 0.62;
+    const double eff_tc = hw.bf16_tflops * sm_frac * (1.0 - uma * (1.0 - uma_tc_scale));
     const double pad_m     = static_cast<double>(groups) * bm;
     const double pad_n     = static_cast<double>(tiles_n) * bn;
     const double eff_flops = 2.0 * pad_m * pad_n * k;
     const double base_comp_eff =
         (qtype == QType::BF16)           ? (bm == 128 && bn >= 64 ? 0.85 : 0.74)
-        : (qtype == QType::Q4_G64_FP16)  ? 0.61
+        : (qtype == QType::Q4_G64_FP16)  ? (bn >= 64 ? 0.72 : 0.61)
         : (qtype == QType::MXFP8)        ? (bn >= 64 ? 0.76 : 0.71)
-                                         : (bn >= 64 ? 0.73 : 0.68);
+                                         : (bn >= 64 ? 0.85 : 0.68);
     // Quantize compute across waves (partial tail wave executes at full per-CTA latency).
     const double mma_us =
         (eff_flops / (1e6 * eff_tc * base_comp_eff * warp_ilp_factor)) *
@@ -615,27 +644,27 @@ estimate_fused_candidates_cost(const common::ChipHardwareProfile& hw, QType qtyp
     const double kw_reduce_us =
         (meta->k_warps > 1)
             ? static_cast<double>(waves) * std::ceil(std::log2(static_cast<double>(meta->k_warps))) *
-                  1.35 * (2.65 / clk)
+                  (1.35 - 1.26 * uma) * (2.65 / clk)
             : 0.0;
 
     // Overlap between memory and compute:
     // - stages=1 occ=1 stalls cp.async against MMA;
     // - SM-underfilled single-wave grids (total_ctas < sm_count, e.g. V=4096) see partial
     //   mem/MMA overlap (~0.26) without inter-wave hiding;
-    // - full multi-wave 2-stage cp.async hides memory cleanly behind max().
+    // - full multi-wave pipelined cp.async hides memory cleanly behind max().
     const double comp_max = std::max(mma_us, deq_us);
     const bool underfilled_single_wave = (total_ctas < hw.sm_count);
     const double core_us =
         (meta->stages == 1 && occ == 1)
-            ? (mem_us + 0.55 * comp_max)
+            ? (mem_us + 0.55 * (sliced ? 1. - uma : 1.) * comp_max)
             : (underfilled_single_wave
                    ? (std::max({mem_us, comp_max, serial_us}) + 0.26 * std::min(mem_us, comp_max))
                    : std::max({mem_us, comp_max, serial_us}));
     const double body_us = core_us + kw_reduce_us;
 
     // 3. Stage-1 CTA-end selection / LSE FP64 epilogue cost.
-    // occ=1 CTAs serialize epilogue FP64 exp() after MMA; occ>=2 4-warp CTAs (MXFP8 64-row)
-    // dual-issue FP64 exp() alongside the resident sibling CTA's Tensor Core MMA.
+    // A single resident CTA serializes FP64 exp() after MMA. With two or more
+    // resident CTAs some of the epilogue overlaps a sibling CTA's MMA.
     double epi_us = 0.0;
     if (spec.kind == CandidateKind::Top1WithLse) {
         const double total_exp_us =
@@ -645,7 +674,7 @@ estimate_fused_candidates_cost(const common::ChipHardwareProfile& hw, QType qtyp
         const double expose_frac =
             (occ <= 1 || layers_per_sm < 1.5) ? 0.90
             : (meta->warps_per_cta <= 4)      ? 0.19
-                                              : (tiles_n > 1 ? 0.42 : 0.68);
+                                              : (tiles_n > 1 ? 0.16 : 0.68);
         epi_us = std::max(expose_frac * total_exp_us, total_exp_us - body_us);
     } else if (spec.kind == CandidateKind::TopK && !meta->publish_all_only &&
                !(bm == 16 && eff_k == 16 && groups > 1)) {
@@ -720,7 +749,6 @@ struct CandidatesRouteDecision {
     double two_pass_us              = std::numeric_limits<double>::infinity();
     std::size_t workspace_bytes     = 0;
     bool legal_fused                = false;
-    bool forced_fp32_lse            = false;
     double fused_stage1_us          = 0.0;
     double fused_stage2_us          = 0.0;
     double two_pass_post_us         = 0.0;
@@ -730,15 +758,11 @@ struct CandidatesRouteDecision {
 
 // First-principles physical routing decision for linear_candidates:
 //   - Evaluates fused Stage-1 + Stage-2 cost vs two-pass (`two_pass_linear_us` + `candidates_post`).
-//   - Explicitly respects the FP32 LSE numerical contract (`require_fp32_lse`): fused kernels
-//     retain FP32 scores + FP64 LSE (<1e-12 vs FP64 ref), whereas two-pass quantizes logits to
-//     BF16 (measured LSE drift ~1.799e-7 > 1e-9).
 //   - Zero magic token limits (`32/48/64`): switching point emerges purely from hardware physics.
 [[nodiscard]] inline CandidatesRouteDecision
 decide_linear_candidates_route(const common::ChipHardwareProfile& hw, QType qtype,
                                QuantLayout layout, ActivationPolicy policy, int rows, int k,
                                int tokens, const CandidateSpec& spec, double two_pass_linear_us,
-                               bool require_fp32_lse = false,
                                std::span<const CandidatesOccInfo> occupancy = {}) noexcept {
     CandidatesRouteDecision dec{};
     dec.two_pass_logits_bytes = two_pass_candidates_logits_bytes(rows, tokens);
@@ -746,7 +770,13 @@ decide_linear_candidates_route(const common::ChipHardwareProfile& hw, QType qtyp
     const double lin_us       = two_pass_linear_us > 0.0
                                     ? two_pass_linear_us
                                     : detail::estimate_fallback_linear_us(hw, qtype, policy, rows, k, tokens);
-    dec.two_pass_us           = lin_us + dec.two_pass_post_us;
+    // A materialized projection streams both the weights and the logits.
+    // Estimate the overlap of the producer and its consuming reduction
+    // by interpolating the measured streaming and mixed traffic plateaus.
+    const double bytes = (common::qtype_weight_bytes_per_elem(qtype) * k + 2. * tokens) * rows;
+    const double mix = hw.mixed_bw_gbps > 0. ? hw.mixed_bw_gbps : hw.hbm_bw_gbps;
+    const double bw = std::lerp(hw.hbm_bw_gbps, mix, .5 * detail::bandwidth_balance(hw));
+    dec.two_pass_us = std::max(lin_us, bytes / (1e3 * bw)) + dec.two_pass_post_us;
 
     dec.legal_fused = can_fuse_linear_candidates_legal(qtype, layout, rows, k, spec, tokens);
     if (!dec.legal_fused) {
@@ -765,7 +795,8 @@ decide_linear_candidates_route(const common::ChipHardwareProfile& hw, QType qtyp
             panel_cands[n_cands++] = (tokens <= kSmallPanelTokens) ? 16 : 64;
         }
     } else if (qtype == QType::MXFP8) {
-        panel_cands[n_cands++] = kFusedCandidatesMxfp8BlockRows; // 64 (primary 2-stage grouped)
+        panel_cands[n_cands++] = kFusedCandidatesMxfp8BlockRows; // 64
+        panel_cands[n_cands++] = tokens <= kSmallPanelTokens ? 16 : 32;
     } else if (qtype == QType::FP8_E4M3FN_ROW_BF16) {
         panel_cands[n_cands++] = kFusedCandidatesBlockRows; // 128
     } else if (qtype == QType::Q4_G64_FP16) {
@@ -790,14 +821,7 @@ decide_linear_candidates_route(const common::ChipHardwareProfile& hw, QType qtyp
     dec.fused_us            = best.total_us;
     dec.fused_partial_bytes = best.partial_bytes;
 
-    // Respect FP32 LSE numerical precision contract (avoids BF16 logits quantization drift).
-    if (require_fp32_lse && spec.kind == CandidateKind::Top1WithLse) {
-        dec.use_fused       = true;
-        dec.forced_fp32_lse = true;
-    } else {
-        dec.use_fused = (dec.fused_us <= dec.two_pass_us);
-    }
-
+    dec.use_fused = dec.fused_us <= dec.two_pass_us;
     if (dec.use_fused) {
         dec.workspace_bytes = best.workspace_bytes;
     } else {
@@ -822,7 +846,6 @@ candidates_workspace_envelope_bytes(const common::ChipHardwareProfile& hw, QType
                                     QuantLayout layout, ActivationPolicy policy, int rows, int k,
                                     const CandidateSpec& spec, int min_tokens, int max_tokens,
                                     LinearEstimateFn&& linear_est_fn,
-                                    bool require_fp32_lse = false,
                                     bool allow_opaque_packet_fallback = false,
                                     std::span<const CandidatesOccInfo> occupancy = {}) {
     if (rows < 1 || min_tokens < 1 || max_tokens < min_tokens) { return 0; }
@@ -830,7 +853,7 @@ candidates_workspace_envelope_bytes(const common::ChipHardwareProfile& hw, QType
     auto check_t = [&](int t) {
         const LinearRouteEstimate est = linear_est_fn(t);
         const auto dec = decide_linear_candidates_route(hw, qtype, layout, policy, rows, k, t, spec,
-                                                        est.linear_us, require_fp32_lse, occupancy);
+                                                        est.linear_us, occupancy);
         if (dec.use_fused) {
             peak = std::max(peak, dec.workspace_bytes);
         }

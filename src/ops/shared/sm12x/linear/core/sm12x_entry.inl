@@ -19,7 +19,7 @@ const sm12x::TargetLinearConfig& target_config() {
     static const sm12x::TargetLinearConfig config{
         .hw                = common::target_chip_profile(),
         .path_measurements = path_measurements,
-        .swiglu_post       = kSwigluPost,
+        .swiglu_post       = scaled_aux(kSwigluPost, common::target_chip_profile()),
         .candidates_occ    = sm12x::candidates::probe_candidates_pool_occ(0),
         .bf16              = sm12x::bind_target_module(QType::BF16, k_bf16, k_bf16_swiglu),
         .fp8_row =
@@ -187,10 +187,12 @@ std::vector<PoolCandidateInfo>
 inspect_linear_pool(QType qtype, QuantLayout layout, std::int32_t n, std::int32_t k,
                     std::int32_t tokens, ActivationPolicy policy, bool has_bias, bool has_residual,
                     bool prequantized, ProjectionKind kind, bool has_bf16_input,
-                    std::int32_t split_bm_gcd, ScaleLayout packet_layout) {
+                    std::int32_t split_bm_gcd, ScaleLayout packet_layout,
+                    std::size_t workspace_limit) {
     return sm12x::sm12x_inspect_linear_pool(target_config(), qtype, layout, n, k, tokens, policy,
                                             has_bias, has_residual, prequantized, kind,
-                                            has_bf16_input, split_bm_gcd, packet_layout);
+                                            has_bf16_input, split_bm_gcd, packet_layout,
+                                            workspace_limit);
 }
 
 void launch_linear_pool_candidate(std::uint32_t kernel_id, const common::SplitKPlan& split_k,

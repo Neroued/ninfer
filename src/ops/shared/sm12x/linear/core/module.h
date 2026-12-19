@@ -1,6 +1,7 @@
 #pragma once
 
 #include "shared/sm12x/linear/core/registry.h"
+#include "shared/sm12x/linear/fp8_common/native_raster.h"
 #include "shared/sm12x/linear/core/sm12x_launch.h"
 #include "shared/sm12x/linear/nvfp4/nvfp4_pool.cuh"
 #include "shared/sm12x/linear/fp8_row/fp8_row_pool.cuh"
@@ -30,7 +31,8 @@ namespace detail {
 void launch_swiglu(const KernelDescriptor& desc, const LaunchParams& a);
 
 
-constexpr common::KernelMeta kernel_meta(QType qtype, const KernelDescriptor& d, int k, int sms) {
+constexpr common::KernelMeta kernel_meta(QType qtype, const KernelDescriptor& d, int k, int sms,
+                                         bool paired = false) {
     using namespace common;
     const bool staged = (qtype == QType::NVFP4 || qtype == QType::NVFP4_MUL) &&
                         (d.id == nvfp4::kNvfp4A16Gemv_W4_R2_V16_Staged ||
@@ -46,10 +48,12 @@ constexpr common::KernelMeta kernel_meta(QType qtype, const KernelDescriptor& d,
         scale = qtype == QType::FP8_E4M3FN_ROW_BF16 || qtype == QType::MXFP8
                     ? ScaleLayout::RowMajor
                     : ScaleLayout::Block128;
+    constexpr CostPrototype prototypes[] = {
+        CostPrototype::Memory, CostPrototype::Memory, CostPrototype::Hybrid,
+        CostPrototype::Compute, CostPrototype::TmaCompute, CostPrototype::PersistentCompute};
+    const auto prototype = prototypes[static_cast<unsigned>(d.archetype)];
     return {.id                    = d.id,
-            .prototype             = d.archetype <= KernelArchetype::Simt ? CostPrototype::Memory
-                                     : d.archetype == KernelArchetype::SlicedKMma ? CostPrototype::Hybrid
-                                                                                  : CostPrototype::Compute,
+            .prototype             = prototype,
             .act_path              = d.act_path,
             .scale_layout          = scale,
             .bm                    = d.bm,
@@ -77,7 +81,11 @@ constexpr common::KernelMeta kernel_meta(QType qtype, const KernelDescriptor& d,
             .fixed_split_k           = d.fixed_split_k,
             .internal_partial_bytes  = qtype == QType::FP8_E4M3FN_ROW_BF16
                                            ? fp8_row::fp8_row_tma_split_partial_bytes(d.id, sms)
-                                           : 0};
+                                           : 0,
+            .fixed_group_rows = static_cast<std::uint8_t>(fp8_native::fixed_row_group(
+                qtype, prototype, d.act_path, d.bm, d.bn, paired, d.id)),
+            .fixed_raster = fp8_native::fixed_raster_order(
+                qtype, prototype, d.act_path, d.bm, d.bn, paired, d.id)};
 }
 
 OccLadder probe_descriptor(QType qtype, const KernelDescriptor& d);

@@ -21,6 +21,26 @@
 
 namespace ninfer::ops::sm12x::candidates {
 
+struct CandidateTile {
+    int group;
+    int tok_tile;
+};
+
+__device__ __forceinline__ CandidateTile candidate_tile(int groups, int tiles, int width) {
+    const int id = blockIdx.x;
+    if (tiles <= width) {
+        const int group = tiles == 1 ? id : id / tiles;
+        return {group, id - group * tiles};
+    }
+    // A short final band has a smaller panel stride. The partials layout
+    // stays indexed by the original token and row group.
+    const int base = (id / (groups * width)) * width;
+    const int length = min(width, tiles - base);
+    const int rem = id - base * groups;
+    const int group = rem / length;
+    return {group, base + (rem - group * length)};
+}
+
 struct CandidateStageParams {
     const __nv_bfloat16* bias             = nullptr;
     const std::int32_t* row_to_global_ids = nullptr;

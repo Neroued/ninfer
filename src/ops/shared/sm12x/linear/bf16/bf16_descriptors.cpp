@@ -98,9 +98,17 @@ inline constexpr auto kDefaultBf16Descriptors = std::to_array<sm12x::KernelDescr
     make_kernel_descriptor(kBf16PersistTma_128x128_K64, "bf16_persist_tma_128x128_k64", kSpecPersistTma_128x128_K64, 98352, 1, 8, 1, kMaxT, 0.93, 0.95, 1.1),
 });
 
-// Lean BF16 SwiGLU specialist pool (8 curated kernels covering T=1 GEMV, T=2..4 SIMT,
+// BF16 SwiGLU specialist pool (covering T=1 GEMV, T=2..4 SIMT,
 // narrow/mid Sliced-K, universal align_k=1 CpAsync, and occ=2 / peak-compute paired TMA).
 inline constexpr auto kBf16SwiGluDescriptors = std::to_array<sm12x::KernelDescriptor>({
+    make_kernel_descriptor(kBf16Tma_128x64_K128,    "bf16_swiglu_tma_128x64_k128",    kSpecTma_128x64_K128,    98336, 128, 128, 1, kMaxT, 0.92, 0.91, 1.1),
+    make_kernel_descriptor(kBf16Tma_64x80_K64,      "bf16_swiglu_tma_64x80_k64",      kSpecTma_64x80_K64,      36896, 64, 8,   1, kMaxT, 0.90, 0.86, 1.1),
+    make_kernel_descriptor(kBf16Tma_64x96_K64,      "bf16_swiglu_tma_64x96_k64",      kSpecTma_64x96_K64,      40992, 64, 8,   1, kMaxT, 0.90, 0.87, 1.1),
+    make_kernel_descriptor(kBf16Tma_64x64_K64_S2,   "bf16_swiglu_tma_64x64_k64_s2",   kSpecTma_64x64_K64_S2,   32800, 64, 8,   1, kMaxT, 0.93, 0.88, 1.1),
+    make_kernel_descriptor(kBf16Tma_64x32_K64,      "bf16_swiglu_tma_64x32_k64",      kSpecTma_64x32_K64,      36912, 64, 8,   1, kMaxT, 0.90, 0.78, 1.1),
+    make_kernel_descriptor(kBf16CpAsync_32x64_K256, "bf16_swiglu_cpasync_32x64_k256", kSpecCpAsync_32x64_K256, 98304, 32, 256, 1, kMaxT, 0.92, 0.78, 1.0),
+    make_kernel_descriptor(kBf16TmaRegB_128x64_K64,  "bf16_swiglu_tma_regb_128x64_k64",  kSpecTmaRegB_128x64_K64,  40984, 128, 8, 1, kMaxT, 0.92, 0.91, 1.0),
+    make_kernel_descriptor(kBf16TmaRegB_128x128_K64, "bf16_swiglu_tma_regb_128x128_k64", kSpecTmaRegB_128x128_K64, 49176, 128, 8, 1, kMaxT, 0.91, 0.92, 1.1),
     make_kernel_descriptor(kBf16Gemv_R2_KW4_V8,    "bf16_swiglu_gemv_r2_kw4_v8",    kSpecGemv_R2_KW4_V8,    0,     2, 8, 1, 1,     0.94, 0.25, 0.5),
     make_kernel_descriptor(kBf16Gemv_R16_RPW4_KW1, "bf16_swiglu_gemv_r16_rpw4_kw1", kSpecGemv_R16_RPW4_KW1, 0,     2, 8, 1, 1,     0.95, 0.25, 0.5),
     make_kernel_descriptor(kBf16Simt_R4_T4_KW2,    "bf16_swiglu_simt_r4_t4_kw2",    kSpecSimt_R4_T4_KW2,    0,     2, 8, 2, 4,     0.94, 0.25, 0.5),
@@ -120,46 +128,52 @@ OccLadder probe_bf16_swiglu_descriptor(const sm12x::KernelDescriptor& d) {
     const auto& hw = common::target_chip_profile();
     OccLadder out;
     const int m = common::round_up(256, std::lcm(d.bm, std::max<int>(2, d.align_m)));
-    const int k = std::min(common::round_up(std::max<int>(1024, d.min_k), d.align_k), d.max_k);
-    for (bool full : {true, false}) {
-        if (!full && d.bn == 1) { continue; }
-        const int n = std::clamp(full ? d.bn : std::max(1, d.bn - 1), d.min_tokens, d.max_tokens);
-        for (auto sk : {common::SplitKMode::None, common::SplitKMode::Uniform,
-                        common::SplitKMode::TailWave}) {
-            if (sk != common::SplitKMode::None && !(static_cast<int>(sk) & static_cast<int>(d.split_k_cap))) {
-                continue;
-            }
-            common::SplitKPlan split{};
-            if (sk == common::SplitKMode::Uniform) { split = {sk, 2}; }
-            if (sk == common::SplitKMode::TailWave) { split = {sk, 1, m / d.bm - 1, 1, 2}; }
-            const auto sched = make_runtime_schedule(m, n, k, d.bm, d.bn, d.bk, {}, split);
-            for (auto ep : {common::EpilogueMask::Pure, common::EpilogueMask::Bias}) {
-                HwOccInfo info{};
-                OccProbeScope scope(&info);
-                Bf16LaunchArgs a{
-                    .x              = dummy_bf16,
-                    .w              = dummy_bf16,
-                    .out            = dummy_out,
-                    .bias           = (ep == common::EpilogueMask::Bias) ? dummy_bf16 : nullptr,
-                    .split_partials = (sk != common::SplitKMode::None) ? dummy_f32 : nullptr,
-                    .m              = m,
-                    .n              = n,
-                    .k              = k,
-                    .sched          = sched,
-                    .sm_count       = hw.sm_count,
-                };
-                const float clamp = (ep == common::EpilogueMask::Bias) ? 1.0F : 0.0F;
-                (void)(dispatch_bf16_swiglu_small(d.id, a, clamp) ||
-                       dispatch_bf16_swiglu_tma_a(d.id, a, clamp) ||
-                       dispatch_bf16_swiglu_tma_b(d.id, a, clamp));
-                if (!info.probed) {
-                    throw std::runtime_error(std::string("no swiglu occupancy for ") + d.name);
+    const bool gemv = d.archetype == KernelArchetype::Gemv || d.archetype == KernelArchetype::Simt;
+    if (gemv) out.k_tile = d.bk;
+    auto probe = [&](int k, bool partial_k) {
+        for (bool full : {true, false}) {
+            if (!full && d.bn == 1) { continue; }
+            const int n = std::clamp(full ? d.bn : std::max(1, d.bn - 1), d.min_tokens, d.max_tokens);
+            for (auto sk : {common::SplitKMode::None, common::SplitKMode::Uniform,
+                            common::SplitKMode::TailWave}) {
+                if (sk != common::SplitKMode::None && !(static_cast<int>(sk) & static_cast<int>(d.split_k_cap))) {
+                    continue;
                 }
-                const Variant v{full, sk, ep, false, false};
-                out.steps.push_back({v, d.max_k, info.max_blocks_per_sm, 0, info.dynamic_smem});
+                common::SplitKPlan split{};
+                if (sk == common::SplitKMode::Uniform) { split = {sk, 2}; }
+                if (sk == common::SplitKMode::TailWave) { split = {sk, 1, m / d.bm - 1, 1, 2}; }
+                const auto sched = make_runtime_schedule(m, n, k, d.bm, d.bn, d.bk, {}, split);
+                for (auto ep : {common::EpilogueMask::Pure, common::EpilogueMask::Bias}) {
+                    HwOccInfo info{};
+                    OccProbeScope scope(&info);
+                    Bf16LaunchArgs a{
+                        .x              = dummy_bf16,
+                        .w              = dummy_bf16,
+                        .out            = dummy_out,
+                        .bias           = (ep == common::EpilogueMask::Bias) ? dummy_bf16 : nullptr,
+                        .split_partials = (sk != common::SplitKMode::None) ? dummy_f32 : nullptr,
+                        .m              = m,
+                        .n              = n,
+                        .k              = k,
+                        .sched          = sched,
+                        .sm_count       = hw.sm_count,
+                    };
+                    const float clamp = (ep == common::EpilogueMask::Bias) ? 1.0F : 0.0F;
+                    (void)(dispatch_bf16_swiglu_small(d.id, a, clamp) ||
+                           dispatch_bf16_swiglu_tma_a(d.id, a, clamp) ||
+                           dispatch_bf16_swiglu_tma_b(d.id, a, clamp));
+                    if (!info.probed) {
+                        throw std::runtime_error(std::string("no swiglu occupancy for ") + d.name);
+                    }
+                    const Variant v{full, sk, ep, false, false, partial_k};
+                    out.steps.push_back({v, d.max_k, info.max_blocks_per_sm, 0, info.dynamic_smem});
+                }
             }
         }
-    }
+    };
+    probe(gemv ? d.bk : std::min(common::round_up(std::max<int>(1024, d.min_k), d.align_k), d.max_k),
+          false);
+    if (gemv && d.align_k < d.bk) probe(d.bk + d.align_k, true);
     return out;
 }
 

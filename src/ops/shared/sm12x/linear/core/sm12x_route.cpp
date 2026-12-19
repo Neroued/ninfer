@@ -210,7 +210,8 @@ static common::KernelMeta variant_meta(const BoundKernel& kernel,
                                                             : Pure;
     const bool sliced =
         p.qtype == QType::Q8_G32_FP16 && d.prototype == common::CostPrototype::Hybrid;
-    const bool full = p.m % d.bm == 0 && (sliced ? p.k % d.bk == 0 : p.n % d.bn == 0);
+    const bool gemv = p.qtype == QType::BF16 && d.prototype == common::CostPrototype::Memory;
+    const bool full = (gemv || p.m % d.bm == 0) && (sliced ? p.k % d.bk == 0 : p.n % d.bn == 0);
     Variant variant{full, mode, ep, bool(d.uses_group_w_ratios),
                     p.qtype == QType::MXFP8 && p.k % 512 == 0};
     const auto* step = kernel.occupancy.find(variant, p.k);
@@ -257,7 +258,8 @@ void enumerate_kernel(const TargetLinearConfig& cfg, const common::LinearProblem
 
 template <class Emit>
 common::RouteDecision rank(const TargetLinearConfig& cfg, const common::LinearProblemDesc& p,
-                           std::span<const BoundKernel> pool, SwiGluPacketKind output, Emit emit) {
+                           std::span<const BoundKernel> pool, SwiGluPacketKind output, Emit emit,
+                           bool all_rasters = false) {
     common::RouteDecision best{};
     for (std::size_t i = 0; i < pool.size(); ++i) {
         const auto& kernel = pool[i];
@@ -267,9 +269,14 @@ common::RouteDecision rank(const TargetLinearConfig& cfg, const common::LinearPr
             if (output != SwiGluPacketKind::None && plan.split.mode != SplitKMode::None) return;
             const double price =
                 v2::evaluate(cfg.hw, p, d, kernel.calibration, plan, path).total_us;
-            if (price < best.est_us) best = {true, i, d.id, price, plan.split, plan.raster};
             emit(*kernel.entry->descriptor, d, plan, price);
-        });
+            if (all_rasters) {
+                const auto chosen = v2::choose_raster(cfg.hw, p, d);
+                if (plan.raster.order != chosen.order || plan.raster.group_size != chosen.group_size)
+                    return;
+            }
+            if (price < best.est_us) best = {true, i, d.id, price, plan.split, plan.raster};
+        }, all_rasters);
     }
     return best;
 }
@@ -439,12 +446,28 @@ std::size_t sm12x_linear_swiglu_workspace_bytes(const TargetLinearConfig& cfg, Q
     // Keep the paired projection's scratch footprint. A two-pass path can compete
     // within this budget, or must be provisioned if there is no paired route.
     const auto pool  = pool_for_qtype(cfg, qtype, layout, common::ProjectionKind::SwiGlu);
+    // Keep a full layer of partial tiles available on short projections.
+    // Beyond that, a fused BF16 plan must use less than a quarter of the
+    // gate/up materialization it avoids. Rank again within this budget so
+    // an oversized tail never displaces a feasible smaller projection.
+    std::size_t budget = SIZE_MAX;
+    if (qtype == QType::BF16) {
+        std::size_t tile_elements = 0;
+        for (const auto& kernel : pool) {
+            const auto& d = kernel.entry->meta;
+            if (d.split_k_cap != SplitKCapability::None)
+                tile_elements = std::max(tile_elements, std::size_t(d.bm) * d.bn);
+        }
+        const auto layer = tile_elements * sizeof(float) * cfg.hw.sm_count;
+        const auto gate_up_bytes = std::size_t(gate_up_rows) * max_tokens * sizeof(std::uint16_t);
+        budget = std::max(layer, (gate_up_bytes - 1) / 4);
+    }
     std::size_t peak = 0;
     bool need_linear = false;
     auto consider    = [&](int t, common::ScaleLayout packet, bool bf16) {
         const bool packed = packet != common::ScaleLayout::None;
         const auto dec =
-            resolve_route(cfg, qtype, layout, gate_up_rows, t, k, policy, packed, SIZE_MAX,
+            resolve_route(cfg, qtype, layout, gate_up_rows, t, k, policy, packed, budget,
                              common::ProjectionKind::SwiGlu, has_bias, false, bf16, 0, packet);
         if (!dec.found) {
             need_linear = true;
@@ -533,7 +556,7 @@ std::size_t sm12x_linear_candidates_workspace_bytes(const TargetLinearConfig& cf
             est.linear_ws = linear_ws;
             return est;
         },
-        true, opaque, cfg.candidates_occ);
+        opaque, cfg.candidates_occ);
 }
 
 std::vector<common::tuning::PoolDescriptorInfo>
@@ -607,7 +630,8 @@ sm12x_inspect_linear_pool(const TargetLinearConfig& cfg, QType qtype, QuantLayou
                           std::int32_t n, std::int32_t k, std::int32_t tokens,
                           ActivationPolicy policy, bool has_bias, bool has_residual,
                           bool prequantized, common::ProjectionKind kind, bool has_bf16_input,
-                          int split_bm_gcd, common::ScaleLayout packet_layout) {
+                          int split_bm_gcd, common::ScaleLayout packet_layout,
+                          std::size_t workspace_limit) {
     const auto pool = pool_for_qtype(cfg, qtype, layout, kind);
     const common::LinearProblemDesc p{qtype,
                                       layout,
@@ -621,7 +645,8 @@ sm12x_inspect_linear_pool(const TargetLinearConfig& cfg, QType qtype, QuantLayou
                                       split_bm_gcd,
                                       packet_layout,
                                       prequantized,
-                                      kind};
+                                      kind,
+                                      workspace_limit};
     std::vector<common::tuning::PoolCandidateInfo> out;
     const auto best = rank(cfg, p, pool, SwiGluPacketKind::None,
                            [&](const KernelDescriptor& d, const common::KernelMeta& meta,
@@ -649,7 +674,7 @@ sm12x_inspect_linear_pool(const TargetLinearConfig& cfg, QType qtype, QuantLayou
                                info.workspace_bytes       = plan.workspace_bytes;
                                info.est_us                = price;
                                out.push_back(std::move(info));
-                           });
+                           }, true);
     for (auto& candidate : out) {
         candidate.selected_by_heuristic = best.found && best.kernel_id == candidate.kernel_id &&
                                           best.split_k.mode == candidate.split_k.mode &&

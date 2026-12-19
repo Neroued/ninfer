@@ -18,8 +18,6 @@ enum Q4KernelId : std::uint32_t {
     // GEMV (T=1)
     kQ4Gemv_R4_W1 = 7001,
     kQ4Gemv_R4_W4 = 7002,
-    // Legacy sm12x_route.cpp reference only; not compiled or registered.
-    kQ4Gemv_R1_W8 = 7003,
     // Direct zero-SMEM register-reusing SIMT (T=1..8)
     kQ4Direct_R1_T1_W4 = 7004,
     kQ4Direct_R2_T1_W4 = 7005,

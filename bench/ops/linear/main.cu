@@ -19,6 +19,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <fstream>
@@ -131,7 +132,7 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
     std::string cand_csv_out;
     std::string desc_csv_out;
     std::string op_mode = "linear"; // linear | split | swiglu | candidates | quant | swiglu_to_packet
-    std::vector<std::int32_t> segments;
+    std::vector<std::int32_t> segments, workspace_range;
     std::int32_t topk         = 16;
     std::int32_t token_domain = 0;
     float clamp_limit         = 0.0F;
@@ -169,6 +170,7 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
         else if (arg == "--dump-descriptors") desc_csv_out = next();
         else if (arg == "--op") op_mode = next();
         else if (arg == "--segments") segments = parse_tokens(next());
+        else if (arg == "--workspace-range") workspace_range = parse_tokens(next());
         else if (arg == "--topk") topk = std::stoi(next());
         else if (arg == "--token-domain") token_domain = std::stoi(next());
         else if (arg == "--clamp") clamp_limit = std::stof(next());
@@ -177,7 +179,7 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
             std::printf(
                 "Usage: ninfer_bench_linear --probe-hw | --qtype BF16|Q4|Q5|Q6|Q8|FP8|NVFP4|NVFP4_MUL|MXFP8|FP8_BLOCK_FP32\n"
                 "  --batch-file PATH runs whitespace-separated argument lists, one per line.\n"
-                "  --policy a16|a8|a4 --n N --k K --tokens T1,T2,...\n"
+                "  --policy a16|a8|a4 --n N --k K --tokens T1,T2,... [--workspace-range MIN,MAX]\n"
                 "  [--op linear|pair|split|swiglu|candidates|quant|swiglu_to_packet]\n"
                 "  [--prequantized|--opaque-only] [--body-timing] [--graph-batch N] [--graph 0|1] [--cache cold|warm] [--sweep-pool] [--cublaslt]\n"
                 "  [--bias] [--residual] [--warmup N] [--repeat N] [--flush-mib M] [--csv-out PATH]\n");
@@ -231,6 +233,17 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
     std::int32_t max_t = *std::max_element(tokens.begin(), tokens.end());
     std::int32_t min_t = *std::min_element(tokens.begin(), tokens.end());
 
+    // A long sweep can span multiple tickets. Plan each shard over the
+    // original token range so its logical workspace and pool stay identical.
+    if (!workspace_range.empty()) {
+        if (workspace_range.size() != 2 || workspace_range[0] <= 0 ||
+            workspace_range[0] > min_t || workspace_range[1] < max_t) {
+            throw std::invalid_argument("--workspace-range must span the measured tokens");
+        }
+        min_t = workspace_range[0];
+        max_t = workspace_range[1];
+    }
+    const auto prep_start = std::chrono::steady_clock::now();
     TestWeightBundle wb{};
     if (qtype == QType::BF16) {
         const std::size_t w_elems = static_cast<std::size_t>(n) * static_cast<std::size_t>(k);
@@ -290,9 +303,16 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
     if (!context || context->bytes() != requested.flush_bytes) {
         context = std::make_unique<L2FlushContext>(dev, flush_mib << 20);
         (void)loaded_clock_mhz();
-        context->wake_clocks(dev,1300);
+        context->wake_clocks(dev, 1300);
+    } else {
+        // Creating a large weight on the host can send the device back to idle
+        // between cases, even though the batch shares the eviction buffer.
+        // After extended host work, allow one telemetry interval to pass
+        // under load as well, so NVML does not report a stale idle clock.
+        const auto elapsed = std::chrono::steady_clock::now() - prep_start;
+        context->wake_clocks(dev, elapsed > std::chrono::milliseconds(100) ? 1300 : 350);
     }
-    const auto& flush = *context;
+    auto& flush = *context;
     CUDA_CHECK(cudaDeviceSynchronize());
 
     using common::ProjectionKind;
@@ -436,19 +456,28 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
         return 0;
     }
 
-    auto projection_work = [&](int t) {
-        const double reads = wb.model_weight_bytes + 2.0 * k * t + (has_bias ? 2.0 * n : 0.0) +
+    auto projection_work = [&](int t, bool consumes_bf16 = false) {
+        // Count logical encoded values and scales, excluding packet alignment.
+        // When a packet also carries BF16, the public route can read either view.
+        double activation = 2.0 * k * t;
+        if (prequantized && !consumes_bf16 && policy != ActivationPolicy::A16Only) {
+            if (policy == ActivationPolicy::AllowA4) activation = 9.0 / 16.0 * k * t;
+            else if (qtype == QType::FP8_E4M3FN_ROW_BF16) activation = (k + 4.0) * t;
+            else activation = 33.0 / 32.0 * k * t;
+        }
+        const double reads = wb.model_weight_bytes + activation + (has_bias ? 2.0 * n : 0.0) +
                              (has_residual ? 2.0 * n * t : 0.0);
         const double writes = op_mode == "candidates" ? 8.0 * (cand_kind == "top1_lse" ? 2 : topk) * t
                             : op_mode == "swiglu" ? 1.0 * n * t : 2.0 * n * t;
         const int count = op_mode == "pair" ? 2 : 1;
         return WorkloadModel{count * reads, count * writes, count * 2.0 * n * k * t, tc_peak};
     };
-    auto print_derived = [&](int t, const TimingStats& st) {
+    auto print_derived = [&](int t, const TimingStats& st, unsigned clock_mhz, std::size_t budget) {
         std::printf("%-6d %10.3f %10.3f %10.3f\n", t, st.median_us, st.min_us, st.p95_us);
         if (csv.is_open()) {
             csv << qtype_name(qtype) << "," << n << "," << k << "," << t << "," << st.median_us
-                << "," << st.min_us << "," << st.p95_us << ",,,,,," << op_mode << ",,,,,,,,\n";
+                << "," << st.min_us << "," << st.p95_us << ",,,,,," << op_mode << ",,,,,,,,,,"
+                << clock_mhz << "," << budget << "\n";
         }
     };
 
@@ -456,8 +485,8 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
     if (op_mode=="pair") {
         const auto samples=measure_pair(dev,wb.weight,d_x,d_out,tokens,policy,ws,mcfg,flush);
         for (std::size_t i=0;i<tokens.size();++i) {
-            audit.record(evaluate_roofline_check(hw_rf,samples[i],projection_work(tokens[i]),mcfg.cache));
-            print_derived(tokens[i],samples[i]);
+            audit.record(evaluate_roofline_check(hw_rf,samples[i].stats,projection_work(tokens[i]),mcfg.cache));
+            print_derived(tokens[i], samples[i].stats, samples[i].clock_mhz, ws_cap);
         }
         print_audit_footer(flush,mcfg,hw_rf,audit);
         return 0;
@@ -542,7 +571,7 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
                 }
             }
             audit.record(evaluate_roofline_check(hw_rf, st, work, mcfg.cache));
-            print_derived(t, st);
+            print_derived(t, st, loaded_clock_mhz(), derived_ws);
         }
         print_audit_footer(flush, mcfg, hw_rf, audit);
         return 0;
@@ -644,7 +673,7 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
             const auto layout=packet_layout(preq_ptr);
             const bool bf16=!preq_ptr || preq_ptr->bf16_view.data;
             const auto cands=common::tuning::inspect_linear_pool(qtype,wb.weight.layout,n,k,t,
-                policy,has_bias,has_residual,prequantized,kind,bf16,gcd,layout);
+                policy,has_bias,has_residual,prequantized,kind,bf16,gcd,layout,ws_cap);
             if (cands.empty()) throw std::runtime_error("empty candidate pool");
             if (sweep_pool) oracle_us=1e30;
             std::size_t legal=0;
@@ -680,7 +709,10 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
                     actual_us=std::to_string(cs.median_us);
                     min_us=std::to_string(cs.min_us);
                     p95_us=std::to_string(cs.p95_us);
-                    audit.record(evaluate_roofline_check(hw_rf,cs,projection_work(t),mcfg.cache));
+                    const bool reads_bf16 = c.act_path == common::ActivationPath::A16 ||
+                                            layout != d.scale_layout;
+                    audit.record(evaluate_roofline_check(hw_rf, cs, projection_work(t, reads_bf16),
+                                                         mcfg.cache));
                     if(cs.median_us<oracle_us) {
                         oracle_us=cs.median_us;
                         oracle_name=label;

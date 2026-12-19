@@ -94,9 +94,15 @@ constexpr std::array kDefaultFp8BlockDescriptors = std::to_array<KernelDescripto
     mk(kFp8BlockA8Tma_128x192_K128_S2, "fp8_block_a8_tma_128x192_k128_s2", KernelArchetype::TmaMma, 128, 192, 128, 1, 1, 81968,  64, 128, 1, kMaxT, 0.95, 0.88, 1.0, ActivationPath::A8, SplitKCapability::Both, true),
 });
 
-// Streamlined 8-kernel SwiGLU specialist pool (covers T=1 decode to T=2048+ prefill, A16 & A8,
-// including SwiGLU->Packet on TMA specialists 6045 / 6052 / 6055).
+// Packet output is restricted to the large TMA schedules.
 constexpr std::array kFp8BlockSwiGluDescriptors = std::to_array<KernelDescriptor>({
+    mk(kFp8BlockA8Tma_128x64_K128_S2,  "fp8_block_swiglu_a8_tma_128x64_k128_s2",  KernelArchetype::TmaMma, 128,  64, 128, 1, 2, 49200, 128, 128, 1, kMaxT, 0.93, 0.82, 1.0, ActivationPath::A8, SplitKCapability::None, true),
+    mk(kFp8BlockA8Tma_64x32_K128_S3,   "fp8_block_swiglu_a8_tma_64x32_k128_s3",   KernelArchetype::TmaMma,  64,  32, 128, 1, 2, 36928, 64, 128, 1, kMaxT, 0.90, 0.72, 1.0, ActivationPath::A8, SplitKCapability::None, true),
+    mk(kFp8BlockMma_32x16_K128,  "fp8_block_swiglu_mma_32x16_k128",  KernelArchetype::CpAsyncMma,  32, 16, 128, 1, 2, 24576, 32, 128, 1, kMaxT, 0.89, 0.72, 1.0),
+    mk(kFp8BlockMma_16x16_K128,  "fp8_block_swiglu_mma_16x16_k128",  KernelArchetype::CpAsyncMma,  16, 16, 128, 1, 2, 16384, 16, 128, 1, kMaxT, 0.88, 0.66, 0.9),
+    mk(kFp8BlockSliced_16x16_KW4,   "fp8_block_swiglu_sliced_16x16_kw4",   KernelArchetype::SlicedKMma, 16, 16,  512,  4, 2, 32768, 16, 128, 1, kMaxT, 0.92, 0.68, 0.8),
+    mk(kFp8BlockTma_64x64_K128_RG8,   "fp8_block_swiglu_tma_64x64_k128_rg8",   KernelArchetype::TmaMma,  64,  64, 128, 1, 1, 49184, 128, 128, 1, kMaxT, 0.93, 0.88, 1.1, ActivationPath::A16, SplitKCapability::None, true),
+    mk(kFp8BlockTma_128x128_K64_S3,   "fp8_block_swiglu_tma_128x128_k64_s3",   KernelArchetype::TmaMma, 128, 128,  64, 1, 1, 73776, 128, 128, 1, kMaxT, 0.94, 0.92, 1.1, ActivationPath::A16, SplitKCapability::None, true),
     mk(kFp8BlockSimt_T1_W8,            "fp8_block_swiglu_simt_t1_w8",            KernelArchetype::Gemv,       8,   1, 512, 1, 1,     0,   8, 128, 1,     1, 0.91, 0.01, 0.5),
     mk(kFp8BlockSliced_16x8_KW4,       "fp8_block_swiglu_sliced_16x8_kw4",       KernelArchetype::SlicedKMma, 16,  8, 512, 4, 2, 24576,  16, 128, 1, kMaxT, 0.92, 0.62, 0.8),
     mk(kFp8BlockSliced_32x16_KW4,      "fp8_block_swiglu_sliced_32x16_kw4",      KernelArchetype::SlicedKMma, 32, 16, 512, 4, 1, 32768,  32, 128, 1, kMaxT, 0.92, 0.70, 0.8),
@@ -121,7 +127,9 @@ namespace {
 template <std::size_t I>
 struct Fp8BlockSwiGluSpec {
     static constexpr auto& desc = fp8_block::kFp8BlockSwiGluDescriptors[I];
-    static constexpr bool packet_output = desc.archetype == KernelArchetype::TmaMma;
+    static constexpr bool packet_output = desc.id == fp8_block::kFp8BlockA8Tma_64x64_K128_S3 ||
+                                          desc.id == fp8_block::kFp8BlockA8Tma_128x128_K128_S2 ||
+                                          desc.id == fp8_block::kFp8BlockTma_128x128_K128_RG8;
     static constexpr auto meta  = []() constexpr {
         auto m          = detail::kernel_meta(QType::FP8_E4M3FN_BLOCK128X128_FP32, desc, 0, 0);
         m.split_k_cap   = common::SplitKCapability::None;

@@ -69,8 +69,8 @@ constexpr std::array kDefaultQ4Descriptors = std::to_array<KernelDescriptor>({
     mk(kQ4Direct_R4_T8_W4, "q4_direct_r4_t8_w4", KernelArchetype::Simt, 4, 8, 1024, 4, 4, 4,  0,    1, 128, 0, 4, 16, 0.90, 0.14, 0.6),
     mk(kQ4Simt_R4_T2_W2,   "q4_simt_r4_t2_w2",   KernelArchetype::Simt, 4, 2, 1024, 2, 8, 3,  8192, 1, 128, 0, 2, 4,  0.90, 0.04, 0.6),
     mk(kQ4Simt_R4_T3_W2,   "q4_simt_r4_t3_w2",   KernelArchetype::Simt, 4, 3, 1024, 2, 8, 3,  8704, 1, 128, 0, 3, 6,  0.90, 0.06, 0.6),
-    // Sliced-K MMA (T=5..inf; min_tokens prevents T=4/T=8 routing waste; 7032 closes bm=32,bn=64 gap)
-    mk(kQ4Sliced_16x8_W4,     "q4_sliced_16x8_w4",     KernelArchetype::SlicedKMma, 16, 8,  256, 4, 4, 7, 16384, 1, 128, 0, 5,  kMaxT, 0.92, 0.56, 0.7, SplitKCapability::Uniform),
+    // The narrow 16x8 tile also parallelizes long reductions at T=1..4.
+    mk(kQ4Sliced_16x8_W4,     "q4_sliced_16x8_w4",     KernelArchetype::SlicedKMma, 16, 8,  256, 4, 4, 7, 16384, 1, 128, 0, 1,  kMaxT, 0.92, 0.56, 0.7, SplitKCapability::Uniform),
     mk(kQ4Sliced_16x16_W2,    "q4_sliced_16x16_w2",    KernelArchetype::SlicedKMma, 16, 16, 128, 2, 2, 8, 12288, 1, 128, 0, 5,  kMaxT, 0.91, 0.62, 0.8, SplitKCapability::Uniform),
     mk(kQ4Sliced_16x16_W4,    "q4_sliced_16x16_w4",    KernelArchetype::SlicedKMma, 16, 16, 256, 4, 4, 4, 24576, 1, 128, 0, 5,  kMaxT, 0.92, 0.66, 0.8, SplitKCapability::Uniform),
     mk(kQ4Sliced_16x16_W8,    "q4_sliced_16x16_w8",    KernelArchetype::SlicedKMma, 16, 16, 512, 8, 8, 4, 24576, 1, 128, 0, 5,  kMaxT, 0.92, 0.68, 0.8, SplitKCapability::Uniform),
@@ -98,9 +98,11 @@ constexpr std::array kDefaultQ4Descriptors = std::to_array<KernelDescriptor>({
     mk(kQ4TmaPref_64x256_K64_R64, "q4_tma_pref_64x256_k64_r64", KernelArchetype::TmaMma, 64,  256, 64,  1, 8, 2, 46080, 64,  128, 256, 129, kMaxT, 0.95, 0.94, 1.0,  SplitKCapability::Both),
 });
 
-// Independent curated 8-kernel Q4 SwiGLU specialist pool.
+// Paired Q4 uses BF16 output throughout.
 constexpr std::array kQ4SwigluDescriptors = std::to_array<KernelDescriptor>({
-    mk(kQ4Direct_R4_T2_W4,    "q4_swiglu_direct_r4_t2_w4",     KernelArchetype::Simt,       4,  2,   1024, 4, 4, 8, 0,     2,  128, 0,   1,   2,     0.94, 0.05, 0.6),
+    mk(kQ4Sliced_32x16_W4_S1, "q4_swiglu_sliced_32x16_w4_s1", KernelArchetype::SlicedKMma, 32, 16, 256, 4, 4, 6, 14336, 2, 128, 0, 9,  kMaxT, 0.92, 0.68, 0.8, SplitKCapability::None),
+    mk(kQ4Direct_R4_T1_W4, "q4_swiglu_direct_r4_t1_w4", KernelArchetype::Gemv, 4, 1, 1024, 4, 4, 8,  0, 2, 128, 0, 1, 1,  0.94, 0.01, 0.5),
+    mk(kQ4Direct_R4_T2_W4,    "q4_swiglu_direct_r4_t2_w4",     KernelArchetype::Simt,       4,  2,   1024, 4, 4, 6, 0,     2,  128, 0,   1,   2,     0.94, 0.05, 0.6),
     mk(kQ4Sliced_16x8_W4,     "q4_swiglu_sliced_16x8_w4",      KernelArchetype::SlicedKMma, 16, 8,   256,  4, 4, 7, 16384, 2,  128, 0,   3,   8,     0.92, 0.56, 0.7),
     mk(kQ4Sliced_16x16_W2,    "q4_swiglu_sliced_16x16_w2",     KernelArchetype::SlicedKMma, 16, 16,  128,  2, 2, 8, 12288, 2,  128, 0,   5,   kMaxT, 0.92, 0.62, 0.8),
     mk(kQ4TmaPref_32x32_K128, "q4_swiglu_tma_pref_32x32_k128", KernelArchetype::TmaMma,     32, 32,  128,  1, 4, 3, 29696, 32, 256, 256, 17,  kMaxT, 0.94, 0.84, 1.0),

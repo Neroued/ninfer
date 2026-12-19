@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Calibrate a dtype from cold --sweep-pool --dump-candidates CSV files.
 
-Example: calibrate_linear_v2.py --lib build/libninfer_linear_cost.so
+Example: calibrate_linear.py --lib build/libninfer_linear_cost.so
   --profile 5090=probe.json --samples 5090=bf16.csv --manifest suites
   --emit-header generated --report diagnostics.json
 
@@ -454,7 +454,7 @@ def emit(folder, dtype, tables):
         for op in ('linear', 'swiglu'):
             params, active = tables.get(op, ({}, {}))
             suffix = '_swiglu' if op == 'swiglu' else ''
-            print(f'inline constexpr std::array<common::KernelCalibV2, {len(params)}> k_{dtype}{suffix} = {{{{', file=out)
+            print(f'inline constexpr std::array<common::KernelCalib, {len(params)}> k_{dtype}{suffix} = {{{{', file=out)
             for kid, p in sorted(params.items()):
                 flags = sum(1 << i for i in active[kid])
                 print('    {' + ', '.join(map(str, [kid, *p, flags])) + '},', file=out)

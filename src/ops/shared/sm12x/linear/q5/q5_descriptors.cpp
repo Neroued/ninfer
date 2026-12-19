@@ -210,7 +210,7 @@ const DtypeLinearModule& get_q5_module() {
     }(std::make_index_sequence<q5::kQ5SwigluDescriptors.size()>{});
 
     static constexpr auto priors = [] {
-        std::array<common::KernelCalibV2, q5::kDefaultQ5Descriptors.size()> table{};
+        std::array<common::KernelCalib, q5::kDefaultQ5Descriptors.size()> table{};
         for (std::size_t i = 0; i < table.size(); ++i) {
             const auto& d     = q5::kDefaultQ5Descriptors[i];
             table[i].id       = d.id;

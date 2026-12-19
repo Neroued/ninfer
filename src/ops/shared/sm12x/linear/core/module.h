@@ -115,7 +115,7 @@ const DtypeLinearModule& bind_module() {
         return std::array{make_kernel_entry<DescriptorSpec<Q, Descriptors, I>>()...};
     }(std::make_index_sequence<Descriptors.size()>{});
     static constexpr auto priors = [] {
-        std::array<common::KernelCalibV2, Descriptors.size()> table{};
+        std::array<common::KernelCalib, Descriptors.size()> table{};
         for (std::size_t i = 0; i < table.size(); ++i) table[i].id = Descriptors[i].id;
         return table;
     }();

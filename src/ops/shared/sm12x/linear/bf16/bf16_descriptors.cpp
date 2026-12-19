@@ -214,7 +214,7 @@ const DtypeLinearModule& get_bf16_module() {
         return std::array{make_kernel_entry<bf16::Bf16SwiGluSpec<I>>()...};
     }(std::make_index_sequence<bf16::kBf16SwiGluDescriptors.size()>{});
     static constexpr auto priors = [] {
-        std::array<common::KernelCalibV2, bf16::kDefaultBf16Descriptors.size()> table{};
+        std::array<common::KernelCalib, bf16::kDefaultBf16Descriptors.size()> table{};
         for (std::size_t i = 0; i < table.size(); ++i) {
             table[i].id = bf16::kDefaultBf16Descriptors[i].id;
         }

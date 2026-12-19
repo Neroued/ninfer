@@ -12,7 +12,7 @@ using namespace ninfer;
 using namespace ninfer::ops;
 using namespace ninfer::ops::common;
 using namespace ninfer::ops::sm12x;
-using namespace ninfer::ops::sm12x::v2;
+using namespace ninfer::ops::sm12x::cost;
 
 TEST_CASE("Weight-dominated knees, saturation interpolation and two-pass auxiliary traffic") {
     CHECK(knee(134.5, 1000, 2) == 134.5);
@@ -48,7 +48,7 @@ TEST_CASE("Explicit streams, cycle and FLOP units and independent unpack through
                           .sm_clock_ghz      = 2};
     LinearProblemDesc p{.m = 128, .n = 128, .k = 1024, .has_bias = 1, .has_residual = 1};
     KernelMeta d{.prototype = CostPrototype::Memory, .bm = 128, .bn = 128};
-    KernelCalibV2 c{.bw_eff = 1, .comp_eff = 1, .deq_eff = 1, .cta_cycles_per_k = 4};
+    KernelCalib c{.bw_eff = 1, .comp_eff = 1, .deq_eff = 1, .cta_cycles_per_k = 4};
     const auto x = evaluate(h, p, d, c, {});
     CHECK(x.read_bytes == 2. * (128 * 1024 * 2 + 128 + 128 * 128));
     CHECK(x.write_bytes == 2. * 128 * 128);
@@ -159,7 +159,7 @@ TEST_CASE("Tail wave uses longest actual K slice and conserves scheduled work") 
     CHECK(waves[1].work_tiles == 51);
     const ChipHardwareProfile h{.sm_count = 8, .bf16_tflops = 1, .sm_clock_ghz = 2};
     const LinearProblemDesc p{.m = 704, .n = 64, .k = 17 * 64};
-    const KernelCalibV2 c{.comp_eff = 1};
+    const KernelCalib c{.comp_eff = 1};
     const auto split = evaluate(h, p, {}, c, {{SplitKMode::TailWave, 1, 8, 3, 8}});
     // The split CTAs fill the last wave. Charge the actual tail work
     // and the pipeline fill of the longest nine-step slice.

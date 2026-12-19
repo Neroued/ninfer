@@ -166,7 +166,7 @@ const DtypeLinearModule& get_fp8_block_module() {
     }(std::make_index_sequence<fp8_block::kFp8BlockSwiGluDescriptors.size()>{});
 
     static constexpr auto priors = [] {
-        std::array<common::KernelCalibV2, fp8_block::kDefaultFp8BlockDescriptors.size()> table{};
+        std::array<common::KernelCalib, fp8_block::kDefaultFp8BlockDescriptors.size()> table{};
         for (std::size_t i = 0; i < table.size(); ++i) {
             table[i].id = fp8_block::kDefaultFp8BlockDescriptors[i].id;
         }

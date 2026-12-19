@@ -273,7 +273,7 @@ const DtypeLinearModule& get_nvfp4_module() {
     }(std::make_index_sequence<nvfp4::kNvfp4SwigluDescriptors.size()>{});
 
     static constexpr auto priors = [] {
-        std::array<common::KernelCalibV2, nvfp4::kDefaultNvfp4Descriptors.size()> table{};
+        std::array<common::KernelCalib, nvfp4::kDefaultNvfp4Descriptors.size()> table{};
         for (std::size_t i = 0; i < table.size(); ++i) {
             const auto& d     = nvfp4::kDefaultNvfp4Descriptors[i];
             table[i].id       = d.id;

@@ -1,12 +1,12 @@
 #include "common/linear/cost_capi.h"
 #include "shared/sm12x/linear/fp8_common/native_raster.h"
-#include "shared/sm12x/linear/core/cost_model_v2.h"
+#include "shared/sm12x/linear/core/cost_model.h"
 
 namespace {
 using namespace ninfer;
 using namespace ninfer::ops;
 using namespace ninfer::ops::common;
-using namespace ninfer::ops::sm12x::v2;
+using namespace ninfer::ops::sm12x::cost;
 
 int check(const NinferCostHardware* h, const NinferCostProblem* p) {
     if (!h || !p) return -1;
@@ -105,7 +105,7 @@ KernelMeta convert(const NinferCostKernel& x, const NinferCostProblem& p) {
                 ProjectionKind(p.kind) == ProjectionKind::SwiGlu, x.id)};
 }
 
-KernelCalibV2 convert(const NinferCostCalib& x) {
+KernelCalib convert(const NinferCostCalib& x) {
     return {x.id,
             x.bw_eff,
             x.comp_eff,

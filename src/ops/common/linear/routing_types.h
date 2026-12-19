@@ -72,7 +72,7 @@ struct KernelMeta {
     RasterOrder fixed_raster = RasterOrder::TokenFast; // Static raster when supports_dynamic_raster == 0.
 };
 
-struct KernelCalibV2 {
+struct KernelCalib {
     std::uint32_t id = 0;
     double bw_eff = 0.85;
     double comp_eff = 0.70;

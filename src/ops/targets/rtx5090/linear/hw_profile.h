@@ -1,7 +1,7 @@
 #pragma once
 
 #include "../hw_profile.h"
-#include "shared/sm12x/linear/core/cost_model_v2.h"
+#include "shared/sm12x/linear/core/cost_model.h"
 
 namespace ninfer::ops::target_linear {
 
@@ -17,9 +17,9 @@ scaled_aux(common::AuxKernelCostModel a, const common::ChipHardwareProfile& hw) 
 
 // GraphBody intercepts exclude the common node increment. Unpack rates are
 // normalized from measured chip throughput to the target's steady clock.
-inline constexpr sm12x::v2::PathMeasurements
+inline constexpr sm12x::cost::PathMeasurements
 path_measurements(QType q, common::ScaleLayout layout, const common::ChipHardwareProfile& hw) {
-    sm12x::v2::PathMeasurements x{};
+    sm12x::cost::PathMeasurements x{};
     x.uniform_reduce = {2.63835377936, 1813.96686665, 0, 1, 4207.76866443};
     x.tail_reduce    = {2.70235380103, 2194.28554164, 0, 1, 2194.28554164};
     switch (q) {

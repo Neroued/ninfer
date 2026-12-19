@@ -250,7 +250,7 @@ const DtypeLinearModule& get_mxfp8_module() {
     }(std::make_index_sequence<mxfp8::kMxfp8SwigluDescriptors.size()>{});
 
     static constexpr auto priors = [] {
-        std::array<common::KernelCalibV2, mxfp8::kDefaultMxfp8Descriptors.size()> table{};
+        std::array<common::KernelCalib, mxfp8::kDefaultMxfp8Descriptors.size()> table{};
         for (std::size_t i = 0; i < table.size(); ++i) {
             const auto& d     = mxfp8::kDefaultMxfp8Descriptors[i];
             table[i].id       = d.id;

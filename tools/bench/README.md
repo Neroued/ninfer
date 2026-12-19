@@ -3,7 +3,7 @@
 NInfer v2 divides performance evaluation into three orthogonal layers:
 
 1. **Layer 1 — Op & Comm Microbenchmarks** (`bench/ops/`, `bench/comm/`): Kernel roofline and collective latency.
-   - [Linear cost calibration](#linear-cost-calibration) uses `gen_linear_suites.py` and `calibrate_linear_v2.py`.
+   - [Linear cost calibration](#linear-cost-calibration) uses `gen_linear_suites.py` and `calibrate_linear.py`.
 2. **Layer 2 — Engine Direct Benchmark** (`apps/ninfer-bench`): In-process `EngineRuntime` micro-harness with synthetic token sweeps, `--prefix-hit-ratio`, and `--profile-measured` (`cudaProfilerStart/Stop` + NVTX) for `nsys`.
 3. **Layer 3 — Native End-to-End Serving Benchmark** (`tools/bench/serve/`): Pure Python standard-library suite targeting `ninfer-serve`'s native HTTP/SSE APIs (`GET /v1/system/info`, `GET /stats`, `POST /v1/responses/input_tokens`, and `X-NInfer-Metrics: 1`). Zero log scraping, zero third-party pip dependencies.
 
@@ -84,12 +84,12 @@ python3 tools/bench/gen_linear_suites.py --arch sm12x --self-check --output out/
 python3 tools/bench/check_linear_cost_abi.py build-cpu-rel
 ```
 
-The generator expands production tokens before excluding production keys. Use `--production PATH...` to supply the complete production CSV set for a different target. Use only the Train and Val manifests during calibration. Keep Held-Out sealed until final acceptance. For SM12x, `Production.csv` lists the expanded application cases, including split segments, candidates, epilogues and opaque activation packets. Reserve the legacy frozen keys for exclusion. Use `--prequantized` for prepacked calibration samples and `--opaque-only` for production packets without a BF16 view.
+The generator expands production tokens before excluding production keys. Use `--production PATH...` to supply the complete production CSV set for a different target. Use only the Train and Val manifests during calibration. Keep Held-Out sealed until final acceptance. For SM12x, `Production.csv` lists the expanded application cases, including split segments, candidates, epilogues and opaque activation packets. Reserve the frozen acceptance keys for exclusion. Use `--prequantized` for prepacked calibration samples and `--opaque-only` for production packets without a BF16 view.
 
 Capture the target's `ninfer_bench_linear --probe-hw` JSON and use `--sweep-pool --dump-candidates PATH` with cold operands, GraphBody and one invocation per sample. Use `--cache cold --graph 1 --body-timing --graph-batch 1` and flush at least 256 MiB or three times L2, whichever is larger. Each sample records its clock and the workspace budget of the public route. When splitting one long sweep across jobs, pass the full original token interval to each shard with `--workspace-range MIN,MAX`. Pass one dtype per fit. The FP8 block and NVFP4 scale variants share their respective tables. Check alias parity separately when fitting only the primary format. Linear and SwiGLU use independent parameters and share a generated header. Repeat `--samples SKU=PATH` for additional CSVs. For `ivcore30`, supply both `oam` and `pcie` profiles and their respective samples. Spark is calibrated separately from desktop GPUs.
 
 ```bash
-python3 tools/bench/calibrate_linear_v2.py --lib build-cpu-rel/libninfer_linear_cost.so \
+python3 tools/bench/calibrate_linear.py --lib build-cpu-rel/libninfer_linear_cost.so \
   --manifest out/suites --profile 5090=out/probe.json \
   --samples 5090=out/train.csv --samples 5090=out/val.csv \
   --emit-header out/coefficients --report out/report.json

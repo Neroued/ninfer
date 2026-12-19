@@ -1,10 +1,10 @@
 #pragma once
 
-#include "shared/sm12x/linear/core/cost_model_v2.h"
+#include "shared/sm12x/linear/core/cost_model.h"
 
 #include <array>
 
-namespace ninfer::ops::sm12x::v2 {
+namespace ninfer::ops::sm12x::cost {
 struct Tier2Key {
     std::uint32_t sku;
     QType dtype;
@@ -42,4 +42,4 @@ public:
         return nullptr;
     }
 };
-} // namespace ninfer::ops::sm12x::v2
+} // namespace ninfer::ops::sm12x::cost

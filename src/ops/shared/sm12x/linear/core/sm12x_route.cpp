@@ -13,26 +13,25 @@
 #include <array>
 #include <bit>
 #include <numeric>
-#include "shared/sm12x/linear/core/cost_model_v2.h"
 #include "shared/sm12x/linear/core/module.h"
 #include <stdexcept>
 #include <string>
 
 namespace ninfer::ops::sm12x {
 
-BoundModule bind_target_module(QType qtype, std::span<const common::KernelCalibV2> calibration,
-                               std::span<const common::KernelCalibV2> swiglu_calibration) {
+BoundModule bind_target_module(QType qtype, std::span<const common::KernelCalib> calibration,
+                               std::span<const common::KernelCalib> swiglu_calibration) {
     const auto& module = module_for(qtype);
     auto bind          = [](std::span<const KernelEntry> entries,
-                   std::span<const common::KernelCalibV2> fitted,
-                   std::span<const common::KernelCalibV2> priors) {
+                   std::span<const common::KernelCalib> fitted,
+                   std::span<const common::KernelCalib> priors) {
         std::vector<BoundKernel> pool;
         pool.reserve(entries.size());
         for (const auto& entry : entries) {
             auto occ = entry.probe_occ_variants();
             if (occ.steps.empty())
                 throw std::logic_error(std::string("missing occupancy for ") + entry.name);
-            common::KernelCalibV2 calib{entry.meta.id};
+            common::KernelCalib calib{entry.meta.id};
             for (const auto& row : priors)
                 if (row.id == entry.meta.id) calib = row;
             for (const auto& row : fitted)
@@ -251,8 +250,8 @@ void enumerate_kernel(const TargetLinearConfig& cfg, const common::LinearProblem
     for (const auto mode : {SplitKMode::None, SplitKMode::Uniform, SplitKMode::TailWave}) {
         if (mode != SplitKMode::None && !(int(mode) & int(d.split_k_cap))) continue;
         const auto meta = variant_meta(kernel, p, mode);
-        v2::enumerate(
-            cfg.hw, p, meta, [&](const v2::Plan& plan) { emit(meta, plan); }, rasters, mode);
+        cost::enumerate(
+            cfg.hw, p, meta, [&](const cost::Plan& plan) { emit(meta, plan); }, rasters, mode);
     }
 }
 
@@ -265,13 +264,13 @@ common::RouteDecision rank(const TargetLinearConfig& cfg, const common::LinearPr
         const auto& kernel = pool[i];
         if (!packet_eligible(*kernel.entry, p, output)) continue;
         const auto path = cfg.path_measurements(p.qtype, kernel.entry->meta.scale_layout, cfg.hw);
-        enumerate_kernel(cfg, p, kernel, [&](const common::KernelMeta& d, const v2::Plan& plan) {
+        enumerate_kernel(cfg, p, kernel, [&](const common::KernelMeta& d, const cost::Plan& plan) {
             if (output != SwiGluPacketKind::None && plan.split.mode != SplitKMode::None) return;
             const double price =
-                v2::evaluate(cfg.hw, p, d, kernel.calibration, plan, path).total_us;
+                cost::evaluate(cfg.hw, p, d, kernel.calibration, plan, path).total_us;
             emit(*kernel.entry->descriptor, d, plan, price);
             if (all_rasters) {
-                const auto chosen = v2::choose_raster(cfg.hw, p, d);
+                const auto chosen = cost::choose_raster(cfg.hw, p, d);
                 if (plan.raster.order != chosen.order || plan.raster.group_size != chosen.group_size)
                     return;
             }
@@ -348,7 +347,7 @@ candidates::LinearRouteEstimate estimate_linear(const TargetLinearConfig& cfg, Q
                                        common::ProjectionKind::Linear, has_bias);
     const auto& kernel = pool_for_qtype(cfg, qtype, layout)[dec.kernel_index];
     const common::LinearProblemDesc p{qtype, layout, m, n, k, policy, has_bias};
-    return {dec.est_us, v2::workspace_bytes(p, kernel.entry->meta, dec.split_k)};
+    return {dec.est_us, cost::workspace_bytes(p, kernel.entry->meta, dec.split_k)};
 }
 
 } // namespace detail
@@ -401,7 +400,7 @@ std::size_t sm12x_linear_workspace_bytes(const TargetLinearConfig& cfg, QType qt
                 probe.n = tokens;
                 enumerate_kernel(
                     cfg, probe, kernel,
-                    [&](const auto&, const v2::Plan& plan) {
+                    [&](const auto&, const cost::Plan& plan) {
                         peak = std::max(peak, plan.workspace_bytes);
                         if (t <= covered + 1) covered = std::max(covered, tokens);
                     },
@@ -487,7 +486,7 @@ std::size_t sm12x_linear_swiglu_workspace_bytes(const TargetLinearConfig& cfg, Q
                                           packed,
                                           common::ProjectionKind::SwiGlu};
         peak =
-            std::max(peak, v2::workspace_bytes(p, pool[dec.kernel_index].entry->meta, dec.split_k));
+            std::max(peak, cost::workspace_bytes(p, pool[dec.kernel_index].entry->meta, dec.split_k));
     };
     for (int t = min_tokens; t <= max_tokens; ++t) {
         consider(t, common::ScaleLayout::None, true);
@@ -650,7 +649,7 @@ sm12x_inspect_linear_pool(const TargetLinearConfig& cfg, QType qtype, QuantLayou
     std::vector<common::tuning::PoolCandidateInfo> out;
     const auto best = rank(cfg, p, pool, SwiGluPacketKind::None,
                            [&](const KernelDescriptor& d, const common::KernelMeta& meta,
-                               const v2::Plan& plan, double price) {
+                               const cost::Plan& plan, double price) {
                                common::tuning::PoolCandidateInfo info{};
                                info.kernel_id             = d.id;
                                info.name                  = d.name;

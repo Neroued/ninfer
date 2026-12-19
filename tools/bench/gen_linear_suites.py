@@ -68,7 +68,7 @@ def regime(sku, dtype, policy, n, k, t, *, packets=False):
 def production_matrix(paths, arch):
     if arch != 'sm12x':
         return
-    # Legacy frozen acceptance inputs remain reserved in the exclusion set.
+    # Frozen acceptance inputs remain reserved in the exclusion set.
     for path in paths:
         with path.open() as f:
             first = f.readline()

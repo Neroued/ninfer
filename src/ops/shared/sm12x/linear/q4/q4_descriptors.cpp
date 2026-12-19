@@ -217,7 +217,7 @@ const DtypeLinearModule& get_q4_module() {
     }(std::make_index_sequence<q4::kQ4SwigluDescriptors.size()>{});
 
     static constexpr auto priors = [] {
-        std::array<common::KernelCalibV2, q4::kDefaultQ4Descriptors.size()> table{};
+        std::array<common::KernelCalib, q4::kDefaultQ4Descriptors.size()> table{};
         for (std::size_t i = 0; i < table.size(); ++i) {
             const auto& d     = q4::kDefaultQ4Descriptors[i];
             table[i].id       = d.id;

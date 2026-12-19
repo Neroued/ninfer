@@ -181,7 +181,7 @@ const DtypeLinearModule& get_fp8_row_module() {
     }(std::make_index_sequence<fp8_row::kFp8RowSwigluDescriptors.size()>{});
 
     static constexpr auto priors = [] {
-        std::array<common::KernelCalibV2, fp8_row::kDefaultFp8RowDescriptors.size()> table{};
+        std::array<common::KernelCalib, fp8_row::kDefaultFp8RowDescriptors.size()> table{};
         for (std::size_t i = 0; i < table.size(); ++i) {
             const auto& d      = fp8_row::kDefaultFp8RowDescriptors[i];
             table[i].id        = d.id;

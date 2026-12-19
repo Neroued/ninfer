@@ -63,7 +63,7 @@ consteval KernelEntry make_kernel_entry() {
 
 struct DtypeLinearModule {
     std::span<const KernelEntry> linear, swiglu;
-    std::span<const common::KernelCalibV2> calibration;
+    std::span<const common::KernelCalib> calibration;
 };
 
 const DtypeLinearModule& get_bf16_module();

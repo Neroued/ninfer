@@ -6,10 +6,10 @@ from pathlib import Path
 import subprocess
 import sys
 
-from calibrate_linear_v2 import ABI_VERSION, Calib, PRIOR, Sample, library, fill, hardware_profile
+from calibrate_linear import ABI_VERSION, Calib, PRIOR, Sample, library, fill, hardware_profile
 
 build = Path(sys.argv[1]).resolve()
-test = build / 'tests/unit_cpu/test_linear_cost_model_v2'
+test = build / 'tests/unit_cpu/test_linear_cost_model'
 hw = dict(version=ABI_VERSION, arch=1, sm_count=16, sm_clock_ghz=2.65, hbm_bw_gbps=1000,
           l2_bw_gbps=4000, l2_bytes=16 << 20, bf16_tflops=100, launch_overhead_us=3,
           bw_sat_fraction=.35)

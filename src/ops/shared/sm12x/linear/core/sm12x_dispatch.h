@@ -11,7 +11,6 @@
 #include "ninfer/ops/linear/linear_swiglu.h"
 #include "common/linear/pool_diagnostics.h"
 #include "shared/sm12x/linear/core/cost_model.h"
-#include "shared/sm12x/linear/core/cost_model_v2.h"
 
 #include "shared/sm12x/linear/core/registry.h"
 #include "shared/sm12x/linear/candidates/candidates_cost.h"
@@ -26,19 +25,19 @@ namespace ninfer::ops::sm12x {
 struct BoundKernel {
     const KernelEntry* entry;
     OccLadder occupancy;
-    common::KernelCalibV2 calibration;
+    common::KernelCalib calibration;
 };
 
 struct BoundModule {
     std::vector<BoundKernel> linear, swiglu;
 };
 
-BoundModule bind_target_module(QType qtype, std::span<const common::KernelCalibV2> calibration,
-                               std::span<const common::KernelCalibV2> swiglu_calibration);
+BoundModule bind_target_module(QType qtype, std::span<const common::KernelCalib> calibration,
+                               std::span<const common::KernelCalib> swiglu_calibration);
 
 struct TargetLinearConfig {
     common::ChipHardwareProfile hw{};
-    v2::PathMeasurements (*path_measurements)(QType, common::ScaleLayout,
+    cost::PathMeasurements (*path_measurements)(QType, common::ScaleLayout,
                                               const common::ChipHardwareProfile&);
     common::AuxKernelCostModel swiglu_post;
     std::vector<candidates::CandidatesOccInfo> candidates_occ;

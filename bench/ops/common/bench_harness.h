@@ -49,32 +49,23 @@ fill_f32_uniform_kernel(float* __restrict__ dst, std::size_t n, std::uint64_t se
     }
 }
 
+// One contiguous 8 KiB read per CTA. Disjoint output storage keeps every vector
+// observable without consuming any of the requested eviction footprint.
+inline constexpr unsigned kReadThreads = 512;
+
 static __global__ void l2_flush_read_kernel(const uint4* __restrict__ buf, std::size_t n,
-                                            uint4* __restrict__ sink) {
-    uint4 acc{0, 0, 0, 0};
-    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
-         i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
-        const uint4 v = buf[i];
-        acc.x ^= v.x;
-        acc.y ^= v.y;
-        acc.z ^= v.z;
-        acc.w ^= v.w;
-    }
-    // Warp-size agnostic block XOR reduction (portable across 32-lane and 64-lane GPUs).
-    __shared__ uint4 sm_buf[256];
-    sm_buf[threadIdx.x] = acc;
+                                            unsigned* __restrict__ sink) {
+    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * kReadThreads + threadIdx.x;
+    const auto v = i < n ? buf[i] : uint4{};
+    __shared__ unsigned partial[kReadThreads];
+    partial[threadIdx.x] = v.x ^ v.y ^ v.z ^ v.w;
     __syncthreads();
-    for (unsigned stride = blockDim.x >> 1; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) {
-            const uint4 o = sm_buf[threadIdx.x + stride];
-            sm_buf[threadIdx.x].x ^= o.x;
-            sm_buf[threadIdx.x].y ^= o.y;
-            sm_buf[threadIdx.x].z ^= o.z;
-            sm_buf[threadIdx.x].w ^= o.w;
-        }
+#pragma unroll
+    for (unsigned stride = kReadThreads / 2; stride; stride >>= 1) {
+        if (threadIdx.x < stride) partial[threadIdx.x] ^= partial[threadIdx.x + stride];
         __syncthreads();
     }
-    if (threadIdx.x == 0) { sink[blockIdx.x] = sm_buf[0]; }
+    if (!threadIdx.x) sink[blockIdx.x] = partial[0];
 }
 
 // Portable register-only clock conditioning kernel (touches neither inputs nor L2 flush buffer).
@@ -100,8 +91,7 @@ struct NoopRestore {
 // Authoritative RAII L2 eviction & live-bandwidth calibration context shared across all bench/ops/.
 class L2FlushContext {
 public:
-    static constexpr std::size_t kSinkVecs = 1024;
-    static constexpr std::size_t kMinUsableBytes = (kSinkVecs + 1ULL) * sizeof(uint4);
+    static constexpr std::size_t kMinUsableBytes = 1025ULL * sizeof(uint4);
 
     explicit L2FlushContext(const DeviceContext& dev, std::size_t requested_bytes = 0)
         : device_id_(dev.device_id()), sm_count_(std::max(1, dev.multiprocessor_count())) {
@@ -132,7 +122,10 @@ public:
                          plan_.flush_bytes >> 20, plan_.l2_multiplier,
                          static_cast<double>(plan_.device_l2_bytes) / (1024.0 * 1024.0));
         }
+        const auto vecs = plan_.flush_bytes / sizeof(uint4);
+        blocks_ = static_cast<unsigned>((vecs + kReadThreads - 1) / kReadThreads);
         buf_ = DeviceBuffer(device_id_, plan_.flush_bytes);
+        sink_ = DeviceBuffer(device_id_, blocks_ * sizeof(unsigned));
         const auto stream = ninfer::cuda_stream_of(dev.compute_view());
         fill_f32_uniform_kernel<<<1024, 256, 0, stream>>>(
             reinterpret_cast<float*>(buf_.data()), plan_.flush_bytes / sizeof(float),
@@ -162,10 +155,7 @@ public:
         } else if (err == cudaErrorNotSupported) {
             (void)cudaGetLastError();
         }
-        const auto* vec_base   = reinterpret_cast<const uint4*>(buf_.data()) + kSinkVecs;
-        auto* sink             = reinterpret_cast<uint4*>(buf_.data());
-        const std::size_t vecs = (plan_.flush_bytes / sizeof(uint4)) - kSinkVecs;
-        l2_flush_read_kernel<<<1024, 256, 0, stream>>>(vec_base, vecs, sink);
+        read_all(stream);
         CUDA_CHECK(cudaGetLastError());
     }
 
@@ -182,13 +172,10 @@ public:
     double wake_clocks(const DeviceContext& dev, int min_ms = 350) {
         validate_ready();
         const auto wake_stream = ninfer::cuda_stream_of(dev.compute_view());
-        const auto* vec_base   = reinterpret_cast<const uint4*>(buf_.data()) + kSinkVecs;
-        auto* sink             = reinterpret_cast<uint4*>(buf_.data());
-        const std::size_t vecs = (plan_.flush_bytes / sizeof(uint4)) - kSinkVecs;
         const auto t_start     = std::chrono::steady_clock::now();
         do {
             for (int wi = 0; wi < 16; ++wi) {
-                l2_flush_read_kernel<<<1024, 256, 0, wake_stream>>>(vec_base, vecs, sink);
+                read_all(wake_stream);
             }
             CUDA_CHECK(cudaStreamSynchronize(wake_stream));
         } while (std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -209,10 +196,10 @@ public:
         constexpr int kCalibPasses = 5;
         std::vector<double> pass_gbs;
         pass_gbs.reserve(kCalibPasses);
-        const double read_bytes = static_cast<double>(vecs) * static_cast<double>(sizeof(uint4));
+        const double read_bytes = static_cast<double>(plan_.flush_bytes / sizeof(uint4) * sizeof(uint4));
         for (int p = 0; p < kCalibPasses; ++p) {
             CUDA_CHECK(cudaEventRecord(ev_a, wake_stream));
-            l2_flush_read_kernel<<<1024, 256, 0, wake_stream>>>(vec_base, vecs, sink);
+            read_all(wake_stream);
             CUDA_CHECK(cudaEventRecord(ev_b, wake_stream));
             CUDA_CHECK(cudaEventSynchronize(ev_b));
             float ms = 0.0F;
@@ -233,7 +220,14 @@ private:
     int sm_count_             = 1;
     std::uint64_t clock_khz_  = 1500000ULL;
     FlushPlan plan_{};
-    mutable DeviceBuffer buf_;
+    void read_all(cudaStream_t stream) const {
+        l2_flush_read_kernel<<<blocks_, kReadThreads, 0, stream>>>(
+            reinterpret_cast<const uint4*>(buf_.data()), plan_.flush_bytes / sizeof(uint4),
+            reinterpret_cast<unsigned*>(sink_.data()));
+    }
+
+    unsigned blocks_ = 0;
+    mutable DeviceBuffer buf_, sink_;
     double live_read_gbs_     = 0.0;
 };
 

@@ -924,12 +924,13 @@ bool try_execute_fused_swiglu(const TargetLinearConfig& cfg, const __nv_bfloat16
     if (!out_pkt) {
         const auto logits = common::align_up<256>(std::size_t(gate_up_w.n) * t * 2);
         if (workspace.remaining_bytes() >= logits) {
-            const auto linear = resolve_route(cfg, gate_up_w.qtype, gate_up_w.layout,
-                gate_up_w.n, t, gate_up_w.k, eff_pol, prequantized, workspace.remaining_bytes() - logits,
-                common::ProjectionKind::Linear, bias, false, x_bf16, 0, layout);
+            const auto linear = resolve_route(
+                cfg, gate_up_w.qtype, gate_up_w.layout, gate_up_w.n, t, gate_up_w.k, eff_pol,
+                prequantized, workspace.remaining_bytes() - logits, common::ProjectionKind::Linear,
+                bias, false, x_bf16, 0, layout, SwiGluPacketKind::None, /*throw_on_miss=*/false);
             const double post = common::eval_aux_l2_blended(cfg.hw, cfg.swiglu_post,
                 3. * gate_up_w.n * t);
-            if (linear.est_us + post < dec.est_us) return false;
+            if (linear.found && linear.est_us + post < dec.est_us) return false;
         }
     }
     const auto& entry = module_for(gate_up_w.qtype).swiglu[dec.kernel_index];
@@ -1088,7 +1089,8 @@ static HwOccInfo probe_shape(QType qtype, const KernelDescriptor& d, int sm_coun
 
     HwOccInfo info{};
     OccProbeScope scope(&info);
-    const int m = common::round_up(256, std::lcm(d.bm, d.align_m));
+    const int m = common::round_up(256, std::lcm(d.bm, d.align_m)) +
+                  (!v.full && d.bn == 1 && (d.align_m % d.bm) != 0 ? d.align_m : 0);
     const int n = std::clamp(v.full ? d.bn : std::max(1, d.bn - 1), d.min_tokens, d.max_tokens);
     common::SplitKPlan split{};
     if (v.split == SplitKMode::Uniform) split = {v.split, 2};
@@ -1228,7 +1230,10 @@ OccLadder detail::probe_descriptor(QType qtype, const KernelDescriptor& d) {
     const bool tiled = qtype == QType::MXFP8 && d.act_path == ActivationPath::A8 &&
                        d.archetype == KernelArchetype::TmaMma;
     for (bool full : {true, false}) {
-        if (!full && d.bn == 1) continue;
+        if (!full && d.bn == 1 &&
+            (d.align_m % d.bm == 0 ||
+             (qtype == QType::BF16 && meta.prototype == common::CostPrototype::Memory)))
+            continue;
         for (auto sk : {SplitKMode::None, SplitKMode::Uniform, SplitKMode::TailWave}) {
             if (sk != SplitKMode::None && !(int(sk) & int(d.split_k_cap))) continue;
             for (auto ep : {common::EpilogueMask::Pure, common::EpilogueMask::Bias,

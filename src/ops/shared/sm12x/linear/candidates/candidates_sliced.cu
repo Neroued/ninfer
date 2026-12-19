@@ -19,7 +19,10 @@ struct KeyOutput {
     __device__ void store(int row, int token, float score) const {
         const int id = params.id(row);
         keys[static_cast<std::int64_t>(token) * params.rows + row] =
-            static_cast<std::int64_t>(common::score_id_order_key(params.add_bias(row, score), id));
+            (id != INT_MAX)
+                ? static_cast<std::int64_t>(
+                      common::score_id_order_key(params.add_bias(row, score), id))
+                : 0LL;
     }
 };
 

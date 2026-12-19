@@ -30,7 +30,8 @@ resolve_route(const TargetLinearConfig& cfg, QType qtype, QuantLayout layout, st
               common::ProjectionKind kind = common::ProjectionKind::Linear, bool has_bias = false,
               bool has_residual = false, bool has_bf16_input = true, int split_bm_gcd = 0,
               common::ScaleLayout packet_layout = common::ScaleLayout::None,
-              SwiGluPacketKind output           = SwiGluPacketKind::None);
+              SwiGluPacketKind output           = SwiGluPacketKind::None,
+              bool throw_on_miss                = true);
 
 [[nodiscard]] SwiGluPacketKind packet_kind_from_runtime_tag(std::uint32_t rt_kind) noexcept;
 [[nodiscard]] candidates::LinearRouteEstimate

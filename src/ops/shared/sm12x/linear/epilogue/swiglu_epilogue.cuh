@@ -6,6 +6,7 @@
 #include "shared/cuda/primitives/memory.cuh"
 #include "shared/cuda/primitives/quant/fp8.cuh"
 #include "shared/cuda/primitives/quant/nvfp4.cuh"
+#include "shared/sm12x/linear/core/occ_probe.cuh"
 #include "shared/sm12x/linear/core/tile_scheduler.cuh"
 #include "shared/sm12x/linear/epilogue/compat.cuh"
 #include "shared/sm12x/linear/epilogue/epilogue.cuh"
@@ -41,6 +42,7 @@ struct SwiGluGeneralProduct {
     float clamp_limit         = 0.0F;
 
     __device__ __forceinline__ float operator()(int row, float gate, float up) const {
+        if (row >= half_rows) { return 0.0F; }
         if (bias != nullptr) {
             gate += __bfloat162float(bias[row]);
             up += __bfloat162float(bias[row + half_rows]);
@@ -256,14 +258,60 @@ swiglu_drain_smem_tile(const Output& output, const __nv_bfloat16* __restrict__ t
     } else {
         static_assert((HalfRows % 8) == 0, "BF16 vector drain requires HalfRows % 8 == 0");
         constexpr int kVecsPerToken = HalfRows / 8;
+        const bool vec_aligned      = ((half_rows & 7) == 0);
         for (int item = tid; item < TileTokens * kVecsPerToken; item += Threads) {
             const int lt = item / kVecsPerToken;
             const int lr = (item - lt * kVecsPerToken) * 8;
             const int gt = token_begin + lt;
-            if (gt >= owned_token_begin && (row_begin + lr + 7 < half_rows) &&
-                (FullTokens || gt < token_end)) {
-                linear_store_bf16_vector(output, row_begin + lr, gt,
-                                         common::load_vec<uint4>(tile + lt * stride + lr));
+            if (gt >= owned_token_begin && (FullTokens || gt < token_end)) {
+                if (vec_aligned && (row_begin + lr + 7 < half_rows)) {
+                    linear_store_bf16_vector(output, row_begin + lr, gt,
+                                             common::load_vec<uint4>(tile + lt * stride + lr));
+                } else if (row_begin + lr < half_rows) {
+                    const int base_row       = row_begin + lr;
+                    const __nv_bfloat16* src = tile + lt * stride + lr;
+#pragma unroll 1
+                    for (int j = 0; j < 8; ++j) {
+                        if (base_row + j < half_rows) { *output.at(base_row + j, gt) = src[j]; }
+                    }
+                }
+            }
+        }
+    }
+}
+
+template <nvfp4::Nvfp4ScaleLayout Layout>
+__global__ void nvfp4_swiglu_zero_pad_scales_kernel(std::uint8_t* __restrict__ scales, int tokens,
+                                                    int padded_tokens, int groups_per_row) {
+    const std::int64_t total =
+        static_cast<std::int64_t>(padded_tokens - tokens) *
+        static_cast<std::int64_t>(groups_per_row);
+    for (std::int64_t idx =
+             static_cast<std::int64_t>(blockIdx.x) * static_cast<std::int64_t>(blockDim.x) +
+             static_cast<std::int64_t>(threadIdx.x);
+         idx < total;
+         idx += static_cast<std::int64_t>(gridDim.x) * static_cast<std::int64_t>(blockDim.x)) {
+        const int tok = tokens + static_cast<int>(idx / groups_per_row);
+        const int grp = static_cast<int>(idx % groups_per_row);
+        scales[swiglu_nvfp4_scale_offset<Layout>(tok, grp, groups_per_row)] = 0;
+    }
+}
+
+template <class Output>
+inline void maybe_zero_nvfp4_swiglu_pad_scales(const Output& output, cudaStream_t stream) {
+    if (occ_probe_active()) [[unlikely]] { return; }
+    if constexpr (IsNvfp4PacketOutput<Output>::value) {
+        if constexpr (Output::kLayout != nvfp4::Nvfp4ScaleLayout::RowMajor) {
+            if (output.padded_tokens > output.tokens) {
+                const int groups_per_row = output.half_rows >> 4;
+                const std::int64_t total =
+                    static_cast<std::int64_t>(output.padded_tokens - output.tokens) *
+                    groups_per_row;
+                const unsigned blocks =
+                    static_cast<unsigned>(std::min<std::int64_t>((total + 255) / 256, 65535));
+                nvfp4_swiglu_zero_pad_scales_kernel<Output::kLayout><<<blocks, 256, 0, stream>>>(
+                    output.scales, output.tokens, output.padded_tokens, groups_per_row);
+                CUDA_CHECK(cudaGetLastError());
             }
         }
     }

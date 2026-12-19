@@ -39,39 +39,6 @@ constexpr std::array<sm12x::Variant, 4> kSwigluA4Variants{{
     {false, common::SplitKMode::None, common::EpilogueMask::Bias, false, false},
 }};
 
-template <Nvfp4ScaleLayout Layout>
-__global__ void nvfp4_swiglu_zero_pad_scales_kernel(std::uint8_t* __restrict__ scales, int tokens,
-                                                    int padded_tokens, int groups_per_row) {
-    const std::int64_t total =
-        static_cast<std::int64_t>(padded_tokens - tokens) * static_cast<std::int64_t>(groups_per_row);
-    for (std::int64_t idx =
-             static_cast<std::int64_t>(blockIdx.x) * static_cast<std::int64_t>(blockDim.x) +
-             static_cast<std::int64_t>(threadIdx.x);
-         idx < total; idx += static_cast<std::int64_t>(gridDim.x) * static_cast<std::int64_t>(blockDim.x)) {
-        const int tok = tokens + static_cast<int>(idx / groups_per_row);
-        const int grp = static_cast<int>(idx % groups_per_row);
-        scales[swiglu_nvfp4_scale_offset<Layout>(tok, grp, groups_per_row)] = 0;
-    }
-}
-
-template <class Output>
-void maybe_zero_nvfp4_swiglu_pad_scales(const Output& output, cudaStream_t stream) {
-    if constexpr (IsNvfp4PacketOutput<Output>::value) {
-        if constexpr (Output::kLayout != Nvfp4ScaleLayout::RowMajor) {
-            if (output.padded_tokens > output.tokens) {
-                const int groups_per_row = output.half_rows >> 4;
-                const std::int64_t total =
-                    static_cast<std::int64_t>(output.padded_tokens - output.tokens) * groups_per_row;
-                const unsigned blocks =
-                    static_cast<unsigned>(std::min<std::int64_t>((total + 255) / 256, 65535));
-                nvfp4_swiglu_zero_pad_scales_kernel<Output::kLayout><<<blocks, 256, 0, stream>>>(
-                    output.scales, output.tokens, output.padded_tokens, groups_per_row);
-                CUDA_CHECK(cudaGetLastError());
-            }
-        }
-    }
-}
-
 template <class Schedule, class Output, class Epilogue>
 void launch_a4_mma_swiglu(const Nvfp4LaunchArgs& a, Output output, Epilogue epilogue) {
     const bool use_pdl = !a.a4_prequantized;

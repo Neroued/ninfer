@@ -108,7 +108,7 @@ template <class Schedule, class Output, class Epilogue>
 void launch_q8_mma_swiglu(const Q8LinearOperands& operands, Output output, Epilogue epilogue,
                           int dev, cudaStream_t stream) {
     using RowPolicy        = SwiGluRowMajorMmaRows<Schedule>;
-    constexpr int kDynSmem = linear_mma_shared_bytes<Schedule, Epilogue>;
+    constexpr int kDynSmem = kDynamicSmemForStaticOrDyn<linear_mma_shared_bytes<Schedule, Epilogue>>;
     if (sm12x::occ_probe_active()) [[unlikely]] {
         (void)sm12x::maybe_capture_occ(
             q8_a16_mma_kernel<Schedule, false, true, Output, Epilogue, RowPolicy>,
@@ -128,8 +128,8 @@ void launch_q8_mma_swiglu(const Q8LinearOperands& operands, Output output, Epilo
                 constexpr auto kernel =
                     q8_a16_mma_kernel<Schedule, Full, FullK, Output, Epilogue, RowPolicy>;
                 const int shared =
-                    common::prepare_shared<linear_mma_shared_bytes<Schedule, Epilogue>, kernel,
-                                           true>(dev);
+                    common::prepare_shared<linear_mma_shared_bytes<Schedule, Epilogue>, kernel>(
+                        dev);
                 kernel<<<grid, Schedule::kThreads, shared, stream>>>(
                     operands, output, epilogue, RowPolicy{}, offset, count);
                 CUDA_CHECK(cudaGetLastError());
@@ -182,6 +182,7 @@ bool run_swiglu_tma(const Q8LaunchArgs& a, std::int32_t half_rows, float clamp_l
                     ops, out, Ep{prod}, a.device_id, a.stream, 0, raster_order, group_size);
             }
         });
+        maybe_zero_nvfp4_swiglu_pad_scales(out, a.stream);
     };
 
     if constexpr (SupportPacket) {
@@ -246,13 +247,13 @@ sm12x::OccLadder probe_swiglu_mma_occ() {
             return std::tuple<const void*, int, int>{
                 reinterpret_cast<const void*>(
                     q8_a16_mma_kernel<S, false, true, ContiguousBf16Output, Ep, Rows>),
-                S::kThreads, linear_mma_shared_bytes<S, Ep>};
+                S::kThreads, kDynamicSmemForStaticOrDyn<linear_mma_shared_bytes<S, Ep>>};
         }
         using Ep = SwiGluRowMajorMmaEpilogue<SwiGluPlainProduct>;
         return std::tuple<const void*, int, int>{
             reinterpret_cast<const void*>(
                 q8_a16_mma_kernel<S, false, true, ContiguousBf16Output, Ep, Rows>),
-            S::kThreads, linear_mma_shared_bytes<S, Ep>};
+            S::kThreads, kDynamicSmemForStaticOrDyn<linear_mma_shared_bytes<S, Ep>>};
     });
 }
 

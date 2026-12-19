@@ -2804,3 +2804,466 @@ TEST_CASE("FP8_BLOCK opaque A8 SwiGLU covers paired and two-pass workspace at ro
         CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 0.055);
     }
 }
+
+TEST_CASE("Q8 linear_swiglu handles non-block-multiple rows with bias, clamp, and fused tail drain") {
+    const auto& caps = common::target_capabilities();
+    if (!caps.supports_linear_qtype(QType::Q8_G32_FP16)) { return; }
+    auto& dev = gpu();
+    auto exec = dev.compute_view();
+
+    struct Case {
+        std::int32_t rows;
+        std::int32_t k;
+        std::int32_t t;
+    };
+    const Case cases[] = {
+        {38, 128, 4},    // half_rows = 19 (unaligned tail + single-tile non-multiple)
+        {5460, 256, 8},  // half_rows = 2730 (multi-CTA non-multiple, half_rows % 8 != 0)
+    };
+    for (const auto& sc : cases) {
+        CAPTURE(sc.rows);
+        CAPTURE(sc.k);
+        CAPTURE(sc.t);
+        const std::int32_t half_rows = sc.rows / 2;
+        auto wb  = make_test_weight(dev, QType::Q8_G32_FP16, sc.rows, sc.k, 0x9101ULL ^ sc.rows, 0.10F);
+        prepare_test_weight(wb, exec);
+        auto h_x = make_host_bf16(static_cast<std::size_t>(sc.k) * sc.t, 0x9102ULL ^ sc.rows, 0.30F);
+        auto h_b = make_host_bf16(static_cast<std::size_t>(sc.rows), 0x9103ULL ^ sc.rows, 0.25F);
+        CanaryDeviceBuffer d_x(dev.device_id(), h_x.size() * 2U);
+        CanaryDeviceBuffer d_b(dev.device_id(), h_b.size() * 2U);
+        CUDA_CHECK(cudaMemcpy(d_x.span().data, h_x.data(), h_x.size() * 2U, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_b.span().data, h_b.data(), h_b.size() * 2U, cudaMemcpyHostToDevice));
+        const Tensor x_t(d_x.span(), DType::BF16, {sc.k, sc.t});
+        const Tensor b_t(d_b.span(), DType::BF16, {sc.rows});
+        constexpr float clamp = 3.0F;
+
+        std::vector<double> ref;
+        reference_linear_swiglu_f64(wb.host_view, h_x.data(), sc.t, h_b.data(), clamp, {}, ref);
+
+        const std::size_t full_ws = std::max<std::size_t>(
+            linear_swiglu_workspace_capacity_bytes(QType::Q8_G32_FP16, wb.weight.layout, sc.rows,
+                                                   sc.k, ActivationPolicy::A16Only, sc.t, sc.t,
+                                                   true),
+            4096U);
+        // Tight workspace (< logits bytes) guarantees direct fused Q8 MMA SwiGLU execution.
+        const std::size_t ws_sizes[] = {256U, full_ws};
+        for (const std::size_t ws_bytes : ws_sizes) {
+            CAPTURE(ws_bytes);
+            CanaryDeviceBuffer d_ws(dev.device_id(), ws_bytes);
+            CanaryDeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(half_rows) * sc.t * 2U);
+            CUDA_CHECK(cudaMemsetAsync(d_out.span().data, 0xCD, d_out.span().bytes, cuda_stream_of(exec)));
+            Tensor out_t(d_out.span(), DType::BF16, {half_rows, sc.t});
+            WorkspaceArena ws(d_ws.span());
+
+            linear_swiglu(x_t, wb.weight, out_t, ActivationPolicy::A16Only, ws, exec, &b_t, clamp);
+            dev.synchronize();
+            CHECK(d_x.verify_guards());
+            CHECK(d_b.verify_guards());
+            CHECK(d_ws.verify_guards());
+            CHECK(d_out.verify_guards());
+
+            std::vector<std::uint16_t> got(static_cast<std::size_t>(half_rows) * sc.t);
+            CUDA_CHECK(cudaMemcpy(got.data(), out_t.data, got.size() * 2U, cudaMemcpyDeviceToHost));
+            const auto err = compare_bf16_vs_f64(got, ref);
+            CHECK(err.rel_l2 < 2.5e-2);
+            CHECK(err.max_abs < 0.15);
+        }
+    }
+}
+
+TEST_CASE("NVFP4 linear_swiglu handles pure opaque Tiled128 packet at small T without throwing") {
+    const auto& caps = common::target_capabilities();
+    if (!caps.supports_linear_qtype(QType::NVFP4)) { return; }
+    auto& dev = gpu();
+    auto exec = dev.compute_view();
+
+    constexpr std::int32_t gate_up_rows = 512;
+    constexpr std::int32_t half_rows    = gate_up_rows / 2;
+    constexpr std::int32_t k            = 512;
+    constexpr std::int32_t t            = 16; // <= 64: no Tiled128 linear kernel, fused SwiGLU is eligible
+
+    auto wb = make_test_weight(dev, QType::NVFP4, gate_up_rows, k, 0x9201ULL, 0.12F);
+    prepare_test_weight(wb, exec);
+    const float act_scale = wb.weight.input_scale > 0.0F ? wb.weight.input_scale : 1.0F;
+
+    // Plan a pure opaque Tiled128 NVFP4 packet (requires_bf16 == false).
+    ActivationPacketPlan tiled128_plan{};
+    bool found_t128 = false;
+    ActivationPacketPlan fallback_t256{};
+    bool found_t256 = false;
+    for (const std::int32_t tp : {112, 368, 624, 300, 96}) {
+        for (const std::int32_t pr_n : {512, 1024, 2048, 4096, 8192, 16384}) {
+            const ActivationConsumerDesc cons[] = {
+                {QType::NVFP4, wb.weight.layout, ActivationPolicy::AllowA4, k, act_scale, pr_n}};
+            const auto p = plan_activation_packet(
+                cons, tp, tp, {.allow_alias_bf16 = false, .require_bf16 = false});
+            const std::size_t cb = common::align_up<256>(static_cast<std::size_t>(tp) * (k / 2U));
+            const std::size_t sb128 =
+                common::align_up<256>(static_cast<std::size_t>(common::round_up(tp, 128)) * (k / 16U));
+            const std::size_t sb256 =
+                common::align_up<256>(static_cast<std::size_t>(common::round_up(tp, 256)) * (k / 16U));
+            const std::size_t sbrm =
+                common::align_up<256>(static_cast<std::size_t>(tp) * (k / 16U));
+            if (!found_t128 && !p.requires_bf16 && p.packet_bytes == cb + sb128 &&
+                sb128 != sb256 && sb128 != sbrm) {
+                tiled128_plan = p;
+                found_t128    = true;
+            }
+            if (!found_t256 && !p.requires_bf16 && p.packet_bytes == cb + sb256 &&
+                sb256 != sb128 && sb256 != sbrm) {
+                fallback_t256 = p;
+                found_t256    = true;
+            }
+            if (found_t128) { break; }
+        }
+        if (found_t128) { break; }
+    }
+    if (!found_t128) {
+        // On targets where Tiled256 dominates standalone linear planning (e.g. Spark), obtain the
+        // runtime Tiled128 tag via Auto-plan preparation at t=137 (128 < t < 256, k % 256 == 0).
+        REQUIRE(found_t256);
+        constexpr std::int32_t probe_t = 137;
+        const ActivationConsumerDesc cons[] = {
+            {QType::NVFP4, wb.weight.layout, ActivationPolicy::AllowA4, k, act_scale, 512}};
+        const auto auto_plan = plan_activation_packet(
+            cons, 1, probe_t, {.allow_alias_bf16 = false, .require_bf16 = false});
+        DeviceBuffer d_px(dev.device_id(), static_cast<std::size_t>(k) * probe_t * 2U);
+        CUDA_CHECK(cudaMemsetAsync(d_px.data(), 0, d_px.size(), cuda_stream_of(exec)));
+        const Tensor px_t(d_px.span(), DType::BF16, {k, probe_t});
+        DeviceBuffer d_pp(dev.device_id(), std::max<std::size_t>(auto_plan.packet_bytes, 4096U));
+        DeviceBuffer d_ps(dev.device_id(), std::max<std::size_t>(auto_plan.prepare_scratch_bytes, 4096U));
+        ActivationPacket tmp_pkt{};
+        tmp_pkt.opaque_storage = d_pp.span();
+        WorkspaceArena pws(d_ps.span());
+        prepare_activation_packet(px_t, auto_plan, tmp_pkt, pws, exec);
+        dev.synchronize();
+        tiled128_plan                     = fallback_t256;
+        tiled128_plan.opaque_encoding_tag = tmp_pkt.opaque_encoding_tag;
+        tiled128_plan.requires_bf16       = false;
+        found_t128                        = true;
+    }
+    REQUIRE(found_t128);
+
+    auto h_x = make_host_bf16(static_cast<std::size_t>(k) * t, 0x9202ULL, 0.30F);
+    DeviceBuffer d_x(dev.device_id(), h_x.size() * 2U);
+    CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), h_x.size() * 2U, cudaMemcpyHostToDevice));
+    const Tensor x_t(d_x.span(), DType::BF16, {k, t});
+
+    CanaryDeviceBuffer d_pkt(dev.device_id(), std::max<std::size_t>(tiled128_plan.packet_bytes, 4096U));
+    CanaryDeviceBuffer d_prep(dev.device_id(), std::max<std::size_t>(tiled128_plan.prepare_scratch_bytes, 4096U));
+    ActivationPacket pkt{};
+    pkt.opaque_storage = d_pkt.span();
+    {
+        WorkspaceArena prep_ws(d_prep.span());
+        prepare_activation_packet(x_t, tiled128_plan, pkt, prep_ws, exec);
+    }
+    REQUIRE(pkt.bf16_view.data == nullptr);
+
+    std::vector<double> ref;
+    reference_linear_swiglu_f64(wb.host_view, h_x.data(), t, nullptr, 0.0F, {}, ref);
+
+    const std::size_t logits = common::align_up<256>(static_cast<std::size_t>(gate_up_rows) * t * 2U);
+    // Test both exact-logits tight workspace (ws == logits) and ample workspace (ws > logits):
+    // both enter the speculative linear lookup in try_execute_fused_swiglu and must not throw.
+    for (const std::size_t ws_bytes : {logits, logits + 4096U, std::size_t{1U << 20}}) {
+        CAPTURE(ws_bytes);
+        CanaryDeviceBuffer d_ws(dev.device_id(), ws_bytes);
+        CanaryDeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(half_rows) * t * 2U);
+        Tensor out_t(d_out.span(), DType::BF16, {half_rows, t});
+        WorkspaceArena ws(d_ws.span());
+
+        CHECK_NOTHROW(linear_swiglu(pkt, wb.weight, out_t, ActivationPolicy::AllowA4, ws, exec));
+        dev.synchronize();
+        CHECK(d_pkt.verify_guards());
+        CHECK(d_ws.verify_guards());
+        CHECK(d_out.verify_guards());
+
+        std::vector<std::uint16_t> got(static_cast<std::size_t>(half_rows) * t);
+        CUDA_CHECK(cudaMemcpy(got.data(), out_t.data, got.size() * 2U, cudaMemcpyDeviceToHost));
+        CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 0.20);
+    }
+
+    // Confirm cached non-throwing linear miss still throws when linear() is explicitly called.
+    CanaryDeviceBuffer d_lin_out(dev.device_id(), static_cast<std::size_t>(gate_up_rows) * t * 2U);
+    Tensor lin_out_t(d_lin_out.span(), DType::BF16, {gate_up_rows, t});
+    CanaryDeviceBuffer d_lin_ws(dev.device_id(), 4096U);
+    WorkspaceArena lin_ws(d_lin_ws.span());
+    CHECK_THROWS_AS(linear(pkt, wb.weight, lin_out_t, ActivationPolicy::AllowA4, lin_ws, exec),
+                    std::invalid_argument);
+}
+
+TEST_CASE("Sliced linear_candidates publish-all masks INT_MAX vocab tail rows") {
+    const auto& caps = common::target_capabilities();
+    auto& dev        = gpu();
+    auto exec        = dev.compute_view();
+
+    constexpr std::int32_t n            = 512;
+    constexpr std::int32_t k            = 2048;
+    constexpr std::int32_t t            = 1;
+    constexpr std::int32_t topk         = 16;
+    constexpr std::int32_t token_domain = n - 7; // rows [505..511] map to INT_MAX
+
+    const QType qtypes[] = {QType::Q4_G64_FP16, QType::MXFP8, QType::BF16};
+    for (const QType qt : qtypes) {
+        if (!caps.supports_linear_qtype(qt)) { continue; }
+        CAPTURE(static_cast<int>(qt));
+
+        auto wb = make_test_weight(dev, qt, n, k, 0x9301ULL ^ static_cast<std::uint64_t>(qt), 0.08F);
+        prepare_test_weight(wb, exec);
+        auto h_x = make_host_bf16(static_cast<std::size_t>(k) * t, 0x9302ULL, 0.25F);
+        auto h_b = make_host_bf16(static_cast<std::size_t>(n), 0x9303ULL, 0.20F);
+        // Inject huge positive bias on masked tail rows so any unmasked INT_MAX row wins TopK.
+        for (std::int32_t r = token_domain; r < n; ++r) {
+            h_b[static_cast<std::size_t>(r)] = float_to_bf16_bits_rn(100.0F);
+        }
+        DeviceBuffer d_x(dev.device_id(), h_x.size() * 2U);
+        DeviceBuffer d_b(dev.device_id(), h_b.size() * 2U);
+        CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), h_x.size() * 2U, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_b.data(), h_b.data(), h_b.size() * 2U, cudaMemcpyHostToDevice));
+        const Tensor x_t(d_x.span(), DType::BF16, {k, t});
+        const Tensor b_t(d_b.span(), DType::BF16, {n});
+
+        const CandidateSpec spec{
+            .kind         = CandidateKind::TopK,
+            .k            = topk,
+            .token_begin  = 0,
+            .token_domain = token_domain,
+        };
+        const std::size_t ws_cap = std::max<std::size_t>(
+            linear_candidates_workspace_capacity_bytes(qt, wb.weight.layout, n, k, spec,
+                                                       ActivationPolicy::A16Only, t, t, true),
+            4096U);
+        CanaryDeviceBuffer d_ws(dev.device_id(), ws_cap);
+        CanaryDeviceBuffer d_keys(dev.device_id(), static_cast<std::size_t>(topk) * t * sizeof(std::int64_t));
+        Tensor keys_t(d_keys.span(), DType::I64, {topk, t});
+        WorkspaceArena ws(d_ws.span());
+
+        linear_candidates(x_t, wb.weight, keys_t, spec, ActivationPolicy::A16Only, ws, exec, &b_t);
+        dev.synchronize();
+        CHECK(d_ws.verify_guards());
+        CHECK(d_keys.verify_guards());
+
+        std::vector<std::int64_t> got_keys(static_cast<std::size_t>(topk));
+        CUDA_CHECK(cudaMemcpy(got_keys.data(), keys_t.data, got_keys.size() * sizeof(std::int64_t),
+                              cudaMemcpyDeviceToHost));
+
+        std::vector<double> ref_logits;
+        reference_linear_f64(wb.host_view, h_x.data(), t, h_b.data(), nullptr, {}, ref_logits);
+        std::vector<std::pair<double, std::int32_t>> ranked;
+        ranked.reserve(static_cast<std::size_t>(token_domain));
+        for (std::int32_t r = 0; r < token_domain; ++r) {
+            ranked.emplace_back(ref_logits[static_cast<std::size_t>(r)], r);
+        }
+        std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) {
+            return a.first != b.first ? a.first > b.first : a.second < b.second;
+        });
+
+        for (std::int32_t i = 0; i < topk; ++i) {
+            const std::uint64_t key = static_cast<std::uint64_t>(got_keys[static_cast<std::size_t>(i)]);
+            const std::int32_t id   = unpack_candidate_id(key);
+            CAPTURE(i);
+            CAPTURE(id);
+            CHECK(key != 0ULL);
+            CHECK(id >= 0);
+            CHECK(id < token_domain);
+            CHECK(id != std::numeric_limits<std::int32_t>::max());
+        }
+        // Verify top-16 ID set matches reference (allowing tie-order tolerance for BF16 rounding).
+        std::vector<std::int32_t> got_ids, ref_ids;
+        for (std::int32_t i = 0; i < topk; ++i) {
+            got_ids.push_back(unpack_candidate_id(static_cast<std::uint64_t>(got_keys[static_cast<std::size_t>(i)])));
+            ref_ids.push_back(ranked[static_cast<std::size_t>(i)].second);
+        }
+        std::sort(got_ids.begin(), got_ids.end());
+        std::sort(ref_ids.begin(), ref_ids.end());
+        CHECK(got_ids == ref_ids);
+    }
+}
+
+TEST_CASE("Cross-dtype linear_swiglu_to_packet zeroes NVFP4 Tiled128 and Tiled256 padded scale rows") {
+    const auto& caps = common::target_capabilities();
+    if (!caps.supports_linear_qtype(QType::NVFP4)) { return; }
+    auto& dev = gpu();
+    auto exec = dev.compute_view();
+
+    constexpr std::int32_t half_n = 512;
+    constexpr std::int32_t k      = 512;
+    constexpr std::int32_t out_n  = 512;
+
+    auto wb_dn = make_test_weight(dev, QType::NVFP4, out_n, half_n, 0x9401ULL, 0.12F);
+    prepare_test_weight(wb_dn, exec);
+    const float dn_scale = wb_dn.weight.input_scale > 0.0F ? wb_dn.weight.input_scale : 1.0F;
+
+    auto find_tiled_plan = [&](int tile_tokens, ActivationPacketPlan& out_plan) -> bool {
+        const std::int32_t tps[] = {112, 368, 624, 300, 320, 560, 1056, 96};
+        const std::int32_t ns[]  = {512, 1024, 2048, 4096, 8192, 16384};
+        for (const std::int32_t tp : tps) {
+            for (const std::int32_t pr_n : ns) {
+                const ActivationConsumerDesc cons[] = {
+                    {QType::NVFP4, wb_dn.weight.layout, ActivationPolicy::AllowA4, half_n, dn_scale, pr_n}};
+                const auto p = plan_activation_packet(cons, tp, tp,
+                                                      {.allow_alias_bf16 = false, .require_bf16 = false});
+                const std::size_t cb = common::align_up<256>(static_cast<std::size_t>(tp) * (half_n / 2U));
+                const std::size_t sb_want =
+                    common::align_up<256>(static_cast<std::size_t>(common::round_up(tp, tile_tokens)) * (half_n / 16U));
+                const int other_tile = tile_tokens == 128 ? 256 : 128;
+                const std::size_t sb_other =
+                    common::align_up<256>(static_cast<std::size_t>(common::round_up(tp, other_tile)) * (half_n / 16U));
+                const std::size_t sb_rm =
+                    common::align_up<256>(static_cast<std::size_t>(tp) * (half_n / 16U));
+                if (!p.requires_bf16 && p.packet_bytes == cb + sb_want && sb_want != sb_other &&
+                    sb_want != sb_rm) {
+                    out_plan = p;
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+
+    ActivationPacketPlan plan128{}, plan256{};
+    REQUIRE(find_tiled_plan(256, plan256));
+    if (!find_tiled_plan(128, plan128)) {
+        // On targets where Tiled256 dominates standalone linear planning (e.g. Spark), obtain the
+        // runtime Tiled128 tag via Auto-plan preparation at t=137 (128 < t < 256, half_n % 256 == 0).
+        constexpr std::int32_t probe_t = 137;
+        const ActivationConsumerDesc cons[] = {
+            {QType::NVFP4, wb_dn.weight.layout, ActivationPolicy::AllowA4, half_n, dn_scale, out_n}};
+        const auto auto_plan = plan_activation_packet(
+            cons, 1, probe_t, {.allow_alias_bf16 = false, .require_bf16 = false});
+        DeviceBuffer d_px(dev.device_id(), static_cast<std::size_t>(half_n) * probe_t * 2U);
+        CUDA_CHECK(cudaMemsetAsync(d_px.data(), 0, d_px.size(), cuda_stream_of(exec)));
+        const Tensor px_t(d_px.span(), DType::BF16, {half_n, probe_t});
+        DeviceBuffer d_pp(dev.device_id(), std::max<std::size_t>(auto_plan.packet_bytes, 4096U));
+        DeviceBuffer d_ps(dev.device_id(), std::max<std::size_t>(auto_plan.prepare_scratch_bytes, 4096U));
+        ActivationPacket tmp_pkt{};
+        tmp_pkt.opaque_storage = d_pp.span();
+        WorkspaceArena pws(d_ps.span());
+        prepare_activation_packet(px_t, auto_plan, tmp_pkt, pws, exec);
+        dev.synchronize();
+        plan128                     = plan256;
+        plan128.opaque_encoding_tag = tmp_pkt.opaque_encoding_tag;
+        plan128.requires_bf16       = false;
+    }
+
+    auto verify_padded_scale_zeroes = [&](const std::vector<std::uint8_t>& raw, std::int32_t t,
+                                          int tile_tokens) {
+        const std::size_t code_bytes  = common::align_up<256>(static_cast<std::size_t>(t) * (half_n / 2U));
+        const int padded_tokens       = common::round_up(t, tile_tokens);
+        const int groups_per_row      = half_n / 16;
+        constexpr int kGroupsPerTile  = 16;
+        const int tiles_per_plane     = groups_per_row / kGroupsPerTile;
+        const std::uint8_t* scales    = raw.data() + code_bytes;
+        std::size_t nonzero_pad_bytes = 0;
+        for (int tok = t; tok < padded_tokens; ++tok) {
+            const int token_tile = tok / tile_tokens;
+            for (int grp = 0; grp < groups_per_row; ++grp) {
+                const int group_tile = grp / kGroupsPerTile;
+                const int tile       = token_tile * tiles_per_plane + group_tile;
+                const std::size_t off =
+                    static_cast<std::size_t>(tile) * tile_tokens * kGroupsPerTile +
+                    static_cast<std::size_t>(tok - token_tile * tile_tokens) * kGroupsPerTile +
+                    static_cast<std::size_t>(grp - group_tile * kGroupsPerTile);
+                if (scales[off] != 0U) { ++nonzero_pad_bytes; }
+            }
+        }
+        CHECK(nonzero_pad_bytes == 0U);
+    };
+
+    struct ProducerSpec {
+        QType qtype;
+        ActivationPolicy policy;
+    };
+    const ProducerSpec producers[] = {
+        {QType::FP8_E4M3FN_ROW_BF16, ActivationPolicy::AllowA8},
+        {QType::Q8_G32_FP16, ActivationPolicy::A16Only},
+    };
+    for (const auto& prod : producers) {
+        if (!caps.supports_linear_qtype(prod.qtype)) { continue; }
+        CAPTURE(static_cast<int>(prod.qtype));
+        auto wb_gu = make_test_weight(dev, prod.qtype, half_n * 2, k, 0x9410ULL ^ static_cast<std::uint64_t>(prod.qtype), 0.12F);
+        prepare_test_weight(wb_gu, exec);
+
+        struct TileRun {
+            const ActivationPacketPlan* plan;
+            int tile_tokens;
+            std::int32_t t;
+            bool run_down_proj;
+        };
+        const TileRun runs[] = {
+            {&plan128, 128, 17, false},  // t=17 < 64: tests pad zeroing across [64, 128)
+            {&plan256, 256, 17, false},  // t=17 < 64: tests pad zeroing across [64, 256)
+            {&plan128, 128, 70, true},   // 65 <= t < 128: pad zeroing + Tiled128 NVFP4 down-proj
+            {&plan256, 256, 137, true},  // 129 <= t < 256: pad zeroing + Tiled256 NVFP4 down-proj
+        };
+        for (const auto& run : runs) {
+            CAPTURE(run.tile_tokens);
+            CAPTURE(run.t);
+            auto h_x = make_host_bf16(static_cast<std::size_t>(k) * run.t, 0x9420ULL ^ run.t, 0.30F);
+            DeviceBuffer d_x(dev.device_id(), h_x.size() * 2U);
+            CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), h_x.size() * 2U, cudaMemcpyHostToDevice));
+            const Tensor x_t(d_x.span(), DType::BF16, {k, run.t});
+
+            const std::size_t ws_cap = std::max({
+                linear_swiglu_to_packet_workspace_capacity_bytes(
+                    prod.qtype, wb_gu.weight.layout, half_n * 2, k, *run.plan, prod.policy, run.t,
+                    run.t, false),
+                linear_workspace_capacity_bytes(QType::NVFP4, wb_dn.weight.layout, out_n, half_n,
+                                                ActivationPolicy::AllowA4, run.t, run.t),
+                std::size_t{4096},
+            });
+            CanaryDeviceBuffer d_ws(dev.device_id(), ws_cap);
+            CanaryDeviceBuffer d_mp(dev.device_id(), std::max<std::size_t>(run.plan->packet_bytes, 4096U));
+            CUDA_CHECK(cudaMemsetAsync(d_mp.span().data, 0xCD, d_mp.span().bytes, cuda_stream_of(exec)));
+
+            ActivationPacket mid_pkt{};
+            mid_pkt.opaque_storage = d_mp.span();
+            {
+                WorkspaceArena ws(d_ws.span());
+                linear_swiglu_to_packet(x_t, wb_gu.weight, *run.plan, mid_pkt, prod.policy, ws, exec);
+            }
+            dev.synchronize();
+            CHECK(mid_pkt.bf16_view.data == nullptr);
+            CHECK(d_ws.verify_guards());
+            CHECK(d_mp.verify_guards());
+
+            const std::size_t code_bytes =
+                common::align_up<256>(static_cast<std::size_t>(run.t) * (half_n / 2U));
+            const std::size_t scale_bytes =
+                static_cast<std::size_t>(common::round_up(run.t, run.tile_tokens)) * (half_n / 16U);
+            std::vector<std::uint8_t> h_pkt(code_bytes + scale_bytes);
+            CUDA_CHECK(cudaMemcpy(h_pkt.data(), d_mp.span().data, h_pkt.size(), cudaMemcpyDeviceToHost));
+            verify_padded_scale_zeroes(h_pkt, run.t, run.tile_tokens);
+
+            if (run.run_down_proj) {
+                CanaryDeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(out_n) * run.t * 2U);
+                Tensor out_t(d_out.span(), DType::BF16, {out_n, run.t});
+                WorkspaceArena ws(d_ws.span());
+                linear(mid_pkt, wb_dn.weight, out_t, ActivationPolicy::AllowA4, ws, exec);
+                dev.synchronize();
+                CHECK(d_ws.verify_guards());
+                CHECK(d_out.verify_guards());
+
+                std::vector<std::uint16_t> got_full(static_cast<std::size_t>(out_n) * run.t);
+                CUDA_CHECK(cudaMemcpy(got_full.data(), out_t.data, got_full.size() * 2U, cudaMemcpyDeviceToHost));
+                std::vector<double> mid_f64;
+                reference_linear_swiglu_f64(wb_gu.host_view, h_x.data(), run.t, nullptr, 0.0F, {}, mid_f64);
+                std::vector<std::uint16_t> mid_bf16(mid_f64.size());
+                for (std::size_t i = 0; i < mid_f64.size(); ++i) {
+                    mid_bf16[i] = float_to_bf16_bits_rn(static_cast<float>(mid_f64[i]));
+                }
+                const std::int32_t srows[] = {0, 17, 127, 255, out_n - 1};
+                std::vector<std::uint16_t> got_sub(std::size(srows) * static_cast<std::size_t>(run.t));
+                for (std::int32_t ti = 0; ti < run.t; ++ti) {
+                    for (std::size_t ri = 0; ri < std::size(srows); ++ri) {
+                        got_sub[static_cast<std::size_t>(ti) * std::size(srows) + ri] =
+                            got_full[static_cast<std::size_t>(ti) * out_n + srows[ri]];
+                    }
+                }
+                std::vector<double> ref_out;
+                reference_linear_f64(wb_dn.host_view, mid_bf16.data(), run.t, nullptr, nullptr, srows, ref_out);
+                CHECK(compare_bf16_vs_f64(got_sub, ref_out).rel_l2 < 0.22);
+            }
+        }
+    }
+}

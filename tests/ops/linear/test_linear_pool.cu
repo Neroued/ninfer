@@ -425,3 +425,71 @@ TEST_CASE("Quantized A16Only linear pools cover long prefill beyond 4096 tokens"
         }
     }
 }
+
+TEST_CASE("Pool inspection exposes Q4/Q8 Uniform Split-K under all epilogues and non-aligned bn=1 kernels") {
+    const auto& caps = common::target_capabilities();
+    DeviceContext dev(0);
+
+    // P1-2: Q4 and Q8 Uniform Split-K must remain eligible under Bias, Residual, and SingleSegSplit.
+    struct SplitKCheck {
+        QType qtype;
+        QuantLayout layout;
+    };
+    const SplitKCheck sk_checks[] = {
+        {QType::Q4_G64_FP16, QuantLayout::RowSplit},
+        {QType::Q8_G32_FP16, QuantLayout::RowSplit},
+    };
+    for (const auto& sc : sk_checks) {
+        if (!caps.supports_linear_qtype(sc.qtype)) { continue; }
+        CAPTURE(static_cast<int>(sc.qtype));
+        auto has_uniform = [](const std::vector<tuning::PoolCandidateInfo>& cands) {
+            return std::any_of(cands.begin(), cands.end(), [](const auto& c) {
+                return c.split_k.mode == SplitKMode::Uniform && c.real_occ > 0;
+            });
+        };
+        const auto bias_cands = tuning::inspect_linear_pool(
+            sc.qtype, sc.layout, 256, 4096, 16, ActivationPolicy::A16Only,
+            /*has_bias=*/true, /*has_residual=*/false, /*prequantized=*/false,
+            ProjectionKind::Linear);
+        const auto res_cands = tuning::inspect_linear_pool(
+            sc.qtype, sc.layout, 256, 4096, 16, ActivationPolicy::A16Only,
+            /*has_bias=*/false, /*has_residual=*/true, /*prequantized=*/false,
+            ProjectionKind::Linear);
+        const auto split_cands = tuning::inspect_linear_pool(
+            sc.qtype, sc.layout, 256, 4096, 16, ActivationPolicy::A16Only,
+            /*has_bias=*/false, /*has_residual=*/false, /*prequantized=*/false,
+            ProjectionKind::Split, /*has_bf16_input=*/true, /*split_bm_gcd=*/128);
+        CHECK(has_uniform(bias_cands));
+        CHECK(has_uniform(res_cands));
+        CHECK(has_uniform(split_cands));
+
+        // Execute Uniform Split-K under Bias to verify end-to-end numerical correctness.
+        CHECK(verify_pool(dev, sc.qtype, 256, 2048, 16, ActivationPolicy::A16Only, 2.0e-2, 0.0, 2,
+                          /*with_bias=*/true));
+    }
+
+    // P1-3: Non-BF16 bn == 1 kernels with align_m < bm must register !full occupancy at T=1, m % bm != 0.
+    struct NonAlignedBn1Check {
+        QType qtype;
+        QuantLayout layout;
+        std::int32_t m;
+        std::int32_t k;
+        int min_bn1_multi_row_kernels;
+    };
+    const NonAlignedBn1Check bn1_checks[] = {
+        {QType::FP8_E4M3FN_BLOCK128X128_FP32, QuantLayout::BlockScaleM128K128, 259, 1024, 1},
+        {QType::MXFP8, QuantLayout::RowGroupScale, 259, 1024, 2},
+        {QType::Q6_G64_FP16, QuantLayout::RowSplit, 259, 1024, 2},
+    };
+    for (const auto& bc : bn1_checks) {
+        if (!caps.supports_linear_qtype(bc.qtype)) { continue; }
+        CAPTURE(static_cast<int>(bc.qtype));
+        const auto cands = tuning::inspect_linear_pool(
+            bc.qtype, bc.layout, bc.m, bc.k, /*tokens=*/1, ActivationPolicy::A16Only);
+        int found = 0;
+        for (const auto& c : cands) {
+            if (c.bn == 1 && c.bm > 1 && (bc.m % c.bm) != 0 && c.real_occ > 0) { ++found; }
+        }
+        CHECK(found >= bc.min_bn1_multi_row_kernels);
+    }
+}

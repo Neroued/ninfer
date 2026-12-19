@@ -119,7 +119,7 @@ constexpr std::array kNvfp4SwigluDescriptors = std::to_array<KernelDescriptor>({
     mk(kNvfp4SwigluSimt_T4_W4_R2,  "nvfp4_swiglu_a16_simt_t4_w4r2",  KernelArchetype::Simt,       ActivationPath::A16, 8,   4,   512, 1, 2, 0,     128, 512, 2, 4,     0.89, 0.05, 0.60, 4),
     mk(kNvfp4A16Sliced_T16_KW4,        "nvfp4_swiglu_a16_sliced_t16_kw4",KernelArchetype::SlicedKMma, ActivationPath::A16, 16,  16,  256, 4, 2, 20992, 128, 256, 1, kMaxT, 0.92, 0.58, 0.70, 4),
     mk(kNvfp4A16Mma_64x64_K64,         "nvfp4_swiglu_a16_mma_64x64_k64", KernelArchetype::CpAsyncMma, ActivationPath::A16, 64,  64,  64,  1, 2, 20992, 128, 64,  1, kMaxT, 0.91, 0.82, 1.00, 4),
-    mk(kNvfp4A16Mma_64x128_K64_RegW,   "nvfp4_swiglu_a16_mma_64x128_k64_rw", KernelArchetype::CpAsyncMma, ActivationPath::A16, 64, 128, 64, 1, 2, 37376, 64, 64, 1, kMaxT, 0.92, 0.89, 1.1, 8),
+    mk(kNvfp4A16Mma_64x128_K64_RegW,   "nvfp4_swiglu_a16_mma_64x128_k64_rw", KernelArchetype::CpAsyncMma, ActivationPath::A16, 64, 128, 64, 1, 2, 37376, 128, 64, 1, kMaxT, 0.92, 0.89, 1.1, 8),
     mk(kNvfp4A16Mma_128x128_K64_RegW,  "nvfp4_swiglu_a16_mma_128x128_k64_rw", KernelArchetype::CpAsyncMma, ActivationPath::A16, 128, 128, 64, 1, 2, 41984, 128, 64, 1, kMaxT, 0.93, 0.92, 1.1, 8),
     mk(kNvfp4A4Mma_T64_R64_K256,       "nvfp4_swiglu_a4_mma_t64_r64_k256", KernelArchetype::CpAsyncMma, ActivationPath::A4, 64, 64, 256, 1, 1, 55296, 128, 256, 1, kMaxT, 0.89, 0.72, 1.1, 8, 768),
     mk(kNvfp4A4Mma_T64_R128_K128,      "nvfp4_swiglu_a4_mma_t64_r128",   KernelArchetype::CpAsyncMma, ActivationPath::A4,  128, 64,  128, 1, 1, 27648, 128, 128, 1, kMaxT, 0.86, 0.65, 1.10, 8, 256),

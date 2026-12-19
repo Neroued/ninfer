@@ -207,11 +207,12 @@ static common::KernelMeta variant_meta(const BoundKernel& kernel,
                     : p.has_residual                        ? Residual
                     : p.has_bias                            ? Bias
                                                             : Pure;
+    const auto probe_ep = (mode == SplitKMode::Uniform) ? Pure : ep;
     const bool sliced =
         p.qtype == QType::Q8_G32_FP16 && d.prototype == common::CostPrototype::Hybrid;
     const bool gemv = p.qtype == QType::BF16 && d.prototype == common::CostPrototype::Memory;
     const bool full = (gemv || p.m % d.bm == 0) && (sliced ? p.k % d.bk == 0 : p.n % d.bn == 0);
-    Variant variant{full, mode, ep, bool(d.uses_group_w_ratios),
+    Variant variant{full, mode, probe_ep, bool(d.uses_group_w_ratios),
                     p.qtype == QType::MXFP8 && p.k % 512 == 0};
     const auto* step = kernel.occupancy.find(variant, p.k);
     if (!step && variant.tma_scales) {
@@ -286,7 +287,7 @@ common::RouteDecision resolve_route(const TargetLinearConfig& cfg, QType qtype, 
                                     std::size_t workspace_limit, common::ProjectionKind kind,
                                     bool has_bias, bool has_residual, bool has_bf16_input,
                                     int split_bm_gcd, common::ScaleLayout packet_layout,
-                                    SwiGluPacketKind output) {
+                                    SwiGluPacketKind output, bool throw_on_miss) {
     const auto pool = pool_for_qtype(cfg, qtype, layout, kind);
     const RouteCacheKey key{
         .pool_ptr        = pool.data(),
@@ -307,7 +308,11 @@ common::RouteDecision resolve_route(const TargetLinearConfig& cfg, QType qtype, 
     };
     thread_local std::array<RouteCacheSlot, 64> cache{};
     auto& slot = cache[hash_route_key(key) & 63U];
-    if (slot.valid && slot.key == key) { return slot.val; }
+    if (slot.valid && slot.key == key) {
+        if (!slot.val.found && throw_on_miss && kind != common::ProjectionKind::SwiGlu)
+            throw std::invalid_argument("linear: no eligible kernel in pool for requested geometry");
+        return slot.val;
+    }
 
     const common::LinearProblemDesc p{qtype,
                                       layout,
@@ -324,7 +329,7 @@ common::RouteDecision resolve_route(const TargetLinearConfig& cfg, QType qtype, 
                                       kind,
                                       workspace_limit};
     auto dec = rank(cfg, p, pool, output, [](const auto&...) {});
-    if (!dec.found && kind != common::ProjectionKind::SwiGlu)
+    if (!dec.found && throw_on_miss && kind != common::ProjectionKind::SwiGlu)
         throw std::invalid_argument("linear: no eligible kernel in pool for requested geometry");
     slot.key   = key;
     slot.val   = dec;
@@ -490,7 +495,7 @@ std::size_t sm12x_linear_swiglu_workspace_bytes(const TargetLinearConfig& cfg, Q
     };
     for (int t = min_tokens; t <= max_tokens; ++t) {
         consider(t, common::ScaleLayout::None, true);
-        std::array<bool, 5> visited{};
+        std::array<bool, static_cast<std::size_t>(common::ScaleLayout::Pack32G256) + 1> visited{};
         for (const auto& item : pool_for_qtype(cfg, qtype, layout)) {
             const auto& d = item.entry->meta;
             if (d.act_path == ActivationPath::A16 ||

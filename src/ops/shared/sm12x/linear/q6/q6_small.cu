@@ -68,7 +68,7 @@ sm12x::OccLadder probe_direct_occ() {
                                 : pick.template operator()<false>();
         return {fn, S::kThreads, 0};
     };
-    if constexpr (S::kBlockTokens == 1) {
+    if constexpr (S::kBlockRows == 1 && S::kBlockTokens == 1) {
         return sm12x::probe_direct_ladder<S>(kSingleTokVariants, kUnboundedK, resolve);
     } else {
         return sm12x::probe_direct_ladder<S>(kMultiTokVariants, kUnboundedK, resolve);

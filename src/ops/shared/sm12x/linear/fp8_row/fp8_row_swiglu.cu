@@ -173,6 +173,7 @@ bool run_swiglu_a8_tma(const Fp8RowLaunchArgs& a, std::int32_t half_rows, float 
                                      SwiGluTokenMajorMmaRows<S>{}, raster_order, group_size,
                                      join_pdl);
         });
+        maybe_zero_nvfp4_swiglu_pad_scales(out, a.stream);
     };
 
     if constexpr (SupportPacket) {

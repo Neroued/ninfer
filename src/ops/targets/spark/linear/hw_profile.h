@@ -57,7 +57,9 @@ path_measurements(QType q, common::ScaleLayout layout, const common::ChipHardwar
     default:
         break;
     }
-    x.deq_telements_per_s *= hw.sm_clock_ghz / 2.50212599213;
+    x.deq_telements_per_s *=
+        (hw.sm_clock_ghz / 2.50212599213) *
+        (static_cast<double>(hw.sm_count) / target_hw::kChipProfile.sm_count);
     x.uniform_reduce = scaled_aux(x.uniform_reduce, hw);
     x.tail_reduce = scaled_aux(x.tail_reduce, hw);
     x.quantize = scaled_aux(x.quantize, hw);

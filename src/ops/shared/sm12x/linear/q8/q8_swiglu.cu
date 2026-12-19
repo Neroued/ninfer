@@ -294,24 +294,9 @@ sm12x::OccLadder probe_swiglu_tma_occ() {
 
 bool dispatch_q8_swiglu(std::uint32_t id, const Q8LaunchArgs& a, float clamp_limit,
                         const SwiGluPacketDesc* pkt) {
-    const bool want_pkt          = (pkt != nullptr && pkt->kind != SwiGluPacketKind::None);
     const std::int32_t half_rows = a.rows / 2;
     const ContiguousBf16Output bf16_out{a.out, half_rows};
     const Q8LinearOperands ops{a.x, a.codes, a.scales, a.rows, a.k, a.tokens, a.padded_k};
-
-    const bool tma_k_ok   = (a.k == a.padded_k && (a.k % 128) == 0 && a.k >= 128);
-    const bool pref_k_ok  = (tma_k_ok && a.k >= 256);
-    const bool rows_64_ok = ((a.rows % 64) == 0);
-    const bool rows_32_ok = ((a.rows % 32) == 0);
-    const bool rows_16_ok = ((a.rows % 16) == 0);
-
-    if (want_pkt) {
-        if (!rows_64_ok || !tma_k_ok) { return false; }
-        if (id == kQ8Tma_64x64_K64 || (id != kQ8Tma_64x128_K64 && a.tokens <= 64)) {
-            return run_swiglu_tma<SwigluTma64x64, false, true>(a, half_rows, clamp_limit, pkt);
-        }
-        return run_swiglu_tma<SwigluTma64x128, false, true>(a, half_rows, clamp_limit, pkt);
-    }
 
     auto go_sk_t8 = [&]() {
         with_swiglu_product(a.bias, half_rows, clamp_limit, [&](auto prod) {
@@ -355,90 +340,14 @@ bool dispatch_q8_swiglu(std::uint32_t id, const Q8LaunchArgs& a, float clamp_lim
     };
 
     switch (id) {
-    // Curated 8-kernel specialists + compatibility mapping from legacy linear-pool IDs.
-    case kQ8Gemv_R4_W2:
-    case kQ8Gemv_R4_W4:
-    case kQ8Gemv_R8_W1:
-    case kQ8Gemv_R2_W8:
-    case kQ8Simt_R4_T2_W2:
-    case kQ8Simt_R4_T4_W2:
-    case kQ8Simt_R8_T4_W1:
-    case kQ8Sliced_T8_KW4:
-    case kQ8Sliced_T8_KW8:
-    case kQ8Sliced_T8_KW16:
-        return rows_16_ok ? go_sk_t8() : go_mma_fallback();
-
-    case kQ8Sliced_T16_KW4:
-    case kQ8Sliced_T16_KW8:
-    case kQ8Grouped_T16_KW2:
-        return rows_16_ok ? go_sk_t16() : go_mma_fallback();
-
-    case kQ8Sliced_T24_KW4:
-        return rows_16_ok ? go_sk_t24() : go_mma_fallback();
-
-    case kQ8Sliced_T40_KW4:
-        if (a.tokens <= 48 && a.rows <= 8192 && rows_16_ok) { return go_sk_t24(); }
-        if (rows_32_ok && pref_k_ok) {
-            return run_swiglu_tma<SwigluTmaPref32x64, true, false>(a, half_rows, clamp_limit,
-                                                                   nullptr);
-        }
-        return rows_16_ok ? go_sk_t32() : go_mma_fallback();
-
-    case kQ8Sliced_T32_KW4:
-    case kQ8Sliced_T32_KW8:
-    case kQ8Grouped_T32_KW2:
-    case kQ8Mma_32x32_K128:
-        return rows_16_ok ? go_sk_t32() : go_mma_fallback();
-
-    case kQ8Mma_Fallback_Pred:
-        return go_mma_fallback();
-
-    case kQ8Tma_64x32_K64:
-    case kQ8Tma_32x64_K128:
-    case kQ8TmaPref_32x64_K64:
-        if (rows_32_ok && pref_k_ok) {
-            return run_swiglu_tma<SwigluTmaPref32x64, true, false>(a, half_rows, clamp_limit,
-                                                                   nullptr);
-        }
-        if (rows_64_ok && tma_k_ok) {
-            return run_swiglu_tma<SwigluTma64x64, false, true>(a, half_rows, clamp_limit, nullptr);
-        }
-        return go_mma_fallback();
-
-    case kQ8TmaPref_32x128_K64:
-        if (rows_64_ok && tma_k_ok && a.tokens >= 512) {
-            return run_swiglu_tma<SwigluTma64x64, false, true>(a, half_rows, clamp_limit, nullptr);
-        }
-        if (rows_32_ok && pref_k_ok) {
-            return run_swiglu_tma<SwigluTmaPref32x64, true, false>(a, half_rows, clamp_limit,
-                                                                   nullptr);
-        }
-        if (rows_64_ok && tma_k_ok) {
-            return run_swiglu_tma<SwigluTma64x64, false, true>(a, half_rows, clamp_limit, nullptr);
-        }
-        return go_mma_fallback();
-
-    case kQ8Tma_64x64_K64:
-    case kQ8Tma_64x64_K128:
-    case kQ8Tma_128x64_K64:
-        if (rows_64_ok && tma_k_ok) {
-            return run_swiglu_tma<SwigluTma64x64, false, true>(a, half_rows, clamp_limit, nullptr);
-        }
-        return go_mma_fallback();
-
-    case kQ8Mma_64x128_K64:
-    case kQ8Tma_64x96_K64:
-    case kQ8Tma_64x128_K64:
-    case kQ8TmaK32_128x128_R8_Bias:
-    case kQ8TmaK32Pref_128x128_R8:
-    case kQ8TmaPref_64x128_K64_G2:
-    case kQ8TmaPref_64x96_K64_G2:
-    case kQ8TmaPref_64x128_K64:
-        if (rows_64_ok && tma_k_ok) {
-            return run_swiglu_tma<SwigluTma64x128, false, true>(a, half_rows, clamp_limit, nullptr);
-        }
-        return go_mma_fallback();
-
+    case kQ8Sliced_T8_KW8: return go_sk_t8();
+    case kQ8Sliced_T16_KW4: return go_sk_t16();
+    case kQ8Sliced_T24_KW4: return go_sk_t24();
+    case kQ8Sliced_T32_KW4: return go_sk_t32();
+    case kQ8Mma_Fallback_Pred: return go_mma_fallback();
+    case kQ8TmaPref_32x64_K64: return run_swiglu_tma<SwigluTmaPref32x64, true, false>(a, half_rows, clamp_limit, pkt);
+    case kQ8Tma_64x64_K64: return run_swiglu_tma<SwigluTma64x64, false, true>(a, half_rows, clamp_limit, pkt);
+    case kQ8Tma_64x128_K64: return run_swiglu_tma<SwigluTma64x128, false, true>(a, half_rows, clamp_limit, pkt);
     default: return false;
     }
 }

@@ -22,20 +22,22 @@ struct LaunchParams {
     int tokens;
     WorkspaceArena& workspace;
     const ExecutionView& exec;
+    float clamp_limit = 0;
+    const SwiGluPacketDesc* output_packet = nullptr;
 };
 
 namespace detail {
+void launch_swiglu(const KernelDescriptor& desc, const LaunchParams& a);
+
 
 constexpr common::KernelMeta kernel_meta(QType qtype, const KernelDescriptor& d, int k, int sms) {
     using namespace common;
     const bool staged = (qtype == QType::NVFP4 || qtype == QType::NVFP4_MUL) &&
                         (d.id == nvfp4::kNvfp4A16Gemv_W4_R2_V16_Staged ||
                          d.id == nvfp4::kNvfp4A16Gemv_W8_R2_V16_Staged ||
-                         d.id == nvfp4::kNvfp4A16Gemv_W8_R4_V16_Staged ||
                          d.id == nvfp4::kNvfp4A16Gemv_W8_R2_V16_Stream ||
                          d.id == nvfp4::kNvfp4A16Simt_T2_W8_R2_Shared ||
-                         d.id == nvfp4::kNvfp4A16Simt_T2_R4_W2_Staged ||
-                         d.id == nvfp4::kNvfp4A16Simt_T4_W8_R2_Shared);
+                         d.id == nvfp4::kNvfp4A16Simt_T2_R4_W2_Staged);
     ScaleLayout scale = ScaleLayout::None;
     if (d.act_path == ActivationPath::A4)
         scale = static_cast<ScaleLayout>(
@@ -65,7 +67,9 @@ constexpr common::KernelMeta kernel_meta(QType qtype, const KernelDescriptor& d,
             .split_k_cap           = d.split_k_cap,
             .epilogue_mask = EpilogueMask::Pure | EpilogueMask::Bias | EpilogueMask::Residual |
                              EpilogueMask::SingleSegSplit,
-            .supports_dynamic_raster = d.supports_raster,
+            .supports_dynamic_raster = d.supports_raster && d.archetype >= KernelArchetype::CpAsyncMma &&
+                (d.archetype >= KernelArchetype::TmaMma || qtype == QType::BF16 ||
+                 qtype == QType::Q5_G64_FP16 || qtype == QType::Q6_G64_FP16),
             .is_short_k_unpipelined  = d.single_k_step,
             .fused_quantize          = d.fused_quantize,
             .dynamic_smem_bytes      = staged ? d.bm * (k / 16) : d.smem_bytes,

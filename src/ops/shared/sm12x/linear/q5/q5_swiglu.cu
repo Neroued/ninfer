@@ -137,74 +137,16 @@ bool dispatch_q5_swiglu(std::uint32_t id, const Q5LaunchArgs& a, float clamp_lim
         return true;
     };
 
-    const bool tma_k_ok = (a.k == a.padded_k) && (a.k % 128 == 0);
-    const bool tma32_ok = tma_k_ok && (a.rows % 32 == 0);
-    const bool tma64_ok = tma_k_ok && (a.rows % 64 == 0);
-
     switch (id) {
-    // 1. Direct GEMV (T=1) & SIMT (T=2..4)
-    case kQ5Direct_R4_T1_W4:
-    case kQ5Direct_R2_T1_W4:
-        return go_reg.template operator()<SwigluRegR4T1W4>();
-    case kQ5Direct_R4_T2_W4:
-        return go_reg.template operator()<SwigluRegR4T2W4>();
-    case kQ5Direct_R4_T4_W4:
-    case kQ5Direct_R2_T4_W2:
-    case kQ5Direct_R2_T4_W4:
-        return go_reg.template operator()<SwigluRegR4T4W4>();
-    case kQ5Direct_R4_T8_W4:
-        return go_sk.template operator()<SwigluSk32x16W4>();
-
-    // 2. Sliced-K MMA (universal align_m=2, align_k=8)
-    case kQ5Sliced_32x16_W4:
-    case kQ5Sliced_16x8_W4:
-    case kQ5Sliced_16x16_W2:
-    case kQ5Sliced_16x16_W4:
-        return go_sk.template operator()<SwigluSk32x16W4>();
-    case kQ5Sliced_16x24_W4:
-    case kQ5Sliced_16x32_W4:
-    case kQ5Sliced_32x24_W4_PW:
-    case kQ5Sliced_32x32_W2:
-    case kQ5Sliced_32x32_W4_S1:
-    case kQ5Sliced_32x32_W4_S2:
-    case kQ5Sliced_32x64_W2_S1:
-    case kQ5Mma_64x128_K64:
-    case kQ5Mma_32x128_K64:
-        return go_sk.template operator()<SwigluSk32x32W2>();
-
-    // 3. Native TMA Prefetch MMA specialists (32x48_K128 / 32x64_K128 occ=3 / 64x128_K64, WM==BM)
-    case kQ5TmaPref_32x32_K64:
-    case kQ5TmaPref_64x32_K64:
-        if (a.tokens <= 32) { return go_sk.template operator()<SwigluSk32x32W2>(); }
-        if (tma32_ok) { return go_tma.template operator()<SwigluTma32x48K128>(); }
-        return go_sk.template operator()<SwigluSk32x32W2>();
-    case kQ5TmaPref_32x48_K64:
-    case kQ5TmaPref_64x48_K64:
-        if (a.tokens <= 48 && tma32_ok) { return go_tma.template operator()<SwigluTma32x48K128>(); }
-        if (tma32_ok) { return go_tma.template operator()<SwigluTma32x64K128>(); }
-        return go_sk.template operator()<SwigluSk32x32W2>();
-    case kQ5TmaPref_32x64_K64:
-    case kQ5TmaPref_32x128_K64:
-    case kQ5TmaPref_64x64_K128:
-        if (a.tokens <= 48 && tma32_ok) { return go_tma.template operator()<SwigluTma32x48K128>(); }
-        if ((a.tokens <= 64 || (a.tokens <= 128 && a.rows <= 8192)) && tma32_ok) {
-            return go_tma.template operator()<SwigluTma32x64K128>();
-        }
-        if (tma64_ok) { return go_tma.template operator()<SwigluTma64x128K64>(); }
-        if (tma32_ok) { return go_tma.template operator()<SwigluTma32x64K128>(); }
-        return go_sk.template operator()<SwigluSk32x32W2>();
-    case kQ5TmaPref_64x128_K64:
-    case kQ5TmaPref_64x96_K64:
-    case kQ5TmaPref_128x96_K64:
-    case kQ5TmaPref_64x256_K64:
-        if (a.tokens <= 128 && a.rows <= 8192 && tma32_ok) {
-            return go_tma.template operator()<SwigluTma32x64K128>();
-        }
-        if (tma64_ok) { return go_tma.template operator()<SwigluTma64x128K64>(); }
-        if (tma32_ok) { return go_tma.template operator()<SwigluTma32x64K128>(); }
-        return go_sk.template operator()<SwigluSk32x32W2>();
-    default:
-        return false;
+    case kQ5Direct_R4_T1_W4: return go_reg.template operator()<SwigluRegR4T1W4>();
+    case kQ5Direct_R4_T2_W4: return go_reg.template operator()<SwigluRegR4T2W4>();
+    case kQ5Direct_R4_T4_W4: return go_reg.template operator()<SwigluRegR4T4W4>();
+    case kQ5Sliced_32x16_W4: return go_sk.template operator()<SwigluSk32x16W4>();
+    case kQ5Sliced_32x32_W2: return go_sk.template operator()<SwigluSk32x32W2>();
+    case kQ5TmaPref_32x48_K64: return go_tma.template operator()<SwigluTma32x48K128>();
+    case kQ5TmaPref_32x64_K64: return go_tma.template operator()<SwigluTma32x64K128>();
+    case kQ5TmaPref_64x128_K64: return go_tma.template operator()<SwigluTma64x128K64>();
+    default: return false;
     }
 }
 

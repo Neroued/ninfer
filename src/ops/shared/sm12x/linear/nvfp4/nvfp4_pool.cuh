@@ -82,13 +82,6 @@ inline std::size_t nvfp4_a4_packet_bytes(std::int32_t tokens, std::int32_t k,
     return cb + sb;
 }
 
-inline std::size_t nvfp4_a4_split_k_partial_bytes(std::int32_t rows, std::int32_t tokens,
-                                                  std::int32_t partitions) {
-    if (rows <= 0 || tokens <= 0 || partitions <= 1) { return 0; }
-    return static_cast<std::size_t>(partitions) * static_cast<std::size_t>(rows) *
-           static_cast<std::size_t>(tokens) * sizeof(float);
-}
-
 inline Nvfp4A4Workspace bind_nvfp4_a4_packet_storage(MemorySpan storage, std::int32_t tokens,
                                                      std::int32_t k, Nvfp4ScaleLayout layout) {
     const std::size_t cb = common::align_up<256>(nvfp4_a4_code_bytes(tokens, k));
@@ -119,15 +112,13 @@ enum Nvfp4KernelId : std::uint32_t {
     // A16 GEMV (T=1)
     kNvfp4A16Gemv_W4_R2_V16_Staged = 2001,
     kNvfp4A16Gemv_W8_R2_V16_Staged = 2002,
-    kNvfp4A16Gemv_W8_R4_V16_Staged = 2003,
     kNvfp4A16Gemv_W4_R4_V16_Direct = 2004,
     kNvfp4A16Gemv_W4_R2_V8_Direct  = 2005, // works for K % 256 == 0
     kNvfp4A16Gemv_W8_R2_V16_Stream = 2006, // streaming code cache (Spark large-N)
     // A16 SIMT (T=2..4)
     kNvfp4A16Simt_T2_W8_R2_Shared  = 2011,
     kNvfp4A16Simt_T2_W4_R2_Packed  = 2012,
-    kNvfp4A16Simt_T4_W8_R2_Shared  = 2013,
-    kNvfp4A16Simt_T4_W4_R2_Packed  = 2014,
+    kNvfp4SwigluSimt_T4_W4_R2  = 2063,
     kNvfp4A16Simt_T2_R4_W2_Staged  = 2015, // T=2 decode pair StagedRaw
     // A16 Sliced-K MMA (T=2..64)
     kNvfp4A16Sliced_T8_KW16        = 2021,
@@ -165,11 +156,6 @@ enum Nvfp4KernelId : std::uint32_t {
     // A4 TMA MMA (RowMajor / Tiled128 / Tiled256 scales, K % 256 == 0, L2_128B, runtime Split-K)
     kNvfp4A4Tma_T128_R128_K256     = 2051,
     kNvfp4A4Tma_T256_R128_K256     = 2052,
-    // Deprecated fixed Split-K aliases retained for hub compile compatibility only;
-    // all Split-K (Uniform + TailWave) is unified via runtime SplitKPlan.
-    kNvfp4A4Tma_T128_R128_K256_SK2 = 2053,
-    kNvfp4A4Tma_T128_R128_K256_SK4 = 2054,
-    kNvfp4A4Tma_T256_R128_K256_SK2 = 2055,
     kNvfp4A4Tma_T64_R128_K256      = 2057,
     kNvfp4A4Tma_T128_R256_K256     = 2058,
     kNvfp4A4Tma_T64_R64_K256       = 2059,
@@ -180,11 +166,8 @@ enum Nvfp4KernelId : std::uint32_t {
 
 inline constexpr Nvfp4ScaleLayout nvfp4_required_scale_layout(std::uint32_t kernel_id) noexcept {
     switch (kernel_id) {
-    case kNvfp4A4Tma_T128_R128_K256:
-    case kNvfp4A4Tma_T128_R128_K256_SK2:
-    case kNvfp4A4Tma_T128_R128_K256_SK4: return Nvfp4ScaleLayout::Tiled128;
+    case kNvfp4A4Tma_T128_R128_K256: return Nvfp4ScaleLayout::Tiled128;
     case kNvfp4A4Tma_T256_R128_K256:
-    case kNvfp4A4Tma_T256_R128_K256_SK2:
     case kNvfp4A4Tma_T128_R256_K256:
     case kNvfp4A4Tma_T128_R64_K256:
     case kNvfp4A4Tma_T128_R128_K256_T256: return Nvfp4ScaleLayout::Tiled256;
@@ -193,10 +176,6 @@ inline constexpr Nvfp4ScaleLayout nvfp4_required_scale_layout(std::uint32_t kern
     case kNvfp4A4Tma_T128_R128_K256_RM:
     default: return Nvfp4ScaleLayout::RowMajor;
     }
-}
-
-inline constexpr std::int32_t nvfp4_tma_split_partitions(std::uint32_t) noexcept {
-    return 1;
 }
 
 struct Nvfp4LaunchArgs {

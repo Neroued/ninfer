@@ -53,33 +53,14 @@ bool dispatch_bf16_swiglu_small(std::uint32_t id, const Bf16LaunchArgs& a, float
 
     switch (id) {
     case kBf16Gemv_R16_RPW4_KW1: return go_gemv.template operator()<kSpecGemv_R16_RPW4_KW1>();
-    case kBf16Gemv_R4_KW4_V8:    return go_gemv.template operator()<kSpecGemv_R4_KW4_V8>();
     case kBf16Gemv_R2_KW4_V8:    return go_gemv.template operator()<kSpecGemv_R2_KW4_V8>();
-    case kBf16Gemv_R2_KW4_V16:   return go_gemv.template operator()<kSpecGemv_R2_KW4_V16>();
 
-    case kBf16Simt_R16_RPW4_T2:  return go_gemv.template operator()<kSpecSimt_R16_RPW4_T2>();
-    case kBf16Simt_R16_RPW4_T3:  return go_gemv.template operator()<kSpecSimt_R16_RPW4_T3>();
-    case kBf16Simt_R16_RPW4_T4:  return go_gemv.template operator()<kSpecSimt_R16_RPW4_T4>();
-    case kBf16Simt_R4_T2_KW2:    return go_gemv.template operator()<kSpecSimt_R4_T2_KW2>();
     case kBf16Simt_R4_T4_KW2:    return go_gemv.template operator()<kSpecSimt_R4_T4_KW2>();
 
-    case kBf16Sliced_16x8_KW16:    return go_sk.template operator()<kSpecSliced_16x8_KW16>();
     case kBf16Sliced_16x8_KW8:     return go_sk.template operator()<kSpecSliced_16x8_KW8>();
-    case kBf16Sliced_16x16_KW4:    return go_sk.template operator()<kSpecSliced_16x16_KW4>();
-    case kBf16Sliced_16x16_KW4_K64: return go_sk.template operator()<kSpecSliced_16x16_KW4_K64>();
-    case kBf16Sliced_16x16_KW8:    return go_sk.template operator()<kSpecSliced_16x16_KW8>();
-    case kBf16Sliced_16x32_KW8:    return go_sk.template operator()<kSpecSliced_16x32_KW8>();
-    case kBf16Sliced_32x8_KW4:     return go_sk.template operator()<kSpecSliced_32x8_KW4>();
     case kBf16Sliced_32x16_KW4:    return go_sk.template operator()<kSpecSliced_32x16_KW4>();
-    case kBf16Sliced_32x32_KW4:    return go_sk.template operator()<kSpecSliced_32x32_KW4>();
-    case kBf16Sliced_64x32_KW8:    return go_sk.template operator()<kSpecSliced_64x32_KW8>();
 
-    case kBf16CpAsync_16x16_K64:  return go_cpasync.template operator()<kSpecCpAsync_16x16_K64>();
     case kBf16CpAsync_32x16_K64:  return go_cpasync.template operator()<kSpecCpAsync_32x16_K64>();
-    case kBf16CpAsync_32x32_K128: return go_cpasync.template operator()<kSpecCpAsync_32x32_K128>();
-    case kBf16CpAsync_32x64_K256: return go_cpasync.template operator()<kSpecCpAsync_32x64_K256>();
-    case kBf16CpAsync_64x32_K64:  return go_cpasync.template operator()<kSpecCpAsync_64x32_K64>();
-    case kBf16CpAsync_64x64_K64:  return go_cpasync.template operator()<kSpecCpAsync_64x64_K64>();
     default: return false;
     }
 }

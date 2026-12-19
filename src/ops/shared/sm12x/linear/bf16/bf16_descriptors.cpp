@@ -177,39 +177,8 @@ struct Bf16SwiGluSpec {
 
     static OccLadder probe_occ_variants() { return probe_bf16_swiglu_descriptor(desc); }
 
-    static void launch(const LaunchParams& a) {
-        auto ws_scope    = a.workspace.scope();
-        const auto sched = make_runtime_schedule(a.w.n, a.tokens, a.w.k, desc.bm, desc.bn, desc.bk,
-                                                 a.raster, a.split);
-        float* partials  = nullptr;
-        if (sched.split_k_mode != common::SplitKMode::None) {
-            const std::size_t pbytes =
-                split_k_partial_bytes(sched, a.w.n, a.tokens, desc.bm, desc.bn);
-            if (pbytes > 0) {
-                partials = reinterpret_cast<float*>(a.workspace.alloc_bytes(pbytes, 256).data);
-            }
-        }
-        Bf16LaunchArgs args{
-            .x              = a.x,
-            .w              = static_cast<const __nv_bfloat16*>(a.w.qdata),
-            .out            = a.output,
-            .bias           = a.bias,
-            .split_partials = partials,
-            .m              = a.w.n,
-            .n              = a.tokens,
-            .k              = a.w.k,
-            .sched          = sched,
-            .sm_count       = a.cfg.hw.sm_count,
-            .device_id      = a.exec.device_id(),
-            .stream         = cuda_stream_of(a.exec),
-        };
-        const bool ok = dispatch_bf16_swiglu_small(desc.id, args, 0.0F) ||
-                        dispatch_bf16_swiglu_tma_a(desc.id, args, 0.0F) ||
-                        dispatch_bf16_swiglu_tma_b(desc.id, args, 0.0F);
-        if (!ok) {
-            throw std::logic_error("BF16 SwiGLU dispatch: unknown kernel id " +
-                                   std::to_string(desc.id));
-        }
+    static void launch(const sm12x::LaunchParams& a) {
+        sm12x::detail::launch_swiglu(desc, a);
     }
 };
 

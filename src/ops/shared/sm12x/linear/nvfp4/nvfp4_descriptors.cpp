@@ -111,7 +111,7 @@ constexpr std::array kDefaultNvfp4Descriptors = std::to_array<KernelDescriptor>(
 constexpr std::array kNvfp4SwigluDescriptors = std::to_array<KernelDescriptor>({
     mk(kNvfp4A16Gemv_W8_R2_V16_Staged, "nvfp4_swiglu_a16_gemv_w8r2_v16", KernelArchetype::Gemv,       ActivationPath::A16, 16,  1,   512, 1, 2, 4096,  256, 512, 1, 1,     0.91, 0.01, 0.50, 8),
     mk(kNvfp4A16Gemv_W4_R2_V8_Direct,  "nvfp4_swiglu_a16_gemv_w4r2_v8",  KernelArchetype::Gemv,       ActivationPath::A16, 8,   1,   256, 1, 2, 0,     128, 256, 1, 1,     0.88, 0.01, 0.50, 4),
-    mk(kNvfp4A16Simt_T4_W4_R2_Packed,  "nvfp4_swiglu_a16_simt_t4_w4r2",  KernelArchetype::Simt,       ActivationPath::A16, 8,   4,   512, 1, 2, 0,     128, 512, 2, 4,     0.89, 0.05, 0.60, 4),
+    mk(kNvfp4SwigluSimt_T4_W4_R2,  "nvfp4_swiglu_a16_simt_t4_w4r2",  KernelArchetype::Simt,       ActivationPath::A16, 8,   4,   512, 1, 2, 0,     128, 512, 2, 4,     0.89, 0.05, 0.60, 4),
     mk(kNvfp4A16Sliced_T16_KW4,        "nvfp4_swiglu_a16_sliced_t16_kw4",KernelArchetype::SlicedKMma, ActivationPath::A16, 16,  16,  256, 4, 2, 20992, 128, 256, 1, kMaxT, 0.92, 0.58, 0.70, 4),
     mk(kNvfp4A16Mma_64x64_K64,         "nvfp4_swiglu_a16_mma_64x64_k64", KernelArchetype::CpAsyncMma, ActivationPath::A16, 64,  64,  64,  1, 2, 20992, 128, 64,  1, kMaxT, 0.91, 0.82, 1.00, 4),
     mk(kNvfp4A4Mma_T64_R128_K128,      "nvfp4_swiglu_a4_mma_t64_r128",   KernelArchetype::CpAsyncMma, ActivationPath::A4,  128, 64,  128, 1, 1, 27648, 128, 128, 1, kMaxT, 0.86, 0.65, 1.10, 8, 256),
@@ -229,6 +229,7 @@ constexpr common::KernelMeta make_swiglu_meta(const KernelDescriptor& d) {
 template <std::size_t I>
 struct Nvfp4SwigluSpec {
     static constexpr auto& desc = kNvfp4SwigluDescriptors[I];
+    static constexpr bool packet_output = desc.act_path == ActivationPath::A4;
     static constexpr auto meta  = make_swiglu_meta(desc);
     static constexpr auto name  = desc.name;
 
@@ -239,44 +240,7 @@ struct Nvfp4SwigluSpec {
     static sm12x::OccLadder probe_occ_variants() { return probe_nvfp4_swiglu_occ(desc.id); }
 
     static void launch(const sm12x::LaunchParams& a) {
-        auto ws_scope        = a.workspace.scope();
-        const bool is_a4     = (desc.act_path == ActivationPath::A4);
-        const auto a4_layout = nvfp4_required_scale_layout(desc.id);
-
-        Nvfp4A4Workspace a4_ws{};
-        bool prequantized = false;
-        if (is_a4) {
-            if (packet_matches_nvfp4_layout(a.packet, a.w, a4_layout)) {
-                a4_ws = bind_nvfp4_a4_packet_storage(a.packet->opaque_storage, a.tokens, a.w.k,
-                                                     a4_layout);
-                prequantized = true;
-            } else {
-                a4_ws = allocate_nvfp4_a4_workspace(a.workspace, a.tokens, a.w.k, a4_layout, 0);
-            }
-        }
-
-        const Nvfp4LaunchArgs args{
-            .x               = a.x,
-            .codes           = static_cast<const std::uint8_t*>(a.w.qdata),
-            .scales          = static_cast<const std::uint8_t*>(a.w.scales),
-            .out             = a.output,
-            .bias            = a.bias,
-            .a4_ws           = a4_ws,
-            .a4_layout       = a4_layout,
-            .a4_prequantized = prequantized,
-            .alpha           = nvfp4_alpha(a.w, is_a4),
-            .input_scale     = a.w.input_scale,
-            .m               = a.w.n,
-            .n               = a.tokens,
-            .k               = a.w.k,
-            .device_id       = a.exec.device_id(),
-            .stream          = cuda_stream_of(a.exec),
-            .raster          = a.raster,
-        };
-        if (!dispatch_nvfp4_swiglu(desc.id, args, 0.0F, nullptr)) {
-            throw std::logic_error("NVFP4 SwiGLU dispatch failed for id " +
-                                   std::to_string(desc.id));
-        }
+        sm12x::detail::launch_swiglu(desc, a);
     }
 };
 

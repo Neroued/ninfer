@@ -56,25 +56,6 @@ constexpr std::array<sm12x::Variant, 8> kSlicedVariants{{
 template <class Schedule, class Output, class Epilogue>
 void launch_sliced_k(const Q8LinearOperands& operands, Output output, Epilogue epilogue, int dev,
                      cudaStream_t stream) {
-    // Legacy v1 probe path (sm12x_populate_pool_hw_occ) preserves Schedule::kSharedBytes to stay
-    // aligned with frozen rtx5090/linear/pools.h residencies; v2 get_q8_module() uses exact
-    // kDynamicSmemForStaticOrDyn in probe_q8_sliced_occ().
-    if (sm12x::occ_probe_active()) [[unlikely]] {
-        const bool full = (operands.rows % Schedule::kBlockRows) == 0 &&
-                          operands.k == operands.padded_k &&
-                          (operands.k % Schedule::kBlockK) == 0;
-        if (full) {
-            (void)sm12x::maybe_capture_occ(
-                q8_a16_sliced_k_mma_kernel<Schedule, true, Output, Epilogue, Q8SlicedKIdentityRows>,
-                Schedule::kThreads, Schedule::kSharedBytes);
-        } else {
-            (void)sm12x::maybe_capture_occ(
-                q8_a16_sliced_k_mma_kernel<Schedule, false, Output, Epilogue,
-                                           Q8SlicedKIdentityRows>,
-                Schedule::kThreads, Schedule::kSharedBytes);
-        }
-        return;
-    }
     validate_q8_operands(operands);
     if (operands.k % 8 != 0) {
         throw std::invalid_argument("Q8 sliced-K MMA requires K aligned to 8");

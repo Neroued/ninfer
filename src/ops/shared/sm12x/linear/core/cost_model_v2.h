@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 
 namespace ninfer::ops::sm12x::v2 {
 
@@ -46,9 +47,9 @@ inline bool can_run(const ChipHardwareProfile& hw, const LinearProblemDesc& p,
         (!includes(d.epilogue_mask, EpilogueMask::SingleSegSplit) || p.split_bm_gcd <= 0 ||
          p.split_bm_gcd % 8 || p.split_bm_gcd % d.split_row_granularity))
         return false;
-    return includes(d.epilogue_mask, p.has_residual ? EpilogueMask::Residual
-                                     : p.has_bias   ? EpilogueMask::Bias
-                                                    : EpilogueMask::Pure);
+    return (!p.has_bias || includes(d.epilogue_mask, EpilogueMask::Bias)) &&
+           (!p.has_residual || includes(d.epilogue_mask, EpilogueMask::Residual)) &&
+           (p.has_bias || p.has_residual || includes(d.epilogue_mask, EpilogueMask::Pure));
 }
 
 struct PacketBytes {
@@ -87,7 +88,8 @@ inline std::size_t workspace_bytes(const LinearProblemDesc& p, const KernelMeta&
 
 template <class Emit>
 inline void enumerate(const ChipHardwareProfile& hw, const LinearProblemDesc& p,
-                      const KernelMeta& d, Emit emit, bool all_rasters = true) {
+                      const KernelMeta& d, Emit emit, bool all_rasters = true,
+                      std::optional<SplitKMode> mode = {}) {
     if (!can_run(hw, p, d)) return;
     const int tm = div_up(p.m, d.bm), tn = div_up(p.n, d.bn);
     auto variant = [&](SplitKPlan sk) {
@@ -102,10 +104,11 @@ inline void enumerate(const ChipHardwareProfile& hw, const LinearProblemDesc& p,
             if (g <= tn) add(RasterOrder::GroupedTokens, g);
         }
     };
-    variant({});
+    if (!mode || *mode == SplitKMode::None) variant({});
+    if (mode && *mode == SplitKMode::None) return;
     if (d.fixed_split_k == 1 && !d.internal_partial_bytes)
         for_each_split(tm * tn, hw.sm_count * d.real_occ, hw.sm_count, div_up(p.k, d.bk),
-                       d.split_k_cap, variant);
+                       mode ? static_cast<SplitKCapability>(*mode) : d.split_k_cap, variant);
 }
 
 // A token-tile interval has constant geometry and eligibility, with nondecreasing
@@ -165,7 +168,7 @@ inline Breakdown evaluate(const ChipHardwareProfile& hw, const LinearProblemDesc
     const double x    = packet.codes + packet.scales;
     const double w    = double(p.m) * p.k * qtype_weight_bytes_per_elem(p.qtype) +
                      (p.qtype == QType::FP8_E4M3FN_ROW_BF16 ? 2. * p.m : 0.);
-    const double y      = 2. * p.m * p.n;
+    const double y = (p.kind == ProjectionKind::SwiGlu ? 1. : 2.) * p.m * p.n;
     const double ep     = (p.has_bias ? 2. * p.m : 0.) + (p.has_residual ? y : 0.);
     const bool hybrid   = d.prototype == CostPrototype::Hybrid;
     const bool memory   = d.prototype == CostPrototype::Memory;

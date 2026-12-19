@@ -5,7 +5,6 @@
 #include "ninfer/ops/linear/linear_split.h"
 #include "ninfer/ops/linear/linear_swiglu.h"
 #include "common/linear/routing_types.h"
-#include "shared/sm12x/linear/core/cost_model.h"
 #include "common/linear/operands.h"
 #include "common/testing/linear/reference.h"
 
@@ -172,53 +171,6 @@ TEST_CASE("FP64 reference decodes FP4_E2M1_G256 and standard INT8/INT4 formats a
     }
 }
 
-TEST_CASE("SM12x physics cost model distinguishes RTX 5090 vs DGX Spark and uses TailWave Split-K") {
-    using namespace ninfer::ops::sm12x;
-    constexpr TargetHardwareProfile k5090{
-        .sm_count = 170, .l2_bytes = 96ULL << 20, .smem_per_sm_bytes = 99ULL << 10,
-        .hbm_bw_gbps = 1674.5, .bf16_tflops = 209.5, .fp8_tflops = 419.0,
-        .mxfp8_tflops = 838.0, .fp4_tflops = 1676.0,
-    };
-    constexpr TargetHardwareProfile kSpark{
-        .sm_count = 48, .l2_bytes = 24ULL << 20, .smem_per_sm_bytes = 99ULL << 10,
-        .hbm_bw_gbps = 257.42, .bf16_tflops = 125.89, .fp8_tflops = 249.75,
-        .mxfp8_tflops = 249.52, .fp4_tflops = 499.02,
-    };
-
-    const std::array<KernelDescriptor, 3> pool = {{
-        {.id = 1, .name = "gemv", .archetype = KernelArchetype::Gemv,
-         .bm = 8, .bn = 1, .bk = 64, .k_warps = 4, .min_blocks_per_sm = 2,
-         .max_tokens = 4, .bw_efficiency = 0.88, .mma_efficiency = 0.25, .fixed_us = 0.5},
-        {.id = 2, .name = "sliced_16x16", .archetype = KernelArchetype::SlicedKMma,
-         .bm = 16, .bn = 16, .bk = 64, .k_warps = 8, .min_blocks_per_sm = 2,
-         .bw_efficiency = 0.84, .mma_efficiency = 0.55, .fixed_us = 1.0},
-        {.id = 3, .name = "tma_128x128", .archetype = KernelArchetype::TmaMma,
-         .split_k_cap = SplitKCapability::Both,
-         .bm = 128, .bn = 128, .bk = 64, .min_blocks_per_sm = 1,
-         .bw_efficiency = 0.85, .mma_efficiency = 0.82, .fixed_us = 1.5},
-    }};
-
-    const auto r_t1 = select_best_generic_kernel(k5090, pool,
-        {.qtype = QType::BF16, .m = 4096, .n = 1, .k = 4096});
-    CHECK(r_t1.found);
-    CHECK(r_t1.kernel_id == 1);
-
-    const auto r_t1024 = select_best_generic_kernel(k5090, pool,
-        {.qtype = QType::BF16, .m = 4096, .n = 1024, .k = 4096});
-    CHECK(r_t1024.found);
-    CHECK(r_t1024.kernel_id == 3);
-
-    const auto tw = compute_tail_wave_plan(192, 170, 64, 8);
-    CHECK(tw.mode == SplitKMode::TailWave);
-    CHECK(tw.full_tiles == 170);
-    CHECK(tw.tail_tiles == 22);
-    CHECK(tw.split_ctas == 170);
-
-    const auto rast_5090  = choose_raster_plan(k5090, pool[2], {.qtype = QType::BF16, .m = 14336, .n = 1024, .k = 5120});
-    const auto rast_spark = choose_raster_plan(kSpark, pool[2], {.qtype = QType::BF16, .m = 14336, .n = 1024, .k = 5120});
-    CHECK(rast_spark.group_size <= rast_5090.group_size);
-}
-
 TEST_CASE("views.h PagedKvTrackView circular window & StateImageBatchView invariants") {
     PagedKvTrackView full{};
     full.sliding_window_blocks = 0;
@@ -231,75 +183,4 @@ TEST_CASE("views.h PagedKvTrackView circular window & StateImageBatchView invari
     CHECK(swa.logical_to_slot_page(7) == 7);
     CHECK(swa.logical_to_slot_page(8) == 0);
     CHECK(swa.logical_to_slot_page(19) == 3);
-}
-
-TEST_CASE("SM12x CostModel v2: 3-Roofline, Resident-Wave tail, L2 Split-K, RowFast, TMA M-OOB, fused_quantize") {
-    using namespace ninfer::ops::sm12x;
-    constexpr TargetHardwareProfile k5090{
-        .sm_count = 170, .l2_bytes = 96ULL << 20, .smem_per_sm_bytes = 99ULL << 10,
-        .hbm_bw_gbps = 1674.5, .l2_bw_gbps = 6500.0, .bw_sat_fraction = 0.38,
-        .bf16_tflops = 209.5, .fp8_tflops = 838.0, .mxfp8_tflops = 838.0, .fp4_tflops = 1676.0,
-        .launch_overhead_us = 1.5, .quant_bw_efficiency = 0.78, .reduce_bw_efficiency = 0.82,
-    };
-
-    // 1. Short-K output-write-dominated raster selects RowFast
-    KernelDescriptor tma_bf16{
-        .id = 10, .name = "tma_128x128", .archetype = KernelArchetype::TmaMma,
-        .act_path = ActivationPath::A16, .split_k_cap = SplitKCapability::Both,
-        .bm = 128, .bn = 128, .bk = 64, .min_blocks_per_sm = 1,
-        .bw_efficiency = 0.90, .mma_efficiency = 0.85, .fixed_us = 1.0, .warps_per_cta = 8,
-    };
-    const auto rast_shortk = choose_raster_plan(
-        k5090, tma_bf16, {.qtype = QType::BF16, .m = 10240, .n = 2048, .k = 320});
-    CHECK(rast_shortk.order == RasterOrder::RowFast);
-
-    // 2. L2-resident Split-K triggers deep/non-power-of-2 splits on narrow-N router (256x5120)
-    KernelDescriptor bf16_sk{
-        .id = 11, .name = "tma_64x32", .archetype = KernelArchetype::TmaMma,
-        .act_path = ActivationPath::A16, .split_k_cap = SplitKCapability::Uniform,
-        .bm = 64, .bn = 32, .bk = 64, .min_blocks_per_sm = 2,
-        .bw_efficiency = 0.90, .mma_efficiency = 0.82, .fixed_us = 1.0, .warps_per_cta = 4,
-    };
-    const auto ev_router = evaluate_kernel_cost(
-        k5090, bf16_sk, {.qtype = QType::BF16, .m = 256, .n = 32, .k = 5120});
-    CHECK(ev_router.eligible);
-    CHECK(ev_router.split_k.mode == SplitKMode::Uniform);
-    CHECK(ev_router.split_k.splits >= 8);
-
-    // 3. Resident-Wave memory integral penalizes 4-CTA tail wave (344 = 2*170+4) vs 340
-    const auto wf_full = detail::compute_resident_wave_factors(k5090, tma_bf16, SplitKPlan{}, detail::SplitKOverhead{}, 1, 340);
-    const auto wf_tail = detail::compute_resident_wave_factors(k5090, tma_bf16, SplitKPlan{}, detail::SplitKOverhead{}, 1, 344);
-    CHECK(wf_tail.mem_wave_factor > wf_full.mem_wave_factor + 0.05);
-    CHECK(wf_tail.comp_wave_factor > wf_full.comp_wave_factor + 0.40);
-
-    // 4. 3rd Roofline cta_lat_ns_per_k raises predicted latency when serial K-loop dominates
-    KernelDescriptor lat_zero = tma_bf16;
-    lat_zero.split_k_cap = SplitKCapability::None;
-    KernelDescriptor lat_high = lat_zero;
-    lat_high.cta_lat_ns_per_k = 60.0; // 60 ns/K * 1024 = 61.44 us/wave (> ~30 us mem/comp)
-    const ProblemDesc full_wave_k{.qtype = QType::BF16, .m = 170 * 128, .n = 128, .k = 1024};
-    CHECK(evaluate_kernel_cost(k5090, lat_high, full_wave_k).est_us >
-          evaluate_kernel_cost(k5090, lat_zero, full_wave_k).est_us + 20.0);
-
-    // 5. TMA non-divisible M OOB penalty (bm=192 on m=16384 vs bm=128 on m=16384)
-    KernelDescriptor tma_192 = lat_zero;
-    tma_192.bm = 192;
-    const ProblemDesc m16k{.qtype = QType::BF16, .m = 16384, .n = 512, .k = 1536};
-    CHECK(evaluate_kernel_cost(k5090, tma_192, m16k).est_us >
-          evaluate_kernel_cost(k5090, lat_zero, m16k).est_us);
-
-    // 6. fused_quantize skips external quantize launch cost
-    KernelDescriptor fp8_sep{
-        .id = 20, .name = "fp8_sep", .archetype = KernelArchetype::TmaMma,
-        .act_path = ActivationPath::A8, .bm = 64, .bn = 32, .bk = 128,
-        .min_blocks_per_sm = 2, .bw_efficiency = 0.90, .mma_efficiency = 0.75,
-        .fixed_us = 1.0, .fused_quantize = false,
-    };
-    KernelDescriptor fp8_fused = fp8_sep;
-    fp8_fused.id = 21;
-    fp8_fused.fused_quantize = true;
-    const ProblemDesc fp8_p{.qtype = QType::FP8_E4M3FN_ROW_BF16, .m = 4096, .n = 16, .k = 4096,
-                            .policy = ActivationPolicy::AllowA8, .prequantized = false};
-    CHECK(evaluate_kernel_cost(k5090, fp8_fused, fp8_p).est_us + k5090.launch_overhead_us * 0.9 <
-          evaluate_kernel_cost(k5090, fp8_sep, fp8_p).est_us);
 }

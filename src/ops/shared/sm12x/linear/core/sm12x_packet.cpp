@@ -102,11 +102,6 @@ ActivationPacketPlan sm12x_plan_activation_packet(const TargetLinearConfig& cfg,
     std::uint32_t chosen_nvfp4_tag = kPktTagNvfp4Auto;
     auto can_omit_bf16 = [&](QuantKind qk) -> bool {
         if (opts.require_bf16 || !all_same_quant || qk == QuantKind::None) { return false; }
-        const std::int32_t fast_probes[] = {
-            min_tokens, max_tokens, 1,   2,   4,   8,    9,    16,   17,   32,   33,
-            64,         65,         96,  97,  128, 129,  192,  193,  256,  257,  384,
-            385,        512,        513, 768, 769, 1024, 1025, 1536, 1537, 2048, 2049,
-            4096};
         bool nvfp4_layout_set = false;
         nvfp4::Nvfp4ScaleLayout uniform_nvfp4_layout = nvfp4::Nvfp4ScaleLayout::RowMajor;
         for (const auto& c : consumers) {
@@ -114,12 +109,13 @@ ActivationPacketPlan sm12x_plan_activation_packet(const TargetLinearConfig& cfg,
             const auto pool = pool_for_qtype(cfg, c.weight_qtype, c.weight_layout);
             const auto eff_pol =
                 effective_policy_for_weight(c.weight_qtype, c.policy, c.activation_scale);
-            const bool amortized_quant = (consumers.size() > 1);
+            // Preparing this packet is common to both choices. The consumer sees
+            // the packed input even when it is the only reader.
             auto check_t = [&](std::int32_t t) -> bool {
                 const auto dec = resolve_route(cfg, c.weight_qtype,
-                                               c.weight_layout, c.n, t, k, eff_pol, amortized_quant,
-                                               true);
-                const auto& d  = pool[dec.kernel_index];
+                                               c.weight_layout, c.n, t, k, eff_pol, true,
+                                               SIZE_MAX);
+                const auto& d  = pool[dec.kernel_index].entry->meta;
                 if (qk == QuantKind::Nvfp4A4) {
                     if (d.act_path != common::ActivationPath::A4) { return false; }
                     const auto req_layout = nvfp4::nvfp4_required_scale_layout(d.id);
@@ -133,27 +129,8 @@ ActivationPacketPlan sm12x_plan_activation_packet(const TargetLinearConfig& cfg,
                 }
                 return d.act_path == common::ActivationPath::A8;
             };
-            for (const std::int32_t t : fast_probes) {
-                if (t < min_tokens || t > max_tokens) { continue; }
-                if (!check_t(t)) { return false; }
-            }
-            if (max_tokens - min_tokens <= 4096) {
-                for (std::int32_t t = min_tokens + 1; t < max_tokens; ++t) {
-                    if (!check_t(t)) { return false; }
-                }
-            } else {
-                const std::int32_t head_end   = min_tokens + 512;
-                const std::int32_t tail_begin = max_tokens - 512;
-                for (std::int32_t t = min_tokens + 1; t <= head_end; ++t) {
-                    if (!check_t(t)) { return false; }
-                }
-                for (std::int32_t t = head_end + 16; t < tail_begin; t += 16) {
-                    if (!check_t(t)) { return false; }
-                }
-                for (std::int32_t t = tail_begin; t < max_tokens; ++t) {
-                    if (!check_t(t)) { return false; }
-                }
-            }
+            for (int t = min_tokens; t <= max_tokens; ++t)
+                if (!check_t(t)) return false;
         }
         if (qk == QuantKind::Nvfp4A4 && nvfp4_layout_set) {
             chosen_nvfp4_tag = (uniform_nvfp4_layout == nvfp4::Nvfp4ScaleLayout::Tiled256)

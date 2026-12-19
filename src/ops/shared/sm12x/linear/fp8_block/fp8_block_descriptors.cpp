@@ -121,6 +121,7 @@ namespace {
 template <std::size_t I>
 struct Fp8BlockSwiGluSpec {
     static constexpr auto& desc = fp8_block::kFp8BlockSwiGluDescriptors[I];
+    static constexpr bool packet_output = desc.archetype == KernelArchetype::TmaMma;
     static constexpr auto meta  = []() constexpr {
         auto m          = detail::kernel_meta(QType::FP8_E4M3FN_BLOCK128X128_FP32, desc, 0, 0);
         m.split_k_cap   = common::SplitKCapability::None;
@@ -138,45 +139,8 @@ struct Fp8BlockSwiGluSpec {
         return fp8_block::probe_fp8_block_swiglu_occ(desc);
     }
 
-    static void launch(const LaunchParams& a) {
-        auto ws_scope    = a.workspace.scope();
-        const bool is_a8 = (desc.act_path == common::ActivationPath::A8);
-        fp8_block::Fp8BlockA8Workspace a8_ws{};
-        bool prequant = false;
-        if (is_a8) {
-            if (a.packet && a.packet->opaque_storage.data &&
-                common::packet_tag_kind(a.packet->opaque_encoding_tag) ==
-                    common::kPktTagFp8BlockA8) {
-                a8_ws = fp8_block::bind_fp8_block_a8_packet_storage(a.packet->opaque_storage,
-                                                                    a.tokens, a.w.k);
-                prequant = true;
-            } else {
-                a8_ws = fp8_block::allocate_fp8_block_a8_workspace(a.workspace, a.tokens, a.w.k);
-            }
-        }
-        const auto sched =
-            make_runtime_schedule(a.w.n, a.tokens, a.w.k, desc.bm, desc.bn, desc.bk, a.raster, {});
-        const fp8_block::Fp8BlockLaunchArgs args{
-            .x               = a.x,
-            .codes           = static_cast<const std::uint8_t*>(a.w.qdata),
-            .scales          = a.w.scales,
-            .scale_is_bf16   = (a.w.qtype == QType::FP8_E4M3FN_BLOCK128X128_BF16),
-            .out             = a.output,
-            .bias            = a.bias,
-            .m               = a.w.n,
-            .n               = a.tokens,
-            .k               = a.w.k,
-            .device_id       = a.exec.device_id(),
-            .stream          = cuda_stream_of(a.exec),
-            .a8_ws           = a8_ws,
-            .a8_prequantized = prequant,
-            .split_partials  = nullptr,
-            .sched           = sched,
-        };
-        if (!fp8_block::dispatch_fp8_block_swiglu(desc.id, args, 0.0F, nullptr)) {
-            throw std::logic_error("FP8_BLOCK SwiGLU dispatch: unknown kernel id " +
-                                   std::to_string(desc.id));
-        }
+    static void launch(const sm12x::LaunchParams& a) {
+        sm12x::detail::launch_swiglu(desc, a);
     }
 };
 

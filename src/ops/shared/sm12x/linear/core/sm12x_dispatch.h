@@ -13,6 +13,9 @@
 #include "shared/sm12x/linear/core/cost_model.h"
 #include "shared/sm12x/linear/core/cost_model_v2.h"
 
+#include "shared/sm12x/linear/core/registry.h"
+#include "shared/sm12x/linear/candidates/candidates_cost.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -20,23 +23,27 @@
 
 namespace ninfer::ops::sm12x {
 
-struct TargetLinearConfig {
-    TargetHardwareProfile hw{};
-    v2::PathMeasurements (*path_measurements)(QType, common::ScaleLayout,
-                                              const common::ChipHardwareProfile&);
-    std::span<const KernelDescriptor> bf16_pool{};
-    std::span<const KernelDescriptor> nvfp4_pool{};
-    std::span<const KernelDescriptor> q8_pool{};
-    std::span<const KernelDescriptor> fp8_row_pool{};
-    std::span<const KernelDescriptor> q4_pool{};
-    std::span<const KernelDescriptor> q5_pool{};
-    std::span<const KernelDescriptor> q6_pool{};
-    std::span<const KernelDescriptor> mxfp8_pool{};
-    std::span<const KernelDescriptor> fp8_block_pool{};
+struct BoundKernel {
+    const KernelEntry* entry;
+    OccLadder occupancy;
+    common::KernelCalibV2 calibration;
 };
 
-void sm12x_populate_pool_hw_occ(QType qtype, std::span<KernelDescriptor> pool,
-                                int sm_count) noexcept;
+struct BoundModule {
+    std::vector<BoundKernel> linear, swiglu;
+};
+
+BoundModule bind_target_module(QType qtype, std::span<const common::KernelCalibV2> calibration,
+                               std::span<const common::KernelCalibV2> swiglu_calibration);
+
+struct TargetLinearConfig {
+    common::ChipHardwareProfile hw{};
+    v2::PathMeasurements (*path_measurements)(QType, common::ScaleLayout,
+                                              const common::ChipHardwareProfile&);
+    common::AuxKernelCostModel swiglu_post;
+    std::vector<candidates::CandidatesOccInfo> candidates_occ;
+    BoundModule bf16, fp8_row, fp8_block, nvfp4, mxfp8, q4, q5, q6, q8;
+};
 
 ActivationPacketPlan sm12x_plan_activation_packet(const TargetLinearConfig& cfg,
                                                   std::span<const ActivationConsumerDesc> consumers,

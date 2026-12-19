@@ -74,9 +74,7 @@ constexpr std::array kDefaultQ8Descriptors = std::to_array<KernelDescriptor>({
     mk(kQ8Sliced_T16_KW8,  "q8_sliced_t16_kw8",  KernelArchetype::SlicedKMma, 16, 16, 512,  8,  8,  2, 50176, 1, 8, 0, 2,  kMaxT, 0.93,  0.66, 0.8),
     mk(kQ8Sliced_T24_KW4,  "q8_sliced_t24_kw4",  KernelArchetype::SlicedKMma, 16, 24, 256,  4,  4,  4, 16640, 1, 8, 0, 17, kMaxT, 0.92,  0.68, 0.8),
     mk(kQ8Sliced_T32_KW4,  "q8_sliced_t32_kw4",  KernelArchetype::SlicedKMma, 16, 32, 256,  4,  4,  2, 41472, 1, 8, 0, 17, kMaxT, 0.92,  0.72, 0.9),
-    // Keep warps_per_cta=4 on 3029 in v1 descriptor to match legacy rtx5090/pools.h calibration
-    // (Q8LinearSpec::meta overrides warps_per_cta=8 for v2).
-    mk(kQ8Sliced_T32_KW8,  "q8_sliced_t32_kw8",  KernelArchetype::SlicedKMma, 16, 32, 512,  8,  4,  2, 41472, 1, 8, 0, 17, kMaxT, 0.93,  0.74, 0.9),
+    mk(kQ8Sliced_T32_KW8,  "q8_sliced_t32_kw8",  KernelArchetype::SlicedKMma, 16, 32, 512,  8,  8,  2, 41472, 1, 8, 0, 17, kMaxT, 0.93,  0.74, 0.9),
     mk(kQ8Sliced_T40_KW4,  "q8_sliced_t40_kw4",  KernelArchetype::SlicedKMma, 16, 40, 256,  4,  4,  2, 49664, 1, 8, 0, 33, 40,    0.99,  0.95, 1.1, SplitKCapability::None, 0.55, 2.30),
     mk(kQ8Grouped_T16_KW2, "q8_grouped_t16_kw2", KernelArchetype::SlicedKMma, 16, 16, 128,  2,  4,  6, 20480, 1, 8, 0, 1,  kMaxT, 0.91,  0.62, 0.8),
     mk(kQ8Grouped_T32_KW2, "q8_grouped_t32_kw2", KernelArchetype::SlicedKMma, 16, 32, 128,  2,  4,  5, 18432, 1, 8, 0, 17, kMaxT, 0.91,  0.70, 0.9),
@@ -133,11 +131,7 @@ sm12x::OccLadder probe_q8_linear_occ(std::uint32_t id) {
 template <std::size_t I>
 struct Q8LinearSpec {
     static constexpr auto& desc = kDefaultQ8Descriptors[I];
-    static constexpr common::KernelMeta meta = [] {
-        auto m = sm12x::detail::kernel_meta(QType::Q8_G32_FP16, desc, 0, 0);
-        if constexpr (desc.id == kQ8Sliced_T32_KW8) { m.warps_per_cta = 8; }
-        return m;
-    }();
+    static constexpr auto meta = sm12x::detail::kernel_meta(QType::Q8_G32_FP16, desc, 0, 0);
     static constexpr auto name  = desc.name;
 
     static int dynamic_smem_bytes(int, int, int) noexcept {
@@ -152,7 +146,7 @@ struct Q8LinearSpec {
                                                  a.raster, a.split);
         const std::size_t psz = split_k_partial_bytes(sched, a.w.n, a.tokens, desc.bm, desc.bn);
         float* partials =
-            (psz > 0 && a.workspace.remaining_bytes() >= common::align_up<256>(psz))
+            psz > 0
                 ? reinterpret_cast<float*>(a.workspace.alloc_bytes(psz, 256).data)
                 : nullptr;
         const Q8LaunchArgs args{
@@ -193,6 +187,7 @@ constexpr common::KernelMeta make_swiglu_meta(const KernelDescriptor& d) {
 template <std::size_t I>
 struct Q8SwigluSpec {
     static constexpr auto& desc = kQ8SwigluDescriptors[I];
+    static constexpr bool packet_output = desc.id == kQ8Tma_64x64_K64 || desc.id == kQ8Tma_64x128_K64;
     static constexpr auto meta  = make_swiglu_meta(desc);
     static constexpr auto name  = desc.name;
 
@@ -203,27 +198,7 @@ struct Q8SwigluSpec {
     static sm12x::OccLadder probe_occ_variants() { return probe_q8_swiglu_occ(desc.id); }
 
     static void launch(const sm12x::LaunchParams& a) {
-        const auto sched = make_runtime_schedule(a.w.n, a.tokens, a.w.k, desc.bm, desc.bn, desc.bk,
-                                                 a.raster, {});
-        const Q8LaunchArgs args{
-            .x              = a.x,
-            .codes          = static_cast<const std::uint8_t*>(a.w.qdata),
-            .scales         = static_cast<const std::uint8_t*>(a.w.scales),
-            .out            = a.output,
-            .bias           = a.bias,
-            .rows           = a.w.n,
-            .k              = a.w.k,
-            .padded_k       = a.w.padded_shape[1],
-            .tokens         = a.tokens,
-            .device_id      = a.exec.device_id(),
-            .stream         = cuda_stream_of(a.exec),
-            .raster         = a.raster,
-            .split_partials = nullptr,
-            .sched          = sched,
-        };
-        if (!dispatch_q8_swiglu(desc.id, args, 0.0F, nullptr)) {
-            throw std::logic_error("Q8 SwiGLU dispatch failed for id " + std::to_string(desc.id));
-        }
+        sm12x::detail::launch_swiglu(desc, a);
     }
 };
 

@@ -142,7 +142,7 @@ struct Q4LinearSpec {
                                                  a.raster, a.split);
         const std::size_t psz = split_k_partial_bytes(sched, a.w.n, a.tokens, desc.bm, desc.bn);
         float* partials =
-            (psz > 0 && a.workspace.remaining_bytes() >= common::align_up<256>(psz))
+            psz > 0
                 ? reinterpret_cast<float*>(a.workspace.alloc_bytes(psz, 256).data)
                 : nullptr;
         const Q4LaunchArgs args{
@@ -192,27 +192,7 @@ struct Q4SwigluSpec {
     static sm12x::OccLadder probe_occ_variants() { return probe_q4_swiglu_occ(desc.id); }
 
     static void launch(const sm12x::LaunchParams& a) {
-        const auto sched = make_runtime_schedule(a.w.n, a.tokens, a.w.k, desc.bm, desc.bn, desc.bk,
-                                                 a.raster, {});
-        const Q4LaunchArgs args{
-            .x              = a.x,
-            .codes          = static_cast<const std::uint8_t*>(a.w.qdata),
-            .scales         = static_cast<const std::uint8_t*>(a.w.scales),
-            .out            = a.output,
-            .bias           = a.bias,
-            .rows           = a.w.n,
-            .k              = a.w.k,
-            .padded_k       = a.w.padded_shape[1],
-            .tokens         = a.tokens,
-            .device_id      = a.exec.device_id(),
-            .stream         = cuda_stream_of(a.exec),
-            .raster         = a.raster,
-            .split_partials = nullptr,
-            .sched          = sched,
-        };
-        if (!dispatch_q4_swiglu(desc.id, args, 0.0F)) {
-            throw std::logic_error("Q4 SwiGLU dispatch failed for id " + std::to_string(desc.id));
-        }
+        sm12x::detail::launch_swiglu(desc, a);
     }
 };
 

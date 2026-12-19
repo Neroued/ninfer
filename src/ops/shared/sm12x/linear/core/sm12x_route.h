@@ -10,66 +10,31 @@
 
 namespace ninfer::ops::sm12x::detail {
 
-[[nodiscard]] const KernelDescriptor*
-find_descriptor(std::span<const KernelDescriptor> pool, std::uint32_t id) noexcept;
+[[nodiscard]] const BoundKernel* find_descriptor(std::span<const BoundKernel> pool,
+                                                 std::uint32_t id) noexcept;
 
-[[nodiscard]] std::span<const KernelDescriptor>
-pool_for_qtype(const TargetLinearConfig& cfg, QType qtype, QuantLayout layout);
+[[nodiscard]] std::span<const BoundKernel>
+pool_for_qtype(const TargetLinearConfig& cfg, QType qtype, QuantLayout layout,
+               common::ProjectionKind kind = common::ProjectionKind::Linear);
 
-[[nodiscard]] ActivationPolicy
-effective_policy_for_weight(QType qtype, ActivationPolicy policy,
-                            float weight_input_scale) noexcept;
+[[nodiscard]] ActivationPolicy effective_policy_for_weight(QType qtype, ActivationPolicy policy,
+                                                           float weight_input_scale) noexcept;
 
-[[nodiscard]] bool
-packet_matches_nvfp4_a4(const ActivationPacket* pkt, const Weight& w,
-                        nvfp4::Nvfp4ScaleLayout needed_layout) noexcept;
-
-[[nodiscard]] std::size_t
-route_workspace_bytes(const TargetLinearConfig& cfg, QType qtype, const KernelDescriptor& desc,
-                      const common::SplitKPlan& sk, const common::RasterPlan& rast, std::int32_t m,
-                      std::int32_t n, std::int32_t k, bool prequantized);
+[[nodiscard]] bool packet_matches_nvfp4_a4(const ActivationPacket* pkt, const Weight& w,
+                                           nvfp4::Nvfp4ScaleLayout needed_layout) noexcept;
 
 [[nodiscard]] common::RouteDecision
 resolve_route(const TargetLinearConfig& cfg, QType qtype, QuantLayout layout, std::int32_t m,
               std::int32_t n, std::int32_t k, ActivationPolicy policy, bool prequantized,
-              bool has_workspace, common::ProjectionKind kind = common::ProjectionKind::Linear,
-              bool has_bias = false, bool has_residual = false, bool has_bf16_input = true,
-              int split_bm_gcd = 0, common::ScaleLayout packet_layout = common::ScaleLayout::None);
+              std::size_t workspace_limit,
+              common::ProjectionKind kind = common::ProjectionKind::Linear, bool has_bias = false,
+              bool has_residual = false, bool has_bf16_input = true, int split_bm_gcd = 0,
+              common::ScaleLayout packet_layout = common::ScaleLayout::None,
+              SwiGluPacketKind output           = SwiGluPacketKind::None);
 
 [[nodiscard]] SwiGluPacketKind packet_kind_from_runtime_tag(std::uint32_t rt_kind) noexcept;
-[[nodiscard]] double swiglu_out_bytes_per_elem(SwiGluPacketKind pkind) noexcept;
-[[nodiscard]] bool swiglu_qtype_allows_generic_split_k(QType qtype) noexcept;
-[[nodiscard]] bool swiglu_kernel_supports_fused(QType qtype, const KernelDescriptor& d,
-                                                std::int32_t gate_up_rows, std::int32_t k,
-                                                SwiGluPacketKind want_pkt) noexcept;
-[[nodiscard]] std::size_t
-swiglu_route_workspace_bytes(const TargetLinearConfig& cfg, QType qtype,
-                             const KernelDescriptor& desc, const common::SplitKPlan& sk,
-                             const common::RasterPlan& rast, std::int32_t m, std::int32_t n,
-                             std::int32_t k, bool prequantized);
-
-template <class Pred>
-[[nodiscard]] common::RouteDecision
-resolve_swiglu_route_pred(const TargetLinearConfig& cfg, QType qtype, QuantLayout layout,
-                          std::int32_t gate_up_rows, std::int32_t t, std::int32_t k,
-                          ActivationPolicy policy, bool prequantized, bool has_workspace,
-                          SwiGluPacketKind want_pkt, Pred&& extra_pred) {
-    const auto pool = pool_for_qtype(cfg, qtype, layout);
-    const ProblemDesc prob{
-        .qtype              = qtype,
-        .m                  = gate_up_rows,
-        .n                  = t,
-        .k                  = k,
-        .policy             = policy,
-        .prequantized       = prequantized,
-        .has_workspace      = has_workspace,
-        .allow_split_k      = has_workspace && swiglu_qtype_allows_generic_split_k(qtype),
-        .kind               = common::ProjectionKind::SwiGlu,
-        .out_bytes_per_elem = swiglu_out_bytes_per_elem(want_pkt),
-    };
-    return select_best_generic_kernel(cfg.hw, pool, prob, [&](const KernelDescriptor& d) {
-        return swiglu_kernel_supports_fused(qtype, d, gate_up_rows, k, want_pkt) && extra_pred(d);
-    });
-}
+[[nodiscard]] candidates::LinearRouteEstimate
+estimate_linear(const TargetLinearConfig& cfg, QType qtype, QuantLayout layout, int m, int n, int k,
+                ActivationPolicy policy, bool has_bias);
 
 } // namespace ninfer::ops::sm12x::detail

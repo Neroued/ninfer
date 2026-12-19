@@ -5,6 +5,7 @@
 #include <doctest.h>
 #include <bit>
 #include <cstdio>
+#include <iostream>
 #include <vector>
 
 using namespace ninfer;
@@ -159,14 +160,35 @@ TEST_CASE("Tier two overrides use complete discrete keys") {
 
 TEST_CASE("C API and inline plans have identical host arithmetic") {
     ChipHardwareProfile hw{.sm_count = 16, .sm_clock_ghz = 2.65};
+    if (std::getenv("NINFER_INPUT_COST_PROFILE")) {
+        int count = 0;
+        std::cin >> hw.sm_count >> hw.sm_clock_ghz >> hw.l2_bytes >> hw.hbm_bw_gbps
+                 >> hw.hbm_write_bw_gbps >> hw.mixed_bw_gbps >> hw.l2_bw_gbps
+                 >> hw.bf16_tflops >> hw.launch_overhead_us >> hw.pdl_overlap_frac >> count;
+        REQUIRE(count > 0);
+        REQUIRE(count <= int(hw.bw_sat_curve.size()));
+        hw.bw_sat_points = count;
+        for (int i = 0; i < count; ++i) {
+            std::cin >> hw.bw_sat_curve[i].active_sm_frac >> hw.bw_sat_curve[i].bw_frac;
+        }
+        REQUIRE(std::cin.good());
+    }
     LinearProblemDesc p{.m = 256, .n = 64, .k = 4096};
     KernelMeta d{.id = 11, .split_k_cap = SplitKCapability::Both};
     NinferCostSample s{};
     auto& h              = s.hw;
     h.version            = NINFER_LINEAR_COST_CAPI_VERSION;
     h.arch               = NINFER_COST_ARCH_SM12X;
-    h.sm_count           = 16;
-    h.sm_clock_ghz       = 2.65;
+    h.sm_count           = hw.sm_count;
+    h.sm_clock_ghz       = hw.sm_clock_ghz;
+    h.hbm_write_bw_gbps  = hw.hbm_write_bw_gbps;
+    h.mixed_bw_gbps      = hw.mixed_bw_gbps;
+    h.pdl_overlap_frac   = hw.pdl_overlap_frac;
+    h.bw_sat_points      = hw.bw_sat_points;
+    for (int i = 0; i < hw.bw_sat_points; ++i) {
+        h.bw_sat_curve[2*i] = hw.bw_sat_curve[i].active_sm_frac;
+        h.bw_sat_curve[2*i+1] = hw.bw_sat_curve[i].bw_frac;
+    }
     h.hbm_bw_gbps        = hw.hbm_bw_gbps;
     h.l2_bw_gbps         = hw.l2_bw_gbps;
     h.l2_bytes           = hw.l2_bytes;

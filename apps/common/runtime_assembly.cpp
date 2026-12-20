@@ -10,6 +10,9 @@
 #ifdef NINFER_HAS_MODEL_QWEN4
 #include "qwen4/program/register.h"
 #endif
+#ifdef NINFER_HAS_MODEL_GLM5NEXT
+#include "glm5next/program/register.h"
+#endif
 
 #include "ninfer/core/config.h"
 #include "ninfer/distributed/deployment.h"
@@ -72,6 +75,9 @@ void register_builtin_models() {
 #endif
 #ifdef NINFER_HAS_MODEL_QWEN4
         models::qwen4::register_qwen4_model();
+#endif
+#ifdef NINFER_HAS_MODEL_GLM5NEXT
+        models::glm5next::register_glm5next_model();
 #endif
     });
 }

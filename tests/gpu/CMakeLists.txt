@@ -55,8 +55,6 @@ if(TARGET ninfer_glm5next AND TARGET ninfer_ops_base AND TARGET ninfer_ops_linea
   ninfer_add_gpu_test(test_glm5next_vision
     SOURCES
       test_glm5next_vision.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/glm5next/vision/encoder.cpp
-      ${PROJECT_SOURCE_DIR}/src/models/glm5next/vision/runner.cpp
     LIBS
       ninfer_glm5next
       ninfer_device

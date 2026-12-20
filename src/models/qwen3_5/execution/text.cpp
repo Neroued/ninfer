@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace ninfer::models::qwen3_5 {
@@ -52,20 +53,77 @@ Tensor dcp_all_gather_q(comm::CollectiveGroup* dcp_group, const Tensor& q_loc, s
     return q_out_flat.view({D, Hq_dcp, T});
 }
 
-// Extract local dcp_rank's Hq heads from [D, Hq*dcp, T, kv_cp] and [Hq*dcp, T, kv_cp] (single L1 kernels).
-void dcp_extract_local_heads(const Tensor& g_outs_dcp, const Tensor& g_lses_dcp,
-                             Tensor& g_outs_loc, Tensor& g_lses_loc, std::int32_t Hq,
-                             std::int32_t D, std::int32_t T, std::uint32_t dcp_rank,
-                             std::uint32_t dcp_size, std::uint32_t kv_cp,
-                             const ExecutionView& exec) {
-    const std::int32_t Hq_dcp = Hq * static_cast<std::int32_t>(dcp_size);
-    const std::int32_t cp_i   = static_cast<std::int32_t>(kv_cp);
-    const Tensor outs_src     = g_outs_dcp.view({Hq_dcp * D, T, cp_i});
-    Tensor outs_dst           = g_outs_loc.view({Hq * D, T, cp_i});
-    ops::extract_inner_slice(outs_src, static_cast<std::int32_t>(dcp_rank) * Hq * D, outs_dst, exec);
-    const Tensor lses_src     = g_lses_dcp.view({Hq_dcp, T, cp_i});
-    Tensor lses_dst           = g_lses_loc.view({Hq, T, cp_i});
-    ops::extract_inner_slice(lses_src, static_cast<std::int32_t>(dcp_rank) * Hq, lses_dst, exec);
+template <class Arena>
+Tensor alloc_packed_cp_buffer(Arena& arena, const ops::AttentionCpPackedLayout& layout,
+                              std::int32_t peers) {
+    constexpr std::size_t kMaxI32 =
+        static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max());
+    if (layout.peer_stride_bytes <= kMaxI32) {
+        return arena.alloc_tensor(
+            DType::U8, {static_cast<std::int32_t>(layout.peer_stride_bytes), peers});
+    }
+    return arena.alloc_tensor(
+        DType::U8, {16, static_cast<std::int32_t>(layout.peer_stride_bytes / 16U), peers});
+}
+
+void run_dcp_or_hybrid_packed_merge(const Tensor& attn_dcp, const Tensor& lse_dcp,
+                                    const Tensor& gate, Tensor& out, std::int32_t D,
+                                    std::int32_t Hq, std::int32_t T, std::uint32_t dcp_size,
+                                    std::uint32_t pcp_size, const ParallelCommBindings& comm,
+                                    WorkspaceArena& ws, const ExecutionView& exec) {
+    auto csc               = ws.scope();
+    const std::int32_t dcp = static_cast<std::int32_t>(dcp_size);
+    const auto layout_d    = ops::plan_attention_cp_packed_layout(D, Hq, T, dcp);
+    if (pcp_size == 1U) {
+        Tensor packed_send = alloc_packed_cp_buffer(ws, layout_d, dcp);
+        Tensor packed_recv = alloc_packed_cp_buffer(ws, layout_d, dcp);
+        ops::attention_cp_pack_o_lse(attn_dcp, lse_dcp, ops::AttentionCpSplitAxis::Heads, dcp,
+                                     packed_send, exec);
+        group_all_to_all(comm.dcp_group, packed_send, packed_recv, layout_d.peer_stride_bytes, exec);
+        ops::attention_lse_merge_packed(packed_recv, dcp, out, exec, &gate);
+        return;
+    }
+    if (comm.pcp_group == nullptr) {
+        throw std::logic_error("Qwen35TextExecutor: hybrid PCP x DCP attention requires pcp_group");
+    }
+    const std::int32_t pcp = static_cast<std::int32_t>(pcp_size);
+    Tensor o_mid           = ws.alloc_tensor(DType::BF16, {D, Hq, T});
+    Tensor lse_mid         = ws.alloc_tensor(DType::FP32, {Hq, T});
+    {
+        auto s1         = ws.scope();
+        Tensor send_dcp = alloc_packed_cp_buffer(ws, layout_d, dcp);
+        Tensor recv_dcp = alloc_packed_cp_buffer(ws, layout_d, dcp);
+        ops::attention_cp_pack_o_lse(attn_dcp, lse_dcp, ops::AttentionCpSplitAxis::Heads, dcp,
+                                     send_dcp, exec);
+        group_all_to_all(comm.dcp_group, send_dcp, recv_dcp, layout_d.peer_stride_bytes, exec);
+        ops::attention_lse_merge_packed(recv_dcp, dcp, o_mid, exec, nullptr, &lse_mid);
+    }
+    {
+        auto s2             = ws.scope();
+        const auto layout_1 = ops::plan_attention_cp_packed_layout(D, Hq, T, 1);
+        Tensor send_pcp     = alloc_packed_cp_buffer(ws, layout_1, 1);
+        Tensor recv_pcp     = alloc_packed_cp_buffer(ws, layout_1, pcp);
+        ops::attention_cp_pack_o_lse(o_mid, lse_mid, ops::AttentionCpSplitAxis::Tokens, 1, send_pcp,
+                                     exec);
+        group_all_gather(comm.pcp_group, send_pcp, recv_pcp, exec);
+        ops::attention_lse_merge_packed(recv_pcp, pcp, out, exec, &gate);
+    }
+}
+
+void run_pcp_allgather_packed_merge(const Tensor& attn_loc_3d, const Tensor& lse_loc_2d,
+                                    const Tensor& gate, Tensor& out, std::int32_t D,
+                                    std::int32_t Hq, std::int32_t T, std::uint32_t kv_cp,
+                                    comm::CollectiveGroup* kv_cp_group, WorkspaceArena& ws,
+                                    const ExecutionView& exec) {
+    auto csc              = ws.scope();
+    const std::int32_t cp = static_cast<std::int32_t>(kv_cp);
+    const auto layout_1   = ops::plan_attention_cp_packed_layout(D, Hq, T, 1);
+    Tensor packed_send    = alloc_packed_cp_buffer(ws, layout_1, 1);
+    Tensor packed_recv    = alloc_packed_cp_buffer(ws, layout_1, cp);
+    ops::attention_cp_pack_o_lse(attn_loc_3d, lse_loc_2d, ops::AttentionCpSplitAxis::Tokens, 1,
+                                 packed_send, exec);
+    group_all_gather(kv_cp_group, packed_send, packed_recv, exec);
+    ops::attention_lse_merge_packed(packed_recv, cp, out, exec, &gate);
 }
 
 std::size_t linear_scratch(const ProjWeight& proj, int tokens, bool residual = false) {
@@ -382,43 +440,122 @@ std::size_t Qwen35TextExecutor::workspace_bytes(std::int32_t max_tokens,
 
     // Full Attention peak scope
     {
-        auto asc = s.scope();
-        if (sp_size_ > 1U) {
-            (void)s.alloc_tensor(DType::BF16, {H, max_t_pad});            // x_pad
-            (void)s.alloc_tensor(DType::BF16, {H, local_cols(sp_size_)}); // proj_loc
-        }
-        if (pcp_size_ > 1U && tp_size_ == 1U) {
-            const auto cols = local_cols(pcp_size_);
-            (void)s.alloc_tensor(DType::BF16, {Hq * D, cols}); // q_loc
-            (void)s.alloc_tensor(DType::BF16, {Hk * D, cols}); // k_loc
-            (void)s.alloc_tensor(DType::BF16, {Hk * D, cols}); // v_loc
-        }
-        (void)s.alloc_tensor(DType::BF16, {H, max_t_pad});
-        (void)s.alloc_tensor(DType::BF16, {HqD * D, max_t_pad});
-        (void)s.alloc_tensor(DType::BF16, {Hk * D, max_t_pad});
-        (void)s.alloc_tensor(DType::BF16, {Hq * D, max_t_pad});
-        (void)s.alloc_tensor(DType::BF16, {Hk * D, max_t_pad});
-        (void)s.alloc_tensor(DType::BF16, {D, HqD, max_t_pad});
-        (void)s.alloc_tensor(DType::BF16, {H, max_t_pad});
-        if (dcp_size_ > 1U) {
-            (void)s.alloc_tensor(DType::BF16, {Hq * D, max_t_pad}); // local queries
-            (void)s.alloc_tensor(DType::BF16, {Hq * D, max_t_pad}); // local attention output
-            (void)s.alloc_tensor(DType::BF16, {Hq * D, max_t_pad, static_cast<std::int32_t>(dcp_size_)});
-            (void)s.alloc_tensor(DType::BF16, {D, Hq, max_t_pad, static_cast<std::int32_t>(kv_cp_)});
-            (void)s.alloc_tensor(DType::FP32, {Hq, max_t_pad, static_cast<std::int32_t>(kv_cp_)});
-        }
-        if (kv_cp_ > 1U) {
-            (void)s.alloc_tensor(DType::FP32, {HqD, max_t_pad});
-            (void)s.alloc_tensor(DType::BF16, {D, HqD, max_t_pad, static_cast<std::int32_t>(kv_cp_)});
-            (void)s.alloc_tensor(DType::FP32, {HqD, max_t_pad, static_cast<std::int32_t>(kv_cp_)});
-        }
         const ops::AttentionHeadGeometry ageom{D, HqD, Hk};
         const std::size_t attn_ws = std::max(
             ops::causal_paged_attention_workspace_capacity_bytes(ageom, ctx_.main_kv_format,
                                                                  max_batch, 1, max_t_pad),
             ops::causal_paged_attention_ragged_workspace_capacity_bytes(
                 ageom, ctx_.main_kv_format, 1, max_t_pad, 1, max_batch));
-        (void)s.alloc_bytes(std::max<std::size_t>(attn_linear, attn_ws));
+
+        if (pcp_size_ > 1U && tp_size_ == 1U) {
+            auto psc              = s.scope();
+            const auto n_loc      = local_cols(pcp_size_);
+            const auto n_pad_pcp  = n_loc * static_cast<std::int32_t>(pcp_size_);
+            const std::int32_t cp = static_cast<std::int32_t>(kv_cp_);
+            (void)s.alloc_tensor(DType::BF16, {Hq * D, n_loc}); // q_loc
+            (void)s.alloc_tensor(DType::BF16, {Hk * D, n_loc}); // k_loc
+            (void)s.alloc_tensor(DType::BF16, {Hq * D, n_loc}); // g_loc
+            (void)s.alloc_tensor(DType::BF16, {Hk * D, n_loc}); // v_loc
+            {
+                auto proj_sc = s.scope();
+                (void)s.alloc_tensor(DType::BF16, {H, n_loc}); // hnorm
+                (void)s.alloc_bytes(attn_linear);
+            }
+            (void)s.alloc_tensor(DType::BF16, {Hq * D, n_pad_pcp}); // q_pad
+            (void)s.alloc_tensor(DType::BF16, {Hk * D, n_pad_pcp}); // k_pad
+            (void)s.alloc_tensor(DType::BF16, {Hk * D, n_pad_pcp}); // v_pad
+            (void)s.alloc_tensor(DType::BF16, {D * Hq, n_pad_pcp}); // attn_pad
+            (void)s.alloc_tensor(DType::FP32, {Hq, n_pad_pcp});     // lse_pad
+            {
+                auto pa_sc = s.scope();
+                (void)s.alloc_bytes(attn_ws);
+            }
+            (void)s.alloc_tensor(DType::BF16, {D, Hq, n_loc}); // merged_loc
+            {
+                auto csc          = s.scope();
+                const auto layout = ops::plan_attention_cp_packed_layout(D, Hq, n_loc, cp);
+                (void)alloc_packed_cp_buffer(s, layout, cp); // packed_send
+                (void)alloc_packed_cp_buffer(s, layout, cp); // packed_recv
+            }
+            (void)s.alloc_bytes(attn_linear);
+        }
+
+        auto asc = s.scope();
+        if (sp_size_ > 1U) {
+            (void)s.alloc_tensor(DType::BF16, {H, max_t_pad}); // x_pad
+        }
+        (void)s.alloc_tensor(DType::BF16, {Hq * D, max_t_pad}); // q
+        (void)s.alloc_tensor(DType::BF16, {Hk * D, max_t_pad}); // k
+        (void)s.alloc_tensor(DType::BF16, {Hq * D, max_t_pad}); // g
+        (void)s.alloc_tensor(DType::BF16, {Hk * D, max_t_pad}); // v
+        {
+            auto proj_sc = s.scope();
+            (void)s.alloc_tensor(DType::BF16, {H, max_t_pad}); // hnorm
+            (void)s.alloc_bytes(attn_linear);
+        }
+        (void)s.alloc_tensor(DType::BF16, {D, Hq, max_t_pad}); // attn_out
+        {
+            auto cp_sc = s.scope();
+            if (kv_cp_ == 1U) {
+                (void)s.alloc_bytes(attn_ws);
+            } else if (dcp_size_ > 1U) {
+                const std::int32_t dcp = static_cast<std::int32_t>(dcp_size_);
+                (void)s.alloc_tensor(DType::BF16, {Hq * D, max_t_pad, dcp}); // q_ag
+                (void)s.alloc_tensor(DType::BF16, {HqD * D, max_t_pad});     // q_out_flat
+                (void)s.alloc_tensor(DType::BF16, {D, HqD, max_t_pad});      // attn_dcp
+                (void)s.alloc_tensor(DType::FP32, {HqD, max_t_pad});         // lse_dcp
+                {
+                    auto pa_sc = s.scope();
+                    (void)s.alloc_bytes(attn_ws);
+                }
+                {
+                    auto csc = s.scope();
+                    const auto layout_d =
+                        ops::plan_attention_cp_packed_layout(D, Hq, max_t_pad, dcp);
+                    if (pcp_size_ == 1U) {
+                        (void)alloc_packed_cp_buffer(s, layout_d, dcp);
+                        (void)alloc_packed_cp_buffer(s, layout_d, dcp);
+                    } else {
+                        const std::int32_t pcp = static_cast<std::int32_t>(pcp_size_);
+                        (void)s.alloc_tensor(DType::BF16, {D, Hq, max_t_pad}); // o_mid
+                        (void)s.alloc_tensor(DType::FP32, {Hq, max_t_pad});    // lse_mid
+                        {
+                            auto s1 = s.scope();
+                            (void)alloc_packed_cp_buffer(s, layout_d, dcp);
+                            (void)alloc_packed_cp_buffer(s, layout_d, dcp);
+                        }
+                        {
+                            auto s2 = s.scope();
+                            const auto layout_1 =
+                                ops::plan_attention_cp_packed_layout(D, Hq, max_t_pad, 1);
+                            (void)alloc_packed_cp_buffer(s, layout_1, 1);
+                            (void)alloc_packed_cp_buffer(s, layout_1, pcp);
+                        }
+                    }
+                }
+            } else {
+                const std::int32_t cp = static_cast<std::int32_t>(kv_cp_);
+                (void)s.alloc_tensor(DType::FP32, {Hq, max_t_pad}); // lse_loc
+                {
+                    auto pa_sc = s.scope();
+                    (void)s.alloc_bytes(attn_ws);
+                }
+                {
+                    auto csc = s.scope();
+                    const auto layout_1 =
+                        ops::plan_attention_cp_packed_layout(D, Hq, max_t_pad, 1);
+                    (void)alloc_packed_cp_buffer(s, layout_1, 1);
+                    (void)alloc_packed_cp_buffer(s, layout_1, cp);
+                }
+            }
+        }
+        if (sp_size_ > 1U) {
+            (void)s.alloc_tensor(DType::BF16, {H, max_t_pad});            // proj_pad
+            (void)s.alloc_tensor(DType::BF16, {H, local_cols(sp_size_)}); // proj_loc
+        } else if (tp_size_ > 1U) {
+            (void)s.alloc_tensor(DType::BF16, {H, max_t_pad}); // proj_out
+        }
+        (void)s.alloc_bytes(attn_linear);
     }
 
     // FFN / MoE peak scope
@@ -834,16 +971,19 @@ void Qwen35TextExecutor::run_layer_attn_ragged(std::size_t local_idx, std::uint3
         zero_tail_cols(lse_pad, N, n_pad, exec);
 
         const std::int32_t cp = static_cast<std::int32_t>(kv_cp_);
-        Tensor recv_outs      = ws.alloc_tensor(DType::BF16, {D, Hq, n_loc, cp});
-        Tensor recv_lses      = ws.alloc_tensor(DType::FP32, {Hq, n_loc, cp});
-        group_all_to_all(comm_.kv_cp_group, attn_pad, recv_outs,
-                         static_cast<std::size_t>(D * Hq) * static_cast<std::size_t>(n_loc), exec);
-        group_all_to_all(comm_.kv_cp_group, lse_pad, recv_lses,
-                         static_cast<std::size_t>(Hq) * static_cast<std::size_t>(n_loc), exec);
-
-        Tensor merged_loc = ws.alloc_tensor(DType::BF16, {D, Hq, n_loc});
-        Tensor g_loc3     = g_loc.view({D, Hq, n_loc});
-        ops::attention_lse_merge(recv_outs, recv_lses, merged_loc, exec, &g_loc3);
+        Tensor merged_loc     = ws.alloc_tensor(DType::BF16, {D, Hq, n_loc});
+        Tensor g_loc3         = g_loc.view({D, Hq, n_loc});
+        {
+            auto csc           = ws.scope();
+            const auto layout  = ops::plan_attention_cp_packed_layout(D, Hq, n_loc, cp);
+            Tensor packed_send = alloc_packed_cp_buffer(ws, layout, cp);
+            Tensor packed_recv = alloc_packed_cp_buffer(ws, layout, cp);
+            ops::attention_cp_pack_o_lse(attn_pad.view({D, Hq, n_pad}), lse_pad,
+                                         ops::AttentionCpSplitAxis::Tokens, cp, packed_send, exec);
+            group_all_to_all(comm_.kv_cp_group, packed_send, packed_recv, layout.peer_stride_bytes,
+                             exec);
+            ops::attention_lse_merge_packed(packed_recv, cp, merged_loc, exec, &g_loc3);
+        }
         ops::linear(merged_loc.view({Hq * D, n_loc}), lw.attn.output.weight, residual,
                     lw.attn.output.policy, ws, exec, ops::LinearEpilogue{.residual = &residual});
         return;
@@ -882,6 +1022,7 @@ void Qwen35TextExecutor::run_layer_attn_ragged(std::size_t local_idx, std::uint3
         ops::causal_paged_attention(q3, k3, v3, in.batch, geom, in.main_kv, full_ord, ws, attn_out,
                                     exec, aopts);
     } else if (dcp_size_ > 1U && comm_.dcp_group != nullptr) {
+        auto cp_sc                = ws.scope();
         const std::int32_t Hq_dcp = Hq * static_cast<std::int32_t>(dcp_size_);
         Tensor q_dcp = dcp_all_gather_q(comm_.dcp_group, q, Hq, D, N, dcp_size_, ws, exec);
         Tensor attn_dcp = ws.alloc_tensor(DType::BF16, {D, Hq_dcp, N});
@@ -893,17 +1034,10 @@ void Qwen35TextExecutor::run_layer_attn_ragged(std::size_t local_idx, std::uint3
             ops::causal_paged_attention(q_dcp, k3, v3, in.batch, geom, in.main_kv, full_ord, ws,
                                         attn_dcp, exec, aopts);
         }
-        const std::int32_t cp = static_cast<std::int32_t>(kv_cp_);
-        Tensor g_outs_dcp     = ws.alloc_tensor(DType::BF16, {D, Hq_dcp, N, cp});
-        Tensor g_lses_dcp     = ws.alloc_tensor(DType::FP32, {Hq_dcp, N, cp});
-        group_all_gather(comm_.kv_cp_group, attn_dcp, g_outs_dcp, exec);
-        group_all_gather(comm_.kv_cp_group, lse_dcp, g_lses_dcp, exec);
-        Tensor g_outs_loc = ws.alloc_tensor(DType::BF16, {D, Hq, N, cp});
-        Tensor g_lses_loc = ws.alloc_tensor(DType::FP32, {Hq, N, cp});
-        dcp_extract_local_heads(g_outs_dcp, g_lses_dcp, g_outs_loc, g_lses_loc, Hq, D, N, dcp_rank_,
-                                dcp_size_, kv_cp_, exec);
-        ops::attention_lse_merge(g_outs_loc, g_lses_loc, attn_out, exec, &g3);
+        run_dcp_or_hybrid_packed_merge(attn_dcp, lse_dcp, g3, attn_out, D, Hq, N, dcp_size_,
+                                       pcp_size_, comm_, ws, exec);
     } else {
+        auto cp_sc     = ws.scope();
         Tensor lse_loc = ws.alloc_tensor(DType::FP32, {Hq, N});
         aopts.lse_out  = &lse_loc;
         const ops::AttentionHeadGeometry geom{D, Hq, Hk};
@@ -912,12 +1046,8 @@ void Qwen35TextExecutor::run_layer_attn_ragged(std::size_t local_idx, std::uint3
             ops::causal_paged_attention(q3, k3, v3, in.batch, geom, in.main_kv, full_ord, ws,
                                         attn_out, exec, aopts);
         }
-        const std::int32_t cp = static_cast<std::int32_t>(kv_cp_);
-        Tensor g_outs         = ws.alloc_tensor(DType::BF16, {D, Hq, N, cp});
-        Tensor g_lses         = ws.alloc_tensor(DType::FP32, {Hq, N, cp});
-        group_all_gather(comm_.kv_cp_group, attn_out, g_outs, exec);
-        group_all_gather(comm_.kv_cp_group, lse_loc, g_lses, exec);
-        ops::attention_lse_merge(g_outs, g_lses, attn_out, exec, &g3);
+        run_pcp_allgather_packed_merge(attn_out, lse_loc, g3, attn_out, D, Hq, N, kv_cp_,
+                                       comm_.kv_cp_group, ws, exec);
     }
 
     if (sp_active) {
@@ -1018,6 +1148,7 @@ void Qwen35TextExecutor::run_layer_attn_batched(std::size_t local_idx, std::uint
         ops::causal_paged_attention(q4, k4, v4, in.positions, in.valid_columns, in.table_rows, geom,
                                     in.main_kv, full_ord, ws, attn_out, exec, aopts);
     } else if (dcp_size_ > 1U && comm_.dcp_group != nullptr) {
+        auto cp_sc                = ws.scope();
         const std::int32_t Hq_dcp = Hq * static_cast<std::int32_t>(dcp_size_);
         Tensor q_dcp_3d = dcp_all_gather_q(comm_.dcp_group, q, Hq, D, T, dcp_size_, ws, exec);
         Tensor q_dcp_4d = q_dcp_3d.view({D, Hq_dcp, W, B});
@@ -1031,18 +1162,11 @@ void Qwen35TextExecutor::run_layer_attn_batched(std::size_t local_idx, std::uint
                                         in.table_rows, geom, in.main_kv, full_ord, ws, attn_dcp,
                                         exec, aopts);
         }
-        const std::int32_t cp = static_cast<std::int32_t>(kv_cp_);
-        Tensor g_outs_dcp     = ws.alloc_tensor(DType::BF16, {D, Hq_dcp, T, cp});
-        Tensor g_lses_dcp     = ws.alloc_tensor(DType::FP32, {Hq_dcp, T, cp});
-        group_all_gather(comm_.kv_cp_group, attn_dcp.view({D, Hq_dcp, T}), g_outs_dcp, exec);
-        group_all_gather(comm_.kv_cp_group, lse_dcp.view({Hq_dcp, T}), g_lses_dcp, exec);
-        Tensor g_outs_loc = ws.alloc_tensor(DType::BF16, {D, Hq, T, cp});
-        Tensor g_lses_loc = ws.alloc_tensor(DType::FP32, {Hq, T, cp});
-        dcp_extract_local_heads(g_outs_dcp, g_lses_dcp, g_outs_loc, g_lses_loc, Hq, D, T, dcp_rank_,
-                                dcp_size_, kv_cp_, exec);
         Tensor g_flat = g4.view({D, Hq, T});
-        ops::attention_lse_merge(g_outs_loc, g_lses_loc, attn_out, exec, &g_flat);
+        run_dcp_or_hybrid_packed_merge(attn_dcp, lse_dcp, g_flat, attn_out, D, Hq, T, dcp_size_,
+                                       pcp_size_, comm_, ws, exec);
     } else {
+        auto cp_sc     = ws.scope();
         Tensor lse_loc = ws.alloc_tensor(DType::FP32, {Hq, W, B});
         aopts.lse_out  = &lse_loc;
         const ops::AttentionHeadGeometry geom{D, Hq, Hk};
@@ -1051,13 +1175,9 @@ void Qwen35TextExecutor::run_layer_attn_batched(std::size_t local_idx, std::uint
             ops::causal_paged_attention(q4, k4, v4, in.positions, in.valid_columns, in.table_rows,
                                         geom, in.main_kv, full_ord, ws, attn_out, exec, aopts);
         }
-        const std::int32_t cp = static_cast<std::int32_t>(kv_cp_);
-        Tensor g_outs         = ws.alloc_tensor(DType::BF16, {D, Hq, T, cp});
-        Tensor g_lses         = ws.alloc_tensor(DType::FP32, {Hq, T, cp});
-        group_all_gather(comm_.kv_cp_group, attn_out.view({D, Hq, T}), g_outs, exec);
-        group_all_gather(comm_.kv_cp_group, lse_loc.view({Hq, T}), g_lses, exec);
         Tensor g_flat = g4.view({D, Hq, T});
-        ops::attention_lse_merge(g_outs, g_lses, attn_out, exec, &g_flat);
+        run_pcp_allgather_packed_merge(attn_out.view({D, Hq, T}), lse_loc.view({Hq, T}), g_flat,
+                                       attn_out, D, Hq, T, kv_cp_, comm_.kv_cp_group, ws, exec);
     }
 
     if (sp_active) {

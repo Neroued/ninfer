@@ -4446,3 +4446,319 @@ TEST_CASE("Qwen3.5 PP2 cross-stage DFlash relays features across SWA clipping, f
         check_bf16_close(pg0_ref, pg0_pp);
     }
 }
+
+namespace {
+
+void bind_cp_test_pages(Qwen35InstanceState& st, std::uint32_t rows, std::uint32_t pages) {
+    std::size_t off = 16U << 20;
+    for (std::uint32_t t = 0; t < st.ctx_layout.compiled.paged_tracks.size(); ++t) {
+        const std::size_t rec =
+            std::max<std::size_t>(256U, st.ctx_layout.compiled.paged_tracks[t].record_bytes);
+        for (std::uint32_t row = 0; row < rows; ++row) {
+            for (std::uint32_t pg = 0; pg < pages; ++pg) {
+                const auto page_off = static_cast<std::int32_t>(off / 256U);
+                copy_bytes(st.aux_pool.device_page_table_span(t).subspan(
+                               (row * st.aux_pool.max_logical_pages() + pg) * sizeof(page_off),
+                               sizeof(page_off)),
+                           {reinterpret_cast<const std::byte*>(&page_off), sizeof(page_off)},
+                           st.dev_ctx.compute_view());
+                off += (rec + 255U) & ~std::size_t{255U};
+            }
+        }
+    }
+}
+
+std::vector<model::SequenceStepOutput> run_cp_step(Qwen35InstanceState& st,
+                                                   const model::StepCommand& cmd,
+                                                   PinnedHostBuffer& staging) {
+    auto scope = st.ws_arena.scope();
+    GpuStepContext ctx{cmd,
+                       0,
+                       st.dev_ctx.compute_view(),
+                       st.zone3_device_arena,
+                       nullptr,
+                       st.aux_pool,
+                       st.ws_arena,
+                       {},
+                       staging.span()};
+    REQUIRE(st.step_executor->execute_step(ctx) == StepSubmitStatus::Completed);
+    st.dev_ctx.synchronize(StreamDomain::Compute);
+    return st.step_executor->decode_outputs(cmd, staging.span());
+}
+
+std::vector<std::uint16_t> read_continuation_vec(Qwen35InstanceState& st, int row) {
+    const auto f   = st.ctx_layout.state_field(st.ctx_layout.continuation_field_idx);
+    const auto off = static_cast<std::size_t>(row) * (4U << 20) + f.offset_bytes;
+    return download<std::uint16_t>(st.zone3_device_arena.span().subspan(off, f.per_layer_bytes),
+                                   st.dev_ctx.compute_view());
+}
+
+std::vector<std::uint16_t> run_direct_mtp_batched(Qwen35InstanceState& st, int pos,
+                                                  const std::vector<std::uint16_t>& cond_h) {
+    auto exec             = st.dev_ctx.compute_view();
+    const std::int32_t H  = static_cast<std::int32_t>(st.model_cfg.text.hidden_size);
+    const std::int32_t tid = 42;
+    const std::int32_t en  = 1;
+    const std::int32_t vc  = 1;
+    const std::int32_t tr  = 0;
+
+    DeviceBuffer d_tid(0, 4), d_cond(0, cond_h.size() * 2U), d_en(0, 4), d_pos(0, 4), d_vc(0, 4),
+        d_tr(0, 4), d_out(0, static_cast<std::size_t>(H) * 2U);
+    copy_bytes(d_tid.span(), {reinterpret_cast<const std::byte*>(&tid), 4}, exec);
+    copy_bytes(d_cond.span(), {reinterpret_cast<const std::byte*>(cond_h.data()), d_cond.size()},
+               exec);
+    copy_bytes(d_en.span(), {reinterpret_cast<const std::byte*>(&en), 4}, exec);
+    copy_bytes(d_pos.span(), {reinterpret_cast<const std::byte*>(&pos), 4}, exec);
+    copy_bytes(d_vc.span(), {reinterpret_cast<const std::byte*>(&vc), 4}, exec);
+    copy_bytes(d_tr.span(), {reinterpret_cast<const std::byte*>(&tr), 4}, exec);
+
+    MtpStepInput min{};
+    min.token_ids         = Tensor(d_tid.span(), DType::I32, {1, 1});
+    min.conditioning      = Tensor(d_cond.span(), DType::BF16, {H, 1});
+    min.embedding_enabled = Tensor(d_en.span(), DType::I32, {1});
+    min.positions         = Tensor(d_pos.span(), DType::I32, {1, 1});
+    min.valid_columns     = Tensor(d_vc.span(), DType::I32, {1});
+    min.table_rows        = Tensor(d_tr.span(), DType::I32, {1});
+    min.mtp_kv            = st.ctx_layout.bind_paged_track(
+        st.ctx_layout.mtp_kv_track_id, st.zone3_device_arena.span(), st.aux_pool);
+
+    Tensor norm_out(d_out.span(), DType::BF16, {H, 1});
+    auto scope = st.ws_arena.scope();
+    st.mtp_exec->forward_batched(min, norm_out, nullptr, st.ws_arena, exec);
+    st.dev_ctx.synchronize(StreamDomain::Compute);
+    return download<std::uint16_t>(d_out.span(), exec);
+}
+
+void check_bf16_vectors_close(const std::vector<std::uint16_t>& got,
+                              const std::vector<std::uint16_t>& ref, float abs_tol = 0.05F,
+                              float rel_tol = 0.03F) {
+    REQUIRE(got.size() == ref.size());
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        const float g = as_float(got[i]);
+        const float r = as_float(ref[i]);
+        REQUIRE(std::isfinite(g));
+        REQUIRE(std::isfinite(r));
+        CHECK(std::fabs(g - r) <= std::max(abs_tol, rel_tol * std::fabs(r)));
+    }
+}
+
+} // namespace
+
+TEST_CASE("Qwen3.5 packed CP matches CP=1 across PCP2 and DCP2 prefill, decode and MTP") {
+    const SyntheticArtifact file{build_synthetic_qwen35(false, false)};
+
+    auto make_opts = [&](bool parallel, std::uint32_t tp, std::uint32_t pcp, std::uint32_t dcp,
+                         std::uint32_t rank) {
+        auto opt                 = parallel ? parallel_options(file) : load_options(file);
+        opt.kv_quant             = model::KvQuantKind::Bf16;
+        opt.speculative          = model::SpeculativeKind::Mtp;
+        opt.draft_tokens         = 2;
+        opt.enable_graph         = false;
+        opt.max_batch_size       = 2;
+        opt.max_prefill_tokens   = 256;
+        opt.max_context_tokens   = 512;
+        opt.parallel.tp_size     = tp;
+        opt.parallel.pcp_size    = pcp;
+        opt.parallel.dcp_size    = dcp;
+        opt.rank                 = rank;
+        return opt;
+    };
+
+    // Baseline single-rank CP=1
+    Qwen35InstanceState ref(make_opts(false, 1, 1, 1, 0));
+    bind_cp_test_pages(ref, 2, 8);
+    PinnedHostBuffer stg_ref(1U << 20);
+
+    // Step 1: 140-token prefill (spans 3 KV blocks: blocks 0, 1, 2 -> both CP ranks hold live KV!)
+    model::StepCommand cmd_p1{};
+    cmd_p1.step_id = 1;
+    cmd_p1.mode    = model::StepMode::Prefill;
+    cmd_p1.work.push_back(prompt_row(0, 0, 140));
+    run_cp_step(ref, cmd_p1, stg_ref);
+    const auto ref_cont1 = read_continuation_vec(ref, 0);
+
+    // Step 2: 1-token prefill (N=1 -> exercises non-split pure PCP peers=1 AllGather on PCP2!)
+    model::StepCommand cmd_p2{};
+    cmd_p2.step_id = 2;
+    cmd_p2.mode    = model::StepMode::Prefill;
+    auto w_p2      = prompt_row(0, 140, 1);
+    w_p2.sample    = true;
+    cmd_p2.work.push_back(std::move(w_p2));
+    run_cp_step(ref, cmd_p2, stg_ref);
+    const auto ref_cont2 = read_continuation_vec(ref, 0);
+
+    // Step 3: Batched decode step (B=1, pos=141)
+    model::StepCommand cmd_dec{};
+    cmd_dec.step_id        = 3;
+    cmd_dec.mode           = model::StepMode::Decode;
+    cmd_dec.is_decode_step = true;
+    auto w_dec             = prompt_row(0, 141, 1);
+    w_dec.kind             = model::SequenceWorkKind::Decode;
+    w_dec.sample           = true;
+    cmd_dec.work.push_back(std::move(w_dec));
+    run_cp_step(ref, cmd_dec, stg_ref);
+    const auto ref_dec_h = download<std::uint16_t>(
+        ref.step_executor->g_norm_h.const_memory_span().subspan(0, 512U * 2U),
+        ref.dev_ctx.compute_view());
+
+    // Step 4: Direct batched MTP forward with identical conditioning
+    const auto ref_mtp_h = run_direct_mtp_batched(ref, 141, ref_cont2);
+
+    // Verify both pure PCP=2 (TP=1, PCP=2, DCP=1) and pure DCP=2 (TP=2, PCP=1, DCP=2).
+    struct CpMode {
+        const char* name;
+        std::uint32_t tp;
+        std::uint32_t pcp;
+        std::uint32_t dcp;
+    };
+    for (const auto& mode : {CpMode{"PCP2", 1, 2, 1}, CpMode{"DCP2", 2, 1, 2}}) {
+        CAPTURE(mode.name);
+        Qwen35InstanceState r0(make_opts(true, mode.tp, mode.pcp, mode.dcp, 0));
+        Qwen35InstanceState r1(make_opts(true, mode.tp, mode.pcp, mode.dcp, 1));
+        bind_cp_test_pages(r0, 2, 8);
+        bind_cp_test_pages(r1, 2, 8);
+        PinnedHostBuffer stg0(1U << 20), stg1(1U << 20);
+
+        auto run_both = [&](const model::StepCommand& cmd) {
+            auto f0 = std::async(std::launch::async, [&] { return run_cp_step(r0, cmd, stg0); });
+            auto f1 = std::async(std::launch::async, [&] { return run_cp_step(r1, cmd, stg1); });
+            (void)f0.get();
+            return f1.get();
+        };
+
+        run_both(cmd_p1);
+        check_bf16_vectors_close(read_continuation_vec(r0, 0), ref_cont1);
+
+        run_both(cmd_p2);
+        check_bf16_vectors_close(read_continuation_vec(r0, 0), ref_cont2);
+
+        run_both(cmd_dec);
+        const auto got_dec_h = download<std::uint16_t>(
+            r0.step_executor->g_norm_h.const_memory_span().subspan(0, 512U * 2U),
+            r0.dev_ctx.compute_view());
+        check_bf16_vectors_close(got_dec_h, ref_dec_h);
+
+        auto m0 = std::async(std::launch::async,
+                             [&] { return run_direct_mtp_batched(r0, 141, ref_cont2); });
+        auto m1 = std::async(std::launch::async,
+                             [&] { return run_direct_mtp_batched(r1, 141, ref_cont2); });
+        const auto got_mtp_h = m0.get();
+        (void)m1.get();
+        check_bf16_vectors_close(got_mtp_h, ref_mtp_h);
+
+        // Also exercise full SpeculativeVerify (MTP propose + target verify W=3) end-to-end.
+        model::StepCommand cmd_spec{};
+        cmd_spec.step_id      = 4;
+        cmd_spec.mode         = model::StepMode::SpeculativeVerify;
+        cmd_spec.verify_width = 3U;
+        auto w_spec           = prompt_row(0, 142, 1);
+        w_spec.kind           = model::SequenceWorkKind::SpecVerify;
+        w_spec.draft_budget   = 2U;
+        w_spec.sample         = true;
+        cmd_spec.work.push_back(std::move(w_spec));
+        const auto spec_out = run_both(cmd_spec);
+        REQUIRE(spec_out.size() == 1U);
+        CHECK(spec_out[0].generated_tokens.size() >= 1U);
+        CHECK(spec_out[0].generated_tokens.size() <= 3U);
+    }
+}
+
+TEST_CASE("Qwen3.5 four-rank hybrid PCP2 x DCP2 packed merge matches CP=1") {
+    ProcessRanks ranks("Qwen3.5 four-rank hybrid PCP2*");
+    CAPTURE(ranks.rank);
+
+    const SyntheticArtifact file{build_synthetic_qwen35(false, false)};
+
+    auto make_opts = [&](bool parallel, std::uint32_t tp, std::uint32_t pcp, std::uint32_t dcp,
+                         std::uint32_t rank) {
+        auto opt                 = parallel ? parallel_options(file) : load_options(file);
+        opt.kv_quant             = model::KvQuantKind::Bf16;
+        opt.speculative          = model::SpeculativeKind::Mtp;
+        opt.draft_tokens         = 2;
+        opt.enable_graph         = false;
+        opt.max_batch_size       = 2;
+        opt.max_prefill_tokens   = 64;
+        opt.max_context_tokens   = 512;
+        opt.parallel.tp_size     = tp;
+        opt.parallel.pcp_size    = pcp;
+        opt.parallel.dcp_size    = dcp;
+        opt.rank                 = rank;
+        return opt;
+    };
+
+    Qwen35InstanceState state(make_opts(true, 2, 2, 2, static_cast<std::uint32_t>(ranks.rank)));
+    bind_cp_test_pages(state, 2, 8);
+    PinnedHostBuffer stg(1U << 20);
+
+    // 7 chunks x 32 tokens = 224 tokens (spans 4 KV blocks: 0..3 -> ALL 4 kv_cp ranks own KV!)
+    // Each chunk packed U8 payload is <= 64 KiB (comfortably below UNIX SOCK_SEQPACKET limit).
+    std::uint64_t step_id = 1;
+    for (int c = 0; c < 7; ++c) {
+        model::StepCommand cmd{};
+        cmd.step_id = step_id++;
+        cmd.mode    = model::StepMode::Prefill;
+        auto w      = prompt_row(0, c * 32, 32);
+        w.sample    = (c == 6);
+        cmd.work.push_back(std::move(w));
+        run_cp_step(state, cmd, stg);
+    }
+    const auto got_cont = read_continuation_vec(state, 0);
+
+    model::StepCommand cmd_dec{};
+    cmd_dec.step_id        = step_id++;
+    cmd_dec.mode           = model::StepMode::Decode;
+    cmd_dec.is_decode_step = true;
+    auto w_dec             = prompt_row(0, 224, 1);
+    w_dec.kind             = model::SequenceWorkKind::Decode;
+    w_dec.sample           = true;
+    cmd_dec.work.push_back(std::move(w_dec));
+    run_cp_step(state, cmd_dec, stg);
+    const auto got_dec_h = download<std::uint16_t>(
+        state.step_executor->g_norm_h.const_memory_span().subspan(0, 512U * 2U),
+        state.dev_ctx.compute_view());
+
+    const auto got_mtp_h = run_direct_mtp_batched(state, 224, got_cont);
+
+    // Full SpeculativeVerify step under 2D PCP2 x DCP2
+    model::StepCommand cmd_spec{};
+    cmd_spec.step_id      = step_id++;
+    cmd_spec.mode         = model::StepMode::SpeculativeVerify;
+    cmd_spec.verify_width = 3U;
+    auto w_spec           = prompt_row(0, 225, 1);
+    w_spec.kind           = model::SequenceWorkKind::SpecVerify;
+    w_spec.draft_budget   = 2U;
+    w_spec.sample         = true;
+    cmd_spec.work.push_back(std::move(w_spec));
+    const auto spec_out = run_cp_step(state, cmd_spec, stg);
+    REQUIRE(spec_out.size() == 1U);
+    CHECK(spec_out[0].generated_tokens.size() >= 1U);
+    CHECK(spec_out[0].generated_tokens.size() <= 3U);
+
+    if (ranks.rank == 0) {
+        Qwen35InstanceState ref(make_opts(false, 1, 1, 1, 0));
+        bind_cp_test_pages(ref, 2, 8);
+        PinnedHostBuffer stg_ref(1U << 20);
+        std::uint64_t ref_step = 1;
+        for (int c = 0; c < 7; ++c) {
+            model::StepCommand cmd{};
+            cmd.step_id = ref_step++;
+            cmd.mode    = model::StepMode::Prefill;
+            auto w      = prompt_row(0, c * 32, 32);
+            w.sample    = (c == 6);
+            cmd.work.push_back(std::move(w));
+            run_cp_step(ref, cmd, stg_ref);
+        }
+        const auto ref_cont = read_continuation_vec(ref, 0);
+        check_bf16_vectors_close(got_cont, ref_cont);
+
+        cmd_dec.step_id = ref_step++;
+        run_cp_step(ref, cmd_dec, stg_ref);
+        const auto ref_dec_h = download<std::uint16_t>(
+            ref.step_executor->g_norm_h.const_memory_span().subspan(0, 512U * 2U),
+            ref.dev_ctx.compute_view());
+        check_bf16_vectors_close(got_dec_h, ref_dec_h);
+
+        const auto ref_mtp_h = run_direct_mtp_batched(ref, 224, got_cont);
+        check_bf16_vectors_close(got_mtp_h, ref_mtp_h);
+    }
+}

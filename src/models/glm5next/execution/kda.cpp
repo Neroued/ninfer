@@ -1,5 +1,6 @@
 #include "glm5next/execution/kda.h"
 
+#include "ninfer/core/transfer.h"
 #include "ninfer/ops/activation_packet.h"
 #include "ninfer/ops/linear/linear.h"
 #include "ninfer/ops/linear/linear_split.h"
@@ -23,6 +24,13 @@ bool can_use_linear_pair(const ProjWeight& a, const ProjWeight& b) noexcept {
 std::int32_t control_slot_rows(KdaControlSlot slot, std::int32_t local_heads,
                                std::int32_t lowrank) noexcept {
     return slot == KdaControlSlot::Beta ? local_heads : lowrank;
+}
+
+bool can_use_control_linear_split(const KdaLayerWeights& w, std::int32_t local_heads,
+                                  std::int32_t lowrank) noexcept {
+    if (!w.control_fused) { return false; }
+    const std::int32_t align = (w.control.weight.qtype == QType::BF16) ? 16 : 128;
+    return (local_heads % align) == 0 && (lowrank % align) == 0;
 }
 
 std::size_t linear_ws(const ProjWeight& p, std::int32_t max_tokens) {
@@ -78,7 +86,7 @@ std::size_t kda_workspace_bytes(const TextConfig& cfg, const Glm5NextContextLayo
             (void)arena.alloc_tensor(DType::BF16, {lowrank, max_tokens}); // forget_lr
             (void)arena.alloc_tensor(DType::BF16, {lowrank, max_tokens}); // gate_lr
             std::size_t ctrl_ws = 0U;
-            if (w.control_fused) {
+            if (can_use_control_linear_split(w, h_loc, lowrank)) {
                 const std::array<std::int32_t, 3> segs{
                     control_slot_rows(w.control_order[0], h_loc, lowrank),
                     control_slot_rows(w.control_order[1], h_loc, lowrank),
@@ -87,6 +95,11 @@ std::size_t kda_workspace_bytes(const TextConfig& cfg, const Glm5NextContextLayo
                 const auto& cw = w.control.weight;
                 ctrl_ws        = ops::linear_split_workspace_capacity_bytes(
                     cw.qtype, cw.layout, segs, cw.k, w.control.policy, 1, max_tokens);
+            } else if (w.control_fused) {
+                SizingArena fused_a;
+                (void)fused_a.alloc_tensor(DType::BF16, {h_loc + 2 * lowrank, max_tokens});
+                (void)fused_a.alloc_bytes(linear_ws(w.control, max_tokens));
+                ctrl_ws = fused_a.peak_bytes();
             } else {
                 ctrl_ws = std::max({linear_ws(w.beta, max_tokens),
                                     linear_ws(w.forget_a, max_tokens),
@@ -215,13 +228,34 @@ void run_kda(const TextConfig& cfg, const Glm5NextContextLayout& ctx, const KdaL
             };
             {
                 auto lin_sc = ws.scope();
-                if (w.control_fused) {
+                if (can_use_control_linear_split(w, h_loc, r_dim)) {
                     const std::array<ops::SplitOutputSlice, 3> slices{{
                         {slot_tensor(w.control_order[0]), 0, 0},
                         {slot_tensor(w.control_order[1]), 0, 0},
                         {slot_tensor(w.control_order[2]), 0, 0},
                     }};
                     ops::linear_split(input, w.control.weight, slices, w.control.policy, ws, exec);
+                } else if (w.control_fused) {
+                    const std::int32_t total_rows = h_loc + 2 * r_dim;
+                    Tensor ctrl_buf               = ws.alloc_tensor(DType::BF16, {total_rows, m});
+                    {
+                        auto gemm_sc = ws.scope();
+                        ops::linear(input, w.control.weight, ctrl_buf, w.control.policy, ws, exec);
+                    }
+                    const std::size_t src_pitch = static_cast<std::size_t>(total_rows) * 2U;
+                    std::size_t row_off         = 0U;
+                    for (const KdaControlSlot slot : w.control_order) {
+                        Tensor dst                 = slot_tensor(slot);
+                        const std::size_t seg_rows = static_cast<std::size_t>(dst.ne[0]);
+                        const std::size_t width    = seg_rows * 2U;
+                        const std::size_t byte_off = row_off * 2U;
+                        copy_rows_async(
+                            dst.memory_span(), width,
+                            ctrl_buf.const_memory_span().subspan(byte_off,
+                                                                 ctrl_buf.bytes() - byte_off),
+                            src_pitch, width, static_cast<std::size_t>(m), exec);
+                        row_off += seg_rows;
+                    }
                 } else {
                     ops::linear(input, w.beta.weight, beta, w.beta.policy, ws, exec);
                     ops::linear(input, w.forget_a.weight, forget_lr, w.forget_a.policy, ws, exec);

@@ -2,6 +2,7 @@
 
 #include "ninfer/context/schema.h"
 #include "ninfer/context/types.h"
+#include "ninfer/core/telemetry.h"
 #include "ninfer/model/pd_transfer.h"
 #include "ninfer/model/remap.h"
 #include "ninfer/core/small_vector.h"
@@ -277,6 +278,7 @@ struct StepOutcome {
     context::CompletedEpochs completed_epochs{};
     std::vector<SequenceStepOutput> outputs;
     std::string error;
+    obs::StepTimingBreakdown timing{};
 
     [[nodiscard]] bool ok() const noexcept { return error.empty(); }
 };
@@ -289,6 +291,10 @@ public:
     // Optional hook invoked once when the EngineRuntime real-time thread starts so device-backed
     // implementations can bind their configured execution device ordinal on that thread.
     virtual void on_execution_thread_start() {}
+
+    // Enables or disables optional per-step host/GPU timing instrumentation (off by default).
+    virtual void set_step_timing_enabled(bool enabled) { (void)enabled; }
+    [[nodiscard]] virtual bool step_timing_enabled() const noexcept { return false; }
 
     // Non-blocking domain-wide launch of one collective step envelope.
     virtual void submit_envelope(const CollectiveEnvelope& envelope) = 0;

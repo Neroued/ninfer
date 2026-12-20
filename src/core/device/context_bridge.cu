@@ -314,7 +314,11 @@ void ContextPatchApplier::apply(const context::ContextStepPatch& patch, std::uin
 }
 
 GpuExecutionBackend::FlightState::FlightState(const DeviceContext& ctx, std::size_t output_bytes)
-    : tokens_event(ctx), retire_event(ctx), output_staging(output_bytes) {}
+    : tokens_event(ctx),
+      retire_event(ctx),
+      timing_start_event(ctx, /*enable_timing=*/true),
+      timing_end_event(ctx, /*enable_timing=*/true),
+      output_staging(output_bytes) {}
 
 GpuExecutionBackend::GpuExecutionBackend(DeviceContext& device_ctx,
                                          const ArenaBacking& device_arena,
@@ -328,6 +332,7 @@ GpuExecutionBackend::GpuExecutionBackend(DeviceContext& device_ctx,
       workspace_(workspace),
       executor_(executor),
       config_(config),
+      step_timing_enabled_(config.enable_step_timing),
       patch_applier_(device_ctx, config.max_flight_slots, config.scatter_capacity_per_slot),
       arena_copy_batch_(device_ctx.device_id(), 512) {
     if (config_.max_flight_slots == 0 || config_.output_staging_bytes == 0) {
@@ -436,6 +441,15 @@ void GpuExecutionBackend::on_execution_thread_start() {
     device_ctx_.bind_to_current_thread();
 }
 
+void GpuExecutionBackend::set_step_timing_enabled(bool enabled) {
+    config_.enable_step_timing = enabled;
+    step_timing_enabled_.store(enabled, std::memory_order_relaxed);
+}
+
+bool GpuExecutionBackend::step_timing_enabled() const noexcept {
+    return step_timing_enabled_.load(std::memory_order_relaxed);
+}
+
 void GpuExecutionBackend::submit_envelope(const model::CollectiveEnvelope& envelope) {
     if (const auto* failure = executor_.unrecoverable_error()) {
         throw std::runtime_error(describe_failure(*failure));
@@ -466,14 +480,17 @@ void GpuExecutionBackend::submit_envelope(const model::CollectiveEnvelope& envel
     flight.command           = cmd;
     flight.envelope          = envelope;
     flight.queued_decisions.clear();
-    flight.submit_seq        = next_submit_seq_++;
-    flight.active            = true;
-    flight.pending_submit    = false;
-    flight.in_progress       = false;
-    flight.awaiting_decision = false;
-    flight.tokens_emitted    = false;
-    flight.retired_emitted   = false;
-    flight.decision_emitted  = false;
+    flight.submit_seq          = next_submit_seq_++;
+    flight.stage_launch_ns     = 0;
+    flight.active              = true;
+    flight.pending_submit      = false;
+    flight.in_progress         = false;
+    flight.awaiting_decision   = false;
+    flight.tokens_emitted      = false;
+    flight.retired_emitted     = false;
+    flight.decision_emitted    = false;
+    flight.timing_active       = false;
+    flight.timing_end_recorded = false;
     const bool is_zero_src = (cmd.mode == model::StepMode::ZeroSource);
     flight.is_empty_step =
         (cmd.mode == model::StepMode::Idle ||
@@ -495,6 +512,14 @@ void GpuExecutionBackend::dispatch_flight(FlightState& flight) {
     const auto& cmd         = flight.command;
     const auto compute_view = device_ctx_.compute_view();
 
+    const bool timing    = step_timing_enabled_.load(std::memory_order_relaxed);
+    flight.timing_active = timing;
+    std::chrono::steady_clock::time_point launch_t0{};
+    if (timing) {
+        launch_t0 = std::chrono::steady_clock::now();
+        flight.timing_start_event.record(compute_view);
+    }
+
     const context::ContextStepPatch& active_patch =
         (config_.local_cp_rank < cmd.cp_context_patches.size())
             ? cmd.cp_context_patches[config_.local_cp_rank]
@@ -507,12 +532,24 @@ void GpuExecutionBackend::dispatch_flight(FlightState& flight) {
     if (cmd.mode == model::StepMode::ZeroSource) { ++stats_.zero_source_steps; }
     if (flight.is_empty_step) {
         handle_submit_status(flight, StepSubmitStatus::Completed);
+        if (timing) {
+            const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - launch_t0)
+                                .count();
+            if (dt > 0) { flight.stage_launch_ns += static_cast<std::uint64_t>(dt); }
+        }
         return;
     }
 
     {
         auto ws_scope = workspace_.scope();
         handle_submit_status(flight, executor_.execute_step(step_context(flight)));
+    }
+    if (timing) {
+        const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - launch_t0)
+                            .count();
+        if (dt > 0) { flight.stage_launch_ns += static_cast<std::uint64_t>(dt); }
     }
     drain_queued_decisions(flight);
 }
@@ -544,10 +581,17 @@ void GpuExecutionBackend::handle_submit_status(FlightState& flight, StepSubmitSt
 
     const auto compute_view = device_ctx_.compute_view();
     if (status == StepSubmitStatus::Completed) { flight.tokens_event.record(compute_view); }
+    if (flight.timing_active) {
+        flight.timing_end_event.record(compute_view);
+        flight.timing_end_recorded = true;
+    }
     flight.retire_event.record(compute_view);
 }
 
 void GpuExecutionBackend::apply_decision(FlightState& flight, const model::DecisionBatch& batch) {
+    const bool timing = flight.timing_active;
+    std::chrono::steady_clock::time_point dec_t0{};
+    if (timing) { dec_t0 = std::chrono::steady_clock::now(); }
     const auto compute_view = device_ctx_.compute_view();
     auto ws_scope           = workspace_.scope();
     GpuDecisionContext dctx{
@@ -564,6 +608,12 @@ void GpuExecutionBackend::apply_decision(FlightState& flight, const model::Decis
         &flight.envelope,
     };
     handle_submit_status(flight, executor_.on_decision_batch(dctx));
+    if (timing) {
+        const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now() - dec_t0)
+                            .count();
+        if (dt > 0) { flight.stage_launch_ns += static_cast<std::uint64_t>(dt); }
+    }
 }
 
 void GpuExecutionBackend::drain_queued_decisions(FlightState& flight) {
@@ -670,9 +720,18 @@ std::vector<model::StepOutcome> GpuExecutionBackend::poll_outcomes(std::uint64_t
                 flight.pending_submit = false;
                 dispatch_flight(flight);
             } else if (flight.in_progress) {
+                const bool timing = flight.timing_active;
+                std::chrono::steady_clock::time_point prog_t0{};
+                if (timing) { prog_t0 = std::chrono::steady_clock::now(); }
                 {
                     auto ws_scope = workspace_.scope();
                     handle_submit_status(flight, executor_.poll_step_progress(step_context(flight)));
+                }
+                if (timing) {
+                    const auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        std::chrono::steady_clock::now() - prog_t0)
+                                        .count();
+                    if (dt > 0) { flight.stage_launch_ns += static_cast<std::uint64_t>(dt); }
                 }
                 drain_queued_decisions(flight);
             }
@@ -729,6 +788,15 @@ std::vector<model::StepOutcome> GpuExecutionBackend::poll_outcomes(std::uint64_t
             ret_out.tokens_ready                   = false;
             ret_out.device_retired                 = true;
             ret_out.completed_epochs.compute_epoch = last_retired_compute_epoch_;
+            if (flight.timing_active) {
+                ret_out.timing.present         = true;
+                ret_out.timing.stage_launch_ns = flight.stage_launch_ns;
+                ret_out.timing.gpu_active_ns   = flight.timing_end_recorded
+                                                     ? CompletionEvent::elapsed_ns(
+                                                           flight.timing_start_event,
+                                                           flight.timing_end_event)
+                                                     : 0ULL;
+            }
             flight.retired_emitted                 = true;
             flight.active                          = false;
             ++stats_.retire_outcomes_sent;

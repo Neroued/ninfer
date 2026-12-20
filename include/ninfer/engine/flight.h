@@ -43,6 +43,8 @@ struct InFlightStep {
     bool tokens_committed             = false;
     std::uint32_t pending_decisions   = 0;
     SpeculativeStage spec_stage       = SpeculativeStage::Idle;
+    std::uint64_t schedule_prep_ns    = 0;
+    std::uint64_t poll_commit_ns      = 0;
     std::vector<model::StepOutcome> collected_outcomes{};
 };
 
@@ -73,7 +75,10 @@ public:
     void register_submit(model::CollectiveEnvelope envelope, std::uint64_t submitted_ns,
                          bool optimistic                 = false,
                          SpeculativeStage spec_stage     = SpeculativeStage::Idle,
-                         std::uint32_t pending_decisions = 0);
+                         std::uint32_t pending_decisions = 0,
+                         std::uint64_t schedule_prep_ns  = 0);
+
+    void add_poll_commit_ns(model::StepId step_id, std::uint64_t delta_ns) noexcept;
 
     void complete_pending_decision(model::StepId step_id) noexcept;
     [[nodiscard]] bool has_pending_decision() const noexcept;

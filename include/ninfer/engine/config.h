@@ -106,6 +106,7 @@ struct EngineConfig {
     bool enable_prefix_cache                 = true;
     std::uint64_t pd_export_lease_ttl_ms     = 30000;
     bool enable_decode_overlap               = true;
+    bool enable_step_timing                  = false;
     // 0 = smart HybridCachePolicyConfig (recommended); >0 overrides sparse stride explicitly.
     std::uint32_t checkpoint_interval_blocks = 0;
     HybridCachePolicyConfig cache_policy{};

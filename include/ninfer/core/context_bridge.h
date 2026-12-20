@@ -8,6 +8,7 @@
 #include "ninfer/model/contract.h"
 #include "ninfer/model/pd_transfer.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -217,6 +218,7 @@ struct GpuExecutionBackendConfig {
     std::uint32_t local_replica_id        = 0;
     std::uint32_t local_cp_rank           = 0;
     bool execute_zero_source              = false;
+    bool enable_step_timing               = false;
 };
 
 struct GpuBackendStats {
@@ -246,6 +248,8 @@ public:
     GpuExecutionBackend& operator=(const GpuExecutionBackend&) = delete;
 
     void on_execution_thread_start() override;
+    void set_step_timing_enabled(bool enabled) override;
+    [[nodiscard]] bool step_timing_enabled() const noexcept override;
     void submit_envelope(const model::CollectiveEnvelope& envelope) override;
     [[nodiscard]] std::vector<model::DecisionNeeded> poll_decisions(std::uint64_t now_ns) override;
     void submit_decisions(const model::DecisionBatch& batch) override;
@@ -299,20 +303,25 @@ private:
     struct FlightState {
         CompletionEvent tokens_event;
         CompletionEvent retire_event;
+        CompletionEvent timing_start_event;
+        CompletionEvent timing_end_event;
         PinnedHostBuffer output_staging;
         std::vector<ResolvedStateBinding> resolved_states;
         model::StepCommand command{};
         model::CollectiveEnvelope envelope{};
         std::deque<model::DecisionBatch> queued_decisions;
-        std::uint64_t submit_seq = 0;
-        bool active              = false;
-        bool is_empty_step       = false;
-        bool pending_submit      = false;
-        bool in_progress         = false;
-        bool awaiting_decision   = false;
-        bool tokens_emitted      = false;
-        bool retired_emitted     = false;
-        bool decision_emitted    = false;
+        std::uint64_t submit_seq      = 0;
+        std::uint64_t stage_launch_ns = 0;
+        bool active                   = false;
+        bool is_empty_step            = false;
+        bool pending_submit           = false;
+        bool in_progress              = false;
+        bool awaiting_decision        = false;
+        bool tokens_emitted           = false;
+        bool retired_emitted          = false;
+        bool decision_emitted         = false;
+        bool timing_active            = false;
+        bool timing_end_recorded      = false;
 
         FlightState(const DeviceContext& ctx, std::size_t output_bytes);
 
@@ -335,6 +344,7 @@ private:
     WorkspaceArena& workspace_;
     GpuStepExecutor& executor_;
     GpuExecutionBackendConfig config_;
+    std::atomic<bool> step_timing_enabled_{false};
     ContextPatchApplier patch_applier_;
     std::vector<FlightState> flights_;
     std::vector<std::size_t> active_indices_;

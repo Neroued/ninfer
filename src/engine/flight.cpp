@@ -42,7 +42,8 @@ std::uint32_t FlightWindow::allocate_slot() const {
 
 void FlightWindow::register_submit(model::CollectiveEnvelope envelope, std::uint64_t submitted_ns,
                                    bool optimistic, SpeculativeStage spec_stage,
-                                   std::uint32_t pending_decisions) {
+                                   std::uint32_t pending_decisions,
+                                   std::uint64_t schedule_prep_ns) {
     if (!has_free_slot()) {
         throw std::runtime_error("FlightWindow::register_submit exceeds max_flights");
     }
@@ -55,8 +56,19 @@ void FlightWindow::register_submit(model::CollectiveEnvelope envelope, std::uint
     step.optimistic          = optimistic;
     step.pending_decisions   = pending_decisions;
     step.spec_stage          = spec_stage;
+    step.schedule_prep_ns    = schedule_prep_ns;
     step.envelope            = std::move(envelope);
     flights_.push_back(std::move(step));
+}
+
+void FlightWindow::add_poll_commit_ns(model::StepId step_id, std::uint64_t delta_ns) noexcept {
+    if (delta_ns == 0ULL) { return; }
+    for (auto& f : flights_) {
+        if (f.step_id == step_id) {
+            f.poll_commit_ns += delta_ns;
+            return;
+        }
+    }
 }
 
 void FlightWindow::complete_pending_decision(model::StepId step_id) noexcept {
@@ -137,6 +149,22 @@ std::optional<InFlightStep> FlightWindow::record_outcome(model::StepOutcome outc
                     if (it->pending_retirements > 0) --it->pending_retirements;
                 }
                 if (!outcome.ok() && existing.ok()) existing.error = std::move(outcome.error);
+                if (outcome.timing.present) {
+                    if (!existing.timing.present) {
+                        existing.timing = outcome.timing;
+                    } else {
+                        existing.timing.poll_commit_ns =
+                            std::max(existing.timing.poll_commit_ns, outcome.timing.poll_commit_ns);
+                        existing.timing.schedule_prep_ns = std::max(
+                            existing.timing.schedule_prep_ns, outcome.timing.schedule_prep_ns);
+                        existing.timing.control_wire_ns = std::max(existing.timing.control_wire_ns,
+                                                                   outcome.timing.control_wire_ns);
+                        existing.timing.stage_launch_ns = std::max(existing.timing.stage_launch_ns,
+                                                                   outcome.timing.stage_launch_ns);
+                        existing.timing.gpu_active_ns =
+                            std::max(existing.timing.gpu_active_ns, outcome.timing.gpu_active_ns);
+                    }
+                }
                 merged = true;
                 break;
             }

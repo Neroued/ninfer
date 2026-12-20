@@ -454,6 +454,14 @@ std::vector<std::byte> encode_step_outcome(const model::StepOutcome& outcome) {
             }
         }
     }
+    w.u8(outcome.timing.present ? 1U : 0U);
+    if (outcome.timing.present) {
+        w.u64(outcome.timing.poll_commit_ns);
+        w.u64(outcome.timing.schedule_prep_ns);
+        w.u64(outcome.timing.control_wire_ns);
+        w.u64(outcome.timing.stage_launch_ns);
+        w.u64(outcome.timing.gpu_active_ns);
+    }
     return std::move(w.buf);
 }
 
@@ -505,6 +513,16 @@ model::StepOutcome decode_step_outcome(std::span<const std::byte> bytes) {
             }
         }
         out.outputs.push_back(std::move(so));
+    }
+    if (r.off < r.data.size()) {
+        if (r.u8() != 0U) {
+            out.timing.present          = true;
+            out.timing.poll_commit_ns   = r.u64();
+            out.timing.schedule_prep_ns = r.u64();
+            out.timing.control_wire_ns  = r.u64();
+            out.timing.stage_launch_ns  = r.u64();
+            out.timing.gpu_active_ns    = r.u64();
+        }
     }
     return out;
 }

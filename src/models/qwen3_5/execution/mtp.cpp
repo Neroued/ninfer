@@ -50,6 +50,32 @@ Tensor alloc_packed_cp_buffer(Arena& arena, const ops::AttentionCpPackedLayout& 
         DType::U8, {16, static_cast<std::int32_t>(layout.peer_stride_bytes / 16U), peers});
 }
 
+inline constexpr std::size_t kPackedCpTokensMaxOBytes = 64U * 1024U;
+
+void run_mtp_pcp_allgather_packed_merge(const Tensor& o_loc_3d, const Tensor& lse_loc_2d,
+                                        const Tensor& gate, Tensor& out, std::int32_t D,
+                                        std::int32_t Hq, std::int32_t T, std::uint32_t kv_cp,
+                                        comm::CollectiveGroup* kv_cp_group, WorkspaceArena& ws,
+                                        const ExecutionView& exec) {
+    auto csc              = ws.scope();
+    const std::int32_t cp = static_cast<std::int32_t>(kv_cp);
+    const auto layout_1   = ops::plan_attention_cp_packed_layout(D, Hq, T, 1);
+    if (layout_1.o_bytes_per_peer <= kPackedCpTokensMaxOBytes) {
+        Tensor packed_send = alloc_packed_cp_buffer(ws, layout_1, 1);
+        Tensor packed_recv = alloc_packed_cp_buffer(ws, layout_1, cp);
+        ops::attention_cp_pack_o_lse(o_loc_3d, lse_loc_2d, ops::AttentionCpSplitAxis::Tokens, 1,
+                                     packed_send, exec);
+        group_all_gather(kv_cp_group, packed_send, packed_recv, exec);
+        ops::attention_lse_merge_packed(packed_recv, cp, out, exec, &gate);
+    } else {
+        Tensor g_outs = ws.alloc_tensor(DType::BF16, {D, Hq, T, cp});
+        Tensor g_lses = ws.alloc_tensor(DType::FP32, {Hq, T, cp});
+        group_all_gather(kv_cp_group, o_loc_3d, g_outs, exec);
+        group_all_gather(kv_cp_group, lse_loc_2d, g_lses, exec);
+        ops::attention_lse_merge(g_outs, g_lses, out, exec, &gate);
+    }
+}
+
 void run_mtp_dcp_or_hybrid_packed_merge(const Tensor& o_dcp, const Tensor& lse_dcp,
                                         const Tensor& gate, Tensor& out, std::int32_t D,
                                         std::int32_t Hq, std::int32_t T, std::uint32_t dcp_size,
@@ -70,9 +96,8 @@ void run_mtp_dcp_or_hybrid_packed_merge(const Tensor& o_dcp, const Tensor& lse_d
     if (comm.pcp_group == nullptr) {
         throw std::logic_error("Qwen35MtpExecutor: hybrid PCP x DCP attention requires pcp_group");
     }
-    const std::int32_t pcp = static_cast<std::int32_t>(pcp_size);
-    Tensor o_mid           = ws.alloc_tensor(DType::BF16, {D, Hq, T});
-    Tensor lse_mid         = ws.alloc_tensor(DType::FP32, {Hq, T});
+    Tensor o_mid   = ws.alloc_tensor(DType::BF16, {D, Hq, T});
+    Tensor lse_mid = ws.alloc_tensor(DType::FP32, {Hq, T});
     {
         auto s1         = ws.scope();
         Tensor send_dcp = alloc_packed_cp_buffer(ws, layout_d, dcp);
@@ -82,32 +107,8 @@ void run_mtp_dcp_or_hybrid_packed_merge(const Tensor& o_dcp, const Tensor& lse_d
         group_all_to_all(comm.dcp_group, send_dcp, recv_dcp, layout_d.peer_stride_bytes, exec);
         ops::attention_lse_merge_packed(recv_dcp, dcp, o_mid, exec, nullptr, &lse_mid);
     }
-    {
-        auto s2             = ws.scope();
-        const auto layout_1 = ops::plan_attention_cp_packed_layout(D, Hq, T, 1);
-        Tensor send_pcp     = alloc_packed_cp_buffer(ws, layout_1, 1);
-        Tensor recv_pcp     = alloc_packed_cp_buffer(ws, layout_1, pcp);
-        ops::attention_cp_pack_o_lse(o_mid, lse_mid, ops::AttentionCpSplitAxis::Tokens, 1, send_pcp,
-                                     exec);
-        group_all_gather(comm.pcp_group, send_pcp, recv_pcp, exec);
-        ops::attention_lse_merge_packed(recv_pcp, pcp, out, exec, &gate);
-    }
-}
-
-void run_mtp_pcp_allgather_packed_merge(const Tensor& o_loc_3d, const Tensor& lse_loc_2d,
-                                        const Tensor& gate, Tensor& out, std::int32_t D,
-                                        std::int32_t Hq, std::int32_t T, std::uint32_t kv_cp,
-                                        comm::CollectiveGroup* kv_cp_group, WorkspaceArena& ws,
-                                        const ExecutionView& exec) {
-    auto csc              = ws.scope();
-    const std::int32_t cp = static_cast<std::int32_t>(kv_cp);
-    const auto layout_1   = ops::plan_attention_cp_packed_layout(D, Hq, T, 1);
-    Tensor packed_send    = alloc_packed_cp_buffer(ws, layout_1, 1);
-    Tensor packed_recv    = alloc_packed_cp_buffer(ws, layout_1, cp);
-    ops::attention_cp_pack_o_lse(o_loc_3d, lse_loc_2d, ops::AttentionCpSplitAxis::Tokens, 1,
-                                 packed_send, exec);
-    group_all_gather(kv_cp_group, packed_send, packed_recv, exec);
-    ops::attention_lse_merge_packed(packed_recv, cp, out, exec, &gate);
+    run_mtp_pcp_allgather_packed_merge(o_mid, lse_mid, gate, out, D, Hq, T, pcp_size,
+                                       comm.pcp_group, ws, exec);
 }
 
 } // namespace

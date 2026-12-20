@@ -50,7 +50,17 @@ struct Arguments {
         return ends ? ends[row] : batch.positions[begin + local] + 1;
     }
 
-    __device__ bool active(int local) const { return work(local).size > 0; }
+    __device__ bool active(int local) const {
+        int row;
+        if (!selection(local, row)) return false;
+        if (counts[row]) return true;
+        const int end      = endpoint(local, row);
+        const int raw_tail = end & (pool - 1);
+        if (!raw_tail) return false;
+        if (cp_size == 1) return true;
+        return (((static_cast<unsigned>(end - 1) >> shift) % static_cast<unsigned>(cp_size)) ==
+                static_cast<unsigned>(cp_rank));
+    }
 
     template <bool FixedPool = false, bool Cp = true>
     __device__ Work work(int local) const {

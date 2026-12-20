@@ -62,18 +62,25 @@ __global__ __launch_bounds__(Width * 32) void indexer_weighted_kernel(
             tile.first        = seq * a.tokens + (group % per_seq) * Width;
             tile.count        = min(Width, (seq + 1) * a.tokens - tile.first);
             const int glength = lane < tile.count ? global_visibility(a, tile.first + lane) : 0;
-            const int llength =
-                lane < tile.count ? local_visibility_from_global<Cp>(a, glength) : 0;
-            int max_global = __reduce_max_sync(full, glength);
-            tile.visible   = __reduce_max_sync(full, llength);
+            int max_global    = __reduce_max_sync(full, glength);
+            if constexpr (Cp) {
+                const int llength =
+                    lane < tile.count ? local_visibility_from_global<true>(a, glength) : 0;
+                tile.visible = __reduce_max_sync(full, llength);
+            } else {
+                tile.visible = max_global;
+            }
             if constexpr (Paired) {
-                const int base = (tile.first / (2 * Width)) * (2 * Width);
-                const int bg   = lane < 2 * Width ? global_visibility(a, base + lane) : 0;
-                const int bl =
-                    lane < 2 * Width ? local_visibility_from_global<Cp>(a, bg) : 0;
+                const int base        = (tile.first / (2 * Width)) * (2 * Width);
+                const int bg          = lane < 2 * Width ? global_visibility(a, base + lane) : 0;
                 const int both_global = __reduce_max_sync(full, bg);
-                const int both_local  = __reduce_max_sync(full, bl);
-                pair                  = both_local <= capacity * 512;
+                int both_local        = both_global;
+                if constexpr (Cp) {
+                    const int bl =
+                        lane < 2 * Width ? local_visibility_from_global<true>(a, bg) : 0;
+                    both_local = __reduce_max_sync(full, bl);
+                }
+                pair = both_local <= capacity * 512;
                 if (pair && (group & 1)) continue;
                 if (pair) {
                     tile.visible = both_local;
@@ -344,18 +351,28 @@ __global__ __launch_bounds__(Width * 32) void indexer_weighted_kernel(
                      : worker * partition_keys;
             const auto index = a.is_ragged ? (std::size_t(tile.base + worker) * Width + warp) * 512
                                            : std::size_t(row_base) * 512 + offset;
-            if (tile.splits == 1) {
-                const int out_n = Cp ? min(count, 512) : 512;
-                for (int j = lane; j < 512; j += 32) {
-                    const Key kv = j < out_n ? keys[j] : Key(0);
-                    if (a.out_block_keys) a.out_block_keys[std::size_t(q) * 512 + j] = kv;
-                    if (a.out_block_ids && j < out_n)
-                        a.out_block_ids[std::size_t(q) * 512 + j] = unpack_block_id(kv);
+            if constexpr (Cp) {
+                if (tile.splits == 1) {
+                    const int out_n = min(count, 512);
+                    for (int j = lane; j < 512; j += 32) {
+                        const Key kv = j < out_n ? keys[j] : Key(0);
+                        a.out_block_keys[std::size_t(q) * 512 + j] = kv;
+                        if (a.out_block_ids && j < out_n)
+                            a.out_block_ids[std::size_t(q) * 512 + j] = unpack_block_id(kv);
+                    }
+                    if (!lane && a.out_block_counts) a.out_block_counts[q] = out_n;
+                } else {
+                    for (int j = lane; j < partition_keys; j += 32)
+                        a.ws_cands[index + j] = j < count ? keys[j] : 0;
                 }
-                if (!lane && a.out_block_counts) a.out_block_counts[q] = out_n;
             } else {
-                for (int j = lane; j < partition_keys; j += 32)
-                    a.ws_cands[index + j] = j < count ? keys[j] : 0;
+                for (int j = lane; j < partition_keys; j += 32) {
+                    if (tile.splits == 1)
+                        a.out_block_ids[std::size_t(q) * 512 + j] = unpack_block_id(keys[j]);
+                    else
+                        a.ws_cands[index + j] = j < count ? keys[j] : 0;
+                }
+                if (tile.splits == 1 && !lane) a.out_block_counts[q] = 512;
             }
         }
         __syncthreads();

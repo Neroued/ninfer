@@ -251,7 +251,12 @@ void sparse(common::kpool::Batch batch, const Tensor& query, const KpoolMlaFacto
             else
                 factor<false, 8, 64, 128, true>(a, stream);
         } else {
-            if (a.splits > 1) mla_merge_kernel<<<n * 64, 128, 0, stream>>>(a);
+            if (a.splits > 1) {
+                if (cp)
+                    mla_merge_kernel<true><<<n * 64, 128, 0, stream>>>(a);
+                else
+                    mla_merge_kernel<false><<<n * 64, 128, 0, stream>>>(a);
+            }
             factor<false>(a, schedule, stream);
         }
     }

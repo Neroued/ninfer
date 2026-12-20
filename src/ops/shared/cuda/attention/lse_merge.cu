@@ -40,75 +40,68 @@ std::int64_t checked_numel_nonneg(const Tensor& t, const char* op_name, const ch
     return n;
 }
 
-template <bool SplitHeads, bool Vec16>
+// One warp (32 lanes) per (peer, local_head, local_token) row; 8 warps (256 threads) per CTA.
+// gridDim.y = peers eliminates 64-bit divisions on the hot pack path.
+template <bool SplitHeads>
 __global__ void attention_cp_pack_o_lse_kernel(
     const __nv_bfloat16* __restrict__ partial_out, const float* __restrict__ partial_lse,
     std::uint8_t* __restrict__ packed_send, std::int32_t head_dim, std::int32_t local_heads,
     std::int32_t local_tokens, std::int32_t peers, std::size_t o_bytes_per_peer,
-    std::size_t lse_offset_bytes, std::size_t lse_bytes_per_peer, std::size_t peer_stride_bytes) {
-    const std::int64_t rows_per_peer    = static_cast<std::int64_t>(local_heads) * local_tokens;
-    const std::int64_t o_units_per_row  = Vec16 ? (head_dim >> 3) : head_dim;
-    const std::int64_t o_units_per_peer = rows_per_peer * o_units_per_row;
-    const std::int64_t total_o_units    = o_units_per_peer * peers;
-    const std::int64_t total_lse_elems  = rows_per_peer * peers;
-    const std::int64_t o_pad_bytes =
-        static_cast<std::int64_t>(lse_offset_bytes - o_bytes_per_peer);
-    const std::int64_t lse_pad_bytes =
-        static_cast<std::int64_t>(peer_stride_bytes - (lse_offset_bytes + lse_bytes_per_peer));
-    const std::int64_t pad_per_peer = o_pad_bytes + lse_pad_bytes;
-    const std::int64_t total_pad    = pad_per_peer * peers;
-    const std::int64_t total_work   = total_o_units + total_lse_elems + total_pad;
+    std::size_t lse_offset_bytes, std::size_t lse_bytes_per_peer, std::size_t peer_stride_bytes,
+    bool vec_aligned) {
+    const std::int32_t r = static_cast<std::int32_t>(blockIdx.y);
+    std::uint8_t* slot   = packed_send + static_cast<std::size_t>(r) * peer_stride_bytes;
 
-    const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
-    for (std::int64_t idx = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-         idx < total_work; idx += stride) {
-        if (idx < total_o_units) {
-            const std::int64_t r   = idx / o_units_per_peer;
-            const std::int64_t rem = idx - r * o_units_per_peer;
-            std::uint8_t* slot     = packed_send + static_cast<std::size_t>(r) * peer_stride_bytes;
-            std::int64_t src_unit  = idx;
-            if constexpr (SplitHeads) {
-                const std::int64_t row_loc = rem / o_units_per_row;
-                const std::int64_t d_unit  = rem - row_loc * o_units_per_row;
-                const std::int64_t t_loc   = row_loc / local_heads;
-                const std::int64_t h_loc   = row_loc - t_loc * local_heads;
-                const std::int64_t src_row =
-                    t_loc * (static_cast<std::int64_t>(local_heads) * peers) + r * local_heads +
-                    h_loc;
-                src_unit = src_row * o_units_per_row + d_unit;
-            }
-            if constexpr (Vec16) {
-                const uint4 v =
-                    common::load_vec<uint4>(reinterpret_cast<const uint4*>(partial_out) + src_unit);
-                common::store_vec(reinterpret_cast<uint4*>(slot) + rem, v);
-            } else {
-                reinterpret_cast<__nv_bfloat16*>(slot)[rem] = partial_out[src_unit];
-            }
-        } else if (idx < total_o_units + total_lse_elems) {
-            const std::int64_t lse_idx = idx - total_o_units;
-            const std::int64_t r       = lse_idx / rows_per_peer;
-            const std::int64_t row_loc = lse_idx - r * rows_per_peer;
-            std::uint8_t* slot = packed_send + static_cast<std::size_t>(r) * peer_stride_bytes;
-            std::int64_t src_row = lse_idx;
-            if constexpr (SplitHeads) {
-                const std::int64_t t_loc = row_loc / local_heads;
-                const std::int64_t h_loc = row_loc - t_loc * local_heads;
-                src_row = t_loc * (static_cast<std::int64_t>(local_heads) * peers) +
-                          r * local_heads + h_loc;
-            }
-            reinterpret_cast<float*>(slot + lse_offset_bytes)[row_loc] = partial_lse[src_row];
-        } else {
-            const std::int64_t pad_idx = idx - total_o_units - total_lse_elems;
-            const std::int64_t r       = pad_idx / pad_per_peer;
-            const std::int64_t p       = pad_idx - r * pad_per_peer;
-            std::uint8_t* slot = packed_send + static_cast<std::size_t>(r) * peer_stride_bytes;
-            if (p < o_pad_bytes) {
-                slot[o_bytes_per_peer + static_cast<std::size_t>(p)] = 0U;
-            } else {
-                slot[lse_offset_bytes + lse_bytes_per_peer +
-                     static_cast<std::size_t>(p - o_pad_bytes)] = 0U;
-            }
+    // Zero the <= 30B alignment gaps in blockIdx.x == 0 (clean RDMA + initcheck).
+    if (blockIdx.x == 0U) {
+        const std::uint32_t o_pad =
+            static_cast<std::uint32_t>(lse_offset_bytes - o_bytes_per_peer);
+        const std::uint32_t lse_pad =
+            static_cast<std::uint32_t>(peer_stride_bytes - (lse_offset_bytes + lse_bytes_per_peer));
+        const std::uint32_t tid = threadIdx.x;
+        if (tid < o_pad) {
+            slot[o_bytes_per_peer + tid] = 0U;
+        } else if (tid < o_pad + lse_pad) {
+            slot[lse_offset_bytes + lse_bytes_per_peer + (tid - o_pad)] = 0U;
         }
+    }
+
+    const int lane                 = static_cast<int>(threadIdx.x & 31U);
+    const int warp                 = static_cast<int>(threadIdx.x >> 5);
+    const std::int64_t rows_peer   = static_cast<std::int64_t>(local_heads) * local_tokens;
+    const std::int64_t row_stride  = static_cast<std::int64_t>(gridDim.x) * (blockDim.x >> 5);
+    const std::int64_t total_heads = static_cast<std::int64_t>(local_heads) * peers;
+    auto* dst_o_base               = reinterpret_cast<__nv_bfloat16*>(slot);
+    auto* dst_lse_base             = reinterpret_cast<float*>(slot + lse_offset_bytes);
+
+    for (std::int64_t row_loc = static_cast<std::int64_t>(blockIdx.x) * (blockDim.x >> 5) + warp;
+         row_loc < rows_peer; row_loc += row_stride) {
+        std::int64_t src_row = static_cast<std::int64_t>(r) * rows_peer + row_loc;
+        if constexpr (SplitHeads) {
+            const std::int32_t row32 = static_cast<std::int32_t>(row_loc);
+            const std::int32_t t_loc = row32 / local_heads;
+            const std::int32_t h_loc = row32 - t_loc * local_heads;
+            src_row = static_cast<std::int64_t>(t_loc) * total_heads +
+                      static_cast<std::int64_t>(r) * local_heads + h_loc;
+        }
+        const __nv_bfloat16* src_o = partial_out + src_row * head_dim;
+        __nv_bfloat16* dst_o       = dst_o_base + row_loc * head_dim;
+        if (vec_aligned && head_dim == 256) {
+            common::store_vec(dst_o + lane * 8, common::load_vec<uint4>(src_o + lane * 8));
+        } else if (vec_aligned && head_dim == 128) {
+            *reinterpret_cast<uint2*>(dst_o + lane * 4) =
+                *reinterpret_cast<const uint2*>(src_o + lane * 4);
+        } else if (vec_aligned && head_dim == 64) {
+            *reinterpret_cast<std::uint32_t*>(dst_o + lane * 2) =
+                *reinterpret_cast<const std::uint32_t*>(src_o + lane * 2);
+        } else if (vec_aligned && (head_dim & 7) == 0) {
+            for (std::int32_t d = lane * 8; d < head_dim; d += 256) {
+                common::store_vec(dst_o + d, common::load_vec<uint4>(src_o + d));
+            }
+        } else {
+            for (std::int32_t d = lane; d < head_dim; d += 32) { dst_o[d] = src_o[d]; }
+        }
+        if (lane == 0) { dst_lse_base[row_loc] = partial_lse[src_row]; }
     }
 }
 
@@ -483,52 +476,33 @@ void attention_cp_pack_o_lse(const Tensor& partial_out, const Tensor& partial_ls
             "attention_cp_pack_o_lse: packed_send must be at least 4-byte aligned");
     }
 
-    const bool split_heads = (split_axis == AttentionCpSplitAxis::Heads && peers > 1);
-    const bool vec16       = ((D & 7) == 0) && is_ptr_aligned(partial_out.data, 16U) &&
-                       is_ptr_aligned(packed_send.data, 16U);
+    const bool split_heads    = (split_axis == AttentionCpSplitAxis::Heads && peers > 1);
+    const std::size_t v_align =
+        (D == 256 || (D > 128 && (D & 7) == 0)) ? 16U : ((D == 128) ? 8U : ((D == 64) ? 4U : 1U));
+    const bool vec_aligned    = v_align > 1U && is_ptr_aligned(partial_out.data, v_align) &&
+                             is_ptr_aligned(packed_send.data, v_align);
 
-    const std::int64_t rows_per_peer   = static_cast<std::int64_t>(local_heads) * local_tokens;
-    const std::int64_t o_units_per_row = vec16 ? (D >> 3) : D;
-    const std::int64_t pad_per_peer =
-        static_cast<std::int64_t>((layout.lse_offset_bytes - layout.o_bytes_per_peer) +
-                                  (layout.peer_stride_bytes -
-                                   (layout.lse_offset_bytes + layout.lse_bytes_per_peer)));
-    const std::int64_t total_work =
-        (rows_per_peer * (o_units_per_row + 1) + pad_per_peer) * peers;
+    constexpr std::int64_t kWarpsPerBlock = 8;
+    const std::int64_t rows_per_peer      = static_cast<std::int64_t>(local_heads) * local_tokens;
+    const std::int64_t blocks_x           = (rows_per_peer + kWarpsPerBlock - 1) / kWarpsPerBlock;
+    const dim3 grid(static_cast<unsigned>(std::min<std::int64_t>(blocks_x, 65535)),
+                    static_cast<unsigned>(peers));
+    auto stream = cuda_stream_of(exec);
 
-    constexpr std::int64_t kThreads = 256;
-    const std::int64_t blocks       = (total_work + kThreads - 1) / kThreads;
-    const unsigned grid_x = static_cast<unsigned>(std::min<std::int64_t>(blocks, 262144));
-    auto stream           = cuda_stream_of(exec);
-
-    const auto* po_ptr   = static_cast<const __nv_bfloat16*>(partial_out.data);
-    const auto* pl_ptr   = static_cast<const float*>(partial_lse.data);
-    auto* pack_ptr       = static_cast<std::uint8_t*>(packed_send.data);
+    const auto* po_ptr = static_cast<const __nv_bfloat16*>(partial_out.data);
+    const auto* pl_ptr = static_cast<const float*>(partial_lse.data);
+    auto* pack_ptr     = static_cast<std::uint8_t*>(packed_send.data);
 
     if (split_heads) {
-        if (vec16) {
-            attention_cp_pack_o_lse_kernel<true, true><<<grid_x, kThreads, 0, stream>>>(
-                po_ptr, pl_ptr, pack_ptr, D, local_heads, local_tokens, peers,
-                layout.o_bytes_per_peer, layout.lse_offset_bytes, layout.lse_bytes_per_peer,
-                layout.peer_stride_bytes);
-        } else {
-            attention_cp_pack_o_lse_kernel<true, false><<<grid_x, kThreads, 0, stream>>>(
-                po_ptr, pl_ptr, pack_ptr, D, local_heads, local_tokens, peers,
-                layout.o_bytes_per_peer, layout.lse_offset_bytes, layout.lse_bytes_per_peer,
-                layout.peer_stride_bytes);
-        }
+        attention_cp_pack_o_lse_kernel<true><<<grid, kWarpsPerBlock * 32, 0, stream>>>(
+            po_ptr, pl_ptr, pack_ptr, D, local_heads, local_tokens, peers,
+            layout.o_bytes_per_peer, layout.lse_offset_bytes, layout.lse_bytes_per_peer,
+            layout.peer_stride_bytes, vec_aligned);
     } else {
-        if (vec16) {
-            attention_cp_pack_o_lse_kernel<false, true><<<grid_x, kThreads, 0, stream>>>(
-                po_ptr, pl_ptr, pack_ptr, D, local_heads, local_tokens, peers,
-                layout.o_bytes_per_peer, layout.lse_offset_bytes, layout.lse_bytes_per_peer,
-                layout.peer_stride_bytes);
-        } else {
-            attention_cp_pack_o_lse_kernel<false, false><<<grid_x, kThreads, 0, stream>>>(
-                po_ptr, pl_ptr, pack_ptr, D, local_heads, local_tokens, peers,
-                layout.o_bytes_per_peer, layout.lse_offset_bytes, layout.lse_bytes_per_peer,
-                layout.peer_stride_bytes);
-        }
+        attention_cp_pack_o_lse_kernel<false><<<grid, kWarpsPerBlock * 32, 0, stream>>>(
+            po_ptr, pl_ptr, pack_ptr, D, local_heads, local_tokens, peers,
+            layout.o_bytes_per_peer, layout.lse_offset_bytes, layout.lse_bytes_per_peer,
+            layout.peer_stride_bytes, vec_aligned);
     }
     CUDA_CHECK(cudaGetLastError());
 }

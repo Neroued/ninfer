@@ -54,7 +54,7 @@ __launch_bounds__(Rows > 128  ? 512
     __shared__ int merge_splits[Merge ? Queries : 1];
     if constexpr (Merge) {
         for (int q = warp; q < Queries; q += Threads / 32) {
-            const auto work  = a.work(q0 + q);
+            const auto work  = a.work<false, false>(q0 + q);
             const int splits = a.split_count(work);
             if (lane == 0) merge_splits[q] = splits;
             if (splits <= 1) continue;

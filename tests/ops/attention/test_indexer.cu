@@ -1111,6 +1111,628 @@ TEST_CASE("sparse_block_indexer: exact packed ties, live split distribution and 
     }
 }
 
+TEST_CASE("sparse_block_topk_merge: CP global top-k and ownership filter") {
+    if (!common::target_capabilities().has_sparse_attention) { return; }
+    DeviceContext dev(0);
+    const ExecutionView exec  = dev.execution_view();
+    const cudaStream_t stream = cuda_stream_of(exec);
+
+    auto pack_key_host = [](float score, std::uint32_t block_id) -> std::uint64_t {
+        const std::uint32_t u   = std::bit_cast<std::uint32_t>(score);
+        const std::uint32_t ord = (u & 0x80000000U) ? ~u : (u ^ 0x80000000U);
+        return (static_cast<std::uint64_t>(ord) << 32) | static_cast<std::uint64_t>(~block_id);
+    };
+    auto unpack_id_host = [](std::uint64_t key) -> std::int32_t {
+        return static_cast<std::int32_t>(~static_cast<std::uint32_t>(key & 0xFFFFFFFFULL));
+    };
+
+    // Q == 0 no-op
+    {
+        Tensor gk_zero{}, ids_zero{}, cnt_zero{};
+        gk_zero.dtype = DType::U64;
+        gk_zero.ne[0] = 64;
+        gk_zero.ne[1] = 0;
+        gk_zero.ne[2] = 2;
+        gk_zero.ne[3] = 1;
+        ids_zero.dtype = DType::I32;
+        ids_zero.ne[0] = 64;
+        ids_zero.ne[1] = 0;
+        ids_zero.ne[2] = 1;
+        ids_zero.ne[3] = 1;
+        cnt_zero.dtype = DType::I32;
+        cnt_zero.ne[0] = 0;
+        cnt_zero.ne[1] = 1;
+        cnt_zero.ne[2] = 1;
+        cnt_zero.ne[3] = 1;
+        SparseBlockSelection out_zero{ids_zero, cnt_zero};
+        CHECK_NOTHROW(sparse_block_topk_merge(gk_zero, 16, 0, 2, out_zero, exec));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+    }
+
+    struct MergeCase {
+        std::uint32_t cp_size;
+        std::int32_t top_k;
+        std::uint32_t bpp;
+        bool use_4d;
+    };
+    const std::vector<MergeCase> cases{
+        {1, 64, 16, false},  {2, 64, 16, true},   {4, 64, 16, false},
+        {8, 64, 16, true},   {1, 512, 16, true},  {2, 512, 16, false},
+        {4, 512, 16, true},  {8, 512, 16, false}, {2, 1024, 16, true},
+        {4, 1024, 16, false}, {20, 128, 8, false},
+    };
+
+    XorShift64 rng(0xC0FFEE1234ULL);
+    for (const auto& c : cases) {
+        INFO("cp_size=", c.cp_size, " top_k=", c.top_k, " bpp=", c.bpp, " 4d=", c.use_4d);
+        const std::int32_t T = c.use_4d ? 2 : 6;
+        const std::int32_t B = c.use_4d ? 3 : 1;
+        const std::int32_t Q = T * B;
+        const std::size_t total_keys =
+            static_cast<std::size_t>(c.cp_size) * static_cast<std::size_t>(Q) *
+            static_cast<std::size_t>(c.top_k);
+        std::vector<std::uint64_t> h_gathered(total_keys, 0ULL);
+
+        auto put_key = [&](std::uint32_t r, std::int32_t q, std::int32_t i, std::uint64_t key) {
+            h_gathered[(static_cast<std::size_t>(r) * Q + q) * c.top_k + i] = key;
+        };
+
+        // q=0: inert (all 0ULL)
+        // q=1: total_valid < top_k (FLT_MAX sentinels + interspersed 0ULL)
+        {
+            const std::int32_t n_blocks = std::max<std::int32_t>(1, c.top_k / 2 - 3);
+            std::vector<std::int32_t> slot(c.cp_size, 0);
+            for (std::int32_t gg = 0; gg < n_blocks; ++gg) {
+                const std::uint32_t r = (static_cast<std::uint32_t>(gg) / c.bpp) % c.cp_size;
+                // Deliberately leave slot 0 as 0ULL on odd ranks to test interspersed zeros.
+                if (slot[r] == 0 && (r & 1U) && c.top_k > 2) { slot[r] = 1; }
+                if (slot[r] < c.top_k) {
+                    put_key(r, 1, slot[r]++,
+                            pack_key_host(3.402823466e+38F, static_cast<std::uint32_t>(gg)));
+                }
+            }
+        }
+        // q=2: distinct random scores > top_k across all ranks
+        {
+            std::vector<std::int32_t> slot(c.cp_size, 0);
+            const std::uint32_t max_gg = c.cp_size * static_cast<std::uint32_t>(c.top_k) * 2U;
+            for (std::uint32_t gg = 0; gg < max_gg; ++gg) {
+                const std::uint32_t r = (gg / c.bpp) % c.cp_size;
+                if (slot[r] < c.top_k) {
+                    put_key(r, 2, slot[r]++, pack_key_host(rng.uniform(-5.0F, 50.0F), gg));
+                }
+            }
+        }
+        // q=3: adversarial all-equal ties across all ranks -> smallest global IDs win!
+        {
+            std::vector<std::int32_t> slot(c.cp_size, 0);
+            const std::uint32_t max_gg = c.cp_size * static_cast<std::uint32_t>(c.top_k) * 2U;
+            for (std::uint32_t gg = 0; gg < max_gg; ++gg) {
+                const std::uint32_t r = (gg / c.bpp) % c.cp_size;
+                if (slot[r] < c.top_k) { put_key(r, 3, slot[r]++, pack_key_host(3.25F, gg)); }
+            }
+        }
+        // q=4: boundary tie cluster spanning ranks (10 strictly higher, cluster at 1.0F, rest 0.5F)
+        {
+            std::vector<std::int32_t> slot(c.cp_size, 0);
+            const std::uint32_t max_gg = c.cp_size * static_cast<std::uint32_t>(c.top_k) * 2U;
+            for (std::uint32_t gg = 0; gg < max_gg; ++gg) {
+                const std::uint32_t r = (gg / c.bpp) % c.cp_size;
+                if (slot[r] < c.top_k) {
+                    const float sc =
+                        (gg % 17 == 0 && gg < 170) ? 10.0F : ((gg % 3 == 0) ? 1.0F : 0.5F);
+                    put_key(r, 4, slot[r]++, pack_key_host(sc, gg));
+                }
+            }
+        }
+        // q=5: exact total_valid == top_k
+        {
+            std::vector<std::int32_t> slot(c.cp_size, 0);
+            for (std::int32_t gg = 0; gg < c.top_k; ++gg) {
+                const std::uint32_t r = (static_cast<std::uint32_t>(gg) / c.bpp) % c.cp_size;
+                if (slot[r] < c.top_k) {
+                    put_key(r, 5, slot[r]++,
+                            pack_key_host(1.0F + static_cast<float>(gg % 7),
+                                          static_cast<std::uint32_t>(gg)));
+                }
+            }
+        }
+
+        DeviceBuffer gk_buf(dev.device_id(), h_gathered.size() * sizeof(std::uint64_t));
+        h2d_sync(gk_buf.data(), h_gathered.data(), gk_buf.span().bytes);
+        Tensor gk_t = c.use_4d ? Tensor(gk_buf.span(), DType::U64,
+                                        {c.top_k, T, B, static_cast<std::int32_t>(c.cp_size)})
+                               : Tensor(gk_buf.span(), DType::U64,
+                                        {c.top_k, Q, static_cast<std::int32_t>(c.cp_size)});
+
+        // Build exact CPU reference global top-K per query
+        std::vector<std::vector<std::uint64_t>> ref_topk(Q);
+        for (std::int32_t q = 0; q < Q; ++q) {
+            std::vector<std::uint64_t> all;
+            for (std::uint32_t r = 0; r < c.cp_size; ++r) {
+                for (std::int32_t i = 0; i < c.top_k; ++i) {
+                    const std::uint64_t kv =
+                        h_gathered[(static_cast<std::size_t>(r) * Q + q) * c.top_k + i];
+                    if (kv != 0ULL) { all.push_back(kv); }
+                }
+            }
+            std::sort(all.begin(), all.end(), std::greater<std::uint64_t>());
+            if (static_cast<std::int32_t>(all.size()) > c.top_k) { all.resize(c.top_k); }
+            ref_topk[q] = std::move(all);
+        }
+
+        DeviceBuffer ids_buf(dev.device_id(), static_cast<std::size_t>(Q) * c.top_k * 4);
+        DeviceBuffer cnt_buf(dev.device_id(), static_cast<std::size_t>(Q) * 4);
+        SparseBlockSelection out_sel{
+            c.use_4d ? Tensor(ids_buf.span(), DType::I32, {c.top_k, T, B})
+                     : Tensor(ids_buf.span(), DType::I32, {c.top_k, Q}),
+            c.use_4d ? Tensor(cnt_buf.span(), DType::I32, {T, B})
+                     : Tensor(cnt_buf.span(), DType::I32, {Q})};
+
+        for (std::uint32_t r = 0; r < c.cp_size; ++r) {
+            CAPTURE(r);
+            test_poison::poison_u8_ff(ids_buf, stream);
+            test_poison::poison_u8_ff(cnt_buf, stream);
+            if (r == 0 && c.top_k == 512 && c.cp_size == 4) {
+                capture_and_replay_graph(stream, [&]() {
+                    sparse_block_topk_merge(gk_t, c.bpp, r, c.cp_size, out_sel, exec);
+                });
+            } else {
+                sparse_block_topk_merge(gk_t, c.bpp, r, c.cp_size, out_sel, exec);
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+            }
+            std::vector<std::int32_t> got_ids(static_cast<std::size_t>(Q) * c.top_k), got_cnt(Q);
+            d2h_sync(got_ids.data(), ids_buf.data(), ids_buf.span().bytes);
+            d2h_sync(got_cnt.data(), cnt_buf.data(), cnt_buf.span().bytes);
+            for (std::int32_t q = 0; q < Q; ++q) {
+                CAPTURE(q);
+                std::vector<std::int32_t> exp_ids;
+                for (std::uint64_t kv : ref_topk[q]) {
+                    const std::int32_t gg = unpack_id_host(kv);
+                    if ((static_cast<std::uint32_t>(gg) / c.bpp) % c.cp_size == r) {
+                        exp_ids.push_back(gg);
+                    }
+                }
+                std::sort(exp_ids.begin(), exp_ids.end());
+                REQUIRE(got_cnt[q] == static_cast<std::int32_t>(exp_ids.size()));
+                std::vector<std::int32_t> got_q(
+                    got_ids.begin() + static_cast<std::size_t>(q) * c.top_k,
+                    got_ids.begin() + static_cast<std::size_t>(q) * c.top_k + got_cnt[q]);
+                std::sort(got_q.begin(), got_q.end());
+                CHECK(got_q == exp_ids);
+            }
+        }
+    }
+}
+
+TEST_CASE("sparse_block_indexer: CP end-to-end across regimes and mixed-length Graph") {
+    if (!common::target_capabilities().has_sparse_attention) { return; }
+    DeviceContext dev(0);
+    const ExecutionView exec  = dev.execution_view();
+    const cudaStream_t stream = cuda_stream_of(exec);
+    const int sms             = dev.multiprocessor_count();
+
+    auto make_cp_track = [&](SparseBlockIndexerGeometry geom, bool is_fp8, std::int32_t num_rows,
+                             std::uint32_t max_global_pages, std::uint32_t cp_rank,
+                             std::uint32_t cp_size) -> OwnedIndexTrack {
+        const std::uint32_t local_pages =
+            std::max<std::uint32_t>(1U, (max_global_pages + cp_size - 1U) / cp_size);
+        auto tr          = make_index_track(dev, geom, is_fp8, num_rows, local_pages);
+        tr.track.cp_rank = cp_rank;
+        tr.track.cp_size = cp_size;
+        return tr;
+    };
+
+    // Build deterministic base-16 exact-score index keys across CP ranks so CPU integer oracle is exact.
+    auto upload_exact_cp_keys = [&](std::vector<OwnedIndexTrack>& ranks, std::int32_t row,
+                                    std::int32_t D, bool is_fp8, int max_blocks,
+                                    const std::vector<int>& scores) {
+        const std::uint32_t cp_size = static_cast<std::uint32_t>(ranks.size());
+        const std::uint32_t bpp     = ranks[0].bpp;
+        const std::uint32_t n_pages = (static_cast<std::uint32_t>(max_blocks) + bpp - 1U) / bpp;
+        const std::size_t page_b    = ranks[0].page_bytes;
+        std::vector<std::uint8_t> page_buf(page_b);
+        for (std::uint32_t gp = 0; gp < n_pages; ++gp) {
+            std::fill(page_buf.begin(), page_buf.end(), 0);
+            const std::uint32_t r  = gp % cp_size;
+            const std::uint32_t lp = gp / cp_size;
+            for (std::uint32_t slot = 0; slot < bpp; ++slot) {
+                const int g = static_cast<int>(gp * bpp + slot);
+                if (g >= max_blocks) { break; }
+                const int v = scores[g];
+                for (int j = 0; j < 6; ++j) {
+                    const float digit = static_cast<float>((v >> (4 * j)) & 15);
+                    const int ix      = static_cast<int>(slot) * D + j;
+                    if (is_fp8) {
+                        page_buf[ranks[r].k_off + ix] = __nv_fp8_e4m3(digit).__x;
+                    } else {
+                        const auto bits = float_to_bf16_bits_rn(digit);
+                        std::memcpy(page_buf.data() + ranks[r].k_off + 2 * ix, &bits, 2);
+                    }
+                }
+                if (is_fp8) {
+                    std::fill_n(page_buf.data() + ranks[r].s_off + slot * (D / 128), D / 128, 127);
+                }
+            }
+            const std::uint64_t off =
+                ranks[r].phys_offs[static_cast<std::size_t>(row) * ranks[r].track.max_pages_per_seq +
+                                   lp];
+            h2d_sync(reinterpret_cast<std::uint8_t*>(ranks[r].arena.data()) + off, page_buf.data(),
+                     page_b);
+        }
+    };
+
+    auto make_exact_query_weights = [](int n, int D, int H_I, bool rotate,
+                                       std::vector<std::uint16_t>& q,
+                                       std::vector<std::uint16_t>& w) {
+        q.assign(static_cast<std::size_t>(n) * D * H_I, 0);
+        w.assign(static_cast<std::size_t>(n) * H_I, float_to_bf16_bits_rn(1.0F));
+        if (rotate) {
+            for (int i = 0; i < n; ++i) {
+                for (unsigned h = 0; h < 6; ++h) {
+                    w[static_cast<std::size_t>(i) * H_I + h] =
+                        float_to_bf16_bits_rn(static_cast<float>(1 << (4 * h)));
+                    for (unsigned d = 0; d < 128; ++d) {
+                        q[(static_cast<std::size_t>(i) * H_I + h) * 128 + d] =
+                            float_to_bf16_bits_rn((std::popcount(h & d) & 1) ? -1.0F : 1.0F);
+                    }
+                }
+            }
+        } else {
+            for (int i = 0; i < n; ++i) {
+                for (int j = 0; j < 6; ++j) {
+                    q[static_cast<std::size_t>(i) * D * H_I + j] =
+                        float_to_bf16_bits_rn(static_cast<float>(1 << (4 * j)));
+                }
+            }
+        }
+    };
+
+    // 1. Regime 1 initcheck safety under CP: uninitialized query/weights/page_table/arena
+    for (bool rotate : {false, true}) {
+        const SparseBlockIndexerGeometry g{128, 32, 4, 512, true, rotate};
+        constexpr int T = 4;
+        auto tr         = make_cp_track(g, rotate, 1, 33, 1, 2);
+        DeviceBuffer pt(0, tr.track.max_pages_per_seq * 4), q(0, T * 8192), w(0, T * 128),
+            p(0, T * 4), row(0, 4), live(0, 4), keys(0, T * 512 * 8), ends(0, T * 4);
+        tr.track.page_table =
+            Tensor(pt.span(), DType::I32, {static_cast<std::int32_t>(tr.track.max_pages_per_seq), 1});
+        const int positions[T] = {0, 64, 2047, 2047};
+        const int valid = 3, zero = 0;
+        h2d_sync(p.data(), positions, sizeof(positions));
+        h2d_sync(live.data(), &valid, 4);
+        h2d_sync(row.data(), &zero, 4);
+        DeviceBuffer scratch(0, sparse_block_indexer_workspace_capacity_bytes(g, 1, 1, T, sms));
+        WorkspaceArena ws(scratch.span());
+        SparseBlockSelection out{Tensor{}, Tensor{}, Tensor(ends.span(), DType::I32, {T, 1}),
+                                 Tensor(keys.span(), DType::U64, {512, T, 1})};
+        sparse_block_indexer(Tensor(q.span(), DType::BF16, {128, 32, T, 1}),
+                             Tensor(w.span(), DType::FP32, {32, T, 1}), tr.track, 0,
+                             Tensor(p.span(), DType::I32, {T, 1}),
+                             Tensor(live.span(), DType::I32, {1}),
+                             Tensor(row.span(), DType::I32, {1}), g, ws, out, exec);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        int got_end[T];
+        d2h_sync(got_end, ends.data(), sizeof(got_end));
+        CHECK(got_end[0] == 1);
+        CHECK(got_end[1] == 65);
+        CHECK(got_end[2] == 2048);
+        CHECK(got_end[3] == 0);
+    }
+
+    // 2. Streaming KPool CP end-to-end (BF16 & FP8+H128, cp_size=1,2,4, W=1,4,8 & Ragged,
+    //    keys-only vs keys+ids, Regime 1/2/3 + Mixed-Length static CUDA Graph!)
+    {
+        const int max_blocks = 32768; // 131072 tokens
+        std::vector<int> scores(max_blocks);
+        XorShift64 rng(0xBEEF2026ULL);
+        for (int g = 0; g < max_blocks; ++g) {
+            scores[g] = (g % 7 == 0) ? 1000 : static_cast<int>(rng.uniform(0, 65536));
+        }
+
+        auto run_cp_case = [&](std::uint32_t cp_size, SparseBlockIndexerGeometry geom, bool is_fp8,
+                               int B, int T, bool ragged, bool with_local_ids,
+                               const std::vector<std::vector<int>>& replay_lengths,
+                               bool use_valid_mask = false) {
+            INFO("cp=", cp_size, " H=", geom.index_heads, " D=", geom.head_dim, " k=", geom.top_k,
+                 " fp8=", is_fp8, " rot=", geom.hadamard_keys, " B=", B, " T=", T,
+                 " ragged=", ragged, " ids=", with_local_ids);
+            const int Q = B * T;
+            const std::uint32_t bpp =
+                64U / static_cast<std::uint32_t>(geom.block_tokens);
+            const std::uint32_t max_pages =
+                (static_cast<std::uint32_t>(max_blocks) + bpp - 1U) / bpp;
+            std::vector<OwnedIndexTrack> ranks;
+            ranks.reserve(cp_size);
+            for (std::uint32_t r = 0; r < cp_size; ++r) {
+                ranks.push_back(make_cp_track(geom, is_fp8, 1, max_pages, r, cp_size));
+            }
+            upload_exact_cp_keys(ranks, 0, geom.head_dim, is_fp8, max_blocks, scores);
+
+            std::vector<std::uint16_t> h_q, h_w;
+            make_exact_query_weights(Q, geom.head_dim, geom.index_heads, geom.hadamard_keys, h_q,
+                                     h_w);
+            std::vector<int> h_rows(B, 0), h_cu(B + 1, 0), h_valid(B, T);
+            for (int b = 0; b < B; ++b) {
+                h_cu[b + 1] = (b + 1) * T;
+                if (use_valid_mask && b == B - 1 && T > 1) { h_valid[b] = T - 1; }
+            }
+
+            DeviceBuffer qb(0, h_q.size() * 2), wb(0, h_w.size() * 2), pb(0, Q * 4),
+                rb(0, B * 4), vb(0, B * 4), cub(0, (B + 1) * 4);
+            h2d_sync(qb.data(), h_q.data(), qb.span().bytes);
+            h2d_sync(wb.data(), h_w.data(), wb.span().bytes);
+            h2d_sync(rb.data(), h_rows.data(), rb.span().bytes);
+            h2d_sync(vb.data(), h_valid.data(), vb.span().bytes);
+            h2d_sync(cub.data(), h_cu.data(), cub.span().bytes);
+
+            const int cols = ragged ? Q : T;
+            const int rows = ragged ? 1 : B;
+            Tensor qt(qb.span(), DType::BF16, {geom.head_dim, geom.index_heads, cols, rows});
+            Tensor wt = geom.weighted
+                            ? Tensor(wb.span(), DType::BF16, {geom.index_heads, cols, rows})
+                            : Tensor{};
+            Tensor pt(pb.span(), DType::I32, {cols, rows});
+            Tensor rt(rb.span(), DType::I32, {B});
+            Tensor vt = (!ragged && use_valid_mask) ? Tensor(vb.span(), DType::I32, {B}) : Tensor{};
+            RaggedBatchView rbv{};
+            if (ragged) {
+                rbv.positions    = pt;
+                rbv.cu_seqlens   = Tensor(cub.span(), DType::I32, {B + 1});
+                rbv.table_rows   = rt;
+                rbv.num_seqs     = B;
+                rbv.total_tokens = Q;
+                rbv.max_seqlen   = T;
+            }
+
+            const std::size_t ws_bytes =
+                ragged ? sparse_block_indexer_ragged_workspace_capacity_bytes(geom, 1, Q, 1, B, sms)
+                       : sparse_block_indexer_workspace_capacity_bytes(geom, B, 1, T, sms);
+            DeviceBuffer scratch(0, std::max<std::size_t>(ws_bytes, 256));
+            WorkspaceArena ws(scratch.span());
+
+            // Gathered keys buffer [top_k, Q, cp_size] (each rank writes directly into its slice!)
+            DeviceBuffer gk_buf(0, static_cast<std::size_t>(cp_size) * Q * geom.top_k * 8);
+            std::vector<DeviceBuffer> local_ids_b, local_cnt_b, ends_b, merged_ids_b, merged_cnt_b;
+            for (std::uint32_t r = 0; r < cp_size; ++r) {
+                local_ids_b.emplace_back(0, static_cast<std::size_t>(Q) * geom.top_k * 4);
+                local_cnt_b.emplace_back(0, static_cast<std::size_t>(Q) * 4);
+                ends_b.emplace_back(0, static_cast<std::size_t>(Q) * 4);
+                merged_ids_b.emplace_back(0, static_cast<std::size_t>(Q) * geom.top_k * 4);
+                merged_cnt_b.emplace_back(0, static_cast<std::size_t>(Q) * 4);
+            }
+            Tensor gk_t =
+                ragged ? Tensor(gk_buf.span(), DType::U64,
+                                {geom.top_k, Q, static_cast<std::int32_t>(cp_size)})
+                       : Tensor(gk_buf.span(), DType::U64,
+                                {geom.top_k, T, B, static_cast<std::int32_t>(cp_size)});
+
+            auto launch_all_ranks = [&]() {
+                for (std::uint32_t r = 0; r < cp_size; ++r) {
+                    const std::size_t rank_off =
+                        static_cast<std::size_t>(r) * Q * geom.top_k * sizeof(std::uint64_t);
+                    MemorySpan rank_keys_span{
+                        reinterpret_cast<std::byte*>(gk_buf.data()) + rank_off,
+                        static_cast<std::size_t>(Q) * geom.top_k * sizeof(std::uint64_t),
+                        MemoryKind::Device, 0};
+                    const bool provide_ids = with_local_ids || cp_size == 1U;
+                    SparseBlockSelection sel{
+                        provide_ids
+                            ? Tensor(local_ids_b[r].span(), DType::I32, {geom.top_k, cols, rows})
+                            : Tensor{},
+                        provide_ids
+                            ? Tensor(local_cnt_b[r].span(), DType::I32, {cols, rows})
+                            : Tensor{},
+                        Tensor(ends_b[r].span(), DType::I32, {cols, rows}),
+                        Tensor(rank_keys_span, DType::U64, {geom.top_k, cols, rows})};
+                    if (ragged) {
+                        sparse_block_indexer(qt, wt, ranks[r].track, 0, rbv, geom, ws, sel, exec);
+                    } else {
+                        sparse_block_indexer(qt, wt, ranks[r].track, 0, pt, vt, rt, geom, ws, sel,
+                                             exec);
+                    }
+                }
+                for (std::uint32_t r = 0; r < cp_size; ++r) {
+                    SparseBlockSelection merged{
+                        Tensor(merged_ids_b[r].span(), DType::I32, {geom.top_k, cols, rows}),
+                        Tensor(merged_cnt_b[r].span(), DType::I32, {cols, rows})};
+                    sparse_block_topk_merge(gk_t, bpp, r, cp_size, merged, exec);
+                }
+            };
+
+            // Capture static CUDA Graph once and replay across all length sets!
+            cudaGraph_t graph{};
+            cudaGraphExec_t instance{};
+            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+            launch_all_ranks();
+            CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+            CUDA_CHECK(cudaGraphInstantiate(&instance, graph, nullptr, nullptr, 0));
+
+            for (const auto& lens : replay_lengths) {
+                REQUIRE(static_cast<int>(lens.size()) == Q);
+                std::vector<int> h_pos(Q);
+                for (int q = 0; q < Q; ++q) { h_pos[q] = lens[q] - 1; }
+                test_poison::poison_u8_ff(scratch, stream);
+                test_poison::poison_u8_ff(gk_buf, stream);
+                for (std::uint32_t r = 0; r < cp_size; ++r) {
+                    test_poison::poison_u8_ff(local_ids_b[r], stream);
+                    test_poison::poison_u8_ff(local_cnt_b[r], stream);
+                    test_poison::poison_u8_ff(ends_b[r], stream);
+                    test_poison::poison_u8_ff(merged_ids_b[r], stream);
+                    test_poison::poison_u8_ff(merged_cnt_b[r], stream);
+                }
+                h2d_sync(pb.data(), h_pos.data(), pb.span().bytes);
+                CUDA_CHECK(cudaGraphLaunch(instance, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+
+                std::vector<std::vector<int>> got_ends(cp_size, std::vector<int>(Q));
+                std::vector<std::vector<int>> got_m_cnt(cp_size, std::vector<int>(Q));
+                std::vector<std::vector<int>> got_m_ids(cp_size,
+                                                        std::vector<int>(Q * geom.top_k));
+                std::vector<std::vector<int>> got_l_cnt(cp_size, std::vector<int>(Q));
+                std::vector<std::vector<int>> got_l_ids(cp_size,
+                                                        std::vector<int>(Q * geom.top_k));
+                for (std::uint32_t r = 0; r < cp_size; ++r) {
+                    d2h_sync(got_ends[r].data(), ends_b[r].data(), ends_b[r].span().bytes);
+                    d2h_sync(got_m_cnt[r].data(), merged_cnt_b[r].data(),
+                             merged_cnt_b[r].span().bytes);
+                    d2h_sync(got_m_ids[r].data(), merged_ids_b[r].data(),
+                             merged_ids_b[r].span().bytes);
+                    if (with_local_ids || cp_size == 1U) {
+                        d2h_sync(got_l_cnt[r].data(), local_cnt_b[r].data(),
+                                 local_cnt_b[r].span().bytes);
+                        d2h_sync(got_l_ids[r].data(), local_ids_b[r].data(),
+                                 local_ids_b[r].span().bytes);
+                    }
+                }
+
+                for (int q = 0; q < Q; ++q) {
+                    CAPTURE(q);
+                    CAPTURE(lens[q]);
+                    const bool inert = !ragged && use_valid_mask && (q % T >= h_valid[q / T]);
+                    const int exp_end = inert ? 0 : lens[q];
+                    const int C       = exp_end / geom.block_tokens;
+
+                    // Global reference top-K
+                    std::vector<int> ref_global(C);
+                    std::iota(ref_global.begin(), ref_global.end(), 0);
+                    if (C > geom.top_k) {
+                        std::partial_sort(
+                            ref_global.begin(), ref_global.begin() + geom.top_k, ref_global.end(),
+                            [&](int a, int b) {
+                                return scores[a] == scores[b] ? a < b : scores[a] > scores[b];
+                            });
+                        ref_global.resize(geom.top_k);
+                    }
+                    std::sort(ref_global.begin(), ref_global.end());
+
+                    // Verify union across CP ranks and per-rank ownership
+                    std::vector<int> union_ids;
+                    for (std::uint32_t r = 0; r < cp_size; ++r) {
+                        REQUIRE(got_ends[r][q] == exp_end);
+                        const int cnt = got_m_cnt[r][q];
+                        REQUIRE(cnt >= 0);
+                        REQUIRE(cnt <= geom.top_k);
+                        for (int i = 0; i < cnt; ++i) {
+                            const int gg = got_m_ids[r][q * geom.top_k + i];
+                            CHECK((static_cast<std::uint32_t>(gg) / bpp) % cp_size == r);
+                            union_ids.push_back(gg);
+                        }
+                        if (with_local_ids || cp_size == 1U) {
+                            std::vector<int> owned_all;
+                            for (int gg = 0; gg < C; ++gg) {
+                                if ((static_cast<std::uint32_t>(gg) / bpp) % cp_size == r) {
+                                    owned_all.push_back(gg);
+                                }
+                            }
+                            const int exp_local_cnt =
+                                std::min<int>(static_cast<int>(owned_all.size()), geom.top_k);
+                            REQUIRE(got_l_cnt[r][q] == exp_local_cnt);
+                            if (static_cast<int>(owned_all.size()) > geom.top_k) {
+                                std::partial_sort(
+                                    owned_all.begin(), owned_all.begin() + geom.top_k,
+                                    owned_all.end(), [&](int a, int b) {
+                                        return scores[a] == scores[b] ? a < b
+                                                                      : scores[a] > scores[b];
+                                    });
+                                owned_all.resize(geom.top_k);
+                            }
+                            std::sort(owned_all.begin(), owned_all.end());
+                            std::vector<int> got_local(
+                                got_l_ids[r].begin() + q * geom.top_k,
+                                got_l_ids[r].begin() + q * geom.top_k + exp_local_cnt);
+                            std::sort(got_local.begin(), got_local.end());
+                            CHECK(got_local == owned_all);
+                        }
+                    }
+                    std::sort(union_ids.begin(), union_ids.end());
+                    CHECK(union_ids == ref_global);
+                }
+            }
+
+            CUDA_CHECK(cudaGraphExecDestroy(instance));
+            CUDA_CHECK(cudaGraphDestroy(graph));
+        };
+
+        // Streaming BF16 and FP8+H128 across cp_size=1,2,4, W=1,4,8, Ragged, keys-only & keys+ids
+        const std::vector<int> all_lens{1, 3, 4, 63, 64, 65, 1024, 2048,
+                                        2052, 2560, 4096, 8192, 16384, 65536};
+        for (bool is_fp8 : {false, true}) {
+            const SparseBlockIndexerGeometry geom{128, 32, 4, 512, true, is_fp8};
+            for (std::uint32_t cp_size : {1U, 2U, 4U}) {
+                // W=1 decode sweep over all Regime 1/2/3 lengths
+                std::vector<std::vector<int>> w1_replays;
+                for (int L : all_lens) { w1_replays.push_back({L}); }
+                run_cp_case(cp_size, geom, is_fp8, 1, 1, false, false, w1_replays);
+
+                // W=4 mixed-length static CUDA Graph tile (Regime 1 + Regime 2 + Regime 3 in ONE tile!)
+                const std::vector<std::vector<int>> mixed_w4{
+                    {512, 2560, 4096, 65536},
+                    {65536, 2052, 63, 131072},
+                    {2560, 2052, 4096, 2048},
+                    {1, 3, 64, 65},
+                    {8192, 16384, 2560, 512},
+                };
+                run_cp_case(cp_size, geom, is_fp8, 1, 4, false, cp_size == 2U, mixed_w4, false);
+
+                // W=8 batched (B=2 -> Width=8 kernel!)
+                const std::vector<std::vector<int>> mixed_w8{
+                    {1, 63, 65, 2048, 2052, 2560, 4096, 65536, 65536, 16384, 8192, 4096, 2560,
+                     2052, 1024, 64},
+                    {2560, 2560, 2560, 2560, 2052, 2052, 2052, 2052, 512, 64, 3, 1, 4096, 4096,
+                     4096, 4096},
+                };
+                run_cp_case(cp_size, geom, is_fp8, 2, 8, false, false, mixed_w8, true);
+
+                // Ragged multi-seq crossing Regime 1/2/3
+                run_cp_case(cp_size, geom, is_fp8, 2, 4, true, cp_size == 4U,
+                            {{63, 2048, 2560, 65536, 1, 65, 4096, 16384},
+                             {2052, 2560, 4096, 2560, 64, 64, 64, 64}});
+            }
+        }
+
+        // Generic & non-streaming CP paths (cp_size = 2, 4)
+        for (std::uint32_t cp_size : {2U, 4U}) {
+            // Generic arbitrary geometry (D=64, H_I=6, top_k=128, BF16) + C_local==0 with global C>top_k!
+            const SparseBlockIndexerGeometry gen_g{64, 6, 4, 128, true, false};
+            run_cp_case(cp_size, gen_g, false, 1, 1, false, true, {{64}, {600}, {2048}, {8192}});
+            run_cp_case(cp_size, gen_g, false, 2, 2, false, false,
+                        {{64, 600, 2048, 8192}, {516, 600, 1024, 63}});
+            const SparseBlockIndexerGeometry tiny_k{64, 6, 4, 8, true, false};
+            run_cp_case(cp_size, tiny_k, false, 1, 4, false, true, {{20, 64, 68, 256}});
+
+            // Non-H128 FP8 KPool (streaming=false, tree=true at Q=1!)
+            const SparseBlockIndexerGeometry fp8_noh{128, 32, 4, 512, true, false};
+            run_cp_case(cp_size, fp8_noh, true, 1, 1, false, true,
+                        {{64}, {2052}, {2560}, {4096}, {16384}, {65536}});
+            run_cp_case(cp_size, fp8_noh, true, 2, 2, false, false,
+                        {{64, 2560, 4096, 16384}});
+
+            // Non-512 top_k=1024 KPool BF16 (exercises generic decode + general topk_merge!)
+            const SparseBlockIndexerGeometry top1024{128, 32, 4, 1024, true, false};
+            run_cp_case(cp_size, top1024, false, 1, 1, false, false,
+                        {{2048}, {5120}, {16384}});
+        }
+
+        // Exercise FP8 Wide (workers=48, B=1, T=28 on 5090) and Paired (groups=136, B=17, T=32) under CP=2
+        {
+            const SparseBlockIndexerGeometry fp8_h{128, 32, 4, 512, true, true};
+            std::vector<int> wide_lens(28, 65536);
+            wide_lens[1] = 2560; // Regime 2 inside a Wide=true multi-split tile!
+            wide_lens[2] = 512;  // Regime 1 inside the same tile!
+            wide_lens[3] = 131072;
+            run_cp_case(2U, fp8_h, true, 1, 28, false, false, {wide_lens});
+
+            std::vector<int> paired_lens_r2(17 * 32, 2560); // direct && tile.splits==1 in Paired!
+            paired_lens_r2[0] = 512;
+            paired_lens_r2[4] = 4096;
+            std::vector<int> paired_lens_r3(17 * 32, 8192);
+            paired_lens_r3[5] = 2560;
+            run_cp_case(2U, fp8_h, true, 17, 32, false, false, {paired_lens_r2, paired_lens_r3});
+        }
+    }
+}
+
 TEST_CASE("sparse_block_indexer: unsupported target fails fast") {
     if (common::target_capabilities().has_sparse_attention) { return; }
     const SparseBlockIndexerGeometry geom{128, 4, 4, 512, false};

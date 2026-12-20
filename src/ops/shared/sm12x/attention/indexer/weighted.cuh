@@ -30,7 +30,7 @@ constexpr int coarse_keys           = 512 + selection_slack;
 constexpr int partitions_per_parent = Layout::fan_in * 512 / coarse_keys;
 constexpr int parent_tail           = Layout::fan_in * 512 % coarse_keys;
 
-template <int Width, bool Fp8, bool Paired = false, bool Wide = false>
+template <int Width, bool Fp8, bool Paired = false, bool Wide = false, bool Cp = false>
 __global__ __launch_bounds__(Width * 32) void indexer_weighted_kernel(
     const __grid_constant__ IndexerLaunchArgs a, int groups, int workers, int capacity) {
     using Storage = WeightedStorage<Width, Fp8>;
@@ -61,17 +61,26 @@ __global__ __launch_bounds__(Width * 32) void indexer_weighted_kernel(
             const int seq     = group / per_seq;
             tile.first        = seq * a.tokens + (group % per_seq) * Width;
             tile.count        = min(Width, (seq + 1) * a.tokens - tile.first);
-            const int length  = lane < tile.count ? visibility(a, tile.first + lane) : 0;
-            tile.visible      = __reduce_max_sync(full, length);
+            const int glength = lane < tile.count ? global_visibility(a, tile.first + lane) : 0;
+            const int llength =
+                lane < tile.count ? local_visibility_from_global<Cp>(a, glength) : 0;
+            int max_global = __reduce_max_sync(full, glength);
+            tile.visible   = __reduce_max_sync(full, llength);
             if constexpr (Paired) {
                 const int base = (tile.first / (2 * Width)) * (2 * Width);
-                const int both =
-                    __reduce_max_sync(full, lane < 2 * Width ? visibility(a, base + lane) : 0);
-                pair = both <= capacity * 512;
+                const int bg   = lane < 2 * Width ? global_visibility(a, base + lane) : 0;
+                const int bl =
+                    lane < 2 * Width ? local_visibility_from_global<Cp>(a, bg) : 0;
+                const int both_global = __reduce_max_sync(full, bg);
+                const int both_local  = __reduce_max_sync(full, bl);
+                pair                  = both_local <= capacity * 512;
                 if (pair && (group & 1)) continue;
-                if (pair) tile.visible = both;
+                if (pair) {
+                    tile.visible = both_local;
+                    max_global   = both_global;
+                }
             }
-            if (tile.visible <= 512) continue;
+            if (max_global <= 512 || (Cp && tile.visible == 0)) continue;
             tile.row = a.table_rows[seq];
             // Small grids distribute a single packed leaf across several CTAs.
             // A larger grid prunes candidates within each resident warp.
@@ -98,6 +107,9 @@ __global__ __launch_bounds__(Width * 32) void indexer_weighted_kernel(
             auto row = tile;
             row.base = row_base;
             row.first += warp;
+            if constexpr (Cp) {
+                if (direct && tile.splits == 1) row.splits = -1;
+            }
             if (!direct)
                 row.splits = Wide ? workers / partitions_per_parent * Layout::fan_in
                                   : workers * partition_keys / 512;
@@ -109,8 +121,10 @@ __global__ __launch_bounds__(Width * 32) void indexer_weighted_kernel(
                 a.tiles[row.first] = row;
             }
         }
-        const int q     = tile.first + warp;
-        const int limit = warp < tile.count ? visibility(a, q) : 0;
+        const int q      = tile.first + warp;
+        const int glimit = warp < tile.count ? global_visibility(a, q) : 0;
+        const int limit =
+            (warp < tile.count && glimit > 512) ? local_visibility_from_global<Cp>(a, glimit) : 0;
         const int pages = idiv_up(tile.visible, cols);
         // The tree relies on consecutive partition ranges. Stripe smaller
         // groups so adjacent workers fetch adjoining pages.
@@ -162,11 +176,13 @@ __global__ __launch_bounds__(Width * 32) void indexer_weighted_kernel(
         constexpr int rows = Paired ? 2 : 1;
         unsigned query[rows][4][steps][2]{};
         float weight[rows][4][2]{};
-        const int other = pair ? visibility(a, q + Width) : 0;
+        const int other_g = pair ? global_visibility(a, q + Width) : 0;
+        const int other =
+            (pair && other_g > 512) ? local_visibility_from_global<Cp>(a, other_g) : 0;
 #pragma unroll
         for (int u = 0; u < rows; ++u) {
             const int qi = q + u * Width;
-            if ((u ? other : limit) > 512) {
+            if ((u ? other : limit) > 0) {
                 if constexpr (!Fp8) {
                     auto& staged_query = sm.rows[warp].staged;
                     const auto* src =
@@ -283,10 +299,11 @@ __global__ __launch_bounds__(Width * 32) void indexer_weighted_kernel(
                         }
                         const int row = group * 32 + (lane >> 2) + (lane & 3) * 8;
                         if constexpr (Fp8) score *= common::ue8m0_to_float(sm.scale[buf][row]);
-                        const int id  = g + row;
-                        const Key key = pack_score_key(score, id);
+                        const int id = g + row;
+                        const Key key =
+                            pack_score_key(score, local_to_global_block<Cp, true>(a.track, id));
                         if constexpr (Direct) {
-                            if (bound > 512) {
+                            if (bound > 0) {
                                 a.ws_cands[std::size_t(row_base + u * Width * capacity) * 512 +
                                            id] = id < bound ? key : 0;
                             }
@@ -320,20 +337,26 @@ __global__ __launch_bounds__(Width * 32) void indexer_weighted_kernel(
             run.template operator()<true>();
         else
             run.template operator()<false>();
-        if (!direct && limit > 512) {
+        if (!direct && limit > 0) {
             __syncwarp();
             const int offset =
                 Wide ? worker * coarse_keys + worker / partitions_per_parent * parent_tail
                      : worker * partition_keys;
             const auto index = a.is_ragged ? (std::size_t(tile.base + worker) * Width + warp) * 512
                                            : std::size_t(row_base) * 512 + offset;
-            for (int j = lane; j < partition_keys; j += 32) {
-                if (tile.splits == 1)
-                    a.out_block_ids[std::size_t(q) * 512 + j] = unpack_block_id(keys[j]);
-                else
+            if (tile.splits == 1) {
+                const int out_n = Cp ? min(count, 512) : 512;
+                for (int j = lane; j < 512; j += 32) {
+                    const Key kv = j < out_n ? keys[j] : Key(0);
+                    if (a.out_block_keys) a.out_block_keys[std::size_t(q) * 512 + j] = kv;
+                    if (a.out_block_ids && j < out_n)
+                        a.out_block_ids[std::size_t(q) * 512 + j] = unpack_block_id(kv);
+                }
+                if (!lane && a.out_block_counts) a.out_block_counts[q] = out_n;
+            } else {
+                for (int j = lane; j < partition_keys; j += 32)
                     a.ws_cands[index + j] = j < count ? keys[j] : 0;
             }
-            if (tile.splits == 1 && !lane) a.out_block_counts[q] = 512;
         }
         __syncthreads();
     }

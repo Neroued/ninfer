@@ -501,6 +501,7 @@ void run_sparse_block_indexer(const Tensor& index_query, const Tensor& head_weig
         .out_block_ids    = static_cast<std::int32_t*>(out.block_ids.data),
         .out_block_counts = static_cast<std::int32_t*>(out.block_counts.data),
         .selection_end    = static_cast<std::int32_t*>(out.selection_end.data),
+        .out_block_keys   = static_cast<std::uint64_t*>(out.block_keys.data),
         .prepared_query   = ws.prepared ? prepared : nullptr,
         .coefficients     = ws.prepared ? reinterpret_cast<float*>(
                                             prepared + std::size_t(Q) * v.geometry.index_heads * 128)
@@ -518,6 +519,8 @@ void run_sparse_block_indexer(const Tensor& index_query, const Tensor& head_weig
                        .key_scale_off   = v.key_scale_off,
                        .blocks_per_page = v.blocks_per_page,
                        .max_pages       = v.max_pages,
+                       .cp_rank         = v.cp_rank,
+                       .cp_size         = v.cp_size,
                        .host_direct     = v.host_direct,
                        .is_fp8          = (v.key_codec == common::IndexKeyCodec::Fp8G128),
         },
@@ -760,6 +763,28 @@ void sparse_block_indexer(const Tensor& index_query, const Tensor& head_weights,
         index_query, head_weights, index_track, layer_idx, batch, geometry, out);
     run_sparse_block_indexer(index_query, head_weights, index_track, nullptr, nullptr, nullptr,
                              &batch, v, workspace, out, exec);
+}
+
+void sparse_block_topk_merge(const Tensor& gathered_keys, std::uint32_t blocks_per_page,
+                             std::uint32_t cp_rank, std::uint32_t cp_size,
+                             SparseBlockSelection& out, const ExecutionView& exec) {
+    if (!exec.valid()) {
+        throw std::invalid_argument("sparse_block_topk_merge: invalid ExecutionView");
+    }
+    const auto v = common::validate_sparse_block_topk_merge(gathered_keys, blocks_per_page, cp_rank,
+                                                            cp_size, out);
+    if (v.queries <= 0) { return; }
+    const sm12x_attn::TopkMergeLaunchArgs args{
+        .gathered_keys    = static_cast<const std::uint64_t*>(gathered_keys.data),
+        .out_block_ids    = static_cast<std::int32_t*>(out.block_ids.data),
+        .out_block_counts = static_cast<std::int32_t*>(out.block_counts.data),
+        .top_k            = v.top_k,
+        .queries          = v.queries,
+        .blocks_per_page  = v.blocks_per_page,
+        .cp_rank          = v.cp_rank,
+        .cp_size          = v.cp_size,
+    };
+    sm12x_attn::launch_sparse_block_topk_merge(args, cuda_stream_of(exec));
 }
 
 // ============================================================================

@@ -16,6 +16,8 @@ struct IndexerTrackDeviceDesc {
     std::size_t key_scale_off      = 0;
     std::uint32_t blocks_per_page  = 16;
     std::uint32_t max_pages        = 0;
+    std::uint32_t cp_rank          = 0;
+    std::uint32_t cp_size          = 1;
     bool host_direct               = false;
     bool is_fp8                    = false;
 };
@@ -27,9 +29,10 @@ struct IndexerLaunchArgs {
     const std::int32_t* valid_cols = nullptr; // optional I32 [B] (batched)
     const std::int32_t* table_rows = nullptr; // I32 [num_seqs]
     const std::int32_t* cu_seqlens = nullptr; // optional I32 [num_seqs + 1] (ragged)
-    std::int32_t* out_block_ids    = nullptr; // I32 [top_k, Q_total]
-    std::int32_t* out_block_counts = nullptr; // I32 [Q_total]
+    std::int32_t* out_block_ids    = nullptr; // optional I32 [top_k, Q_total]
+    std::int32_t* out_block_counts = nullptr; // optional I32 [Q_total]
     std::int32_t* selection_end    = nullptr;
+    std::uint64_t* out_block_keys  = nullptr; // optional U64 [top_k, Q_total]; required when cp_size > 1
     std::uint8_t* prepared_query   = nullptr;
     float* coefficients            = nullptr;
     common::IndexerPlan* plan      = nullptr;
@@ -52,5 +55,18 @@ struct IndexerLaunchArgs {
 
 void launch_sparse_block_indexer(IndexerLaunchArgs args, const common::ChipHardwareProfile& hw,
                                  int device, cudaStream_t stream);
+
+struct TopkMergeLaunchArgs {
+    const std::uint64_t* gathered_keys = nullptr; // U64 [top_k, Q, cp_size] or [top_k, T, B, cp_size]
+    std::int32_t* out_block_ids        = nullptr; // I32 [top_k, Q]
+    std::int32_t* out_block_counts     = nullptr; // I32 [Q]
+    std::int32_t top_k                 = 0;
+    std::int32_t queries               = 0;
+    std::uint32_t blocks_per_page      = 16;
+    std::uint32_t cp_rank              = 0;
+    std::uint32_t cp_size              = 1;
+};
+
+void launch_sparse_block_topk_merge(TopkMergeLaunchArgs args, cudaStream_t stream);
 
 } // namespace ninfer::ops::sm12x_attn

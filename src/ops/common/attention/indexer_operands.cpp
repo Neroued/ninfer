@@ -3,6 +3,7 @@
 #include "common/numeric/math.h"
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -62,10 +63,55 @@ void resolve_index_track(const PagedKvTrackView& track, std::uint32_t layer_idx,
                 "unsupported index key quant format (supported: None/BF16, Fp8Group128Ue8m0)");
     }
 
+    require(track.cp_size >= 1U && track.cp_rank < track.cp_size,
+            "index_track invalid cp_rank/cp_size");
     out.page_tokens     = track.block_tokens;
     out.blocks_per_page = track.block_tokens / static_cast<std::uint32_t>(g.block_tokens);
     out.max_pages       = track.max_pages_per_seq;
+    out.cp_rank         = track.cp_rank;
+    out.cp_size         = track.cp_size;
     out.host_direct     = host_direct;
+}
+
+void validate_selection_outputs(const SparseBlockSelection& out, std::int32_t top_k,
+                                std::int32_t d0, std::int32_t d1, std::uint32_t cp_size,
+                                ValidatedIndexerOperands& v) {
+    const bool has_ids  = (out.block_ids.data != nullptr);
+    const bool has_cnt  = (out.block_counts.data != nullptr);
+    const bool has_keys = (out.block_keys.data != nullptr);
+    require(has_ids == has_cnt,
+            "out.block_ids and out.block_counts must both be set or both be empty");
+    if (cp_size == 1U) {
+        require(has_ids, "out.block_ids and out.block_counts are required when cp_size == 1");
+    } else {
+        require(has_keys, "out.block_keys is required when cp_size > 1");
+    }
+    if (has_ids) {
+        require(out.block_ids.dtype == DType::I32 && out.block_ids.is_contiguous() &&
+                    out.block_ids.ne[0] == top_k && out.block_ids.ne[1] == d0 &&
+                    out.block_ids.ne[2] == d1 && out.block_ids.ne[3] == 1,
+                "out.block_ids must be contiguous I32 [top_k, T, B] or [top_k, N]");
+        require(out.block_counts.dtype == DType::I32 && out.block_counts.is_contiguous() &&
+                    out.block_counts.ne[0] == d0 && out.block_counts.ne[1] == d1 &&
+                    out.block_counts.ne[2] == 1 && out.block_counts.ne[3] == 1,
+                "out.block_counts must be contiguous I32 [T, B] or [N]");
+    }
+    if (has_keys) {
+        require(is_device_memory(out.block_keys.memory_kind) &&
+                    out.block_keys.dtype == DType::U64 && out.block_keys.is_contiguous() &&
+                    out.block_keys.ne[0] == top_k && out.block_keys.ne[1] == d0 &&
+                    out.block_keys.ne[2] == d1 && out.block_keys.ne[3] == 1,
+                "out.block_keys must be contiguous Device U64 [top_k, T, B] or [top_k, N]");
+    }
+    if (out.selection_end.data != nullptr) {
+        require(out.selection_end.dtype == DType::I32 && out.selection_end.is_contiguous() &&
+                    out.selection_end.ne[0] == d0 && out.selection_end.ne[1] == d1 &&
+                    out.selection_end.ne[2] == 1 && out.selection_end.ne[3] == 1,
+                "out.selection_end must be contiguous I32 [T, B] or [N]");
+        v.has_selection_end = true;
+    }
+    v.has_block_ids  = has_ids;
+    v.has_block_keys = has_keys;
 }
 
 } // namespace
@@ -149,23 +195,8 @@ validate_sparse_block_indexer_batched(const Tensor& index_query, const Tensor& h
                 table_rows.is_contiguous() && table_rows.ne[0] == B && table_rows.ne[1] == 1 &&
                 table_rows.ne[2] == 1 && table_rows.ne[3] == 1,
             "table_rows must be contiguous I32 [B]");
-    require(out.block_ids.data != nullptr && out.block_ids.dtype == DType::I32 &&
-                out.block_ids.is_contiguous() && out.block_ids.ne[0] == geometry.top_k &&
-                out.block_ids.ne[1] == T && out.block_ids.ne[2] == B && out.block_ids.ne[3] == 1,
-            "out.block_ids must be contiguous I32 [top_k, T, B]");
-    require(out.block_counts.data != nullptr && out.block_counts.dtype == DType::I32 &&
-                out.block_counts.is_contiguous() && out.block_counts.ne[0] == T &&
-                out.block_counts.ne[1] == B && out.block_counts.ne[2] == 1 &&
-                out.block_counts.ne[3] == 1,
-            "out.block_counts must be contiguous I32 [T, B]");
-    if (out.selection_end.data != nullptr) {
-        require(out.selection_end.dtype == DType::I32 && out.selection_end.is_contiguous() &&
-                    out.selection_end.ne[0] == T && out.selection_end.ne[1] == B &&
-                    out.selection_end.ne[2] == 1 && out.selection_end.ne[3] == 1,
-                "out.selection_end must be contiguous I32 [T, B]");
-        v.has_selection_end = true;
-    }
     resolve_index_track(index_track, layer_idx, geometry, v);
+    validate_selection_outputs(out, geometry.top_k, T, B, v.cp_size, v);
     return v;
 }
 
@@ -210,26 +241,70 @@ validate_sparse_block_indexer_ragged(const Tensor& index_query, const Tensor& he
     require(batch.table_rows.data != nullptr && batch.table_rows.dtype == DType::I32 &&
                 batch.table_rows.is_contiguous() && batch.table_rows.ne[0] == batch.num_seqs,
             "batch.table_rows must be I32 [S]");
-    require(out.block_ids.data != nullptr && out.block_ids.dtype == DType::I32 &&
-                out.block_ids.is_contiguous() && out.block_ids.ne[0] == geometry.top_k &&
-                out.block_ids.ne[1] == batch.total_tokens && out.block_ids.ne[2] == 1 &&
-                out.block_ids.ne[3] == 1,
-            "ragged out.block_ids must be contiguous I32 [top_k, N]");
-    require(out.block_counts.data != nullptr && out.block_counts.dtype == DType::I32 &&
-                out.block_counts.is_contiguous() && out.block_counts.ne[0] == batch.total_tokens &&
-                out.block_counts.ne[1] == 1 && out.block_counts.ne[2] == 1 &&
-                out.block_counts.ne[3] == 1,
-            "ragged out.block_counts must be contiguous I32 [N]");
-    if (out.selection_end.data != nullptr) {
-        require(out.selection_end.dtype == DType::I32 && out.selection_end.is_contiguous() &&
-                    out.selection_end.ne[0] == batch.total_tokens &&
-                    out.selection_end.ne[1] == 1 && out.selection_end.ne[2] == 1 &&
-                    out.selection_end.ne[3] == 1,
-                "ragged out.selection_end must be contiguous I32 [N]");
-        v.has_selection_end = true;
-    }
     resolve_index_track(index_track, layer_idx, geometry, v);
+    validate_selection_outputs(out, geometry.top_k, batch.total_tokens, 1, v.cp_size, v);
     return v;
+}
+
+ValidatedTopkMergeOperands
+validate_sparse_block_topk_merge(const Tensor& gathered_keys, std::uint32_t blocks_per_page,
+                                 std::uint32_t cp_rank, std::uint32_t cp_size,
+                                 const SparseBlockSelection& out) {
+    auto require_merge = [](bool cond, const char* msg) {
+        if (!cond) {
+            throw std::invalid_argument(std::string("sparse_block_topk_merge: ") + msg);
+        }
+    };
+    require_merge(blocks_per_page > 0U, "blocks_per_page must be positive");
+    require_merge(cp_size >= 1U && cp_rank < cp_size, "invalid cp_rank/cp_size");
+    require_merge(gathered_keys.dtype == DType::U64, "gathered_keys must be U64");
+    require_merge(out.block_ids.dtype == DType::I32, "out.block_ids must be I32");
+    require_merge(out.block_counts.dtype == DType::I32, "out.block_counts must be I32");
+
+    const std::int32_t top_k = gathered_keys.ne[0];
+    require_merge(top_k > 0 && top_k <= 2048, "top_k must be in [1, 2048]");
+    require_merge(out.block_counts.ne[0] >= 0 && out.block_counts.ne[1] >= 0 &&
+                      out.block_counts.ne[2] == 1 && out.block_counts.ne[3] == 1,
+                  "out.block_counts must have shape [T, B] or [N]");
+    const std::int32_t d0 = out.block_counts.ne[0];
+    const std::int32_t d1 = out.block_counts.ne[1];
+    require_merge(out.block_ids.ne[0] == top_k && out.block_ids.ne[1] == d0 &&
+                      out.block_ids.ne[2] == d1 && out.block_ids.ne[3] == 1,
+                  "out.block_ids shape must match [top_k, T, B] or [top_k, N]");
+    const std::int64_t q64 = static_cast<std::int64_t>(d0) * static_cast<std::int64_t>(d1);
+    require_merge(q64 <= INT_MAX, "query count exceeds INT_MAX");
+    const auto q = static_cast<std::int32_t>(q64);
+
+    const bool match_3d =
+        (gathered_keys.ne[1] == q && gathered_keys.ne[2] == static_cast<std::int32_t>(cp_size) &&
+         gathered_keys.ne[3] == 1);
+    const bool match_4d =
+        (gathered_keys.ne[1] == d0 && gathered_keys.ne[2] == d1 &&
+         gathered_keys.ne[3] == static_cast<std::int32_t>(cp_size));
+    require_merge(match_3d || match_4d,
+                  "gathered_keys must have shape [top_k, Q, cp_size] or [top_k, T, B, cp_size]");
+
+    if (q > 0) {
+        require_merge(gathered_keys.data != nullptr &&
+                          is_device_memory(gathered_keys.memory_kind) &&
+                          gathered_keys.is_contiguous(),
+                      "gathered_keys must be contiguous Device U64");
+        require_merge(out.block_ids.data != nullptr &&
+                          is_device_memory(out.block_ids.memory_kind) &&
+                          out.block_ids.is_contiguous(),
+                      "out.block_ids must be contiguous Device I32");
+        require_merge(out.block_counts.data != nullptr &&
+                          is_device_memory(out.block_counts.memory_kind) &&
+                          out.block_counts.is_contiguous(),
+                      "out.block_counts must be contiguous Device I32");
+    }
+    return ValidatedTopkMergeOperands{
+        .top_k           = top_k,
+        .queries         = q,
+        .blocks_per_page = blocks_per_page,
+        .cp_rank         = cp_rank,
+        .cp_size         = cp_size,
+    };
 }
 
 } // namespace ninfer::ops::common

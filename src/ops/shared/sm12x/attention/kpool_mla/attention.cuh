@@ -41,7 +41,7 @@ struct MlaAttentionStorage {
 // gathered pool serves QK and PV, and is reused across all head groups in the CTA.
 // Independent head groups double-buffer P as well as KV; completion barriers let
 // one group begin its next QK while another finishes PV on the preceding tile.
-template <int Tokens, int HeadGroups, bool IndependentHeads, bool Gather, bool Direct>
+template <int Tokens, int HeadGroups, bool IndependentHeads, bool Gather, bool Direct, bool Cp>
 __global__ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void mla_attention_kernel(
     const __grid_constant__ Arguments a, const __grid_constant__ CUtensorMap map) {
     constexpr int Parts = 2, Stages = 2;
@@ -50,7 +50,7 @@ __global__ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void mla_
     const int group      = threadIdx.x / (32 * Parts);
     const int head_base  = blockIdx.x % (4 / HeadGroups) * (16 * HeadGroups);
     const int first_head = head_base + group * 16;
-    const auto work      = a.work<!Gather>(local);
+    const auto work      = a.work<!Gather, Cp>(local);
     // In a short second wave two half-head CTAs avoid idle SMs. For wide
     // prefill, stream small tiles only when the page footprint is large.
     // Both grids see the same frozen endpoint, even on ragged replays.
@@ -96,10 +96,14 @@ __global__ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void mla_
     // Overlap the query copy with indirection through the selection and page tables.
     if constexpr (!Gather)
         for (int i = start / 4 + tid; i < min(work.pools, (stop + 3) / 4); i += Threads) {
-            const int token =
-                (work.pools == work.end / 4 ? i : a.ids[std::int64_t(work.row) * a.top + i]) * 4;
-            s.chunks[i] =
-                int((std::uint64_t(__ldg(table + token / 64)) << 1) + unsigned(token % 64) * 8);
+            const int token   = ((!Cp && work.pools == work.end / 4)
+                                     ? i
+                                     : a.ids[std::int64_t(work.row) * a.top + i]) *
+                                4;
+            const unsigned gp = static_cast<unsigned>(token) >> 6;
+            const unsigned lp = Cp ? (gp / static_cast<unsigned>(a.cp_size)) : gp;
+            s.chunks[i]       = int((std::uint64_t(__ldg(table + lp)) << 1) +
+                                    unsigned(token & 63) * 8);
         }
     common::cp_wait<0>();
     __syncthreads();
@@ -139,7 +143,8 @@ __global__ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void mla_
         if constexpr (Gather) {
             for (int i = group * 32 + lane; i < Tokens * 64; i += HeadGroups * 32) {
                 const int t = i / 64, d = i % 64 * 8;
-                const auto src = k0 + t < stop ? a.address(table, a.token(work, k0 + t), 1024) : 0;
+                const auto src =
+                    k0 + t < stop ? a.address<Cp>(table, a.token(work, k0 + t), 1024) : 0;
                 common::cp_async_zfill<16, Cache::cg>(
                     s.latent + buffer * (Tokens / 4) * 2304 + offset(t, d), a.latent + src / 2 + d,
                     k0 + t < stop ? 16 : 0);
@@ -149,7 +154,7 @@ __global__ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void mla_
         }
         constexpr int PoolsPerWarp = (Tokens / 4 + HeadGroups - 1) / HeadGroups;
         const int producer         = group * 32 + lane;
-        const int tail = work.end % 4, tail_pool = work.pools - k0 / 4;
+        const int tail = work.tail, tail_pool = work.pools - k0 / 4;
         const bool has_tail =
             tail && tail_pool >= 0 && tail_pool < Tokens / 4 && k0 + tail_pool * 4 < stop;
         if (producer == 0)
@@ -167,11 +172,13 @@ __global__ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void mla_
             }
         }
         if (has_tail) {
-            const int token  = work.end / 4 * 4;
-            const auto* base = reinterpret_cast<const __nv_bfloat16*>(
-                                   reinterpret_cast<const char*>(a.latent) +
-                                   (std::uint64_t(__ldg(table + token / 64)) << 8)) +
-                               (token % 64) * 512;
+            const int token   = work.end - tail;
+            const unsigned gp = static_cast<unsigned>(token) >> 6;
+            const unsigned lp = Cp ? (gp / static_cast<unsigned>(a.cp_size)) : gp;
+            const auto* base  = reinterpret_cast<const __nv_bfloat16*>(
+                                    reinterpret_cast<const char*>(a.latent) +
+                                    (std::uint64_t(__ldg(table + lp)) << 8)) +
+                                (token & 63) * 512;
 #pragma unroll
             for (int i = producer; i < 4 * 64; i += HeadGroups * 32) {
                 const int t = i / 64, d = i % 64 * 8;
@@ -189,7 +196,7 @@ __global__ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void mla_
         const int buffer    = iteration % Stages;
         const auto* latent  = s.latent + buffer * (Tokens / 4) * 2304;
         const int tail_pool = work.pools - k0 / 4;
-        if (Gather || (work.end % 4 && tail_pool >= 0 && tail_pool < Tokens / 4)) {
+        if (Gather || (work.tail && tail_pool >= 0 && tail_pool < Tokens / 4)) {
             if (part == 1) common::cp_wait<0>();
             // The incomplete pool uses cp.async, outside the TMA byte count.
             if constexpr (IndependentHeads) __syncthreads();

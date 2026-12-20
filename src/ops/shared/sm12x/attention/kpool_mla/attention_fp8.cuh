@@ -25,7 +25,7 @@ struct MlaFp8Storage {
 
 // Two warps per 16 heads divide QK's G128 groups and PV's output features.
 // FP8 codes are read once; their BF16 values stay on chip for PV.
-template <int Tokens, int HeadGroups, bool Gather>
+template <int Tokens, int HeadGroups, bool Gather, bool Cp>
 __global__
 __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void mla_attention_fp8_kernel(
     const __grid_constant__ Arguments a, const __grid_constant__ CUtensorMap map) {
@@ -36,7 +36,7 @@ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void mla_attention_f
     const int group = tid / 64, row = lane / 4, col = lane % 4;
     const int head_base  = blockIdx.x % (4 / HeadGroups) * (16 * HeadGroups);
     const int first_head = head_base + group * 16;
-    const auto work      = a.work<!Gather>(local);
+    const auto work      = a.work<!Gather, Cp>(local);
     // For a wide unsplit window the narrower gather reduces the live cache
     // footprint at long contexts. Both grids select their rows on device.
     if constexpr (!Gather && Tokens >= 32) {
@@ -80,9 +80,12 @@ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void mla_attention_f
     // Overlap the query copy with indirection through the selection and page tables.
     if constexpr (!Gather)
         for (int i = start / 4 + tid; i < min(work.pools, (stop + 3) / 4); i += Threads) {
-            const int pool =
-                work.pools == work.end / 4 ? i : a.ids[std::int64_t(work.row) * a.top + i];
-            s.pools[i] = (std::uint64_t(__ldg(table + pool / 16)) << 12) | unsigned(pool % 16);
+            const int pool = (!Cp && work.pools == work.end / 4)
+                                 ? i
+                                 : a.ids[std::int64_t(work.row) * a.top + i];
+            const unsigned gp = static_cast<unsigned>(pool) >> 4;
+            const unsigned lp = Cp ? (gp / static_cast<unsigned>(a.cp_size)) : gp;
+            s.pools[i]        = (std::uint64_t(__ldg(table + lp)) << 12) | unsigned(pool & 15);
         }
     common::cp_wait<0>();
     __syncthreads();
@@ -112,9 +115,11 @@ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void mla_attention_f
             const auto ordinal = packed & 15;
             return make_ulonglong2(record + ordinal * 2048, record + ordinal * 16);
         }
-        const int token   = work.end / 4 * 4;
-        const auto record = std::uint64_t(__ldg(table + token / 64)) << 8;
-        return make_ulonglong2(record + (token % 64) * 512, record + (token % 64) * 4);
+        const int token   = work.end - work.tail;
+        const unsigned gp = static_cast<unsigned>(token) >> 6;
+        const unsigned lp = Cp ? (gp / static_cast<unsigned>(a.cp_size)) : gp;
+        const auto record = std::uint64_t(__ldg(table + lp)) << 8;
+        return make_ulonglong2(record + (token & 63) * 512, record + (token & 63) * 4);
     };
     const auto stage = [&](int k0, int buffer) {
         if constexpr (Gather) {
@@ -122,13 +127,14 @@ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void mla_attention_f
                 const int t = i / 32, d = i % 32 * 16;
                 const bool live   = k0 + t < stop;
                 const int p       = live ? a.token(work, k0 + t) : 0;
-                const auto offset = live ? a.address(table, p, 512) : 0;
+                const auto offset = live ? a.address<Cp>(table, p, 512) : 0;
                 common::cp_async_zfill<16, Cache::cg>(s.codes + buffer * (Chunk / 4) * 2560 +
                                                           code_offset(t, d),
                                                       a.latent_fp8 + offset + d, live ? 16 : 0);
                 if (!d)
                     common::cp_async_zfill<4>(s.scales + (buffer * Chunk + t) * 4,
-                                              a.latent_scales + (live ? a.address(table, p, 4) : 0),
+                                              a.latent_scales +
+                                                  (live ? a.address<Cp>(table, p, 4) : 0),
                                               live ? 4 : 0);
             }
             common::cp_commit();

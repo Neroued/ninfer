@@ -1,6 +1,7 @@
 #include "ninfer/ops/attention/dense.h"
 #include "ninfer/ops/attention/geometry.h"
 #include "ninfer/ops/attention/indexer.h"
+#include "common/attention/indexer_operands.h"
 #include "ninfer/ops/attention/kpool_mla.h"
 #include "common/attention/kpool_mla_operands.h"
 #include "common/testing/attention/kpool_mla_reference.h"
@@ -431,6 +432,281 @@ TEST_CASE("KPool MLA workspace range, paged operands and geometry") {
     CHECK_THROWS_AS(
         kpool::batch(t.page_table, Tensor(t.arena_base, DType::I32, {2}), t.page_table, nullptr),
         std::invalid_argument);
+}
+
+TEST_CASE("KPool MLA and sparse block indexer CP operand validation (L1-L4)") {
+    alignas(256) std::array<std::byte, 65536> storage{};
+    const MemorySpan dev_span{storage.data(), storage.size(), MemoryKind::Device, 0};
+    const MemorySpan cpu_span{storage.data(), storage.size(), MemoryKind::Cpu, -1};
+
+    auto make_track = [&](std::uint32_t dim, std::uint32_t cp_rank, std::uint32_t cp_size) {
+        PagedKvTrackView t{};
+        t.arena_base               = dev_span;
+        t.page_table               = Tensor(dev_span, DType::I32, {4, 2});
+        t.block_tokens             = 64;
+        t.max_pages_per_seq        = 4;
+        t.cp_rank                  = cp_rank;
+        t.cp_size                  = cp_size;
+        t.num_planes               = 1;
+        t.planes[0].leading_extent = dim;
+        t.planes[0].head_extent    = 1;
+        t.planes[0].dtype          = DType::BF16;
+        t.planes[0].quant          = context::KvQuantFormat::None;
+        return t;
+    };
+
+    // --- L1: kpool::track & kpool::validate_prepare CP topology checks ---
+    {
+        CHECK_THROWS_AS(kpool::track(make_track(512, 0, 0), 0, 512), std::invalid_argument);
+        CHECK_THROWS_AS(kpool::track(make_track(512, 2, 2), 0, 512), std::invalid_argument);
+        CHECK_THROWS_AS(kpool::track(make_track(512, 3, 2), 0, 512), std::invalid_argument);
+
+        const auto lat_r1 = kpool::track(make_track(512, 1, 4), 0, 512);
+        const auto idx_r1 = kpool::track(make_track(128, 1, 4), 0, 128);
+        const auto idx_r2 = kpool::track(make_track(128, 2, 4), 0, 128);
+        const auto idx_s2 = kpool::track(make_track(128, 1, 2), 0, 128);
+        CHECK(lat_r1.cp_rank == 1);
+        CHECK(lat_r1.cp_size == 4);
+
+        const auto pos   = Tensor(dev_span, DType::I32, {2, 1});
+        const auto rows  = Tensor(dev_span, DType::I32, {1});
+        const auto batch = kpool::batch(pos, Tensor{}, rows, nullptr);
+        const KpoolMlaPrepareInput in{Tensor(dev_span, DType::BF16, {512, 2, 1}),
+                                      Tensor(dev_span, DType::BF16, {128, 2, 1}),
+                                      Tensor(dev_span, DType::BF16, {128, 2, 1})};
+        const KpoolMlaPrepareParams params{Tensor(dev_span, DType::BF16, {512}),
+                                           Tensor{},
+                                           Tensor(dev_span, DType::BF16, {128}),
+                                           Tensor(dev_span, DType::BF16, {128}),
+                                           Tensor(dev_span, DType::BF16, {128, 4})};
+        const KpoolRawRecordWriteView rec{};
+        const KpoolMlaPrepareOutput out{};
+        CHECK_NOTHROW(kpool::validate_prepare(batch, in, params, rec, out, 4, lat_r1, idx_r1));
+        CHECK_THROWS_AS(kpool::validate_prepare(batch, in, params, rec, out, 4, lat_r1, idx_r2),
+                        std::invalid_argument);
+        CHECK_THROWS_AS(kpool::validate_prepare(batch, in, params, rec, out, 4, lat_r1, idx_s2),
+                        std::invalid_argument);
+    }
+
+    // --- L2: sparse_block_indexer CP validation (batched & ragged) ---
+    {
+        const SparseBlockIndexerGeometry geom{128, 32, 4, 8, true, false};
+        const Tensor q_b(dev_span, DType::BF16, {128, 32, 2, 2});
+        const Tensor w_b(dev_span, DType::FP32, {32, 2, 2});
+        const Tensor pos_b(dev_span, DType::I32, {2, 2});
+        const Tensor trow_b(dev_span, DType::I32, {2});
+        const Tensor ids_b(dev_span, DType::I32, {8, 2, 2});
+        const Tensor cnt_b(dev_span, DType::I32, {2, 2});
+        const Tensor end_b(dev_span, DType::I32, {2, 2});
+        const Tensor keys_b(dev_span, DType::U64, {8, 2, 2});
+        const Tensor keys_cpu(cpu_span, DType::U64, {8, 2, 2});
+
+        // Invalid CP topology rejected
+        CHECK_THROWS_AS(
+            (void)validate_sparse_block_indexer_batched(q_b, w_b, make_track(128, 0, 0), 0, pos_b,
+                                                        Tensor{}, trow_b, geom,
+                                                        SparseBlockSelection{ids_b, cnt_b, end_b, keys_b}),
+            std::invalid_argument);
+        CHECK_THROWS_AS(
+            (void)validate_sparse_block_indexer_batched(q_b, w_b, make_track(128, 2, 2), 0, pos_b,
+                                                        Tensor{}, trow_b, geom,
+                                                        SparseBlockSelection{ids_b, cnt_b, end_b, keys_b}),
+            std::invalid_argument);
+
+        // cp_size == 1: ids+counts required, block_keys optional
+        const auto tr1 = make_track(128, 0, 1);
+        const auto v1  = validate_sparse_block_indexer_batched(
+            q_b, w_b, tr1, 0, pos_b, Tensor{}, trow_b, geom, SparseBlockSelection{ids_b, cnt_b});
+        CHECK(v1.cp_size == 1U);
+        CHECK(v1.has_block_ids);
+        CHECK_FALSE(v1.has_block_keys);
+
+        const auto v1k = validate_sparse_block_indexer_batched(
+            q_b, w_b, tr1, 0, pos_b, Tensor{}, trow_b, geom,
+            SparseBlockSelection{ids_b, cnt_b, end_b, keys_b});
+        CHECK(v1k.has_block_ids);
+        CHECK(v1k.has_block_keys);
+        CHECK(v1k.has_selection_end);
+
+        CHECK_THROWS_AS((void)validate_sparse_block_indexer_batched(
+                            q_b, w_b, tr1, 0, pos_b, Tensor{}, trow_b, geom,
+                            SparseBlockSelection{Tensor{}, Tensor{}, end_b, keys_b}),
+                        std::invalid_argument);
+        CHECK_THROWS_AS((void)validate_sparse_block_indexer_batched(
+                            q_b, w_b, tr1, 0, pos_b, Tensor{}, trow_b, geom,
+                            SparseBlockSelection{ids_b, cnt_b, end_b, keys_cpu}),
+                        std::invalid_argument);
+
+        // cp_size > 1: block_keys required; ids+counts both null OR both valid; half-specified rejected
+        const auto tr4 = make_track(128, 2, 4);
+        const auto v4_keys_only = validate_sparse_block_indexer_batched(
+            q_b, w_b, tr4, 0, pos_b, Tensor{}, trow_b, geom,
+            SparseBlockSelection{Tensor{}, Tensor{}, end_b, keys_b});
+        CHECK(v4_keys_only.cp_rank == 2U);
+        CHECK(v4_keys_only.cp_size == 4U);
+        CHECK_FALSE(v4_keys_only.has_block_ids);
+        CHECK(v4_keys_only.has_block_keys);
+
+        const auto v4_both = validate_sparse_block_indexer_batched(
+            q_b, w_b, tr4, 0, pos_b, Tensor{}, trow_b, geom,
+            SparseBlockSelection{ids_b, cnt_b, end_b, keys_b});
+        CHECK(v4_both.has_block_ids);
+        CHECK(v4_both.has_block_keys);
+
+        // Missing block_keys rejected for cp_size > 1
+        CHECK_THROWS_AS((void)validate_sparse_block_indexer_batched(
+                            q_b, w_b, tr4, 0, pos_b, Tensor{}, trow_b, geom,
+                            SparseBlockSelection{ids_b, cnt_b, end_b, Tensor{}}),
+                        std::invalid_argument);
+        // Half-specified ids/counts rejected
+        CHECK_THROWS_AS((void)validate_sparse_block_indexer_batched(
+                            q_b, w_b, tr4, 0, pos_b, Tensor{}, trow_b, geom,
+                            SparseBlockSelection{ids_b, Tensor{}, end_b, keys_b}),
+                        std::invalid_argument);
+        CHECK_THROWS_AS((void)validate_sparse_block_indexer_batched(
+                            q_b, w_b, tr4, 0, pos_b, Tensor{}, trow_b, geom,
+                            SparseBlockSelection{Tensor{}, cnt_b, end_b, keys_b}),
+                        std::invalid_argument);
+        // Wrong block_keys dtype / shape rejected
+        CHECK_THROWS_AS((void)validate_sparse_block_indexer_batched(
+                            q_b, w_b, tr4, 0, pos_b, Tensor{}, trow_b, geom,
+                            SparseBlockSelection{Tensor{}, Tensor{}, end_b,
+                                                 Tensor(dev_span, DType::I64, {8, 2, 2})}),
+                        std::invalid_argument);
+
+        // Ragged CP validation
+        RaggedBatchView rb{};
+        rb.positions    = Tensor(dev_span, DType::I32, {3});
+        rb.cu_seqlens   = Tensor(dev_span, DType::I32, {3});
+        rb.table_rows   = Tensor(dev_span, DType::I32, {2});
+        rb.num_seqs     = 2;
+        rb.total_tokens = 3;
+        rb.max_seqlen   = 2;
+        const Tensor q_r(dev_span, DType::BF16, {128, 32, 3});
+        const Tensor w_r(dev_span, DType::FP32, {32, 3});
+        const Tensor keys_r(dev_span, DType::U64, {8, 3});
+        const Tensor ids_r(dev_span, DType::I32, {8, 3});
+        const Tensor cnt_r(dev_span, DType::I32, {3});
+        const auto vr = validate_sparse_block_indexer_ragged(
+            q_r, w_r, tr4, 0, rb, geom, SparseBlockSelection{Tensor{}, Tensor{}, Tensor{}, keys_r});
+        CHECK(vr.is_ragged);
+        CHECK(vr.cp_rank == 2U);
+        CHECK(vr.cp_size == 4U);
+        CHECK_FALSE(vr.has_block_ids);
+        CHECK(vr.has_block_keys);
+        CHECK_THROWS_AS((void)validate_sparse_block_indexer_ragged(
+                            q_r, w_r, tr4, 0, rb, geom,
+                            SparseBlockSelection{ids_r, Tensor{}, Tensor{}, keys_r}),
+                        std::invalid_argument);
+        CHECK_NOTHROW((void)validate_sparse_block_indexer_ragged(
+            q_r, w_r, tr4, 0, rb, geom, SparseBlockSelection{ids_r, cnt_r, Tensor{}, keys_r}));
+    }
+
+    // --- L3: validate_sparse_block_topk_merge (3D, 4D, Q==0, errors) ---
+    {
+        const Tensor ids_b(dev_span, DType::I32, {16, 3, 2});
+        const Tensor cnt_b(dev_span, DType::I32, {3, 2});
+        const Tensor gk_4d(dev_span, DType::U64, {16, 3, 2, 4});
+        const Tensor gk_3d(dev_span, DType::U64, {16, 6, 4});
+        const SparseBlockSelection out_b{ids_b, cnt_b};
+
+        const auto vm4 = validate_sparse_block_topk_merge(gk_4d, 16, 3, 4, out_b);
+        CHECK(vm4.top_k == 16);
+        CHECK(vm4.queries == 6);
+        CHECK(vm4.blocks_per_page == 16U);
+        CHECK(vm4.cp_rank == 3U);
+        CHECK(vm4.cp_size == 4U);
+
+        const auto vm3 = validate_sparse_block_topk_merge(gk_3d, 16, 0, 4, out_b);
+        CHECK(vm3.queries == 6);
+
+        // Ragged 3D
+        const Tensor ids_r(dev_span, DType::I32, {16, 5});
+        const Tensor cnt_r(dev_span, DType::I32, {5});
+        const Tensor gk_r(dev_span, DType::U64, {16, 5, 2});
+        const auto vmr =
+            validate_sparse_block_topk_merge(gk_r, 16, 1, 2, SparseBlockSelection{ids_r, cnt_r});
+        CHECK(vmr.queries == 5);
+
+        // Q == 0 no-op accepted
+        Tensor gk_zero{};
+        gk_zero.dtype = DType::U64;
+        gk_zero.ne[0] = 16;
+        gk_zero.ne[1] = 0;
+        gk_zero.ne[2] = 2;
+        gk_zero.ne[3] = 1;
+        Tensor ids_zero{}, cnt_zero{};
+        ids_zero.dtype = DType::I32;
+        ids_zero.ne[0] = 16;
+        ids_zero.ne[1] = 0;
+        ids_zero.ne[2] = 1;
+        ids_zero.ne[3] = 1;
+        cnt_zero.dtype = DType::I32;
+        cnt_zero.ne[0] = 0;
+        cnt_zero.ne[1] = 1;
+        cnt_zero.ne[2] = 1;
+        cnt_zero.ne[3] = 1;
+        const auto vm0 =
+            validate_sparse_block_topk_merge(gk_zero, 16, 0, 2, SparseBlockSelection{ids_zero, cnt_zero});
+        CHECK(vm0.queries == 0);
+
+        // Error checks
+        CHECK_THROWS_AS((void)validate_sparse_block_topk_merge(gk_4d, 0, 0, 4, out_b),
+                        std::invalid_argument);
+        CHECK_THROWS_AS((void)validate_sparse_block_topk_merge(gk_4d, 16, 0, 0, out_b),
+                        std::invalid_argument);
+        CHECK_THROWS_AS((void)validate_sparse_block_topk_merge(gk_4d, 16, 4, 4, out_b),
+                        std::invalid_argument);
+        CHECK_THROWS_AS((void)validate_sparse_block_topk_merge(
+                            Tensor(dev_span, DType::U64, {16, 3, 2, 2}), 16, 0, 4, out_b),
+                        std::invalid_argument);
+        CHECK_THROWS_AS((void)validate_sparse_block_topk_merge(
+                            Tensor(cpu_span, DType::U64, {16, 3, 2, 4}), 16, 0, 4, out_b),
+                        std::invalid_argument);
+        CHECK_THROWS_AS((void)validate_sparse_block_topk_merge(
+                            Tensor(dev_span, DType::I64, {16, 3, 2, 4}), 16, 0, 4, out_b),
+                        std::invalid_argument);
+        CHECK_THROWS_AS((void)validate_sparse_block_topk_merge(
+                            gk_4d, 16, 0, 4,
+                            SparseBlockSelection{Tensor(dev_span, DType::I32, {8, 3, 2}), cnt_b}),
+                        std::invalid_argument);
+    }
+
+    // --- L4: kpool::validate_sparse requires lse_out when cp_size > 1 ---
+    {
+        const Tensor pos(dev_span, DType::I32, {1, 1});
+        const Tensor rows(dev_span, DType::I32, {1});
+        const auto batch = kpool::batch(pos, Tensor{}, rows, nullptr);
+        const Tensor q(dev_span, DType::BF16, {256, 64, 1, 1});
+        const Tensor out(dev_span, DType::BF16, {256, 64, 1, 1});
+        Tensor lse(dev_span, DType::FP32, {64, 1, 1});
+        Tensor empty_lse{};
+        Weight w{};
+        w.memory_kind = MemoryKind::Device;
+        w.device_id   = 0;
+        w.qdata       = storage.data();
+        w.qtype       = QType::BF16;
+        w.layout      = QuantLayout::Contiguous;
+        w.n           = 64 * 256;
+        w.k           = 512;
+        const KpoolMlaFactors factors{w, w};
+        const KpoolMlaGeometry g{};
+        const SparseBlockSelection sel{Tensor(dev_span, DType::I32, {g.selected_blocks, 1, 1}),
+                                       Tensor(dev_span, DType::I32, {1, 1})};
+        const auto lat_cp1 = kpool::track(make_track(512, 0, 1), 0, 512);
+        const auto lat_cp2 = kpool::track(make_track(512, 1, 2), 0, 512);
+
+        CHECK_NOTHROW(kpool::validate_sparse(batch, q, factors, sel, Tensor{}, g, out,
+                                             KpoolSparseMlaOptions{0.0F, nullptr}, lat_cp1));
+        CHECK_THROWS_AS(kpool::validate_sparse(batch, q, factors, sel, Tensor{}, g, out,
+                                               KpoolSparseMlaOptions{0.0F, nullptr}, lat_cp2),
+                        std::invalid_argument);
+        CHECK_THROWS_AS(kpool::validate_sparse(batch, q, factors, sel, Tensor{}, g, out,
+                                               KpoolSparseMlaOptions{0.0F, &empty_lse}, lat_cp2),
+                        std::invalid_argument);
+        CHECK_NOTHROW(kpool::validate_sparse(batch, q, factors, sel, Tensor{}, g, out,
+                                             KpoolSparseMlaOptions{0.0F, &lse}, lat_cp2));
+    }
 }
 
 TEST_CASE("KPool references normalize, pool and restore accepted BF16 words") {

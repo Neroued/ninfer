@@ -124,4 +124,63 @@ void attention_lse_merge(const Tensor& partial_outs, const Tensor& partial_lses,
                          const ExecutionView& exec, const Tensor* output_gate = nullptr,
                          Tensor* lse_out = nullptr);
 
+enum class AttentionCpSplitAxis : std::uint8_t {
+    Heads  = 0, // DCP: split Hq_in = local_heads * peers along head dim (peer r gets heads [r*Hq, (r+1)*Hq))
+    Tokens = 1, // PCP: split T_in  = local_tokens * peers along token dim (peer r gets tokens [r*T, (r+1)*T))
+};
+
+struct AttentionCpPackedLayout {
+    std::size_t o_bytes_per_peer   = 0; // head_dim * local_heads * local_tokens * sizeof(BF16)
+    std::size_t lse_offset_bytes   = 0; // align_up<16>(o_bytes_per_peer)
+    std::size_t lse_bytes_per_peer = 0; // local_heads * local_tokens * sizeof(FP32)
+    std::size_t peer_stride_bytes  = 0; // align_up<16>(lse_offset_bytes + lse_bytes_per_peer)
+    std::size_t total_bytes        = 0; // peer_stride_bytes * peers
+};
+
+[[nodiscard]] constexpr AttentionCpPackedLayout
+plan_attention_cp_packed_layout(std::int32_t head_dim, std::int32_t local_heads,
+                                std::int32_t local_tokens, std::int32_t peers) noexcept {
+    if (head_dim <= 0 || local_heads <= 0 || local_tokens < 0 || peers <= 0) {
+        return {};
+    }
+    constexpr auto align16 = [](std::size_t n) constexpr noexcept -> std::size_t {
+        return (n + 15U) & ~std::size_t{15U};
+    };
+    const std::size_t o_bytes = static_cast<std::size_t>(head_dim) *
+                                static_cast<std::size_t>(local_heads) *
+                                static_cast<std::size_t>(local_tokens) * 2U;
+    const std::size_t lse_off = align16(o_bytes);
+    const std::size_t lse_bytes =
+        static_cast<std::size_t>(local_heads) * static_cast<std::size_t>(local_tokens) * 4U;
+    const std::size_t stride = align16(lse_off + lse_bytes);
+    return AttentionCpPackedLayout{
+        .o_bytes_per_peer   = o_bytes,
+        .lse_offset_bytes   = lse_off,
+        .lse_bytes_per_peer = lse_bytes,
+        .peer_stride_bytes  = stride,
+        .total_bytes        = stride * static_cast<std::size_t>(peers),
+    };
+}
+
+// Zero-workspace pack of partial_out (BF16) and partial_lse (FP32) into contiguous Device U8
+// packed_send [total_bytes] arranged as `peers` contiguous 16B-aligned peer slots for a SINGLE
+// AllToAll (or peers == 1 for a SINGLE AllGather across R peers into R * peer_stride_bytes).
+// - Heads:  partial_out [D, local_heads*peers, T] (or [D, local_heads*peers, W, B] with W*B==T),
+//           partial_lse [local_heads*peers, T]    (or [local_heads*peers, W, B]).
+// - Tokens: partial_out [D, local_heads, local_tokens*peers],
+//           partial_lse [local_heads, local_tokens*peers].
+// All 16B alignment padding bytes are explicitly zero-filled.
+void attention_cp_pack_o_lse(const Tensor& partial_out, const Tensor& partial_lse,
+                             AttentionCpSplitAxis split_axis, std::int32_t peers,
+                             Tensor& packed_send, const ExecutionView& exec);
+
+// Zero-workspace, zero-copy direct LSE merge reading packed_recv (Device U8 [total_bytes])
+// produced by AllToAll or AllGather of packed slots.
+// - out:         contiguous Device BF16 [D, local_heads, local_tokens] or [D, local_heads, W, B]
+// - output_gate: optional Device BF16 [D, local_heads, local_tokens] (or [D, local_heads, W, B])
+// - lse_out:     optional Device FP32 [local_heads, local_tokens] (or [local_heads, W, B])
+void attention_lse_merge_packed(const Tensor& packed_recv, std::int32_t peers, Tensor& out,
+                                const ExecutionView& exec, const Tensor* output_gate = nullptr,
+                                Tensor* lse_out = nullptr);
+
 } // namespace ninfer::ops

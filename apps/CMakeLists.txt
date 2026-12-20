@@ -20,6 +20,10 @@ if(TARGET ninfer_qwen4)
   target_link_libraries(ninfer_runtime PRIVATE ninfer_qwen4)
   target_compile_definitions(ninfer_runtime PRIVATE NINFER_HAS_MODEL_QWEN4=1)
 endif()
+if(TARGET ninfer_glm5next)
+  target_link_libraries(ninfer_runtime PRIVATE ninfer_glm5next)
+  target_compile_definitions(ninfer_runtime PRIVATE NINFER_HAS_MODEL_GLM5NEXT=1)
+endif()
 ninfer_apply_warnings(ninfer_runtime)
 
 add_library(ninfer_bench_stats STATIC common/bench_stats.cpp)
@@ -63,6 +67,7 @@ ninfer_assert_no_link_dependency(ninfer-router
   ninfer_qwen_vision
   ninfer_qwen3_5
   ninfer_qwen4
+  ninfer_glm5next
   ninfer_gpu_runtime
   ninfer_gpu_internal
 )

@@ -9,9 +9,16 @@ add_library(ninfer_glm5next STATIC
   execution/text.cpp
   execution/mtp.cpp
   program/step_meta.cpp
+  program/resources.cpp
+  program/prefill.cpp
+  program/decode.cpp
+  program/speculative.cpp
+  program/model_instance.cpp
   vision/preprocessor_config.cpp
   vision/preprocessor.cpp
   vision/media_cache.cpp
+  vision/encoder.cpp
+  vision/runner.cpp
 )
 target_include_directories(ninfer_glm5next
   PUBLIC "${PROJECT_SOURCE_DIR}/src/models"

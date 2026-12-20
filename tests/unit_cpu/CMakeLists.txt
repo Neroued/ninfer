@@ -124,3 +124,15 @@ ninfer_add_unit_test(test_decode_graph_suite
 ninfer_add_unit_test(test_linear_cost_model
   SOURCES test_linear_cost_model.cpp
   LIBS ninfer_linear_cost_capi ninfer_weight_meta)
+
+ninfer_add_unit_test(test_glm5next_foundation
+  SOURCES test_glm5next_foundation.cpp
+          "${PROJECT_SOURCE_DIR}/src/models/glm5next/config.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/glm5next/sharding.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/glm5next/context_schema.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/glm5next/vision/preprocessor_config.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/common/dflash/config.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/common/memory_setup.cpp"
+  LIBS ninfer_base ninfer_io ninfer_context ninfer_weight_meta ninfer_model_contract ninfer_artifact ninfer_ops_common
+  PRIVATE_INCLUDES "${PROJECT_SOURCE_DIR}/src/models"
+)

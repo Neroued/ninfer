@@ -1032,10 +1032,22 @@ value member_expression::execute_impl(context& ctx) {
         if (is_val<value_int>(property)) {
             int64_t index = property->as_int();
             if (is_val<value_range>(object)) {
-                const auto* range       = cast_val<value_range>(object);
+                const auto* range = cast_val<value_range>(object);
+#if defined(_MSC_VER)
+                // Unsigned comparison is equivalent to the original __int128
+                // position = index < 0 ? count + index : index.
+                if (index < 0) {
+                    const std::uint64_t back = 0ULL - static_cast<std::uint64_t>(index);
+                    if (range->count >= back)
+                        val = range->item(range->count - back);
+                } else if (static_cast<std::uint64_t>(index) < range->count) {
+                    val = range->item(static_cast<std::uint64_t>(index));
+                }
+#else
                 const __int128 position = index < 0 ? __int128(range->count) + index : index;
                 if (position >= 0 && position < range->count)
                     val = range->item(static_cast<uint64_t>(position));
+#endif
             } else if (is_val<value_array>(object)) {
                 auto& arr = object->as_array();
                 if (index < 0) { index += static_cast<int64_t>(arr.size()); }

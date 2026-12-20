@@ -159,11 +159,24 @@ struct TmaRouting {
 
 template <class Schedule, int Blocks, int Splits>
 __global__ __launch_bounds__(Schedule::kThreads) void __cluster_dims__(Blocks, 1, Splits)
-    fused_tma(const __grid_constant__ Bf16TmaDescriptors maps, RouteOutput out, int offset,
+    fused_tma(
+#if defined(_MSC_VER)
+    // MSVC rejects the over-aligned (alignas(128)) descriptors as a by-value kernel
+    // parameter (C2719), so they travel as a device pointer on Windows.
+    const Bf16TmaDescriptors* maps,
+#else
+    const __grid_constant__ Bf16TmaDescriptors maps,
+#endif
+    RouteOutput out, int offset,
               int count) {
     using Epilogue = TmaRouting<Blocks, Splits>;
-    bf16_a16_tma_mma_body<Schedule, false, RouteOutput, Epilogue, Splits>(maps, out, Epilogue{}, E,
-                                                                          H, offset, count);
+    bf16_a16_tma_mma_body<Schedule, false, RouteOutput, Epilogue, Splits>(
+#if defined(_MSC_VER)
+        *maps,
+#else
+        maps,
+#endif
+        out, Epilogue{}, E, H, offset, count);
 }
 
 struct LogitsOutput {
@@ -242,11 +255,27 @@ void launch_fused_tma(const Bf16A16Operands& p, float*, RouteOutput out, cudaStr
         bf16_tma_scratch_bytes<Schedule, TmaRouting<Blocks, Splits>> + Schedule::kBarrierBytes;
     const auto maps = make_bf16_tma_descriptors<Schedule>(p);
     common::prepare_shared<bytes, kernel, true>();
+#if defined(_MSC_VER)
+    // MSVC cannot pass the over-aligned descriptors by value (C2719) and cannot
+    // launch through the constexpr pointer captured by this lambda (C2326).
+    Bf16TmaDescriptors* device_maps = nullptr;
+    CUDA_CHECK(cudaMallocAsync(&device_maps, sizeof(Bf16TmaDescriptors), stream));
+    CUDA_CHECK(cudaMemcpyAsync(device_maps, &maps, sizeof(Bf16TmaDescriptors),
+                               cudaMemcpyHostToDevice, stream));
+#endif
     common::for_each_token_slice(p.tokens, TileTokens, [&](int offset, int count) {
         const dim3 grid(common::div_up(count, TileTokens) * Blocks, 1, Splits);
+#if defined(_MSC_VER)
+        fused_tma<Schedule, Blocks, Splits>
+            <<<grid, Schedule::kThreads, bytes, stream>>>(device_maps, out, offset, count);
+#else
         kernel<<<grid, Schedule::kThreads, bytes, stream>>>(maps, out, offset, count);
+#endif
         CUDA_CHECK(cudaGetLastError());
     });
+#if defined(_MSC_VER)
+    CUDA_CHECK(cudaFreeAsync(device_maps, stream));
+#endif
 }
 
 template <class Schedule, int Warps, int Splits = 1>

@@ -18,20 +18,24 @@ constexpr int kVideoMaxFrames   = 768;
 constexpr std::array kQwen4VisibleTokens{fi::kThinkClose, fi::kToolOpen, fi::kToolClose};
 
 fi::ChatProtocol chat_protocol(const Json& config) {
-    if (config.contains("tokenizer_class") && config.at("tokenizer_class") == "Qwen4Tokenizer")
+    // Build the Json comparators explicitly: MSVC finds a reversed-argument
+    // string_view == overload that makes the implicit conversion ambiguous (C2666).
+    if (config.contains("tokenizer_class") &&
+        config.at("tokenizer_class") == Json("Qwen4Tokenizer"))
         return fi::ChatProtocol::Qwen4;
 
     const Json::json_pointer close("/response_template/fields/reasoning_content/close");
     const auto added = config.find("added_tokens_decoder");
-    if (!config.contains(close) || config.at(close) != fi::kThinkClose || added == config.end() ||
-        !added->is_object())
+    if (!config.contains(close) || config.at(close) != Json(std::string(fi::kThinkClose)) ||
+        added == config.end() || !added->is_object())
         return fi::ChatProtocol::Legacy;
 
     const bool qwen4_markers =
         std::all_of(kQwen4VisibleTokens.begin(), kQwen4VisibleTokens.end(), [&](auto marker) {
             return std::any_of(added->begin(), added->end(), [&](const Json& token) {
-                return token.contains("content") && token.at("content") == marker &&
-                       token.contains("special") && token.at("special") == true;
+                return token.contains("content") &&
+                       token.at("content") == Json(std::string(marker)) &&
+                       token.contains("special") && token.at("special") == Json(true);
             });
         });
     return qwen4_markers ? fi::ChatProtocol::Qwen4 : fi::ChatProtocol::Legacy;

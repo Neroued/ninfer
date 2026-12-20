@@ -122,8 +122,20 @@ mxfp8_tma_scale_stage(const Mxfp8ScaledTmaDescriptors& maps, const Rows& rows, i
 
 template <class S, bool Full, bool TmaScales, class Output, class Epilogue, class Rows>
 __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void mxfp8_a8_tma_kernel(
-    const __grid_constant__ Mxfp8TmaDescriptors<TmaScales> maps, Mxfp8A8Operands p, Output output,
+#if defined(_MSC_VER)
+    // MSVC rejects the over-aligned (alignas(128)) descriptors as a by-value kernel
+    // parameter (C2719), so they travel as a device pointer on Windows.
+    const Mxfp8TmaDescriptors<TmaScales>* maps,
+#else
+    const __grid_constant__ Mxfp8TmaDescriptors<TmaScales> maps,
+#endif
+    Mxfp8A8Operands p, Output output,
     Epilogue epilogue, Rows rows) {
+#if defined(_MSC_VER)
+    const Mxfp8TmaDescriptors<TmaScales>& descriptors = *maps;
+#else
+    const Mxfp8TmaDescriptors<TmaScales>& descriptors = maps;
+#endif
     constexpr int BR = S::kBlockRows, BT = S::kBlockTokens, BK = S::kBlockK, ST = S::kStages;
     constexpr int Groups = BK / 32, Words = BK / 128;
     constexpr int SFSteps = 512 / BK, FS = S::kFragmentStages;
@@ -177,8 +189,9 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void mxfp8_a8_tma_
         if constexpr (TmaScales) {
             if (lane == 0)
                 for (int group = 0; group < SC && group * SFSteps < k_tiles; ++group)
-                    mxfp8_tma_scale_stage<S>(maps, rows, row_begin, token_begin, p.rows, group,
-                                             weight_scales, input_scales, sf_full, sf_empty);
+                    mxfp8_tma_scale_stage<S>(descriptors, rows, row_begin, token_begin, p.rows,
+                                              group, weight_scales, input_scales, sf_full,
+                                              sf_empty);
         }
 #pragma unroll 1
         for (int kt = 0; kt < k_tiles; ++kt) {
@@ -187,21 +200,21 @@ __global__ __launch_bounds__(S::kThreads, S::kMinBlocksPerSm) void mxfp8_a8_tma_
             if (lane == 0) {
                 if constexpr (TmaScales) {
                     if (kt % SFSteps == 0 && kt / SFSteps >= SC)
-                        mxfp8_tma_scale_stage<S>(maps, rows, row_begin, token_begin, p.rows,
-                                                 kt / SFSteps, weight_scales, input_scales, sf_full,
-                                                 sf_empty);
+                        mxfp8_tma_scale_stage<S>(descriptors, rows, row_begin, token_begin,
+                                                 p.rows, kt / SFSteps, weight_scales, input_scales,
+                                                 sf_full, sf_empty);
                 }
                 common::cta_mbarrier_arrive_expect_tx(full + slot, (BR + BT) * BK);
 #pragma unroll
                 for (int sector = 0; sector < Words; ++sector) {
                     common::tma_load_2d(inputs + slot * BT * BK + sector * BT * 128,
-                                        &maps.activation, kt * BK + sector * 128, token_begin,
-                                        full + slot);
+                                        &descriptors.activation, kt * BK + sector * 128,
+                                        token_begin, full + slot);
 #pragma unroll
                     for (int row = 0; row < BR; row += Panels) {
                         common::tma_load_2d(weights + slot * BR * BK + sector * BR * 128 +
                                                 row * 128,
-                                            &maps.weight, kt * BK + sector * 128,
+                                            &descriptors.weight, kt * BK + sector * 128,
                                             rows.weight_row(row_begin, row, p.rows), full + slot);
                     }
                 }
@@ -366,8 +379,22 @@ void launch_mxfp8_a8_tma(const Mxfp8A8Operands& p, Output output, Epilogue epilo
         constexpr int bytes   = mxfp8_tma_scratch_bytes<S, Epilogue, TmaScales> +
                               Mxfp8TmaStorage<S, TmaScales>::kBarrierBytes;
         const auto shared = common::prepare_shared<bytes, kernel, true>();
+#if defined(_MSC_VER)
+        // MSVC rejects the over-aligned descriptors as a by-value kernel parameter (C2719)
+        // and cannot launch through the constexpr pointer captured by this lambda (C2326).
+        using DescriptorSet = Mxfp8TmaDescriptors<TmaScales>;
+        DescriptorSet* device_maps = nullptr;
+        CUDA_CHECK(cudaMallocAsync(&device_maps, sizeof(DescriptorSet), stream));
+        CUDA_CHECK(cudaMemcpyAsync(device_maps, &maps, sizeof(DescriptorSet),
+                                   cudaMemcpyHostToDevice, stream));
+        mxfp8_a8_tma_kernel<S, Full, TmaScales, Output, Epilogue, Rows>
+            <<<static_cast<unsigned>(blocks), S::kThreads, shared, stream>>>(device_maps, p, output,
+                                                                            epilogue, rows);
+        CUDA_CHECK(cudaFreeAsync(device_maps, stream));
+#else
         kernel<<<static_cast<unsigned>(blocks), S::kThreads, shared, stream>>>(maps, p, output,
                                                                                epilogue, rows);
+#endif
         CUDA_CHECK(cudaGetLastError());
     };
     const auto selected = [&]<bool TmaScales>() {

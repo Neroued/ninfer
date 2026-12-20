@@ -7,8 +7,16 @@
 
 #include <algorithm>
 #include <cstring>
+#ifdef _WIN32
+// The Host placement tables allocate 2 MiB-aligned shards. MSVC has no
+// posix_memalign/madvise; _aligned_malloc covers the alignment and the huge-page
+// hint has no Windows equivalent (large pages need privileges and are opt-in).
+#include <intrin.h> // _mm_prefetch
+#include <malloc.h>
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
+#endif
 #include <vector>
 
 namespace ninfer::models::qwen4::ple::host {
@@ -21,9 +29,16 @@ std::size_t packed_bytes(const LookupParameters& params) {
 }
 
 void prefetch_row(const std::byte* encoded, std::size_t row_bytes) noexcept {
+#ifdef _MSC_VER
+    // MSVC has no __builtin_prefetch; _mm_prefetch carries the same hint.
+    for (std::size_t offset = 0; offset < row_bytes; offset += 64)
+        _mm_prefetch(reinterpret_cast<const char*>(encoded + offset), _MM_HINT_T0);
+    _mm_prefetch(reinterpret_cast<const char*>(encoded + row_bytes - 1), _MM_HINT_T0);
+#else
     for (std::size_t offset = 0; offset < row_bytes; offset += 64)
         __builtin_prefetch(encoded + offset, 0, 3);
     __builtin_prefetch(encoded + row_bytes - 1, 0, 3);
+#endif
 }
 
 // Streams large Host PLE tables via O_DIRECT when supported by the filesystem so loading a
@@ -54,9 +69,11 @@ public:
                 if (!needed[i]) continue;
                 files_[i].emplace(reader.open_file(i, io::ReadMode::Direct));
                 const auto view = files_[i]->view();
+#ifndef _WIN32
                 // Drop any pre-existing stale page cache for this table file so RAM stays free for
-                // the resident Host allocation.
+                // the resident Host allocation. Advisory only; no Windows equivalent.
                 (void)::posix_fadvise(view.descriptor, 0, 0, POSIX_FADV_DONTNEED);
+#endif
                 max_mem_align = std::max(max_mem_align, std::size_t(view.memory_alignment));
                 max_off_align = std::max(max_off_align, std::size_t(view.offset_alignment));
             }
@@ -141,10 +158,16 @@ Table::Table(const artifact::Reader& reader, const LookupParameters& params)
         constexpr std::size_t alignment = 2U << 20;
         const auto size                 = artifact::checked_mul(rows, row_bytes, "PLE Host shard");
         void* address                   = nullptr;
+#ifdef _WIN32
+        address = ::_aligned_malloc(size, alignment);
+        if (!address) throw std::bad_alloc();
+        std::unique_ptr<std::byte, Shard::Free> data(static_cast<std::byte*>(address));
+#else
         if (posix_memalign(&address, alignment, size) != 0) throw std::bad_alloc();
         std::unique_ptr<std::byte, Shard::Free> data(static_cast<std::byte*>(address));
         // Advisory only. The immutable backing stays pageable on kernels without THP.
         (void)madvise(address, size, MADV_HUGEPAGE);
+#endif
         try {
             if (row_.format == QType::BF16) {
                 constexpr std::size_t chunk_bytes = 16U << 20;

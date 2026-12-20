@@ -26,12 +26,20 @@ template <class Schedule, bool FullTokens, class Output, class Epilogue,
           class WeightAccess = Bf16ContiguousTmaWeightAccess>
 __global__ __launch_bounds__(
     Schedule::kThreads,
-    Schedule::kMinBlocksPerSm) void bf16_a16_tma_register_b_kernel(const __grid_constant__
-                                                                       Bf16TmaDescriptors
-                                                                           descriptors,
-                                                                   Output output, Epilogue epilogue,
-                                                                   int rows, int input_rows,
-                                                                   int token_offset, int count) {
+    Schedule::kMinBlocksPerSm) void bf16_a16_tma_register_b_kernel(
+#if defined(_MSC_VER)
+    // MSVC rejects the over-aligned (alignas(128)) descriptors as a by-value kernel
+    // parameter (C2719), so they travel as a device pointer on Windows.
+    const Bf16TmaDescriptors* descriptor_set,
+#else
+    const __grid_constant__ Bf16TmaDescriptors descriptors,
+#endif
+    Output output, Epilogue epilogue,
+    int rows, int input_rows,
+    int token_offset, int count) {
+#if defined(_MSC_VER)
+    const Bf16TmaDescriptors& descriptors = *descriptor_set;
+#endif
     constexpr int BR = Schedule::kBlockRows, BT = Schedule::kBlockTokens;
     constexpr int BK = Schedule::kBlockK, MT = Schedule::kMmaRows, NT = Schedule::kMmaTokens;
     constexpr int KS  = BK / 16;
@@ -143,6 +151,12 @@ template <class Schedule, class Output, class Epilogue,
 void launch_bf16_a16_tma_register_b(const Bf16A16Operands& p, Output output, Epilogue epilogue,
                                     cudaStream_t stream) {
     const auto descriptors = make_bf16_tma_descriptors<Schedule, WeightAccess>(p);
+#if defined(_MSC_VER)
+    Bf16TmaDescriptors* device_descriptors = nullptr;
+    CUDA_CHECK(cudaMallocAsync(&device_descriptors, sizeof(Bf16TmaDescriptors), stream));
+    CUDA_CHECK(cudaMemcpyAsync(device_descriptors, &descriptors, sizeof(Bf16TmaDescriptors),
+                               cudaMemcpyHostToDevice, stream));
+#endif
     common::for_each_token_slice(p.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
         const auto blocks =
             static_cast<std::int64_t>(bf16_predicated_rows<Schedule>
@@ -157,8 +171,16 @@ void launch_bf16_a16_tma_register_b(const Bf16A16Operands& p, Output output, Epi
             constexpr int bytes =
                 bf16_tma_scratch_bytes<Schedule, Epilogue> + Schedule::kBarrierBytes;
             common::prepare_shared<bytes, kernel, true>();
+#if defined(_MSC_VER)
+            // MSVC's cudafe cannot launch through the constexpr function-pointer variable
+            // captured by this lambda (C2326), so reference the kernel template directly.
+            bf16_a16_tma_register_b_kernel<Schedule, Full, Output, Epilogue, WeightAccess>
+                <<<static_cast<unsigned>(blocks), Schedule::kThreads, bytes, stream>>>(
+                    device_descriptors, output, epilogue, p.rows, p.k, offset, count);
+#else
             kernel<<<static_cast<unsigned>(blocks), Schedule::kThreads, bytes, stream>>>(
                 descriptors, output, epilogue, p.rows, p.k, offset, count);
+#endif
             CUDA_CHECK(cudaGetLastError());
         };
         if (count % Schedule::kBlockTokens == 0)
@@ -166,6 +188,9 @@ void launch_bf16_a16_tma_register_b(const Bf16A16Operands& p, Output output, Epi
         else
             launch.template operator()<false>();
     });
+#if defined(_MSC_VER)
+    CUDA_CHECK(cudaFreeAsync(device_descriptors, stream));
+#endif
 }
 
 } // namespace ninfer::ops::detail

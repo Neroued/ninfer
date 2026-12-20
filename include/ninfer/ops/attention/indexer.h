@@ -41,10 +41,11 @@ struct SparseBlockIndexerGeometry {
 };
 
 struct SparseBlockSelection {
-    Tensor block_ids{};     // Device I32 [top_k, T, B] (batched) or [top_k, N] (ragged)
-    Tensor block_counts{};  // Device I32 [T, B]        (batched) or [N]        (ragged)
+    Tensor block_ids{};     // Device I32 [top_k, T, B] (batched) or [top_k, N] (ragged); optional when cp_size > 1 & block_keys set
+    Tensor block_counts{};  // Device I32 [T, B]        (batched) or [N]        (ragged); optional when cp_size > 1 & block_keys set
     Tensor selection_end{}; // optional Device I32 [T, B] (batched) or [N] (ragged):
                             // frozen exclusive original-token end E = p + 1 (0 for inert rows); empty disables write
+    Tensor block_keys{};    // optional Device U64 [top_k, T, B] or [top_k, N]: packed (score | ~global_block_id), 0ULL empty; required when cp_size > 1
 };
 
 // sm_count == 0 defaults to active target ChipHardwareProfile::sm_count.
@@ -79,5 +80,16 @@ void sparse_block_indexer(const Tensor& index_query, const Tensor& head_weights,
                           const RaggedBatchView& batch, SparseBlockIndexerGeometry geometry,
                           WorkspaceArena& workspace, SparseBlockSelection& out,
                           const ExecutionView& exec);
+
+// Pure-compute, zero-workspace, Graph-safe global Top-K merge + local CP ownership filter.
+// - gathered_keys: contiguous Device U64 [top_k, Q, cp_size] (ragged/flat)
+//                  or [top_k, T, B, cp_size] (batched, Q = T * B).
+// - blocks_per_page: index_track.block_tokens / geometry.block_tokens (e.g. 16).
+// - out.block_ids:    contiguous Device I32 [top_k, T, B] or [top_k, N].
+// - out.block_counts: contiguous Device I32 [T, B]        or [N].
+//   (out.selection_end is not modified; already populated by sparse_block_indexer.)
+void sparse_block_topk_merge(const Tensor& gathered_keys, std::uint32_t blocks_per_page,
+                             std::uint32_t cp_rank, std::uint32_t cp_size,
+                             SparseBlockSelection& out, const ExecutionView& exec);
 
 } // namespace ninfer::ops

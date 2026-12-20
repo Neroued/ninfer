@@ -55,10 +55,21 @@ __device__ std::uint16_t* tail_words(const Tail& t, int kind, int b, unsigned la
                                             t.stride[kind] * layer);
 }
 
+template <bool Cp>
+__device__ __forceinline__ bool owns_page(const Track& t, int token) {
+    if constexpr (!Cp) return true;
+    const unsigned gp = static_cast<unsigned>(token) >> t.page_shift;
+    return (gp % static_cast<unsigned>(t.cp_size)) == static_cast<unsigned>(t.cp_rank);
+}
+
 // Resolve page metadata independently of the projected features. The table
 // carries 256-byte units so the offset can stay compact until publication.
-__device__ unsigned record(const Track& t, int row, int token) {
-    return t.pages[std::int64_t(row) * t.stride + (token >> t.page_shift)];
+template <bool Cp>
+__device__ __forceinline__ unsigned record(const Track& t, int row, int token) {
+    const unsigned gp = static_cast<unsigned>(token) >> t.page_shift;
+    const int lp      = Cp ? static_cast<int>(gp / static_cast<unsigned>(t.cp_size))
+                           : static_cast<int>(gp);
+    return t.pages[std::int64_t(row) * t.stride + lp];
 }
 
 // One warp owns one scale group, four adjacent features per lane.
@@ -84,7 +95,7 @@ __device__ void publish(const Track& t, unsigned page, int position, int pool, i
     }
 }
 
-template <int D, bool Dependent>
+template <int D, bool Dependent, bool Cp>
 __device__ void rms(const Prepare& a, int m, int b, bool live) {
     constexpr bool Q        = D == 1536;
     constexpr int Packs     = D / 512;
@@ -103,8 +114,17 @@ __device__ void rms(const Prepare& a, int m, int b, bool live) {
     }
     // Static gain loads can overlap the producer. Each 128-wide group is
     // owned by one warp so its FP8 scale needs no cross-warp communication.
-    const int position  = Q ? 0 : a.b.positions[m];
-    const unsigned page = Q ? 0 : record(a.latent, a.b.rows[b], position);
+    const int position = Q ? 0 : a.b.positions[m];
+    if constexpr (!Q && Cp) {
+        if (!owns_page<true>(a.latent, position)) {
+            if constexpr (Dependent) pdl::wait_for_dependencies();
+            if (tid < 32 && a.w)
+                a.coeff[std::int64_t(m) * 32 + tid] =
+                    __bfloat162float(a.w[std::int64_t(m) * 32 + tid]);
+            return;
+        }
+    }
+    const unsigned page = Q ? 0 : record<Cp>(a.latent, a.b.rows[b], position);
     float gain[Packs][4];
 #pragma unroll
     for (int i = 0; i < Packs; ++i) (Q ? a.qn : a.cn).load(tid * 4 + 512 * i, gain[i]);
@@ -230,7 +250,7 @@ __device__ void raw(const Prepare& a, Raw* s, int b, int first, int frontier, in
     }
 }
 
-template <int Pool, bool Dependent>
+template <int Pool, bool Dependent, bool Cp>
 __device__ void pool_job(const Prepare& a, int m, int b, int first, int count) {
     const int f = a.b.positions[first], p = a.b.positions[m], end = f + count;
     if (m != first && p % Pool) return;
@@ -239,12 +259,26 @@ __device__ void pool_job(const Prepare& a, int m, int b, int first, int count) {
     // The first CTA alone consumes old tail words. Give it exclusive ownership
     // of the final partial pool too, so exact aliasing needs no grid barrier.
     if (!full && !a.keys && m != first) return;
+    if constexpr (Cp) {
+        if (full && !owns_page<true>(a.index, start)) {
+            if (a.keys) {
+                if constexpr (Dependent) pdl::wait_for_dependencies();
+                raw<Pool>(a, nullptr, b, first, f, end, start);
+            } else if constexpr (Pool == 4) {
+                if (m == first) {
+                    if constexpr (Dependent) pdl::wait_for_dependencies();
+                    raw<4>(a, nullptr, b, first, f, end, end - end % 4);
+                }
+            }
+            return;
+        }
+    }
     __shared__ Raw s;
     const int tid = threadIdx.x;
     unsigned page = 0;
     Four ape[Pool];
     if (full && tid < 32) {
-        page = record(a.index, a.b.rows[b], start);
+        page = record<Cp>(a.index, a.b.rows[b], start);
 #pragma unroll
         for (int r = 0; r < Pool; ++r) ape[r] = common::load_vec<Four>(a.ape + r * 128 + tid * 4);
     }
@@ -283,7 +317,7 @@ __device__ void pool_job(const Prepare& a, int m, int b, int first, int count) {
     }
 }
 
-template <int Pool, bool Dependent>
+template <int Pool, bool Dependent, bool Cp>
 __global__ __launch_bounds__(128) void prepare_kernel(const __grid_constant__ Prepare a) {
     // Rectangular batches need at most ceil((T+3)/4) pooling jobs per
     // sequence. Map pool ordinals directly instead of scheduling idle CTAs.
@@ -295,14 +329,14 @@ __global__ __launch_bounds__(128) void prepare_kernel(const __grid_constant__ Pr
         const int first = b * a.b.tokens;
         const int n     = a.b.valid ? a.b.valid[b] : a.b.tokens;
         if (m < a.b.tokens) {
-            rms<512, Dependent>(a, first + m, b, m < n);
+            rms<512, Dependent, Cp>(a, first + m, b, m < n);
         } else if (a.query && m < 2 * a.b.tokens) {
             m -= a.b.tokens;
-            rms<1536, Dependent>(a, first + m, b, m < n);
+            rms<1536, Dependent, Cp>(a, first + m, b, m < n);
         } else if (n) {
             const int ordinal = m - (a.query ? 2 : 1) * a.b.tokens;
             const int offset  = ordinal ? ordinal * Pool - a.b.positions[first] % Pool : 0;
-            if (offset < n) pool_job<Pool, Dependent>(a, first + offset, b, first, n);
+            if (offset < n) pool_job<Pool, Dependent, Cp>(a, first + offset, b, first, n);
         }
         return;
     }
@@ -310,11 +344,11 @@ __global__ __launch_bounds__(128) void prepare_kernel(const __grid_constant__ Pr
     const int first = a.b.cu[b], n = a.b.cu[b + 1] - first;
     const bool live = m - first < n;
     if (blockIdx.y == 0)
-        rms<512, Dependent>(a, m, b, live);
+        rms<512, Dependent, Cp>(a, m, b, live);
     else if (blockIdx.y == 1) {
-        if (live) pool_job<Pool, Dependent>(a, m, b, first, n);
+        if (live) pool_job<Pool, Dependent, Cp>(a, m, b, first, n);
     } else
-        rms<1536, Dependent>(a, m, b, live);
+        rms<1536, Dependent, Cp>(a, m, b, live);
 }
 
 void prepare(Batch b, const KpoolMlaPrepareInput& i, const KpoolMlaPrepareParams& p,
@@ -322,11 +356,12 @@ void prepare(Batch b, const KpoolMlaPrepareInput& i, const KpoolMlaPrepareParams
              const PagedKvTrackView& latent, const PagedKvTrackView& index, unsigned layer,
              KpoolRawRecordWriteView r, KpoolMlaPrepareOutput& o, const ExecutionView& e) {
     const int pool = p.pool_ape.ne[1];
-    common::kpool::validate_prepare(b, i, p, r, o, pool);
-    auto data      = [](const Tensor& t) { return static_cast<BF*>(t.data); };
+    const auto lat = common::kpool::track(latent, layer, 512);
     const auto idx = common::kpool::track(index, layer, 128);
+    common::kpool::validate_prepare(b, i, p, r, o, pool, lat, idx);
+    auto data = [](const Tensor& t) { return static_cast<BF*>(t.data); };
     const Prepare a{b,
-                    common::kpool::track(latent, layer, 512),
+                    lat,
                     idx,
                     pool == 4 ? common::kpool::tail(before, b.sequences, true) : Tail{},
                     pool == 4 && !r.raw_keys.data ? common::kpool::tail(after, b.sequences, false)
@@ -350,7 +385,7 @@ void prepare(Batch b, const KpoolMlaPrepareInput& i, const KpoolMlaPrepareParams
                     static_cast<float*>(o.head_coeff.data),
                     static_cast<const int*>(r.offsets.data),
                     r.raw_keys.ne[1]};
-    auto submit = [&]<int Pool>() {
+    auto submit = [&]<int Pool, bool Cp>() {
         const int pools = (b.tokens + 2 * (Pool - 1)) / Pool;
         const auto grid = b.cu ? dim3(b.columns, a.query ? 3 : 2)
                                : dim3((a.query ? 2 : 1) * b.tokens + pools,
@@ -358,16 +393,24 @@ void prepare(Batch b, const KpoolMlaPrepareInput& i, const KpoolMlaPrepareParams
         auto stream     = cuda_stream_of(e);
         if (p.pdl_dependent)
             CUDA_CHECK(
-                pdl::launch_dependent({grid, 128, 0, stream}, prepare_kernel<Pool, true>, a));
+                pdl::launch_dependent({grid, 128, 0, stream}, prepare_kernel<Pool, true, Cp>, a));
         else {
-            prepare_kernel<Pool, false><<<grid, 128, 0, stream>>>(a);
+            prepare_kernel<Pool, false, Cp><<<grid, 128, 0, stream>>>(a);
             CUDA_CHECK(cudaGetLastError());
         }
     };
-    if (pool == 4)
-        submit.template operator()<4>();
-    else
-        submit.template operator()<1>();
+    const bool cp = lat.cp_size > 1;
+    if (pool == 4) {
+        if (cp)
+            submit.template operator()<4, true>();
+        else
+            submit.template operator()<4, false>();
+    } else {
+        if (cp)
+            submit.template operator()<1, true>();
+        else
+            submit.template operator()<1, false>();
+    }
 }
 
 struct Words {

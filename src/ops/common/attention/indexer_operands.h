@@ -20,6 +20,8 @@ struct ValidatedIndexerOperands {
     std::uint32_t page_tokens     = 64;
     std::uint32_t blocks_per_page = 16;
     std::uint32_t max_pages       = 0;
+    std::uint32_t cp_rank         = 0;
+    std::uint32_t cp_size         = 1;
     bool host_direct              = false;
     bool is_ragged                = false;
     bool weights_fp32             = false;
@@ -28,6 +30,16 @@ struct ValidatedIndexerOperands {
     std::int32_t num_seqs         = 0; // B (batched) or S (ragged)
     bool has_valid_columns        = false;
     bool has_selection_end        = false;
+    bool has_block_ids            = true;
+    bool has_block_keys           = false;
+};
+
+struct ValidatedTopkMergeOperands {
+    std::int32_t top_k            = 0;
+    std::int32_t queries          = 0;
+    std::uint32_t blocks_per_page = 0;
+    std::uint32_t cp_rank         = 0;
+    std::uint32_t cp_size         = 1;
 };
 
 // Descriptors scale with the query batch. Candidate storage is a fixed pool shared by
@@ -79,5 +91,10 @@ validate_sparse_block_indexer_ragged(const Tensor& index_query, const Tensor& he
                                      const RaggedBatchView& batch,
                                      SparseBlockIndexerGeometry geometry,
                                      const SparseBlockSelection& out);
+
+[[nodiscard]] ValidatedTopkMergeOperands
+validate_sparse_block_topk_merge(const Tensor& gathered_keys, std::uint32_t blocks_per_page,
+                                 std::uint32_t cp_rank, std::uint32_t cp_size,
+                                 const SparseBlockSelection& out);
 
 } // namespace ninfer::ops::common

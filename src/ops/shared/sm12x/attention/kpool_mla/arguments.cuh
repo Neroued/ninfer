@@ -18,7 +18,7 @@ __device__ inline int segment(common::kpool::Batch a, int m) {
 }
 
 struct Work {
-    int row, end, pools, size;
+    int row, end, pools, tail, size;
 };
 
 struct Arguments {
@@ -34,7 +34,7 @@ struct Arguments {
     std::int64_t table_stride, begin;
     __nv_bfloat16 *mapped, *out;
     float *numerator, *maximum, *denominator, *lse;
-    int width, splits, streaming_splits, tile, pool, top, shift, device;
+    int width, splits, streaming_splits, tile, pool, top, shift, cp_rank, cp_size, device;
     float scale;
     std::size_t latent_bytes;
 
@@ -50,29 +50,37 @@ struct Arguments {
         return ends ? ends[row] : batch.positions[begin + local] + 1;
     }
 
-    // Projection only needs the endpoint if there are no complete blocks.
-    __device__ bool active(int local) const {
-        int row;
-        if (!selection(local, row)) return false;
-        return counts[row] || (endpoint(local, row) & (pool - 1));
-    }
+    __device__ bool active(int local) const { return work(local).size > 0; }
 
-    template <bool FixedPool = false>
+    template <bool FixedPool = false, bool Cp = true>
     __device__ Work work(int local) const {
         int row;
         if (!selection(local, row)) return {};
         const int end = endpoint(local, row), n = counts[row], tokens = FixedPool ? 4 : pool;
-        return {row, end, n, n * tokens + (end & (tokens - 1))};
+        const int raw_tail = end & (tokens - 1);
+        int tail           = raw_tail;
+        if constexpr (Cp) {
+            if (cp_size > 1 && raw_tail > 0) {
+                const unsigned gp = static_cast<unsigned>(end - 1) >> shift;
+                if ((gp % static_cast<unsigned>(cp_size)) != static_cast<unsigned>(cp_rank)) {
+                    tail = 0;
+                }
+            }
+        }
+        return {row, end, n, tail, n * tokens + tail};
     }
 
     __device__ int token(Work w, int i) const {
         const int block = i / pool;
         return block < w.pools ? ids[std::int64_t(w.row) * top + block] * pool + i % pool
-                               : w.end - (w.end & (pool - 1)) + i - w.pools * pool;
+                               : w.end - w.tail + i - w.pools * pool;
     }
 
+    template <bool Cp = true>
     __device__ std::uint64_t address(const std::uint32_t* table, int token, int bytes) const {
-        return (std::uint64_t(table[token >> shift]) << 8) + (token & ((1 << shift) - 1)) * bytes;
+        const unsigned gp = static_cast<unsigned>(token) >> shift;
+        const unsigned lp = (Cp && cp_size > 1) ? (gp / static_cast<unsigned>(cp_size)) : gp;
+        return (std::uint64_t(table[lp]) << 8) + (token & ((1 << shift) - 1)) * bytes;
     }
 
     // All stages derive the same split count from the selected set on replay.

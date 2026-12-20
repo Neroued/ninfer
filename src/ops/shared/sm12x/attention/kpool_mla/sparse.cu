@@ -96,11 +96,12 @@ void factor(Arguments a, MlaFactorSchedule schedule, cudaStream_t stream) {
     }
 }
 
-template <int Tokens, int HeadGroups, bool Gather, bool Direct = false,
+template <int Tokens, int HeadGroups, bool Gather, bool Cp, bool Direct = false,
           bool Independent = Tokens == 32>
 void attention(Arguments a, const CUtensorMap& map, cudaStream_t stream) {
 
-    constexpr auto kernel = mla_attention_kernel<Tokens, HeadGroups, Independent, Gather, Direct>;
+    constexpr auto kernel =
+        mla_attention_kernel<Tokens, HeadGroups, Independent, Gather, Direct, Cp>;
     const int shared =
         common::prepare_shared<sizeof(MlaAttentionStorage<Tokens, HeadGroups, Independent>), kernel,
                                true>(a.device);
@@ -108,11 +109,11 @@ void attention(Arguments a, const CUtensorMap& map, cudaStream_t stream) {
     kernel<<<grid, 64 * HeadGroups, shared, stream>>>(a, map);
 }
 
-template <bool Gather>
+template <bool Gather, bool Cp>
 void attend(Arguments a, const CUtensorMap& map, cudaStream_t stream) {
     if (a.latent_fp8) {
         const auto submit = [&]<int Tokens, int HeadGroups>() {
-            constexpr auto kernel = mla_attention_fp8_kernel<Tokens, HeadGroups, Gather>;
+            constexpr auto kernel = mla_attention_fp8_kernel<Tokens, HeadGroups, Gather, Cp>;
             const int shared =
                 common::prepare_shared<sizeof(MlaFp8Storage<Tokens, HeadGroups>), kernel, true>(
                     a.device);
@@ -130,14 +131,14 @@ void attend(Arguments a, const CUtensorMap& map, cudaStream_t stream) {
         // Reuse probability buffers across the streaming pass. A short
         // wave benefits from independent producers and two probability buffers.
         if (a.tile == 16)
-            attention<16, 2, false, true, true>(a, map, stream);
+            attention<16, 2, false, Cp, true, true>(a, map, stream);
         else if (a.width >= 128)
-            attention<16, 2, false, true>(a, map, stream);
-        attention<32, 4, false, true>(a, map, stream);
+            attention<16, 2, false, Cp, true>(a, map, stream);
+        attention<32, 4, false, Cp, true>(a, map, stream);
     } else if (a.tile == 16)
-        attention<16, 2, Gather>(a, map, stream);
+        attention<16, 2, Gather, Cp>(a, map, stream);
     else
-        attention<32, 4, Gather>(a, map, stream);
+        attention<32, 4, Gather, Cp>(a, map, stream);
 }
 } // namespace
 
@@ -145,8 +146,8 @@ void sparse(common::kpool::Batch batch, const Tensor& query, const KpoolMlaFacto
             const PagedKvTrackView& latent, unsigned layer, const SparseBlockSelection& sel,
             const Tensor& rows, KpoolMlaGeometry g, WorkspaceArena& ws, Tensor& out,
             const ExecutionView& exec, KpoolSparseMlaOptions opts, int sms) {
-    common::kpool::validate_sparse(batch, query, f, sel, rows, g, out, opts);
-    const auto t   = common::kpool::track(latent, layer, 512);
+    const auto t = common::kpool::track(latent, layer, 512);
+    common::kpool::validate_sparse(batch, query, f, sel, rows, g, out, opts, t);
     const bool fp8 = t.scales != nullptr;
     Arguments a{};
     a.batch           = batch;
@@ -170,6 +171,8 @@ void sparse(common::kpool::Batch batch, const Tensor& query, const KpoolMlaFacto
     a.pool            = g.block_tokens;
     a.top             = g.selected_blocks;
     a.shift           = t.page_shift;
+    a.cp_rank         = t.cp_rank;
+    a.cp_size         = t.cp_size;
     a.device          = exec.device_id();
     a.out             = static_cast<__nv_bfloat16*>(out.data);
     a.lse             = opts.lse_out ? static_cast<float*>(opts.lse_out->data) : nullptr;
@@ -224,10 +227,18 @@ void sparse(common::kpool::Batch batch, const Tensor& query, const KpoolMlaFacto
                 factor<true, 32, 128, 64, false, true>(a, stream);
         } else
             factor<true>(a, schedule, stream);
-        if (gather)
-            attend<true>(a, map, stream);
-        else
-            attend<false>(a, map, stream);
+        const bool cp = t.cp_size > 1;
+        if (gather) {
+            if (cp)
+                attend<true, true>(a, map, stream);
+            else
+                attend<true, false>(a, map, stream);
+        } else {
+            if (cp)
+                attend<false, true>(a, map, stream);
+            else
+                attend<false, false>(a, map, stream);
+        }
         const bool merge_value =
             (a.value_mxfp8 && n >= 5 && n <= 8 && a.splits > 1) || (n > 16 && a.splits == 2);
         // When LSE is requested the dedicated merge owns its publication.

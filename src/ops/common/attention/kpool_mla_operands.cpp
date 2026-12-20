@@ -72,9 +72,9 @@ Batch batch(const Tensor& p, const Tensor& valid, const Tensor& rows,
 
 Track track(const PagedKvTrackView& t, unsigned l, int d) {
     require(t.arena_base.data && is_device_memory(t.arena_base.kind) && t.num_planes &&
-                t.residency == context::TrackResidency::DeviceResident && t.cp_size == 1 &&
-                !t.sliding_window_blocks && std::has_single_bit(t.block_tokens) &&
-                t.block_tokens >= 4,
+                t.residency == context::TrackResidency::DeviceResident && t.cp_size >= 1U &&
+                t.cp_rank < t.cp_size && !t.sliding_window_blocks &&
+                std::has_single_bit(t.block_tokens) && t.block_tokens >= 4,
             "paged track");
     tensor(t.page_table, DType::I32, t.max_pages_per_seq, "page table", t.page_table.ne[1]);
     const auto& p  = t.planes[0];
@@ -101,6 +101,8 @@ Track track(const PagedKvTrackView& t, unsigned l, int d) {
             static_cast<const std::uint32_t*>(t.page_table.data),
             t.page_table.ne[0],
             std::countr_zero(t.block_tokens),
+            static_cast<int>(t.cp_rank),
+            static_cast<int>(t.cp_size),
             t.arena_base.bytes - off};
 }
 
@@ -128,7 +130,11 @@ Tail tail(const KpoolTailStateView& t, int s, bool source, unsigned layers) {
 }
 
 void validate_prepare(Batch a, const KpoolMlaPrepareInput& i, const KpoolMlaPrepareParams& p,
-                      const KpoolRawRecordWriteView& r, const KpoolMlaPrepareOutput& o, int pool) {
+                      const KpoolRawRecordWriteView& r, const KpoolMlaPrepareOutput& o, int pool,
+                      const Track& latent, const Track& index) {
+    require(latent.cp_size >= 1 && latent.cp_rank >= 0 && latent.cp_rank < latent.cp_size &&
+                index.cp_size == latent.cp_size && index.cp_rank == latent.cp_rank,
+            "CP topology");
     const int n = a.tokens, b = a.cu ? 1 : a.sequences;
     require(std::isfinite(p.rms_epsilon) && p.rms_epsilon > 0 && std::isfinite(p.index_epsilon) &&
                 p.index_epsilon > 0,
@@ -188,8 +194,13 @@ int validate_extract(const KpoolRawRecordReadView& r, const Tensor& accepted, co
 
 void validate_sparse(Batch a, const Tensor& q, const KpoolMlaFactors& f,
                      const SparseBlockSelection& sel, const Tensor& rows, KpoolMlaGeometry g,
-                     const Tensor& out, KpoolSparseMlaOptions opt) {
+                     const Tensor& out, KpoolSparseMlaOptions opt, const Track& latent) {
     geometry(g);
+    require(latent.cp_size >= 1 && latent.cp_rank >= 0 && latent.cp_rank < latent.cp_size,
+            "CP topology");
+    if (latent.cp_size > 1) {
+        require(opt.lse_out != nullptr && opt.lse_out->data != nullptr, "CP logsumexp");
+    }
     const int n = a.tokens, b = a.cu ? 1 : a.sequences;
     tensor(q, DType::BF16, 256, "query", 64, n, b);
     tensor(out, DType::BF16, 256, "output", 64, n, b);

@@ -374,10 +374,11 @@ __global__ __launch_bounds__(64 * HeadGroups, HeadGroups == 2 ? 2 : 1) void mla_
     }
 }
 
+template <bool Cp = false>
 __global__ __launch_bounds__(128) void mla_merge_kernel(const __grid_constant__ Arguments a) {
     if (a.splits == 1) return;
     const int local = blockIdx.x / 64, head = blockIdx.x % 64, tid = threadIdx.x;
-    const auto work = a.work(local);
+    const auto work = a.work<false, Cp>(local);
     if (!work.size) return;
     const int splits = a.split_count(work);
     if (splits == 1) return;

@@ -515,10 +515,10 @@ __device__ __forceinline__ int fast_select_topk(const Key (&keys)[N], int k, Top
                                                 Store store) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     unsigned mask = 0;
-#pragma unroll
-    for (int j = 0; j < N; ++j)
-        if (keys[j]) mask |= 1U << j;
     if constexpr (AllowShort) {
+#pragma unroll
+        for (int j = 0; j < N; ++j)
+            if (keys[j]) mask |= 1U << j;
         const int base  = prefix(__popc(mask), sm.sums);
         const int total = __reduce_add_sync(
             full, lane < int(blockDim.x) / 32 ? sm.sums[lane] : 0);
@@ -537,6 +537,11 @@ __device__ __forceinline__ int fast_select_topk(const Key (&keys)[N], int k, Top
     hi = __reduce_max_sync(full, hi);
     if (!lane) sm.maxima[warp] = hi;
     int need = k, emitted = 0;
+    if constexpr (!AllowShort) {
+#pragma unroll
+        for (int j = 0; j < N; ++j)
+            if (keys[j]) mask |= 1U << j;
+    }
     // A weighted merge often receives just two leaves. Two replicated
     // byte histograms reduce initialization and scan cost on these rows.
     constexpr int replicas = Compact ? 2 : 4;
@@ -646,19 +651,25 @@ __device__ __forceinline__ Key kth(Key* keys, int n, TopKShared& sm) {
     return reduce(lane < int(blockDim.x) / 32 ? sm.ties[lane] : ~Key(0));
 }
 
+template <bool Cp>
 __device__ __forceinline__ void emit(const IndexerLaunchArgs& a, int q, int slot, int splits,
                                      Key* keys, int count) {
     const int k = a.geom.top_k;
     if (splits == 1) {
-        if (a.out_block_keys) {
+        if constexpr (Cp) {
             auto* dst = a.out_block_keys + std::size_t(q) * k;
             for (int i = threadIdx.x; i < k; i += blockDim.x) dst[i] = i < count ? keys[i] : Key(0);
-        }
-        if (a.out_block_ids) {
+            if (a.out_block_ids) {
+                auto* ids = a.out_block_ids + std::size_t(q) * k;
+                for (int i = threadIdx.x; i < count; i += blockDim.x)
+                    ids[i] = unpack_block_id(keys[i]);
+            }
+            if (a.out_block_counts && !threadIdx.x) a.out_block_counts[q] = count;
+        } else {
             auto* ids = a.out_block_ids + std::size_t(q) * k;
             for (int i = threadIdx.x; i < count; i += blockDim.x) ids[i] = unpack_block_id(keys[i]);
+            if (!threadIdx.x) a.out_block_counts[q] = count;
         }
-        if (a.out_block_counts && !threadIdx.x) a.out_block_counts[q] = count;
     } else {
         auto* dst = a.ws_cands + std::size_t(slot) * k;
         for (int i = threadIdx.x; i < k; i += blockDim.x) dst[i] = i < count ? keys[i] : 0;
@@ -948,7 +959,7 @@ __launch_bounds__(Threads) void indexer_decode_kernel(const __grid_constant__ In
             }
             __syncthreads();
         }
-        emit(a, tile.first, slot, tile.splits, keys, n);
+        emit<Cp>(a, tile.first, slot, tile.splits, keys, n);
         if constexpr (Threads == 512) break;
         if (a.queries <= kMaxDynamicPoolBatch && a.queries <= a.pool) break;
         slot = next_slot(a, next);
@@ -1461,10 +1472,6 @@ __launch_bounds__(Width *
                     if (limit) {
                         auto* dst = a.out_block_ids + std::size_t(q0 + j) * k;
                         for (int i = lane; i < k; i += 32) dst[i] = unpack_block_id(src[i]);
-                        if (a.out_block_keys) {
-                            auto* dk = a.out_block_keys + std::size_t(q0 + j) * k;
-                            for (int i = lane; i < k; i += 32) dk[i] = src[i];
-                        }
                         if (!lane) a.out_block_counts[q0 + j] = k;
                     }
                 } else {
@@ -1577,18 +1584,20 @@ __device__ __forceinline__ void merge_cta(const IndexerLaunchArgs& a, int q, con
             keys[j] = part < tile.splits ? a.ws_cands[offset] : 0;
         }
     }
-    auto* out_keys = a.out_block_keys ? a.out_block_keys + std::size_t(q) * k : nullptr;
-    auto* out_ids  = a.out_block_ids ? a.out_block_ids + std::size_t(q) * k : nullptr;
-    const int emitted = fast_select_topk<Weighted, Cp>(keys, k, sm, [&](int idx, Key key) {
-        if constexpr (Cp) {
+    if constexpr (Cp) {
+        auto* out_keys    = a.out_block_keys + std::size_t(q) * k;
+        auto* out_ids     = a.out_block_ids ? a.out_block_ids + std::size_t(q) * k : nullptr;
+        const int emitted = fast_select_topk<Weighted, true>(keys, k, sm, [&](int idx, Key key) {
             out_keys[idx] = key;
             if (out_ids && key) out_ids[idx] = unpack_block_id(key);
-        } else {
-            out_ids[idx] = unpack_block_id(key);
-            if (out_keys) out_keys[idx] = key;
-        }
-    });
-    if (!threadIdx.x && a.out_block_counts) a.out_block_counts[q] = emitted;
+        });
+        if (!threadIdx.x && a.out_block_counts) a.out_block_counts[q] = emitted;
+    } else {
+        auto* ids = a.out_block_ids + std::size_t(q) * k;
+        fast_select_topk<Weighted, false>(keys, k, sm,
+                                          [&](int idx, Key key) { ids[idx] = unpack_block_id(key); });
+        if (!threadIdx.x) a.out_block_counts[q] = k;
+    }
 }
 
 template <int Threads, bool Weighted = false, bool Cp = false>
@@ -1605,22 +1614,26 @@ __launch_bounds__(Threads) void indexer_merge_kernel(const __grid_constant__ Ind
     const int vl = local_visibility_from_global<Cp>(a, vg);
     if (vg <= a.geom.top_k) {
         if (part) return;
-        const int k = a.geom.top_k;
-        if (a.out_block_keys) {
-            auto* dst = a.out_block_keys + std::size_t(q) * k;
+        if constexpr (Cp) {
+            const int k = a.geom.top_k;
+            auto* dst   = a.out_block_keys + std::size_t(q) * k;
             for (int i = threadIdx.x; i < k; i += blockDim.x) {
                 dst[i] = i < vl ? pack_score_key(kRegime1SentinelScore,
-                                                 local_to_global_block<Cp>(a.track, i))
+                                                 local_to_global_block<true>(a.track, i))
                                 : Key(0);
             }
-        }
-        if (a.out_block_ids) {
-            auto* dst = a.out_block_ids + std::size_t(q) * k;
-            for (int i = threadIdx.x; i < vl; i += blockDim.x) {
-                dst[i] = static_cast<std::int32_t>(local_to_global_block<Cp>(a.track, i));
+            if (a.out_block_ids) {
+                auto* ids = a.out_block_ids + std::size_t(q) * k;
+                for (int i = threadIdx.x; i < vl; i += blockDim.x) {
+                    ids[i] = static_cast<std::int32_t>(local_to_global_block<true>(a.track, i));
+                }
             }
+            if (a.out_block_counts && !threadIdx.x) a.out_block_counts[q] = vl;
+        } else {
+            for (int i = threadIdx.x; i < vl; i += blockDim.x)
+                a.out_block_ids[std::size_t(q) * a.geom.top_k + i] = i;
+            if (!threadIdx.x) a.out_block_counts[q] = vl;
         }
-        if (a.out_block_counts && !threadIdx.x) a.out_block_counts[q] = vl;
         return;
     }
     if constexpr (Cp) {
@@ -1816,7 +1829,7 @@ __global__ __launch_bounds__(512) void sparse_block_topk_merge_general_kernel(
 
 void launch_sparse_block_indexer(IndexerLaunchArgs a, const common::ChipHardwareProfile& hw,
                                  int device, cudaStream_t stream) {
-    const bool cp  = a.track.cp_size > 1U;
+    const bool cp  = (a.track.cp_size > 1U) || (a.out_block_keys != nullptr);
     const bool qsa = !cp && a.geom.head_dim == 128 && a.geom.index_heads == 4 && !a.geom.weighted &&
                      !a.track.is_fp8 && a.track.blocks_per_page == 16;
     const bool kpool =

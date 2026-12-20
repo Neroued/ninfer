@@ -81,6 +81,7 @@ if(TARGET ninfer_ops_base AND TARGET ninfer_ops_linear AND TARGET ninfer_ops_moe
     if(TARGET ninfer_ops_linear_attention AND TARGET ninfer_models_dflash)
       add_subdirectory(qwen3_5)
       add_subdirectory(qwen4)
+      add_subdirectory(glm5next)
     endif()
   endif()
 endif()

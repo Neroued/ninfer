@@ -412,8 +412,13 @@ PdRemapPlan compile_pd_remap(const PdInstanceLayout& src, const PdInstanceLayout
             if (d_sf.optional_on_prefill && !use_draft) continue;
             if (d_sf.logical_layers.empty()) continue;
 
-            // Only transfer StateImage once per cp_rank (when dst_cp > 1, match matching src_cp or 0).
+            // Prefer source ranks matching kv_cp (then pcp) when replicated across CP, while
+            // preserving coverage for TP-sharded StateImage fields distributed across DCP ranks
+            // (DCP shares the TP axis and does not replicate TP-sharded linear/SWA state).
             const std::uint32_t target_src_cp = did.kv_cp.rank % src_cp;
+            const std::uint32_t src_pcp =
+                std::max<std::uint32_t>(1U, src.topology.config.pcp_size);
+            const std::uint32_t target_src_pcp = did.pcp.rank % src_pcp;
 
             for (std::size_t d_li = 0; d_li < d_sf.logical_layers.size(); ++d_li) {
                 const std::uint32_t g_layer = d_sf.logical_layers[d_li];
@@ -431,7 +436,6 @@ PdRemapPlan compile_pd_remap(const PdInstanceLayout& src, const PdInstanceLayout
                         };
                         std::vector<SCand> cands;
                         for (RankId sr : src_ranks) {
-                            if (src.topology.rank(sr).kv_cp.rank != target_src_cp) continue;
                             const auto* s_sf =
                                 find_state_field_by_name(src.rank_layouts[sr], d_sf.name);
                             if (!s_sf) continue;
@@ -457,7 +461,21 @@ PdRemapPlan compile_pd_remap(const PdInstanceLayout& src, const PdInstanceLayout
                                 " seg=" + d_seg.segment_name + " layer=" + std::to_string(g_layer) +
                                 " head=" + std::to_string(g_head));
                         }
-                        const auto& chosen = cands[(g_layer + di) % cands.size()];
+                        std::vector<SCand> preferred;
+                        for (const auto& cand : cands) {
+                            if (src.topology.rank(cand.sr).kv_cp.rank == target_src_cp) {
+                                preferred.push_back(cand);
+                            }
+                        }
+                        if (preferred.empty() && src_pcp > 1U) {
+                            for (const auto& cand : cands) {
+                                if (src.topology.rank(cand.sr).pcp.rank == target_src_pcp) {
+                                    preferred.push_back(cand);
+                                }
+                            }
+                        }
+                        const auto& pool   = preferred.empty() ? cands : preferred;
+                        const auto& chosen = pool[(g_layer + di) % pool.size()];
                         const std::uint32_t span_end =
                             std::min(d_seg.head_end, chosen.s_seg->head_end);
                         const std::uint32_t span_heads = span_end - g_head;

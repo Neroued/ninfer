@@ -1,6 +1,19 @@
 #include "engine_internal.h"
 
+#include <chrono>
+
 namespace ninfer::engine {
+
+namespace {
+
+[[nodiscard]] std::uint64_t steady_now_ns() noexcept {
+    return static_cast<std::uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+} // namespace
 
 void recompute_collective_geometry(model::CollectiveEnvelope& env, bool coupled_domain) noexcept {
     std::uint32_t domain_verify_width = 1;
@@ -160,6 +173,9 @@ EngineCore::Impl::Impl(EngineConfig cfg, model::ExecutionBackend& be, text::Gram
             rs.cp_pending_patches.resize(cp_sz);
             replica_id_to_local[rid] = i;
             replicas.push_back(std::move(rs));
+        }
+        if (config.enable_step_timing) {
+            backend.set_step_timing_enabled(true);
         }
     }
 
@@ -708,6 +724,7 @@ static const char* grammar_mask_error(const text::MaskFillResult& result) noexce
 }
 
 void EngineCore::Impl::dispatch_decision_batch(const model::DecisionNeeded& needed) {
+        const std::uint64_t dec_t0 = config.enable_step_timing ? steady_now_ns() : 0ULL;
         model::DecisionBatch batch;
         batch.step_id     = needed.step_id;
         batch.flight_slot = needed.flight_slot;
@@ -778,6 +795,12 @@ void EngineCore::Impl::dispatch_decision_batch(const model::DecisionNeeded& need
         }
         flight_window.complete_pending_decision(batch.step_id);
         backend.submit_decisions(batch);
+        if (config.enable_step_timing) {
+            const std::uint64_t dec_t1 = steady_now_ns();
+            if (dec_t1 > dec_t0) {
+                flight_window.add_poll_commit_ns(batch.step_id, dec_t1 - dec_t0);
+            }
+        }
     }
 
 bool EngineCore::Impl::flush_pending_head_decisions() {
@@ -841,10 +864,13 @@ bool EngineCore::Impl::poll_and_process_outcomes(std::uint64_t now_ns) {
         }
 
         // 1b. Poll completed replica outcomes from ExecutionBackend.
-        auto outcomes = backend.poll_outcomes(now_ns);
+        const bool timing_enabled           = config.enable_step_timing;
+        std::uint64_t poll_segment_start_ns = timing_enabled ? steady_now_ns() : 0ULL;
+        auto outcomes                       = backend.poll_outcomes(now_ns);
         if (outcomes.empty()) return progressed;
 
         for (auto& outcome : outcomes) {
+            const model::StepId outcome_step_id = outcome.step_id;
             if (observer) observer->on_step_completed(outcome);
 
             if (!outcome.ok()) {
@@ -872,7 +898,17 @@ bool EngineCore::Impl::poll_and_process_outcomes(std::uint64_t now_ns) {
             }
 
             auto finished_flight = flight_window.record_outcome(std::move(outcome));
-            if (!finished_flight.has_value()) continue;
+            if (!finished_flight.has_value()) {
+                if (timing_enabled) {
+                    const std::uint64_t seg_now = steady_now_ns();
+                    if (seg_now > poll_segment_start_ns) {
+                        flight_window.add_poll_commit_ns(outcome_step_id,
+                                                         seg_now - poll_segment_start_ns);
+                    }
+                    poll_segment_start_ns = seg_now;
+                }
+                continue;
+            }
 
             ++stats.steps_completed;
 
@@ -882,10 +918,12 @@ bool EngineCore::Impl::poll_and_process_outcomes(std::uint64_t now_ns) {
 
             if (finished_flight->discard_on_complete) {
                 handle_discarded_flight(*finished_flight);
+                if (timing_enabled) { poll_segment_start_ns = steady_now_ns(); }
                 continue;
             }
 
-            handle_committed_flight(*finished_flight, now_ns);
+            handle_committed_flight(*finished_flight, now_ns, poll_segment_start_ns);
+            if (timing_enabled) { poll_segment_start_ns = steady_now_ns(); }
         }
         return true;
     }
@@ -957,7 +995,8 @@ void EngineCore::Impl::handle_discarded_flight(const InFlightStep& flight) {
         }
     }
 
-void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::uint64_t now_ns) {
+void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::uint64_t now_ns,
+                                               std::uint64_t poll_segment_start_ns) {
         struct PendingFinish {
             model::RequestId id = 0;
             FinishReason reason = FinishReason::None;
@@ -1317,6 +1356,26 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
             rec.pure_decode             = !step_any_prefill && (step_any_decode || step_any_spec_verify);
             rec.preemption_occurred     = (stats.preemptions != last_observed_preemptions);
             last_observed_preemptions   = stats.preemptions;
+            if (config.enable_step_timing) {
+                const std::uint64_t commit_done_ns = steady_now_ns();
+                const std::uint64_t commit_delta =
+                    (commit_done_ns >= poll_segment_start_ns)
+                        ? (commit_done_ns - poll_segment_start_ns)
+                        : 0ULL;
+                rec.timing.present          = true;
+                rec.timing.poll_commit_ns   = flight.poll_commit_ns + commit_delta;
+                rec.timing.schedule_prep_ns = flight.schedule_prep_ns;
+                for (const auto& out : flight.collected_outcomes) {
+                    if (out.timing.present) {
+                        rec.timing.control_wire_ns =
+                            std::max(rec.timing.control_wire_ns, out.timing.control_wire_ns);
+                        rec.timing.stage_launch_ns =
+                            std::max(rec.timing.stage_launch_ns, out.timing.stage_launch_ns);
+                        rec.timing.gpu_active_ns =
+                            std::max(rec.timing.gpu_active_ns, out.timing.gpu_active_ns);
+                    }
+                }
+            }
             observer->on_step_committed(rec);
         }
     }
@@ -1334,7 +1393,7 @@ void EngineCore::Impl::maybe_complete_role_switch() {
     }
 
 bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env, bool is_overlap_second,
-                                     std::uint64_t now_ns) {
+                                     std::uint64_t now_ns, std::uint64_t prep_start_ns) {
         std::vector<model::RequestId> oom_fail_ids;
 
         // Collect all grammar mask jobs across the entire domain to run in ONE batched call!
@@ -1969,12 +2028,18 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
 
         const std::uint32_t pending_dec_cnt =
             launch_as_maint ? 0U : count_envelope_pending_decisions(env);
+        std::uint64_t schedule_prep_ns = 0ULL;
+        if (config.enable_step_timing) {
+            const std::uint64_t before_submit_ns = steady_now_ns();
+            schedule_prep_ns =
+                (before_submit_ns >= prep_start_ns) ? (before_submit_ns - prep_start_ns) : 0ULL;
+        }
         if (observer) observer->on_step_submitted(env);
         backend.submit_envelope(env);
         flight_window.register_submit(std::move(env), now_ns,
                                       launch_as_maint ? false : is_overlap_second,
                                       launch_as_maint ? SpeculativeStage::Idle : spec_stage,
-                                      pending_dec_cnt);
+                                      pending_dec_cnt, schedule_prep_ns);
         return true;
     }
 
@@ -2015,6 +2080,7 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
         // awaiting on_decision_batch (prevents PP>1 micro-batch clobbering under 4-stage grammar).
         if (flight_window.has_pending_decision()) return false;
 
+        const std::uint64_t prep_start_ns = config.enable_step_timing ? steady_now_ns() : 0ULL;
         const bool is_overlap_second = (flight_window.mode() == FlightMode::OverlapDepth1) &&
                                        (flight_window.in_flight_count() == 1);
 
@@ -2233,8 +2299,10 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
                             FlightWindow::split_micro_batches(cmd.work, max_slices);
                     }
                 }
-                bool any_launched = false;
+                bool any_launched              = false;
+                std::uint64_t mb_prep_start_ns = prep_start_ns;
                 for (std::uint32_t mb = 0; mb < max_slices && flight_window.has_free_slot(); ++mb) {
+                    if (mb > 0U && config.enable_step_timing) { mb_prep_start_ns = steady_now_ns(); }
                     model::CollectiveEnvelope mb_env = *env_opt;
                     mb_env.step_id                   = next_step_id;
                     mb_env.flight_slot               = flight_window.allocate_slot();
@@ -2297,7 +2365,8 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
                         }
                     }
 
-                    if (prepare_and_launch_envelope(std::move(mb_env), false, now_ns)) {
+                    if (prepare_and_launch_envelope(std::move(mb_env), false, now_ns,
+                                                    mb_prep_start_ns)) {
                         any_launched = true;
                     }
                 }
@@ -2315,8 +2384,8 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
                 any_decode_cmd = true;
             }
         }
-        const bool launched =
-            prepare_and_launch_envelope(std::move(*env_opt), is_overlap_second, now_ns);
+        const bool launched = prepare_and_launch_envelope(std::move(*env_opt), is_overlap_second,
+                                                          now_ns, prep_start_ns);
         if (launched && out_pure_prefill) {
             *out_pure_prefill = (is_pp_pipeline && any_prefill_cmd && !any_decode_cmd);
         }
@@ -2614,7 +2683,8 @@ bool EngineCore::Impl::launch_maintenance(std::uint64_t now_ns) {
         cmd.weight_epoch = weight_epoch;
         maint_env.replica_commands.push_back(std::move(cmd));
     }
-    return prepare_and_launch_envelope(std::move(maint_env), false, now_ns);
+    const std::uint64_t prep_start_ns = config.enable_step_timing ? steady_now_ns() : 0ULL;
+    return prepare_and_launch_envelope(std::move(maint_env), false, now_ns, prep_start_ns);
 }
 
 context::PrefixMatch EngineCore::match_export_prefix(

@@ -36,6 +36,7 @@ struct RepeatStats {
     std::optional<double> tokens_per_round;
     double peak_kv_utilization = 0.0;
     std::uint64_t preemptions  = 0;
+    std::optional<obs::StepTimingSummary> step_timing;
 };
 
 struct PointAggregate {
@@ -61,6 +62,7 @@ struct PointAggregate {
     }
 
     [[nodiscard]] std::optional<double> overall_speculative_acceptance_rate() const;
+    [[nodiscard]] std::optional<obs::StepTimingSummary> mean_step_timing() const;
 };
 
 // Latency uses each pure, unpreempted step at exactly batch_size. Cadence and

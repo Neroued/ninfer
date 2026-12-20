@@ -69,6 +69,50 @@ std::optional<double> PointAggregate::overall_speculative_acceptance_rate() cons
     return static_cast<double>(accepted) / static_cast<double>(drafted);
 }
 
+std::optional<obs::StepTimingSummary> PointAggregate::mean_step_timing() const {
+    obs::StepTimingSummary acc{};
+    std::size_t count = 0;
+    auto add_metric   = [](obs::TimingMetricStats& dst, const obs::TimingMetricStats& src) {
+        dst.mean_ms += src.mean_ms;
+        dst.p50_ms += src.p50_ms;
+        dst.p95_ms += src.p95_ms;
+    };
+    auto div_metric = [](obs::TimingMetricStats& dst, double inv_n) {
+        dst.mean_ms *= inv_n;
+        dst.p50_ms *= inv_n;
+        dst.p95_ms *= inv_n;
+    };
+    for (const auto& r : repeats) {
+        if (!r.step_timing.has_value() || r.step_timing->samples == 0U) { continue; }
+        const auto& s = *r.step_timing;
+        acc.samples += s.samples;
+        acc.total_cadence_ns += s.total_cadence_ns;
+        acc.total_gpu_active_ns += s.total_gpu_active_ns;
+        add_metric(acc.cadence, s.cadence);
+        add_metric(acc.gpu_active, s.gpu_active);
+        add_metric(acc.host_bubble, s.host_bubble);
+        add_metric(acc.poll_commit, s.poll_commit);
+        add_metric(acc.schedule_prep, s.schedule_prep);
+        add_metric(acc.control_wire, s.control_wire);
+        add_metric(acc.stage_launch, s.stage_launch);
+        ++count;
+    }
+    if (count == 0U) { return std::nullopt; }
+    const double inv_n = 1.0 / static_cast<double>(count);
+    div_metric(acc.cadence, inv_n);
+    div_metric(acc.gpu_active, inv_n);
+    div_metric(acc.host_bubble, inv_n);
+    div_metric(acc.poll_commit, inv_n);
+    div_metric(acc.schedule_prep, inv_n);
+    div_metric(acc.control_wire, inv_n);
+    div_metric(acc.stage_launch, inv_n);
+    if (acc.total_cadence_ns > 0ULL) {
+        acc.gpu_utilization_pct = 100.0 * static_cast<double>(acc.total_gpu_active_ns) /
+                                  static_cast<double>(acc.total_cadence_ns);
+    }
+    return acc;
+}
+
 RepeatStats summarize_steps(std::span<const obs::StepCommitRecord> records,
                             std::uint32_t batch_size, std::uint64_t computed_prefill_tokens) {
     RepeatStats st;
@@ -82,8 +126,10 @@ RepeatStats summarize_steps(std::span<const obs::StepCommitRecord> records,
     std::uint64_t steady_tokens   = 0;
     std::uint64_t steady_ns       = 0;
     std::uint64_t spec_rounds     = 0;
+    bool any_timing_present       = false;
 
     for (const auto& rec : records) {
+        if (rec.timing.present) { any_timing_present = true; }
         const std::uint64_t elapsed_ns =
             (rec.committed_ns >= rec.submitted_ns) ? (rec.committed_ns - rec.submitted_ns) : 0ULL;
         if (rec.kind == obs::StepKind::Prefill) {
@@ -167,6 +213,11 @@ RepeatStats summarize_steps(std::span<const obs::StepCommitRecord> records,
     } else if (st.decode_steps > 0U) {
         st.tokens_per_round = 1.0;
     }
+    if (any_timing_present) {
+        auto tsum = obs::summarize_step_timings(records, batch_size);
+        if (tsum.samples == 0U) { tsum = obs::summarize_step_timings(records, 0U); }
+        if (tsum.samples > 0U) { st.step_timing = std::move(tsum); }
+    }
     return st;
 }
 
@@ -186,6 +237,10 @@ void write_points_json(json::Writer& w, std::span<const PointAggregate> points) 
         w.key("preemptions");
         w.val_u64(total_preemptions(pt));
         w.end_obj();
+        if (const auto st = pt.mean_step_timing(); st.has_value()) {
+            w.key("step_timing");
+            obs::write_step_timing_summary_json(w, *st);
+        }
 
         w.key("repeats");
         w.begin_arr();
@@ -230,6 +285,10 @@ void write_points_json(json::Writer& w, std::span<const PointAggregate> points) 
             w.val_f64(r.peak_kv_utilization);
             w.key("preemptions");
             w.val_u64(r.preemptions);
+            if (r.step_timing.has_value()) {
+                w.key("step_timing");
+                obs::write_step_timing_summary_json(w, *r.step_timing);
+            }
             w.end_obj();
         }
         w.end_arr();

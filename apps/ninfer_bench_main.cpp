@@ -201,6 +201,7 @@ struct BenchCliOptions {
     std::uint32_t warmup_rounds = 1U;
     std::uint32_t repeats   = 3U;
     bool profile_measured   = false;
+    bool step_timing        = false;
     float temperature       = 0.0f;
     float top_p             = 1.0f;
     std::int32_t top_k      = 1;
@@ -232,6 +233,7 @@ void print_usage() {
                  "  --warmup <0|1|true|false>                 Enable model graph/kernel startup warmup (default: 1)\n"
                  "  --repeats <N>                             Measured rounds per point (default: 3)\n"
                  "  --profile-measured                        Gate cudaProfilerStart/Stop + NVTX on 1 single point\n"
+                 "  --step-timing [0|1|true|false]            Enable per-step host/GPU timing breakdown (default: off)\n"
                  "  --temperature <f> / --top-p <f> / --top-k <N> / --presence-penalty <f> / --seed <u64>\n"
                  "  --logprobs <N>                           Return top N log probabilities (0 disables)\n"
                  "  --json-out <path>                         Write structured JSON report\n"
@@ -388,6 +390,17 @@ int main(int argc, char** argv) {
                 bopt.repeats = static_cast<std::uint32_t>(std::stoul(std::string(next())));
             } else if (arg == "--profile-measured") {
                 bopt.profile_measured = true;
+            } else if (arg == "--step-timing") {
+                if (i + 1 < argc) {
+                    const std::string_view next_v = argv[i + 1];
+                    if (next_v == "0" || next_v == "1" || next_v == "true" || next_v == "false") {
+                        bopt.step_timing = ninfer::runtime::parse_bool_flag(arg, next());
+                    } else {
+                        bopt.step_timing = true;
+                    }
+                } else {
+                    bopt.step_timing = true;
+                }
             } else if (arg == "--temperature") {
                 bopt.temperature = std::stof(std::string(next()));
             } else if (arg == "--top-p") {
@@ -502,6 +515,7 @@ int main(int argc, char** argv) {
         const auto& desc = local_inst->descriptor();
         ninfer::engine::EngineRuntimeConfig rcfg{};
         rcfg.engine = ninfer::runtime::build_engine_config(*local_inst, eng_overrides);
+        rcfg.engine.enable_step_timing = bopt.step_timing;
         if (dist_driver) rcfg.engine.vision_transfer = dist_driver->vision_transfer();
 
         ninfer::obs::BootReport boot{};
@@ -719,6 +733,44 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 results.push_back(std::move(pt));
             }
+        }
+
+        if (bopt.step_timing) {
+            std::fprintf(stdout,
+                         "\nStep Timing Breakdown (mean / p50 / p95):\n"
+                         "%-8s %-6s %-6s %-7s %-19s %-19s %-19s %-8s %-15s %-15s %-15s %-15s\n",
+                         "Prompt", "Decode", "Batch", "Samples", "Cadence(ms)", "GpuAct(ms)",
+                         "Bubble(ms)", "GpuUtil", "Poll(us)", "Sched(us)", "Wire(us)", "Launch(us)");
+            auto fmt_ms = [](const ninfer::obs::TimingMetricStats& m) {
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "%.2f/%.2f/%.2f", m.mean_ms, m.p50_ms, m.p95_ms);
+                return std::string(buf);
+            };
+            auto fmt_us = [](const ninfer::obs::TimingMetricStats& m) {
+                char buf[64];
+                std::snprintf(buf, sizeof(buf), "%.0f/%.0f/%.0f", m.mean_us(), m.p50_us(),
+                              m.p95_us());
+                return std::string(buf);
+            };
+            for (const auto& pt : results) {
+                const auto st = pt.mean_step_timing();
+                if (!st.has_value()) {
+                    std::fprintf(stdout, "%-8u %-6u %-6u %-7s -\n", pt.prompt_tokens,
+                                 pt.decode_tokens, pt.batch_size, "0");
+                    continue;
+                }
+                char util_buf[32];
+                std::snprintf(util_buf, sizeof(util_buf), "%.1f%%", st->gpu_utilization_pct);
+                std::fprintf(stdout,
+                             "%-8u %-6u %-6u %-7llu %-19s %-19s %-19s %-8s %-15s %-15s %-15s %-15s\n",
+                             pt.prompt_tokens, pt.decode_tokens, pt.batch_size,
+                             static_cast<unsigned long long>(st->samples),
+                             fmt_ms(st->cadence).c_str(), fmt_ms(st->gpu_active).c_str(),
+                             fmt_ms(st->host_bubble).c_str(), util_buf,
+                             fmt_us(st->poll_commit).c_str(), fmt_us(st->schedule_prep).c_str(),
+                             fmt_us(st->control_wire).c_str(), fmt_us(st->stage_launch).c_str());
+            }
+            std::fflush(stdout);
         }
 
         const auto free_after = ninfer::device_memory_snapshot(rank0_dev).cuda_free_bytes;

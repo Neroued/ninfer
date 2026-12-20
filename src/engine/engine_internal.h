@@ -363,10 +363,11 @@ struct EngineCore::Impl {
     bool flush_pending_head_decisions();
     bool poll_and_process_outcomes(std::uint64_t now_ns);
     void handle_discarded_flight(const InFlightStep& flight);
-    void handle_committed_flight(const InFlightStep& flight, std::uint64_t now_ns);
+    void handle_committed_flight(const InFlightStep& flight, std::uint64_t now_ns,
+                                 std::uint64_t poll_segment_start_ns = 0);
     void maybe_complete_role_switch();
     bool prepare_and_launch_envelope(model::CollectiveEnvelope env, bool is_overlap_second,
-                                     std::uint64_t now_ns);
+                                     std::uint64_t now_ns, std::uint64_t prep_start_ns = 0);
     [[nodiscard]] std::uint32_t
     count_envelope_pending_decisions(const model::CollectiveEnvelope& env) const noexcept;
     [[nodiscard]] bool

@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -196,6 +197,42 @@ enum class StepKind : std::uint8_t {
     SpeculativeVerify = 2,
 };
 
+// Zero-allocation per-step host/GPU timing breakdown (all nanoseconds; 0 when unmeasured).
+struct StepTimingBreakdown {
+    std::uint64_t poll_commit_ns   = 0;
+    std::uint64_t schedule_prep_ns = 0;
+    std::uint64_t control_wire_ns  = 0;
+    std::uint64_t stage_launch_ns  = 0;
+    std::uint64_t gpu_active_ns    = 0;
+    bool present                   = false;
+
+    friend constexpr bool operator==(StepTimingBreakdown, StepTimingBreakdown) noexcept = default;
+};
+
+struct TimingMetricStats {
+    double mean_ms = 0.0;
+    double p50_ms  = 0.0;
+    double p95_ms  = 0.0;
+
+    [[nodiscard]] double mean_us() const noexcept { return mean_ms * 1000.0; }
+    [[nodiscard]] double p50_us() const noexcept { return p50_ms * 1000.0; }
+    [[nodiscard]] double p95_us() const noexcept { return p95_ms * 1000.0; }
+};
+
+struct StepTimingSummary {
+    std::uint64_t samples = 0;
+    TimingMetricStats cadence{};
+    TimingMetricStats gpu_active{};
+    TimingMetricStats host_bubble{};
+    TimingMetricStats poll_commit{};
+    TimingMetricStats schedule_prep{};
+    TimingMetricStats control_wire{};
+    TimingMetricStats stage_launch{};
+    double gpu_utilization_pct        = 0.0;
+    std::uint64_t total_cadence_ns    = 0;
+    std::uint64_t total_gpu_active_ns = 0;
+};
+
 struct StepCommitRecord {
     StepKind kind                         = StepKind::Decode;
     std::uint32_t active_rows             = 0;
@@ -207,7 +244,16 @@ struct StepCommitRecord {
     std::uint64_t committed_ns            = 0;
     bool pure_decode                      = false; // True when zero prefill work mixed in this step
     bool preemption_occurred              = false; // True if preemption occurred since previous step
+    StepTimingBreakdown timing{};
 };
+
+// Aggregates StepTimingBreakdown samples across StepCommitRecords with timing.present == true.
+// When required_batch > 0, restricts to pure_decode steps whose active_rows == required_batch.
+[[nodiscard]] StepTimingSummary
+summarize_step_timings(std::span<const StepCommitRecord> records,
+                       std::uint32_t required_batch = 0);
+
+void write_step_timing_summary_json(json::Writer& writer, const StepTimingSummary& summary);
 
 struct StepBucketSnapshot {
     std::uint64_t steps            = 0;

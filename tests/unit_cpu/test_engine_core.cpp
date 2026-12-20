@@ -5,6 +5,8 @@
 #include "ninfer/core/task_pool.h"
 #include "ninfer/engine/engine.h"
 #include "ninfer/engine/control_bus.h"
+#include "ninfer/distributed/execution_driver.h"
+#include "ninfer/json/json.h"
 #include "ninfer/error.h"
 #include "ninfer/model/pd_transfer.h"
 #include "ninfer/text/grammar.h"
@@ -5303,4 +5305,352 @@ TEST_CASE("Multi-chunk hybrid arena with checkpoints completes without spurious 
     }
     CHECK(core.stats().preemptions == 0U);
     CHECK(core.context_store(0).capacity().device.retiring_bytes == 0U);
+}
+
+TEST_CASE("StepTimingBreakdown wire codec roundtrips disabled, enabled, and rejects truncation") {
+    // 1. Disabled timing (present == false): compact single flag byte, fields stay zero.
+    StepOutcome plain{};
+    plain.step_id                        = 101;
+    plain.flight_slot                    = 2;
+    plain.replica_id                     = 1;
+    plain.completed_ns                   = 5'000'000ULL;
+    plain.tokens_ready                   = false;
+    plain.device_retired                 = true;
+    plain.completed_epochs.compute_epoch = 101;
+    CHECK_FALSE(plain.timing.present);
+
+    const auto plain_wire = encode_step_outcome(plain);
+    const auto plain_dec  = decode_step_outcome(plain_wire);
+    CHECK_FALSE(plain_dec.timing.present);
+    CHECK(plain_dec.timing.poll_commit_ns == 0ULL);
+    CHECK(plain_dec.timing.schedule_prep_ns == 0ULL);
+    CHECK(plain_dec.timing.control_wire_ns == 0ULL);
+    CHECK(plain_dec.timing.stage_launch_ns == 0ULL);
+    CHECK(plain_dec.timing.gpu_active_ns == 0ULL);
+
+    // 2. Enabled timing (present == true): all 5 nanosecond fields survive roundtrip exactly.
+    StepOutcome timed = plain;
+    timed.timing.present          = true;
+    timed.timing.poll_commit_ns   = 11'111ULL;
+    timed.timing.schedule_prep_ns = 22'222ULL;
+    timed.timing.control_wire_ns  = 33'333ULL;
+    timed.timing.stage_launch_ns  = 44'444ULL;
+    timed.timing.gpu_active_ns    = 5'555'555ULL;
+
+    const auto timed_wire = encode_step_outcome(timed);
+    CHECK(timed_wire.size() == plain_wire.size() + 40U);
+    const auto timed_dec = decode_step_outcome(timed_wire);
+    CHECK(timed_dec.timing == timed.timing);
+
+    // 3. Truncated timing payload throws cleanly instead of UB.
+    CHECK_THROWS_AS(
+        (void)decode_step_outcome(std::span<const std::byte>(timed_wire.data(), timed_wire.size() - 4U)),
+        std::runtime_error);
+}
+
+TEST_CASE("EngineCore step timing is zero-overhead when disabled and merges split backend timing when enabled") {
+    class TimedSplitBackend final : public ExecutionBackend {
+    public:
+        std::atomic<bool> timing_flag_seen{false};
+        std::atomic<int> set_timing_calls{0};
+        std::uint64_t launch_ns     = 125'000ULL;
+        std::uint64_t gpu_active_ns = 4'200'000ULL;
+
+        void set_step_timing_enabled(bool enabled) override {
+            set_timing_calls.fetch_add(1, std::memory_order_relaxed);
+            timing_flag_seen.store(enabled, std::memory_order_release);
+        }
+        bool step_timing_enabled() const noexcept override {
+            return timing_flag_seen.load(std::memory_order_acquire);
+        }
+
+        void submit_envelope(const CollectiveEnvelope& env) override { pending_.push_back(env); }
+
+        std::vector<StepOutcome> poll_outcomes(std::uint64_t now_ns) override {
+            std::vector<StepOutcome> out;
+            if (!stage2_.empty()) {
+                for (auto& s : stage2_) {
+                    s.completed_ns = now_ns;
+                    out.push_back(std::move(s));
+                }
+                stage2_.clear();
+                return out;
+            }
+            for (const auto& env : pending_) {
+                for (const auto& cmd : env.replica_commands) {
+                    StepOutcome tok{};
+                    tok.step_id        = env.step_id;
+                    tok.flight_slot    = env.flight_slot;
+                    tok.replica_id     = cmd.replica_id;
+                    tok.completed_ns   = now_ns;
+                    tok.tokens_ready   = true;
+                    tok.device_retired = false;
+                    for (const auto& w : cmd.work) {
+                        SequenceStepOutput so{};
+                        so.request_id       = w.request_id;
+                        so.seq_id           = w.seq_id;
+                        so.generated_tokens = {42};
+                        tok.outputs.push_back(std::move(so));
+                    }
+                    out.push_back(std::move(tok));
+
+                    StepOutcome ret{};
+                    ret.step_id                        = env.step_id;
+                    ret.flight_slot                    = env.flight_slot;
+                    ret.replica_id                     = cmd.replica_id;
+                    ret.completed_ns                   = now_ns;
+                    ret.tokens_ready                   = false;
+                    ret.device_retired                 = true;
+                    ret.completed_epochs.compute_epoch = env.step_id;
+                    if (timing_flag_seen.load(std::memory_order_acquire)) {
+                        ret.timing.present         = true;
+                        ret.timing.stage_launch_ns = launch_ns;
+                        ret.timing.gpu_active_ns   = gpu_active_ns;
+                    }
+                    stage2_.push_back(std::move(ret));
+                }
+            }
+            pending_.clear();
+            return out;
+        }
+
+    private:
+        std::vector<CollectiveEnvelope> pending_;
+        std::vector<StepOutcome> stage2_;
+    };
+
+    class RecordCollector final : public StepObserver {
+    public:
+        void on_step_committed(const ninfer::obs::StepCommitRecord& rec) override {
+            records.push_back(rec);
+        }
+        std::vector<ninfer::obs::StepCommitRecord> records;
+    };
+
+    auto run_case = [&](bool enable_timing) {
+        EngineConfig cfg{};
+        cfg.topology                          = build_topology(ParallelConfig{});
+        cfg.model_spec.context_schema         = make_kv_only_schema(16, 65536);
+        cfg.model_spec.vocab_size             = 512;
+        cfg.context_config.device_arena_bytes = 8ULL << 20;
+        cfg.enable_decode_overlap             = false;
+        cfg.enable_step_timing                = enable_timing;
+
+        TimedSplitBackend backend;
+        RecordCollector obs;
+        EngineCore engine(cfg, backend, nullptr, &obs);
+
+        RequestSpec req{};
+        req.prompt_tokens        = {1, 2, 3, 4};
+        req.max_output_tokens    = 3;
+        req.sampling.ignore_eos  = true;
+        (void)engine.submit(std::move(req));
+
+        std::uint64_t t = 1'000'000ULL;
+        for (int i = 0; i < 32; ++i) {
+            (void)engine.tick(t);
+            t += 5'000'000ULL;
+        }
+        REQUIRE(obs.records.size() >= 3U);
+        return std::tuple{backend.set_timing_calls.load(), backend.timing_flag_seen.load(),
+                          std::move(obs.records)};
+    };
+
+    SUBCASE("Disabled by default leaves timing.present == false and does not touch backend") {
+        const auto [calls, flag, recs] = run_case(false);
+        CHECK(calls == 0);
+        CHECK_FALSE(flag);
+        for (const auto& rec : recs) {
+            CHECK_FALSE(rec.timing.present);
+            CHECK(rec.timing.poll_commit_ns == 0ULL);
+            CHECK(rec.timing.schedule_prep_ns == 0ULL);
+            CHECK(rec.timing.control_wire_ns == 0ULL);
+            CHECK(rec.timing.stage_launch_ns == 0ULL);
+            CHECK(rec.timing.gpu_active_ns == 0ULL);
+        }
+    }
+
+    SUBCASE("Enabled propagates to backend and merges host + split device timing") {
+        const auto [calls, flag, recs] = run_case(true);
+        CHECK(calls == 1);
+        CHECK(flag);
+        for (const auto& rec : recs) {
+            CHECK(rec.timing.present);
+            CHECK(rec.timing.schedule_prep_ns > 0ULL);
+            CHECK(rec.timing.poll_commit_ns > 0ULL);
+            CHECK(rec.timing.control_wire_ns == 0ULL);
+            CHECK(rec.timing.stage_launch_ns == 125'000ULL);
+            CHECK(rec.timing.gpu_active_ns == 4'200'000ULL);
+        }
+    }
+
+    SUBCASE("DistributedExecutionDriver propagates SetStepTiming, measures control_wire_ns, and merges ranks") {
+        ParallelConfig pcfg{};
+        pcfg.tp_size    = 2;
+        const auto topo = build_topology(pcfg);
+
+        ShmControlConfig scfg{};
+        scfg.rank_count = 1;
+        ShmControlBus shm(scfg);
+        HierarchicalControlBus bus(2, &shm, {1}, nullptr, {});
+        auto worker_fds = shm.take_worker_fds(0);
+
+        TimedSplitBackend rank0_backend;
+        rank0_backend.launch_ns     = 110'000ULL;
+        rank0_backend.gpu_active_ns = 3'800'000ULL;
+
+        TimedSplitBackend rank1_backend;
+        rank1_backend.launch_ns     = 190'000ULL;
+        rank1_backend.gpu_active_ns = 4'600'000ULL;
+
+        std::atomic<bool> stop_worker{false};
+        std::thread worker_thread([&]() {
+            ShmControlWorker worker(worker_fds);
+            (void)ninfer::distributed::run_rank_worker_loop(worker, rank1_backend, stop_worker);
+        });
+
+        RecordCollector obs;
+        {
+            ninfer::distributed::DistributedExecutionDriver driver(topo, rank0_backend, bus, {1U});
+
+            EngineConfig cfg{};
+            cfg.topology                          = topo;
+            cfg.model_spec.context_schema         = make_kv_only_schema(16, 65536);
+            cfg.model_spec.vocab_size             = 512;
+            cfg.context_config.device_arena_bytes = 8ULL << 20;
+            cfg.enable_decode_overlap             = false;
+            cfg.enable_step_timing                = true;
+
+            EngineCore engine(cfg, driver, nullptr, &obs);
+
+            RequestSpec req{};
+            req.prompt_tokens       = {1, 2, 3, 4};
+            req.max_output_tokens   = 2;
+            req.sampling.ignore_eos = true;
+            (void)engine.submit(std::move(req));
+
+            std::uint64_t t = 1'000'000ULL;
+            for (int i = 0; i < 200 && obs.records.size() < 2U; ++i) {
+                (void)engine.tick(t);
+                t += 5'000'000ULL;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        }
+
+        stop_worker.store(true, std::memory_order_release);
+        worker_thread.join();
+
+        REQUIRE(obs.records.size() >= 2U);
+        CHECK(rank0_backend.timing_flag_seen.load());
+        CHECK(rank1_backend.timing_flag_seen.load());
+        for (const auto& rec : obs.records) {
+            CHECK(rec.timing.present);
+            CHECK(rec.timing.schedule_prep_ns > 0ULL);
+            CHECK(rec.timing.poll_commit_ns > 0ULL);
+            CHECK(rec.timing.control_wire_ns > 0ULL);
+            // Critical-path max across rank 0 and rank 1.
+            CHECK(rec.timing.stage_launch_ns == 190'000ULL);
+            CHECK(rec.timing.gpu_active_ns == 4'600'000ULL);
+        }
+    }
+}
+
+TEST_CASE("obs::StepTimingSummary aggregates mean/p50/p95, clamps Overlap=1 host_bubble, and encodes JSON") {
+    using ninfer::obs::StepCommitRecord;
+    using ninfer::obs::StepKind;
+    using ninfer::obs::StepTimingBreakdown;
+
+    // 1. Disabled records yield empty summary with zero utilization.
+    const StepCommitRecord disabled_recs[]{
+        {.kind = StepKind::Decode, .active_rows = 2, .submitted_ns = 0, .committed_ns = 10'000'000ULL, .pure_decode = true},
+    };
+    const auto empty_sum = ninfer::obs::summarize_step_timings(disabled_recs);
+    CHECK(empty_sum.samples == 0U);
+    CHECK(empty_sum.gpu_utilization_pct == doctest::Approx(0.0));
+
+    // 2. Overlap=1 sequence:
+    //    Step 0 (Prefill): skipped when required_batch=4.
+    //    Step 1 (Decode B=4): [0ms, 10ms] -> cadence=10ms, gpu=9ms -> bubble=1ms.
+    //    Step 2 (Decode B=4, Overlap=1): [5ms, 15ms] -> cadence=5ms, gpu=8ms (> cadence!) -> bubble clamped to 0ms!
+    //    Step 3 (Decode B=4, Overlap=1): [10ms, 21ms] -> cadence=6ms, gpu=5ms -> bubble=1ms.
+    const StepCommitRecord recs[]{
+        StepCommitRecord{
+            .kind         = StepKind::Prefill,
+            .active_rows  = 4,
+            .submitted_ns = 0ULL,
+            .committed_ns = 20'000'000ULL,
+            .pure_decode  = false,
+            .timing       = StepTimingBreakdown{100'000ULL, 200'000ULL, 300'000ULL, 400'000ULL, 18'000'000ULL, true},
+        },
+        StepCommitRecord{
+            .kind         = StepKind::Decode,
+            .active_rows  = 4,
+            .submitted_ns = 20'000'000ULL,
+            .committed_ns = 30'000'000ULL,
+            .pure_decode  = true,
+            .timing       = StepTimingBreakdown{100'000ULL, 200'000ULL, 300'000ULL, 400'000ULL, 9'000'000ULL, true},
+        },
+        StepCommitRecord{
+            .kind         = StepKind::Decode,
+            .active_rows  = 4,
+            .submitted_ns = 25'000'000ULL,
+            .committed_ns = 35'000'000ULL,
+            .pure_decode  = true,
+            .timing       = StepTimingBreakdown{200'000ULL, 400'000ULL, 100'000ULL, 200'000ULL, 8'000'000ULL, true},
+        },
+        StepCommitRecord{
+            .kind         = StepKind::Decode,
+            .active_rows  = 4,
+            .submitted_ns = 30'000'000ULL,
+            .committed_ns = 41'000'000ULL,
+            .pure_decode  = true,
+            .timing       = StepTimingBreakdown{300'000ULL, 600'000ULL, 200'000ULL, 600'000ULL, 5'000'000ULL, true},
+        },
+    };
+
+    const auto sum = ninfer::obs::summarize_step_timings(recs, /*required_batch=*/4U);
+    REQUIRE(sum.samples == 3U);
+
+    // Cadence sorted: [5.0, 6.0, 10.0] -> mean=7.0, p50=6.0, p95=9.6
+    CHECK(sum.cadence.mean_ms == doctest::Approx(7.0));
+    CHECK(sum.cadence.p50_ms == doctest::Approx(6.0));
+    CHECK(sum.cadence.p95_ms == doctest::Approx(9.6));
+
+    // GPU active sorted: [5.0, 8.0, 9.0] -> mean=22/3, p50=8.0, p95=8.9
+    CHECK(sum.gpu_active.mean_ms == doctest::Approx(22.0 / 3.0));
+    CHECK(sum.gpu_active.p50_ms == doctest::Approx(8.0));
+    CHECK(sum.gpu_active.p95_ms == doctest::Approx(8.9));
+
+    // Host bubble sorted: [0.0, 1.0, 1.0] (Step 2 clamped from -3ms to 0ms!) -> mean=2/3, p50=1.0, p95=1.0
+    CHECK(sum.host_bubble.mean_ms == doctest::Approx(2.0 / 3.0));
+    CHECK(sum.host_bubble.p50_ms == doctest::Approx(1.0));
+    CHECK(sum.host_bubble.p95_ms == doctest::Approx(1.0));
+
+    // Sub-phases (ms):
+    CHECK(sum.poll_commit.mean_ms == doctest::Approx(0.2));
+    CHECK(sum.poll_commit.p50_ms == doctest::Approx(0.2));
+    CHECK(sum.poll_commit.p95_ms == doctest::Approx(0.29));
+    CHECK(sum.schedule_prep.mean_ms == doctest::Approx(0.4));
+    CHECK(sum.control_wire.mean_ms == doctest::Approx(0.2));
+    CHECK(sum.stage_launch.mean_ms == doctest::Approx(0.4));
+
+    // GPU utilization = 100 * (9 + 8 + 5) / (10 + 5 + 6) = 100 * 22 / 21
+    CHECK(sum.total_cadence_ns == 21'000'000ULL);
+    CHECK(sum.total_gpu_active_ns == 22'000'000ULL);
+    CHECK(sum.gpu_utilization_pct == doctest::Approx(100.0 * 22.0 / 21.0));
+
+    // JSON serialization check.
+    std::string encoded;
+    ninfer::json::Writer writer(encoded);
+    ninfer::obs::write_step_timing_summary_json(writer, sum);
+    const auto doc = ninfer::json::Doc::parse(encoded);
+    CHECK(doc.root().at("samples").as_u64() == 3U);
+    CHECK(doc.root().at("gpu_utilization_pct").as_f64() == doctest::Approx(100.0 * 22.0 / 21.0));
+    CHECK(doc.root().ptr("/cadence/mean_ms").as_f64() == doctest::Approx(7.0));
+    CHECK(doc.root().ptr("/gpu_active/p50_ms").as_f64() == doctest::Approx(8.0));
+    CHECK(doc.root().ptr("/host_bubble/p95_ms").as_f64() == doctest::Approx(1.0));
+    CHECK(doc.root().ptr("/poll_commit/mean_ms").as_f64() == doctest::Approx(0.2));
+    CHECK(doc.root().ptr("/schedule_prep/mean_ms").as_f64() == doctest::Approx(0.4));
+    CHECK(doc.root().ptr("/control_wire/mean_ms").as_f64() == doctest::Approx(0.2));
+    CHECK(doc.root().ptr("/stage_launch/mean_ms").as_f64() == doctest::Approx(0.4));
 }

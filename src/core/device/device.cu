@@ -87,9 +87,10 @@ void* create_stream_with_priority(int priority, const char* label) {
     return static_cast<void*>(s);
 }
 
-void* create_completion_event() {
-    cudaEvent_t event = nullptr;
-    const auto err = cudaEventCreateWithFlags(&event, cudaEventDisableTiming);
+void* create_completion_event(bool enable_timing = false) {
+    cudaEvent_t event        = nullptr;
+    const unsigned int flags = enable_timing ? cudaEventDefault : cudaEventDisableTiming;
+    const auto err           = cudaEventCreateWithFlags(&event, flags);
     if (err != cudaSuccess) {
         throw std::runtime_error(cuda_error_message("cudaEventCreateWithFlags failed", err));
     }
@@ -435,9 +436,9 @@ float EventTimer::stop_ms() {
     return elapsed_ms();
 }
 
-CompletionEvent::CompletionEvent(const DeviceContext& ctx) {
+CompletionEvent::CompletionEvent(const DeviceContext& ctx, bool enable_timing) {
     ctx.bind_to_current_thread();
-    event_ = create_completion_event();
+    event_ = create_completion_event(enable_timing);
 }
 
 CompletionEvent::~CompletionEvent() { destroy_event(event_); }
@@ -509,6 +510,20 @@ void CompletionEvent::synchronize() const {
     if (status != cudaSuccess) {
         throw std::runtime_error(cuda_error_message("cudaEventSynchronize failed", status));
     }
+}
+
+std::uint64_t CompletionEvent::elapsed_ns(const CompletionEvent& start,
+                                          const CompletionEvent& end) noexcept {
+    if (start.event_ == nullptr || end.event_ == nullptr) { return 0ULL; }
+    float ms = 0.0f;
+    const cudaError_t status = cudaEventElapsedTime(
+        &ms, static_cast<cudaEvent_t>(start.event_), static_cast<cudaEvent_t>(end.event_));
+    if (status != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0ULL;
+    }
+    if (!(ms > 0.0f)) { return 0ULL; }
+    return static_cast<std::uint64_t>(static_cast<double>(ms) * 1.0e6 + 0.5);
 }
 
 DeviceEnvironmentInfo query_device_environment(std::int32_t device_id) {

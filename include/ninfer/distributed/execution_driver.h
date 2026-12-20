@@ -35,6 +35,7 @@ enum class ControlOp : std::uint8_t {
     PdDisconnectPeer    = 0x0B,
     PdDisconnectInbound = 0x0C,
     PdAbortOffer        = 0x0D,
+    SetStepTiming       = 0x0E,
     Shutdown            = 0xFF,
 };
 
@@ -117,6 +118,8 @@ public:
     DistributedExecutionDriver& operator=(const DistributedExecutionDriver&) = delete;
 
     void on_execution_thread_start() override;
+    void set_step_timing_enabled(bool enabled) override;
+    [[nodiscard]] bool step_timing_enabled() const noexcept override;
     void submit_envelope(const model::CollectiveEnvelope& envelope) override;
     [[nodiscard]] std::vector<model::DecisionNeeded> poll_decisions(std::uint64_t now_ns) override;
     void submit_decisions(const model::DecisionBatch& batch) override;

@@ -284,11 +284,11 @@ private:
     void* stop_   = nullptr;
 };
 
-// Reusable non-timing event for asynchronous control transactions and stream ordering.
+// Reusable event for asynchronous control transactions, stream ordering, and optional GPU timing.
 class CompletionEvent {
 public:
     CompletionEvent() noexcept = default;
-    explicit CompletionEvent(const DeviceContext& ctx);
+    explicit CompletionEvent(const DeviceContext& ctx, bool enable_timing = false);
     ~CompletionEvent();
 
     CompletionEvent(const CompletionEvent&)            = delete;
@@ -304,6 +304,9 @@ public:
 
     [[nodiscard]] bool ready() const;
     void synchronize() const;
+    // Non-blocking elapsed time between two completed timing-enabled events (returns 0 if unavailable).
+    [[nodiscard]] static std::uint64_t elapsed_ns(const CompletionEvent& start,
+                                                  const CompletionEvent& end) noexcept;
     [[nodiscard]] void* native_event() const noexcept { return event_; }
     [[nodiscard]] explicit operator bool() const noexcept { return event_ != nullptr; }
 

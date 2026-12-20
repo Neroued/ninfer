@@ -577,12 +577,17 @@ struct DistributedExecutionDriver::Impl {
     std::vector<std::uint32_t> replica_member_counts;
 
     struct PendingRetire {
-        std::uint32_t remaining      = 0;
-        std::uint32_t flight_slot    = 0;
-        std::uint64_t max_compute_ep = 0;
-        std::uint64_t max_done_ns    = 0;
+        std::uint32_t remaining           = 0;
+        std::uint32_t flight_slot         = 0;
+        std::uint64_t max_compute_ep      = 0;
+        std::uint64_t max_done_ns         = 0;
+        std::uint64_t control_wire_ns     = 0;
+        std::uint64_t max_stage_launch_ns = 0;
+        std::uint64_t max_gpu_active_ns   = 0;
+        bool timing_present               = false;
     };
     std::unordered_map<StepReplicaKey, PendingRetire, StepReplicaKeyHash> pending_retires;
+    std::atomic<bool> step_timing_enabled{false};
 
     using RemoteOutcomes = std::vector<std::pair<std::uint32_t, model::StepOutcome>>;
     RemoteOutcomes remote_outcomes;
@@ -1509,6 +1514,11 @@ struct DistributedExecutionDriver::Impl {
             auto& pr          = it->second;
             pr.max_compute_ep = std::max(pr.max_compute_ep, o.completed_epochs.compute_epoch);
             pr.max_done_ns    = std::max(pr.max_done_ns, o.completed_ns);
+            if (o.timing.present) {
+                pr.timing_present      = true;
+                pr.max_stage_launch_ns = std::max(pr.max_stage_launch_ns, o.timing.stage_launch_ns);
+                pr.max_gpu_active_ns   = std::max(pr.max_gpu_active_ns, o.timing.gpu_active_ns);
+            }
             if (pr.remaining > 0U) { --pr.remaining; }
             if (pr.remaining == 0U) {
                 model::StepOutcome ret{};
@@ -1519,6 +1529,12 @@ struct DistributedExecutionDriver::Impl {
                 ret.tokens_ready                   = false;
                 ret.device_retired                 = true;
                 ret.completed_epochs.compute_epoch = pr.max_compute_ep;
+                if (pr.timing_present) {
+                    ret.timing.present         = true;
+                    ret.timing.control_wire_ns = pr.control_wire_ns;
+                    ret.timing.stage_launch_ns = pr.max_stage_launch_ns;
+                    ret.timing.gpu_active_ns   = pr.max_gpu_active_ns;
+                }
                 pending_retires.erase(it);
                 emit.push_back(std::move(ret));
             }
@@ -1543,7 +1559,23 @@ void DistributedExecutionDriver::on_execution_thread_start() {
     impl_->local_backend->on_execution_thread_start();
 }
 
+void DistributedExecutionDriver::set_step_timing_enabled(bool enabled) {
+    impl_->step_timing_enabled.store(enabled, std::memory_order_relaxed);
+    impl_->local_backend->set_step_timing_enabled(enabled);
+    std::vector<std::byte> frame;
+    frame.reserve(2U);
+    append_u8(frame, static_cast<std::uint8_t>(ControlOp::SetStepTiming));
+    append_u8(frame, enabled ? 1U : 0U);
+    (void)impl_->try_broadcast_control(frame);
+}
+
+bool DistributedExecutionDriver::step_timing_enabled() const noexcept {
+    return impl_->step_timing_enabled.load(std::memory_order_relaxed);
+}
+
 void DistributedExecutionDriver::submit_envelope(const model::CollectiveEnvelope& envelope) {
+    const bool timing_enabled = impl_->step_timing_enabled.load(std::memory_order_relaxed);
+    const std::uint64_t wire_t0_ns = timing_enabled ? now_steady_ns() : 0ULL;
     bool any_mask = false;
     for (const auto& rc : envelope.replica_commands) {
         for (const auto& w : rc.work) {
@@ -1631,13 +1663,20 @@ void DistributedExecutionDriver::submit_envelope(const model::CollectiveEnvelope
         return;
     }
 
+    std::uint64_t control_wire_ns = 0ULL;
+    if (timing_enabled) {
+        const std::uint64_t wire_t1_ns = now_steady_ns();
+        control_wire_ns = (wire_t1_ns >= wire_t0_ns) ? (wire_t1_ns - wire_t0_ns) : 0ULL;
+    }
+
     for (const auto& rc : envelope.replica_commands) {
         const std::uint32_t cnt =
             (rc.replica_id < impl_->replica_member_counts.size())
                 ? impl_->replica_member_counts[rc.replica_id]
                 : 1U;
         impl_->pending_retires[StepReplicaKey{envelope.step_id, rc.replica_id}] =
-            Impl::PendingRetire{cnt, envelope.flight_slot, 0U, 0U};
+            Impl::PendingRetire{cnt, envelope.flight_slot, 0U, 0U, control_wire_ns, 0U, 0U,
+                                timing_enabled};
     }
     impl_->local_backend->submit_envelope(envelope);
 }
@@ -2480,6 +2519,12 @@ int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionB
                 append_u64(ack, rpc);
                 append_u8(ack, static_cast<std::uint8_t>(status));
                 shm_worker.send_ack(rpc, 0, ack);
+                break;
+            }
+            case ControlOp::SetStepTiming: {
+                std::size_t pos = 0;
+                const bool enabled = (read_u8(body, pos) != 0U);
+                backend.set_step_timing_enabled(enabled);
                 break;
             }
             case ControlOp::Shutdown:

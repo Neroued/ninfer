@@ -156,7 +156,8 @@ void print_usage() {
         "  --log-format <fmt>           pretty | json (default: pretty)\n"
         "  --status-interval <sec>      Periodic active-traffic heartbeat seconds (0=off, default: 10)\n"
         "  --log-requests <0|1>         Log per-request summary at INFO level (default: 0)\n"
-        "  --always-return-metrics <0|1>  Include ninfer_metrics in all responses (default: 0)\n");
+        "  --always-return-metrics <0|1>  Include ninfer_metrics in all responses (default: 0)\n"
+        "  --step-timing [0|1|true|false]  Enable per-step host/GPU timing breakdown (default: off)\n");
 }
 
 } // namespace
@@ -213,6 +214,7 @@ int main(int argc, char** argv) {
         auto& cfg            = launch.serving;
         bool cli_device      = false;
         bool cli_instance_id = false;
+        bool cli_step_timing = false;
         auto& dcfg           = launch.driver;
         auto& eng_overrides = launch.engine_overrides;
         auto& fe_opts       = launch.frontend_options;
@@ -268,6 +270,17 @@ int main(int argc, char** argv) {
                 cfg.log_requests = ninfer::runtime::parse_bool_flag(arg, next());
             } else if (arg == "--always-return-metrics") {
                 cfg.always_return_metrics = ninfer::runtime::parse_bool_flag(arg, next());
+            } else if (arg == "--step-timing") {
+                if (i + 1 < argc) {
+                    const std::string_view next_v = argv[i + 1];
+                    if (next_v == "0" || next_v == "1" || next_v == "true" || next_v == "false") {
+                        cli_step_timing = ninfer::runtime::parse_bool_flag(arg, next());
+                    } else {
+                        cli_step_timing = true;
+                    }
+                } else {
+                    cli_step_timing = true;
+                }
             } else if (arg == "--batch-shape") {
                 const auto v = next();
                 if (v == "graph-bucket" || v == "graph_bucket") {
@@ -614,6 +627,7 @@ int main(int argc, char** argv) {
 
         const auto& desc = local_inst->descriptor();
         cfg.engine       = ninfer::runtime::build_engine_config(*local_inst, eng_overrides);
+        cfg.engine.enable_step_timing = cli_step_timing;
         if (dist_driver) cfg.engine.vision_transfer = dist_driver->vision_transfer();
         if (dcfg.rank0_options.enable_vision) {
             cfg.multimodal_hook = ninfer::runtime::build_multimodal_hook(*local_inst);

@@ -3,6 +3,12 @@ add_library(ninfer_glm5next STATIC
   sharding.cpp
   weights.cpp
   context_schema.cpp
+  execution/kda.cpp
+  execution/mla.cpp
+  execution/ffn.cpp
+  execution/text.cpp
+  execution/mtp.cpp
+  program/step_meta.cpp
   vision/preprocessor_config.cpp
   vision/preprocessor.cpp
   vision/media_cache.cpp

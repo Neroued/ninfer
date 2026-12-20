@@ -50,3 +50,20 @@ if(TARGET ninfer_ops_moe AND TARGET ninfer_ops_base)
     TIMEOUT 180
   )
 endif()
+
+if(TARGET ninfer_glm5next AND TARGET ninfer_ops_base AND TARGET ninfer_ops_linear AND TARGET ninfer_ops_attention)
+  ninfer_add_gpu_test(test_glm5next_vision
+    SOURCES
+      test_glm5next_vision.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/glm5next/vision/encoder.cpp
+      ${PROJECT_SOURCE_DIR}/src/models/glm5next/vision/runner.cpp
+    LIBS
+      ninfer_glm5next
+      ninfer_device
+      ninfer_comm
+      ninfer_ops_base
+      ninfer_ops_linear
+      ninfer_ops_attention
+    TIMEOUT 180
+  )
+endif()

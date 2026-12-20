@@ -108,6 +108,10 @@ __global__ void dispatch_count_and_meta_small_kernel(
         if (su > 0U) {
             auto* dst = ((tid == ep_rank) ? recv_buf : send_buf) + std::size_t(tid) * peer_stride;
             *reinterpret_cast<EpWireHeader*>(dst) = EpWireHeader{su, sr, wire_format, 0U};
+            const std::size_t sr_raw              = std::size_t(sr) * sizeof(EpWireRoute);
+            for (std::size_t pad = sr_raw; pad < sr_b; pad += sizeof(std::uint32_t)) {
+                *reinterpret_cast<std::uint32_t*>(dst + sizeof(EpWireHeader) + st_b + pad) = 0U;
+            }
         }
     }
 }
@@ -156,6 +160,10 @@ __global__ void finalize_dispatch_meta_kernel(EpDispatchMetaView meta, std::byte
     if (su > 0U) {
         auto* dst = ((p == ep_rank) ? recv_buf : send_buf) + std::size_t(p) * peer_stride;
         *reinterpret_cast<EpWireHeader*>(dst) = EpWireHeader{su, sr, wire_format, 0U};
+        const std::size_t sr_raw              = std::size_t(sr) * sizeof(EpWireRoute);
+        for (std::size_t pad = sr_raw; pad < sr_b; pad += sizeof(std::uint32_t)) {
+            *reinterpret_cast<std::uint32_t*>(dst + sizeof(EpWireHeader) + st_b + pad) = 0U;
+        }
     }
 }
 
@@ -200,6 +208,11 @@ __device__ __forceinline__ void quantize_token_fp8_group128(const __nv_bfloat16*
         }
         __syncthreads();
     }
+    const std::uint32_t scale_slots =
+        static_cast<std::uint32_t>(align16_dev(std::size_t(groups) * sizeof(float)) / sizeof(float));
+    if (threadIdx.x < scale_slots - groups) { dst_scales[groups + threadIdx.x] = 0.0F; }
+    const std::uint32_t fp8_pad = static_cast<std::uint32_t>(align16_dev(hidden)) - hidden;
+    if (threadIdx.x < fp8_pad) { dst_fp8[hidden + threadIdx.x] = __nv_fp8_e4m3(0.0F); }
 }
 
 // The MoE hidden width, wire header and peer stride preserve uint4 alignment.

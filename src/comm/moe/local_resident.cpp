@@ -63,7 +63,13 @@ public:
         if (local_tokens == 0U) { return MoeOverflowResult{false, 0}; }
 
         WorkspaceArena arena(workspace);
-        const bool etp_reduce = (spec_.etp_size > 1 && spec_.etp_group != nullptr);
+        if (input.skip_etp_all_reduce && spec_.etp_size > 1 &&
+            input.epilogue == ops::MoeEpilogue::AddResidual) {
+            throw std::invalid_argument(
+                "LocalResidentMoeBackend: skip_etp_all_reduce requires MoeEpilogue::Write");
+        }
+        const bool etp_reduce =
+            (spec_.etp_size > 1 && spec_.etp_group != nullptr && !input.skip_etp_all_reduce);
         const auto inner_ep   = etp_reduce ? ops::MoeEpilogue::Write : input.epilogue;
         auto inner_opts       = input.exec_options;
         if (etp_reduce) { inner_opts.aux_residual = nullptr; }

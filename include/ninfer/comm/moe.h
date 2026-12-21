@@ -113,6 +113,9 @@ struct MoeDispatchInput {
     std::uint32_t slot_tokens              = 0;     // 0 => hidden.ne[1]; uniform per-rank slot across EP
     bool ep_input_replicated               = false; // True iff all ranks in ep_group hold identical input
     bool graph_capture_mode                = false; // Suppresses host-syncing overflow readbacks
+    // True when the caller immediately follows EP=1, ETP>1 MoE with a ReduceScatter across the
+    // same group (e.g. Sequence Parallelism), replacing AllReduce+slice with direct ReduceScatter.
+    bool skip_etp_all_reduce               = false;
 };
 
 // Dynamic EPLB placement update table (no fixed peer/expert upper bound).

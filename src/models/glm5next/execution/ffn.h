@@ -38,6 +38,7 @@ struct MoeDispatchParams {
     bool ep_input_replicated  = false;
     bool graph_capture_mode   = false;
     bool zero_source          = false;
+    bool skip_etp_all_reduce  = false;
 };
 
 [[nodiscard]] std::size_t moe_backend_workspace_bytes(const Glm5NextConfig& cfg,

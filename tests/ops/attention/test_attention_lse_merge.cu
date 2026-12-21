@@ -1185,3 +1185,43 @@ TEST_CASE("attention_cp_pack_o_lse & attention_lse_merge_packed: validation erro
     CHECK_THROWS_AS(attention_lse_merge_packed(t_pack_h, P, t_out, exec, nullptr, &t_l), std::invalid_argument);
     CHECK_THROWS_AS(attention_lse_merge_packed(t_pack_h, P, t_out, exec, nullptr, &t_out), std::invalid_argument);
 }
+
+TEST_CASE("attention_lse_merge: non-multiple-of-256 tail warp-shuffle safety (D=192, R=32)") {
+    DeviceContext ctx(0);
+    auto exec = ctx.compute_view();
+    for (const std::int32_t D : {192, 48}) {
+        const std::int32_t Hq = 4, T = 3, R = 32;
+        const std::size_t rows = static_cast<std::size_t>(Hq) * T;
+        std::vector<std::uint16_t> h_o(static_cast<std::size_t>(R) * rows * D);
+        std::vector<float> h_l(static_cast<std::size_t>(R) * rows);
+        std::vector<std::uint16_t> h_g(rows * D);
+        std::uint64_t seq = 777U + static_cast<std::uint64_t>(D);
+        for (auto& x : h_o) { x = float_to_bf16_bits_rn(uniform_f32(seq++, 19U, -1.0F, 1.0F)); }
+        for (auto& x : h_l) { x = uniform_f32(seq++, 23U, -3.0F, 3.0F); }
+        for (auto& x : h_g) { x = float_to_bf16_bits_rn(uniform_f32(seq++, 29U, -1.0F, 1.0F)); }
+
+        DeviceBuffer d_o(ctx.device_id(), h_o.size() * 2U);
+        DeviceBuffer d_l(ctx.device_id(), h_l.size() * 4U);
+        DeviceBuffer d_g(ctx.device_id(), h_g.size() * 2U);
+        DeviceBuffer d_out(ctx.device_id(), rows * D * 2U);
+        DeviceBuffer d_lse_out(ctx.device_id(), rows * 4U);
+        h2d(d_o.data(), h_o.data(), d_o.size());
+        h2d(d_l.data(), h_l.data(), d_l.size());
+        h2d(d_g.data(), h_g.data(), d_g.size());
+
+        Tensor t_o(d_o.span(), DType::BF16, {D, Hq, T, R});
+        Tensor t_l(d_l.span(), DType::FP32, {Hq, T, R});
+        Tensor t_g(d_g.span(), DType::BF16, {D, Hq, T});
+        Tensor t_out(d_out.span(), DType::BF16, {D, Hq, T});
+        Tensor t_lse_out(d_lse_out.span(), DType::FP32, {Hq, T});
+
+        attention_lse_merge(t_o, t_l, t_out, exec, &t_g, &t_lse_out);
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+
+        std::vector<std::uint16_t> got_o(rows * D);
+        std::vector<float> got_l(rows);
+        d2h(got_o.data(), d_out.data(), d_out.size());
+        d2h(got_l.data(), d_lse_out.data(), d_lse_out.size());
+        verify_packed_output_vs_ref(h_o, h_l, h_g, got_o, got_l, D, Hq, T, R, true, true, 0.02, 0.015);
+    }
+}

@@ -114,7 +114,8 @@ std::optional<obs::StepTimingSummary> PointAggregate::mean_step_timing() const {
 }
 
 RepeatStats summarize_steps(std::span<const obs::StepCommitRecord> records,
-                            std::uint32_t batch_size, std::uint64_t computed_prefill_tokens) {
+                            std::uint32_t batch_size, std::uint64_t computed_prefill_tokens,
+                            bool timing_prefill_only) {
     RepeatStats st;
     st.computed_prefill_tokens      = computed_prefill_tokens;
     std::uint64_t prefill_ns        = 0;
@@ -214,8 +215,8 @@ RepeatStats summarize_steps(std::span<const obs::StepCommitRecord> records,
         st.tokens_per_round = 1.0;
     }
     if (any_timing_present) {
-        auto tsum = obs::summarize_step_timings(records, batch_size);
-        if (tsum.samples == 0U) { tsum = obs::summarize_step_timings(records, 0U); }
+        auto tsum = timing_prefill_only ? obs::summarize_step_timings(records, 0U)
+                                        : obs::summarize_step_timings(records, batch_size);
         if (tsum.samples > 0U) { st.step_timing = std::move(tsum); }
     }
     return st;

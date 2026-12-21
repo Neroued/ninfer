@@ -69,7 +69,8 @@ struct PointAggregate {
 // throughput use intervals between consecutive such commits.
 [[nodiscard]] RepeatStats summarize_steps(std::span<const obs::StepCommitRecord> records,
                                           std::uint32_t batch_size,
-                                          std::uint64_t computed_prefill_tokens);
+                                          std::uint64_t computed_prefill_tokens,
+                                          bool timing_prefill_only = false);
 
 void write_points_json(json::Writer& w, std::span<const PointAggregate> points);
 void write_points_csv(std::ostream& f, std::span<const PointAggregate> points);

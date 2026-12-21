@@ -121,7 +121,8 @@ Glm5NextMtpExecutor::Glm5NextMtpExecutor(const Glm5NextConfig& cfg,
         moe_bytes_ = moe_backend_workspace_bytes(cfg_, w_.mtp.moe, rank_, parallel_comm_, nullptr,
                                                  max_batch, replicated_, comm::MoeRegime::Decode);
     } else {
-        auto plugin = comm::MoeBackendRegistry::instance().select(spec);
+        auto plugin =
+            comm::MoeBackendRegistry::instance().resolve(spec, comm_.moe_decode_backend);
         if (!plugin) { throw std::runtime_error("glm5next MTP: no matching MoE backend"); }
         backend_ = plugin->create(spec);
         backend_->prepare(spec);

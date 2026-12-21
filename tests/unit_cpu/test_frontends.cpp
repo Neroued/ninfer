@@ -1549,4 +1549,217 @@ TEST_CASE("GlmOutputDecoder: strict </think>, streaming GLM XML -> JSON, embedde
     }
 }
 
+TEST_CASE("Prefix cache leading system anchor marks all contiguous leading system blocks and excludes mid-conversation system") {
+    auto make_byte_level_tokenizer = []() {
+        std::vector<int> bs;
+        for (int b = 33; b <= 126; ++b) bs.push_back(b);
+        for (int b = 161; b <= 172; ++b) bs.push_back(b);
+        for (int b = 174; b <= 255; ++b) bs.push_back(b);
+        std::vector<int> cs = bs;
+        int n               = 0;
+        for (int b = 0; b < 256; ++b) {
+            if (std::find(bs.begin(), bs.end(), b) == bs.end()) {
+                bs.push_back(b);
+                cs.push_back(256 + n);
+                ++n;
+            }
+        }
+        auto cp_to_utf8 = [](int cp) {
+            std::string s;
+            if (cp < 0x80) {
+                s.push_back(static_cast<char>(cp));
+            } else if (cp < 0x800) {
+                s.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+                s.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            }
+            return s;
+        };
+        std::string out;
+        ninfer::json::Writer w(out);
+        w.begin_obj();
+        w.key("version");
+        w.val_str("1.0");
+        w.key("added_tokens");
+        w.begin_arr();
+        w.end_arr();
+        w.key("normalizer");
+        w.val_null();
+        w.key("pre_tokenizer");
+        w.begin_obj();
+        w.key("type");
+        w.val_str("Sequence");
+        w.key("pretokenizers");
+        w.begin_arr();
+        for (const char* rx : {"\\p{N}{1,3}", "[\\p{Han}]", "\\S+"}) {
+            w.begin_obj();
+            w.key("type");
+            w.val_str("Split");
+            w.key("pattern");
+            w.begin_obj();
+            w.key("Regex");
+            w.val_str(rx);
+            w.end_obj();
+            w.key("behavior");
+            w.val_str("Isolated");
+            w.key("invert");
+            w.val_bool(false);
+            w.end_obj();
+        }
+        w.begin_obj();
+        w.key("type");
+        w.val_str("ByteLevel");
+        w.key("add_prefix_space");
+        w.val_bool(false);
+        w.key("use_regex");
+        w.val_bool(false);
+        w.end_obj();
+        w.end_arr();
+        w.end_obj();
+        w.key("decoder");
+        w.begin_obj();
+        w.key("type");
+        w.val_str("ByteLevel");
+        w.end_obj();
+        w.key("model");
+        w.begin_obj();
+        w.key("type");
+        w.val_str("BPE");
+        w.key("vocab");
+        w.begin_obj();
+        for (std::size_t i = 0; i < bs.size(); ++i) {
+            w.key(cp_to_utf8(cs[i]));
+            w.val_i64(bs[i]);
+        }
+        w.end_obj();
+        w.key("merges");
+        w.begin_arr();
+        w.end_arr();
+        w.end_obj();
+        w.end_obj();
+        return std::make_shared<ninfer::text::Tokenizer>(ninfer::text::TokenizerResources{out, "{}"});
+    };
+
+    const auto tok = make_byte_level_tokenizer();
+    const std::string large_sys(160, 'S');
+
+    // 1. GLM: default template emits synthetic leading `<|system|>Reasoning Effort: Max` followed by
+    //    a large second `<|system|>` block with tools; BOTH leading system segments must be marked
+    //    `is_system_or_tools_end=true`, while a mid-conversation `system` after `user`/`assistant`
+    //    must have `is_system_or_tools_end=false`.
+    for (const bool with_tokenizer : {false, true}) {
+        CAPTURE(with_tokenizer);
+        TextFrontendConfig cfg;
+        cfg.model_id     = "glm-5.3-flash";
+        cfg.block_tokens = 64;
+        if (with_tokenizer) cfg.tokenizer = tok;
+        auto fe = FrontendRegistry::instance().get("glm").create(cfg);
+
+        const auto req = parse_openai_chat_request(std::string(R"({
+            "model": "glm-5.3-flash",
+            "messages": [
+                {"role": "system", "content": ")") + large_sys + R"("},
+                {"role": "user", "content": "first user turn"},
+                {"role": "assistant", "content": "first assistant reply"},
+                {"role": "system", "content": "mid-conversation system reminder"},
+                {"role": "user", "content": "second user turn"}
+            ],
+            "tools": [
+                {"type": "function", "function": {
+                    "name": "search_docs",
+                    "description": "Search internal documentation and return matching snippets",
+                    "parameters": {"type": "object", "properties": {"query": {"type": "string"}}}
+                }}
+            ]
+        })");
+        const auto pp = fe->prepare_prompt(req);
+        CHECK(pp.rendered_prompt.starts_with("[gMASK]<sop><|system|>Reasoning Effort: Max"));
+        // glm.jinja emits 3 consecutive leading `<|system|>` blocks when reasoning_effort + tools +
+        // system message are all present, followed by user, assistant, mid-conversation system, user.
+        REQUIRE(pp.semantic_boundaries.size() == 7U);
+        CHECK(pp.semantic_boundaries[0].role == "system");
+        CHECK(pp.semantic_boundaries[0].is_system_or_tools_end);
+        CHECK(pp.semantic_boundaries[1].role == "system");
+        CHECK(pp.semantic_boundaries[1].is_system_or_tools_end);
+        CHECK(pp.semantic_boundaries[2].role == "system");
+        CHECK(pp.semantic_boundaries[2].is_system_or_tools_end);
+        // Leading system boundaries advance strictly and cover the full system+tools prompt (>= 64 tok).
+        CHECK(pp.semantic_boundaries[1].token_offset > pp.semantic_boundaries[0].token_offset);
+        CHECK(pp.semantic_boundaries[2].token_offset > pp.semantic_boundaries[1].token_offset);
+        CHECK(pp.semantic_boundaries[2].token_offset >= 64U);
+        CHECK(pp.semantic_boundaries[3].role == "user");
+        CHECK_FALSE(pp.semantic_boundaries[3].is_system_or_tools_end);
+        CHECK(pp.semantic_boundaries[4].role == "assistant");
+        CHECK_FALSE(pp.semantic_boundaries[4].is_system_or_tools_end);
+        CHECK(pp.semantic_boundaries[5].role == "system");
+        CHECK_FALSE(pp.semantic_boundaries[5].is_system_or_tools_end);
+        CHECK(pp.semantic_boundaries[6].role == "user");
+        CHECK_FALSE(pp.semantic_boundaries[6].is_system_or_tools_end);
+    }
+
+    // 2. Qwen: consecutive leading `system` messages (and Responses `instructions` + `system`) mark
+    //    all leading `system` segments as `is_system_or_tools_end=true`, while a mid-conversation
+    //    `system` after `user`/`assistant` (or after leading `user`) is NOT marked.
+    for (const bool with_tokenizer : {false, true}) {
+        CAPTURE(with_tokenizer);
+        TextFrontendConfig cfg;
+        cfg.model_id     = "qwen3.5";
+        cfg.block_tokens = 64;
+        if (with_tokenizer) cfg.tokenizer = tok;
+        auto fe = FrontendRegistry::instance().get("qwen").create(cfg);
+
+        const auto req = parse_openai_chat_request(std::string(R"({
+            "model": "qwen3.5",
+            "messages": [
+                {"role": "system", "content": "Reasoning Effort: Max"},
+                {"role": "system", "content": ")") + large_sys + R"("},
+                {"role": "user", "content": "first user turn"},
+                {"role": "assistant", "content": "first assistant reply"},
+                {"role": "system", "content": "mid-conversation system reminder"},
+                {"role": "user", "content": "second user turn"}
+            ],
+            "tools": [
+                {"type": "function", "function": {
+                    "name": "lookup",
+                    "description": "Look up a key in the index",
+                    "parameters": {"type": "object", "properties": {"key": {"type": "string"}}}
+                }}
+            ]
+        })");
+        const auto pp = fe->prepare_prompt(req);
+        REQUIRE(pp.semantic_boundaries.size() == 6U);
+        CHECK(pp.semantic_boundaries[0].role == "system");
+        CHECK(pp.semantic_boundaries[0].is_system_or_tools_end);
+        CHECK(pp.semantic_boundaries[1].role == "system");
+        CHECK(pp.semantic_boundaries[1].is_system_or_tools_end);
+        CHECK(pp.semantic_boundaries[1].token_offset > pp.semantic_boundaries[0].token_offset);
+        CHECK(pp.semantic_boundaries[1].token_offset >= 64U);
+        CHECK(pp.semantic_boundaries[2].role == "user");
+        CHECK_FALSE(pp.semantic_boundaries[2].is_system_or_tools_end);
+        CHECK(pp.semantic_boundaries[3].role == "assistant");
+        CHECK_FALSE(pp.semantic_boundaries[3].is_system_or_tools_end);
+        CHECK(pp.semantic_boundaries[4].role == "system");
+        CHECK_FALSE(pp.semantic_boundaries[4].is_system_or_tools_end);
+        CHECK(pp.semantic_boundaries[5].role == "user");
+        CHECK_FALSE(pp.semantic_boundaries[5].is_system_or_tools_end);
+
+        // No leading system: a later `system` message after `user` must NOT be marked.
+        const auto no_lead = parse_openai_chat_request(R"({
+            "model": "qwen3.5",
+            "messages": [
+                {"role": "user", "content": "hello"},
+                {"role": "system", "content": "late system note"},
+                {"role": "user", "content": "world"}
+            ]
+        })");
+        const auto pp_no_lead = fe->prepare_prompt(no_lead);
+        REQUIRE(pp_no_lead.semantic_boundaries.size() == 3U);
+        CHECK(pp_no_lead.semantic_boundaries[0].role == "user");
+        CHECK_FALSE(pp_no_lead.semantic_boundaries[0].is_system_or_tools_end);
+        CHECK(pp_no_lead.semantic_boundaries[1].role == "system");
+        CHECK_FALSE(pp_no_lead.semantic_boundaries[1].is_system_or_tools_end);
+        CHECK(pp_no_lead.semantic_boundaries[2].role == "user");
+        CHECK_FALSE(pp_no_lead.semantic_boundaries[2].is_system_or_tools_end);
+    }
+}
+
 } // namespace

@@ -11,6 +11,7 @@
 #include "ninfer/serve/server.h"
 
 #include <atomic>
+#include <charconv>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -34,6 +35,17 @@ ninfer::ServingRole parse_role(std::string_view r) {
     if (r == "unified" || r == "Unified") return ninfer::ServingRole::Unified;
     throw std::invalid_argument("invalid --role (expected unified | prefill | decode): " +
                                 std::string(r));
+}
+
+std::uint32_t parse_positive_u32(std::string_view flag, std::string_view value) {
+    std::uint32_t parsed = 0U;
+    const auto* end      = value.data() + value.size();
+    const auto [ptr, ec] = std::from_chars(value.data(), end, parsed);
+    if (ec != std::errc{} || ptr != end || parsed == 0U) {
+        throw std::invalid_argument(std::string(flag) + " must be an integer >= 1, got '" +
+                                    std::string(value) + "'");
+    }
+    return parsed;
 }
 
 std::vector<std::uint32_t> parse_u32_csv(std::string_view s) {
@@ -84,6 +96,7 @@ void print_usage() {
         "\nServer & Frontend:\n"
         "  --host <addr>                HTTP bind host (default: 0.0.0.0)\n"
         "  --port <port>                HTTP bind port (default: 8000)\n"
+        "  --frontend-threads <N>       HTTP frontend worker threads (>= 1, default: auto clamp(cores/2, 4, 16))\n"
         "  --role <role>                Serving role: unified | prefill | decode\n"
         "  --instance-id <id>           Cluster instance identifier (default: serve-0 or <role>-<port>)\n"
         "  --model <id>                 Served model identifier (default: artifact filename stem)\n"
@@ -105,6 +118,8 @@ void print_usage() {
         "  --max-batch <N>              Max concurrent batch size (default: 64)\n"
         "  --prefill-chunk <N>          Max prefill tokens per step (default: 1024)\n"
         "  --min-pp-chunk <N>           Min adaptive PP Prefill quantum (0=fixed, default: 512)\n"
+        "  --max-prefill-wait-steps <N> Max decode steps before forcing waiting prefill (>= 1, default: 1)\n"
+        "  --max-consecutive-prefill-steps <N>  Max consecutive prefill steps when decode waits (>= 1, default: 4)\n"
         "  --graph <0|1>                Enable CUDA/CoreX Graph decode/verify (default: 1)\n"
         "  --warmup <0|1|true|false>    Enable startup Prefill/Graph/Vision warmup (default: 1)\n"
         "  --prefix-cache <0|1>         Enable Radix prefix cache reuse (default: 1)\n"
@@ -250,6 +265,8 @@ int main(int argc, char** argv) {
                 cfg.http.bind_host = std::string(next());
             } else if (arg == "--port") {
                 cfg.http.port = static_cast<std::uint16_t>(std::stoul(std::string(next())));
+            } else if (arg == "--frontend-threads") {
+                cfg.frontend_threads = parse_positive_u32(arg, next());
             } else if (arg == "--model") {
                 cfg.model_id = std::string(next());
             } else if (arg == "--family") {
@@ -293,6 +310,11 @@ int main(int argc, char** argv) {
             } else if (arg == "--min-pp-chunk") {
                 eng_overrides.min_pp_chunk_tokens =
                     static_cast<std::uint32_t>(std::stoul(std::string(next())));
+            } else if (arg == "--max-prefill-wait-steps") {
+                cfg.engine.scheduler.max_prefill_wait_steps = parse_positive_u32(arg, next());
+            } else if (arg == "--max-consecutive-prefill-steps") {
+                cfg.engine.scheduler.max_consecutive_prefill_steps =
+                    parse_positive_u32(arg, next());
             } else if (arg == "--spec-adaptive") {
                 eng_overrides.spec_adaptive = ninfer::runtime::parse_bool_flag(arg, next());
             } else if (arg == "--spec-min-expand") {
@@ -625,8 +647,12 @@ int main(int argc, char** argv) {
             local_inst   = single_instance.get();
         }
 
-        const auto& desc = local_inst->descriptor();
-        cfg.engine       = ninfer::runtime::build_engine_config(*local_inst, eng_overrides);
+        const auto& desc                         = local_inst->descriptor();
+        const auto max_prefill_wait_steps        = cfg.engine.scheduler.max_prefill_wait_steps;
+        const auto max_consecutive_prefill_steps = cfg.engine.scheduler.max_consecutive_prefill_steps;
+        cfg.engine = ninfer::runtime::build_engine_config(*local_inst, eng_overrides);
+        cfg.engine.scheduler.max_prefill_wait_steps        = max_prefill_wait_steps;
+        cfg.engine.scheduler.max_consecutive_prefill_steps = max_consecutive_prefill_steps;
         cfg.engine.enable_step_timing = cli_step_timing;
         if (dist_driver) cfg.engine.vision_transfer = dist_driver->vision_transfer();
         if (dcfg.rank0_options.enable_vision) {

@@ -29,7 +29,25 @@ std::int32_t control_slot_rows(KdaControlSlot slot, std::int32_t local_heads,
 bool can_use_control_linear_split(const KdaLayerWeights& w, std::int32_t local_heads,
                                   std::int32_t lowrank) noexcept {
     if (!w.control_fused) { return false; }
-    const std::int32_t align = (w.control.weight.qtype == QType::BF16) ? 16 : 128;
+    const auto& cw     = w.control.weight;
+    std::int32_t align = 128;
+    switch (cw.layout) {
+    case QuantLayout::Contiguous:
+    case QuantLayout::RowSplit:
+    case QuantLayout::RowGroupScale:
+        align = 16;
+        break;
+    case QuantLayout::RowScale:
+        align = (cw.k % 128 == 0) ? 16 : 32;
+        break;
+    case QuantLayout::BlockScaleM64K64:
+        align = 64;
+        break;
+    case QuantLayout::BlockScaleM128K128:
+    default:
+        align = 128;
+        break;
+    }
     return (local_heads % align) == 0 && (lowrank % align) == 0;
 }
 
@@ -187,7 +205,7 @@ void run_kda(const TextConfig& cfg, const Glm5NextContextLayout& ctx, const KdaL
             const ops::CausalConvOptions conv_opts{
                 .width         = static_cast<std::int32_t>(cfg.kda.conv_width),
                 .apply_silu    = true,
-                .pdl_dependent = false,
+                .pdl_dependent = true,
             };
             if (step.ragged != nullptr) {
                 ops::causal_conv1d_silu(qkv_buf, w.convolution, *step.ragged, conv_state,

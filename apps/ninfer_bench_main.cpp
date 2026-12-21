@@ -75,6 +75,17 @@ double ms_since(SteadyClock::time_point t0) noexcept {
     return std::chrono::duration<double, std::milli>(SteadyClock::now() - t0).count();
 }
 
+std::uint32_t parse_positive_u32(std::string_view flag, std::string_view value) {
+    std::uint32_t parsed = 0U;
+    const auto* end      = value.data() + value.size();
+    const auto [ptr, ec] = std::from_chars(value.data(), end, parsed);
+    if (ec != std::errc{} || ptr != end || parsed == 0U) {
+        throw std::invalid_argument(std::string(flag) + " must be an integer >= 1, got '" +
+                                    std::string(value) + "'");
+    }
+    return parsed;
+}
+
 std::vector<std::uint32_t> parse_u32_csv(std::string_view s) {
     std::vector<std::uint32_t> out;
     std::size_t p = 0;
@@ -242,6 +253,8 @@ void print_usage() {
                  "  --host-headroom <auto|SZ>    Target free host memory (default auto, 0 disables)\n"
                  "  --device-memory-budget <SZ>  Explicit process device memory ceiling\n"
                  "  --media-cache <auto|SZ>      Per-producer media cache (auto 512 MiB discrete, 0 unified or text-only)\n"
+                 "  --max-prefill-wait-steps <N> Max decode steps before forcing waiting prefill (>= 1, default: 1)\n"
+                 "  --max-consecutive-prefill-steps <N>  Max consecutive prefill steps when decode waits (>= 1, default: 4)\n"
                  "  (All standard ninfer-serve model/kv/speculative/graph/memory/parallel flags are supported.)\n");
 }
 
@@ -439,6 +452,12 @@ int main(int argc, char** argv) {
             } else if (arg == "--min-pp-chunk") {
                 eng_overrides.min_pp_chunk_tokens =
                     static_cast<std::uint32_t>(std::stoul(std::string(next())));
+            } else if (arg == "--max-prefill-wait-steps") {
+                launch.serving.engine.scheduler.max_prefill_wait_steps =
+                    parse_positive_u32(arg, next());
+            } else if (arg == "--max-consecutive-prefill-steps") {
+                launch.serving.engine.scheduler.max_consecutive_prefill_steps =
+                    parse_positive_u32(arg, next());
             } else if (arg == "--spec-adaptive") {
                 eng_overrides.spec_adaptive = ninfer::runtime::parse_bool_flag(arg, next());
             } else {
@@ -515,6 +534,10 @@ int main(int argc, char** argv) {
         const auto& desc = local_inst->descriptor();
         ninfer::engine::EngineRuntimeConfig rcfg{};
         rcfg.engine = ninfer::runtime::build_engine_config(*local_inst, eng_overrides);
+        rcfg.engine.scheduler.max_prefill_wait_steps =
+            launch.serving.engine.scheduler.max_prefill_wait_steps;
+        rcfg.engine.scheduler.max_consecutive_prefill_steps =
+            launch.serving.engine.scheduler.max_consecutive_prefill_steps;
         rcfg.engine.enable_step_timing = bopt.step_timing;
         if (dist_driver) rcfg.engine.vision_transfer = dist_driver->vision_transfer();
 

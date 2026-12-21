@@ -250,6 +250,8 @@ public:
     void on_execution_thread_start() override;
     void set_step_timing_enabled(bool enabled) override;
     [[nodiscard]] bool step_timing_enabled() const noexcept override;
+    // Reset retired compute_epoch watermark after warmup steps have fully retired.
+    void reset_epoch_watermark();
     void submit_envelope(const model::CollectiveEnvelope& envelope) override;
     [[nodiscard]] std::vector<model::DecisionNeeded> poll_decisions(std::uint64_t now_ns) override;
     void submit_decisions(const model::DecisionBatch& batch) override;
@@ -305,6 +307,8 @@ private:
         CompletionEvent retire_event;
         CompletionEvent timing_start_event;
         CompletionEvent timing_end_event;
+        CompletionEvent timing_resume_start_event;
+        CompletionEvent timing_resume_end_event;
         PinnedHostBuffer output_staging;
         std::vector<ResolvedStateBinding> resolved_states;
         model::StepCommand command{};
@@ -322,6 +326,7 @@ private:
         bool decision_emitted         = false;
         bool timing_active            = false;
         bool timing_end_recorded      = false;
+        bool timing_resume_recorded   = false;
 
         FlightState(const DeviceContext& ctx, std::size_t output_bytes);
 

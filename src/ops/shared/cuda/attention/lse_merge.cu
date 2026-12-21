@@ -275,11 +275,14 @@ __global__ void attention_lse_merge_kernel(const std::uint8_t* __restrict__ part
         }
         *reinterpret_cast<std::uint32_t*>(dst + lane * 2) = common::pack_bf16x2(acc0, acc1);
     } else if (vec_aligned && (head_dim & 7) == 0) {
-        for (std::int32_t d = lane * 8; d < head_dim; d += 256) {
-            float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        // Iterate full warp chunks so all 32 lanes participate in rank_weight's __shfl_sync.
+        for (std::int32_t base = 0; base < head_dim; base += 256) {
+            const std::int32_t d = base + lane * 8;
+            const bool active    = (d < head_dim);
+            float acc[8]         = {0, 0, 0, 0, 0, 0, 0, 0};
             for (std::int32_t r = 0; r < ranks; ++r) {
                 const float wr = rank_weight(r);
-                if (wr == 0.0F) { continue; }
+                if (!active || wr == 0.0F) { continue; }
                 const uint4 raw = common::load_vec<uint4>(rank_out_ptr(r) + d);
                 const float2 f0 = common::bf16x2_bits_to_float2(raw.x);
                 const float2 f1 = common::bf16x2_bits_to_float2(raw.y);
@@ -290,36 +293,42 @@ __global__ void attention_lse_merge_kernel(const std::uint8_t* __restrict__ part
                 acc[4] = __fmaf_rn(f2.x, wr, acc[4]); acc[5] = __fmaf_rn(f2.y, wr, acc[5]);
                 acc[6] = __fmaf_rn(f3.x, wr, acc[6]); acc[7] = __fmaf_rn(f3.y, wr, acc[7]);
             }
+            if (active) {
 #pragma unroll
-            for (int i = 0; i < 8; ++i) { acc[i] *= inv_l; }
-            if (gptr != nullptr) {
-                const uint4 graw = common::load_vec<uint4>(gptr + d);
-                const float2 g0  = common::bf16x2_bits_to_float2(graw.x);
-                const float2 g1  = common::bf16x2_bits_to_float2(graw.y);
-                const float2 g2  = common::bf16x2_bits_to_float2(graw.z);
-                const float2 g3  = common::bf16x2_bits_to_float2(graw.w);
-                acc[0] *= common::sigmoid(g0.x); acc[1] *= common::sigmoid(g0.y);
-                acc[2] *= common::sigmoid(g1.x); acc[3] *= common::sigmoid(g1.y);
-                acc[4] *= common::sigmoid(g2.x); acc[5] *= common::sigmoid(g2.y);
-                acc[6] *= common::sigmoid(g3.x); acc[7] *= common::sigmoid(g3.y);
+                for (int i = 0; i < 8; ++i) { acc[i] *= inv_l; }
+                if (gptr != nullptr) {
+                    const uint4 graw = common::load_vec<uint4>(gptr + d);
+                    const float2 g0  = common::bf16x2_bits_to_float2(graw.x);
+                    const float2 g1  = common::bf16x2_bits_to_float2(graw.y);
+                    const float2 g2  = common::bf16x2_bits_to_float2(graw.z);
+                    const float2 g3  = common::bf16x2_bits_to_float2(graw.w);
+                    acc[0] *= common::sigmoid(g0.x); acc[1] *= common::sigmoid(g0.y);
+                    acc[2] *= common::sigmoid(g1.x); acc[3] *= common::sigmoid(g1.y);
+                    acc[4] *= common::sigmoid(g2.x); acc[5] *= common::sigmoid(g2.y);
+                    acc[6] *= common::sigmoid(g3.x); acc[7] *= common::sigmoid(g3.y);
+                }
+                common::store_vec(dst + d,
+                                  make_uint4(common::pack_bf16x2(acc[0], acc[1]),
+                                             common::pack_bf16x2(acc[2], acc[3]),
+                                             common::pack_bf16x2(acc[4], acc[5]),
+                                             common::pack_bf16x2(acc[6], acc[7])));
             }
-            common::store_vec(dst + d,
-                              make_uint4(common::pack_bf16x2(acc[0], acc[1]),
-                                         common::pack_bf16x2(acc[2], acc[3]),
-                                         common::pack_bf16x2(acc[4], acc[5]),
-                                         common::pack_bf16x2(acc[6], acc[7])));
         }
     } else {
-        for (std::int32_t d = lane; d < head_dim; d += 32) {
-            float acc = 0.0F;
+        for (std::int32_t base = 0; base < head_dim; base += 32) {
+            const std::int32_t d = base + lane;
+            const bool active    = (d < head_dim);
+            float acc            = 0.0F;
             for (std::int32_t r = 0; r < ranks; ++r) {
                 const float wr = rank_weight(r);
-                if (wr == 0.0F) { continue; }
+                if (!active || wr == 0.0F) { continue; }
                 acc = __fmaf_rn(__bfloat162float(rank_out_ptr(r)[d]), wr, acc);
             }
-            float val = acc * inv_l;
-            if (gptr != nullptr) { val *= common::sigmoid(__bfloat162float(gptr[d])); }
-            dst[d] = __float2bfloat16_rn(val);
+            if (active) {
+                float val = acc * inv_l;
+                if (gptr != nullptr) { val *= common::sigmoid(__bfloat162float(gptr[d])); }
+                dst[d] = __float2bfloat16_rn(val);
+            }
         }
     }
 

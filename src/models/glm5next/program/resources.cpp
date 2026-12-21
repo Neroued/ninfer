@@ -415,6 +415,11 @@ Glm5NextInstanceState::Glm5NextInstanceState(model::ModelLoadOptions opt)
         mb.etp            = comm_bindings.etp_group;
         mb.device_context = &dev_ctx;
         mb.ep_wire_format = ep_wire_format;
+        const auto& req_dec =
+            (config.moe_decode_backend.empty() || config.moe_decode_backend == "inherit")
+                ? config.moe_backend
+                : config.moe_decode_backend;
+        mb.moe_decode_backend = (req_dec == "auto") ? std::string{} : req_dec;
         mtp_exec = std::make_unique<Glm5NextMtpExecutor>(
             model_cfg, ctx_layout, weights, topo, config.rank, mb, max_graph_batch,
             static_cast<std::int32_t>(public_vocab_size));

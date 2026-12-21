@@ -318,6 +318,8 @@ GpuExecutionBackend::FlightState::FlightState(const DeviceContext& ctx, std::siz
       retire_event(ctx),
       timing_start_event(ctx, /*enable_timing=*/true),
       timing_end_event(ctx, /*enable_timing=*/true),
+      timing_resume_start_event(ctx, /*enable_timing=*/true),
+      timing_resume_end_event(ctx, /*enable_timing=*/true),
       output_staging(output_bytes) {}
 
 GpuExecutionBackend::GpuExecutionBackend(DeviceContext& device_ctx,
@@ -450,6 +452,16 @@ bool GpuExecutionBackend::step_timing_enabled() const noexcept {
     return step_timing_enabled_.load(std::memory_order_relaxed);
 }
 
+void GpuExecutionBackend::reset_epoch_watermark() {
+    for (const auto& f : flights_) {
+        if (f.active) {
+            throw std::logic_error(
+                "GpuExecutionBackend::reset_epoch_watermark called with active flight slots");
+        }
+    }
+    last_retired_compute_epoch_ = 0U;
+}
+
 void GpuExecutionBackend::submit_envelope(const model::CollectiveEnvelope& envelope) {
     if (const auto* failure = executor_.unrecoverable_error()) {
         throw std::runtime_error(describe_failure(*failure));
@@ -489,8 +501,9 @@ void GpuExecutionBackend::submit_envelope(const model::CollectiveEnvelope& envel
     flight.tokens_emitted      = false;
     flight.retired_emitted     = false;
     flight.decision_emitted    = false;
-    flight.timing_active       = false;
-    flight.timing_end_recorded = false;
+    flight.timing_active          = false;
+    flight.timing_end_recorded    = false;
+    flight.timing_resume_recorded = false;
     const bool is_zero_src = (cmd.mode == model::StepMode::ZeroSource);
     flight.is_empty_step =
         (cmd.mode == model::StepMode::Idle ||
@@ -574,26 +587,38 @@ void GpuExecutionBackend::handle_submit_status(FlightState& flight, StepSubmitSt
     flight.in_progress       = status == StepSubmitStatus::InProgress;
     flight.awaiting_decision = status == StepSubmitStatus::AwaitingDecision;
     if (flight.in_progress) { return; }
+    const auto compute_view = device_ctx_.compute_view();
     if (flight.awaiting_decision) {
+        if (flight.timing_active && !flight.timing_end_recorded) {
+            flight.timing_end_event.record(compute_view);
+            flight.timing_end_recorded = true;
+        }
         flight.decision_emitted = false;
         return;
     }
 
-    const auto compute_view = device_ctx_.compute_view();
     if (status == StepSubmitStatus::Completed) { flight.tokens_event.record(compute_view); }
     if (flight.timing_active) {
-        flight.timing_end_event.record(compute_view);
-        flight.timing_end_recorded = true;
+        if (!flight.timing_end_recorded) {
+            flight.timing_end_event.record(compute_view);
+            flight.timing_end_recorded = true;
+        } else {
+            flight.timing_resume_end_event.record(compute_view);
+            flight.timing_resume_recorded = true;
+        }
     }
     flight.retire_event.record(compute_view);
 }
 
 void GpuExecutionBackend::apply_decision(FlightState& flight, const model::DecisionBatch& batch) {
-    const bool timing = flight.timing_active;
-    std::chrono::steady_clock::time_point dec_t0{};
-    if (timing) { dec_t0 = std::chrono::steady_clock::now(); }
+    const bool timing       = flight.timing_active;
     const auto compute_view = device_ctx_.compute_view();
-    auto ws_scope           = workspace_.scope();
+    std::chrono::steady_clock::time_point dec_t0{};
+    if (timing) {
+        dec_t0 = std::chrono::steady_clock::now();
+        if (flight.timing_end_recorded) { flight.timing_resume_start_event.record(compute_view); }
+    }
+    auto ws_scope = workspace_.scope();
     GpuDecisionContext dctx{
         batch,
         flight.command,
@@ -791,11 +816,16 @@ std::vector<model::StepOutcome> GpuExecutionBackend::poll_outcomes(std::uint64_t
             if (flight.timing_active) {
                 ret_out.timing.present         = true;
                 ret_out.timing.stage_launch_ns = flight.stage_launch_ns;
-                ret_out.timing.gpu_active_ns   = flight.timing_end_recorded
-                                                     ? CompletionEvent::elapsed_ns(
-                                                           flight.timing_start_event,
-                                                           flight.timing_end_event)
-                                                     : 0ULL;
+                std::uint64_t gpu_ns           = 0ULL;
+                if (flight.timing_end_recorded) {
+                    gpu_ns += CompletionEvent::elapsed_ns(flight.timing_start_event,
+                                                          flight.timing_end_event);
+                }
+                if (flight.timing_resume_recorded) {
+                    gpu_ns += CompletionEvent::elapsed_ns(flight.timing_resume_start_event,
+                                                          flight.timing_resume_end_event);
+                }
+                ret_out.timing.gpu_active_ns = gpu_ns;
             }
             flight.retired_emitted                 = true;
             flight.active                          = false;

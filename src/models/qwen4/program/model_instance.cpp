@@ -365,6 +365,7 @@ model::ModelWarmupReport Qwen4InstanceState::warmup_once(const model::ModelWarmu
         std::fill(row_penalties_zeroed.begin(), row_penalties_zeroed.end(), true);
         if (vision_output_pool.has_value()) { vision_output_pool->reset_all(); }
         dev_ctx.synchronize(StreamDomain::Compute);
+        gpu_backend->reset_epoch_watermark();
     }
 
     return report;

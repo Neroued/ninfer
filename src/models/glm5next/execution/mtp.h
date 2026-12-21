@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <string>
 
 namespace ninfer {
 struct DeviceContext;
@@ -34,6 +35,7 @@ struct MtpCommBindings {
     comm::CollectiveGroup* etp          = nullptr;
     const DeviceContext* device_context = nullptr;
     ops::EpWireFormat ep_wire_format    = ops::EpWireFormat::Bf16;
+    std::string moe_decode_backend{};
 };
 
 struct MtpHistoryInput {

@@ -685,7 +685,8 @@ int main(int argc, char** argv) {
                 if (it != waiter.cached_tokens.end()) cached += it->second;
                 if (ev.metrics) computed += ev.metrics->computed_prefill_tokens;
             }
-            auto stats = ninfer::bench::summarize_steps(observer.records(), batch_size, computed);
+            auto stats = ninfer::bench::summarize_steps(observer.records(), batch_size, computed,
+                                                        bopt.decode_tokens <= 1U);
             stats.repeat_index = rep_idx;
             stats.wall_time_ms = wall_ms;
             stats.cached_prompt_tokens = cached;

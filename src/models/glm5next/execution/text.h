@@ -109,6 +109,7 @@ private:
     const Glm5NextWeights& w_;
     model::RankIdentity rank_;
     model::EpInputSharing sharing_;
+    model::EpInputSharing no_sp_sharing_;
     ParallelCommBindings comm_;
     std::vector<std::uint32_t> feature_slot_for_layer_;
     common::dflash::DFlashPpRelayPlan dflash_relay_{};

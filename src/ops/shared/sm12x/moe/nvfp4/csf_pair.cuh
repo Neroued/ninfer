@@ -99,59 +99,72 @@ __device__ __forceinline__ unsigned scale_word(unsigned row, unsigned group4) {
     return group4 * 64 + (row ^ ((group4 & 15) * 2));
 }
 
-// A full-K tile of 64 rows holds four scales per word. One half of
-// the buffer is sufficient to prefetch all compressed nibbles. Decode
-// from the end to permit in-place expansion without a second full tile.
-template <bool Gate>
-__device__ void restore(unsigned* scales, const Csf32ScaleView& src, int row0, int intermediate,
-                        int groups) {
+struct alignas(16) Encoded {
+    std::uint8_t nibbles[4][32];
+    unsigned bounds[4];
+};
+
+// A full-K tile of 64 rows holds four scales per word (256 B per K-quad).
+// Compressed nibbles and exception bounds occupy 144 B per K-quad inside the
+// same buffer. Backwards expansion loads every overlapping source quad before
+// writing its decoded scales, keeping SMEM compact for 4 CTAs/SM on Down.
+template <bool Gate, int Pages>
+__device__ __forceinline__ void restore(unsigned* scales, const Csf32ScaleView& src, int row0,
+                                        int intermediate, int groups) {
     const unsigned tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
     const unsigned rows[2] = {unsigned(row0), unsigned(row0 + (Gate ? intermediate : 32))};
     const int quads        = groups / 4;
-    __shared__ unsigned bounds[64][4];
-    // Each 32-row half spans at most two exception pages. Stage sparse
-    // pages once for all eight warps. Densely patched pages use the
-    // original records, with no dependency on the cache capacity.
-    constexpr int capacity = 256, slots = 4, vectors = capacity / 8 + 1;
-    __shared__ unsigned starts[slots], ends[slots];
-    __shared__ __align__(16) std::uint16_t exceptions[slots][vectors * 8];
+    // Each 32-row half spans at most two exception pages; Down halves share a
+    // single 128-row tile (1 page for I <= 2048, up to 2 pages for I <= 4096).
+    // Densely patched pages fall back to global exception records.
+    constexpr int capacity = 256, vectors = capacity / 8 + 1;
+    __shared__ unsigned starts[Pages], ends[Pages];
+    __shared__ __align__(16) std::uint16_t exceptions[Pages][vectors * 8];
     __shared__ __align__(16) std::uint8_t bases[2][32];
     if (tid < 4) {
         const auto row = tid < 2 ? rows[0] : rows[1];
         const auto off = (tid & 1) * 16;
         common::cp_async<16>(bases[tid / 2] + off, src.bases + src.row_begin + row + off);
     }
-    auto* packed = reinterpret_cast<std::uint8_t*>(scales);
+    auto* encoded = reinterpret_cast<Encoded*>(scales);
+    auto* packed  = reinterpret_cast<std::uint8_t*>(scales);
     for (int i = tid; i < quads * 8; i += 256) {
-        const auto loc = locate(src, (i & 4) ? rows[1] : rows[0], (i / 8) * 4 + ((i / 2) & 1) * 2);
-        common::cp_async<16>(packed + i * 16, src.nibbles + loc.nibbles + (i & 1) * 16);
+        const int g     = i / 8;
+        const int index = (i / 2) & 3;
+        const int half  = i & 1;
+        const auto loc  = locate(src, index >= 2 ? rows[1] : rows[0], g * 4 + (index & 1) * 2);
+        common::cp_async<16>(encoded[g].nibbles[index] + half * 16,
+                             src.nibbles + loc.nibbles + half * 16);
     }
     common::cp_commit();
 
-    if (int(tid) < quads * 4) {
-        const auto loc = locate(src, (tid & 2) ? rows[1] : rows[0], tid / 4 * 4 + (tid & 1) * 2);
-        bounds[tid / 4][tid % 4] =
+    for (int i = tid; i < quads * 4; i += 256) {
+        const int g     = i / 4;
+        const int index = i & 3;
+        const auto loc  = locate(src, index >= 2 ? rows[1] : rows[0], g * 4 + (index & 1) * 2);
+        encoded[g].bounds[index] =
             unsigned(src.offsets[loc.offset]) | (unsigned(src.offsets[loc.offset + 1]) << 16);
     }
-    if (tid < slots) {
-        const auto row  = tid < 2 ? rows[0] : rows[1];
+    if (tid < Pages) {
+        const auto row  = Gate ? (tid < 2 ? rows[0] : rows[1]) : rows[1];
         const auto skew = ((src.row_begin + row) / 128 * quads) & 31;
-        const int first = (tid & 1) ? 32 - int(skew) : 0;
+        const int half  = Gate ? int(tid & 1) : int(tid);
+        const int first = half ? 32 - int(skew) : 0;
         ends[tid]       = 0;
         if (first < quads) {
-            const int last = min(quads - 1, int(32 * (1 + (tid & 1)) - skew - 1));
+            const int last = min(quads - 1, int(32 * (1 + half) - skew - 1));
             const auto loc = locate(src, row, last * 4 + 2);
             starts[tid]    = src.page_bases[loc.page] / 2;
             ends[tid]      = src.offsets[loc.offset + 1];
         }
     }
     __syncthreads();
-    if (tid < slots * vectors) {
-        const int slot     = tid / vectors;
-        const unsigned off = (tid % vectors) * 8;
+    for (int i = tid; i < Pages * vectors; i += 256) {
+        const int slot     = i / vectors;
+        const unsigned off = (i % vectors) * 8;
         const auto count   = ends[slot];
         if (count && count <= capacity && off < count + (starts[slot] & 7)) {
-            const auto pos   = (starts[slot] & ~7U) + off;
+            const auto pos   = std::uint64_t(starts[slot] & ~7U) + off;
             const auto bytes = min(std::uint64_t(16), (src.exception_count - pos) * 2);
             common::cp_async_zfill<16>(exceptions[slot] + off, src.exceptions + pos, int(bytes));
         }
@@ -161,29 +174,51 @@ __device__ void restore(unsigned* scales, const Csf32ScaleView& src, int row0, i
     __syncthreads();
     const int part      = warp % 2;
     const unsigned base = bases[part][lane];
-    const int skew      = int(((src.row_begin + (part ? rows[1] : rows[0])) / 128 * quads) & 31);
+    const int skew      = int(((src.row_begin + (Gate ? (part ? rows[1] : rows[0]) : rows[1])) /
+                               128 * quads) &
+                              31);
     for (int high = quads - 1; high >= 0; high -= 4) {
         const int g             = high - warp / 2;
-        const int slot          = part * 2 + (skew + g) / 32;
-        const auto lo           = packed[g * 128 + part * 64 + lane],
-                   hi           = packed[g * 128 + part * 64 + 32 + lane];
-        const unsigned repeated = __byte_perm(lo | (unsigned(hi) << 8), 0, 0x1100);
+        const auto& e           = encoded[g];
+        const unsigned lo       = e.nibbles[part * 2][lane];
+        const unsigned hi       = e.nibbles[part * 2 + 1][lane];
+        const unsigned repeated = __byte_perm(lo | (hi << 8), 0, 0x1100);
         const unsigned decoded =
             ((repeated & 0x000f000fU) | ((repeated >> 4) & 0x0f000f00U)) + base * 0x01010101U;
+        const unsigned first  = e.bounds[part * 2];
+        const unsigned second = e.bounds[part * 2 + 1];
+        const unsigned begin0 = first & 65535U, begin1 = second & 65535U;
+        const unsigned count0 = (first >> 16) - begin0, count1 = (second >> 16) - begin1;
         __syncthreads();
         scales[scale_word(part * 32 + lane, g)] = decoded;
-        __syncwarp();
-#pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const unsigned interval = bounds[g][part * 2 + j];
-            const unsigned start = interval & 65535, stop = interval >> 16;
-            for (unsigned index = start + lane; index < stop; index += 32) {
-                const unsigned page                              = starts[slot];
-                const unsigned rec                               = ends[slot] <= capacity
-                                                                       ? exceptions[slot][(page & 7) + index]
-                                                                       : src.exceptions[std::uint64_t(page) + index];
-                const unsigned r                                 = part * 32 + (rec & 255) / 2;
-                packed[4 * scale_word(r, g) + 2 * j + (rec & 1)] = rec >> 8;
+        if (count0 || count1) {
+            __syncwarp();
+            const int slot =
+                Gate ? (part * 2 + (skew + g) / 32) : (Pages == 1 ? 0 : (skew + g) / 32);
+            const unsigned page = starts[slot];
+            const unsigned bias = page & 7U;
+            const bool cached   = ends[slot] <= capacity;
+            const unsigned lim  = max(count0, count1);
+            for (unsigned offset = 0; offset < lim; offset += 32) {
+                const unsigned index = offset + lane;
+                unsigned v0 = 0, v1 = 0;
+                if (index < count0) {
+                    v0 = cached ? exceptions[slot][bias + begin0 + index]
+                                : src.exceptions[std::uint64_t(page) + begin0 + index];
+                }
+                if (index < count1) {
+                    v1 = cached ? exceptions[slot][bias + begin1 + index]
+                                : src.exceptions[std::uint64_t(page) + begin1 + index];
+                }
+                if (index < count0) {
+                    const unsigned r = part * 32 + (v0 & 255U) / 2;
+                    packed[4 * scale_word(r, g) + (v0 & 1U)] = static_cast<std::uint8_t>(v0 >> 8);
+                }
+                if (index < count1) {
+                    const unsigned r = part * 32 + (v1 & 255U) / 2;
+                    packed[4 * scale_word(r, g) + 2 + (v1 & 1U)] =
+                        static_cast<std::uint8_t>(v1 >> 8);
+                }
             }
         }
     }
@@ -191,13 +226,14 @@ __device__ void restore(unsigned* scales, const Csf32ScaleView& src, int row0, i
 }
 
 template <bool Gate, int Hidden, int Intermediate>
-__global__ __launch_bounds__(256, 3) void contract(
+__global__ __launch_bounds__(256, Gate ? 3 : 4) void contract(
     const std::uint8_t* input, const std::uint8_t* input_scales, ExpertMatrixDeviceView bank,
     ExpertActivationCalibration cal, GroupedRoutingBuffers groups, std::uint8_t* product,
     std::uint8_t* product_scales, float* sum, ClampedSwiGluAct act, int hidden, int intermediate) {
     if constexpr (Hidden) hidden = Hidden;
     if constexpr (Intermediate) intermediate = Intermediate;
     constexpr int Columns = 2, features = Gate ? 32 : 64, warps = 8;
+    constexpr int kPages  = Gate ? 4 : ((Intermediate == 1024 || Intermediate == 2048) ? 1 : 2);
     const int k           = Gate ? hidden : intermediate;
     const int scale_count = k / 16;
     extern __shared__ __align__(16) unsigned decoded[];
@@ -220,7 +256,7 @@ __global__ __launch_bounds__(256, 3) void contract(
             }
             continue;
         }
-        restore<Gate>(decoded, weight.csf, row0, intermediate, scale_count);
+        restore<Gate, kPages>(decoded, weight.csf, row0, intermediate, scale_count);
         const float div         = resolve_activation_divisor(cal, !Gate, expert);
         const float product_div = resolve_activation_divisor(cal, true, expert);
         const float factor      = nvfp4_alpha(div, weight.matrix_scale, true);

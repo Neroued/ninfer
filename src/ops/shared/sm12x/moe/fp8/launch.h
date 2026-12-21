@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/core/execution_arena.h"
 #include "ninfer/core/weight_bank.h"
 #include "ninfer/ops/moe/moe.h"
 #include "ninfer/ops/moe/types.h"
@@ -68,11 +69,18 @@ void launch_fp8_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* pre
                             int tile_n, bool compact_sm_schedule, bool use_atomic, int dev, cudaEvent_t shared_ready,
                             cudaStream_t stream);
 
+struct Fp8RowSharedEpilogue {
+    const float* routed_sum       = nullptr;
+    const float* shared_coeff     = nullptr;
+    const __nv_bfloat16* residual = nullptr;
+    bool add_residual             = false;
+};
+
 // Dense FP8 / MXFP8 Shared Expert (all 5 scale modes).
 void launch_fp8_shared_block_a16(const __nv_bfloat16* x, int tokens, const MoeFfnSpec& spec,
                                  const SharedExpertWeights& weights, DeviceValidity validity,
-                                 __nv_bfloat16* mid, __nv_bfloat16* out, int dev,
-                                 cudaStream_t stream);
+                                 __nv_bfloat16* out, WorkspaceArena& ws, int dev,
+                                 cudaStream_t stream, Fp8RowSharedEpilogue join = {});
 
 void launch_fp8_shared_expert(const __nv_bfloat16* x, std::int32_t tokens, const MoeFfnSpec& spec,
                               const SharedExpertWeights& weights, DeviceValidity validity,
@@ -93,13 +101,6 @@ void launch_fp8_tma_grouped_pair(const std::uint8_t* in_codes, const void* in_sc
                                  std::int32_t in_group_k, std::int32_t tokens,
                                  const RoutedMoeSpec& spec, const ExpertBankDeviceView& bank,
                                  const Fp8MoeScratch& scratch, int dev, cudaStream_t stream);
-
-struct Fp8RowSharedEpilogue {
-    const float* routed_sum       = nullptr;
-    const float* shared_coeff     = nullptr;
-    const __nv_bfloat16* residual = nullptr;
-    bool add_residual             = false;
-};
 
 [[nodiscard]] bool can_use_fp8_row_shared_tma(const MoeFfnSpec& spec,
                                               const SharedExpertWeights& weights) noexcept;

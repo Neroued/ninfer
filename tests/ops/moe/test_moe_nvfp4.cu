@@ -1386,3 +1386,113 @@ TEST_CASE(
         }
     }
 }
+
+TEST_CASE("NVFP4 CSF32 calibrated contraction H=4096 I=1024 and I=2048 across T=2..128") {
+    DeviceContext ctx(0);
+    const int dev     = ctx.device_id();
+    const auto exec   = ctx.compute_view();
+    const auto stream = cuda_stream_of(exec);
+    if (!common::target_capabilities().supports_moe(QType::NVFP4_MUL, QuantLayout::Csf32)) {
+        return;
+    }
+
+    constexpr int H = 4096, E = 8, K = 2, Period = 4;
+    const MoeActivationSpec act{MoeActivationKind::ClampedSwiGlu, 10.0F};
+    for (int I : {1024, 2048}) {
+        CAPTURE(I);
+        auto gu = DeviceSyntheticBank::create(ctx, QType::NVFP4_MUL, QuantLayout::Csf32, E, 2 * I,
+                                              H, 9810 + static_cast<std::uint64_t>(I), 0.16F);
+        auto dn = DeviceSyntheticBank::create(ctx, QType::NVFP4_MUL, QuantLayout::Csf32, E, H, I,
+                                              9820 + static_cast<std::uint64_t>(I), 0.16F);
+        std::vector<float> h_cal(E);
+        for (int e = 0; e < E; ++e) { h_cal[e] = 0.85F + 0.15F * static_cast<float>(e % 4); }
+        DeviceBuffer d_cal(dev, h_cal.size() * sizeof(float));
+        d_cal.copy_from_host(h_cal.data(), d_cal.size());
+
+        MoeExpertsView experts{};
+        experts.bank = {gu.dev_matrix_view, dn.dev_matrix_view, E, MemoryKind::Device, dev};
+        experts.calibration.gate_up_scalar = 1.25F;
+        experts.calibration.down_scalar    = 1.125F;
+        experts.calibration.gate_up_scales = reinterpret_cast<const float*>(d_cal.data());
+        experts.calibration.gate_up_count  = E;
+        experts.calibration.down_scales    = reinterpret_cast<const float*>(d_cal.data());
+        experts.calibration.down_count     = E;
+
+        const RoutedMoeSpec spec{{H, I, QType::NVFP4_MUL, QType::NVFP4_MUL, QuantLayout::Csf32,
+                                  QuantLayout::Csf32, ActivationPolicy::AllowA4,
+                                  ActivationPolicy::AllowA4, act},
+                                 E,
+                                 K};
+        const HostMoeBankRef hbank{&gu.host.parent, &dn.host.parent, nullptr, E};
+
+        std::vector<std::uint16_t> h_x_p(static_cast<std::size_t>(Period) * H);
+        std::vector<std::int32_t> h_ids_p(static_cast<std::size_t>(Period) * K);
+        std::vector<float> h_wts_p(static_cast<std::size_t>(Period) * K);
+        for (int p = 0; p < Period; ++p) {
+            h_ids_p[p * K + 0] = (p * 2) % E;
+            h_ids_p[p * K + 1] = (p * 2 + 1) % E;
+            h_wts_p[p * K + 0] = 0.6F;
+            h_wts_p[p * K + 1] = 0.4F;
+            for (int h = 0; h < H; ++h) {
+                h_x_p[static_cast<std::size_t>(p) * H + h] = float_to_bf16_bits_rn(
+                    test_util::uniform_f32(static_cast<std::uint64_t>(p) * H + h, 9830, -0.7F,
+                                           0.7F));
+            }
+        }
+        std::vector<double> ref_p;
+        reference_routed_moe_f64(h_x_p.data(), Period, spec, hbank, h_ids_p.data(), h_wts_p.data(),
+                                 ExpertSubsetKind::All, nullptr, {}, MoeEpilogue::Write, nullptr,
+                                 nullptr, 1, Period, 0, ref_p);
+
+        for (int T : {2, 4, 8, 16, 32, 64, 128}) {
+            CAPTURE(T);
+            std::vector<std::uint16_t> hx(static_cast<std::size_t>(T) * H);
+            std::vector<std::int32_t> hids(static_cast<std::size_t>(T) * K);
+            std::vector<float> hwts(static_cast<std::size_t>(T) * K);
+            for (int t = 0; t < T; ++t) {
+                const int p = t % Period;
+                std::copy_n(h_x_p.begin() + static_cast<std::size_t>(p) * H, H,
+                            hx.begin() + static_cast<std::size_t>(t) * H);
+                hids[t * K + 0] = h_ids_p[p * K + 0];
+                hids[t * K + 1] = h_ids_p[p * K + 1];
+                hwts[t * K + 0] = h_wts_p[p * K + 0];
+                hwts[t * K + 1] = h_wts_p[p * K + 1];
+            }
+            DeviceBuffer dx(dev, hx.size() * 2), dids(dev, hids.size() * 4),
+                dwts(dev, hwts.size() * 4);
+            dx.copy_from_host(hx.data(), dx.size());
+            dids.copy_from_host(hids.data(), dids.size());
+            dwts.copy_from_host(hwts.data(), dwts.size());
+            const auto tx = make_dev_tensor(dx, DType::BF16, {H, T});
+            ExpertRoutes routes{make_dev_tensor(dids, DType::I32, {K, T}),
+                                make_dev_tensor(dwts, DType::FP32, {K, T})};
+
+            const std::size_t bytes = routed_moe_workspace_capacity_bytes(
+                spec, {}, ExpertSubsetKind::All, DType::BF16, MoeEpilogue::Write, 1, T);
+            test_util::CanaryDeviceBuffer arena(dev, bytes), out_buf(dev, hx.size() * 2);
+            WorkspaceArena ws(arena.span());
+            Tensor ty(out_buf.span(), DType::BF16, {H, T});
+            test_poison::poison_u8_ff(arena.span(), stream);
+            test_poison::poison_bf16_qnan(out_buf.span(), stream);
+
+            routed_moe(tx, spec, experts, routes, {}, {}, MoeEpilogue::Write, ty, ws, exec);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            CHECK(arena.verify_guards());
+            CHECK(out_buf.verify_guards());
+
+            std::vector<std::uint16_t> got(hx.size());
+            CUDA_CHECK(cudaMemcpy(got.data(), ty.data, hx.size() * 2,
+                                  cudaMemcpyDeviceToHost));
+            std::vector<double> expected(hx.size());
+            for (int t = 0; t < T; ++t) {
+                const int p = t % Period;
+                std::copy_n(ref_p.begin() + static_cast<std::size_t>(p) * H, H,
+                            expected.begin() + static_cast<std::size_t>(t) * H);
+            }
+            const auto m = compare_f64_vs_bf16(expected, got);
+            CHECK(m.nonfinite == 0);
+            CHECK(m.cosine > 0.975);
+            CHECK(m.rel_l2 < nvfp4_a4_l2_limit(T));
+        }
+    }
+}

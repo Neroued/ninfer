@@ -826,7 +826,7 @@ StepTimingSummary summarize_step_timings(std::span<const StepCommitRecord> recor
         }
 
         const std::uint64_t cadence_ns =
-            (has_prev && !rec.preemption_occurred && rec.committed_ns > prev_committed_ns)
+            (has_prev && !rec.preemption_occurred && rec.committed_ns >= prev_committed_ns)
                 ? (rec.committed_ns - prev_committed_ns)
                 : ((rec.committed_ns >= rec.submitted_ns) ? (rec.committed_ns - rec.submitted_ns)
                                                           : 0ULL);

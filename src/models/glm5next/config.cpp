@@ -411,14 +411,17 @@ plan_glm5next_stage_layers(const artifact::Reader& reader, const Glm5NextConfig&
 
     const auto& dir = reader.directory();
     std::vector<std::vector<std::uint32_t>> layer_obj_ids(L);
-    std::vector<std::uint32_t> first_stage_obj_ids;
-    std::vector<std::uint32_t> last_stage_obj_ids;
+    std::vector<std::uint32_t> head_obj_ids;
 
     constexpr std::string_view kLayerPrefix = "text/layers/";
     auto add_binding_objects = [](const artifact::Binding& b, std::vector<std::uint32_t>& dst) {
         for (const auto& part : b.parts) { dst.push_back(part.object.index); }
     };
 
+    // Match qwen3_5/qwen4 PP stage balancing: weight only text/layers/* plus a light 0.25x
+    // output_head tie-breaker. Excluding optional vision/MTP/DFlash2 bytes prevents unloaded
+    // speculative components from pushing extra MoE layers onto Stage 0 while preserving exact
+    // MoE-layer balance across Dense (0..2) and MoE (3..44) layers.
     for (const auto& [name, binding] : dir.bindings) {
         if (name.starts_with(kLayerPrefix)) {
             const std::size_t slash = name.find('/', kLayerPrefix.size());
@@ -435,12 +438,8 @@ plan_glm5next_stage_layers(const artifact::Reader& reader, const Glm5NextConfig&
                 }
                 if (ok && lid < L) { add_binding_objects(binding, layer_obj_ids[lid]); }
             }
-        } else if (name == "text/token_embedding" || name.starts_with("vision/")) {
-            add_binding_objects(binding, first_stage_obj_ids);
-        } else if (name == "text/output_head" || name == "text/final_norm" ||
-                   name == "proposal/head" || name.starts_with("mtp/") ||
-                   name.starts_with("dflash2/")) {
-            add_binding_objects(binding, last_stage_obj_ids);
+        } else if (name == "text/output_head") {
+            add_binding_objects(binding, head_obj_ids);
         }
     }
 
@@ -458,10 +457,9 @@ plan_glm5next_stage_layers(const artifact::Reader& reader, const Glm5NextConfig&
 
     std::vector<double> layer_costs(L, 0.0);
     for (std::uint32_t l = 0U; l < L; ++l) { layer_costs[l] = dedup_bytes(layer_obj_ids[l]); }
-    const double first_overhead = dedup_bytes(first_stage_obj_ids);
-    const double last_overhead  = dedup_bytes(last_stage_obj_ids);
+    const double head_bytes = dedup_bytes(head_obj_ids);
 
-    return model::plan_balanced_stage_layers(layer_costs, first_overhead, last_overhead, pp_size);
+    return model::plan_balanced_stage_layers(layer_costs, 0.0, head_bytes * 0.25, pp_size);
 }
 
 void normalize_glm5next_parallel_config(const std::string& artifact_path,

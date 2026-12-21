@@ -5653,4 +5653,47 @@ TEST_CASE("obs::StepTimingSummary aggregates mean/p50/p95, clamps Overlap=1 host
     CHECK(doc.root().ptr("/schedule_prep/mean_ms").as_f64() == doctest::Approx(0.4));
     CHECK(doc.root().ptr("/control_wire/mean_ms").as_f64() == doctest::Approx(0.2));
     CHECK(doc.root().ptr("/stage_launch/mean_ms").as_f64() == doctest::Approx(0.4));
+
+    // 3. Pipelined same-tick batch retirement: two micro-batches retiring with the same
+    //    committed_ns must conserve total_cadence_ns == total wall span (no double-count).
+    const StepCommitRecord pp_recs[]{
+        StepCommitRecord{
+            .kind         = StepKind::Prefill,
+            .active_rows  = 1,
+            .submitted_ns = 0ULL,
+            .committed_ns = 20'000'000ULL,
+            .pure_decode  = false,
+            .timing       = StepTimingBreakdown{0, 0, 0, 0, 10'000'000ULL, true},
+        },
+        StepCommitRecord{
+            .kind         = StepKind::Prefill,
+            .active_rows  = 1,
+            .submitted_ns = 10'000'000ULL,
+            .committed_ns = 20'000'000ULL, // Retired in the same tick as step 0!
+            .pure_decode  = false,
+            .timing       = StepTimingBreakdown{0, 0, 0, 0, 10'000'000ULL, true},
+        },
+        StepCommitRecord{
+            .kind         = StepKind::Prefill,
+            .active_rows  = 1,
+            .submitted_ns = 20'000'000ULL,
+            .committed_ns = 40'000'000ULL,
+            .pure_decode  = false,
+            .timing       = StepTimingBreakdown{0, 0, 0, 0, 10'000'000ULL, true},
+        },
+        StepCommitRecord{
+            .kind         = StepKind::Prefill,
+            .active_rows  = 1,
+            .submitted_ns = 30'000'000ULL,
+            .committed_ns = 40'000'000ULL, // Retired in the same tick as step 2!
+            .pure_decode  = false,
+            .timing       = StepTimingBreakdown{0, 0, 0, 0, 10'000'000ULL, true},
+        },
+    };
+    const auto pp_sum = ninfer::obs::summarize_step_timings(pp_recs, /*required_batch=*/0U);
+    REQUIRE(pp_sum.samples == 4U);
+    CHECK(pp_sum.total_cadence_ns == 40'000'000ULL);
+    CHECK(pp_sum.total_gpu_active_ns == 40'000'000ULL);
+    CHECK(pp_sum.cadence.mean_ms == doctest::Approx(10.0));
+    CHECK(pp_sum.gpu_utilization_pct == doctest::Approx(100.0));
 }

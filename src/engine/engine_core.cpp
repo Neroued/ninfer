@@ -2112,7 +2112,8 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
             // waiting Prefill/new-Decode sequences until the existing Decode batch drains completely!
             if (any_waiting_decode_joiner) return false;
             if (any_waiting_prefill &&
-                domain_planner.prefill_wait_steps() >= config.scheduler.max_prefill_wait_steps) {
+                domain_planner.prefill_wait_steps() >=
+                    domain_planner.effective_prefill_wait_steps(config.scheduler)) {
                 return false;
             }
             const auto& first = flight_window.active_flights().front();
@@ -2178,7 +2179,8 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
             !is_pp_pipeline ||
             ((flight_window.in_flight_count() < pp_size + 1U) &&
              !(has_in_flight_decode && has_active_decoding &&
-               domain_planner.prefill_wait_steps() < config.scheduler.max_prefill_wait_steps));
+               domain_planner.prefill_wait_steps() <
+                   domain_planner.effective_prefill_wait_steps(config.scheduler)));
 
         const std::uint32_t free_slots = flight_window.free_slots();
         for (std::size_t ri = 0; ri < replicas.size(); ++ri) {

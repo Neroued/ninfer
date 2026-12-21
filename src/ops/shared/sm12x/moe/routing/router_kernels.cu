@@ -327,10 +327,18 @@ __global__ __launch_bounds__(Warps * 32) void select_sigmoid_top8(const float* l
                                                                   const float* bias, int* ids,
                                                                   float* weights, int tokens,
                                                                   float scale, float epsilon,
+                                                                  DeviceValidity validity,
                                                                   bool trigger_pdl) {
     if (trigger_pdl && threadIdx.x == 0) pdl::trigger_dependents();
     const int lane = threadIdx.x & 31, t = blockIdx.x * Warps + threadIdx.x / 32;
     if (t >= tokens) return;
+    if (!validity.is_valid(t, tokens)) {
+        if (lane < 8) {
+            ids[std::int64_t(t) * 8 + lane]     = -1;
+            weights[std::int64_t(t) * 8 + lane] = 0.F;
+        }
+        return;
+    }
     const auto* row = logits + std::int64_t(t) * 32 * Entries;
     float score[Entries], prob[Entries];
 #pragma unroll
@@ -338,7 +346,7 @@ __global__ __launch_bounds__(Warps * 32) void select_sigmoid_top8(const float* l
         const int e           = j * 32 + lane;
         const float raw       = row[e];
         prob[j]               = 1.F / (1.F + __expf(-raw));
-        const float corrected = prob[j] + bias[e];
+        const float corrected = prob[j] + (bias ? bias[e] : 0.F);
         score[j]              = isfinite(raw) && isfinite(corrected) ? corrected : -CUDART_INF_F;
     }
     int id       = -1;
@@ -712,11 +720,9 @@ void launch_route_tokens(const __nv_bfloat16* x, std::int32_t tokens, const MoeR
             }
         }
     };
-    if (validity.valid_columns || validity.active_limit) {
-        launch_scores(validity);
-    } else if (compact && tokens > 1 && spec.kind == MoeRoutingKind::TopKSigmoid &&
-               ctrl_rows % 48 == 0 && spec.hidden % 1024 == 0 && !read_ahead &&
-               tokens <= 65535) {
+    if (compact && tokens > 1 && spec.kind == MoeRoutingKind::TopKSigmoid &&
+        ctrl_rows % 48 == 0 && spec.hidden % 1024 == 0 && !read_ahead &&
+        tokens <= 65535) {
         // Keep wider projections on ties. A narrower tile may remove
         // a partially occupied final wave on a small device.
         const auto cost = [&](int n) {
@@ -737,17 +743,19 @@ void launch_route_tokens(const __nv_bfloat16* x, std::int32_t tokens, const MoeR
             project_dense_scores(x, control, {scratch_scores, ctrl_rows}, tokens, spec.hidden,
                                  dev, stream);
         }
+    } else if (validity.valid_columns || validity.active_limit) {
+        launch_scores(validity);
     } else {
         launch_scores(DenseTokens{});
     }
     CUDA_CHECK(cudaGetLastError());
 
-    if (spec.kind == MoeRoutingKind::TopKSigmoid && spec.top_k == 8 &&
-        !validity.valid_columns && !validity.active_limit && spec.experts == 9 * 32) {
+    if (spec.kind == MoeRoutingKind::TopKSigmoid && spec.top_k == 8 && spec.renormalize &&
+        spec.experts == 9 * 32) {
         auto launch = [&]<int W>() {
             select_sigmoid_top8<W, 9><<<(tokens + W - 1) / W, W * 32, 0, stream>>>(
                 scratch_scores, correction_bias, out_ids, out_weights, tokens,
-                spec.scaling_factor, spec.normalization_epsilon, trigger_pdl);
+                spec.scaling_factor, spec.normalization_epsilon, validity, trigger_pdl);
             CUDA_CHECK(cudaGetLastError());
         };
         if (tokens < 512) { launch.template operator()<4>(); }

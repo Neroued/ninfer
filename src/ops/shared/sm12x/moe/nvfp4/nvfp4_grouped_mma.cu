@@ -781,6 +781,8 @@ void launch_nvfp4_grouped_mma(const __nv_bfloat16* x_bf16, const std::uint8_t* p
                 };
                 if (H == 4096 && I == 2048)
                     launch.template operator()<4096, 2048>();
+                else if (H == 4096 && I == 1024)
+                    launch.template operator()<4096, 1024>();
                 else
                     launch.template operator()<0, 0>();
                 return;

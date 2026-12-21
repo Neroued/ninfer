@@ -425,7 +425,7 @@ void launch_kda_replay_record(const KdaKernelArgs& args, void* key_record, float
         // Group the four stripes of each head when a broad sweep would evict
         // its Q/K, gate and value columns before the next stripe uses them.
         // Smaller FP32 grids trade some reuse for independent state reads.
-        if (args.width <= 4 && args.state_dtype == DType::FP32 && total_heads >= 512) {
+        if (args.width <= 8 && args.state_dtype == DType::FP32 && total_heads >= 512) {
             launch.template operator()<8, 4, float>();
         } else if (args.width <= 4 && args.state_dtype == DType::BF16 && total_heads >= 2048) {
             launch.template operator()<8, 4, __nv_bfloat16>();

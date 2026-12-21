@@ -2279,9 +2279,9 @@ int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionB
         (descriptor != nullptr) ? descriptor->topology.rank(descriptor->rank).dp.rank : 0U;
 
     const auto my_cp_rank = descriptor ? descriptor->topology.rank(my_global_rank).kv_cp.rank : 0U;
-    auto dispatch_msg = [&](const engine::BroadcastMessage& msg) {
+    auto dispatch_msg = [&](const engine::BroadcastMessage& msg) -> bool {
         const auto& payload = msg.shared_payload;
-        if (payload.empty()) { return; }
+        if (payload.empty()) { return false; }
         const auto op   = static_cast<ControlOp>(static_cast<std::uint8_t>(payload[0]));
         const auto body = std::span<const std::byte>(payload.data() + 1U, payload.size() - 1U);
         switch (op) {
@@ -2336,7 +2336,7 @@ int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionB
                 }
                 backend.submit_envelope(env);
                 ++in_flight;
-                break;
+                return true;
             }
             case ControlOp::DecisionBatch: {
                 auto batch = engine::decode_decision_batch(body);
@@ -2531,6 +2531,7 @@ int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionB
                 shutdown_rx = true;
                 break;
         }
+        return false;
     };
 
     try {
@@ -2540,11 +2541,13 @@ int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionB
                                      ? std::chrono::microseconds(100)
                                      : std::chrono::microseconds(2000);
             if (auto msg = shm_worker.wait_broadcast_with_fds(wait_us, {})) {
-                dispatch_msg(*msg);
-                while (!shutdown_rx) {
+                // Poll decisions/outcomes after each Envelope so multi-microbatch PP workers
+                // never starve retired-step ACKs behind back-to-back stream-queue-blocked launches.
+                bool dispatched_envelope = dispatch_msg(*msg);
+                while (!shutdown_rx && !dispatched_envelope) {
                     auto more = shm_worker.poll_broadcast();
                     if (!more) { break; }
-                    dispatch_msg(*more);
+                    dispatched_envelope = dispatch_msg(*more);
                 }
             }
             if (shutdown_rx) { break; }

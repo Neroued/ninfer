@@ -1,4 +1,5 @@
 #include "cuda_bridge.h"
+#include "shared/cuda/primitives/launch.h"
 #include "shared/sm12x/moe/fp8/launch.h"
 #include "shared/sm12x/linear/epilogue/swiglu_epilogue.cuh"
 #include "shared/sm12x/linear/fp8_block/fp8_block_a16_tma.cuh"
@@ -71,17 +72,29 @@ void launch_fp8_shared_block_a16(const __nv_bfloat16* x, int tokens, const MoeFf
         project<Down, false>(mid, weights.down, h, i, tokens, out, IdentityEpilogue{}, dev, stream);
     };
     using namespace fp8_block;
+    using Short   = Fp8BlockA16TmaSchedule<32, 16, 128, 16, 8, 3>;
+    using Medium  = Fp8BlockA16TmaSchedule<64, 32, 128, 32, 16, 3>;
+    using MidGate = Fp8BlockA16TmaSchedule<64, 64, 128, 32, 32, 2>;
+    using MidDown = Fp8BlockA16TmaSchedule<128, 64, 128, 32, 32, 2>;
+    using Wide    = Fp8BlockA16TmaSchedule<128, 128, 64, 16, 128, 3>;
+    const int sms = common::cached_sm_count(dev);
     if (tokens <= 16) {
-        using Short = Fp8BlockA16TmaSchedule<32, 16, 128, 16, 8, 3>;
         run.template operator()<Short, Short>();
     } else if (tokens <= 32) {
-        using Medium = Fp8BlockA16TmaSchedule<64, 32, 128, 32, 16, 3>;
-        run.template operator()<Medium, Medium>();
+        if (sms <= 64 && (2 * i / 64) < sms) {
+            run.template operator()<Short, Medium>();
+        } else {
+            run.template operator()<Medium, Medium>();
+        }
     } else if (tokens <= 128) {
-        run.template operator()<Fp8BlockA16TmaSchedule<64, 64, 128, 32, 32, 2>,
-                                Fp8BlockA16TmaSchedule<128, 64, 128, 32, 32, 2>>();
+        if (sms <= 64 && tokens <= 64 &&
+            ((2 * i / 64) * common::div_up(tokens, 64) < sms ||
+             (h / 128) * common::div_up(tokens, 64) < sms)) {
+            run.template operator()<Medium, Medium>();
+        } else {
+            run.template operator()<MidGate, MidDown>();
+        }
     } else {
-        using Wide = Fp8BlockA16TmaSchedule<128, 128, 64, 16, 128, 3>;
         run.template operator()<Wide, Wide>();
     }
 }

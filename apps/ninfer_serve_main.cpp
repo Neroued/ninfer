@@ -37,13 +37,13 @@ ninfer::ServingRole parse_role(std::string_view r) {
                                 std::string(r));
 }
 
-std::uint32_t parse_positive_u32(std::string_view flag, std::string_view value) {
+std::uint32_t parse_u32(std::string_view flag, std::string_view value, std::uint32_t minimum) {
     std::uint32_t parsed = 0U;
     const auto* end      = value.data() + value.size();
     const auto [ptr, ec] = std::from_chars(value.data(), end, parsed);
-    if (ec != std::errc{} || ptr != end || parsed == 0U) {
-        throw std::invalid_argument(std::string(flag) + " must be an integer >= 1, got '" +
-                                    std::string(value) + "'");
+    if (ec != std::errc{} || ptr != end || parsed < minimum) {
+        throw std::invalid_argument(std::string(flag) + " must be an integer >= " +
+                                    std::to_string(minimum) + ", got '" + std::string(value) + "'");
     }
     return parsed;
 }
@@ -97,6 +97,8 @@ void print_usage() {
         "  --host <addr>                HTTP bind host (default: 0.0.0.0)\n"
         "  --port <port>                HTTP bind port (default: 8000)\n"
         "  --frontend-threads <N>       HTTP frontend worker threads (>= 1, default: auto clamp(cores/2, 4, 16))\n"
+        "  --grammar-cache-size <SZ>    Grammar compiler cache (0=off, default: 256MiB)\n"
+        "  --grammar-compiler-threads <N>  Compiler threads (0=auto, half hardware threads clamped to 2..8)\n"
         "  --role <role>                Serving role: unified | prefill | decode\n"
         "  --instance-id <id>           Cluster instance identifier (default: serve-0 or <role>-<port>)\n"
         "  --model <id>                 Served model identifier (default: artifact filename stem)\n"
@@ -118,7 +120,11 @@ void print_usage() {
         "  --max-batch <N>              Max concurrent batch size (default: 64)\n"
         "  --prefill-chunk <N>          Max prefill tokens per step (default: 1024)\n"
         "  --min-pp-chunk <N>           Min adaptive PP Prefill quantum (0=fixed, default: 512)\n"
-        "  --max-prefill-wait-steps <N> Max decode steps before forcing waiting prefill (>= 1, default: 1)\n"
+        "  --budget-policy <fixed|wave-adaptive|itl-slo>  Prefill budget policy (default: fixed)\n"
+        "  --itl-prefill-chunk-cap <N>  Prefill cap during decode for itl-slo and coupled waves (default: 1024)\n"
+        "  --max-prefill-wait-steps <N> Base decode steps before forcing waiting prefill (>= 1, default: 1)\n"
+        "  --prefill-decode-credit-tokens <N>  Prefill tokens per decode step (0=fixed cadence, default: 1024)\n"
+        "  --max-prefill-decode-credit-steps <N>  Cap on token-based decode steps (>= 1, default: 4)\n"
         "  --max-consecutive-prefill-steps <N>  Max consecutive prefill steps when decode waits (>= 1, default: 4)\n"
         "  --graph <0|1>                Enable CUDA/CoreX Graph decode/verify (default: 1)\n"
         "  --warmup <0|1|true|false>    Enable startup Prefill/Graph/Vision warmup (default: 1)\n"
@@ -266,7 +272,11 @@ int main(int argc, char** argv) {
             } else if (arg == "--port") {
                 cfg.http.port = static_cast<std::uint16_t>(std::stoul(std::string(next())));
             } else if (arg == "--frontend-threads") {
-                cfg.frontend_threads = parse_positive_u32(arg, next());
+                cfg.frontend_threads = parse_u32(arg, next(), 1U);
+            } else if (arg == "--grammar-cache-size") {
+                fe_opts.grammar_cache_bytes = ninfer::config::parse_byte_size(next());
+            } else if (arg == "--grammar-compiler-threads") {
+                fe_opts.grammar_compiler_threads = parse_u32(arg, next(), 0U);
             } else if (arg == "--model") {
                 cfg.model_id = std::string(next());
             } else if (arg == "--family") {
@@ -310,11 +320,19 @@ int main(int argc, char** argv) {
             } else if (arg == "--min-pp-chunk") {
                 eng_overrides.min_pp_chunk_tokens =
                     static_cast<std::uint32_t>(std::stoul(std::string(next())));
+            } else if (arg == "--budget-policy") {
+                eng_overrides.budget_policy = ninfer::runtime::parse_budget_policy(next());
+            } else if (arg == "--itl-prefill-chunk-cap") {
+                eng_overrides.itl_prefill_chunk_cap = parse_u32(arg, next(), 1U);
+            } else if (arg == "--prefill-decode-credit-tokens") {
+                eng_overrides.prefill_decode_credit_tokens = parse_u32(arg, next(), 0U);
+            } else if (arg == "--max-prefill-decode-credit-steps") {
+                eng_overrides.max_prefill_decode_credit_steps = parse_u32(arg, next(), 1U);
             } else if (arg == "--max-prefill-wait-steps") {
-                cfg.engine.scheduler.max_prefill_wait_steps = parse_positive_u32(arg, next());
+                cfg.engine.scheduler.max_prefill_wait_steps = parse_u32(arg, next(), 1U);
             } else if (arg == "--max-consecutive-prefill-steps") {
                 cfg.engine.scheduler.max_consecutive_prefill_steps =
-                    parse_positive_u32(arg, next());
+                    parse_u32(arg, next(), 1U);
             } else if (arg == "--spec-adaptive") {
                 eng_overrides.spec_adaptive = ninfer::runtime::parse_bool_flag(arg, next());
             } else if (arg == "--spec-min-expand") {
@@ -666,7 +684,7 @@ int main(int argc, char** argv) {
             launch.family_override.empty() ? desc.frontend_family : launch.family_override;
         const auto& factory = ninfer::frontend::FrontendRegistry::instance().get(effective_family);
         auto frontend_cfg = ninfer::runtime::build_frontend_config(desc, factory, cfg.model_id, fe_opts);
-        auto grammar = ninfer::runtime::build_grammar_compiler(frontend_cfg);
+        auto grammar = ninfer::runtime::build_grammar_compiler(frontend_cfg, fe_opts);
         auto fe = factory.create(std::move(frontend_cfg));
 
         ninfer::obs::BootReport boot{};

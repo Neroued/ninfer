@@ -88,6 +88,68 @@ rdma_hcas = ["hca0", "hca1"]
     CHECK_THROWS_AS(parse_serve_toml("[engine]\nwarmup='true'", cfg), ConfigError);
 }
 
+TEST_CASE("Serve scheduler and grammar options resolve defaults, overrides and zero values") {
+    ServeLaunchConfig cfg;
+    const auto& engine_opts = cfg.engine_overrides;
+    const auto& frontend    = cfg.frontend_options;
+    CHECK_FALSE(engine_opts.budget_policy.has_value());
+    CHECK_FALSE(engine_opts.itl_prefill_chunk_cap.has_value());
+    CHECK_FALSE(engine_opts.prefill_decode_credit_tokens.has_value());
+    CHECK_FALSE(engine_opts.max_prefill_decode_credit_steps.has_value());
+    CHECK(frontend.grammar_cache_bytes == (std::size_t{256} << 20));
+    CHECK(frontend.grammar_compiler_threads == 0U);
+
+    for (const auto& [name, policy] : {
+             std::pair{"fixed", engine::BudgetPolicy::Fixed},
+             std::pair{"wave-adaptive", engine::BudgetPolicy::WaveAdaptive},
+             std::pair{"itl-slo", engine::BudgetPolicy::ItlSloGuard},
+         }) {
+        CAPTURE(name);
+        parse_serve_toml(std::string("[engine]\nbudget_policy='") + name + "'", cfg);
+        CHECK(engine_opts.budget_policy == policy);
+    }
+    parse_serve_toml(R"(
+[engine]
+itl_prefill_chunk_cap = 2048
+prefill_decode_credit_tokens = 512
+max_prefill_decode_credit_steps = 3
+[frontend]
+grammar_cache_size = "384MiB"
+grammar_compiler_threads = 5
+)", cfg);
+    CHECK(engine_opts.itl_prefill_chunk_cap == 2048U);
+    CHECK(engine_opts.prefill_decode_credit_tokens == 512U);
+    CHECK(engine_opts.max_prefill_decode_credit_steps == 3U);
+    CHECK(frontend.grammar_cache_bytes == (std::size_t{384} << 20));
+    CHECK(frontend.grammar_compiler_threads == 5U);
+
+    parse_serve_toml(R"(
+[engine]
+prefill_decode_credit_tokens = 0
+[frontend]
+grammar_cache_size = 0
+grammar_compiler_threads = 0
+)", cfg);
+    CHECK(engine_opts.prefill_decode_credit_tokens == 0U);
+    CHECK(frontend.grammar_cache_bytes == 0U);
+    CHECK(frontend.grammar_compiler_threads == 0U);
+
+    for (const auto* invalid : {
+             "[engine]\nbudget_policy='adaptive'",
+             "[engine]\nitl_prefill_chunk_cap=0",
+             "[engine]\nprefill_decode_credit_tokens=-1",
+             "[engine]\nmax_prefill_decode_credit_steps=0",
+             "[engine]\nmax_prefill_wait_steps=0",
+             "[engine]\nmax_consecutive_prefill_steps=0",
+             "[frontend]\ngrammar_cache_size=-1",
+             "[frontend]\ngrammar_cache_size='12XB'",
+             "[frontend]\ngrammar_compiler_threads=-1",
+         }) {
+        CAPTURE(invalid);
+        CHECK_THROWS_AS(parse_serve_toml(invalid, cfg), ConfigError);
+    }
+}
+
 TEST_CASE("Boot report separates rank zero loading, warmup timings and graph count") {
     model::ModelRuntimeDescriptor desc;
     desc.bind_ngram(2U, model::NgramPlacement::Host, "q8_g32_fp16",

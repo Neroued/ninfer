@@ -34,6 +34,22 @@ std::uint32_t SchedulableSeq::vision_chunk(std::uint32_t begin, std::uint32_t en
 
 namespace {
 
+std::uint32_t compute_decode_credit(std::uint32_t prefill_tokens,
+                                    const SchedulerPolicy& policy) noexcept {
+    const auto quantum = policy.prefill_decode_credit_tokens;
+    if (quantum == 0U || prefill_tokens == 0U) return policy.max_prefill_wait_steps;
+    const auto credit = 1U + (prefill_tokens - 1U) / quantum;
+    const auto cap =
+        std::max(policy.max_prefill_wait_steps, policy.max_prefill_decode_credit_steps);
+    return std::clamp(credit, policy.max_prefill_wait_steps, cap);
+}
+
+std::uint32_t prefill_token_count(const model::StepCommand& cmd) noexcept {
+    std::uint32_t tokens = 0;
+    for (const auto& w : cmd.work) tokens += w.token_count;
+    return tokens;
+}
+
 bool is_prefill_higher_priority(const SchedulableSeq& a, const SchedulableSeq& b,
                                 const SchedulerPolicy& policy, std::uint64_t now_ns) noexcept {
     // Recompute-preempted victims always recover first (anti-starvation).
@@ -356,6 +372,11 @@ ReplicaOffer StepScheduler::build_offer(std::uint32_t replica_id, std::uint32_t 
     return offer;
 }
 
+std::uint32_t
+DomainPlanner::effective_prefill_wait_steps(const SchedulerPolicy& policy) const noexcept {
+    return std::max(policy.max_prefill_wait_steps, required_decode_steps_);
+}
+
 std::optional<model::CollectiveEnvelope>
 DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
                          std::span<const ReplicaOffer> offers, const model::ModelSpec& model_spec,
@@ -375,8 +396,8 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
     if (!any_work) return std::nullopt;
 
     // Bidirectional fairness gate.
-    const bool force_prefill =
-        any_prefill && (prefill_wait_steps_ >= policy.max_prefill_wait_steps);
+    const auto eff_wait      = effective_prefill_wait_steps(policy);
+    const bool force_prefill = any_prefill && (prefill_wait_steps_ >= eff_wait);
     const bool force_decode =
         any_decode && (consecutive_prefill_steps_ >= policy.max_consecutive_prefill_steps);
 
@@ -405,8 +426,11 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
         }
 
         if (run_prefill) {
-            env.replica_commands.push_back(build_prefill_command(
-                step_id, flight_slot, o, o.prefill_budget, model_spec, policy, eplb_epoch, weight_epoch));
+            env.replica_commands.push_back(build_prefill_command(step_id, flight_slot, o,
+                                                                 o.prefill_budget, model_spec,
+                                                                 policy, eplb_epoch, weight_epoch));
+            required_decode_steps_ =
+                compute_decode_credit(prefill_token_count(env.replica_commands.back()), policy);
             ++consecutive_prefill_steps_;
             prefill_wait_steps_ = 0;
         } else {
@@ -441,7 +465,8 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
             if (wanted_p && !any_packed_prefill) {
                 ++prefill_wait_steps_;
             } else {
-                prefill_wait_steps_ = 0;
+                prefill_wait_steps_    = 0;
+                required_decode_steps_ = 0;
             }
         }
         return env;
@@ -460,9 +485,9 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
     std::uint32_t decode_replicas  = 0;
     std::uint32_t prefill_replicas = 0;
 
-    if (replica_prefill_wait_steps_.size() < offers.size()) {
-        replica_prefill_wait_steps_.resize(offers.size(), 0);
-    }
+    const bool adaptive = policy.coupled_step_mode == CoupledStepMode::AdaptiveHybrid;
+    replica_prefill_wait_steps_.resize(offers.size());
+    if (adaptive) replica_required_decode_steps_.resize(offers.size());
 
     const bool domain_prefill =
         (any_prefill && !any_decode) || (force_prefill && !coupled_force_decode);
@@ -475,10 +500,11 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
             choices[i] = Choice::Zero;
             continue;
         }
-        if (policy.coupled_step_mode == CoupledStepMode::AdaptiveHybrid) {
-            const bool rep_force_prefill =
-                force_prefill || (policy.max_prefill_wait_steps > 0 &&
-                                  replica_prefill_wait_steps_[i] >= policy.max_prefill_wait_steps);
+        if (adaptive) {
+            // A short chunk on another replica must not cut this replica's Decode run short.
+            const auto rep_wait =
+                std::max(policy.max_prefill_wait_steps, replica_required_decode_steps_[i]);
+            const bool rep_force_prefill = replica_prefill_wait_steps_[i] >= rep_wait;
             if (can_d && can_p) {
                 choices[i] =
                     (rep_force_prefill && !coupled_force_decode) ? Choice::Prefill : Choice::Decode;
@@ -544,18 +570,16 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
     } else if (any_decode && policy.itl_prefill_chunk_cap > 0U) {
         prefill_cap = std::min(prefill_cap, policy.itl_prefill_chunk_cap);
     }
-    const bool allow_pack = (policy.coupled_step_mode == CoupledStepMode::AdaptiveHybrid);
-
     bool any_packed_prefill = false;
     for (std::size_t i = 0; i < offers.size(); ++i) {
         if (choices[i] == Choice::Decode) {
             const bool will_pack =
-                allow_pack && !offers[i].speculative_enabled &&
+                adaptive && !offers[i].speculative_enabled &&
                 policy.batch_shape == BatchShapePolicy::MixedPacked &&
                 offers[i].can_accept_prefill && !offers[i].prefill_candidates.empty();
             built[i] = build_decode_command(step_id, flight_slot, offers[i], model_spec, policy,
                                             eplb_epoch, weight_epoch, aligned_bucket,
-                                            force_eager || will_pack, allow_pack);
+                                            force_eager || will_pack, adaptive);
             collective_verify_width = std::max(collective_verify_width, built[i]->verify_width);
             for (const auto& w : built[i]->work) {
                 if (w.kind == model::SequenceWorkKind::Prefill) any_packed_prefill = true;
@@ -589,14 +613,18 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
         }
     }
 
-    std::uint32_t domain_max_tokens = 0;
-    bool any_speculative_replica    = false;
-    bool all_decode_same_width      = true;
-    for (const auto& cmd_opt : built) {
+    std::uint32_t max_prefill_tokens = 0;
+    std::uint32_t domain_max_tokens  = 0;
+    bool any_speculative_replica     = false;
+    bool all_decode_same_width       = true;
+    for (std::size_t i = 0; i < built.size(); ++i) {
+        const auto& cmd_opt = built[i];
         if (!cmd_opt.has_value()) continue;
         std::uint32_t tokens = 0;
         if (cmd_opt->mode == model::StepMode::Prefill) {
-            for (const auto& w : cmd_opt->work) tokens += w.token_count;
+            tokens             = prefill_token_count(*cmd_opt);
+            max_prefill_tokens = std::max(max_prefill_tokens, tokens);
+            if (adaptive) replica_required_decode_steps_[i] = compute_decode_credit(tokens, policy);
         } else {
             if (cmd_opt->mode == model::StepMode::SpeculativeVerify) any_speculative_replica = true;
             if (cmd_opt->verify_width != collective_verify_width) all_decode_same_width = false;
@@ -644,27 +672,30 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
     }
 
     // Update fairness counters per replica so unrelated prefill on replica B never resets A!
-    if (replica_prefill_wait_steps_.size() < offers.size()) {
-        replica_prefill_wait_steps_.resize(offers.size(), 0);
-    }
     std::uint32_t max_rep_wait = 0;
     for (std::size_t i = 0; i < offers.size(); ++i) {
-        bool had_p = (choices[i] == Choice::Prefill);
-        if (!had_p && i < env.replica_commands.size()) {
-            for (const auto& w : env.replica_commands[i].work) {
-                if (w.kind == model::SequenceWorkKind::Prefill) {
-                    had_p = true;
-                    break;
-                }
-            }
-        }
-        const bool wanted_p = offers[i].has_waiting_prefill || (offers[i].can_accept_prefill && !offers[i].prefill_candidates.empty());
-        if (had_p || !wanted_p) {
+        const auto& o = offers[i];
+        const bool wanted_p =
+            o.has_waiting_prefill || (o.can_accept_prefill && !o.prefill_candidates.empty());
+        const bool packed = any_packed_prefill && choices[i] == Choice::Decode &&
+                            std::ranges::any_of(env.replica_commands[i].work, [](const auto& w) {
+                                return w.kind == model::SequenceWorkKind::Prefill;
+                            });
+        if (choices[i] == Choice::Prefill) {
             replica_prefill_wait_steps_[i] = 0;
+        } else if (packed || !wanted_p) {
+            replica_prefill_wait_steps_[i] = 0;
+            if (adaptive) replica_required_decode_steps_[i] = 0;
         } else {
             ++replica_prefill_wait_steps_[i];
             max_rep_wait = std::max(max_rep_wait, replica_prefill_wait_steps_[i]);
         }
+    }
+    if (prefill_replicas > 0) {
+        required_decode_steps_ = compute_decode_credit(max_prefill_tokens, policy);
+    } else if (max_rep_wait == 0) {
+        // Frozen offers can still have waiting Prefill during Decode overlap.
+        required_decode_steps_ = 0;
     }
     if (prefill_replicas > 0 && decode_replicas == 0) {
         ++consecutive_prefill_steps_;

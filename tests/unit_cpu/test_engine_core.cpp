@@ -5698,6 +5698,162 @@ TEST_CASE("obs::StepTimingSummary aggregates mean/p50/p95, clamps Overlap=1 host
     CHECK(pp_sum.gpu_utilization_pct == doctest::Approx(100.0));
 }
 
+TEST_CASE("Scheduler fairness follows scheduled Prefill tokens while Decode is waiting") {
+    ModelSpec model{};
+    model.max_batch_size = 8;
+    SchedulerPolicy policy;
+    DomainPlanner planner;
+    StepId step = 0;
+    const auto offer = [&](std::uint32_t replica, std::uint32_t tokens) {
+        const SchedulableSeq active[]{
+            {.request_id = 100 + replica, .is_decode_ready = true},
+            {.request_id = 200 + replica, .total_tokens = tokens},
+        };
+        return StepScheduler(policy).build_offer(replica, 1, ServingRole::Unified, false,
+                                                 false, active, model, 0);
+    };
+    const auto plan = [&](std::span<const ReplicaOffer> offers) {
+        auto env = planner.plan_step(++step, 0, offers, model, policy, 0, 0, offers.size() > 1);
+        REQUIRE(env.has_value());
+        REQUIRE(env->replica_commands.size() == offers.size());
+        return std::move(*env);
+    };
+
+    SUBCASE("Short tails, rounded quanta, capped chunks and fixed cadence") {
+        struct Case {
+            std::uint32_t tokens;
+            std::uint32_t expected_chunk;
+            std::uint32_t expected_decodes;
+            SchedulerPolicy policy;
+        };
+        const Case cases[]{
+            {95, 95, 1, {}},
+            {1024, 1024, 1, {}},
+            {1025, 1025, 2, {}},
+            {4096, 4096, 4, {}},
+            {8192, 2048, 2, {.budget = BudgetPolicy::ItlSloGuard, .itl_prefill_chunk_cap = 2048}},
+            {4096, 4096, 2, {.max_prefill_decode_credit_steps = 2}},
+            {4096, 4096, 3, {.max_prefill_wait_steps = 3, .max_prefill_decode_credit_steps = 2}},
+            {4096, 4096, 2, {.max_prefill_wait_steps = 2, .prefill_decode_credit_tokens = 0}},
+        };
+        for (const auto& tc : cases) {
+            CAPTURE(tc.tokens);
+            CAPTURE(tc.expected_chunk);
+            CAPTURE(tc.expected_decodes);
+            policy = tc.policy;
+            planner = DomainPlanner{};
+            const std::array offers{offer(0, tc.tokens)};
+            const auto expect = [&](std::uint32_t decodes) {
+                for (std::uint32_t i = 0; i < decodes; ++i) {
+                    CHECK(plan(offers).replica_commands.front().mode == StepMode::Decode);
+                }
+                const auto env = plan(offers);
+                const auto& cmd = env.replica_commands.front();
+                REQUIRE(cmd.mode == StepMode::Prefill);
+                REQUIRE(cmd.work.size() == 1U);
+                CHECK(cmd.work.front().token_count == tc.expected_chunk);
+            };
+            expect(policy.max_prefill_wait_steps);
+            expect(tc.expected_decodes);
+            expect(tc.expected_decodes);
+        }
+    }
+
+    SUBCASE("A full chunk across requests gives way to a final short chunk immediately") {
+        std::array offers{offer(0, 2048)};
+        auto& prefill = offers.front().prefill_candidates;
+        prefill.push_back({.request_id = 201, .total_tokens = 2048 + 95});
+        CHECK(plan(offers).replica_commands.front().mode == StepMode::Decode);
+        const auto full = plan(offers);
+        REQUIRE(full.replica_commands.front().work.size() == 2U);
+        CHECK(planner.effective_prefill_wait_steps(policy) == 4U);
+
+        prefill.erase(prefill.begin());
+        prefill.front().computed_tokens = 2048;
+        for (int i = 0; i < 4; ++i) {
+            CHECK(plan(offers).replica_commands.front().mode == StepMode::Decode);
+        }
+        const auto tail = plan(offers);
+        REQUIRE(tail.replica_commands.front().mode == StepMode::Prefill);
+        CHECK(tail.replica_commands.front().work.front().token_count == 95U);
+        CHECK(planner.effective_prefill_wait_steps(policy) == 1U);
+        prefill.front() = {.request_id = 202, .total_tokens = 95};
+        CHECK(plan(offers).replica_commands.front().mode == StepMode::Decode);
+        CHECK(plan(offers).replica_commands.front().mode == StepMode::Prefill);
+    }
+
+    SUBCASE("Pure Prefill is uninterrupted and an empty queue clears old credit") {
+        policy.itl_prefill_chunk_cap = 4096;
+        for (const auto replicas : {1U, 2U}) {
+            CAPTURE(replicas);
+            planner = DomainPlanner{};
+            std::vector<ReplicaOffer> offers;
+            for (std::uint32_t i = 0; i < replicas; ++i) {
+                offers.push_back(offer(i, 4096));
+                offers.back().decode_candidates.clear();
+            }
+            for (int i = 0; i < 6; ++i) {
+                CHECK(plan(offers).replica_commands.front().mode == StepMode::Prefill);
+            }
+            REQUIRE(planner.effective_prefill_wait_steps(policy) == 4U);
+            for (auto& o : offers) {
+                o = offer(o.replica_id, 95);
+                o.prefill_candidates.clear();
+            }
+            CHECK(plan(offers).replica_commands.front().mode == StepMode::Decode);
+            CHECK(planner.effective_prefill_wait_steps(policy) == 1U);
+            for (auto& o : offers) o = offer(o.replica_id, 95);
+            CHECK(plan(offers).replica_commands.front().mode == StepMode::Decode);
+            CHECK(plan(offers).replica_commands.front().mode == StepMode::Prefill);
+        }
+    }
+
+    SUBCASE("Packed Prefill satisfies the wait and clears previous credit") {
+        policy.batch_shape = BatchShapePolicy::MixedPacked;
+        std::array offers{offer(0, 4096)};
+        offers.front().decode_candidates.clear();
+        REQUIRE(plan(offers).replica_commands.front().mode == StepMode::Prefill);
+        REQUIRE(planner.effective_prefill_wait_steps(policy) == 4U);
+        offers.front() = offer(0, 95);
+        CHECK(plan(offers).is_hybrid_step);
+        CHECK(planner.prefill_wait_steps() == 0U);
+        CHECK(planner.effective_prefill_wait_steps(policy) == 1U);
+    }
+
+    SUBCASE("Coupled waves use the largest replica chunk and count frozen overlap waits") {
+        policy.itl_prefill_chunk_cap = 4096;
+        std::array offers{offer(0, 1024), offer(1, 2048)};
+        CHECK(plan(offers).replica_commands.front().mode == StepMode::Decode);
+        REQUIRE(plan(offers).replica_commands.front().mode == StepMode::Prefill);
+        CHECK(planner.effective_prefill_wait_steps(policy) == 2U);
+        for (auto& o : offers) {
+            o.has_waiting_prefill = true;
+            o.can_accept_prefill  = false;
+        }
+        CHECK(plan(offers).replica_commands.front().mode == StepMode::Decode);
+        for (auto& o : offers) o.can_accept_prefill = true;
+        CHECK(plan(offers).replica_commands.front().mode == StepMode::Decode);
+        CHECK(plan(offers).replica_commands.front().mode == StepMode::Prefill);
+    }
+
+    SUBCASE("AdaptiveHybrid keeps independent short and heavy replica cadences") {
+        policy.coupled_step_mode         = CoupledStepMode::AdaptiveHybrid;
+        policy.itl_prefill_chunk_cap     = 4096;
+        policy.domain_hybrid_prefill_cap = 4096;
+        const std::array offers{offer(0, 95), offer(1, 4096)};
+        using enum StepMode;
+        const StepMode expected[][2] = {
+            {Decode, Decode}, {Prefill, Prefill}, {Decode, Decode}, {Prefill, Decode},
+            {Decode, Decode}, {Prefill, Decode},  {Decode, Prefill},
+        };
+        for (const auto& wave : expected) {
+            const auto env = plan(offers);
+            CHECK(env.replica_commands[0].mode == wave[0]);
+            CHECK(env.replica_commands[1].mode == wave[1]);
+        }
+    }
+}
+
 TEST_CASE("Scheduler fairness: default 1:1 mixed alternation, unobstructed pure prefill, and policy overrides") {
     CHECK(SchedulerPolicy{}.max_prefill_wait_steps == 1U);
     CHECK(SchedulerPolicy{}.max_consecutive_prefill_steps == 4U);
@@ -5794,7 +5950,7 @@ TEST_CASE("Scheduler fairness: default 1:1 mixed alternation, unobstructed pure 
         }
     }
 
-    SUBCASE("Coupled DP2xEP2 mixed load preserves 1:1 fair alternation under default policy") {
+    SUBCASE("Coupled DP2xEP2 mixed load follows the ITL-capped Prefill wave size") {
         auto schema = make_kv_only_schema(16, 65536);
         ParallelConfig pcfg;
         pcfg.dp_size = 2;
@@ -5810,7 +5966,15 @@ TEST_CASE("Scheduler fairness: default 1:1 mixed alternation, unobstructed pure 
         cfg.enable_decode_overlap                 = false;
         cfg.context_config.device_arena_bytes     = 32ULL * 1024 * 1024;
         cfg.scheduler.max_prefill_tokens_per_step = 2048;
-        cfg.scheduler.itl_prefill_chunk_cap       = 512;
+        std::string expected;
+        SUBCASE("Five short waves") {
+            cfg.scheduler.itl_prefill_chunk_cap = 512;
+            expected = "DPDPDPDPDP";
+        }
+        SUBCASE("One medium wave followed by a short tail") {
+            cfg.scheduler.itl_prefill_chunk_cap = 2048;
+            expected = "DPDDP";
+        }
 
         MockExecutionBackend backend;
         EngineCore engine(cfg, backend);
@@ -5825,12 +5989,12 @@ TEST_CASE("Scheduler fairness: default 1:1 mixed alternation, unobstructed pure 
         REQUIRE(engine.request_status(id0)->phase == RequestPhase::Decoding);
 
         RequestSpec r1;
-        r1.prompt_tokens.assign(2560, 2); // 5 x 512 ITL-capped chunks
+        r1.prompt_tokens.assign(2560, 2);
         r1.max_output_tokens = 2;
         r1.target_replica_id = 1;
         const RequestId id1  = engine.submit(std::move(r1));
 
-        std::vector<bool> wave_is_prefill;
+        std::string waves;
         int done = 0;
         for (int t = 0; t < 64 && done < 2; ++t) {
             const auto pre_phase1  = engine.request_status(id1)->phase;
@@ -5843,7 +6007,7 @@ TEST_CASE("Scheduler fairness: default 1:1 mixed alternation, unobstructed pure 
                 for (std::size_t i = before; i < backend.submitted_envelopes.size(); ++i) {
                     const auto& env = backend.submitted_envelopes[i];
                     CHECK_FALSE(env.is_hybrid_step);
-                    wave_is_prefill.push_back(env.replica_commands[1].mode == StepMode::Prefill);
+                    waves += env.replica_commands[1].mode == StepMode::Prefill ? 'P' : 'D';
                 }
             }
             for (const auto& ev : engine.poll_events()) {
@@ -5851,21 +6015,8 @@ TEST_CASE("Scheduler fairness: default 1:1 mixed alternation, unobstructed pure 
             }
         }
         CHECK(done == 2);
-        REQUIRE(wave_is_prefill.size() >= 8U);
-        std::size_t max_d = 0, max_p = 0, cur_d = 0, cur_p = 0;
-        for (bool is_p : wave_is_prefill) {
-            if (is_p) {
-                ++cur_p;
-                cur_d = 0;
-                max_p = std::max(max_p, cur_p);
-            } else {
-                ++cur_d;
-                cur_p = 0;
-                max_d = std::max(max_d, cur_d);
-            }
-        }
-        CHECK(max_d == 1U);
-        CHECK(max_p == 1U);
+        // Completion of the last Prefill can release another Decode in the same tick.
+        CHECK(waves.substr(0, waves.rfind('P') + 1) == expected);
     }
 
     SUBCASE("Pure prefill (!any_decode, single-replica and PP=2) runs consecutive prefill unobstructed") {
@@ -6112,6 +6263,7 @@ TEST_CASE("Scheduler fairness: default 1:1 mixed alternation, unobstructed pure 
 
             SchedulerPolicy pol{};
             pol.max_prefill_wait_steps              = 0;
+            pol.prefill_decode_credit_tokens        = 0; // Exercise the fixed, always-forced policy.
             pol.max_consecutive_prefill_steps       = 2;
             pol.coupled_prefill_steps_when_decoding = 0;
 

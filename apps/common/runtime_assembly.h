@@ -8,9 +8,12 @@
 #include "ninfer/serve/server.h"
 #include "ninfer/text/grammar.h"
 
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -41,6 +44,10 @@ struct EngineRuntimeOverrides {
     bool spec_adaptive                     = true;
     double spec_min_accept_to_expand       = 0.45;
     double spec_max_accept_to_shrink       = 0.20;
+    std::optional<engine::BudgetPolicy> budget_policy{};
+    std::optional<std::uint32_t> itl_prefill_chunk_cap{};
+    std::optional<std::uint32_t> prefill_decode_credit_tokens{};
+    std::optional<std::uint32_t> max_prefill_decode_credit_steps{};
 };
 
 // Translates pure-L2 ModelRuntimeDescriptor into L4 engine::EngineConfig.
@@ -51,6 +58,8 @@ build_engine_config(model::ModelInstance& instance,
 struct FrontendRuntimeOptions {
     std::string default_chat_template_kwargs_json{};
     protocol::ToolStrictLevel tool_strict_level = protocol::ToolStrictLevel::Auto;
+    std::size_t grammar_cache_bytes             = std::size_t{256} << 20;
+    std::uint32_t grammar_compiler_threads      = 0; // Auto-select from hardware concurrency.
 };
 
 // Share a single tokenizer and its control-token visibility between text and grammar.
@@ -59,7 +68,8 @@ build_frontend_config(const model::ModelRuntimeDescriptor& desc, const frontend:
                       std::string_view model_id_override, const FrontendRuntimeOptions& opts);
 
 [[nodiscard]] std::unique_ptr<text::GrammarCompiler>
-build_grammar_compiler(const frontend::TextFrontendConfig& cfg);
+build_grammar_compiler(const frontend::TextFrontendConfig& cfg,
+                       const FrontendRuntimeOptions& opts = {});
 
 // Populates ServingConfig::frontend_bootstrap from ModelRuntimeDescriptor::text_resources.
 void populate_serving_frontend_bootstrap(const model::ModelRuntimeDescriptor& desc,
@@ -96,6 +106,7 @@ void load_serve_toml(const std::filesystem::path& path, ServeLaunchConfig& out);
 [[nodiscard]] std::string format_effective_config_summary(const ServeLaunchConfig& cfg,
                                                           const model::ExecutionTopology& topo);
 
+[[nodiscard]] engine::BudgetPolicy parse_budget_policy(std::string_view value);
 [[nodiscard]] bool parse_bool_flag(std::string_view flag, std::string_view value);
 
 // Shared CLI parser for serve, bench and worker model/parallel flags.

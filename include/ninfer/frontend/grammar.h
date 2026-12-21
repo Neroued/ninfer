@@ -16,6 +16,11 @@ public:
     [[nodiscard]] virtual std::unique_ptr<text::GrammarSession>
     compile(const PreparedPrompt& prepared) const = 0;
 
+    [[nodiscard]] virtual std::unique_ptr<text::GrammarSession>
+    compile_async(const PreparedPrompt& prepared) const {
+        return compile(prepared);
+    }
+
     [[nodiscard]] std::unique_ptr<text::GrammarSession>
     compile_thinking_budget(std::uint32_t budget, std::string_view close,
                             std::vector<TokenId> close_tokens) const {

@@ -200,10 +200,20 @@ std::string build_cache_identity(const Contract& contract,
 class GlmGrammar final : public FrontendGrammarCompiler {
 public:
     using FrontendGrammarCompiler::FrontendGrammarCompiler;
-    std::unique_ptr<text::GrammarSession> compile(const PreparedPrompt& prepared) const override;
+    std::unique_ptr<text::GrammarSession> compile(const PreparedPrompt& prepared) const override {
+        return compile_impl(prepared, false);
+    }
+
+    std::unique_ptr<text::GrammarSession> compile_async(const PreparedPrompt& prepared) const override {
+        return compile_impl(prepared, true);
+    }
+
+private:
+    std::unique_ptr<text::GrammarSession> compile_impl(const PreparedPrompt&, bool async) const;
 };
 
-std::unique_ptr<text::GrammarSession> GlmGrammar::compile(const PreparedPrompt& prepared) const {
+std::unique_ptr<text::GrammarSession>
+GlmGrammar::compile_impl(const PreparedPrompt& prepared, bool async) const {
     const auto& tc   = prepared.tool_contract;
     const auto& body = prepared.constraint;
 
@@ -215,13 +225,10 @@ std::unique_ptr<text::GrammarSession> GlmGrammar::compile(const PreparedPrompt& 
         prepared.starts_in_reasoning ? std::string_view(prepared.reasoning_close)
                                      : std::string_view{};
 
-    if (!use_tool_grammar) {
-        if (!body.has_value()) return nullptr;
-        return compiler.compile(*body, close, prepared.continuation);
-    }
-
-    if (body.has_value() && tc->tools.empty()) {
-        return compiler.compile(*body, close, prepared.continuation);
+    if (!use_tool_grammar || (body && tc->tools.empty())) {
+        if (!body) return nullptr;
+        return async ? compiler.compile_async(*body, close, prepared.continuation)
+                     : compiler.compile(*body, close, prepared.continuation);
     }
 
     if (body.has_value()) {
@@ -243,12 +250,14 @@ std::unique_ptr<text::GrammarSession> GlmGrammar::compile(const PreparedPrompt& 
                                      : make_glm_tool_name_constraint(compiler.vocabulary(), tc, close,
                                                                      combined_body);
 
-    return compiler.compile_model(
-        identity,
-        [&]() -> text::CompiledGrammarSpec {
-            return text::detail::wrap_xgrammar(build_glm_tool_xgrammar(*tc, body));
-        },
-        close, prepared.continuation, std::move(state));
+    const auto build = [&] {
+        return text::detail::wrap_xgrammar(build_glm_tool_xgrammar(*tc, body));
+    };
+    if (async)
+        return compiler.compile_model_async(identity, build, close,
+                                            prepared.continuation, std::move(state));
+    return compiler.compile_model(identity, build, close,
+                                  prepared.continuation, std::move(state));
 }
 
 } // namespace

@@ -2017,7 +2017,7 @@ struct ServingRuntime::Impl {
             rspec.reasoning_close_tokens = std::move(prepared.reasoning_close_tokens);
             prepare_output(rspec);
             if (grammar_compiler)
-                rspec.grammar_session = grammar_compiler->compile(prepared);
+                rspec.grammar_session = grammar_compiler->compile_async(prepared);
             rspec.reasoning_close = std::move(prepared.reasoning_close);
             bind_thinking_budget(rspec);
         } catch (const std::exception& e) {
@@ -2153,9 +2153,10 @@ struct ServingRuntime::Impl {
             frontend::PreparedPrompt prompt;
             prompt.constraint      = spec.constraint;
             prompt.reasoning_close = spec.reasoning_close;
+            prompt.starts_in_reasoning = !prompt.reasoning_close.empty();
             prompt.continuation    = spec.continuation;
             prompt.tool_contract   = std::move(tools);
-            spec.grammar_session   = grammar_compiler->compile(prompt);
+            spec.grammar_session   = grammar_compiler->compile_async(prompt);
         }
         bind_thinking_budget(spec);
     }
@@ -2229,7 +2230,7 @@ struct ServingRuntime::Impl {
                             engine::RequestSpec&& spec, context::PeerId peer = {},
                             std::uint64_t lease_id = 0, std::uint64_t lease_deadline_ns = 0) {
         auto reject = mux_rejection(ms->sess, ms->stream_id, spec.request_id);
-        // EngineRuntime can compile a body constraint synchronously, even without tools.
+        // Validate constraints on the frontend pool before submitting to EngineRuntime.
         const bool compile =
             grammar_compiler && (request.tool_contract || spec.constraint || spec.thinking_budget);
         auto submit =

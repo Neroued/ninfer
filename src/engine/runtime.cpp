@@ -211,8 +211,23 @@ struct EngineRuntime::Impl {
     std::atomic<bool> stop_flag{false};
     std::atomic<bool> running_flag{false};
 
-    mutable std::mutex cmd_mu;
-    std::condition_variable cmd_cv;
+    // Compilers can outlive the RT thread and a dispatched callback can race
+    // shutdown. It only retains the signal, never the runtime or its queues.
+    struct Wakeup {
+        std::mutex cmd_mu;
+        std::condition_variable cmd_cv;
+        bool media_ready   = false;
+        bool grammar_ready = false;
+
+        void notify(bool& ready) {
+            {
+                std::lock_guard lock(cmd_mu);
+                ready = true;
+            }
+            cmd_cv.notify_one();
+        }
+    };
+    std::shared_ptr<Wakeup> wakeup = std::make_shared<Wakeup>();
     bool ingress_closed = false;
     std::vector<Command> cmd_queue;
     std::vector<Command> cmd_drain_buf;
@@ -289,7 +304,6 @@ struct EngineRuntime::Impl {
 
     std::thread rt_thread;
     std::vector<RequestDeltaEvent> command_events;
-    bool media_ready = false;
     std::unique_ptr<TaskPool> media_pool;
 
     Impl(EngineRuntimeConfig cfg, model::ExecutionBackend& backend, text::GrammarCompiler* gc,
@@ -315,14 +329,11 @@ struct EngineRuntime::Impl {
         if (config.engine.vision_materializer) {
             media_pool = std::make_unique<TaskPool>(TaskPoolOptions{
                 std::clamp(std::thread::hardware_concurrency() / 4U, 2U, 4U), 64, {}, {}});
-            core.bind_media_pool(*media_pool, [this] {
-                {
-                    std::lock_guard lock(cmd_mu);
-                    media_ready = true;
-                }
-                cmd_cv.notify_one();
+            core.bind_media_pool(*media_pool, [signal = wakeup] {
+                signal->notify(signal->media_ready);
             });
         }
+        core.bind_grammar_wakeup([signal = wakeup] { signal->notify(signal->grammar_ready); });
         if (config.engine.context_config.host_arena_bytes > 0 && !bg_submitter_view &&
             !config.allow_mock_host_transfers) {
             throw std::invalid_argument("EngineRuntime host arena requires a TransferSubmitter");
@@ -333,6 +344,12 @@ struct EngineRuntime::Impl {
             throw std::invalid_argument("CP host transfers require a distributed arena driver");
         }
         publish_snapshot(steady_now_ns());
+    }
+
+    void prepare_grammar(RequestSpec& spec) {
+        if (!spec.grammar_session && spec.constraint && grammar_compiler)
+            spec.grammar_session = grammar_compiler->compile_async(
+                *spec.constraint, spec.reasoning_close, spec.continuation);
     }
 
     void settle_rejected_cmd(Command& cmd) {
@@ -351,14 +368,14 @@ struct EngineRuntime::Impl {
 
     bool push_cmd(Command cmd) {
         {
-            std::lock_guard lk(cmd_mu);
+            std::lock_guard lk(wakeup->cmd_mu);
             if (ingress_closed) {
                 settle_rejected_cmd(cmd);
                 return false;
             }
             cmd_queue.push_back(std::move(cmd));
         }
-        cmd_cv.notify_one();
+        wakeup->cmd_cv.notify_one();
         return true;
     }
 
@@ -1220,9 +1237,10 @@ struct EngineRuntime::Impl {
         while (!stop_flag.load(std::memory_order_acquire)) {
             cmd_drain_buf.clear();
             {
-                std::lock_guard lk(cmd_mu);
+                std::lock_guard lk(wakeup->cmd_mu);
                 cmd_drain_buf.swap(cmd_queue);
-                media_ready = false;
+                wakeup->media_ready   = false;
+                wakeup->grammar_ready = false;
             }
             // Timestamp after dequeue so even submit + cancel in one cycle finish after arrival.
             const std::uint64_t now_ns = steady_now_ns();
@@ -1430,9 +1448,10 @@ struct EngineRuntime::Impl {
                     // so Overlap=1 and speculative steps launch within microseconds of completion.
                     std::this_thread::yield();
                 } else {
-                    std::unique_lock lk(cmd_mu);
-                    cmd_cv.wait_for(lk, config.idle_wait, [this]() {
-                        return stop_flag.load(std::memory_order_acquire) || media_ready || !cmd_queue.empty();
+                    std::unique_lock lk(wakeup->cmd_mu);
+                    wakeup->cmd_cv.wait_for(lk, config.idle_wait, [this]() {
+                        return stop_flag.load(std::memory_order_acquire) || wakeup->media_ready ||
+                               wakeup->grammar_ready || !cmd_queue.empty();
                     });
                 }
             }
@@ -1442,7 +1461,7 @@ struct EngineRuntime::Impl {
         // R7: Atomically close ingress & settle all queued promises on shutdown!
         std::vector<Command> leftover;
         {
-            std::lock_guard lk(cmd_mu);
+            std::lock_guard lk(wakeup->cmd_mu);
             ingress_closed = true;
             leftover.swap(cmd_queue);
         }
@@ -1503,7 +1522,7 @@ void EngineRuntime::set_prefix_delta_callback(PrefixDeltaCallback cb) {
 void EngineRuntime::start() {
     if (impl_->running_flag.exchange(true, std::memory_order_acq_rel)) return;
     {
-        std::lock_guard lk(impl_->cmd_mu);
+        std::lock_guard lk(impl_->wakeup->cmd_mu);
         impl_->ingress_closed = false;
     }
     impl_->stop_flag.store(false, std::memory_order_release);
@@ -1522,7 +1541,7 @@ void EngineRuntime::start() {
 void EngineRuntime::stop() {
     if (!impl_) return;
     impl_->stop_flag.store(true, std::memory_order_release);
-    impl_->cmd_cv.notify_all();
+    impl_->wakeup->cmd_cv.notify_all();
     if (impl_->rt_thread.joinable()) impl_->rt_thread.join();
     impl_->bg.stop();
     impl_->running_flag.store(false, std::memory_order_release);
@@ -1533,13 +1552,7 @@ bool EngineRuntime::running() const noexcept {
 }
 
 model::RequestId EngineRuntime::submit(RequestSpec spec) {
-    // Compile OutputConstraint off the RT thread directly into spec.grammar_session (zero duplicate compile).
-    if (spec.grammar_session == nullptr && spec.constraint.has_value() &&
-        impl_->grammar_compiler != nullptr) {
-        spec.grammar_session =
-            impl_->grammar_compiler->compile(*spec.constraint, spec.reasoning_close,
-                                             spec.continuation);
-    }
+    impl_->prepare_grammar(spec);
     if (spec.request_id == 0) {
         spec.request_id = impl_->next_req_id.fetch_add(1, std::memory_order_relaxed);
     } else {
@@ -1670,6 +1683,7 @@ void EngineRuntime::on_peer_quarantine_reclaimed(context::PeerId peer,
 model::RequestId EngineRuntime::start_pd_import(RequestSpec spec, context::PeerId prefill_peer,
                                                 std::uint64_t remote_export_lease_id,
                                                 std::vector<context::TransferCopy> copies) {
+    impl_->prepare_grammar(spec);
     if (spec.request_id == 0) {
         spec.request_id = impl_->next_req_id.fetch_add(1, std::memory_order_relaxed);
     }
@@ -1689,12 +1703,7 @@ model::RequestId EngineRuntime::start_pd_manifest_import(RequestSpec spec,
                                                          context::PeerId prefill_peer,
                                                          std::uint64_t remote_export_lease_id,
                                                          model::PdContextManifest src_manifest) {
-    if (spec.grammar_session == nullptr && spec.constraint.has_value() &&
-        impl_->grammar_compiler != nullptr) {
-        spec.grammar_session =
-            impl_->grammar_compiler->compile(*spec.constraint, spec.reasoning_close,
-                                             spec.continuation);
-    }
+    impl_->prepare_grammar(spec);
     if (spec.request_id == 0) {
         spec.request_id = impl_->next_req_id.fetch_add(1, std::memory_order_relaxed);
     } else {

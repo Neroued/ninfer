@@ -206,13 +206,21 @@ class QwenGrammar final : public FrontendGrammarCompiler {
 public:
     QwenGrammar(text::GrammarCompiler& source, std::string_view config)
         : FrontendGrammarCompiler(source), protocol_(detect_qwen_chat_protocol(config)) {}
-    std::unique_ptr<text::GrammarSession> compile(const PreparedPrompt& prepared) const override;
+    std::unique_ptr<text::GrammarSession> compile(const PreparedPrompt& prepared) const override {
+        return compile_impl(prepared, false);
+    }
+
+    std::unique_ptr<text::GrammarSession> compile_async(const PreparedPrompt& prepared) const override {
+        return compile_impl(prepared, true);
+    }
 
 private:
     QwenChatProtocol protocol_;
+    std::unique_ptr<text::GrammarSession> compile_impl(const PreparedPrompt&, bool async) const;
 };
 
-std::unique_ptr<text::GrammarSession> QwenGrammar::compile(const PreparedPrompt& prepared) const {
+std::unique_ptr<text::GrammarSession>
+QwenGrammar::compile_impl(const PreparedPrompt& prepared, bool async) const {
     const auto& tc   = prepared.tool_contract;
     const auto& body = prepared.constraint;
 
@@ -220,15 +228,10 @@ std::unique_ptr<text::GrammarSession> QwenGrammar::compile(const PreparedPrompt&
     const bool use_tool_grammar =
         tc != nullptr && (tc->constrained || (body.has_value() && active_tools));
 
-    if (!use_tool_grammar) {
-        if (!body.has_value()) return nullptr;
-        return compiler.compile(*body, prepared.reasoning_close, prepared.continuation);
-    }
-
-    // When tool_choice == None (tc->tools empty) AND response_format is set, response_format
-    // alone governs output cleanly (including non-JSON formats such as guided_choice).
-    if (body.has_value() && tc->tools.empty()) {
-        return compiler.compile(*body, prepared.reasoning_close, prepared.continuation);
+    if (!use_tool_grammar || (body && tc->tools.empty())) {
+        if (!body) return nullptr;
+        return async ? compiler.compile_async(*body, prepared.reasoning_close, prepared.continuation)
+                     : compiler.compile(*body, prepared.reasoning_close, prepared.continuation);
     }
 
     if (body.has_value()) {
@@ -250,13 +253,14 @@ std::unique_ptr<text::GrammarSession> QwenGrammar::compile(const PreparedPrompt&
                      : make_tool_name_constraint(compiler.vocabulary(), prepared.reasoning_close,
                                                  combined_body);
 
-    return compiler.compile_model(
-        identity,
-        [&]() -> text::CompiledGrammarSpec {
-            return text::detail::wrap_xgrammar(
-                build_qwen_tool_xgrammar(*tc, body, protocol_));
-        },
-        prepared.reasoning_close, prepared.continuation, std::move(state));
+    const auto build = [&] {
+        return text::detail::wrap_xgrammar(build_qwen_tool_xgrammar(*tc, body, protocol_));
+    };
+    if (async)
+        return compiler.compile_model_async(identity, build, prepared.reasoning_close,
+                                            prepared.continuation, std::move(state));
+    return compiler.compile_model(identity, build, prepared.reasoning_close,
+                                  prepared.continuation, std::move(state));
 }
 
 } // namespace

@@ -4,7 +4,9 @@
 #include <doctest.h>
 
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <future>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -145,6 +147,9 @@ TEST_CASE("Grammar constraints match their public languages") {
 
     const std::array invalid{
         std::pair{OutputConstraint::regex("["), RequestErrorKind::InvalidRegex},
+        std::pair{OutputConstraint::json_schema("{"), RequestErrorKind::InvalidJsonSchema},
+        std::pair{OutputConstraint::json_schema(R"({"type":"number","maximum":1e-400})"),
+                  RequestErrorKind::UnsupportedJsonSchema},
         std::pair{OutputConstraint::choice({}), RequestErrorKind::InvalidChoice},
         std::pair{OutputConstraint::grammar("missing ::= \"x\""), RequestErrorKind::InvalidGrammar},
         std::pair{OutputConstraint::json_schema(R"({"$ref":"#"})"),
@@ -165,8 +170,27 @@ TEST_CASE("Grammar constraints match their public languages") {
         try {
             (void)compiler.compile(constraint, {}, {});
             FAIL("constraint was accepted");
-        } catch (const RequestError& error) { CHECK(error.kind() == kind); }
+        } catch (const RequestError& expected) {
+            CHECK(expected.kind() == kind);
+            try {
+                (void)compiler.compile_async(constraint, {}, {});
+                FAIL("invalid constraint escaped synchronous validation");
+            } catch (const RequestError& actual) {
+                CHECK(actual.kind() == expected.kind());
+                CHECK(actual.pointer() == expected.pointer());
+                CHECK(std::string(actual.what()) == expected.what());
+            }
+        }
     }
+    const auto choice = OutputConstraint::choice({"yes"});
+    CHECK_THROWS_AS((void)compiler.compile_async(choice, {}, "no"), RequestError);
+    CHECK_THROWS_AS((void)compiler.compile_model_async(
+                        "tool", [&] { return compiler.build_constraint(choice); }, {}, "no"),
+                    RequestError);
+    CHECK_THROWS_AS((void)compiler.compile_model_async(
+                        "invalid", [&] { return compiler.build_constraint(invalid.front().first); },
+                        {}, {}),
+                    RequestError);
 }
 
 TEST_CASE("JSON formatting bounds count bytes across token boundaries and exclude strings") {
@@ -339,6 +363,70 @@ TEST_CASE("Thinking budget lookahead shares the accept transaction with optional
     CHECK(dead.valid_drafts == 0);
 }
 
+TEST_CASE("Async grammar sessions retain validated inputs, budgets and results across shutdown") {
+    std::unique_ptr<GrammarSession> retained;
+    {
+        auto compiler = byte_compiler();
+        auto budget = compiler.compile_thinking_budget(1, "!", {'!'});
+        CHECK(budget->is_ready());
+        const auto build = [&] { return compiler.build_constraint(OutputConstraint::choice({"OK"})); };
+        auto first = compiler.compile_model_async("tool", build, "!", {});
+        first->attach_thinking_budget(1, "!", {'!'});
+        CHECK(first->try_accept('a') == GrammarAcceptStatus::Ok);
+        first->confirm();
+        CHECK(first->try_accept('b') == GrammarAcceptStatus::StateViolation);
+        CHECK(first->try_accept('!') == GrammarAcceptStatus::Ok);
+        first->confirm();
+        CHECK(first->observation().cache == ConstraintCacheAccess::Built);
+        auto hit = compiler.compile_model_async("tool", {}, "!", {});
+        CHECK(hit->is_ready());
+        CHECK(hit->observation().cache == ConstraintCacheAccess::Hit);
+        CHECK(compiler.compile_model("tool", {}, "!", {})->observation().cache ==
+              ConstraintCacheAccess::Hit);
+        auto other = compiler.compile_model_async("tool", build, "?", {});
+        CHECK(other->observation().cache == ConstraintCacheAccess::Built);
+        retained = compiler.compile_async(OutputConstraint::json_object(), {}, {});
+    }
+    REQUIRE(retained->is_ready());
+    CHECK_FALSE(retained->has_error());
+    CHECK(retained->error_message().empty());
+    CHECK(retained->try_accept('{') == GrammarAcceptStatus::Ok);
+}
+
+TEST_CASE("Pending same-key requests do not block validation, cancellation or compiler shutdown") {
+    using namespace std::chrono_literals;
+    auto compiler = byte_compiler();
+    const auto build = [&] { return compiler.build_constraint(OutputConstraint::choice({"x"})); };
+    std::promise<void> started, release;
+    auto gate = release.get_future();
+    auto owner = std::async(std::launch::async, [&] {
+        return compiler.compile_model("shared", [&] {
+            started.set_value();
+            if (gate.wait_for(5s) != std::future_status::ready)
+                throw std::runtime_error("blocked waiting for cold cache entry");
+            return build();
+        }, {}, {});
+    });
+    REQUIRE(started.get_future().wait_for(5s) == std::future_status::ready);
+    auto first = compiler.compile_model_async("shared", build, {}, {});
+    auto second = compiler.compile_model_async("shared", build, {}, {});
+    auto cancelled = compiler.compile_model_async("cancelled", build, {}, {});
+    CHECK_FALSE(first->is_ready());
+    CHECK_FALSE(cancelled->is_ready());
+    cancelled->discard();
+    cancelled->cancel();
+    second.reset();
+    release.set_value();
+    CHECK(owner.get()->is_ready());
+    first->wait_ready();
+    CHECK_FALSE(first->has_error());
+    CHECK_THROWS_AS(cancelled->wait_ready(), std::runtime_error);
+    CHECK(cancelled->has_error());
+    CHECK_FALSE(cancelled->error_message().empty());
+    CHECK(compiler.compile_model("cancelled", build, {}, {})->observation().cache ==
+          ConstraintCacheAccess::Built);
+}
+
 TEST_CASE("Grammar cache and speculative sessions expose committed state") {
     const auto constraint = OutputConstraint::choice({"ab", "ac"});
     const std::vector<std::string> vocab{"a", "b", "c", "d", ""};
@@ -348,6 +436,20 @@ TEST_CASE("Grammar cache and speculative sessions expose committed state") {
     CHECK(compiler.compile(OutputConstraint::choice({"ac", "ab", "ab"}), {}, {})
               ->observation()
               .cache == ConstraintCacheAccess::Hit);
+
+    auto warm = compiler.compile_async(OutputConstraint::choice({"ac", "ab", "ab"}), {}, {});
+    REQUIRE(warm->is_ready());
+    CHECK(warm->observation().cache == ConstraintCacheAccess::Hit);
+    int notifications = 0;
+    warm->set_ready_callback([&] {
+        ++notifications;
+        warm->set_ready_callback([&] { ++notifications; });
+    });
+    CHECK(notifications == 2);
+
+    GrammarCompiler disabled(vocab, {4}, 0);
+    CHECK(disabled.compile(constraint, {}, {})->observation().cache == ConstraintCacheAccess::Built);
+    CHECK(disabled.compile_async(constraint, {}, {})->observation().cache == ConstraintCacheAccess::Built);
 
     GrammarCompiler bounded(vocab, {4}, 1);
     auto retained = bounded.compile(constraint, {}, {});

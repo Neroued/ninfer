@@ -179,6 +179,21 @@ struct EngineCore::Impl {
         FinishReason finish_reason          = FinishReason::None;
         std::string error;
         std::unique_ptr<text::GrammarSession> grammar;
+        // RT-owned readiness snapshot. Only enable sampling after processing
+        // errors and any imported first token at a tick boundary.
+        bool grammar_pending = false;
+
+        [[nodiscard]] bool blocked_on_grammar() const noexcept {
+            if (!grammar_pending || replay_tokens_pending) return false;
+            const auto end = prefill_end();
+            if (phase != RequestPhase::Prefilling || end <= 1 || kv_scheduled_tokens >= end - 1)
+                return true;
+            // Never introduce a split inside a vision unit.
+            return std::ranges::any_of(multimodal_slices, [stop = end - 1](const auto& slice) {
+                return slice.token_position < stop && slice.token_position + slice.token_count > stop;
+            });
+        }
+
         AdaptiveSpecState spec_state{};
         std::uint32_t in_flight_count       = 0;
         model::StepId deferred_release_fence = 0;
@@ -278,6 +293,10 @@ struct EngineCore::Impl {
 
     TaskPool* media_pool = nullptr;
     std::function<void()> wake_media;
+    std::function<void()> grammar_wakeup;
+    std::vector<model::RequestId> pending_grammars;
+    void track_grammar(RequestRecord& req);
+    void resolve_grammars();
     std::unordered_map<model::RequestId, VisionWindow> vision_windows;
 
     StepScheduler scheduler;

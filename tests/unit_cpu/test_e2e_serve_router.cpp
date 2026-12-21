@@ -1,3 +1,4 @@
+#include "ninfer/engine/runtime.h"
 #include "ninfer/frontend/frontend.h"
 #include "ninfer/json/json.h"
 #include "ninfer/model/pd_transfer.h"
@@ -23,6 +24,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <functional>
 #include <future>
 #include <string>
 #include <thread>
@@ -57,6 +59,7 @@ public:
     std::atomic<std::uint32_t> last_decode_offset{0};
     bool fail_decode       = false;
     bool obey_grammar_mask = false;
+    std::function<void(const model::SequenceStepWork&)> observe_work;
     void set_stall(bool v) noexcept { stall_forever_.store(v, std::memory_order_release); }
 
     void submit_envelope(const model::CollectiveEnvelope& env) override {
@@ -64,6 +67,7 @@ public:
         for (const auto& cmd : env.replica_commands) {
             if (!cmd.work.empty()) last_sampling_ = cmd.work.front().sampling;
             for (const auto& work : cmd.work) {
+                if (observe_work) observe_work(work);
                 if (work.kind == model::SequenceWorkKind::Prefill)
                     prefill_ends_.push_back(work.token_offset + work.token_count);
                 else
@@ -97,6 +101,7 @@ public:
                 } else if (cmd.mode == model::StepMode::Decode ||
                            (emit_on_prefill_ && cmd.mode == model::StepMode::Prefill)) {
                     for (const auto& w : cmd.work) {
+                        if (!w.sample) continue;
                         model::SequenceStepOutput o;
                         o.request_id     = w.request_id;
                         o.seq_id         = w.seq_id;
@@ -446,18 +451,199 @@ TEST_CASE("E2E: ninfer-serve direct 0-hop OpenAI Chat/Responses, Anthropic Messa
     server.stop();
 }
 
+TEST_CASE("Direct HTTP validates cold constraints before submitting any prefill") {
+    std::vector<std::string> vocab;
+    for (int i = 0; i < 256; ++i) vocab.emplace_back(1, static_cast<char>(i));
+    vocab.emplace_back();
+    text::GrammarCompiler compiler(std::move(vocab), {256}, 4 * 1024 * 1024);
+    ScriptedCpuBackend backend("wrong", 0, false, true);
+    backend.obey_grammar_mask = true;
+    frontend::TextFrontendConfig fcfg;
+    fcfg.model_id = "qwen3-test";
+    serve::ServingRuntime worker(make_serve_cfg("schema", 11, ServingRole::Unified), backend,
+        frontend::FrontendRegistry::instance().get("qwen").create(fcfg), &compiler);
+    worker.start();
+    const auto submit = [&](std::string field) {
+        return http_call(worker.port(), "POST", "/v1/chat/completions",
+                         R"({"model":"qwen3-test","enable_thinking":false,)"
+                         R"("messages":[{"role":"user","content":"hi"}],)" + field + "}");
+    };
+    for (const auto* field : {R"("guided_json":{"type":"unknown"})",
+                              R"("guided_json":{"type":"number","maximum":1e-400})",
+                              R"("guided_regex":"[")", R"("guided_grammar":"missing ::= [a]")"}) {
+        CAPTURE(field);
+        const auto response = submit(field);
+        INFO(response.body);
+        CHECK(response.status == 400);
+    }
+    CHECK(backend.prefill_ends().empty());
+    const auto valid = submit(R"("guided_choice":["ok"])");
+    INFO(valid.body);
+    REQUIRE(valid.status == 200);
+    CHECK(json::Doc::parse(valid.body).ptr("/choices/0/message/content").as_string() == "ok");
+    worker.stop();
+}
+
+TEST_CASE("Engine overlaps prefill with compilation and resumes only the validated request") {
+    using namespace std::chrono_literals;
+    enum class Route { Prefill, Cancel, Error, Adopt, Import, Runtime, Shutdown };
+    for (auto route : {Route::Prefill, Route::Cancel, Route::Error, Route::Adopt, Route::Import,
+                       Route::Runtime, Route::Shutdown}) {
+        CAPTURE(static_cast<int>(route));
+        std::vector<std::string> vocab;
+        for (int i = 0; i < 256; ++i) vocab.emplace_back(1, static_cast<char>(i));
+        vocab.emplace_back();
+        text::GrammarCompiler compiler(std::move(vocab), {256}, 4 * 1024 * 1024);
+        const auto build = [&] { return compiler.build_constraint(OutputConstraint::choice({"YB"})); };
+        // Hold a same-key cache fill at its public factory. The async caller must
+        // validate immediately, then wait on the worker regardless of host speed.
+        std::promise<void> started, release;
+        auto gate = release.get_future();
+        auto owner = std::async(std::launch::async, [&] {
+            return compiler.compile_model("shared", [&] {
+                started.set_value();
+                if (gate.wait_for(5s) != std::future_status::ready)
+                    throw std::runtime_error("engine blocked on compiler");
+                if (route == Route::Error) throw std::runtime_error("vocabulary compile failed");
+                return build();
+            }, {}, {});
+        });
+        REQUIRE(started.get_future().wait_for(5s) == std::future_status::ready);
+
+        auto config = make_serve_cfg("async", 1, ServingRole::Unified).engine;
+        ScriptedCpuBackend backend("wrong", 0, false, true);
+        backend.obey_grammar_mask = true;
+        engine::RequestSpec spec;
+        spec.prompt_tokens = {1, 2, 3, 4};
+        spec.max_output_tokens = 1;
+        spec.grammar_session = compiler.compile_model_async("shared", build, {}, {});
+        REQUIRE_FALSE(spec.grammar_session->is_ready());
+        if (route == Route::Runtime || route == Route::Shutdown) {
+            engine::EngineRuntimeConfig rt;
+            rt.engine = config;
+            rt.idle_wait = 10s;
+            {
+                engine::EngineRuntime runtime(rt, backend);
+                runtime.start();
+                (void)runtime.submit(std::move(spec));
+                REQUIRE(wait_until([&] {
+                    const auto snap = runtime.snapshot();
+                    return snap.drained && snap.engine_stats.computed_prefill_tokens == 3;
+                }));
+                if (route == Route::Runtime) {
+                    release.set_value();
+                    REQUIRE(wait_until([&] { return backend.prefill_ends().size() == 2; }));
+                }
+            }
+            if (route == Route::Shutdown) release.set_value();
+            CHECK(owner.get()->is_ready());
+            continue;
+        }
+
+        std::vector<model::SequenceStepWork> steps;
+        backend.observe_work = [&](const auto& w) { steps.push_back(w); };
+        engine::EngineCore core(config, backend);
+        auto wake = std::make_shared<std::promise<void>>();
+        core.bind_grammar_wakeup([wake] { wake->set_value(); });
+        const bool imported = route == Route::Adopt || route == Route::Import;
+        if (imported) {
+            spec.imported_from_pd = true;
+            spec.pd_imported_tokens = 4;
+            spec.pd_first_token = route == Route::Adopt ? 'Y' : 'N';
+            spec.max_output_tokens = 2;
+        }
+        model::RequestId id;
+        if (route == Route::Adopt) {
+            engine::EngineCore::AdoptedPdSequence seq;
+            auto& store = core.context_store(0);
+            seq.seq_id = store.create_sequence();
+            REQUIRE(store.attach_prefix(seq.seq_id, {}, &seq.admit_patch).has_value());
+            REQUIRE(store.allocate_tail_block(seq.seq_id, 0, &seq.admit_patch).has_value());
+            seq.table_row = store.table_row(seq.seq_id);
+            id = core.adopt_imported_sequence(std::move(spec), std::move(seq), 1);
+        } else {
+            id = core.submit(std::move(spec));
+        }
+        (void)core.tick(1);
+        (void)core.tick(2);
+        CHECK_FALSE(core.tick(3));
+        if (imported) {
+            CHECK(steps.empty());
+        } else {
+            REQUIRE(steps.size() == 1);
+            CHECK(steps.front().token_count == 3);
+            CHECK_FALSE(steps.front().sample);
+            CHECK_FALSE(steps.front().has_grammar_mask);
+        }
+        if (route == Route::Cancel) {
+            CHECK(core.cancel(id, 4));
+            CHECK(core.context_store(0).sequence_count() == 0);
+        }
+        model::RequestId sibling = 0;
+        if (route == Route::Error) {
+            engine::RequestSpec other;
+            other.prompt_tokens = {5, 6};
+            other.max_output_tokens = 2;
+            sibling = core.submit(std::move(other));
+            REQUIRE(core.tick(4));
+        }
+        release.set_value();
+        if (route == Route::Error) {
+            CHECK_THROWS_AS((void)owner.get(), std::runtime_error);
+        } else {
+            CHECK(owner.get()->is_ready());
+        }
+        if (route != Route::Cancel)
+            REQUIRE(wake->get_future().wait_for(5s) == std::future_status::ready);
+        (void)core.tick(5);
+        (void)core.tick(6);
+        const auto events = core.poll_events();
+        if (route == Route::Error) {
+            CHECK(std::ranges::any_of(events, [sibling](const auto& ev) {
+                return ev.request_id == sibling && ev.finish_reason == engine::FinishReason::Length;
+            }));
+        }
+        const auto end = std::ranges::find_if(events, [id](const auto& ev) {
+            return ev.request_id == id && ev.finished;
+        });
+        REQUIRE(end != events.end());
+        CHECK(core.healthy());
+        if (route == Route::Cancel) {
+            CHECK(end->finish_reason == engine::FinishReason::Cancelled);
+        } else if (route == Route::Error || route == Route::Import) {
+            CHECK(end->finish_reason == engine::FinishReason::Error);
+            if (route == Route::Error) CHECK(end->error == "vocabulary compile failed");
+        } else {
+            REQUIRE(steps.size() == (imported ? 1u : 2u));
+            const auto& last = steps.back();
+            CHECK(last.token_offset == (imported ? 4u : 3u));
+            CHECK(last.token_count == 1);
+            CHECK(last.sample);
+            CHECK(last.has_grammar_mask);
+            CHECK(std::ranges::any_of(events, [&](const auto& ev) {
+                return ev.new_tokens.size() == 1 && ev.new_tokens.front() == (imported ? 'B' : 'Y');
+            }));
+        }
+    }
+}
+
 TEST_CASE("Mux rejects an invalid body schema and accepts a fresh stream on the same connection") {
     std::vector<std::string> vocab;
     for (int i = 0; i < 256; ++i) vocab.emplace_back(1, static_cast<char>(i));
     vocab.emplace_back();
     text::GrammarCompiler compiler(std::move(vocab), {256}, 4 * 1024 * 1024);
-    for (const auto role : {ServingRole::PrefillOnly, ServingRole::Unified}) {
+    for (const auto& [role, family] : {std::pair{ServingRole::PrefillOnly, "qwen"},
+                                       std::pair{ServingRole::Unified, "qwen"},
+                                       std::pair{ServingRole::Unified, "glm"}}) {
         CAPTURE(static_cast<int>(role));
-        ScriptedCpuBackend backend("ok");
+        CAPTURE(family);
+        ScriptedCpuBackend backend("R!ok");
         frontend::TextFrontendConfig fcfg;
         fcfg.model_id = "qwen3-test";
+        if (std::string_view(family) == "glm") fcfg.chat_template_source = "<|assistant|><think>";
         serve::ServingRuntime worker(make_serve_cfg("schema", 11, role), backend,
-                                      frontend::FrontendRegistry::instance().get("qwen").create(fcfg), &compiler);
+                                      frontend::FrontendRegistry::instance().get(family).create(fcfg),
+                                      &compiler);
         worker.start();
         net::MuxClient client;
         auto session = client.connect("127.0.0.1", worker.port());
@@ -485,7 +671,8 @@ TEST_CASE("Mux rejects an invalid body schema and accepts a fresh stream on the 
             serve::MuxDecodeRequest request;
             request.is_unified_direct = true;
             request.prompt_tokens = {1, 2, 3};
-            if (id == bad) request.constraint = invalid;
+            request.constraint = id == bad ? invalid : OutputConstraint::choice({"ok"});
+            request.reasoning_close = "!";
             return session->send_frame(id, net::MuxTag::UnifiedRequest,
                                        serve::encode_mux_decode_req(request));
         };

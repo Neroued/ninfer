@@ -121,7 +121,9 @@ void EngineCore::Impl::detach_for_recovery(ReplicaState& rep, RequestRecord& req
     // Release the imported KV binding but keep tokens[prompt_len:] for exact recovery.
     req.imported_from_pd       = false;
     req.pd_imported_tokens     = 0;
-    req.pd_first_token.reset();
+    // The token may still be waiting for grammar acceptance. In that case
+    // resolve_grammars will append it to the recovery input once ready.
+    if (!req.grammar_pending) req.pd_first_token.reset();
     req.pd_first_token_logprob.reset();
     req.blocked_admission_epoch.reset();
     req.table_row              = context::kInvalidIndex;
@@ -238,6 +240,7 @@ bool EngineCore::Impl::start_async_promote_for_request(ReplicaState& rep, Reques
 }
 
 bool EngineCore::Impl::finish_if_import_terminated(RequestRecord& req) {
+    if (req.grammar_pending) return false;
     if (req.pd_first_token && req.tokens.size() == req.prompt_len) {
         if (const auto* error = req.try_grammar_token(*req.pd_first_token)) {
             finish_request_by_id(req.id, FinishReason::Error,

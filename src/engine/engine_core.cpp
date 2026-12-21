@@ -631,7 +631,11 @@ void EngineCore::Impl::finish_request_by_id(model::RequestId req_id, FinishReaso
         std::erase(rep.recovery_queue, req.id);
 
         if (req.grammar) {
-            req.grammar->discard();
+            if (req.grammar_pending) std::erase(pending_grammars, req.id);
+            if (req.grammar->is_ready())
+                req.grammar->discard();
+            else
+                req.grammar->cancel();
             req.grammar.reset();
         }
 
@@ -2090,7 +2094,7 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
         for (std::size_t ri = 0; ri < replicas.size(); ++ri) {
             for (model::RequestId id : replicas[ri].active_ids) {
                 const auto& r = requests.at(id);
-                if (r.cancel_requested) continue;
+                if (r.cancel_requested || r.blocked_on_grammar()) continue;
                 if (r.phase == RequestPhase::Prefilling &&
                     (r.kv_scheduled_tokens < r.prefill_end() || r.replay_tokens_pending > 0)) {
                     rep_waiting_prefill[ri] = 1U;
@@ -2159,7 +2163,7 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
             for (const auto& rep : replicas) {
                 for (model::RequestId id : rep.active_ids) {
                     const auto& r = requests.at(id);
-                    if (!r.cancel_requested && r.phase == RequestPhase::Decoding) {
+                    if (!r.cancel_requested && r.phase == RequestPhase::Decoding && !r.grammar_pending) {
                         has_active_decoding = true;
                         break;
                     }
@@ -2184,7 +2188,8 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
 
             for (model::RequestId id : rep.active_ids) {
                 const auto& req = requests.at(id);
-                if (req.cancel_requested || req.phase == RequestPhase::PreparingVision) continue;
+                if (req.cancel_requested || req.phase == RequestPhase::PreparingVision ||
+                    req.blocked_on_grammar()) continue;
                 const bool is_prefill_phase = (req.phase == RequestPhase::Prefilling);
                 const bool has_unscheduled_prefill =
                     is_prefill_phase && (req.kv_scheduled_tokens < req.prefill_end());
@@ -2215,6 +2220,14 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
                     s.computed_tokens    = frontier;
                     s.total_tokens       = req.prefill_end();
                     s.next_capture_token = next_prefill_capture_token(req, frontier);
+                    if (req.grammar_pending && !s.replay_tokens) {
+                        // Leave the sampling token unscheduled. Earlier checkpoint
+                        // boundaries and the scheduler's own chunk cap still apply.
+                        const auto stop = s.total_tokens - 1;
+                        s.next_capture_token = s.next_capture_token > frontier
+                                                   ? std::min(s.next_capture_token, stop)
+                                                   : stop;
+                    }
                     s.multimodal_slices = req.multimodal_slices;
                 } else {
                     // E1: computed_tokens is the TRUE 0-based KV write offset for the next token!
@@ -2457,6 +2470,42 @@ std::unique_ptr<text::GrammarSession> request_grammar(RequestSpec& spec,
 
 } // namespace
 
+void EngineCore::bind_grammar_wakeup(std::function<void()> wake) {
+    impl_->grammar_wakeup = std::move(wake);
+}
+
+void EngineCore::Impl::track_grammar(RequestRecord& req) {
+    if (!req.grammar) return;
+    const bool ready = req.grammar->is_ready();
+    if (ready && !req.grammar->has_error()) return;
+    if (!ready && grammar_wakeup) req.grammar->set_ready_callback(grammar_wakeup);
+    req.grammar_pending = true;
+    pending_grammars.push_back(req.id);
+}
+
+void EngineCore::Impl::resolve_grammars() {
+    for (std::size_t i = 0; i < pending_grammars.size();) {
+        auto& req = requests.at(pending_grammars[i]);
+        if (!req.grammar->is_ready()) {
+            ++i;
+            continue;
+        }
+        pending_grammars[i] = pending_grammars.back();
+        pending_grammars.pop_back();
+        req.grammar_pending = false;
+        if (req.cancel_requested) continue;
+        if (req.grammar->has_error()) {
+            finish_request_by_id(req.id, FinishReason::Error, safe_fence_for_replica(req.replica_id),
+                                 req.grammar->error_message());
+        } else if (req.admitted && (req.imported_from_pd || req.pd_first_token)) {
+            // Admission may already have bound the imported KV. Consume the P
+            // token exactly once, before the first decode or recovery step.
+            if (!finish_if_import_terminated(req) && !req.imported_from_pd)
+                req.pd_first_token.reset();
+        }
+    }
+}
+
 model::RequestId EngineCore::submit(RequestSpec spec) {
     validate_token_domain(spec, impl_->config.model_spec.vocab_size);
     if (impl_->backend_fatal) {
@@ -2524,6 +2573,7 @@ model::RequestId EngineCore::submit(RequestSpec spec) {
                                   impl_->config.model_spec.max_draft_tokens));
 
     rec.grammar = request_grammar(spec, impl_->grammar_compiler);
+    impl_->track_grammar(rec);
     ++impl_->pending_count;
     impl_->pending_prompt_tokens += rec.prompt_len;
     impl_->requests.emplace(id, std::move(rec));
@@ -2588,6 +2638,7 @@ model::RequestId EngineCore::adopt_imported_sequence(RequestSpec spec,
 
     rec.admitted = true;
     rec.grammar = request_grammar(spec, impl_->grammar_compiler);
+    impl_->track_grammar(rec);
     if (impl_->config.model_spec.max_draft_tokens > 0U && adopted.has_draft_context) {
         rec.spec_state.reset(std::min(impl_->config.scheduler.speculative.max_draft_tokens,
                                       impl_->config.model_spec.max_draft_tokens));
@@ -2619,6 +2670,7 @@ bool EngineCore::cancel(model::RequestId request_id, std::uint64_t now_ns) {
     }
 
     req.cancel_requested = true;
+    if (req.grammar_pending) req.grammar->cancel();
     if (const auto window = impl_->vision_windows.find(request_id);
         window != impl_->vision_windows.end())
         window->second.cancel();
@@ -2751,6 +2803,7 @@ bool EngineCore::tick(std::uint64_t now_ns) {
 
     if (impl_->poll_and_process_outcomes(now_ns)) progressed = true;
     impl_->expire_pending();
+    impl_->resolve_grammars();
 
     if (const auto stall = impl_->watchdog.check(impl_->flight_window, now_ns)) {
         impl_->stats.healthy = false;

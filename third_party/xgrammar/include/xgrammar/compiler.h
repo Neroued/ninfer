@@ -88,6 +88,9 @@ class GrammarCompiler {
   /*! \brief Get the compiled grammar for pure JSON. */
   CompiledGrammar CompileBuiltinJSONGrammar();
 
+  // Returns only completed, successful entries of CompileCachedGrammar.
+  std::optional<CompiledGrammar> TryGetCachedGrammar(const std::string& key);
+
   // Build and compile on a cache miss; the caller's key describes the complete source and
   // composition. The factory runs synchronously and is never retained by the cache.
   CompiledGrammar CompileCachedGrammar(const std::string& key,

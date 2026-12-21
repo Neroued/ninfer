@@ -200,7 +200,7 @@ void run_moe_ffn(const TextConfig& cfg, const MoeFfnWeights& mw, const MoeDispat
         if (shared.has_value()) { weights.shared = *shared; }
         ops::fused_moe(input, build_fused_moe_spec(cfg, mw, dispatch.rank), weights, {},
                        ops::MoeEpilogue::Write, output, ws, exec, {.validity = validity});
-        if (dispatch.rank.etp.size > 1U) {
+        if (dispatch.rank.etp.size > 1U && !dispatch.skip_etp_all_reduce) {
             group_all_reduce_sum(dispatch.comm.etp_group, output, exec);
         }
         return;
@@ -222,6 +222,7 @@ void run_moe_ffn(const TextConfig& cfg, const MoeFfnWeights& mw, const MoeDispat
         std::max<std::int32_t>({1, dispatch.slot_tokens, local_tokens}));
     din.ep_input_replicated   = !dispatch.zero_source && dispatch.ep_input_replicated;
     din.graph_capture_mode    = dispatch.graph_capture_mode;
+    din.skip_etp_all_reduce   = dispatch.skip_etp_all_reduce;
 
     const auto scratch = ws.alloc_bytes(std::max<std::size_t>(256U, dispatch.backend_bytes));
     const auto result =

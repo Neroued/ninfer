@@ -23,7 +23,7 @@
 namespace ninfer::models::glm5next {
 namespace {
 
-inline constexpr std::int32_t kMhcSpMinTokens = 64;
+inline constexpr std::int32_t kMhcSpMinTokens = 256;
 
 constexpr std::int32_t align_up_i32(std::int32_t n, std::uint32_t a) noexcept {
     const auto m = static_cast<std::int32_t>(a);
@@ -717,6 +717,9 @@ void Glm5NextTextExecutor::run(const Step& in, Tensor& hidden_out, WorkspaceAren
             Tensor out_live    = prefix_cols_2d(out_all, h, m);
             std::int32_t slots = std::max(m, domain_slot);
             if (rank_.ep.size > 1U) { slots = align_up_i32(slots, rank_.sp.size); }
+            const bool use_sp_rs =
+                (rank_.ep.size == 1U && rank_.etp.size == rank_.sp.size &&
+                 comm_.etp_group == comm_.sp_group);
             const MoeDispatchParams dp{
                 .rank                = rank_,
                 .comm                = comm_,
@@ -728,11 +731,17 @@ void Glm5NextTextExecutor::run(const Step& in, Tensor& hidden_out, WorkspaceAren
                 .ep_input_replicated = sharing_.fully_replicated,
                 .graph_capture_mode  = in.graph_capture_mode,
                 .zero_source         = false,
+                .skip_etp_all_reduce = use_sp_rs,
             };
             run_moe_ffn(tc, mw, dp, x_live, full_validity, out_live, ws, exec);
             zero_tail_cols(out_all, m, part.padded, exec);
-            copy_bytes_async(ffn_out_loc.memory_span(),
-                             out_all.slice(1, part.begin, n_loc).const_memory_span(), exec);
+            if (use_sp_rs) {
+                common::TokenPartition::reduce_scatter_uniform(out_all, ffn_out_loc,
+                                                               *comm_.sp_group, exec);
+            } else {
+                copy_bytes_async(ffn_out_loc.memory_span(),
+                                 out_all.slice(1, part.begin, n_loc).const_memory_span(), exec);
+            }
             return;
         }
 

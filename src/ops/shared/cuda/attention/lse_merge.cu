@@ -157,6 +157,10 @@ __global__ void attention_lse_merge_kernel(const std::uint8_t* __restrict__ part
             *reinterpret_cast<uint2*>(dst + lane * 4) = make_uint2(0U, 0U);
         } else if (vec_aligned && head_dim == 64) {
             *reinterpret_cast<std::uint32_t*>(dst + lane * 2) = 0U;
+        } else if (vec_aligned && (head_dim & 7) == 0) {
+            for (std::int32_t d = lane * 8; d < head_dim; d += 256) {
+                common::store_vec(dst + d, make_uint4(0U, 0U, 0U, 0U));
+            }
         } else {
             const __nv_bfloat16 z = __float2bfloat16_rn(0.0F);
             for (std::int32_t d = lane; d < head_dim; d += 32) { dst[d] = z; }
@@ -270,6 +274,41 @@ __global__ void attention_lse_merge_kernel(const std::uint8_t* __restrict__ part
             acc1 *= common::sigmoid(g0.y);
         }
         *reinterpret_cast<std::uint32_t*>(dst + lane * 2) = common::pack_bf16x2(acc0, acc1);
+    } else if (vec_aligned && (head_dim & 7) == 0) {
+        for (std::int32_t d = lane * 8; d < head_dim; d += 256) {
+            float acc[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+            for (std::int32_t r = 0; r < ranks; ++r) {
+                const float wr = rank_weight(r);
+                if (wr == 0.0F) { continue; }
+                const uint4 raw = common::load_vec<uint4>(rank_out_ptr(r) + d);
+                const float2 f0 = common::bf16x2_bits_to_float2(raw.x);
+                const float2 f1 = common::bf16x2_bits_to_float2(raw.y);
+                const float2 f2 = common::bf16x2_bits_to_float2(raw.z);
+                const float2 f3 = common::bf16x2_bits_to_float2(raw.w);
+                acc[0] = __fmaf_rn(f0.x, wr, acc[0]); acc[1] = __fmaf_rn(f0.y, wr, acc[1]);
+                acc[2] = __fmaf_rn(f1.x, wr, acc[2]); acc[3] = __fmaf_rn(f1.y, wr, acc[3]);
+                acc[4] = __fmaf_rn(f2.x, wr, acc[4]); acc[5] = __fmaf_rn(f2.y, wr, acc[5]);
+                acc[6] = __fmaf_rn(f3.x, wr, acc[6]); acc[7] = __fmaf_rn(f3.y, wr, acc[7]);
+            }
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { acc[i] *= inv_l; }
+            if (gptr != nullptr) {
+                const uint4 graw = common::load_vec<uint4>(gptr + d);
+                const float2 g0  = common::bf16x2_bits_to_float2(graw.x);
+                const float2 g1  = common::bf16x2_bits_to_float2(graw.y);
+                const float2 g2  = common::bf16x2_bits_to_float2(graw.z);
+                const float2 g3  = common::bf16x2_bits_to_float2(graw.w);
+                acc[0] *= common::sigmoid(g0.x); acc[1] *= common::sigmoid(g0.y);
+                acc[2] *= common::sigmoid(g1.x); acc[3] *= common::sigmoid(g1.y);
+                acc[4] *= common::sigmoid(g2.x); acc[5] *= common::sigmoid(g2.y);
+                acc[6] *= common::sigmoid(g3.x); acc[7] *= common::sigmoid(g3.y);
+            }
+            common::store_vec(dst + d,
+                              make_uint4(common::pack_bf16x2(acc[0], acc[1]),
+                                         common::pack_bf16x2(acc[2], acc[3]),
+                                         common::pack_bf16x2(acc[4], acc[5]),
+                                         common::pack_bf16x2(acc[6], acc[7])));
+        }
     } else {
         for (std::int32_t d = lane; d < head_dim; d += 32) {
             float acc = 0.0F;
@@ -294,7 +333,8 @@ void launch_lse_merge(const std::uint8_t* partial_outs_bytes,
                       __nv_bfloat16* out_ptr, float* lse_out_ptr, std::int32_t D, std::int32_t Hq,
                       std::int32_t T, std::int32_t R, std::int64_t rank_o_byte_stride,
                       std::int64_t rank_lse_byte_stride, const ExecutionView& exec) {
-    const std::size_t vec_align = (D == 256) ? 16U : ((D == 128) ? 8U : ((D == 64) ? 4U : 1U));
+    const std::size_t vec_align =
+        (D == 256 || (D > 128 && (D & 7) == 0)) ? 16U : ((D == 128) ? 8U : ((D == 64) ? 4U : 1U));
     const bool vec_aligned =
         vec_align > 1U && is_ptr_aligned(partial_outs_bytes, vec_align) &&
         is_ptr_aligned(out_ptr, vec_align) &&

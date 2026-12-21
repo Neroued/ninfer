@@ -3468,6 +3468,129 @@ TEST_CASE("Qwen3.5 DFlash2 sparse grammar rejection uses the original proposal a
     }
 }
 
+TEST_CASE("Qwen3.5 TP=2 DFlash2 sharded feature_projection matches TP=1 materialize and propose") {
+    // Use well-conditioned deterministic pseudo-random weights for DFlash2 projections so
+    // feature_projection * [L0; L1] does not suffer rank-1 cancellation from periodic add_bf16.
+    const SyntheticArtifact file{build_synthetic_qwen35(
+        false, true, {.edit = [](SynthBuilder& b) {
+            std::uint32_t seed = 0x13579BDFU;
+            auto randomize = [&](const std::string& name, float scale) {
+                auto span = b.fill_bf16(name);
+                for (auto& w : span) {
+                    seed       = seed * 1664525U + 1013904223U;
+                    const float v = (float(int((seed >> 16) & 0xFFU) - 128) / 128.F) * scale;
+                    w          = f32_to_bf16(v);
+                }
+            };
+            randomize("dflash2/feature_projection", 0.05F);
+            randomize("dflash2/layers/0/attention/key", 0.05F);
+            randomize("dflash2/layers/0/attention/value", 0.05F);
+            randomize("dflash2/layers/0/attention/query", 0.05F);
+            randomize("dflash2/layers/0/attention/output", 0.05F);
+        }})};
+    auto opt1           = load_options(file);
+    opt1.kv_quant       = model::KvQuantKind::Bf16;
+    opt1.speculative    = model::SpeculativeKind::DFlash;
+    opt1.proposal_head  = model::ProposalHeadMode::Main;
+    opt1.draft_tokens   = 3;
+    Qwen35InstanceState ref(opt1);
+    bind_pages(ref);
+
+    auto opt2                   = parallel_options(file);
+    opt2.parallel.tp_size       = 2;
+    opt2.parallel.vocab_tp_size = 1;
+    opt2.speculative            = model::SpeculativeKind::DFlash;
+    opt2.proposal_head          = model::ProposalHeadMode::Main;
+    opt2.draft_tokens           = 3;
+    Qwen35InstanceState a(opt2);
+    opt2.rank = 1;
+    Qwen35InstanceState b(opt2);
+    bind_pages(a);
+    bind_pages(b);
+
+    // Verify feature_projection is TP-row-sharded on both TP=2 ranks.
+    const auto full_h = ref.weights.dflash.feature_projection.weight.n;
+    CHECK(full_h == static_cast<std::int32_t>(ref.model_cfg.text.hidden_size));
+    CHECK(a.weights.dflash.feature_projection.weight.n == full_h / 2);
+    CHECK(b.weights.dflash.feature_projection.weight.n == full_h / 2);
+
+    model::StepCommand pre{};
+    pre.step_id        = 1;
+    pre.mode           = model::StepMode::Prefill;
+    pre.work           = {prompt_row(0, 0, 8)};
+    pre.work[0].sample = true;
+    submit_step(ref, pre);
+    const auto pout_ref = finish_step(ref);
+    on_pair(a, b, [&](auto& st) { submit_step(st, pre); });
+    const auto pout_tp2 = finish_step(a);
+    (void)finish_step(b);
+    REQUIRE(pout_ref.size() == 1U);
+    REQUIRE(pout_tp2.size() == 1U);
+    REQUIRE(pout_ref[0].generated_tokens.size() == 1U);
+    REQUIRE(pout_tp2[0].generated_tokens.size() == 1U);
+
+    // Compare each TP=2 rank's materialized cyclic SWA K/V head against TP=1.
+    const auto read_swa = [](Qwen35InstanceState& st, std::uint32_t field_idx) {
+        const auto f = st.ctx_layout.state_field(field_idx);
+        return download<std::uint16_t>(
+            st.zone3_device_arena.span().subspan(f.offset_bytes, f.per_layer_bytes),
+            st.dev_ctx.compute_view());
+    };
+    const auto k_ref             = read_swa(ref, ref.ctx_layout.dflash_swa_k_field_idx);
+    const auto v_ref             = read_swa(ref, ref.ctx_layout.dflash_swa_v_field_idx);
+    const std::size_t head_words = k_ref.size() / 2U;
+    const std::size_t D          = ref.model_cfg.dflash.head_dim;
+    std::array<Qwen35InstanceState*, 2> ranks{&a, &b};
+    for (std::size_t r = 0; r < 2U; ++r) {
+        const auto kr = read_swa(*ranks[r], ranks[r]->ctx_layout.dflash_swa_k_field_idx);
+        const auto vr = read_swa(*ranks[r], ranks[r]->ctx_layout.dflash_swa_v_field_idx);
+        REQUIRE(kr.size() == head_words);
+        REQUIRE(vr.size() == head_words);
+        for (std::size_t t = 0; t < 8U; ++t) {
+            double k_dot = 0, k1_sq = 0, k2_sq = 0, v_dot = 0, v1_sq = 0, v2_sq = 0;
+            for (std::size_t d = 0; d < D; ++d) {
+                const std::size_t i = t * D + d;
+                const float k1      = as_float(k_ref[r * head_words + i]);
+                const float k2      = as_float(kr[i]);
+                const float v1 =
+                    static_cast<float>(std::bit_cast<_Float16>(v_ref[r * head_words + i]));
+                const float v2 = static_cast<float>(std::bit_cast<_Float16>(vr[i]));
+                CHECK(std::isfinite(k2));
+                CHECK(std::isfinite(v2));
+                k_dot += double(k1) * k2;
+                k1_sq += double(k1) * k1;
+                k2_sq += double(k2) * k2;
+                v_dot += double(v1) * v2;
+                v1_sq += double(v1) * v1;
+                v2_sq += double(v2) * v2;
+            }
+            const double k_cos = k_dot / std::sqrt(k1_sq * k2_sq + 1e-30);
+            const double v_cos = v_dot / std::sqrt(v1_sq * v2_sq + 1e-30);
+            CHECK(k_cos > 0.999);
+            CHECK(v_cos > 0.999);
+        }
+    }
+
+    // Run SpeculativeVerify (propose_block + materialize_prefix) on both TP=1 and TP=2.
+    model::StepCommand sv{};
+    sv.mode         = model::StepMode::SpeculativeVerify;
+    sv.step_id      = 2;
+    sv.verify_width = 4;
+    auto& w         = sv.work.emplace_back(prompt_row(0, 8, 1));
+    w.kind          = model::SequenceWorkKind::SpecVerify;
+    w.sample        = true;
+    w.draft_budget  = 3;
+    submit_step(ref, sv);
+    const auto out_ref = finish_step(ref);
+    on_pair(a, b, [&](auto& st) { submit_step(st, sv); });
+    const auto out_tp2 = finish_step(a);
+    (void)finish_step(b);
+    REQUIRE(out_ref.size() == 1U);
+    REQUIRE(out_tp2.size() == 1U);
+    CHECK(out_tp2[0].proposed_drafts == 3U);
+    CHECK(!out_tp2[0].generated_tokens.empty());
+}
+
 TEST_CASE("Qwen3.5 suppresses tokens when a collective fails during cached graph replay") {
     struct ReplayGroup final : PairGroup {
         using PairGroup::PairGroup;

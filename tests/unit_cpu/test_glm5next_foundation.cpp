@@ -80,7 +80,8 @@ struct ArtifactOptions {
     std::string text_override_val{};
     std::string mtp_override_key{};
     std::string mtp_override_val{};
-    bool transpose_kda_conv = false;
+    bool transpose_kda_conv         = false;
+    bool dflash2_feature_proj_nvfp4 = false;
 };
 
 struct ArtifactBuilder {
@@ -679,8 +680,18 @@ struct SyntheticGlm5NextArtifact {
             b.bind_whole(pref + "/token_embedding", "obj/text/token_embedding");
             b.bind_whole(pref + "/output_head", "obj/text/output_head");
             b.add_use(pref + "/output_head", pref + "/final_hidden", "A16Only");
-            bind_bf16(pref + "/feature_projection", {kH, 2U * kH});
-            b.add_use(pref + "/feature_projection", pref + "/target_features", "A16Only");
+            if (opt.dflash2_feature_proj_nvfp4) {
+                const auto fp_obj = b.add_tensor("obj/" + pref + "/feature_projection",
+                                                 {kH, 2U * kH}, QType::NVFP4,
+                                                 QuantLayout::BlockScaleK16M128x4);
+                const auto fp_sc  = b.add_f32_scales("obj/" + pref + "/feature_proj_sc", {0.5F});
+                b.bind_whole(pref + "/feature_projection", fp_obj);
+                b.add_use(pref + "/feature_projection", pref + "/target_features", "AllowA4",
+                          "activation_input_divisor", fp_sc);
+            } else {
+                bind_bf16(pref + "/feature_projection", {kH, 2U * kH});
+                b.add_use(pref + "/feature_projection", pref + "/target_features", "A16Only");
+            }
             bind_bf16(pref + "/context_norm", {kH});
             bind_bf16(pref + "/final_norm", {kH});
 
@@ -1275,6 +1286,15 @@ TEST_CASE("GLM5Next dual-recipe sharding, materialization, DFlash2 [K,V,Q]->[Q,K
                 }
             }
 
+            // DFlash2 feature_projection is TP-row-sharded [H/tp, 2*H] when alignment permits.
+            const auto& fp_asg = find_asg("dflash2/feature_projection");
+            CHECK(fp_asg.ownership == model::WeightOwnership::Sliced);
+            CHECK(fp_asg.slice_axis == 0U);
+            CHECK(fp_asg.local_shape == std::vector<std::uint64_t>{128, 512});
+            REQUIRE(fp_asg.axis_slices.size() == 1U);
+            CHECK(fp_asg.axis_slices[0].begin == r * 128U);
+            CHECK(fp_asg.axis_slices[0].end == (r + 1U) * 128U);
+
             // DFlash2 physical [K, V, Q] -> logical [Q, K, V] TP-sharded bit-exact verification!
             const auto& qkv_p = get_parent("dflash2/layers/0/attention/qkv");
             const std::uint64_t l_hq =
@@ -1292,6 +1312,47 @@ TEST_CASE("GLM5Next dual-recipe sharding, materialization, DFlash2 [K,V,Q]->[Q,K
             // Third segment: V rows [r*l_hk .. (r+1)*l_hk) tagged 0x2000 + row
             CHECK(read_u16_le(qkv_p.data + ((l_hq + l_hk) * 256U) * 2U) ==
                   static_cast<std::uint16_t>(0x2000U + r * l_hk));
+        }
+
+        // 1b. NVFP4 BlockScaleK16M128x4 feature_projection (N=256): TP=2 (shard=128) shards,
+        // TP=4 (shard=64 < 128) falls back cleanly to Replicated (Whole).
+        {
+            SyntheticGlm5NextArtifact nvfp4_art({.dflash2_feature_proj_nvfp4 = true});
+            artifact::Reader nvfp4_reader(nvfp4_art.entry);
+            const auto nvfp4_cfg = parse_config(nvfp4_reader);
+            for (const std::uint32_t tp : {2U, 4U}) {
+                model::ParallelConfig pc{};
+                pc.tp_size       = tp;
+                pc.ep_size       = tp;
+                pc.vocab_tp_size = tp;
+                const auto topo  = model::build_topology(pc);
+                const auto plan  = build_sharding_plan(nvfp4_reader, nvfp4_cfg, topo);
+                std::unordered_map<std::string, artifact::Shape> lshapes;
+                for (const auto& s : plan.device_specs) { lshapes.emplace(s.name, s.global_shape); }
+
+                for (model::RankId r = 0; r < topo.world_size(); ++r) {
+                    const auto rp  = model::plan_rank_weights(plan.device_specs, topo, r);
+                    const auto req = artifact::build_rank_tensor_requests(
+                        nvfp4_reader, rp, MemoryKind::Cpu, -1, artifact::HostAccess::CpuOnly,
+                        &plan.device_composites, &lshapes);
+                    auto mp  = artifact::plan_materialization(nvfp4_reader, req.requests);
+                    auto mat = artifact::materialize(nvfp4_reader, std::move(mp));
+                    CHECK(mat.stats().host_capacity_bytes > 0U);
+
+                    auto it = std::find_if(
+                        rp.assignments.begin(), rp.assignments.end(),
+                        [](const auto& a) { return a.name == "dflash2/feature_projection"; });
+                    REQUIRE(it != rp.assignments.end());
+                    if (tp == 2U) {
+                        CHECK(it->ownership == model::WeightOwnership::Sliced);
+                        CHECK(it->slice_axis == 0U);
+                        CHECK(it->local_shape == std::vector<std::uint64_t>{128U, 512U});
+                    } else {
+                        CHECK(it->ownership == model::WeightOwnership::Whole);
+                        CHECK(it->local_shape == std::vector<std::uint64_t>{256U, 512U});
+                    }
+                }
+            }
         }
     }
 
@@ -1382,6 +1443,16 @@ TEST_CASE("GLM5Next dual-recipe sharding, materialization, DFlash2 [K,V,Q]->[Q,K
                             (rid.pp.rank == 0U && rid.tp.rank == 0U && rid.pcp.rank == 0U);
                         CHECK((a.ownership == model::WeightOwnership::Whole) == is_vis_owner);
                         CHECK((a.ownership == model::WeightOwnership::Omitted) == !is_vis_owner);
+                    }
+                    if (a.name == "dflash2/feature_projection") {
+                        if (pc.tp_size > 1U) {
+                            CHECK(a.ownership == model::WeightOwnership::Sliced);
+                            CHECK(a.slice_axis == 0U);
+                            CHECK(a.local_shape ==
+                                  std::vector<std::uint64_t>{256U / pc.tp_size, 512U});
+                        } else {
+                            CHECK(a.ownership == model::WeightOwnership::Whole);
+                        }
                     }
                     if (a.name == "text/layers/1/attention/key_up") {
                         const std::uint32_t mla_head_tp = pc.tp_size / std::max(1U, pc.dcp_size);

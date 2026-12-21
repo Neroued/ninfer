@@ -4328,6 +4328,116 @@ TEST_CASE("GLM5Next Spark primary topologies: TP=2 + DCP=2 and TP=2 + DCP=2 + SP
                                    read_sample_hidden(*cl.ranks[0], 0U), ref_bf.h_dec1,
                                    art_bf.host_output_head_bf16, 0.999, 0.12, 0.999);
         }
+
+        // Pure-BF16 TP=2 vs TP=1 DFlash2 materialize (sharded feature_projection + AllGather +
+        // rmsnorm_gathered_features + context_kv_materialize) and propose_block agreement!
+        {
+            auto make_df_opt = [&](std::uint32_t tp) {
+                auto opt              = make_bf16_kv_load_opts(art_bf);
+                opt.parallel.tp_size  = tp;
+                opt.parallel.dcp_size = tp;
+                opt.speculative       = model::SpeculativeKind::DFlash;
+                opt.draft_tokens      = 7U;
+                opt.proposal_head     = model::ProposalHeadMode::Dedicated;
+                opt.enable_graph      = false;
+                return opt;
+            };
+            Glm5NextInstanceState st1(make_df_opt(1U));
+            const auto pm1 = bind_test_pages(st1, 2U, 8U);
+            PinnedHostBuffer staging1(1U << 20);
+            MultiRankCluster cl2(art_bf, make_df_opt(2U), 2U, 8U);
+            CHECK(st1.weights.dflash.feature_projection.weight.n ==
+                  static_cast<std::int32_t>(SyntheticGlm5NextGpuArtifact::kH));
+            for (std::uint32_t r = 0; r < 2U; ++r) {
+                CHECK(cl2.ranks[r]->weights.dflash.feature_projection.weight.n ==
+                      static_cast<std::int32_t>(SyntheticGlm5NextGpuArtifact::kH / 2U));
+            }
+
+            const auto prompt = make_prompt_tokens(68U, 23U);
+            model::StepCommand p1{};
+            p1.step_id = 1U;
+            p1.mode    = model::StepMode::Prefill;
+            p1.work.push_back(make_prefill_work(0U, 0U, prompt, pm1.state_stride, true, 0));
+            const auto pout1 = run_step_direct(st1, p1, staging1);
+
+            model::StepCommand p2 = p1;
+            p2.work[0].dst_state_offset = 0U;
+            const auto pout2 = cl2.run_all(p2);
+            REQUIRE(pout1.size() == 1U);
+            REQUIRE(pout2[0].size() == 1U);
+
+            // Compare each TP=2 rank's cyclic SWA K/V head shard directly against TP=1!
+            const auto k_ref =
+                read_state_field_all_layers(st1, st1.ctx_layout.dflash_swa_k_field_idx, 0U);
+            const auto v_ref =
+                read_state_field_all_layers(st1, st1.ctx_layout.dflash_swa_v_field_idx, 0U);
+            const auto fk1 = st1.ctx_layout.state_field(st1.ctx_layout.dflash_swa_k_field_idx);
+            const auto fv1 = st1.ctx_layout.state_field(st1.ctx_layout.dflash_swa_v_field_idx);
+            const std::size_t head_words =
+                static_cast<std::size_t>(st1.ctx_layout.dflash_swa_padded_cap) *
+                SyntheticGlm5NextGpuArtifact::kDfD;
+            for (std::uint32_t r = 0; r < 2U; ++r) {
+                const auto k_r = read_state_field_all_layers(
+                    *cl2.ranks[r], cl2.ranks[r]->ctx_layout.dflash_swa_k_field_idx, 0U);
+                const auto v_r = read_state_field_all_layers(
+                    *cl2.ranks[r], cl2.ranks[r]->ctx_layout.dflash_swa_v_field_idx, 0U);
+                const auto fk2 = cl2.ranks[r]->ctx_layout.state_field(
+                    cl2.ranks[r]->ctx_layout.dflash_swa_k_field_idx);
+                const auto fv2 = cl2.ranks[r]->ctx_layout.state_field(
+                    cl2.ranks[r]->ctx_layout.dflash_swa_v_field_idx);
+                for (std::uint32_t l = 0; l < fk1.layers; ++l) {
+                    const std::size_t ref_k_off =
+                        static_cast<std::size_t>(l) * (fk1.layer_stride_bytes / 2U) +
+                        r * head_words;
+                    const std::size_t ref_v_off =
+                        static_cast<std::size_t>(l) * (fv1.layer_stride_bytes / 2U) +
+                        r * head_words;
+                    const std::size_t r_k_off =
+                        static_cast<std::size_t>(l) * (fk2.layer_stride_bytes / 2U);
+                    const std::size_t r_v_off =
+                        static_cast<std::size_t>(l) * (fv2.layer_stride_bytes / 2U);
+                    std::vector<std::uint16_t> kr_ref(k_ref.begin() + ref_k_off,
+                                                      k_ref.begin() + ref_k_off + head_words);
+                    std::vector<std::uint16_t> kr_got(k_r.begin() + r_k_off,
+                                                      k_r.begin() + r_k_off + head_words);
+                    std::vector<std::uint16_t> vr_ref(v_ref.begin() + ref_v_off,
+                                                      v_ref.begin() + ref_v_off + head_words);
+                    std::vector<std::uint16_t> vr_got(v_r.begin() + r_v_off,
+                                                      v_r.begin() + r_v_off + head_words);
+                    const auto km = compare_bf16_vectors(kr_got, kr_ref);
+                    const auto vm = compare_fp16_vectors(vr_got, vr_ref);
+                    CHECK(km.nonfinite == 0);
+                    CHECK(vm.nonfinite == 0);
+                    CHECK(km.cos_sim >= 0.999);
+                    CHECK(vm.cos_sim >= 0.999);
+                }
+            }
+
+            // Verify SpecVerify (propose_block + materialize_prefix) agreement between TP=2 and TP=1!
+            const TokenId t0 = pout1[0].generated_tokens[0];
+            model::StepCommand sv1{};
+            sv1.step_id           = 2U;
+            sv1.mode              = model::StepMode::SpeculativeVerify;
+            sv1.is_decode_step    = true;
+            sv1.graph_bucket_rows = 1U;
+            sv1.verify_width      = 8U;
+            sv1.work.push_back(make_decode_work(0U, 68U, t0, pm1.state_stride, false, 7U, 0, 1));
+            const auto sout1 = run_step_direct(st1, sv1, staging1);
+
+            model::StepCommand sv2 = sv1;
+            sv2.work[0].src_state_offset = 0U;
+            sv2.work[0].dst_state_offset = cl2.pages[0].state_stride;
+            const auto sout2 = cl2.run_all(sv2);
+            REQUIRE(sout1.size() == 1U);
+            REQUIRE(sout2[0].size() == 1U);
+            CHECK(sout2[0][0].proposed_drafts == 7U);
+            if (sout2[0][0].generated_tokens.size() == sout1[0].generated_tokens.size()) {
+                check_finite_and_close("TC4 PureBF16 TP2 DFlash2 SpecVerify",
+                                       read_sample_hidden(*cl2.ranks[0], 1U),
+                                       read_sample_hidden(st1, 1U), art_bf.host_output_head_bf16,
+                                       0.999, 0.12, 0.999);
+            }
+        }
     }
 
     for (const std::uint32_t sp_size : {1U, 2U}) {

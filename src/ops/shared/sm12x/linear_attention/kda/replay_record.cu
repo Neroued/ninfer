@@ -436,9 +436,16 @@ void launch_kda_replay_record(const KdaKernelArgs& args, void* key_record, float
             launch.template operator()<8, 2, __nv_bfloat16>();
         } else if (args.width <= 4 && args.state_dtype == DType::FP32 && args.batch > 1 &&
                    total_heads >= 64) {
+            // 92 regs (5 CTAs/SM, 0 spills) with paired stripes beats <2, 1, float>
+            // (79 regs, 6 CTAs/SM) by halving redundant token-prep CTAs while keeping
+            // >= 5 CTAs/SM saturated for total_heads >= 64 (e.g. GLM5Next TP=2 H=32, B>=2).
             launch.template operator()<4, 2, float>();
-        } else if (args.value_heads <= 32 && args.batch > 1 && args.width <= 4) {
-            dispatch.template operator()<2>();
+        } else if (args.state_dtype == DType::BF16 && args.value_heads <= 32 && args.batch > 1 &&
+                   args.width <= 4) {
+            // Keep 6-CTA/SM <2, 1, bf16> for compact-SM BF16 grids below total_heads=512;
+            // FP32 uses <4, 2, float> above (or <4, 1, float> below) without instantiating
+            // the shadowed <2, 1, float> kernel.
+            launch.template operator()<2, 1, __nv_bfloat16>();
         } else if (args.value_heads <= 32 &&
                    (args.width >= 12 || (args.batch == 1 && args.width > 4))) {
             dispatch.template operator()<8>();

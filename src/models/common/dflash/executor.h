@@ -130,8 +130,9 @@ private:
     std::uint32_t vtp_size_;
     comm::CollectiveGroup* tp_group_;
     comm::CollectiveGroup* vtp_group_;
-    std::int32_t local_hq_ = 0;
-    std::int32_t local_hk_ = 0;
+    std::int32_t local_hq_     = 0;
+    std::int32_t local_hk_     = 0;
+    bool feature_proj_sharded_ = false;
 };
 
 struct DFlashRaggedRelayDeviceWindow {

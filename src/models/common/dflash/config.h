@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ninfer::models::common::dflash {
@@ -57,5 +58,13 @@ struct DFlashConfig {
 [[nodiscard]] DFlashConfig parse_dflash_config(const artifact::Reader& reader,
                                                std::uint32_t target_layers,
                                                std::uint32_t vocab_size);
+
+// Returns true iff `feature_projection` can be TP-row-sharded across `tp_size`
+// ranks while satisfying every quantization block alignment requirement of its
+// underlying artifact storage.
+[[nodiscard]] bool can_tp_row_shard_feature_projection(const artifact::Reader& reader,
+                                                       std::string_view name,
+                                                       std::uint64_t hidden_size,
+                                                       std::uint32_t tp_size);
 
 } // namespace ninfer::models::common::dflash

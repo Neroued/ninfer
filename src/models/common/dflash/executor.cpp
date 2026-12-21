@@ -30,6 +30,45 @@ void all_reduce(comm::CollectiveGroup* group, Tensor& tensor, const ExecutionVie
                    tensor.const_memory_span(), tensor.memory_span(), &exec);
 }
 
+void all_gather(comm::CollectiveGroup* group, const Tensor& src, Tensor& dst,
+                const ExecutionView& exec) {
+    group->enqueue({comm::Collective::AllGather, src.dtype, static_cast<std::size_t>(src.numel()),
+                    comm::Reduction::Sum, 0},
+                   src.const_memory_span(), dst.memory_span(), &exec);
+}
+
+bool can_use_context_kv_materialize(const DFlashLayerWeights& dl,
+                                    std::array<ops::ActivationPolicy, 2> policies,
+                                    std::int32_t hidden_size, std::int32_t head_dim,
+                                    std::int32_t local_hk) noexcept {
+    if (dl.kind != DraftLayerKind::SlidingAttention) { return false; }
+    if (hidden_size <= 0 || head_dim <= 0 || (head_dim & 1) != 0 || local_hk <= 0) {
+        return false;
+    }
+    if (policies[0] != ops::ActivationPolicy::A16Only ||
+        policies[1] != ops::ActivationPolicy::A16Only) {
+        return false;
+    }
+    const auto& wk     = dl.context_k;
+    const auto& wv     = dl.context_v;
+    const auto kv_rows = local_hk * head_dim;
+    if (wk.qtype != wv.qtype || wk.n != kv_rows || wk.k != hidden_size || wv.n != kv_rows ||
+        wv.k != hidden_size || !wk.qdata || !wv.qdata) {
+        return false;
+    }
+    const bool supported_weight =
+        (wk.qtype == QType::BF16 && wk.layout == QuantLayout::Contiguous &&
+         wv.layout == QuantLayout::Contiguous) ||
+        (wk.qtype == QType::Q8_G32_FP16 && wk.layout == QuantLayout::RowSplit &&
+         wv.layout == QuantLayout::RowSplit && wk.scales && wv.scales) ||
+        (wk.qtype == QType::FP8_E4M3FN_ROW_BF16 && wk.layout == QuantLayout::RowScale &&
+         wv.layout == QuantLayout::RowScale && wk.scales && wv.scales);
+    if (!supported_weight) { return false; }
+    return dl.key_norm.data != nullptr && dl.key_norm.is_contiguous() &&
+           (dl.key_norm.dtype == DType::BF16 || dl.key_norm.dtype == DType::FP32) &&
+           dl.key_norm.ne[0] == head_dim;
+}
+
 void copy_swa_if_cow(const DFlashGeometry& geom, const ops::StateImageBatchView& state,
                      const ExecutionView& exec) {
     if (!geom.has_swa_fields || !state.src_offsets.data) { return; }
@@ -207,6 +246,14 @@ DFlashExecutor::DFlashExecutor(const DFlashBindings& b)
     }
     local_hq_ = static_cast<std::int32_t>(cfg_.num_attention_heads / tp_size_);
     local_hk_ = static_cast<std::int32_t>(cfg_.num_key_value_heads / tp_size_);
+    const auto H = static_cast<std::int32_t>(geom_.hidden_size);
+    feature_proj_sharded_ =
+        tp_size_ > 1U && (geom_.hidden_size % tp_size_) == 0U &&
+        w_.feature_projection.weight.n == static_cast<std::int32_t>(geom_.hidden_size / tp_size_);
+    if (w_.feature_projection.weight.n != H && !feature_proj_sharded_) {
+        throw std::invalid_argument(
+            "DFlash: feature_projection output rows must match hidden_size or hidden_size / tp_size");
+    }
 }
 
 std::array<ops::ActivationPolicy, 2> DFlashExecutor::context_policies(std::size_t i) const {
@@ -246,20 +293,64 @@ std::size_t DFlashExecutor::workspace_bytes(std::int32_t max_tokens, std::int32_
         (void)s.alloc_tensor(DType::BF16, {H, max_tokens});
         {
             auto projection = s.scope();
-            (void)s.alloc_tensor(DType::BF16, {H, max_tokens});
-            (void)s.alloc_bytes(linear_scratch(w_.feature_projection.weight,
-                                               w_.feature_projection.policy, max_tokens));
+            if (feature_proj_sharded_) {
+                const auto local_h = H / static_cast<std::int32_t>(tp_size_);
+                (void)s.alloc_tensor(DType::BF16, {local_h, max_tokens});
+                {
+                    auto lws = s.scope();
+                    (void)s.alloc_bytes(linear_scratch(w_.feature_projection.weight,
+                                                       w_.feature_projection.policy, max_tokens));
+                }
+                (void)s.alloc_tensor(DType::BF16,
+                                     {local_h, max_tokens, static_cast<std::int32_t>(tp_size_)});
+            } else {
+                (void)s.alloc_tensor(DType::BF16, {H, max_tokens});
+                (void)s.alloc_bytes(linear_scratch(w_.feature_projection.weight,
+                                                   w_.feature_projection.policy, max_tokens));
+            }
         }
-        std::size_t scratch = 0;
+        std::size_t fallback_scratch = 0;
+        bool has_fallback_layer      = false;
+        std::int32_t fused_swa_count = 0;
         for (std::size_t i = 0; i < w_.layers.size(); ++i) {
             const auto policies = context_policies(i);
             const auto& l       = w_.layers[i];
-            scratch = std::max({scratch, linear_scratch(l.context_k, policies[0], max_tokens),
-                                linear_scratch(l.context_v, policies[1], max_tokens)});
+            if (can_use_context_kv_materialize(l, policies, H, D, local_hk_)) {
+                ++fused_swa_count;
+            } else {
+                has_fallback_layer = true;
+                fallback_scratch =
+                    std::max({fallback_scratch, linear_scratch(l.context_k, policies[0], max_tokens),
+                              linear_scratch(l.context_v, policies[1], max_tokens)});
+            }
         }
-        (void)s.alloc_tensor(DType::BF16, {kv, max_tokens});
-        (void)s.alloc_tensor(DType::BF16, {kv, max_tokens});
-        (void)s.alloc_bytes(scratch);
+        if (has_fallback_layer) {
+            auto lsc = s.scope();
+            (void)s.alloc_tensor(DType::BF16, {kv, max_tokens});
+            (void)s.alloc_tensor(DType::BF16, {kv, max_tokens});
+            (void)s.alloc_bytes(fallback_scratch);
+        }
+        if (fused_swa_count > 0) {
+            auto lsc = s.scope();
+            const ops::KvMaterializeSpec mat_spec{
+                .hidden_size = H,
+                .head_dim    = D,
+                .kv_heads    = local_hk_,
+                .epsilon     = df.rms_norm_eps,
+                .rope        = ops::RopeSpec{.layout     = ops::RopeLayout::SplitHalf,
+                                             .rotary_dim = D,
+                                             .theta      = df.rope_theta},
+                .unit_offset    = false,
+                .store_v_as_f16 = true,
+            };
+            // Reserve an extra 256B cushion so unaligned arena cursors never reduce
+            // remaining_bytes() below context_kv_materialize's 256B-aligned request.
+            (void)s.alloc_bytes(
+                ops::context_kv_materialize_workspace_capacity_bytes(mat_spec, max_tokens,
+                                                                     fused_swa_count) +
+                    256U,
+                256U);
+        }
     }
     if (max_block_width < 2 || max_tokens < 2) { return s.peak_bytes(); }
 
@@ -420,11 +511,25 @@ void DFlashExecutor::materialize(const Tensor& captured_features, const Tensor& 
     Tensor ctx_h = workspace.alloc_tensor(DType::BF16, {H, features.ne[1]});
     {
         auto projection = workspace.scope();
-        Tensor ctx_raw  = workspace.alloc_tensor(DType::BF16, {H, features.ne[1]});
-        ops::linear(features, w_.feature_projection.weight, ctx_raw, w_.feature_projection.policy,
-                    workspace, exec);
-        ops::rmsnorm(ctx_raw, w_.context_norm, ctx_h, exec,
-                     ops::RmsNormOptions{.epsilon = df.rms_norm_eps, .unit_offset = false});
+        if (feature_proj_sharded_) {
+            const int local_h = H / static_cast<int>(tp_size_);
+            Tensor ctx_local  = workspace.alloc_tensor(DType::BF16, {local_h, features.ne[1]});
+            {
+                auto lws = workspace.scope();
+                ops::linear(features, w_.feature_projection.weight, ctx_local,
+                            w_.feature_projection.policy, workspace, exec);
+            }
+            Tensor gathered = workspace.alloc_tensor(
+                DType::BF16, {local_h, features.ne[1], static_cast<int>(tp_size_)});
+            all_gather(tp_group_, ctx_local, gathered, exec);
+            ops::rmsnorm_gathered_features(gathered, w_.context_norm, df.rms_norm_eps, ctx_h, exec);
+        } else {
+            Tensor ctx_raw = workspace.alloc_tensor(DType::BF16, {H, features.ne[1]});
+            ops::linear(features, w_.feature_projection.weight, ctx_raw,
+                        w_.feature_projection.policy, workspace, exec);
+            ops::rmsnorm(ctx_raw, w_.context_norm, ctx_h, exec,
+                         ops::RmsNormOptions{.epsilon = df.rms_norm_eps, .unit_offset = false});
+        }
     }
     const auto swa_ctx    = clip && need_full ? window.select(ctx_h, H, workspace, exec) : ctx_h;
     std::uint32_t swa_ord = 0, full_ord = 0;
@@ -434,17 +539,33 @@ void DFlashExecutor::materialize(const Tensor& captured_features, const Tensor& 
         .theta      = df.rope_theta,
     };
     copy_swa_if_cow(geom_, state, exec);
+    std::vector<ops::KvMaterializeLayer> fused_swa_layers;
+    fused_swa_layers.reserve(df.num_sliding_layers());
     for (std::size_t i = 0; i < w_.layers.size(); ++i) {
         const auto& dl     = w_.layers[i];
         const bool sliding = dl.kind == DraftLayerKind::SlidingAttention;
         if (!sliding && !full_kv) { continue; }
-        const auto& ctx     = sliding ? swa_ctx : ctx_h;
-        const auto& pos     = sliding && clip ? window.positions : positions;
-        const int columns   = sliding && clip ? window.columns : C;
-        auto lsc = workspace.scope();
-        Tensor k            = workspace.alloc_tensor(DType::BF16, {local_hk_ * D, ctx.ne[1]});
-        Tensor v            = workspace.alloc_tensor(DType::BF16, {local_hk_ * D, ctx.ne[1]});
         const auto policies = context_policies(i);
+        if (can_use_context_kv_materialize(dl, policies, H, D, local_hk_)) {
+            fused_swa_layers.push_back(ops::KvMaterializeLayer{
+                .key_weight      = dl.context_k,
+                .value_weight    = dl.context_v,
+                .key_norm_weight = dl.key_norm,
+                .state           = state,
+                .k_field         = geom_.swa_k_field,
+                .v_field         = geom_.swa_v_field,
+                .layer_idx       = swa_ord++,
+                .capacity        = geom_.swa_capacity,
+                .padded_capacity = geom_.swa_padded_cap,
+            });
+            continue;
+        }
+        const auto& ctx   = sliding ? swa_ctx : ctx_h;
+        const auto& pos   = sliding && clip ? window.positions : positions;
+        const int columns = sliding && clip ? window.columns : C;
+        auto lsc          = workspace.scope();
+        Tensor k          = workspace.alloc_tensor(DType::BF16, {local_hk_ * D, ctx.ne[1]});
+        Tensor v          = workspace.alloc_tensor(DType::BF16, {local_hk_ * D, ctx.ne[1]});
         ops::linear(ctx, dl.context_k, k, policies[0], workspace, exec);
         ops::linear(ctx, dl.context_v, v, policies[1], workspace, exec);
         Tensor keys   = k.view({D, local_hk_, columns, B});
@@ -470,6 +591,28 @@ void DFlashExecutor::materialize(const Tensor& captured_features, const Tensor& 
                                             *full_kv, full_ord, exec);
             }
             ++full_ord;
+        }
+    }
+    if (!fused_swa_layers.empty()) {
+        auto lsc = workspace.scope();
+        const ops::KvMaterializeSpec mat_spec{
+            .hidden_size    = H,
+            .head_dim       = D,
+            .kv_heads       = local_hk_,
+            .epsilon        = df.rms_norm_eps,
+            .rope           = rspec,
+            .unit_offset    = false,
+            .store_v_as_f16 = true,
+        };
+        if (ragged) {
+            ops::context_kv_materialize(swa_ctx, clip ? window.ragged : *ragged, fused_swa_layers,
+                                        mat_spec, workspace, exec);
+        } else {
+            const int swa_cols = clip ? window.columns : C;
+            ops::context_kv_materialize(swa_ctx.view({H, swa_cols, B}),
+                                        clip ? window.positions : positions,
+                                        clip ? window.counts : counts, clip ? window.envelope : env,
+                                        fused_swa_layers, mat_spec, workspace, exec);
         }
     }
 }
@@ -525,9 +668,10 @@ void DFlashExecutor::propose_block(const DFlashProposeInput& in,
         ops::dynamic_grouped_conv(hnorm.view({H, W, B}), base, delta.view({4 * G, W, B}), prepared,
                                   exec,
                                   ops::DynamicGroupedConvOptions{
-                                      .group_size = static_cast<std::int32_t>(df.conv_group_size),
-                                      .side       = 0,
-                                      .valid_columns = &in.valid_columns});
+                                      .group_size    = static_cast<std::int32_t>(df.conv_group_size),
+                                      .side          = 0,
+                                      .valid_columns = &in.valid_columns,
+                                      .pdl_dependent = true});
         return prepared.view({H, T});
     };
     const auto finish = [&](const Tensor& input, const ProjWeight& projection, const Tensor& base,
@@ -548,10 +692,11 @@ void DFlashExecutor::propose_block(const DFlashProposeInput& in,
         ops::dynamic_grouped_conv(projected.view({H, W, B}), base, delta.view({4 * G, W, B}), res3,
                                   exec,
                                   ops::DynamicGroupedConvOptions{
-                                      .group_size = static_cast<std::int32_t>(df.conv_group_size),
-                                      .side       = 1,
-                                      .residual   = &res3,
-                                      .valid_columns = &in.valid_columns});
+                                      .group_size    = static_cast<std::int32_t>(df.conv_group_size),
+                                      .side          = 1,
+                                      .residual      = &res3,
+                                      .valid_columns = &in.valid_columns,
+                                      .pdl_dependent = (tp_size_ == 1U)});
     };
     std::uint32_t swa_ord = 0, full_ord = 0;
     for (const auto& dl : w_.layers) {

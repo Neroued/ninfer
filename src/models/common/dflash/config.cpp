@@ -124,4 +124,53 @@ DFlashConfig parse_dflash_config(const artifact::Reader& reader, std::uint32_t t
     return df;
 }
 
+bool can_tp_row_shard_feature_projection(const artifact::Reader& reader, std::string_view name,
+                                         std::uint64_t hidden_size, std::uint32_t tp_size) {
+    if (tp_size <= 1U || hidden_size == 0U || (hidden_size % tp_size) != 0U) { return false; }
+    const auto& bindings = reader.directory().bindings;
+    const auto it        = bindings.find(name);
+    if (it == bindings.end() || it->second.parts.empty()) { return false; }
+    const std::uint64_t shard_rows = hidden_size / tp_size;
+    for (const auto& part : it->second.parts) {
+        const auto& g            = reader.geometry(part.object);
+        const std::uint64_t cols = g.shape.empty() ? std::uint64_t{1} : g.shape.back();
+        if (cols == 0U || (part.begin % cols) != 0U || (part.end % cols) != 0U) { return false; }
+        std::uint64_t row_align = 1U;
+        switch (g.layout) {
+        case QuantLayout::Contiguous:
+        case QuantLayout::RowSplit:
+        case QuantLayout::RowScale:
+        case QuantLayout::RowGroupScale:
+        case QuantLayout::Ix30KMajorPack32:
+            row_align = 1U;
+            break;
+        case QuantLayout::Csf32:
+            row_align = 32U;
+            break;
+        case QuantLayout::BlockScaleM64K64:
+            row_align = 64U;
+            break;
+        case QuantLayout::BlockScaleM128K128:
+            row_align = (g.format == QType::FP8_E4M3FN_BLOCK128X128_BF16) ? 64U : 128U;
+            break;
+        case QuantLayout::BlockScaleK16M128x4:
+        case QuantLayout::BatchedBlockScaleK16M128x4:
+            row_align = 128U;
+            break;
+        case QuantLayout::RowPagedG16_4K:
+        case QuantLayout::RowPagedG32_4K:
+            return false;
+        }
+        if ((shard_rows % row_align) != 0U) { return false; }
+        if (row_align > 1U) {
+            const auto part_row_begin = part.begin / cols;
+            const auto part_rows      = (part.end - part.begin) / cols;
+            if ((part_row_begin % row_align) != 0U || (part_rows % row_align) != 0U) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 } // namespace ninfer::models::common::dflash

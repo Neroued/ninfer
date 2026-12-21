@@ -7,7 +7,9 @@
 #include <doctest.h>
 
 #include <algorithm>
+#include <barrier>
 #include <cstdint>
+#include <future>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -20,11 +22,11 @@ using namespace ninfer::frontend;
 using namespace ninfer::protocol;
 
 // Byte-level vocabulary (0..255 = single ASCII bytes, 256 = EOS) for deterministic XGrammar tests.
-text::GrammarCompiler make_byte_compiler() {
+text::GrammarCompiler make_byte_compiler(std::uint32_t threads = 1) {
     std::vector<std::string> vocab(257);
     for (int i = 0; i < 256; ++i) vocab[static_cast<std::size_t>(i)] = std::string(1, static_cast<char>(i));
     vocab[256] = ""; // EOS special
-    return text::GrammarCompiler(std::move(vocab), {256}, std::size_t{16} << 20, 1U);
+    return text::GrammarCompiler(std::move(vocab), {256}, std::size_t{16} << 20, threads);
 }
 
 bool accepts_sequence(text::GrammarSession& sess, std::string_view bytes, bool check_eos = true) {
@@ -387,7 +389,7 @@ TEST_CASE("Qwen4 grammar exposes framing IDs and separates parallel call dialect
     const auto budgeted = frontend->prepare_prompt(req);
     REQUIRE(budgeted.thinking_budget == 1);
     CHECK(budgeted.reasoning_close_tokens == close);
-    auto constrained = grammar->compile(budgeted);
+    auto constrained = grammar->compile_async(budgeted);
     REQUIRE(constrained);
     constrained->attach_thinking_budget(*budgeted.thinking_budget, budgeted.reasoning_close,
                                         budgeted.reasoning_close_tokens);
@@ -458,6 +460,51 @@ TEST_CASE("Qwen4 grammar exposes framing IDs and separates parallel call dialect
     REQUIRE(choice_gram != nullptr);
     CHECK(accepts(*choice_gram, "yes"));
     CHECK_FALSE(accepts(*choice_gram, "maybe"));
+}
+
+TEST_CASE("Eight simultaneous cold GLM tool schemas produce independent cached matchers") {
+    auto compiler = make_byte_compiler(8);
+    auto grammar = FrontendGrammarRegistry::instance().create("glm", compiler, {});
+    TextFrontendConfig config;
+    config.model_id = "glm";
+    config.chat_template_source = "<|assistant|><think></think>";
+    auto frontend = FrontendRegistry::instance().get("glm").create(config);
+    std::vector<PreparedPrompt> prompts;
+    for (int i = 0; i < 8; ++i) {
+        auto request = parse_openai_chat_request(R"({
+            "model":"glm","enable_thinking":false,"tool_choice":"required",
+            "messages":[{"role":"user","content":"hi"}],
+            "tools":[{"type":"function","function":{"name":"calc","strict":true,
+                "parameters":{"type":"object","required":["x"],"additionalProperties":false,
+                              "properties":{"x":{"type":"integer","const":)" +
+            std::to_string(i) + R"(}}}}}]})");
+        prompts.push_back(frontend->prepare_prompt(request));
+    }
+
+    std::barrier start(8);
+    std::vector<std::future<std::unique_ptr<text::GrammarSession>>> tasks;
+    for (const auto& prompt : prompts) {
+        tasks.push_back(std::async(std::launch::async, [&grammar, &prompt, &start] {
+            start.arrive_and_wait();
+            return grammar->compile_async(prompt);
+        }));
+    }
+    for (std::size_t i = 0; i < prompts.size(); ++i) {
+        CAPTURE(i);
+        auto session = tasks[i].get();
+        REQUIRE(session);
+        session->wait_ready();
+        CHECK(session->observation().cache == ConstraintCacheAccess::Built);
+        const auto call = [](std::size_t value) {
+            return "<tool_call>calc<arg_key>x</arg_key><arg_value>" + std::to_string(value) +
+                   "</arg_value></tool_call>";
+        };
+        CHECK(accepts_sequence(*session, call(i)));
+        auto cached = grammar->compile_async(prompts[i]);
+        REQUIRE(cached->is_ready());
+        CHECK(cached->observation().cache == ConstraintCacheAccess::Hit);
+        CHECK_FALSE(accepts_sequence(*cached, call((i + 1) % prompts.size())));
+    }
 }
 
 TEST_CASE("T-04: GLM XGrammar tool constraints (kGlmXML, StringDispatch, GlmToolNameConstraint, "

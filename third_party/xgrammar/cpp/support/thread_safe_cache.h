@@ -283,6 +283,30 @@ class ThreadSafeLRUCache {
 
   Value Get(const Key& key) { return Get(key, computer_); }
 
+  // Probe without publishing a placeholder or waiting for an in-flight computation.
+  std::optional<Value> TryGet(const Key& key) {
+    std::shared_lock lock_map(map_mutex_, std::try_to_lock);
+    if (!lock_map) return std::nullopt;
+    auto& map = cache_.GetMap();
+    auto it = map.find(key);
+    if (it == map.end()) return std::nullopt;
+    const auto& future = it->second.value;
+    if (future.wait_for(std::chrono::seconds(0)) != std::future_status::ready)
+      return std::nullopt;
+    // A failed factory may have cached an exception. The caller still needs to
+    // run its normal validation and error translation on that path.
+    try {
+      const auto& result = future.get();
+      if (max_size_ != kUnlimitedSize) {
+        std::lock_guard lock_lru(lru_mutex_);
+        cache_.LRUVisit(*it);
+      }
+      return result.value;
+    } catch (...) {
+      return std::nullopt;
+    }
+  }
+
   // The miss factory runs synchronously and is never retained by the cache.
   template <typename Factory>
   Value Get(const Key& key, const Factory& factory, bool* waited = nullptr) {

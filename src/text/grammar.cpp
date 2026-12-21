@@ -237,14 +237,21 @@ public:
         : vocabulary(std::make_shared<GrammarVocabulary>(std::move(vocab_))),
           vocab(vocabulary->pieces()), eos(std::move(eos_)),
           tokenizer(vocab, xgrammar::VocabType::RAW, static_cast<int>(vocab.size()), eos),
-          compiler(tokenizer, static_cast<int>(std::max(1U, threads)), true,
-                   static_cast<std::int64_t>(bytes)) {}
+          compiler(tokenizer, static_cast<int>(std::max(1U, threads)), bytes != 0,
+                   static_cast<std::int64_t>(bytes)),
+          async_compile_pool(TaskPoolOptions{std::clamp(threads, 2U, 8U), 256, {}, {}}) {}
+
+    std::unique_ptr<GrammarSession>
+    prepare(std::string key, const std::function<CompiledGrammarSpec()>& build,
+            std::string_view close, std::unique_ptr<GrammarStateConstraint> state, bool async);
 
     std::shared_ptr<const GrammarVocabulary> vocabulary;
     const std::vector<std::string>& vocab;
     std::vector<std::int32_t> eos;
     xgrammar::TokenizerInfo tokenizer;
     xgrammar::GrammarCompiler compiler;
+    // Destroy first: accepted tasks borrow compiler and must drain before it goes away.
+    TaskPool async_compile_pool;
 };
 
 namespace {
@@ -316,6 +323,33 @@ public:
     explicit Impl(std::shared_ptr<const GrammarVocabulary> bytes)
         : vocabulary(static_cast<int>(bytes->pieces().size())), words((vocabulary + 31) / 32),
           token_bytes(std::move(bytes)) {}
+
+    // Only the compile task writes matcher and observed.cache before publication.
+    // The owner can independently bind budget, state and timing fields meanwhile.
+    enum class Status { Pending, Ready, Failed };
+    std::atomic<Status> status{Status::Ready};
+    std::atomic<bool> cancelled{false};
+    std::exception_ptr error;
+    std::mutex callback_mutex;
+    std::function<void()> callback;
+
+    void complete(std::exception_ptr failure) noexcept {
+        std::function<void()> wake;
+        {
+            std::lock_guard lock(callback_mutex);
+            error = failure;
+            status.store(error ? Status::Failed : Status::Ready, std::memory_order_release);
+            wake = std::move(callback);
+        }
+        status.notify_all();
+        if (wake && !cancelled.load(std::memory_order_acquire)) {
+            try {
+                wake();
+            } catch (...) {
+                // An observer cannot invalidate the published result or kill a worker.
+            }
+        }
+    }
 
     std::optional<xgrammar::GrammarMatcher> matcher;
     int vocabulary;
@@ -393,34 +427,108 @@ std::shared_ptr<const GrammarVocabulary> GrammarCompiler::vocabulary() const {
     return impl_->vocabulary;
 }
 
+namespace {
+
+std::string model_key(std::string_view identity, std::string_view close) {
+    return "model:" + std::to_string(close.size()) + ":" + std::string(close) + std::string(identity);
+}
+
+std::vector<std::string> normalized_choices(const OutputConstraint& constraint) {
+    auto choices = constraint.choices;
+    if (constraint.kind == OutputConstraintKind::Choice) {
+        if (!constraint.source.empty())
+            throw RequestError(RequestErrorKind::InvalidChoice,
+                               "choice uses literal alternatives, not source text");
+        std::sort(choices.begin(), choices.end());
+        choices.erase(std::unique(choices.begin(), choices.end()), choices.end());
+    } else if (!choices.empty()) {
+        throw RequestError(constraint_error_kind(constraint.kind),
+                           "literal alternatives require a choice constraint");
+    }
+    return choices;
+}
+
+std::string constraint_key(const OutputConstraint& constraint, std::string_view close) {
+    std::string key = std::to_string(static_cast<int>(constraint.kind)) + ":" +
+                      std::to_string(close.size()) + ":" + std::string(close) + constraint.source;
+    for (const auto& value : normalized_choices(constraint))
+        key += std::to_string(value.size()) + ":" + value;
+    return key;
+}
+
+xgrammar::Grammar with_reasoning(const xgrammar::Grammar& grammar, std::string_view close) {
+    return close.empty() ? grammar : xgrammar::Grammar::Concat({reasoning_prefix(close), grammar});
+}
+
+} // namespace
+
+std::unique_ptr<GrammarSession>
+GrammarCompiler::Impl::prepare(std::string key, const std::function<CompiledGrammarSpec()>& build,
+                               std::string_view close, std::unique_ptr<GrammarStateConstraint> state,
+                               bool async) {
+    auto session = std::make_shared<GrammarSession::Impl>(vocabulary);
+    session->state = std::move(state);
+    const auto validated = [&] {
+        auto spec = build();
+        if (!spec.valid()) throw std::invalid_argument("empty CompiledGrammarSpec");
+        return spec;
+    };
+    if (!async) {
+        xgrammar::CompilationCacheAccess access;
+        session->matcher.emplace(compiler.CompileCachedGrammar(
+            key, [&] { return with_reasoning(validated().impl_->grammar, close); }, &access));
+        session->observed.cache = cache_access(access);
+    } else if (auto cached = compiler.TryGetCachedGrammar(key)) {
+        session->matcher.emplace(*cached);
+        session->observed.cache = ConstraintCacheAccess::Hit;
+    } else {
+        // build may borrow the prompt, dialect and caller's stack. Run it here
+        // for synchronous request errors and retain only owned inputs.
+        auto spec = validated();
+        session->status.store(GrammarSession::Impl::Status::Pending, std::memory_order_relaxed);
+        async_compile_pool.enqueue([this, session, spec = std::move(spec), key = std::move(key),
+                                    close = std::string(close)] {
+            try {
+                if (session->cancelled.load(std::memory_order_acquire))
+                    throw std::runtime_error("grammar compilation cancelled");
+                xgrammar::CompilationCacheAccess access;
+                session->matcher.emplace(compiler.CompileCachedGrammar(
+                    key, [&] { return with_reasoning(spec.impl_->grammar, close); }, &access));
+                session->observed.cache = cache_access(access);
+                session->complete(nullptr);
+            } catch (...) {
+                session->complete(std::current_exception());
+            }
+        });
+    }
+    return std::unique_ptr<GrammarSession>(new GrammarSession(std::move(session)));
+}
+
 std::unique_ptr<GrammarSession>
 GrammarCompiler::compile_model(std::string_view identity,
                                const std::function<CompiledGrammarSpec()>& build,
                                std::string_view close, std::string_view continuation,
                                std::unique_ptr<GrammarStateConstraint> state) {
-    const std::string key =
-        "model:" + std::to_string(close.size()) + ":" + std::string(close) + std::string(identity);
-    xgrammar::CompilationCacheAccess access;
-    auto compiled = impl_->compiler.CompileCachedGrammar(
-        key,
-        [&] {
-            auto spec = build(); if (!spec.valid()) throw std::invalid_argument("empty CompiledGrammarSpec"); auto grammar = spec.impl_->grammar;
-            return close.empty() ? grammar
-                                 : xgrammar::Grammar::Concat({reasoning_prefix(close), grammar});
-        },
-        &access);
-    auto session = std::make_unique<GrammarSession::Impl>(impl_->vocabulary);
-    session->matcher.emplace(compiled);
-    session->observed.cache = cache_access(access);
-    session->state          = std::move(state);
+    auto session = impl_->prepare(model_key(identity, close), build, close, std::move(state), false);
     if (!continuation.empty()) {
-        if (!session->matcher->AcceptString(std::string(continuation)) ||
-            (session->state && !session->state->accept(continuation)))
+        auto& s = *session->impl_;
+        if (!s.matcher->AcceptString(std::string(continuation)) ||
+            (s.state && !s.state->accept(continuation)))
             throw RequestError(RequestErrorKind::InvalidToolConstraint,
                                "assistant continuation is not a prefix of the tool constraint");
-        if (session->state) session->state->confirm();
+        if (s.state) s.state->confirm();
     }
-    return std::unique_ptr<GrammarSession>(new GrammarSession(std::move(session)));
+    return session;
+}
+
+std::unique_ptr<GrammarSession>
+GrammarCompiler::compile_model_async(std::string_view identity,
+                                     const std::function<CompiledGrammarSpec()>& build,
+                                     std::string_view close, std::string_view continuation,
+                                     std::unique_ptr<GrammarStateConstraint> state) {
+    if (!continuation.empty())
+        return compile_model(identity, build, close, continuation, std::move(state));
+    return impl_->prepare(model_key(identity, close), build, close, std::move(state), true);
 }
 
 CompiledGrammarSpec GrammarCompiler::build_constraint(const OutputConstraint& constraint) const {
@@ -429,15 +537,7 @@ CompiledGrammarSpec GrammarCompiler::build_constraint(const OutputConstraint& co
     };
     const auto error_kind = constraint_error_kind(constraint.kind);
     try {
-        auto choices = constraint.choices;
-        if (constraint.kind == OutputConstraintKind::Choice) {
-            if (!constraint.source.empty())
-                throw std::invalid_argument("choice uses literal alternatives, not source text");
-            std::sort(choices.begin(), choices.end());
-            choices.erase(std::unique(choices.begin(), choices.end()), choices.end());
-        } else if (!choices.empty()) {
-            throw std::invalid_argument("literal alternatives require a choice constraint");
-        }
+        auto choices = normalized_choices(constraint);
         if (constraint.kind == OutputConstraintKind::Grammar) {
             auto parsed = xgrammar::Grammar::FromEBNF(constraint.source, "root");
             validate(parsed, impl_->vocab, impl_->eos);
@@ -475,36 +575,11 @@ std::unique_ptr<GrammarSession> GrammarCompiler::compile(const OutputConstraint&
                                                          std::string_view continuation) {
     const auto error_kind = constraint_error_kind(constraint.kind);
     try {
-        auto choices = constraint.choices;
-        if (constraint.kind == OutputConstraintKind::Choice) {
-            if (!constraint.source.empty())
-                throw std::invalid_argument("choice uses literal alternatives, not source text");
-            std::sort(choices.begin(), choices.end());
-            choices.erase(std::unique(choices.begin(), choices.end()), choices.end());
-        } else if (!choices.empty()) {
-            throw std::invalid_argument("literal alternatives require a choice constraint");
-        }
-        std::string key = std::to_string(static_cast<int>(constraint.kind)) + ":" +
-                          std::to_string(close.size()) + ":" + std::string(close) +
-                          constraint.source;
-        for (const auto& value : choices) key += std::to_string(value.size()) + ":" + value;
-        xgrammar::CompilationCacheAccess access;
-        auto compiled = impl_->compiler.CompileCachedGrammar(
-            key,
-            [&] {
-                auto grammar = build_constraint(constraint).impl_->grammar;
-                if (!close.empty())
-                    grammar = xgrammar::Grammar::Concat({reasoning_prefix(close), grammar});
-                return grammar;
-            },
-            &access);
-        auto session = std::make_unique<GrammarSession::Impl>(impl_->vocabulary);
-        session->matcher.emplace(compiled);
-        session->observed.cache = cache_access(access);
-        if (!continuation.empty() && !session->matcher->AcceptString(std::string(continuation))) {
+        auto session = impl_->prepare(constraint_key(constraint, close),
+                                      [&] { return build_constraint(constraint); }, close, {}, false);
+        if (!continuation.empty() && !session->impl_->matcher->AcceptString(std::string(continuation)))
             throw std::invalid_argument("assistant continuation is not a prefix of the grammar");
-        }
-        return std::unique_ptr<GrammarSession>(new GrammarSession(std::move(session)));
+        return session;
     } catch (const xgrammar::JSONSchemaCompileError& error) {
         RequestErrorKind kind = RequestErrorKind::InvalidJsonSchema;
         if (error.kind == xgrammar::SchemaErrorType::kUnsupportedSchema)
@@ -522,16 +597,74 @@ std::unique_ptr<GrammarSession> GrammarCompiler::compile(const OutputConstraint&
     }
 }
 
-GrammarSession::GrammarSession(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}
+std::unique_ptr<GrammarSession> GrammarCompiler::compile_async(const OutputConstraint& constraint,
+                                                               std::string_view close,
+                                                               std::string_view continuation) {
+    if (!continuation.empty()) return compile(constraint, close, continuation);
+    return impl_->prepare(constraint_key(constraint, close),
+                          [&] { return build_constraint(constraint); }, close, {}, true);
+}
 
-GrammarSession::~GrammarSession()                                    = default;
-GrammarSession::GrammarSession(GrammarSession&&) noexcept            = default;
-GrammarSession& GrammarSession::operator=(GrammarSession&&) noexcept = default;
+GrammarSession::GrammarSession(std::shared_ptr<Impl> impl) : impl_(std::move(impl)) {}
+
+GrammarSession::~GrammarSession() { cancel(); }
+GrammarSession::GrammarSession(GrammarSession&&) noexcept = default;
+GrammarSession& GrammarSession::operator=(GrammarSession&& other) noexcept {
+    if (this != &other) {
+        cancel();
+        impl_ = std::move(other.impl_);
+    }
+    return *this;
+}
+
+bool GrammarSession::is_ready() const noexcept {
+    return impl_->status.load(std::memory_order_acquire) != Impl::Status::Pending;
+}
+
+bool GrammarSession::has_error() const noexcept {
+    return impl_->status.load(std::memory_order_acquire) == Impl::Status::Failed;
+}
+
+std::string GrammarSession::error_message() const {
+    if (!has_error()) return {};
+    try {
+        std::rethrow_exception(impl_->error);
+    } catch (const std::exception& error) {
+        return error.what();
+    } catch (...) {
+        return "grammar compilation failed";
+    }
+}
+
+void GrammarSession::wait_ready() const {
+    auto status = impl_->status.load(std::memory_order_acquire);
+    if (status == Impl::Status::Pending) {
+        impl_->status.wait(status, std::memory_order_acquire);
+        status = impl_->status.load(std::memory_order_acquire);
+    }
+    if (status == Impl::Status::Failed) std::rethrow_exception(impl_->error);
+}
+
+void GrammarSession::set_ready_callback(std::function<void()> cb) {
+    {
+        std::lock_guard lock(impl_->callback_mutex);
+        if (!is_ready()) {
+            impl_->callback = std::move(cb);
+            return;
+        }
+    }
+    if (cb) cb();
+}
+
+void GrammarSession::cancel() noexcept {
+    if (impl_ && !is_ready()) impl_->cancelled.store(true, std::memory_order_release);
+}
 
 std::size_t GrammarSession::mask_words() const noexcept { return impl_->words; }
 
 MaskFillResult GrammarSession::fill_masks_ex(std::span<const TokenId> drafts,
                                              std::span<std::uint32_t> words) {
+    wait_ready();
     if (drafts.size() >= 32 || impl_->tentative ||
         words.size() != (drafts.size() + 1) * impl_->words) {
         throw std::logic_error("invalid grammar lookahead transaction");
@@ -671,7 +804,14 @@ std::vector<MaskFillResult> fill_grammar_masks_batch(std::span<const GrammarBatc
     return out;
 }
 
-bool GrammarSession::is_terminated() const noexcept { return impl_->terminated(); }
+bool GrammarSession::is_terminated() const noexcept {
+    try {
+        wait_ready();
+        return impl_->terminated();
+    } catch (...) {
+        return false;
+    }
+}
 
 GrammarAcceptStatus GrammarSession::try_accept(std::int32_t token) noexcept {
     return try_accept(std::span(&token, 1));
@@ -679,6 +819,7 @@ GrammarAcceptStatus GrammarSession::try_accept(std::int32_t token) noexcept {
 
 GrammarAcceptStatus GrammarSession::try_accept(std::span<const std::int32_t> tokens) noexcept {
     try {
+        wait_ready();
         WorkTimer timer(impl_->observed.timings_collected, impl_->observed.matcher_seconds);
         for (const auto token : tokens) {
             const auto status = impl_->advance(token);
@@ -716,6 +857,7 @@ void GrammarSession::uploaded(std::size_t bytes) noexcept {
 }
 
 ConstraintObservation GrammarSession::observation() const {
+    wait_ready();
     if (impl_->tentative) throw std::logic_error("cannot publish tentative grammar state");
     auto result       = impl_->observed;
     result.terminated = impl_->terminated();
@@ -731,6 +873,7 @@ void GrammarSession::confirm() noexcept {
 }
 
 void GrammarSession::discard() {
+    if (impl_->status.load(std::memory_order_acquire) != Impl::Status::Ready) return;
     WorkTimer timer(impl_->observed.timings_collected, impl_->observed.matcher_seconds);
     impl_->rollback();
 }
@@ -751,7 +894,7 @@ std::unique_ptr<GrammarSession>
 GrammarCompiler::compile_thinking_budget(std::uint32_t budget, std::string_view reasoning_close,
                                          std::vector<TokenId> close_tokens) {
     auto session = std::unique_ptr<GrammarSession>(
-        new GrammarSession(std::make_unique<GrammarSession::Impl>(impl_->vocabulary)));
+        new GrammarSession(std::make_shared<GrammarSession::Impl>(impl_->vocabulary)));
     session->attach_thinking_budget(budget, reasoning_close, std::move(close_tokens));
     return session;
 }

@@ -89,6 +89,16 @@ public:
     GrammarSession(GrammarSession&&) noexcept;
     GrammarSession& operator=(GrammarSession&&) noexcept;
 
+    // Ready includes failed compilation. wait_ready rethrows the original exception.
+    [[nodiscard]] bool is_ready() const noexcept;
+    [[nodiscard]] bool has_error() const noexcept;
+    [[nodiscard]] std::string error_message() const;
+    void wait_ready() const;
+    // Called once on completion or inline if already ready. A callback already
+    // dispatched can outlive the session, so it must own its wakeup target.
+    void set_ready_callback(std::function<void()> cb);
+    void cancel() noexcept;
+
     [[nodiscard]] MaskFillResult fill_masks_ex(std::span<const TokenId> drafts,
                                                std::span<std::uint32_t> words);
     [[nodiscard]] std::uint32_t masks(std::span<const TokenId> drafts,
@@ -110,8 +120,8 @@ public:
 
 private:
     class Impl;
-    explicit GrammarSession(std::unique_ptr<Impl> impl);
-    std::unique_ptr<Impl> impl_;
+    explicit GrammarSession(std::shared_ptr<Impl> impl);
+    std::shared_ptr<Impl> impl_;
     friend class GrammarCompiler;
 };
 
@@ -135,12 +145,22 @@ public:
     [[nodiscard]] std::unique_ptr<GrammarSession> compile(const OutputConstraint& constraint,
                                                           std::string_view reasoning_close,
                                                           std::string_view continuation);
+    // Validate on the calling thread. Only cold vocabulary compilation runs in
+    // the background. Continuation prefixes are always checked synchronously.
+    [[nodiscard]] std::unique_ptr<GrammarSession> compile_async(const OutputConstraint& constraint,
+                                                                std::string_view reasoning_close,
+                                                                std::string_view continuation);
     [[nodiscard]] CompiledGrammarSpec build_constraint(const OutputConstraint& constraint) const;
     // Model-owned composition, built only on a miss in the same bounded compiler cache.
     [[nodiscard]] std::unique_ptr<GrammarSession>
     compile_model(std::string_view identity, const std::function<CompiledGrammarSpec()>& build,
                   std::string_view reasoning_close, std::string_view continuation,
                   std::unique_ptr<GrammarStateConstraint> state = {});
+    [[nodiscard]] std::unique_ptr<GrammarSession>
+    compile_model_async(std::string_view identity,
+                        const std::function<CompiledGrammarSpec()>& build,
+                        std::string_view reasoning_close, std::string_view continuation,
+                        std::unique_ptr<GrammarStateConstraint> state = {});
     [[nodiscard]] std::shared_ptr<const GrammarVocabulary> vocabulary() const;
     // Unconstrained session that only enforces thinking_budget closure (zero mask cost until hit).
     [[nodiscard]] std::unique_ptr<GrammarSession>

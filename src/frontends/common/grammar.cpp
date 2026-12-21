@@ -14,10 +14,21 @@ public:
     using FrontendGrammarCompiler::FrontendGrammarCompiler;
 
     std::unique_ptr<text::GrammarSession> compile(const PreparedPrompt& prompt) const override {
+        return compile_impl(prompt, false);
+    }
+
+    std::unique_ptr<text::GrammarSession> compile_async(const PreparedPrompt& prompt) const override {
+        return compile_impl(prompt, true);
+    }
+
+private:
+    std::unique_ptr<text::GrammarSession> compile_impl(const PreparedPrompt& prompt, bool async) const {
         if (prompt.tool_contract)
             throw RequestError(RequestErrorKind::InvalidToolConstraint,
                                "generic frontend cannot enforce tool constraints");
         if (!prompt.constraint) return {};
+        if (async)
+            return compiler.compile_async(*prompt.constraint, prompt.reasoning_close, prompt.continuation);
         return compiler.compile(*prompt.constraint, prompt.reasoning_close, prompt.continuation);
     }
 };

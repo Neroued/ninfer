@@ -68,6 +68,7 @@ public:
 
     // Runtime binds its dedicated worker pool and idle-loop notification before starting.
     void bind_media_pool(TaskPool& pool, std::function<void()> wake);
+    void bind_grammar_wakeup(std::function<void()> wake);
     void cancel_media_jobs();
 
     // Request lifecycle.

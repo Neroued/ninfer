@@ -9,10 +9,12 @@
 #include <array>
 #include <bitset>
 #include <cctype>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
+#include <mutex>
 #include <optional>
-#include <semaphore>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -1167,6 +1169,83 @@ AdaptiveTokenMask GrammarMatcherForTokenMaskCache::GetAdaptiveTokenMask(
 
 /******************* GrammarCompilerNoCache *******************/
 
+namespace {
+
+class SlotGate {
+ public:
+  explicit SlotGate(int max_slots) : max_slots_(max_slots) {}
+
+  void lock() {
+    std::unique_lock guard(mutex_);
+    cv_.wait(guard, [&] { return active_ < max_slots_; });
+    ++active_;
+  }
+
+  void unlock() {
+    std::lock_guard guard(mutex_);
+    --active_;
+    cv_.notify_one();
+  }
+
+ private:
+  const int max_slots_;
+  int active_ = 0;
+  std::mutex mutex_;
+  std::condition_variable cv_;
+};
+
+// Only leaf tasks run on the shared pool. Drain this invocation's tasks even if
+// enumerating states or submitting another task throws: they borrow its locals.
+class MaskTasks {
+ public:
+  template <typename Task>
+  void Submit(ThreadPool& pool, Task task) {
+    {
+      std::lock_guard lock(mutex_);
+      ++remaining_;
+    }
+    try {
+      pool.Execute([this, task = std::move(task)] {
+        try {
+          task();
+          Done(nullptr);
+        } catch (...) {
+          Done(std::current_exception());
+        }
+      });
+    } catch (...) {
+      Done(nullptr);
+      throw;
+    }
+  }
+
+  void Wait() {
+    Drain();
+    if (first_err_) std::rethrow_exception(first_err_);
+  }
+
+  ~MaskTasks() { Drain(); }
+
+ private:
+  void Drain() {
+    std::unique_lock lock(mutex_);
+    cv_.wait(lock, [&] { return remaining_ == 0; });
+  }
+
+  void Done(std::exception_ptr err) {
+    std::lock_guard lock(mutex_);
+    if (err && !first_err_) first_err_ = err;
+    if (--remaining_ == 0) cv_.notify_one();
+  }
+
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  size_t remaining_ = 0;
+  std::exception_ptr first_err_;
+};
+
+}  // namespace
+
 /*!
  * \brief The base class for the grammar compiler. Handles the compilation logic without cache.
  */
@@ -1178,8 +1257,10 @@ class GrammarCompilerSub {
       std::optional<RuleLevelCache> rule_level_cache
   )
       : tokenizer_info_(tokenizer_info),
-        max_threads_(max_threads),
-        rule_level_cache_(rule_level_cache) {}
+        compilation_slots_(std::max(2, max_threads)),
+        rule_level_cache_(rule_level_cache) {
+    if (max_threads > 1) thread_pool_.emplace(max_threads);
+  }
 
   CompiledGrammar CompileBuiltinJSONGrammar();
   CompiledGrammar CompilePreparedGrammar(const std::function<Grammar()>& factory);
@@ -1210,11 +1291,6 @@ class GrammarCompilerSub {
   /*! \brief The main logic. Compile the grammar with multi-threading. */
   CompiledGrammar MultiThreadCompileGrammar(Grammar grammar);
   CompiledGrammar CompileImpl(Grammar grammar);
-  struct Permit {
-    std::counting_semaphore<2>& slots;
-    explicit Permit(std::counting_semaphore<2>& value) : slots(value) { slots.acquire(); }
-    ~Permit() { slots.release(); }
-  };
   /*! \brief Optimization for TagDispatch.
    *  \param compiled_grammar_impl the compiled_grammar to be optimized.
    *  \param tag_dispatch_rule_id_to_second_slicing_bitset Return value. Mapping from the rule_id to
@@ -1227,14 +1303,12 @@ class GrammarCompilerSub {
 
   /*! \brief The vocabulary associated with this storage class. */
   const TokenizerInfo tokenizer_info_;
-  /*! \brief The maximum number of threads to use. */
-  const int max_threads_;
-  // NInfer bounds cold compilation across caller threads. Hot cache lookups and same-key
-  // single-flight waits do not acquire a permit. Its adapter selects one thread per compile.
-  std::counting_semaphore<2> compilation_slots_{2};
+  // Cache hits and callers waiting on the same key never acquire a slot.
+  SlotGate compilation_slots_;
 
   /*! \brief The manager of the rule level cache.*/
   std::optional<RuleLevelCache> rule_level_cache_;
+  std::optional<ThreadPool> thread_pool_;
 };
 
 /*!
@@ -1261,13 +1335,13 @@ static void CheckTokenIdsInVocab(const Grammar& grammar, int vocab_size) {
 }
 
 CompiledGrammar GrammarCompilerSub::MultiThreadCompileGrammar(Grammar grammar_unoptimized) {
-  Permit permit(compilation_slots_);
+  std::lock_guard permit(compilation_slots_);
   return CompileImpl(std::move(grammar_unoptimized));
 }
 
 CompiledGrammar GrammarCompilerSub::CompilePreparedGrammar(
     const std::function<Grammar()>& factory) {
-  Permit permit(compilation_slots_);
+  std::lock_guard permit(compilation_slots_);
   return CompileImpl(factory());
 }
 
@@ -1292,15 +1366,7 @@ CompiledGrammar GrammarCompilerSub::CompileImpl(Grammar grammar_unoptimized) {
   // 2. All byte strings (with element_in_string=0, 1, 2, ...)
   // since other positions will be expanded to the above positions
 
-  // TODO(Charlie): Figure out how to support ThreadPool and std::mutex in WebAssembly.
-  // Only declare ThreadPool and mutex if max_threads > 1, so when max_threads = 1, we do
-  // not need ThreadPool or std::mutex, which throws error in runtime in WebAssembly.
-  std::optional<ThreadPool> thread_pool;
-  std::optional<std::mutex> adaptive_token_mask_cache_mutex;
-  if (max_threads_ > 1) {
-    thread_pool.emplace(max_threads_);
-    adaptive_token_mask_cache_mutex.emplace();
-  }
+  std::mutex adaptive_token_mask_cache_mutex;
 
   auto add_adaptive_token_mask = [&](const ParserState& state, bool is_root_rule,
                                      const std::shared_ptr<ByteDFACompiler>& byte_dfa) {
@@ -1313,19 +1379,17 @@ CompiledGrammar GrammarCompilerSub::CompileImpl(Grammar grammar_unoptimized) {
     );
     auto cur_adaptive_token_mask_cache =
         grammar_matcher.GetAdaptiveTokenMask(is_root_rule, byte_dfa.get());
-    if (max_threads_ > 1) {
-      std::lock_guard<std::mutex> lock(adaptive_token_mask_cache_mutex.value());
-      compiled_grammar_impl->adaptive_token_mask_cache[state] = cur_adaptive_token_mask_cache;
-    } else {
-      compiled_grammar_impl->adaptive_token_mask_cache[state] = cur_adaptive_token_mask_cache;
-    }
+    std::unique_lock lock(adaptive_token_mask_cache_mutex, std::defer_lock);
+    if (thread_pool_) lock.lock();
+    compiled_grammar_impl->adaptive_token_mask_cache[state] = std::move(cur_adaptive_token_mask_cache);
   };
 
+  MaskTasks tasks;
   auto add_task_adaptive_token_mask = [&](const ParserState& state, bool is_root_rule,
                                           const std::shared_ptr<ByteDFACompiler>& byte_dfa) {
     // Execute depending on whether we use thread_pool
-    if (max_threads_ > 1) {
-      thread_pool->Execute([add_adaptive_token_mask, state, is_root_rule, byte_dfa]() {
+    if (thread_pool_) {
+      tasks.Submit(*thread_pool_, [add_adaptive_token_mask, state, is_root_rule, byte_dfa]() {
         add_adaptive_token_mask(state, is_root_rule, byte_dfa);
       });
     } else {
@@ -1359,9 +1423,7 @@ CompiledGrammar GrammarCompilerSub::CompileImpl(Grammar grammar_unoptimized) {
     }
   }
 
-  if (max_threads_ > 1) {
-    thread_pool->Join();
-  }
+  tasks.Wait();
 
   PopulateRepeatMasks(
       compiled_grammar_impl->grammar, tokenizer_info_, &compiled_grammar_impl->adaptive_token_mask_cache
@@ -1648,6 +1710,10 @@ class GrammarCompiler::Impl {
   }
 
   CompiledGrammar CompileBuiltinJSONGrammar();
+  std::optional<CompiledGrammar> TryGetCachedGrammar(const std::string& key) {
+    if (!cache_enabled_) return std::nullopt;
+    return grammar_level_cache_.TryGet(GrammarCompilerCacheKeys::PreparedGrammarKey{key});
+  }
   CompiledGrammar CompileCachedGrammar(const std::string& key,
                                        const std::function<Grammar()>& factory,
                                        CompilationCacheAccess* access) {
@@ -1940,6 +2006,10 @@ void GrammarCompiler::ClearCache() { pimpl_->ClearCache(); }
 int64_t GrammarCompiler::GetCacheSizeBytes() const { return pimpl_->GetCacheSizeBytes(); }
 
 int64_t GrammarCompiler::CacheLimitBytes() const { return pimpl_->CacheLimitBytes(); }
+
+std::optional<CompiledGrammar> GrammarCompiler::TryGetCachedGrammar(const std::string& key) {
+  return pimpl_->TryGetCachedGrammar(key);
+}
 
 CompiledGrammar GrammarCompiler::CompileCachedGrammar(const std::string& key,
                                                       const std::function<Grammar()>& factory,

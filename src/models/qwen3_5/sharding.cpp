@@ -530,8 +530,12 @@ Qwen35ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwe
         const std::uint64_t DD  = df.head_dim;
         const bool shard_df_tp  = (topo.config.tp_size > 1U);
 
-        add_spec(plan.device_specs, pref + "/feature_projection", {H, NT * H},
-                 stage_replicated(model::StageRole::Draft));
+        const std::string fp_name = pref + "/feature_projection";
+        const bool shard_fp = common::dflash::can_tp_row_shard_feature_projection(
+            reader, fp_name, H, topo.config.tp_size);
+        add_spec(plan.device_specs, fp_name, {H, NT * H},
+                 shard_fp ? stage_row_sharded(model::StageRole::Draft, model::ParallelAxis::Tp)
+                          : stage_replicated(model::StageRole::Draft));
         add_spec(plan.device_specs, pref + "/context_norm", {H},
                  stage_replicated(model::StageRole::Draft));
         add_spec(plan.device_specs, pref + "/final_norm", {H},

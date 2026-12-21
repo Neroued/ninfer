@@ -468,7 +468,11 @@ void register_dflash_block(const artifact::Reader& reader, const TextConfig& tc,
     const auto role         = model::StageRole::Draft;
     const std::string& pref = df.binding_prefix;
 
-    add_spec(dev_specs, pref + "/feature_projection", {H, Ft}, stage_replicated(role));
+    const std::string fp_name = pref + "/feature_projection";
+    const bool shard_fp = common::dflash::can_tp_row_shard_feature_projection(
+        reader, fp_name, H, topo.config.tp_size);
+    add_spec(dev_specs, fp_name, {H, Ft},
+             shard_fp ? stage_row_sharded(role, tp_axis) : stage_replicated(role));
     add_spec(dev_specs, pref + "/context_norm", {H}, stage_replicated(role));
     add_spec(dev_specs, pref + "/final_norm", {H}, stage_replicated(role));
 

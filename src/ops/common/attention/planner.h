@@ -392,8 +392,14 @@ struct RaggedPoolLayout {
     auto split = compute_persistent_split_config(batch_size, geometry.kv_heads, q_tiles, sms,
                                                  policy.swa_waves, max_splits, policy.swa_min_tiles,
                                                  key_tile, tokens);
-    if (batch_size > 1 && split.pool_splits > batch_size && split.pool_splits < batch_size * 2 &&
-        batch_size < sms * policy.swa_waves / (geometry.kv_heads * q_tiles)) {
+    const std::int64_t base_ctas =
+        static_cast<std::int64_t>(batch_size) * geometry.kv_heads * q_tiles;
+    if (sms > 0 && base_ctas >= sms) {
+        split.pool_splits   = batch_size;
+        split.uses_partials = false;
+    } else if (batch_size > 1 && split.pool_splits > batch_size &&
+               split.pool_splits < batch_size * 2 &&
+               batch_size < sms * policy.swa_waves / (geometry.kv_heads * q_tiles)) {
         if (max_splits >= 2 && window_cap > 0U) {
             const std::int32_t target_per_seq = std::clamp<std::int32_t>(
                 div_up(sms * 4, batch_size * geometry.kv_heads * q_tiles), 2, max_splits);

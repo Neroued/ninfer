@@ -232,6 +232,79 @@ TEST_CASE("Planner workspace is O(C) context-length invariant and target-aware")
     CHECK(plan_packed_attention_workspace_bytes({72, 16, 16}, 1, 4096, 1, 16) > 0);
 }
 
+TEST_CASE("plan_context_or_swa disables KV splitting once base CTAs saturate SMs") {
+    constexpr ChipHardwareProfile kSpark{.sm_count = 48};
+    constexpr ChipHardwareProfile k5090{.sm_count = 170};
+    auto spark_pol         = kPolicySpark;
+    spark_pol.swa_waves      = 2;
+    spark_pol.swa_max_splits = 24;
+    spark_pol.swa_min_tiles  = 1;
+    auto p5090_pol           = kPolicy5090;
+    p5090_pol.swa_waves      = 2;
+    p5090_pol.swa_max_splits = 64;
+    p5090_pol.swa_min_tiles  = 1;
+
+    const AttentionHeadGeometry swa_geom{128, 16, 4}; // Hkv=4, grp=4 => tokens=8 gives q_tiles=1
+
+    // Spark (sms=48, Hkv=4, window_cap=128, tokens=8):
+    // B=1,2,4,8 (< 12) split cleanly; B=12,16,32,64 (>= 12 => B*Hkv*q_tiles >= 48) go direct.
+    struct Expect {
+        std::int32_t batch;
+        std::int32_t pool_splits;
+        bool uses_partials;
+    };
+    for (const auto& [b, exp_pool, exp_partials] :
+         std::array<Expect, 8>{{{1, 5, true},
+                                {2, 10, true},
+                                {4, 20, true},
+                                {8, 24, true},
+                                {12, 12, false},
+                                {16, 16, false},
+                                {32, 32, false},
+                                {64, 64, false}}}) {
+        CAPTURE(b);
+        const auto plan = plan_context_or_swa(kSpark, spark_pol, swa_geom, b, 8, 128U, true);
+        CHECK(plan.query_tiles_per_head == 1);
+        CHECK(plan.split.pool_splits == exp_pool);
+        CHECK(plan.split.uses_partials == exp_partials);
+        CHECK((plan.workspace_bytes > 0U) == exp_partials);
+    }
+
+    // Spark large window (window_cap=2048): B=1,4,8 split to 24; B=12,16,32 stay unsplit.
+    for (const std::int32_t b : {1, 4, 8}) {
+        const auto plan = plan_context_or_swa(kSpark, spark_pol, swa_geom, b, 8, 2048U, true);
+        CHECK(plan.split.pool_splits == 24);
+        CHECK(plan.split.uses_partials);
+        CHECK(plan.workspace_bytes > 0U);
+    }
+    for (const std::int32_t b : {12, 16, 32}) {
+        const auto plan = plan_context_or_swa(kSpark, spark_pol, swa_geom, b, 8, 2048U, true);
+        CHECK(plan.split.pool_splits == b);
+        CHECK_FALSE(plan.split.uses_partials);
+        CHECK(plan.workspace_bytes == 0U);
+    }
+
+    // RTX 5090 (sms=170, Hkv=4, window_cap=128, tokens=8):
+    // B <= 42 split cleanly; B >= 43 (43*4 = 172 >= 170) avoid wasteful 3x-4x over-splitting.
+    for (const auto& [b, exp_pool, exp_partials] :
+         std::array<Expect, 9>{{{1, 5, true},
+                                {2, 10, true},
+                                {4, 20, true},
+                                {8, 40, true},
+                                {12, 60, true},
+                                {16, 80, true},
+                                {32, 85, true},
+                                {43, 43, false},
+                                {64, 64, false}}}) {
+        CAPTURE(b);
+        const auto plan = plan_context_or_swa(k5090, p5090_pol, swa_geom, b, 8, 128U, true);
+        CHECK(plan.query_tiles_per_head == 1);
+        CHECK(plan.split.pool_splits == exp_pool);
+        CHECK(plan.split.uses_partials == exp_partials);
+        CHECK((plan.workspace_bytes > 0U) == exp_partials);
+    }
+}
+
 TEST_CASE("FP64 Reference Oracle satisfies Hadamard orthogonality, SWA boundaries, and CP LSE equivalence") {
     // 1. Hadamard orthogonality: R * (R * x) == x
     std::array<double, 256> x{};

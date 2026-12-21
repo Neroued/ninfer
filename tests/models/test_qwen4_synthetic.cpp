@@ -5071,3 +5071,345 @@ TEST_CASE("Qwen4 PP2 cross-stage Causal DFlash2 relays features across Device an
     CHECK(pp_split.packed_short == ref_dev.packed_short);
     CHECK(pp_split.packed_long == ref_dev.packed_long);
 }
+
+TEST_CASE("Qwen4 TP=2 shards DFlash2 feature_projection and matches TP=1 materialize and propose") {
+    if (!ops::common::target_capabilities().has_hc_ple) { return; }
+
+    struct TpPairExchange {
+        struct Packet {
+            comm::CollectiveCall call{};
+            std::vector<std::byte> data;
+        };
+        std::promise<Packet> packets[2];
+    };
+    struct TpPairGroup final : comm::CollectiveGroup {
+        comm::CommGroupCreateParams params;
+        std::shared_ptr<std::mutex> mu;
+        std::shared_ptr<std::unordered_map<model::GroupId, std::weak_ptr<TpPairExchange>>> waiting;
+
+        TpPairGroup(
+            const comm::CommGroupCreateParams& p, std::shared_ptr<std::mutex> m,
+            std::shared_ptr<std::unordered_map<model::GroupId, std::weak_ptr<TpPairExchange>>> w)
+            : params(p), mu(std::move(m)), waiting(std::move(w)) {}
+
+        std::string_view backend_name() const noexcept override { return "qwen4_tp2_pair"; }
+        model::GroupId group_id() const noexcept override { return params.description.id; }
+        std::uint32_t rank() const noexcept override { return params.local_group_rank; }
+        std::uint32_t size() const noexcept override { return params.description.members.size(); }
+        StreamDomain stream_domain() const noexcept override {
+            return params.description.stream_domain;
+        }
+        Locality locality() const noexcept override { return params.locality; }
+        model::GroupFabricProfile fabric_profile() const noexcept override {
+            return params.description.fabric;
+        }
+        comm::SymmetricWindowHandle register_window(MemorySpan s) override { return {1, s}; }
+        void unregister_window(comm::SymmetricWindowHandle) noexcept override {}
+        void exchange(std::span<const comm::PeerTransfer>, const ExecutionView*,
+                      comm::CommExecutionHint) override {
+            throw std::logic_error("unexpected exchange");
+        }
+        void variable_all_to_all(const comm::DeviceVarlenAllToAll&, const ExecutionView*,
+                                 comm::CommExecutionHint) override {
+            throw std::logic_error("unexpected variable all-to-all");
+        }
+        void enqueue(const comm::CollectiveCall& c, ConstMemorySpan src, MemorySpan dst,
+                     const ExecutionView* exec, comm::CommExecutionHint) override {
+            using Op         = comm::Collective;
+            const auto local = (c.operation == Op::Broadcast && rank() != c.root)
+                                   ? std::vector<std::byte>(src.bytes)
+                                   : q4_download<std::byte>(src, *exec);
+            std::shared_ptr<TpPairExchange> round;
+            {
+                std::lock_guard lock(*mu);
+                round = (*waiting)[group_id()].lock();
+                if (round) {
+                    waiting->erase(group_id());
+                } else {
+                    round                  = std::make_shared<TpPairExchange>();
+                    (*waiting)[group_id()] = round;
+                }
+            }
+            auto peer = round->packets[1U - rank()].get_future();
+            round->packets[rank()].set_value({c, local});
+            if (peer.wait_for(std::chrono::seconds(15)) != std::future_status::ready) {
+                throw std::runtime_error("qwen4_tp2_pair peer timeout");
+            }
+            const auto other = peer.get();
+            if (other.call != c || local.size() != other.data.size()) {
+                throw std::runtime_error("qwen4_tp2_pair collective mismatch");
+            }
+            std::array<std::vector<std::byte>, 2> packets{};
+            packets[rank()]      = local;
+            packets[1U - rank()] = other.data;
+
+            std::vector<std::byte> out(dst.bytes);
+            if (c.operation == Op::Broadcast) {
+                out = packets[c.root];
+            } else if (c.operation == Op::AllGather) {
+                const std::size_t n = out.size() / 2U;
+                std::memcpy(out.data(), packets[0].data(), n);
+                std::memcpy(out.data() + n, packets[1].data(), n);
+            } else if (c.operation == Op::AllReduce) {
+                if (c.dtype == DType::BF16) {
+                    for (std::size_t j = 0; j < out.size(); j += 2U) {
+                        std::uint16_t w0 = 0, w1 = 0;
+                        std::memcpy(&w0, packets[0].data() + j, 2U);
+                        std::memcpy(&w1, packets[1].data() + j, 2U);
+                        const auto sum = q4_bf16(decode_bf16(w0) + decode_bf16(w1));
+                        std::memcpy(out.data() + j, &sum, 2U);
+                    }
+                } else if (c.dtype == DType::FP32) {
+                    for (std::size_t j = 0; j < out.size(); j += 4U) {
+                        float v0 = 0.F, v1 = 0.F;
+                        std::memcpy(&v0, packets[0].data() + j, 4U);
+                        std::memcpy(&v1, packets[1].data() + j, 4U);
+                        const float sum = v0 + v1;
+                        std::memcpy(out.data() + j, &sum, 4U);
+                    }
+                } else {
+                    throw std::logic_error("qwen4_tp2_pair unsupported allreduce dtype");
+                }
+            } else {
+                throw std::logic_error("qwen4_tp2_pair unsupported collective");
+            }
+            copy_bytes(dst, ConstMemorySpan{out.data(), out.size(), MemoryKind::Cpu}, *exec);
+        }
+    };
+    struct TpPairPlugin final : comm::CommBackendPlugin {
+        std::shared_ptr<std::mutex> mu = std::make_shared<std::mutex>();
+        std::shared_ptr<std::unordered_map<model::GroupId, std::weak_ptr<TpPairExchange>>> waiting =
+            std::make_shared<std::unordered_map<model::GroupId, std::weak_ptr<TpPairExchange>>>();
+        std::string_view name() const noexcept override { return "qwen4_tp2_pair"; }
+        int priority(const comm::CommGroupCreateParams& p) const noexcept override {
+            return p.policy.backend_name == name() && p.description.members.size() == 2U ? 1 : -1;
+        }
+        std::unique_ptr<comm::CollectiveGroup>
+        create_group(const comm::CommGroupCreateParams& p) const override {
+            return std::make_unique<TpPairGroup>(p, mu, waiting);
+        }
+    };
+    auto tp_plugin = std::make_shared<TpPairPlugin>();
+    comm::CommBackendRegistry::instance().register_plugin(tp_plugin);
+
+    const TempArtifact file{std::filesystem::temp_directory_path() /
+                            ("qwen4_tp2_dflash2_" + std::to_string(::getpid()) + ".ninfer")};
+    populate_full_qwen4_instance_artifact(
+        file.path, /*is_moe=*/false, /*fused6_qsa=*/true, /*include_mtp=*/false,
+        /*include_dflash2=*/true, [](Qwen4SynthBuilder& b) {
+            auto set_norm_ones = [&](std::string_view name) {
+                for (const auto& bd : b.bindings) {
+                    if (bd.name != name) { continue; }
+                    const std::string obj_id =
+                        !bd.single_obj.empty() ? bd.single_obj
+                                               : (bd.parts.empty() ? std::string{} : bd.parts[0].obj);
+                    if (obj_id.empty()) { continue; }
+                    for (const auto& obj : b.objs) {
+                        if (obj.id != obj_id) { continue; }
+                        const auto one_bf = q4_bf16(1.0F);
+                        for (std::size_t off = obj.offset; off < obj.offset + obj.bytes; off += 2U) {
+                            std::memcpy(b.payload.data() + off, &one_bf, sizeof(one_bf));
+                        }
+                    }
+                }
+            };
+            set_norm_ones("dflash2/context_norm");
+            set_norm_ones("dflash2/final_norm");
+            set_norm_ones("dflash2/layers/0/attention/key_norm");
+            set_norm_ones("dflash2/layers/0/attention/query_norm");
+        });
+
+    // 1. Sharding plan verification: TP=2 row-shards dflash2/feature_projection [256, 512] -> [128, 512].
+    {
+        artifact::Reader reader(file.path);
+        const auto cfg = parse_config(reader);
+        model::ParallelConfig pc{};
+        pc.tp_size      = 2U;
+        const auto topo = model::build_topology(pc);
+        Qwen4LoadOptions lopts{};
+        lopts.load_vision = false;
+        lopts.load_mtp    = false;
+        lopts.load_dflash = true;
+        const auto splan  = build_sharding_plan(reader, cfg, topo, lopts);
+        for (std::uint32_t r = 0; r < 2U; ++r) {
+            const auto rplan = model::plan_rank_weights(splan.device_specs, topo, r);
+            const auto it    = std::ranges::find_if(
+                rplan.assignments,
+                [](const auto& a) { return a.name == "dflash2/feature_projection"; });
+            REQUIRE(it != rplan.assignments.end());
+            CHECK(it->ownership == model::WeightOwnership::Sliced);
+            CHECK(it->slice_axis == 0U);
+            CHECK(it->local_shape == std::vector<std::uint64_t>{128U, 512U});
+            REQUIRE(it->axis_slices.size() == 1U);
+            CHECK(it->axis_slices[0].begin == r * 128U);
+            CHECK(it->axis_slices[0].end == (r + 1U) * 128U);
+        }
+    }
+
+    // 2. Runtime TP=2 vs TP=1 DFlash2 Prefill (materialize) + SpeculativeVerify (propose_block)
+    //    agreement on BOTH ranks' materialized SWA K/V heads.
+    auto make_opts = [&](std::uint32_t tp, std::uint32_t rank) {
+        auto opt                   = speculative_options(file);
+        opt.speculative            = model::SpeculativeKind::DFlash;
+        opt.draft_tokens           = 3U;
+        opt.enable_warmup          = false;
+        opt.enable_graph           = false;
+        opt.enable_decode_overlap  = false;
+        opt.enable_vision          = false;
+        opt.max_batch_size         = 2U;
+        opt.max_prefill_tokens     = 128U;
+        opt.max_context_tokens     = 256U;
+        opt.ngram_placement        = model::NgramPlacement::Device;
+        opt.memory.kv_cache_budget = 32U << 20;
+        opt.kv_quant               = model::KvQuantKind::Bf16;
+        if (tp > 1U) {
+            opt.rank                     = rank;
+            opt.comm_backend             = tp_plugin->name();
+            opt.parallel.tp_size         = tp;
+            opt.parallel.vocab_tp_size   = 1U;
+            opt.parallel.rank_device_ids = {0, 0};
+            opt.endpoint_exchange        = [](auto, auto sz, auto, auto payload, auto) {
+                return std::vector<std::vector<std::byte>>(
+                    sz, std::vector<std::byte>(payload.begin(), payload.end()));
+            };
+        }
+        normalize_qwen4_parallel_config(opt.artifact_path, opt.parallel);
+        return opt;
+    };
+
+    const std::vector<TokenId> prompt{9, 13, 21, 34, 55, 89, 11, 17, 29, 43};
+    auto build_pre = [&](const model::ModelRuntimeDescriptor& desc) {
+        model::StepCommand pre{};
+        pre.step_id       = 1U;
+        pre.flight_slot   = 0U;
+        pre.mode          = model::StepMode::Prefill;
+        pre.context_patch = make_synth_slot_patch(desc, 3U, 4U);
+        model::SequenceStepWork w{};
+        w.request_id        = 1U;
+        w.seq_id            = 1U;
+        w.table_row         = 0U;
+        w.token_offset      = 0U;
+        w.token_count       = static_cast<std::uint32_t>(prompt.size());
+        w.input_tokens      = prompt;
+        w.ngram_history_ids = {-1, -1};
+        w.zero_init_state   = true;
+        w.src_state_offset  = context::kInvalidByteOffset;
+        w.dst_state_offset  = 0U;
+        w.sample            = true;
+        pre.work.push_back(std::move(w));
+        return pre;
+    };
+    auto build_sv = [&](const model::ModelRuntimeDescriptor& desc, TokenId anchor) {
+        const std::size_t st_stride =
+            ((desc.model_spec.context_schema.device_state_bytes + 255U) / 256U) * 256U;
+        model::StepCommand sv{};
+        sv.step_id      = 2U;
+        sv.flight_slot  = 0U;
+        sv.mode         = model::StepMode::SpeculativeVerify;
+        sv.verify_width = 4U;
+        model::SequenceStepWork w{};
+        w.request_id        = 1U;
+        w.seq_id            = 1U;
+        w.kind              = model::SequenceWorkKind::SpecVerify;
+        w.table_row         = 0U;
+        w.token_offset      = static_cast<std::uint32_t>(prompt.size());
+        w.token_count       = 1U;
+        w.input_tokens      = {anchor};
+        w.ngram_history_ids = {prompt[prompt.size() - 2U], prompt.back()};
+        w.zero_init_state   = false;
+        w.src_state_offset  = 0U;
+        w.dst_state_offset  = st_stride;
+        w.draft_budget      = 3U;
+        w.sample            = true;
+        sv.work.push_back(std::move(w));
+        return sv;
+    };
+    auto read_swa_field = [](Qwen4InstanceState& st, std::string_view name) {
+        const auto exec  = st.dev_ctx.compute_view();
+        const auto arena = st.zone3_device_arena.span();
+        for (const auto& f : st.runtime_desc.model_spec.context_schema.state_image.value().fields) {
+            if (f.spec.name == name) {
+                return q4_download<std::uint16_t>(
+                    arena.subspan(f.offset_bytes, f.spec.per_layer_bytes), exec);
+            }
+        }
+        return std::vector<std::uint16_t>{};
+    };
+
+    // TP=1 reference
+    Qwen4InstanceState ref(make_opts(1U, 0U));
+    CHECK(ref.weights.dflash.feature_projection.weight.n == 256);
+    const auto pre_ref = build_pre(ref.runtime_desc);
+    const auto pr_out  = run_backend_step_blocking(*ref.gpu_backend, pre_ref);
+    REQUIRE(pr_out.size() == 1U);
+    REQUIRE(pr_out[0].generated_tokens.size() == 1U);
+    const auto k_ref = read_swa_field(ref, "dflash_swa_k");
+    const auto v_ref = read_swa_field(ref, "dflash_swa_v");
+    REQUIRE(!k_ref.empty());
+    REQUIRE(v_ref.size() == k_ref.size());
+    const auto sv_ref = build_sv(ref.runtime_desc, pr_out[0].generated_tokens[0]);
+    const auto sr_out = run_backend_step_blocking(*ref.gpu_backend, sv_ref);
+    REQUIRE(sr_out.size() == 1U);
+    CHECK(sr_out[0].proposed_drafts == 3U);
+
+    // TP=2 in-process pair
+    Qwen4InstanceState r0(make_opts(2U, 0U));
+    Qwen4InstanceState r1(make_opts(2U, 1U));
+    CHECK(r0.weights.dflash.feature_projection.weight.n == 128);
+    CHECK(r1.weights.dflash.feature_projection.weight.n == 128);
+
+    const auto pre_r0 = build_pre(r0.runtime_desc);
+    const auto pre_r1 = build_pre(r1.runtime_desc);
+    auto f_pre1 = std::async(std::launch::async, [&] {
+        return run_backend_step_blocking(*r1.gpu_backend, pre_r1);
+    });
+    const auto p0_out = run_backend_step_blocking(*r0.gpu_backend, pre_r0);
+    (void)f_pre1.get();
+    REQUIRE(p0_out.size() == 1U);
+    REQUIRE(p0_out[0].generated_tokens.size() == 1U);
+
+    const std::size_t head_words   = k_ref.size() / 2U;
+    const std::size_t active_words = prompt.size() * 64U;
+    std::array<Qwen4InstanceState*, 2> ranks{&r0, &r1};
+    double k_dot = 0, k1_sq = 0, k2_sq = 0, v_dot = 0, v1_sq = 0, v2_sq = 0;
+    float max_k_err = 0.0F, max_v_err = 0.0F;
+    for (std::size_t r = 0; r < 2U; ++r) {
+        const auto kr = read_swa_field(*ranks[r], "dflash_swa_k");
+        const auto vr = read_swa_field(*ranks[r], "dflash_swa_v");
+        REQUIRE(kr.size() == head_words);
+        REQUIRE(vr.size() == head_words);
+        for (std::size_t i = 0; i < active_words; ++i) {
+            const float k1 = decode_bf16(k_ref[r * head_words + i]);
+            const float k2 = decode_bf16(kr[i]);
+            const float v1 = static_cast<float>(std::bit_cast<_Float16>(v_ref[r * head_words + i]));
+            const float v2 = static_cast<float>(std::bit_cast<_Float16>(vr[i]));
+            CHECK(std::isfinite(k2));
+            CHECK(std::isfinite(v2));
+            k_dot += double(k1) * k2;
+            k1_sq += double(k1) * k1;
+            k2_sq += double(k2) * k2;
+            v_dot += double(v1) * v2;
+            v1_sq += double(v1) * v1;
+            v2_sq += double(v2) * v2;
+            max_k_err = std::max(max_k_err, std::abs(k1 - k2));
+            max_v_err = std::max(max_v_err, std::abs(v1 - v2));
+        }
+    }
+    const double k_cos = k_dot / std::sqrt(k1_sq * k2_sq + 1e-30);
+    const double v_cos = v_dot / std::sqrt(v1_sq * v2_sq + 1e-30);
+    CHECK(k_cos > 0.999);
+    CHECK(v_cos > 0.999);
+    CHECK(max_k_err < 6.0e-2F);
+    CHECK(max_v_err < 6.0e-2F);
+
+    const auto sv_r0 = build_sv(r0.runtime_desc, p0_out[0].generated_tokens[0]);
+    const auto sv_r1 = build_sv(r1.runtime_desc, p0_out[0].generated_tokens[0]);
+    auto f_sv1 = std::async(std::launch::async, [&] {
+        return run_backend_step_blocking(*r1.gpu_backend, sv_r1);
+    });
+    const auto s0_out = run_backend_step_blocking(*r0.gpu_backend, sv_r0);
+    (void)f_sv1.get();
+    REQUIRE(s0_out.size() == 1U);
+    CHECK(s0_out[0].proposed_drafts == 3U);
+    CHECK(!s0_out[0].generated_tokens.empty());
+}

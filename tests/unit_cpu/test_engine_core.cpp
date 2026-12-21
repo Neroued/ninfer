@@ -5697,3 +5697,454 @@ TEST_CASE("obs::StepTimingSummary aggregates mean/p50/p95, clamps Overlap=1 host
     CHECK(pp_sum.cadence.mean_ms == doctest::Approx(10.0));
     CHECK(pp_sum.gpu_utilization_pct == doctest::Approx(100.0));
 }
+
+TEST_CASE("Scheduler fairness: default 1:1 mixed alternation, unobstructed pure prefill, and policy overrides") {
+    CHECK(SchedulerPolicy{}.max_prefill_wait_steps == 1U);
+    CHECK(SchedulerPolicy{}.max_consecutive_prefill_steps == 4U);
+
+    SUBCASE("Single-replica mixed decode + waiting prefill alternates 1:1 under default policy") {
+        for (const bool overlap : {false, true}) {
+            CAPTURE(overlap);
+            auto schema = make_kv_only_schema(16, 65536);
+            EngineConfig cfg;
+            cfg.topology                              = build_topology(ParallelConfig{});
+            cfg.model_spec.context_schema             = schema;
+            cfg.model_spec.max_context_tokens         = 16384;
+            cfg.model_spec.vocab_size                 = 512;
+            cfg.model_spec.eos_token_ids              = {kByteEos};
+            cfg.model_spec.graph_buckets              = {1, 2, 4};
+            cfg.enable_decode_overlap                 = overlap;
+            cfg.context_config.device_arena_bytes     = 32ULL * 1024 * 1024;
+            cfg.scheduler.max_prefill_tokens_per_step = 512;
+
+            MockExecutionBackend backend;
+            backend.completion_delay_polls = overlap ? 2 : 0;
+            EngineCore engine(cfg, backend);
+
+            // Seed one active Decode request.
+            RequestSpec dec_req;
+            dec_req.prompt_tokens.assign(32, 5);
+            dec_req.max_output_tokens = 20;
+            const RequestId dec_id    = engine.submit(std::move(dec_req));
+            std::uint64_t tick_ns     = 1'000'000ULL;
+            for (int t = 0; t < 16; ++t) {
+                (void)engine.tick(tick_ns);
+                tick_ns += 1'000'000ULL;
+                if (engine.request_status(dec_id)->phase == RequestPhase::Decoding) {
+                    break;
+                }
+            }
+            REQUIRE(engine.request_status(dec_id)->phase == RequestPhase::Decoding);
+
+            // Submit a multi-chunk prefill (6 x 512 = 3072 tokens) while dec_req is decoding.
+            RequestSpec pre_req;
+            pre_req.prompt_tokens.assign(3072, 9);
+            pre_req.max_output_tokens = 2;
+            const RequestId pre_id    = engine.submit(std::move(pre_req));
+
+            const std::size_t base_idx = backend.submitted_envelopes.size();
+            std::vector<StepMode> mixed_modes;
+            int done = 0;
+            for (int t = 0; t < 160 && done < 2; ++t) {
+                const auto pre_phase   = engine.request_status(pre_id)->phase;
+                const bool both_active =
+                    engine.request_status(dec_id)->phase == RequestPhase::Decoding &&
+                    (pre_phase == RequestPhase::Queued || pre_phase == RequestPhase::Prefilling);
+                const std::size_t before = backend.submitted_envelopes.size();
+                (void)engine.tick(tick_ns);
+                tick_ns += 1'000'000ULL;
+                if (both_active) {
+                    for (std::size_t i = before; i < backend.submitted_envelopes.size(); ++i) {
+                        mixed_modes.push_back(backend.submitted_envelopes[i].replica_commands[0].mode);
+                    }
+                }
+                for (const auto& ev : engine.poll_events()) {
+                    if (ev.finished) ++done;
+                }
+            }
+            CHECK(done == 2);
+            CHECK(backend.submitted_envelopes.size() > base_idx);
+            REQUIRE(mixed_modes.size() >= 8U);
+
+            // Verify strict 1:1 alternation (D, P, D, P, ...), neither 8D:1P nor 1D:4P!
+            std::size_t max_consec_d = 0;
+            std::size_t max_consec_p = 0;
+            std::size_t cur_d        = 0;
+            std::size_t cur_p        = 0;
+            for (StepMode m : mixed_modes) {
+                if (m == StepMode::Decode) {
+                    ++cur_d;
+                    cur_p        = 0;
+                    max_consec_d = std::max(max_consec_d, cur_d);
+                } else {
+                    REQUIRE(m == StepMode::Prefill);
+                    ++cur_p;
+                    cur_d        = 0;
+                    max_consec_p = std::max(max_consec_p, cur_p);
+                }
+            }
+            CHECK(max_consec_d == 1U);
+            CHECK(max_consec_p == 1U);
+            for (int t = 0; t < 16 && !engine.is_drained(); ++t) {
+                (void)engine.tick(tick_ns);
+                tick_ns += 1'000'000ULL;
+            }
+            CHECK(engine.is_drained());
+            CHECK(engine.context_store(0).sequence_count() == 0U);
+        }
+    }
+
+    SUBCASE("Coupled DP2xEP2 mixed load preserves 1:1 fair alternation under default policy") {
+        auto schema = make_kv_only_schema(16, 65536);
+        ParallelConfig pcfg;
+        pcfg.dp_size = 2;
+        pcfg.ep_size = 2;
+
+        EngineConfig cfg;
+        cfg.topology                              = build_topology(pcfg);
+        cfg.model_spec.context_schema             = schema;
+        cfg.model_spec.max_context_tokens         = 16384;
+        cfg.model_spec.vocab_size                 = 512;
+        cfg.model_spec.eos_token_ids              = {kByteEos};
+        cfg.model_spec.graph_buckets              = {1, 2, 4};
+        cfg.enable_decode_overlap                 = false;
+        cfg.context_config.device_arena_bytes     = 32ULL * 1024 * 1024;
+        cfg.scheduler.max_prefill_tokens_per_step = 2048;
+        cfg.scheduler.itl_prefill_chunk_cap       = 512;
+
+        MockExecutionBackend backend;
+        EngineCore engine(cfg, backend);
+
+        RequestSpec r0;
+        r0.prompt_tokens.assign(64, 1);
+        r0.max_output_tokens = 12;
+        r0.target_replica_id = 0;
+        const RequestId id0  = engine.submit(std::move(r0));
+        (void)engine.tick(1'000'000ULL);
+        (void)engine.tick(2'000'000ULL);
+        REQUIRE(engine.request_status(id0)->phase == RequestPhase::Decoding);
+
+        RequestSpec r1;
+        r1.prompt_tokens.assign(2560, 2); // 5 x 512 ITL-capped chunks
+        r1.max_output_tokens = 2;
+        r1.target_replica_id = 1;
+        const RequestId id1  = engine.submit(std::move(r1));
+
+        std::vector<bool> wave_is_prefill;
+        int done = 0;
+        for (int t = 0; t < 64 && done < 2; ++t) {
+            const auto pre_phase1  = engine.request_status(id1)->phase;
+            const bool both_active =
+                engine.request_status(id0)->phase == RequestPhase::Decoding &&
+                (pre_phase1 == RequestPhase::Queued || pre_phase1 == RequestPhase::Prefilling);
+            const std::size_t before = backend.submitted_envelopes.size();
+            (void)engine.tick(static_cast<std::uint64_t>(t + 3) * 1'000'000ULL);
+            if (both_active) {
+                for (std::size_t i = before; i < backend.submitted_envelopes.size(); ++i) {
+                    const auto& env = backend.submitted_envelopes[i];
+                    CHECK_FALSE(env.is_hybrid_step);
+                    wave_is_prefill.push_back(env.replica_commands[1].mode == StepMode::Prefill);
+                }
+            }
+            for (const auto& ev : engine.poll_events()) {
+                if (ev.finished) ++done;
+            }
+        }
+        CHECK(done == 2);
+        REQUIRE(wave_is_prefill.size() >= 8U);
+        std::size_t max_d = 0, max_p = 0, cur_d = 0, cur_p = 0;
+        for (bool is_p : wave_is_prefill) {
+            if (is_p) {
+                ++cur_p;
+                cur_d = 0;
+                max_p = std::max(max_p, cur_p);
+            } else {
+                ++cur_d;
+                cur_p = 0;
+                max_d = std::max(max_d, cur_d);
+            }
+        }
+        CHECK(max_d == 1U);
+        CHECK(max_p == 1U);
+    }
+
+    SUBCASE("Pure prefill (!any_decode, single-replica and PP=2) runs consecutive prefill unobstructed") {
+        // 1. Single-replica 6-chunk pure prefill (> max_consecutive_prefill_steps=4): all 6 consecutive!
+        {
+            auto schema = make_kv_only_schema(16, 65536);
+            EngineConfig cfg;
+            cfg.topology                              = build_topology(ParallelConfig{});
+            cfg.model_spec.context_schema             = schema;
+            cfg.model_spec.max_context_tokens         = 16384;
+            cfg.model_spec.vocab_size                 = 512;
+            cfg.model_spec.eos_token_ids              = {kByteEos};
+            cfg.enable_decode_overlap                 = false;
+            cfg.context_config.device_arena_bytes     = 32ULL * 1024 * 1024;
+            cfg.scheduler.max_prefill_tokens_per_step = 512;
+
+            MockExecutionBackend backend;
+            EngineCore engine(cfg, backend);
+
+            RequestSpec req;
+            req.prompt_tokens.assign(3072, 3);
+            req.max_output_tokens = 1;
+            (void)engine.submit(std::move(req));
+
+            int done = 0;
+            for (int t = 0; t < 20 && done == 0; ++t) {
+                (void)engine.tick(static_cast<std::uint64_t>(t + 1) * 1'000'000ULL);
+                for (const auto& ev : engine.poll_events()) {
+                    if (ev.finished) ++done;
+                }
+            }
+            CHECK(done == 1);
+            // First 6 steps are all consecutive Prefill chunks (6 x 512 = 3072 tokens), unobstructed
+            // by max_consecutive_prefill_steps=4; only the post-prefill decode step follows.
+            REQUIRE(backend.submitted_envelopes.size() >= 6U);
+            std::uint32_t total_prefill = 0;
+            for (std::size_t i = 0; i < 6U; ++i) {
+                CHECK(backend.submitted_envelopes[i].replica_commands[0].mode == StepMode::Prefill);
+                for (const auto& w : backend.submitted_envelopes[i].replica_commands[0].work) {
+                    total_prefill += w.token_count;
+                }
+            }
+            CHECK(total_prefill == 3072U);
+        }
+
+        // 2. PP=2 Unified: pure prefill fills P+1=3 slots immediately, and mixed PP decode+prefill
+        //    under default max_prefill_wait_steps=1 completes cleanly without deadlock or starvation.
+        {
+            auto schema = make_kv_only_schema(64, 65536);
+            ParallelConfig pcfg;
+            pcfg.pp_size = 2;
+
+            EngineConfig cfg;
+            cfg.topology                              = build_topology(pcfg);
+            cfg.initial_role                          = ServingRole::Unified;
+            cfg.model_spec.context_schema             = schema;
+            cfg.model_spec.max_context_tokens         = 32768;
+            cfg.model_spec.vocab_size                 = 512;
+            cfg.model_spec.eos_token_ids              = {kByteEos};
+            cfg.scheduler.max_prefill_tokens_per_step = 1024;
+            cfg.scheduler.min_pp_chunk_tokens         = 512;
+            cfg.context_config.device_arena_bytes     = 64ULL * 1024 * 1024;
+
+            MockExecutionBackend backend;
+            backend.hold_completions = true;
+            EngineCore engine(cfg, backend);
+            REQUIRE(engine.flight_mode() == FlightMode::PipelineMicroBatch);
+
+            RequestSpec pure_req;
+            pure_req.prompt_tokens.assign(6144, 7); // 6 x 1024 chunks
+            pure_req.max_output_tokens = 1;
+            (void)engine.submit(std::move(pure_req));
+
+            // Single tick immediately pipelines P+1 = 3 consecutive Prefill micro-batches!
+            CHECK(engine.tick(1'000'000ULL));
+            REQUIRE(backend.pending.size() == 3U);
+            for (std::size_t i = 0; i < 3U; ++i) {
+                CHECK(backend.submitted_envelopes[i].replica_commands[0].mode == StepMode::Prefill);
+            }
+
+            backend.hold_completions       = false;
+            backend.completion_delay_polls = 1;
+            int done                       = 0;
+            std::uint64_t tick_ns          = 2'000'000ULL;
+            for (int t = 0; t < 40 && done == 0; ++t) {
+                (void)engine.tick(tick_ns);
+                tick_ns += 1'000'000ULL;
+                for (const auto& ev : engine.poll_events()) {
+                    if (ev.finished) ++done;
+                }
+            }
+            CHECK(done == 1);
+            REQUIRE(backend.submitted_envelopes.size() >= 6U);
+            std::uint32_t total_pp_prefill = 0;
+            std::size_t consecutive_p      = 0;
+            for (const auto& env : backend.submitted_envelopes) {
+                if (env.replica_commands[0].mode != StepMode::Prefill) break;
+                ++consecutive_p;
+                for (const auto& w : env.replica_commands[0].work) {
+                    total_pp_prefill += w.token_count;
+                }
+            }
+            CHECK(consecutive_p >= 6U);
+            CHECK(total_pp_prefill == 6144U);
+
+            // Now verify PP=2 mixed decode + waiting prefill completes with bounded interleaving.
+            RequestSpec dec_req;
+            dec_req.prompt_tokens.assign(128, 11);
+            dec_req.max_output_tokens = 12;
+            const RequestId dec_id    = engine.submit(std::move(dec_req));
+            for (int t = 0; t < 16; ++t) {
+                (void)engine.tick(tick_ns);
+                tick_ns += 1'000'000ULL;
+                if (engine.request_status(dec_id)->phase == RequestPhase::Decoding) {
+                    break;
+                }
+            }
+            REQUIRE(engine.request_status(dec_id)->phase == RequestPhase::Decoding);
+
+            RequestSpec mix_pre;
+            mix_pre.prompt_tokens.assign(4096, 13);
+            mix_pre.max_output_tokens = 2;
+            (void)engine.submit(std::move(mix_pre));
+
+            int mix_done              = 0;
+            std::size_t mix_base      = backend.submitted_envelopes.size();
+            std::size_t mix_prefills  = 0;
+            std::size_t mix_decodes   = 0;
+            for (int t = 0; t < 120 && mix_done < 2; ++t) {
+                (void)engine.tick(tick_ns);
+                tick_ns += 1'000'000ULL;
+                for (const auto& ev : engine.poll_events()) {
+                    if (ev.finished) ++mix_done;
+                }
+            }
+            CHECK(mix_done == 2);
+            for (std::size_t i = mix_base; i < backend.submitted_envelopes.size(); ++i) {
+                const auto m = backend.submitted_envelopes[i].replica_commands[0].mode;
+                if (m == StepMode::Prefill) ++mix_prefills;
+                if (m == StepMode::Decode) ++mix_decodes;
+            }
+            CHECK(mix_prefills >= 4U);
+            CHECK(mix_decodes >= 7U);
+            for (int t = 0; t < 16 && !engine.is_drained(); ++t) {
+                (void)engine.tick(tick_ns);
+                tick_ns += 1'000'000ULL;
+            }
+            CHECK(engine.is_drained());
+            CHECK(engine.context_store(0).sequence_count() == 0U);
+        }
+    }
+
+    SUBCASE("Non-default max_prefill_wait_steps and max_consecutive_prefill_steps overrides work") {
+        // 1. max_prefill_wait_steps = 3 -> exact 3D:1P mixed cadence on EngineCore.
+        {
+            auto schema = make_kv_only_schema(16, 65536);
+            EngineConfig cfg;
+            cfg.topology                              = build_topology(ParallelConfig{});
+            cfg.model_spec.context_schema             = schema;
+            cfg.model_spec.max_context_tokens         = 16384;
+            cfg.model_spec.vocab_size                 = 512;
+            cfg.model_spec.eos_token_ids              = {kByteEos};
+            cfg.enable_decode_overlap                 = false;
+            cfg.context_config.device_arena_bytes     = 32ULL * 1024 * 1024;
+            cfg.scheduler.max_prefill_tokens_per_step = 512;
+            cfg.scheduler.max_prefill_wait_steps      = 3;
+
+            MockExecutionBackend backend;
+            EngineCore engine(cfg, backend);
+
+            RequestSpec dec_req;
+            dec_req.prompt_tokens.assign(32, 5);
+            dec_req.max_output_tokens = 20;
+            const RequestId dec_id    = engine.submit(std::move(dec_req));
+            (void)engine.tick(1'000'000ULL);
+            (void)engine.tick(2'000'000ULL);
+            REQUIRE(engine.request_status(dec_id)->phase == RequestPhase::Decoding);
+
+            RequestSpec pre_req;
+            pre_req.prompt_tokens.assign(1536, 9); // 3 x 512 chunks
+            pre_req.max_output_tokens = 2;
+            const RequestId pre_id    = engine.submit(std::move(pre_req));
+
+            std::vector<StepMode> mixed_modes;
+            int done = 0;
+            for (int t = 0; t < 40 && done < 2; ++t) {
+                const auto pre_phase   = engine.request_status(pre_id)->phase;
+                const bool both_active =
+                    engine.request_status(dec_id)->phase == RequestPhase::Decoding &&
+                    (pre_phase == RequestPhase::Queued || pre_phase == RequestPhase::Prefilling);
+                const std::size_t before = backend.submitted_envelopes.size();
+                (void)engine.tick(static_cast<std::uint64_t>(t + 3) * 1'000'000ULL);
+                if (both_active) {
+                    for (std::size_t i = before; i < backend.submitted_envelopes.size(); ++i) {
+                        mixed_modes.push_back(backend.submitted_envelopes[i].replica_commands[0].mode);
+                    }
+                }
+                for (const auto& ev : engine.poll_events()) {
+                    if (ev.finished) ++done;
+                }
+            }
+            CHECK(done == 2);
+            const std::vector<StepMode> expected{
+                StepMode::Decode,  StepMode::Decode,  StepMode::Decode, StepMode::Prefill,
+                StepMode::Decode,  StepMode::Decode,  StepMode::Decode, StepMode::Prefill,
+                StepMode::Decode,  StepMode::Decode,  StepMode::Decode, StepMode::Prefill,
+            };
+            REQUIRE(mixed_modes.size() >= expected.size());
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                CHECK(mixed_modes[i] == expected[i]);
+            }
+        }
+
+        // 2. max_consecutive_prefill_steps = 2 bounds consecutive prefills to 2P:1D when
+        //    prefill is continuously forced (single-replica and coupled DP=2).
+        {
+            ModelSpec mspec{};
+            mspec.max_batch_size = 8;
+
+            auto make_mixed_offer = [](std::uint32_t rep_id) {
+                ReplicaOffer o{};
+                o.replica_id         = rep_id;
+                o.free_flight_slots  = 2;
+                o.can_accept_decode  = true;
+                o.can_accept_prefill = true;
+                o.prefill_budget     = 512;
+                SchedulableSeq d{};
+                d.request_id      = 100 + rep_id;
+                d.seq_id          = 100 + rep_id;
+                d.is_decode_ready = true;
+                d.computed_tokens = 32;
+                d.total_tokens    = 32;
+                o.decode_candidates.push_back(d);
+                SchedulableSeq p{};
+                p.request_id      = 200 + rep_id;
+                p.seq_id          = 200 + rep_id;
+                p.is_decode_ready = false;
+                p.computed_tokens = 0;
+                p.total_tokens    = 4096;
+                o.prefill_candidates.push_back(p);
+                o.has_waiting_prefill = true;
+                return o;
+            };
+
+            SchedulerPolicy pol{};
+            pol.max_prefill_wait_steps              = 0;
+            pol.max_consecutive_prefill_steps       = 2;
+            pol.coupled_prefill_steps_when_decoding = 0;
+
+            // Single-replica 2P:1D pattern.
+            {
+                DomainPlanner planner;
+                const std::array<ReplicaOffer, 1> offers{make_mixed_offer(0)};
+                const std::array<StepMode, 6> expected{
+                    StepMode::Prefill, StepMode::Prefill, StepMode::Decode,
+                    StepMode::Prefill, StepMode::Prefill, StepMode::Decode,
+                };
+                for (std::size_t s = 0; s < expected.size(); ++s) {
+                    auto env = planner.plan_step(s + 1, 0, offers, mspec, pol, 0, 0, false);
+                    REQUIRE(env.has_value());
+                    CHECK(env->replica_commands[0].mode == expected[s]);
+                }
+            }
+
+            // Coupled DP=2 2P:1D pattern.
+            {
+                DomainPlanner planner;
+                const std::array<ReplicaOffer, 2> offers{make_mixed_offer(0), make_mixed_offer(1)};
+                const std::array<StepMode, 6> expected{
+                    StepMode::Prefill, StepMode::Prefill, StepMode::Decode,
+                    StepMode::Prefill, StepMode::Prefill, StepMode::Decode,
+                };
+                for (std::size_t s = 0; s < expected.size(); ++s) {
+                    auto env = planner.plan_step(s + 1, 0, offers, mspec, pol, 0, 0, true);
+                    REQUIRE(env.has_value());
+                    CHECK(env->replica_commands[0].mode == expected[s]);
+                    CHECK(env->replica_commands[1].mode == expected[s]);
+                }
+            }
+        }
+    }
+}

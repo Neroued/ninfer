@@ -7,11 +7,13 @@
 #include "ninfer/net/http.h"
 #include "ninfer/protocol/types.h"
 
+#include <algorithm>
 #include <chrono>
 #include <functional>
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <thread>
 
 namespace ninfer::serve {
 
@@ -22,7 +24,8 @@ struct ServingConfig {
     std::string model_id                  = "default-model";
     Locality locality{};
     std::uint32_t coupled_ep_domain_id    = 0;
-    std::uint32_t frontend_threads        = 2;
+    std::uint32_t frontend_threads =
+        std::clamp<std::uint32_t>(std::thread::hardware_concurrency() / 2U, 4U, 16U);
     std::size_t frontend_queue_capacity   = 1024;
     std::uint32_t stream_write_timeout_ms = 10000;
     std::uint32_t telemetry_interval_ms   = 200;

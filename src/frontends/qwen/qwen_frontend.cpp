@@ -768,6 +768,7 @@ public:
                     static_cast<std::uint32_t>(tok_off / bt),
                     hash_media_ref(pp.media_refs[pp.media_placeholders[i].media_index])});
             }
+            bool in_leading_system = true;
             for (std::size_t j = 0; j < pp.semantic_byte_boundaries.size(); ++j) {
                 const std::size_t bi = n_media + j;
                 const std::size_t tok_off =
@@ -775,7 +776,8 @@ public:
                         ? bres.boundaries[bi].exact_frontier.value_or(
                               bres.boundaries[bi].stable_frontier)
                         : pp.token_ids.size();
-                const bool is_sys = (j == 0 && pp.semantic_boundary_roles[j] == "system");
+                const bool is_sys = in_leading_system && (pp.semantic_boundary_roles[j] == "system");
+                if (!is_sys) { in_leading_system = false; }
                 pp.semantic_boundaries.push_back(SemanticBoundary{
                     static_cast<std::uint32_t>(tok_off), pp.semantic_boundary_roles[j], is_sys});
             }
@@ -789,8 +791,10 @@ public:
                     static_cast<std::uint32_t>(pp.media_placeholders[i].byte_begin / bt),
                     hash_media_ref(pp.media_refs[pp.media_placeholders[i].media_index])});
             }
+            bool in_leading_system = true;
             for (std::size_t j = 0; j < pp.semantic_byte_boundaries.size(); ++j) {
-                const bool is_sys = (j == 0 && pp.semantic_boundary_roles[j] == "system");
+                const bool is_sys = in_leading_system && (pp.semantic_boundary_roles[j] == "system");
+                if (!is_sys) { in_leading_system = false; }
                 pp.semantic_boundaries.push_back(SemanticBoundary{
                     static_cast<std::uint32_t>(pp.semantic_byte_boundaries[j]),
                     pp.semantic_boundary_roles[j], is_sys});

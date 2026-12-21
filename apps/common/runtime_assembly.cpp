@@ -286,8 +286,11 @@ build_multimodal_hook(model::ModelInstance& instance) {
             throw std::invalid_argument("media expansion lost semantic boundaries");
         }
         prepared.semantic_boundaries.clear();
+        bool in_leading_system = true;
         for (std::size_t j = 0; j < res.semantic_token_boundaries.size(); ++j) {
-            const bool is_sys = (j == 0 && prepared.semantic_boundary_roles[j] == "system");
+            const bool is_sys =
+                in_leading_system && (prepared.semantic_boundary_roles[j] == "system");
+            if (!is_sys) { in_leading_system = false; }
             prepared.semantic_boundaries.push_back(frontend::SemanticBoundary{
                 res.semantic_token_boundaries[j], prepared.semantic_boundary_roles[j], is_sys});
         }
@@ -693,8 +696,11 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
         out.serving.model_id = root.string_or("model_id", out.serving.model_id);
     }
     if (root.contains("frontend_threads")) {
-        out.serving.frontend_threads =
-            root.u32_or("frontend_threads", out.serving.frontend_threads);
+        const auto threads = root.u32_or("frontend_threads", out.serving.frontend_threads);
+        if (threads == 0U) {
+            throw ConfigError("frontend_threads must be >= 1", "frontend_threads");
+        }
+        out.serving.frontend_threads = threads;
     }
     if (root.contains("artifact")) {
         out.driver.rank0_options.artifact_path =
@@ -727,8 +733,11 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
             out.serving.http.io_threads = tbl.u32_or("io_threads", out.serving.http.io_threads);
         }
         if (tbl.contains("frontend_threads")) {
-            out.serving.frontend_threads =
-                tbl.u32_or("frontend_threads", out.serving.frontend_threads);
+            const auto threads = tbl.u32_or("frontend_threads", out.serving.frontend_threads);
+            if (threads == 0U) {
+                throw ConfigError("frontend_threads must be >= 1", "server.frontend_threads");
+            }
+            out.serving.frontend_threads = threads;
         }
         if (tbl.contains("role")) {
             out.engine_overrides.initial_role =
@@ -867,10 +876,21 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
 
     // [engine]
     if (const auto et = root.table("engine"); et.valid()) {
-        constexpr std::array<std::string_view, 12> kAllowedEngine = {
-            "max_batch",     "max_context",     "prefill_chunk",  "min_pp_chunk",
-            "graph",         "warmup",          "prefix_cache",   "overlap",
-            "batch_shape",   "spec_adaptive",   "spec_min_expand", "spec_max_shrink",
+        constexpr std::array<std::string_view, 14> kAllowedEngine = {
+            "max_batch",
+            "max_context",
+            "prefill_chunk",
+            "min_pp_chunk",
+            "max_prefill_wait_steps",
+            "max_consecutive_prefill_steps",
+            "graph",
+            "warmup",
+            "prefix_cache",
+            "overlap",
+            "batch_shape",
+            "spec_adaptive",
+            "spec_min_expand",
+            "spec_max_shrink",
         };
         et.reject_unknown_keys(kAllowedEngine);
         auto& o = out.driver.rank0_options;
@@ -885,6 +905,24 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
         if (et.contains("min_pp_chunk")) {
             out.engine_overrides.min_pp_chunk_tokens =
                 et.u32_or("min_pp_chunk", out.engine_overrides.min_pp_chunk_tokens);
+        }
+        if (et.contains("max_prefill_wait_steps")) {
+            const auto v = et.u32_or("max_prefill_wait_steps",
+                                     out.serving.engine.scheduler.max_prefill_wait_steps);
+            if (v == 0U) {
+                throw ConfigError("max_prefill_wait_steps must be >= 1",
+                                  "engine.max_prefill_wait_steps");
+            }
+            out.serving.engine.scheduler.max_prefill_wait_steps = v;
+        }
+        if (et.contains("max_consecutive_prefill_steps")) {
+            const auto v = et.u32_or("max_consecutive_prefill_steps",
+                                     out.serving.engine.scheduler.max_consecutive_prefill_steps);
+            if (v == 0U) {
+                throw ConfigError("max_consecutive_prefill_steps must be >= 1",
+                                  "engine.max_consecutive_prefill_steps");
+            }
+            out.serving.engine.scheduler.max_consecutive_prefill_steps = v;
         }
         if (et.contains("graph")) { o.enable_graph = et.bool_or("graph", o.enable_graph); }
         if (et.contains("warmup")) { o.enable_warmup = et.bool_or("warmup", o.enable_warmup); }
@@ -1074,6 +1112,7 @@ std::string format_effective_config_summary(const ServeLaunchConfig& cfg,
                              : (cfg.engine_overrides.initial_role == ServingRole::DecodeOnly
                                     ? "decode"
                                     : "unified"))
+        << "  frontend_threads=" << cfg.serving.frontend_threads
         << "  log_level=" << cfg.log_level << "\n";
     oss << "  model:    id=" << cfg.serving.model_id << "  artifact=" << o.artifact_path;
     if (!o.ngram_artifact_path.empty()) { oss << "  ngram_artifact=" << o.ngram_artifact_path; }
@@ -1093,6 +1132,8 @@ std::string format_effective_config_summary(const ServeLaunchConfig& cfg,
         << (o.max_context_tokens == 0U ? std::string("auto") : std::to_string(o.max_context_tokens))
         << "  prefill_chunk=" << o.max_prefill_tokens
         << "  min_pp_chunk=" << cfg.engine_overrides.min_pp_chunk_tokens
+        << "  max_prefill_wait=" << cfg.serving.engine.scheduler.max_prefill_wait_steps
+        << "  max_consec_prefill=" << cfg.serving.engine.scheduler.max_consecutive_prefill_steps
         << "  graph=" << (o.enable_graph ? "on" : "off")
         << "  warmup=" << (o.enable_warmup ? "on" : "off")
         << "  overlap=" << (o.enable_decode_overlap ? "on" : "off")

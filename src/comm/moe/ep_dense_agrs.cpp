@@ -69,7 +69,7 @@ public:
         const std::size_t t_g  = static_cast<std::size_t>(max_g);
 
         std::size_t total = 0;
-        // Padding scratch (pad_x, live_vcol, pad_vcol, pad_ids, pad_wts).
+        // Padding / direct-route scratch (pad_x, live_vcol, pad_vcol, pad_ids/route_ids, pad_wts/route_weights).
         total += align_up(t_c * h_sz * sizeof(std::uint16_t), 256U);
         total += align_up(t_c * sizeof(std::int32_t), 256U);
         total += align_up(t_c * sizeof(std::int32_t), 256U);
@@ -541,21 +541,22 @@ private:
         if (input.ep_input_replicated) {
             // Replicated input (single-replica TP x EP without SP): 0 AllGather, 1 AllReduce!
             if (input.routing_weights.has_value()) {
-                const std::size_t pkt_bytes =
-                    static_cast<std::size_t>(chunk_slot) * packet_plan.bytes_per_token;
-                ops::MoeTokenPacket local_pkt{};
-                local_pkt.opaque_storage      = arena.alloc_bytes(pkt_bytes);
-                local_pkt.bytes_per_token     = packet_plan.bytes_per_token;
-                local_pkt.opaque_encoding_tag = packet_plan.opaque_encoding_tag;
-                local_pkt.hidden              = static_cast<std::int32_t>(spec_.hidden_size);
-                local_pkt.top_k               = static_cast<std::int32_t>(spec_.top_k);
-                local_pkt.tokens              = static_cast<std::int32_t>(chunk_slot);
-                Tensor* sh_ptr                = need_router_sh_coeff ? &shared_coeff_slot : nullptr;
-                ops::route_and_pack_tokens(x_slot, rtspec, *input.routing_weights, packet_plan,
-                                           local_pkt, sh_ptr, arena, exec, route_opts);
+                Tensor route_ids     = alloc_2d(arena, DType::I32, spec_.top_k, chunk_slot);
+                Tensor route_weights = alloc_2d(arena, DType::FP32, spec_.top_k, chunk_slot);
+                ops::ExpertRoutes routes{route_ids, route_weights};
+                Tensor* sh_ptr = need_router_sh_coeff ? &shared_coeff_slot : nullptr;
+                {
+                    auto rt_scope = arena.scope();
+                    ops::route_tokens(x_slot, rtspec, *input.routing_weights, routes, sh_ptr, arena,
+                                      exec, route_opts);
+                }
                 launch_shared_expert();
-                ops::routed_moe(local_pkt, rspec, exp_view, local_subset, ops::SharedExpertTerm{},
-                                ops::MoeEpilogue::Write, local_routed, arena, exec, route_opts);
+                {
+                    auto moe_scope = arena.scope();
+                    ops::routed_moe(x_slot, rspec, exp_view, routes, local_subset,
+                                    ops::SharedExpertTerm{}, ops::MoeEpilogue::Write, local_routed,
+                                    arena, exec, route_opts);
+                }
             } else {
                 const auto pre_routes = make_padded_pre_routes();
                 launch_shared_expert();

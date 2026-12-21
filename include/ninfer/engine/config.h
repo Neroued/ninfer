@@ -62,7 +62,7 @@ struct SchedulerPolicy {
     std::uint32_t max_batch_size                      = 64;
     std::uint32_t max_consecutive_prefill_steps       = 4;
     std::uint32_t coupled_prefill_steps_when_decoding = 1;
-    std::uint32_t max_prefill_wait_steps              = 8;
+    std::uint32_t max_prefill_wait_steps              = 1;
     std::uint64_t srpt_aging_ns_per_token             = 500'000ULL;
     CoupledStepMode coupled_step_mode                 = CoupledStepMode::HomogeneousFirst;
 };

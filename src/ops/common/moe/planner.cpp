@@ -43,7 +43,25 @@ SharedScratchBudget shared_ffn_scratch_budget(const SharedExpertSpec& shared,
     large_tmp.add(T * ((I + 15) / 16) * sizeof(float));   // mid_scales (worst case)
     large_tmp.add(T * sizeof(std::int32_t) * 2);          // optional INT8 x_sums
 
-    return SharedScratchBudget{out_acc.bytes, std::max(small_tmp.bytes, large_tmp.bytes)};
+    WorkspaceAccumulator fp8_block_tmp;
+    if (shared.ffn.gate_up_layout == QuantLayout::BlockScaleM128K128 ||
+        shared.ffn.down_layout == QuantLayout::BlockScaleM128K128) {
+        const std::size_t phys_T =
+            (T <= 16)    ? T
+            : (T <= 24)  ? moe_align_up(T, 8)
+            : (T <= 32)  ? T
+            : (T <= 128) ? moe_align_up(T, 32)
+            : (T <= 192) ? moe_align_up(T, 64)
+                         : moe_align_up(T, 128);
+        if (T > 8) {
+            fp8_block_tmp.add(T * H * sizeof(std::uint16_t)); // DeviceValidity BF16 staging
+        }
+        fp8_block_tmp.add(phys_T * I * sizeof(std::uint16_t));       // ScaledF16 product
+        fp8_block_tmp.add(phys_T * ((I + 15) / 16) * sizeof(float)); // ScaledF16 group scales
+    }
+
+    return SharedScratchBudget{
+        out_acc.bytes, std::max({small_tmp.bytes, large_tmp.bytes, fp8_block_tmp.bytes})};
 }
 
 } // namespace
@@ -210,20 +228,22 @@ std::size_t plan_routed_moe_workspace_bytes(const RoutedMoeSpec& spec,
 
     // 2. Unpacked routes & BF16/quantized input staging (covers MoeTokenPacket unpack + SharedExpert
     //    simultaneous BF16 + quantized input staging, plus NVFP4 TMA sorted gather buffers).
-    routed_acc.add(A * sizeof(std::int32_t));            // optional unpacked route ids
-    routed_acc.add(A * sizeof(float));                   // optional unpacked route weights
-    routed_acc.add(T * H * sizeof(std::uint16_t));       // optional unpacked BF16 x (for shared / BF16 fallback)
+    WorkspaceAccumulator pkt_prefix;
+    pkt_prefix.add(A * sizeof(std::int32_t));      // optional unpacked route ids
+    pkt_prefix.add(A * sizeof(float));             // optional unpacked route weights
+    pkt_prefix.add(T * H * sizeof(std::uint16_t)); // optional unpacked BF16 x (for shared / BF16 fallback)
     const bool gu_a8_quant = is_moe_fp8_family_qtype(spec.ffn.gate_up_qtype) ||
                              is_moe_fp4_g256_qtype(spec.ffn.gate_up_qtype) ||
                              is_moe_int4_row_qtype(spec.ffn.gate_up_qtype);
     if (is_moe_nvfp4_qtype(spec.ffn.gate_up_qtype) || gu_a8_quant) {
         const std::size_t code_b = is_moe_nvfp4_qtype(spec.ffn.gate_up_qtype) ? (T * (H / 2)) : (T * H);
-        routed_acc.add(code_b);                              // quantized input codes
-        routed_acc.add(T * ((H + 15) / 16) * sizeof(float)); // worst-case input scales
+        pkt_prefix.add(code_b);                              // quantized input codes
+        pkt_prefix.add(T * ((H + 15) / 16) * sizeof(float)); // worst-case input scales
         if (is_moe_int4_row_qtype(spec.ffn.gate_up_qtype)) {
-            routed_acc.add(T * sizeof(std::int32_t));        // per-token INT8 x_sum
+            pkt_prefix.add(T * sizeof(std::int32_t));        // per-token INT8 x_sum
         }
     }
+    routed_acc.add(pkt_prefix.bytes);
     if (is_moe_nvfp4_qtype(spec.ffn.gate_up_qtype)) {
         // Calibration is bound at execution, so reserve all assignments even for non-TMA jobs.
         routed_acc.add(A * (H / 2));
@@ -272,7 +292,9 @@ std::size_t plan_routed_moe_workspace_bytes(const RoutedMoeSpec& spec,
                   .temp_bytes
             : 0U;
     const std::size_t sh_deferred =
-        (shared.kind != SharedExpertKind::None) ? (atomic_sum + kWsAlign + sh.temp_bytes) : 0U;
+        (shared.kind != SharedExpertKind::None)
+            ? (pkt_prefix.bytes + moe_align_up(atomic_sum, kWsAlign) + kWsAlign + sh.temp_bytes)
+            : 0U;
     // Dual-quantized deferred FP8 shared expert keeps only its quantized intermediate (mid_codes +
     // mid_scales) live alongside routed_acc; sh_out is not allocated in that mode.
     const std::size_t sh_live_mid =

@@ -17,6 +17,7 @@
 #include "ninfer/core/config.h"
 #include "ninfer/distributed/deployment.h"
 #include "ninfer/error.h"
+#include <algorithm>
 #include <array>
 #include <sstream>
 #include <cctype>
@@ -24,6 +25,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -37,6 +39,44 @@ bool parse_bool_flag(std::string_view flag, std::string_view value) {
 }
 
 namespace {
+
+constexpr std::pair<std::string_view, engine::BudgetPolicy> kBudgetPolicies[] = {
+    {"fixed", engine::BudgetPolicy::Fixed},
+    {"wave-adaptive", engine::BudgetPolicy::WaveAdaptive},
+    {"itl-slo", engine::BudgetPolicy::ItlSloGuard},
+};
+
+std::string_view budget_policy_name(engine::BudgetPolicy policy) {
+    for (const auto& [name, kind] : kBudgetPolicies) {
+        if (kind == policy) return name;
+    }
+    throw std::logic_error("unknown scheduler budget policy");
+}
+
+void apply_engine_overrides(engine::SchedulerPolicy& scheduler,
+                            const EngineRuntimeOverrides& overrides) {
+    scheduler.batch_shape         = overrides.batch_shape;
+    scheduler.min_pp_chunk_tokens = overrides.min_pp_chunk_tokens;
+    scheduler.budget              = overrides.budget_policy.value_or(scheduler.budget);
+    scheduler.itl_prefill_chunk_cap =
+        overrides.itl_prefill_chunk_cap.value_or(scheduler.itl_prefill_chunk_cap);
+    scheduler.prefill_decode_credit_tokens =
+        overrides.prefill_decode_credit_tokens.value_or(scheduler.prefill_decode_credit_tokens);
+    scheduler.max_prefill_decode_credit_steps =
+        overrides.max_prefill_decode_credit_steps.value_or(scheduler.max_prefill_decode_credit_steps);
+    if (overrides.spec_adaptive) {
+        scheduler.speculative.min_accept_to_expand = overrides.spec_min_accept_to_expand;
+        scheduler.speculative.max_accept_to_shrink = overrides.spec_max_accept_to_shrink;
+    } else {
+        scheduler.speculative.min_accept_to_expand = 0.0;
+        scheduler.speculative.max_accept_to_shrink = -1.0;
+    }
+}
+
+std::uint32_t resolve_grammar_threads(const FrontendRuntimeOptions& opts) noexcept {
+    if (opts.grammar_compiler_threads != 0U) return opts.grammar_compiler_threads;
+    return std::clamp(std::thread::hardware_concurrency() / 2U, 2U, 8U);
+}
 
 DType parse_linear_state_dtype(std::string_view value) {
     if (value == "bf16" || value == "BF16") return DType::BF16;
@@ -66,6 +106,15 @@ std::vector<model::StageLayerRange> parse_stage_layers(std::string_view s) {
 }
 
 } // namespace
+
+engine::BudgetPolicy parse_budget_policy(std::string_view value) {
+    for (const auto& [name, kind] : kBudgetPolicies) {
+        if (name == value) return kind;
+    }
+    throw ConfigError("invalid budget_policy '" + std::string(value) +
+                          "' (expected fixed, wave-adaptive or itl-slo)",
+                      "engine.budget_policy");
+}
 
 void register_builtin_models() {
     static std::once_flag once;
@@ -182,19 +231,11 @@ engine::EngineConfig build_engine_config(model::ModelInstance& instance,
     eng.context_config.cp_rank                = rid.kv_cp.rank;
     eng.context_config.cp_size                = rid.kv_cp.size;
 
-    eng.scheduler.batch_shape                      = overrides.batch_shape;
     eng.scheduler.max_prefill_tokens_per_step      = desc.max_prefill_tokens;
-    eng.scheduler.min_pp_chunk_tokens              = overrides.min_pp_chunk_tokens;
     eng.scheduler.max_batch_size                   = desc.model_spec.max_batch_size;
     eng.scheduler.speculative.enabled              = desc.speculative_enabled;
     eng.scheduler.speculative.max_draft_tokens     = desc.draft_tokens;
-    if (overrides.spec_adaptive) {
-        eng.scheduler.speculative.min_accept_to_expand = overrides.spec_min_accept_to_expand;
-        eng.scheduler.speculative.max_accept_to_shrink = overrides.spec_max_accept_to_shrink;
-    } else {
-        eng.scheduler.speculative.min_accept_to_expand = 0.0;
-        eng.scheduler.speculative.max_accept_to_shrink = -1.0;
-    }
+    apply_engine_overrides(eng.scheduler, overrides);
     return eng;
 }
 
@@ -222,7 +263,8 @@ build_frontend_config(const model::ModelRuntimeDescriptor& desc, const frontend:
 }
 
 std::unique_ptr<text::GrammarCompiler>
-build_grammar_compiler(const frontend::TextFrontendConfig& cfg) {
+build_grammar_compiler(const frontend::TextFrontendConfig& cfg,
+                       const FrontendRuntimeOptions& opts) {
     const auto& tok = *cfg.tokenizer;
     const std::size_t V = tok.vocab_size();
     std::vector<std::string> vocab;
@@ -235,9 +277,8 @@ build_grammar_compiler(const frontend::TextFrontendConfig& cfg) {
             vocab.emplace_back(tv.bytes);
         }
     }
-    return std::make_unique<text::GrammarCompiler>(std::move(vocab),
-                                                   cfg.eos_token_ids,
-                                                   std::size_t{64} << 20, 2U);
+    return std::make_unique<text::GrammarCompiler>(
+        std::move(vocab), cfg.eos_token_ids, opts.grammar_cache_bytes, resolve_grammar_threads(opts));
 }
 
 void populate_serving_frontend_bootstrap(const model::ModelRuntimeDescriptor& desc,
@@ -876,11 +917,15 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
 
     // [engine]
     if (const auto et = root.table("engine"); et.valid()) {
-        constexpr std::array<std::string_view, 14> kAllowedEngine = {
+        constexpr std::array<std::string_view, 18> kAllowedEngine = {
             "max_batch",
             "max_context",
             "prefill_chunk",
             "min_pp_chunk",
+            "budget_policy",
+            "itl_prefill_chunk_cap",
+            "prefill_decode_credit_tokens",
+            "max_prefill_decode_credit_steps",
             "max_prefill_wait_steps",
             "max_consecutive_prefill_steps",
             "graph",
@@ -906,23 +951,33 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
             out.engine_overrides.min_pp_chunk_tokens =
                 et.u32_or("min_pp_chunk", out.engine_overrides.min_pp_chunk_tokens);
         }
-        if (et.contains("max_prefill_wait_steps")) {
-            const auto v = et.u32_or("max_prefill_wait_steps",
-                                     out.serving.engine.scheduler.max_prefill_wait_steps);
-            if (v == 0U) {
-                throw ConfigError("max_prefill_wait_steps must be >= 1",
-                                  "engine.max_prefill_wait_steps");
+        const auto positive = [&](std::string_view key) {
+            const auto value = et.u32_or(key, 0U);
+            if (value == 0U) {
+                throw ConfigError(std::string(key) + " must be >= 1", "engine." + std::string(key));
             }
-            out.serving.engine.scheduler.max_prefill_wait_steps = v;
+            return value;
+        };
+        if (et.contains("budget_policy")) {
+            out.engine_overrides.budget_policy = parse_budget_policy(et.string_or("budget_policy", ""));
+        }
+        if (et.contains("itl_prefill_chunk_cap")) {
+            out.engine_overrides.itl_prefill_chunk_cap = positive("itl_prefill_chunk_cap");
+        }
+        if (et.contains("prefill_decode_credit_tokens")) {
+            out.engine_overrides.prefill_decode_credit_tokens =
+                et.u32_or("prefill_decode_credit_tokens", 0U);
+        }
+        if (et.contains("max_prefill_decode_credit_steps")) {
+            out.engine_overrides.max_prefill_decode_credit_steps =
+                positive("max_prefill_decode_credit_steps");
+        }
+        if (et.contains("max_prefill_wait_steps")) {
+            out.serving.engine.scheduler.max_prefill_wait_steps = positive("max_prefill_wait_steps");
         }
         if (et.contains("max_consecutive_prefill_steps")) {
-            const auto v = et.u32_or("max_consecutive_prefill_steps",
-                                     out.serving.engine.scheduler.max_consecutive_prefill_steps);
-            if (v == 0U) {
-                throw ConfigError("max_consecutive_prefill_steps must be >= 1",
-                                  "engine.max_consecutive_prefill_steps");
-            }
-            out.serving.engine.scheduler.max_consecutive_prefill_steps = v;
+            out.serving.engine.scheduler.max_consecutive_prefill_steps =
+                positive("max_consecutive_prefill_steps");
         }
         if (et.contains("graph")) { o.enable_graph = et.bool_or("graph", o.enable_graph); }
         if (et.contains("warmup")) { o.enable_warmup = et.bool_or("warmup", o.enable_warmup); }
@@ -978,8 +1033,9 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
 
     // [frontend]
     if (const auto ft = root.table("frontend"); ft.valid()) {
-        constexpr std::array<std::string_view, 3> kAllowedFrontend = {
+        constexpr std::array<std::string_view, 5> kAllowedFrontend = {
             "family", "default_chat_template_kwargs", "tool_strict_level",
+            "grammar_cache_size", "grammar_compiler_threads",
         };
         ft.reject_unknown_keys(kAllowedFrontend);
         if (ft.contains("family")) {
@@ -990,6 +1046,10 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
                 "default_chat_template_kwargs",
                 out.frontend_options.default_chat_template_kwargs_json);
         }
+        auto& opts = out.frontend_options;
+        opts.grammar_cache_bytes = ft.bytes_or("grammar_cache_size", opts.grammar_cache_bytes);
+        opts.grammar_compiler_threads =
+            ft.u32_or("grammar_compiler_threads", opts.grammar_compiler_threads);
         if (ft.contains("tool_strict_level")) {
             out.frontend_options.tool_strict_level =
                 parse_tool_strict_str(ft.string_or("tool_strict_level", "auto"));
@@ -1127,13 +1187,19 @@ std::string format_effective_config_summary(const ServeLaunchConfig& cfg,
         << "  speculative=" << model::speculative_kind_name(o.speculative) << "(K=" << o.draft_tokens
         << ")"
         << "  vision=" << (o.enable_vision ? "on" : "off") << "\n";
+    auto scheduler = cfg.serving.engine.scheduler;
+    apply_engine_overrides(scheduler, cfg.engine_overrides);
     oss << "  engine:   max_batch=" << o.max_batch_size
         << "  max_context="
         << (o.max_context_tokens == 0U ? std::string("auto") : std::to_string(o.max_context_tokens))
         << "  prefill_chunk=" << o.max_prefill_tokens
-        << "  min_pp_chunk=" << cfg.engine_overrides.min_pp_chunk_tokens
-        << "  max_prefill_wait=" << cfg.serving.engine.scheduler.max_prefill_wait_steps
-        << "  max_consec_prefill=" << cfg.serving.engine.scheduler.max_consecutive_prefill_steps
+        << "  min_pp_chunk=" << scheduler.min_pp_chunk_tokens
+        << "  budget_policy=" << budget_policy_name(scheduler.budget)
+        << "  itl_prefill_chunk_cap=" << scheduler.itl_prefill_chunk_cap
+        << "  prefill_decode_credit_tokens=" << scheduler.prefill_decode_credit_tokens
+        << "  max_prefill_decode_credit_steps=" << scheduler.max_prefill_decode_credit_steps
+        << "  max_prefill_wait=" << scheduler.max_prefill_wait_steps
+        << "  max_consec_prefill=" << scheduler.max_consecutive_prefill_steps
         << "  graph=" << (o.enable_graph ? "on" : "off")
         << "  warmup=" << (o.enable_warmup ? "on" : "off")
         << "  overlap=" << (o.enable_decode_overlap ? "on" : "off")
@@ -1144,6 +1210,8 @@ std::string format_effective_config_summary(const ServeLaunchConfig& cfg,
         if (*bytes % (1U << 20)) return std::to_string(*bytes) + "B";
         return std::to_string(*bytes >> 20) + "MiB";
     };
+    oss << "  frontend: grammar_cache_size=" << format_optional(cfg.frontend_options.grammar_cache_bytes)
+        << "  grammar_compiler_threads=" << resolve_grammar_threads(cfg.frontend_options) << "\n";
     oss << "  memory:   device_headroom=" << format_optional(m.device_headroom)
         << "  host_headroom=" << format_optional(m.host_headroom)
         << "  device_memory_budget="

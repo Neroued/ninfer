@@ -131,10 +131,15 @@ public:
 
     [[nodiscard]] std::uint32_t prefill_wait_steps() const noexcept { return prefill_wait_steps_; }
 
+    [[nodiscard]] std::uint32_t
+    effective_prefill_wait_steps(const SchedulerPolicy& policy) const noexcept;
+
 private:
     std::uint32_t consecutive_prefill_steps_ = 0;
     std::uint32_t prefill_wait_steps_        = 0;
+    std::uint32_t required_decode_steps_     = 0;
     std::vector<std::uint32_t> replica_prefill_wait_steps_{};
+    std::vector<std::uint32_t> replica_required_decode_steps_{};
 };
 
 } // namespace ninfer::engine

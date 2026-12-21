@@ -63,6 +63,10 @@ struct SchedulerPolicy {
     std::uint32_t max_consecutive_prefill_steps       = 4;
     std::uint32_t coupled_prefill_steps_when_decoding = 1;
     std::uint32_t max_prefill_wait_steps              = 1;
+    // One Decode step per Prefill quantum, bounded below by max_prefill_wait_steps.
+    // A zero quantum keeps the fixed step cadence.
+    std::uint32_t prefill_decode_credit_tokens        = 1024;
+    std::uint32_t max_prefill_decode_credit_steps     = 4;
     std::uint64_t srpt_aging_ns_per_token             = 500'000ULL;
     CoupledStepMode coupled_step_mode                 = CoupledStepMode::HomogeneousFirst;
 };

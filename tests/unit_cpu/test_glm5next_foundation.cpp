@@ -1432,9 +1432,9 @@ TEST_CASE("GLM5Next PP=2 byte-weighted stage balancing and draft/token_embedding
     CHECK(pc.stage_layers[0].begin == 0U);
     CHECK(pc.stage_layers[1].end == 4U);
     CHECK(pc.stage_layers[0].end == pc.stage_layers[1].begin);
-    // Dense layers 0..1 are much smaller than MoE layers 2..3 + Last-Stage MTP/DFlash2 overhead,
-    // so byte-weighted PP=2 must assign at least 3 layers [0, 3) to Stage 0 and [3, 4) to Stage 1!
-    CHECK(pc.stage_layers[0].end == 3U);
+    // Byte-weighted PP=2 (matching qwen3_5/qwen4: text/layers/* + 0.25x output_head, excluding
+    // optional vision/MTP/DFlash2) splits the 4-layer synthetic model evenly into [0, 2) and [2, 4).
+    CHECK(pc.stage_layers[0].end == 2U);
 
     artifact::Reader reader(art.entry);
     const auto cfg  = parse_config(reader);
@@ -1452,20 +1452,22 @@ TEST_CASE("GLM5Next PP=2 byte-weighted stage balancing and draft/token_embedding
         throw std::logic_error("missing param " + std::string(name));
     };
 
-    // Stage 0 owns text/token_embedding, vision, layers 0..2; omits draft/token_embedding, head, layer 3, MTP, DFlash2
+    // Stage 0 owns text/token_embedding, vision, layers 0..1; omits draft/token_embedding, head, layers 2..3, MTP, DFlash2
     CHECK(own_of(rp0, "text/token_embedding") == model::WeightOwnership::Whole);
     CHECK(own_of(rp0, "vision/patch_embedding") == model::WeightOwnership::Whole);
-    CHECK(own_of(rp0, "text/layers/2/input_norm") == model::WeightOwnership::Whole);
+    CHECK(own_of(rp0, "text/layers/1/input_norm") == model::WeightOwnership::Whole);
+    CHECK(own_of(rp0, "text/layers/2/input_norm") == model::WeightOwnership::Omitted);
     CHECK(own_of(rp0, "draft/token_embedding") == model::WeightOwnership::Omitted);
     CHECK(own_of(rp0, "text/output_head") == model::WeightOwnership::Omitted);
     CHECK(own_of(rp0, "text/layers/3/input_norm") == model::WeightOwnership::Omitted);
     CHECK(own_of(rp0, "mtp/fc") == model::WeightOwnership::Omitted);
     CHECK(own_of(rp0, "dflash2/feature_projection") == model::WeightOwnership::Omitted);
 
-    // Stage 1 owns draft/token_embedding, head, proposal, layer 3, MTP, DFlash2; omits text/token_embedding, vision, layers 0..2
+    // Stage 1 owns draft/token_embedding, head, proposal, layers 2..3, MTP, DFlash2; omits text/token_embedding, vision, layers 0..1
     CHECK(own_of(rp1, "text/token_embedding") == model::WeightOwnership::Omitted);
     CHECK(own_of(rp1, "vision/patch_embedding") == model::WeightOwnership::Omitted);
-    CHECK(own_of(rp1, "text/layers/2/input_norm") == model::WeightOwnership::Omitted);
+    CHECK(own_of(rp1, "text/layers/1/input_norm") == model::WeightOwnership::Omitted);
+    CHECK(own_of(rp1, "text/layers/2/input_norm") == model::WeightOwnership::Whole);
     CHECK(own_of(rp1, "draft/token_embedding") == model::WeightOwnership::Whole);
     CHECK(own_of(rp1, "text/output_head") == model::WeightOwnership::Whole);
     CHECK(own_of(rp1, "proposal/head") == model::WeightOwnership::Whole);
@@ -1723,4 +1725,45 @@ TEST_CASE("GLM5Next DeviceProperties graph budget planner: Spark unbounded vs si
         CHECK(total_planned_graphs(plan.memory) <= ivcore30.max_graph_executables);
         CHECK_FALSE(plan.warmup_extra_heads);
     }
+}
+
+TEST_CASE("plan_glm5next_stage_layers ignores optional speculative/vision bytes and balances MoE layers") {
+    SyntheticGlm5NextArtifact art_full(ArtifactOptions{});
+    ArtifactOptions opt_plain{};
+    opt_plain.include_mtp      = false;
+    opt_plain.include_dflash2  = false;
+    opt_plain.include_vision   = false;
+    opt_plain.include_proposal = false;
+    SyntheticGlm5NextArtifact art_plain(opt_plain);
+
+    artifact::Reader r_full(art_full.entry);
+    artifact::Reader r_plain(art_plain.entry);
+    const auto cfg_full  = parse_config(r_full);
+    const auto cfg_plain = parse_config(r_plain);
+
+    const auto full_pp2  = plan_glm5next_stage_layers(r_full, cfg_full, 2U);
+    const auto plain_pp2 = plan_glm5next_stage_layers(r_plain, cfg_plain, 2U);
+    REQUIRE(full_pp2.size() == 2U);
+    CHECK(full_pp2[0].begin == plain_pp2[0].begin);
+    CHECK(full_pp2[0].end == plain_pp2[0].end);
+    CHECK(full_pp2[1].begin == plain_pp2[1].begin);
+    CHECK(full_pp2[1].end == plain_pp2[1].end);
+
+    // Full GLM-5.3-Flash byte profile: 3 Dense (0.303 GB) + 42 MoE (4.045 GB) + 0.25 * 0.654 GB head.
+    // Must split into exact 21 vs 21 MoE layers: [0, 24) and [24, 45) for PP=2.
+    std::vector<double> costs(45, 4.045e9);
+    costs[0] = costs[1] = costs[2] = 0.303e9;
+    const auto pp2 = model::plan_balanced_stage_layers(costs, 0.0, 0.654e9 * 0.25, 2U);
+    REQUIRE(pp2.size() == 2U);
+    CHECK(pp2[0].begin == 0U);
+    CHECK(pp2[0].end == 24U);
+    CHECK(pp2[1].begin == 24U);
+    CHECK(pp2[1].end == 45U);
+
+    const auto pp4 = model::plan_balanced_stage_layers(costs, 0.0, 0.654e9 * 0.25, 4U);
+    REQUIRE(pp4.size() == 4U);
+    CHECK(pp4[0].end == 13U); // 3 Dense + 10 MoE
+    CHECK(pp4[1].end == 24U); // 11 MoE
+    CHECK(pp4[2].end == 35U); // 11 MoE
+    CHECK(pp4[3].end == 45U); // 10 MoE + head
 }

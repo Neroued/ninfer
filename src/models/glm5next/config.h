@@ -162,8 +162,8 @@ struct Glm5NextConfig {
 [[nodiscard]] bool is_glm5next_artifact(const artifact::Reader& reader) noexcept;
 [[nodiscard]] Glm5NextConfig parse_config(const artifact::Reader& reader);
 
-// Byte-weighted PP stage partitioner accounting for Dense vs MoE layer footprints
-// plus Stage-0 embedding/vision and Last-Stage head/MTP/DFlash2 memory overhead.
+// Byte-weighted PP stage partitioner over text/layers/* plus a light output_head tie-breaker
+// (matching qwen3_5/qwen4; excludes optional vision/MTP/DFlash2 weights so PP stays balanced).
 [[nodiscard]] std::vector<model::StageLayerRange>
 plan_glm5next_stage_layers(const artifact::Reader& reader, const Glm5NextConfig& cfg,
                            std::uint32_t pp_size);

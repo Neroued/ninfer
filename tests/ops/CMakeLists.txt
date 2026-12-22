@@ -44,6 +44,8 @@ if(TARGET ninfer_ops_attention)
     LIBS ninfer_ops_attention)
   ninfer_add_ops_test(test_ops_attention_qsa attention/test_qsa.cu
     LIBS ninfer_ops_attention)
+  ninfer_add_ops_test(test_ops_attention_csa2_attn attention/test_csa2_attention.cu
+    LIBS ninfer_ops_attention)
 endif()
 
 if(TARGET ninfer_ops_attention AND TARGET ninfer_ops_base)

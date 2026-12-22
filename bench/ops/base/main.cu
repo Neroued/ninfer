@@ -140,6 +140,9 @@ void bench_selector(const DeviceContext& dev, bool dense, const MeasureConfig& c
 } // namespace
 
 int main(int argc, char** argv) {
+    bool dsv41_rope = false;
+    std::string rope_case;
+    int rope_tokens = 0;
     bool cold_cache       = true;
     bool body_timing      = false;
     bool residual_inplace = false;
@@ -154,6 +157,9 @@ int main(int argc, char** argv) {
         if (a == "--selector") selector = true;
         else if (a == "--selector-grid") selector = dense = true;
         else if (a == "--glm5next") glm5next = true;
+        else if (a == "--dsv41-rope") dsv41_rope = body_timing = true;
+        else if (a == "--rope-case" && i + 1 < argc) rope_case = argv[++i];
+        else if (a == "--rope-tokens" && i + 1 < argc) rope_tokens = std::stoi(argv[++i]);
         else if (a == "--dgc") dgc = true;
         else if (a == "--graph-batch" && i + 1 < argc) graph_batch = std::stoi(argv[++i]);
         else if (a == "--flush-mib" && i + 1 < argc) flush_mib = std::stoull(argv[++i]);
@@ -227,6 +233,86 @@ int main(int argc, char** argv) {
                                        cudaMemcpyDeviceToDevice, stream));
         };
     };
+
+    if (dsv41_rope) {
+        const auto stream = cuda_stream_of(exec);
+        std::printf("case,T,activation_B,median_us,min_us,p95_us,activation_GBs,read_B,write_B,"
+                    "mandatory_GBs\n");
+        auto measure = [&](const char* name, int d, int h, int k, int r, int off, bool norm,
+                           int axes = 1, bool inverse = false) {
+            if (!rope_case.empty() && rope_case != name) return;
+            const bool vision = axes == 2 && d == 72;
+            const std::vector<int> tokens =
+                vision ? std::vector<int>{576, 2304, 9216}
+                       : std::vector<int>{1, 6, 8, 48, 64, 256, 1024, 2048, 4096};
+            for (int t : tokens) {
+                if (rope_tokens && t != rope_tokens) continue;
+                auto make = [&](int n, int seed) {
+                    DeviceBuffer buf(dev0, n * 2);
+                    fill_bf16_uniform_kernel<<<1024, 256, 0, stream>>>(
+                        reinterpret_cast<__nv_bfloat16*>(buf.data()), n, seed, -1.0F, 1.0F);
+                    return buf;
+                };
+                auto x = make(d * (h + k) * t, 41), w = make(d * 2, 42);
+                std::vector<int> pos(t * axes);
+                for (int i = 0; i < t * axes; ++i)
+                    pos[i] = axes == 1 ? 131072 + i : (i < t ? i / 48 : (i - t) % 48);
+                DeviceBuffer dp(dev0, pos.size() * 4);
+                CUDA_CHECK(cudaMemcpyAsync(dp.data(), pos.data(), dp.size(), cudaMemcpyHostToDevice,
+                                           stream));
+                Tensor tp(dp.span(), DType::I32, {t, axes}), q(x.span(), DType::BF16, {d, h, t});
+                Tensor qw(w.span(), DType::BF16, {d}),
+                    kw(w.span().subspan(d * 2, d * 2), DType::BF16, {d});
+                Tensor key;
+                if (k)
+                    key = Tensor(x.span().subspan(d * h * t * 2, d * k * t * 2), DType::BF16,
+                                 {d, k, t});
+                RopeSpec spec{.layout = axes == 1 ? RopeLayout::Interleaved : RopeLayout::SplitHalf,
+                              .rotary_dim    = r,
+                              .theta         = axes == 1 ? 160000.F : 10000.F,
+                              .rotary_offset = off,
+                              .inverse       = inverse};
+                const auto st = measure_op(
+                    dev, mcfg, flush,
+                    [&] {
+                        if (!norm)
+                            rope(tp, spec, q, exec);
+                        else if (k)
+                            rmsnorm_rope(tp, qw, kw, 1e-6F, spec, q, key, exec);
+                        else
+                            rmsnorm_rope(tp, qw, 1e-6F, spec, q, exec);
+                    },
+                    snapshot(x));
+                // Count read + write of the active BF16 features only, even on sparse tails.
+                const auto bytes   = 4ULL * t * (h + k) * (norm ? d : r);
+                const double write = bytes / 2;
+                const double read  = write + dp.size() + (norm ? 2 * d * (k ? 2 : 1) : 0);
+                const WorkloadModel work{.read_bytes = read, .write_bytes = write};
+                audit.record(evaluate_roofline_check(rf, st, work, mcfg.cache));
+                const double mandatory = read + std::max(0., write - rf.l2_bytes);
+                std::printf("%s,%d,%llu,%.3f,%.3f,%.3f,%.3f,%.0f,%.0f,%.3f\n", name, t, bytes,
+                            st.median_us, st.min_us, st.p95_us, bytes / (1000.0 * st.median_us),
+                            read, write, mandatory / (1000.0 * st.median_us));
+            }
+        };
+        if (rope_case == "controls") {
+            rope_case.clear();
+            measure("pure64", 64, 32, 0, 64, 0, false);
+            measure("norm256", 256, 32, 8, 256, 0, true);
+            measure("mrope", 128, 32, 0, 128, 0, false, 3);
+            measure("axial64", 64, 16, 16, 64, 0, true, 2);
+        } else {
+            measure("inverse", 512, 32, 0, 64, 448, false, 1, true);
+            measure("qk", 512, 32, 1, 64, 448, true);
+            measure("q", 512, 64, 0, 64, 448, true);
+            measure("index-tail", 128, 32, 1, 64, 64, true);
+        }
+        measure("index", 128, 32, 1, 64, 0, true);
+        measure("vision", 72, 16, 0, 72, 0, false, 2);
+        if (!audit.points) throw std::invalid_argument("no matching RoPE benchmark shape");
+        print_audit_footer(flush, mcfg, rf, audit);
+        return 0;
+    }
 
     if (glm5next) {
         constexpr int d = 4096, max_t = 4096;

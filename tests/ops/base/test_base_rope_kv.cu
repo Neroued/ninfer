@@ -28,10 +28,9 @@ namespace {
 
 // Exact FP64 reference RoPE (supports 1D/2D/3D, SplitHalf/Interleaved, partial rotary_dim,
 // custom inv_freq, attention_scale, mrope_sections, vision_2d_swap_axes)
-void reference_rope_f64(const std::vector<std::uint16_t>& in_bf16,
-                        const std::vector<std::int32_t>& positions, int pos_dims, int head_dim,
-                        int heads, int tokens, const RopeSpec& spec,
-                        const std::vector<float>* inv_freq_host, std::vector<double>& out) {
+void rotate_f64(std::vector<double>& out, const std::vector<std::int32_t>& positions, int pos_dims,
+                int head_dim, int heads, int tokens, const RopeSpec& spec,
+                const std::vector<float>* inv_freq_host) {
     const int rotary_dim = spec.rotary_dim == 0 ? head_dim : spec.rotary_dim;
     const int half_r     = rotary_dim / 2;
     const double log_th  = std::log(static_cast<double>(spec.theta));
@@ -39,13 +38,10 @@ void reference_rope_f64(const std::vector<std::uint16_t>& in_bf16,
     const bool sectioned = sec_sum != 0;
     const bool inter     = spec.layout == RopeLayout::Interleaved;
 
-    out.resize(in_bf16.size());
-    for (std::size_t i = 0; i < in_bf16.size(); ++i) {
-        out[i] = static_cast<double>(bf16_bits_to_float(in_bf16[i]));
-    }
     for (int t = 0; t < tokens; ++t) {
         for (int h = 0; h < heads; ++h) {
-            const std::size_t base = (static_cast<std::size_t>(t) * heads + h) * head_dim;
+            const std::size_t base =
+                (static_cast<std::size_t>(t) * heads + h) * head_dim + spec.rotary_offset;
             for (int pair = 0; pair < half_r; ++pair) {
                 double freq = 0.0;
                 int pos     = 0;
@@ -60,22 +56,24 @@ void reference_rope_f64(const std::vector<std::uint16_t>& in_bf16,
                     const int axis  = spec.vision_2d_swap_axes ? (sec2 ? 0 : 1) : (sec2 ? 1 : 0);
                     const int lp    = sec2 ? (pair - hp) : pair;
                     pos             = positions[static_cast<std::size_t>(axis) * tokens + t];
-                    freq            = inv_freq_host
-                                          ? static_cast<double>((*inv_freq_host)[pair])
-                                          : std::exp(-log_th * (static_cast<double>(lp) / hp));
+                    freq            = inv_freq_host ? static_cast<double>((*inv_freq_host)[pair])
+                                                    : std::exp(-log_th * (static_cast<double>(lp) / hp));
                 } else {
                     int axis = pair % 3;
                     if (sectioned) {
-                        if (pair < spec.mrope_sections[0]) axis = 0;
-                        else if (pair < spec.mrope_sections[0] + spec.mrope_sections[1]) axis = 1;
-                        else axis = 2;
+                        if (pair < spec.mrope_sections[0])
+                            axis = 0;
+                        else if (pair < spec.mrope_sections[0] + spec.mrope_sections[1])
+                            axis = 1;
+                        else
+                            axis = 2;
                     }
                     pos  = positions[static_cast<std::size_t>(axis) * tokens + t];
                     freq = inv_freq_host
                                ? static_cast<double>((*inv_freq_host)[pair])
                                : std::exp(-log_th * (2.0 * pair / static_cast<double>(rotary_dim)));
                 }
-                const double angle = static_cast<double>(pos) * freq;
+                const double angle = (spec.inverse ? -1. : 1.) * pos * freq;
                 const double cs    = std::cos(angle) * static_cast<double>(spec.attention_scale);
                 const double sn    = std::sin(angle) * static_cast<double>(spec.attention_scale);
                 const int i0       = inter ? (2 * pair) : pair;
@@ -89,13 +87,24 @@ void reference_rope_f64(const std::vector<std::uint16_t>& in_bf16,
     }
 }
 
+void reference_rope_f64(const std::vector<std::uint16_t>& in_bf16,
+                        const std::vector<std::int32_t>& positions, int pos_dims, int head_dim,
+                        int heads, int tokens, const RopeSpec& spec,
+                        const std::vector<float>* inv_freq_host, std::vector<double>& out) {
+    out.resize(in_bf16.size());
+    for (std::size_t i = 0; i < in_bf16.size(); ++i) {
+        out[i] = static_cast<double>(bf16_bits_to_float(in_bf16[i]));
+    }
+    rotate_f64(out, positions, pos_dims, head_dim, heads, tokens, spec, inv_freq_host);
+}
+
 void reference_rmsnorm_rope_f64(const std::vector<std::uint16_t>& in_bf16,
                                 const std::vector<double>& w_f64, bool unit_offset, double eps,
                                 const std::vector<std::int32_t>& positions, int pos_dims,
                                 int head_dim, int heads, int tokens, const RopeSpec& spec,
                                 const std::vector<float>* inv_freq_host, std::vector<double>& out) {
     // Apply per-head RMSNorm in FP64, then RoPE in FP64 (matching fused FP32 kernel)
-    std::vector<double> normed(in_bf16.size());
+    out.resize(in_bf16.size());
     for (int t = 0; t < tokens; ++t) {
         for (int h = 0; h < heads; ++h) {
             const std::size_t base = (static_cast<std::size_t>(t) * heads + h) * head_dim;
@@ -106,64 +115,13 @@ void reference_rmsnorm_rope_f64(const std::vector<std::uint16_t>& in_bf16,
             }
             const double inv = 1.0 / std::sqrt(sum_sq / head_dim + eps);
             for (int d = 0; d < head_dim; ++d) {
-                const double x      = static_cast<double>(bf16_bits_to_float(in_bf16[base + d]));
-                const double wt     = unit_offset ? (1.0 + w_f64[d]) : w_f64[d];
-                normed[base + d]    = x * inv * wt;
+                const double x  = static_cast<double>(bf16_bits_to_float(in_bf16[base + d]));
+                const double wt = unit_offset ? (1.0 + w_f64[d]) : w_f64[d];
+                out[base + d]   = x * inv * wt;
             }
         }
     }
-    const int rotary_dim = spec.rotary_dim == 0 ? head_dim : spec.rotary_dim;
-    const int half_r     = rotary_dim / 2;
-    const double log_th  = std::log(static_cast<double>(spec.theta));
-    const int sec_sum    = spec.mrope_sections[0] + spec.mrope_sections[1] + spec.mrope_sections[2];
-    const bool sectioned = sec_sum != 0;
-    const bool inter     = spec.layout == RopeLayout::Interleaved;
-
-    out = normed;
-    for (int t = 0; t < tokens; ++t) {
-        for (int h = 0; h < heads; ++h) {
-            const std::size_t base = (static_cast<std::size_t>(t) * heads + h) * head_dim;
-            for (int pair = 0; pair < half_r; ++pair) {
-                double freq = 0.0;
-                int pos     = 0;
-                if (pos_dims == 1) {
-                    pos  = positions[t];
-                    freq = inv_freq_host
-                               ? static_cast<double>((*inv_freq_host)[pair])
-                               : std::exp(-log_th * (2.0 * pair / static_cast<double>(rotary_dim)));
-                } else if (pos_dims == 2) {
-                    const int hp    = half_r / 2;
-                    const bool sec2 = pair >= hp;
-                    const int axis  = spec.vision_2d_swap_axes ? (sec2 ? 0 : 1) : (sec2 ? 1 : 0);
-                    const int lp    = sec2 ? (pair - hp) : pair;
-                    pos             = positions[static_cast<std::size_t>(axis) * tokens + t];
-                    freq            = inv_freq_host
-                                          ? static_cast<double>((*inv_freq_host)[pair])
-                                          : std::exp(-log_th * (static_cast<double>(lp) / hp));
-                } else {
-                    int axis = pair % 3;
-                    if (sectioned) {
-                        if (pair < spec.mrope_sections[0]) axis = 0;
-                        else if (pair < spec.mrope_sections[0] + spec.mrope_sections[1]) axis = 1;
-                        else axis = 2;
-                    }
-                    pos  = positions[static_cast<std::size_t>(axis) * tokens + t];
-                    freq = inv_freq_host
-                               ? static_cast<double>((*inv_freq_host)[pair])
-                               : std::exp(-log_th * (2.0 * pair / static_cast<double>(rotary_dim)));
-                }
-                const double angle = static_cast<double>(pos) * freq;
-                const double cs    = std::cos(angle) * static_cast<double>(spec.attention_scale);
-                const double sn    = std::sin(angle) * static_cast<double>(spec.attention_scale);
-                const int i0       = inter ? (2 * pair) : pair;
-                const int i1       = inter ? (2 * pair + 1) : (pair + half_r);
-                const double x0    = out[base + i0];
-                const double x1    = out[base + i1];
-                out[base + i0]     = x0 * cs - x1 * sn;
-                out[base + i1]     = x1 * cs + x0 * sn;
-            }
-        }
-    }
+    rotate_f64(out, positions, pos_dims, head_dim, heads, tokens, spec, inv_freq_host);
 }
 
 // Exact normalized Sylvester D256 Hadamard in FP64 (self-inverse: H^T = H, H*H = I)
@@ -391,13 +349,13 @@ TEST_CASE("rope: 1D (SplitHalf/Interleaved/partial/inv_freq/YaRN), 2D Vision, 3D
     }
 
     // 2. 2D Vision RoPE (SplitHalf & Interleaved, vision_2d_swap_axes = false/true)
-    {
-        const int d = 64, h = 6, t = 16;
+    for (int side : {4, 24, 48}) {
+        const int d = side == 4 ? 64 : 72, h = side == 4 ? 6 : 16, t = side * side;
         auto h_x = make_host_bf16(static_cast<std::size_t>(d) * h * t, 2001ULL, 1.0F);
         std::vector<std::int32_t> h_pos(static_cast<std::size_t>(t) * 2);
         for (int ti = 0; ti < t; ++ti) {
-            h_pos[ti]     = ti / 4; // row
-            h_pos[t + ti] = ti % 4; // col
+            h_pos[ti]     = ti / side; // row
+            h_pos[t + ti] = ti % side; // col
         }
         CanaryDeviceBuffer d_x(dev0, h_x.size() * 2);
         DeviceBuffer d_pos(dev0, h_pos.size() * 4);
@@ -485,7 +443,7 @@ TEST_CASE("rope: 1D (SplitHalf/Interleaved/partial/inv_freq/YaRN), 2D Vision, 3D
         }
     }
 
-    // 4. Fused rmsnorm_rope: warp path (D=64, 128, 256) & generic CTA path (D=320),
+    // 4. Fused rmsnorm_rope: warp path (D=64, 128, 256, 320),
     //    BF16 & FP32 norm weights, unit_offset=false/true, Q+K and single-tensor
     for (int d : {64, 128, 256, 320}) {
         const int hq = 6, hk = 2, t = 9;
@@ -610,6 +568,173 @@ TEST_CASE("rope: 1D (SplitHalf/Interleaved/partial/inv_freq/YaRN), 2D Vision, 3D
         spec.theta = 0.0F;
         Tensor good(d_bad.span().subspan(0, 128), DType::BF16, {64, 1, 1});
         CHECK_THROWS_AS(rope(pos, spec, good, exec), std::invalid_argument);
+        Tensor separate_pos(d_bad.span().subspan(128, 4), DType::I32, {1});
+        for (int off : {-1, 33})
+            CHECK_THROWS_AS(
+                rope(separate_pos, RopeSpec{.rotary_dim = 32, .rotary_offset = off}, good, exec),
+                std::invalid_argument);
+    }
+}
+
+TEST_CASE("rope: rotary windows, inverse, fused single rounding and graph replay") {
+    DeviceContext dev(0);
+    const auto exec   = dev.compute_view();
+    const auto stream = cuda_stream_of(exec);
+    const int id      = dev.device_id();
+    constexpr int t   = 5;
+
+    struct Shape {
+        int d, r, off, hq, hk, pad, axes;
+        bool custom;
+    };
+
+    for (auto [d, r, off, hq, hk, pad, axes, custom] :
+         std::array{Shape{512, 64, 448, 32, 1, 8, 1, false}, Shape{512, 64, 448, 64, 0, 0, 1, true},
+                    Shape{512, 64, 448, 1, 0, 3, 1, true}, Shape{512, 64, 447, 3, 1, 0, 1, false},
+                    Shape{512, 512, 0, 3, 1, 0, 1, false}, Shape{384, 128, 58, 4, 0, 2, 3, true},
+                    Shape{256, 256, 0, 8, 1, 0, 1, false}, Shape{128, 64, 64, 32, 1, 0, 1, false},
+                    Shape{128, 64, 0, 32, 1, 4, 1, true}, Shape{128, 64, 30, 7, 2, 2, 2, true},
+                    Shape{128, 62, 3, 1, 0, 0, 1, true}, Shape{640, 320, 13, 5, 2, 1, 1, false}}) {
+        INFO("D=", d, " R=", r, " offset=", off, " H=", hq, "+", hk, " pad=", pad, " axes=", axes);
+        const auto freq = make_host_f32(r / 2, 717, 0.9F);
+        DeviceBuffer dp(id, t * axes * 4), df(id, r * 2), dwq(id, d * 4), dwk(id, d * 4);
+        h2d_sync(df.data(), freq.data(), df.size());
+        Tensor tp(dp.span(), DType::I32, {t, axes}), tf(df.span(), DType::FP32, {r / 2});
+        CanaryDeviceBuffer dq(id, (d * hq + pad) * t * 2), dk(id, (d * hk + pad + 8) * t * 2);
+        Tensor q(dq.span(), DType::BF16, {d, hq, t}), k;
+        q.nb[2] += pad * 2;
+        q.nb[3] = t * q.nb[2];
+        if (hk) {
+            k = Tensor(dk.span(), DType::BF16, {d, hk, t});
+            k.nb[2] += (pad + 8) * 2;
+            k.nb[3] = t * k.nb[2];
+        }
+        for (auto layout : {RopeLayout::SplitHalf, RopeLayout::Interleaved}) {
+            for (bool inverse : {false, true}) {
+                RopeSpec spec{.layout          = layout,
+                              .rotary_dim      = r,
+                              .theta           = 160000.F,
+                              .attention_scale = custom ? 1.17F : 1.F,
+                              .inv_freq        = custom ? &tf : nullptr,
+                              .rotary_offset   = off,
+                              .inverse         = inverse};
+                for (int mode : {0, 1, 2}) {
+                    INFO("layout=", int(layout), " inverse=", inverse, " mode=", mode);
+                    const bool fused = mode != 0, unit = mode == 1;
+                    const float eps  = unit ? 1e-20F : 1e-6F;
+                    const DType type = mode == 2 ? DType::FP32 : DType::BF16;
+                    auto weights     = [&](DeviceBuffer& buf, int seed) {
+                        std::vector<double> w(d);
+                        if (type == DType::FP32) {
+                            const auto v = make_host_f32(d, seed, 0.8F);
+                            h2d_sync(buf.data(), v.data(), d * 4);
+                            std::copy(v.begin(), v.end(), w.begin());
+                        } else {
+                            const auto v = make_host_bf16(d, seed, 0.8F);
+                            h2d_sync(buf.data(), v.data(), d * 2);
+                            for (int i = 0; i < d; ++i) w[i] = bf16_bits_to_float(v[i]);
+                        }
+                        return w;
+                    };
+                    const auto wq = weights(dwq, 718), wk = weights(dwk, 719);
+                    Tensor qw(dwq.span(), type, {d}), kw(dwk.span(), type, {d});
+                    auto input = [&](Tensor& x, int seed) {
+                        const int stride = x.nb[2] / 2;
+                        auto v           = make_host_bf16(stride * t, seed, 1.F);
+                        for (int i = 0; i < stride * t; ++i) {
+                            const int j = i % stride, col = j % d;
+                            if (j >= d * x.ne[1] || (!fused && (col < off || col >= off + r)))
+                                v[i] = static_cast<std::uint16_t>(0x7f81 + i % 127);
+                            else if (fused && i < d)
+                                v[i] = float_to_bf16_bits_rn(bf16_bits_to_float(v[i]) * 1e-10F);
+                        }
+                        return v;
+                    };
+                    const auto iq          = input(q, 720),
+                               ik          = hk ? input(k, 721) : std::vector<std::uint16_t>{};
+                    cudaGraph_t graph      = nullptr;
+                    cudaGraphExec_t replay = nullptr;
+                    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+                    if (fused) {
+                        if (hk)
+                            rmsnorm_rope(tp, qw, kw, eps, spec, q, k, exec, unit);
+                        else
+                            rmsnorm_rope(tp, qw, eps, spec, q, exec, unit);
+                    } else {
+                        if (hk)
+                            rope(tp, spec, q, k, exec);
+                        else
+                            rope(tp, spec, q, exec);
+                    }
+                    CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+                    CUDA_CHECK(cudaGraphInstantiate(&replay, graph, nullptr, nullptr, 0));
+                    for (int pass = 0; pass < 2; ++pass) {
+                        std::vector<int> pos(t * axes);
+                        for (int i = 0; i < t * axes; ++i)
+                            pos[i] = pass ? 1000000 - 13713 * i : 17 * i;
+                        h2d_sync(dp.data(), pos.data(), dp.size());
+                        h2d_sync(q.data, iq.data(), iq.size() * 2);
+                        if (hk) h2d_sync(k.data, ik.data(), ik.size() * 2);
+                        CUDA_CHECK(cudaGraphLaunch(replay, stream));
+                        CUDA_CHECK(cudaStreamSynchronize(stream));
+                        auto check = [&](const Tensor& x, const auto& in, const auto& w) {
+                            const int stride = x.nb[2] / 2, n = d * x.ne[1];
+                            std::vector<std::uint16_t> got(in.size()), compact(n * t);
+                            CUDA_CHECK(cudaMemcpy(got.data(), x.data, in.size() * 2,
+                                                  cudaMemcpyDeviceToHost));
+                            for (int i = 0; i < t; ++i)
+                                std::copy_n(in.data() + i * stride, n, compact.data() + i * n);
+                            std::vector<double> ref;
+                            if (fused)
+                                reference_rmsnorm_rope_f64(compact, w, unit, eps, pos, axes, d,
+                                                           x.ne[1], t, spec,
+                                                           custom ? &freq : nullptr, ref);
+                            else
+                                reference_rope_f64(compact, pos, axes, d, x.ne[1], t, spec,
+                                                   custom ? &freq : nullptr, ref);
+                            for (int i = 0; i < stride * t; ++i) {
+                                const int j = i % stride, col = j % d;
+                                if (j >= n || (!fused && (col < off || col >= off + r))) {
+                                    if (in[i] != got[i]) FAIL("modified protected feature ", i);
+                                } else {
+                                    const double expected = ref[(i / stride) * n + j];
+                                    const double actual   = bf16_bits_to_float(got[i]);
+                                    const double err      = std::abs(actual - expected);
+                                    // One BF16 rounding plus FP32 arithmetic and phase error.
+                                    if (!(err <= 0.003907 * std::abs(expected) + 5.e-6))
+                                        FAIL("at ", i, " expected ", expected, " got ", actual);
+                                }
+                            }
+                        };
+                        check(q, iq, wq);
+                        if (hk) check(k, ik, wk);
+                        if (!fused && !inverse && spec.attention_scale == 1.F) {
+                            auto undo    = spec;
+                            undo.inverse = true;
+                            rope(tp, undo, q, exec);
+                            CUDA_CHECK(cudaStreamSynchronize(stream));
+                            auto got = iq;
+                            CUDA_CHECK(cudaMemcpy(got.data(), q.data, got.size() * 2,
+                                                  cudaMemcpyDeviceToHost));
+                            const int stride = q.nb[2] / 2;
+                            for (int i = 0; i < stride * t; ++i) {
+                                const int j = i % stride;
+                                if (j >= d * hq || j % d < off || j % d >= off + r) {
+                                    if (got[i] != iq[i])
+                                        FAIL("round-trip modified protected feature ", i);
+                                } else if (!(std::abs(bf16_bits_to_float(got[i]) -
+                                                      bf16_bits_to_float(iq[i])) <= 0.008F))
+                                    FAIL("round-trip error at ", i);
+                            }
+                        }
+                        CHECK(dq.verify_guards());
+                        CHECK(dk.verify_guards());
+                    }
+                    CUDA_CHECK(cudaGraphExecDestroy(replay));
+                    CUDA_CHECK(cudaGraphDestroy(graph));
+                }
+            }
+        }
     }
 }
 

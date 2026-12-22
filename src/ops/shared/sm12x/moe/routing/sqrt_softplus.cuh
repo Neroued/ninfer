@@ -270,7 +270,9 @@ void project_sqrt_scores(const __nv_bfloat16* x, const __nv_bfloat16* control, R
         project.template operator()<bf16::kSpecTma_128x128_K64>();
     } else if (tiles >= sms && dst.stride >= 256 && hidden % 128 == 0) {
         project.template operator()<bf16::kSpecTma_64x64_K128>();
-    } else if (tiles <= sms / 2 && hidden % 256 == 0 && dst.stride >= 256) {
+    } else if (hidden % 256 == 0 && dst.stride >= 256 &&
+               common::div_up(dst.stride, 32) * common::div_up(tokens, 32) <= sms) {
+        // The deep K tile uses 96 KiB. Avoid a second wave of single-CTA SMs.
         project.template operator()<bf16::kSpecTma_32x32_K256>();
     } else if (tiles >= sms) {
         project.template operator()<bf16::kSpecTma_64x64_K64>();

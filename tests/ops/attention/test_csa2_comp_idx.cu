@@ -1,0 +1,682 @@
+#include "../common/test_support.h"
+#include "common/testing/attention/csa_reference.h"
+#include "ninfer/core/execution_arena.h"
+#include <cstring>
+#include <numeric>
+
+using namespace ninfer;
+using namespace ninfer::ops;
+using namespace ninfer::ops::common;
+using namespace ninfer::ops::test_util;
+
+namespace {
+using Byte                       = std::uint8_t;
+using Word                       = std::uint16_t;
+using Key                        = std::uint64_t;
+using Format                     = context::KvQuantFormat;
+constexpr Csa2KvFormat formats[] = {Csa2KvFormat::native_fp4_fp8(),
+                                    Csa2KvFormat::fp8_g128_unified(),
+                                    Csa2KvFormat::unquantized_bf16()};
+
+struct Pool {
+    std::vector<DeviceBuffer> bufs;
+
+    MemorySpan alloc(size_t bytes) { return bufs.emplace_back(0, bytes).span(); }
+
+    Tensor make(DType type, std::initializer_list<int> shape) {
+        return Tensor(alloc(Tensor::metadata(type, shape).bytes()), type, shape);
+    }
+
+    template <class T>
+    Tensor put(DType type, std::initializer_list<int> shape, const std::vector<T>& x) {
+        auto t = make(type, shape);
+        REQUIRE(t.bytes() == x.size() * sizeof(T));
+        h2d_sync(t.data, x.data(), t.bytes());
+        return t;
+    }
+
+    Tensor ints(const std::vector<int>& x) { return put(DType::I32, {int(x.size())}, x); }
+
+    Tensor bf(std::initializer_list<int> shape, const std::vector<double>& x) {
+        std::vector<Word> v;
+        for (auto y : x) v.push_back(float_to_bf16_bits_rn(float(y)));
+        return put(DType::BF16, shape, v);
+    }
+};
+
+template <class T>
+std::vector<T> read(const Tensor& t) {
+    std::vector<T> result(t.bytes() / sizeof(T));
+    CUDA_CHECK(cudaMemcpy(result.data(), t.data, t.bytes(), cudaMemcpyDeviceToHost));
+    return result;
+}
+
+template <class Fn>
+void replay(const ExecutionView& e, Fn fn) {
+    auto stream = cuda_stream_of(e);
+    cudaGraph_t graph{};
+    cudaGraphExec_t instance{};
+    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    fn();
+    CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+    CUDA_CHECK(cudaGraphInstantiate(&instance, graph, nullptr, nullptr, 0));
+    for (int i = 0; i < 2; i++) CUDA_CHECK(cudaGraphLaunch(instance, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaGraphExecDestroy(instance));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+}
+
+struct Track {
+    Csa2CompressedTrackBinding binding{};
+    std::vector<Byte> host;
+    std::vector<int> table;
+    int rows, slots;
+    int width[4];
+
+    Track(Pool& mem, Csa2KvFormat f, int ratio, int length, int cp, int rank, int batch = 1)
+        : rows(batch), slots(32 / ratio) {
+        auto& t             = binding.track;
+        binding.plane_base  = ratio == 1 ? 4 : 0;
+        binding.layer_idx   = 1;
+        t.num_planes        = 8;
+        t.cp_size           = cp;
+        t.cp_rank           = rank;
+        t.block_tokens      = 32;
+        t.max_pages_per_seq = (length + 32 * cp - 1) / (32 * cp);
+        size_t offset       = 256;
+        for (int k = 0; k < 4; k++) {
+            int d      = k < 2 ? 512 : 128;
+            auto fmt   = k < 2 ? f.compressed_kv_quant : f.index_k_quant;
+            bool plain = fmt == Format::None, fp8 = fmt == Format::Fp8Group128Ue8m0;
+            int group     = fp8 ? 128 : (k < 2 ? 16 : 32);
+            width[k]      = k % 2 ? (plain ? 0 : d / group) : plain ? 2 * d : fp8 ? d : d / 2;
+            size_t stride = (slots * width[k] + 255) & ~255;
+            t.planes[binding.plane_base + k] = {
+                offset,
+                stride,
+                k % 2   ? (fmt == Format::Nvfp4Group16Ue4m3 ? DType::FP8_E4M3FN : DType::UE8M0)
+                : plain ? DType::BF16
+                : fp8   ? DType::FP8_E4M3FN
+                        : DType::FP4_E2M1,
+                fmt,
+                unsigned(k % 2 ? d / group : d),
+                1,
+                unsigned(ratio),
+                2};
+            offset += stride * 2;
+        }
+        t.record_bytes = offset;
+        int pages      = t.max_pages_per_seq * rows;
+        host.assign(pages * offset, 0xab);
+        t.arena_base = mem.alloc(host.size());
+        for (int i = 0; i < pages; i++) table.push_back((pages - i - 1) * (offset / 256));
+        t.page_table = mem.put(DType::I32, {int(t.max_pages_per_seq), rows}, table);
+        upload();
+    }
+
+    void upload() { h2d_sync(binding.track.arena_base.data, host.data(), host.size()); }
+
+    std::span<Byte> plane(int k, int j, int row = 0) {
+        auto& tr    = binding.track;
+        auto& p     = tr.planes[binding.plane_base + k];
+        size_t page = table[row * tr.max_pages_per_seq + j / slots / tr.cp_size] * 256;
+        return {host.data() + page + p.offset_bytes + p.layer_stride_bytes + (j % slots) * width[k],
+                size_t(width[k])};
+    }
+
+    void put(int k, int j, std::span<const double> values, int row = 0) {
+        auto fmt = binding.track.planes[binding.plane_base + k].quant;
+        auto dst = plane(k, j, row);
+        if (fmt == Format::None) {
+            for (size_t i = 0; i < values.size(); i++) {
+                Word v = float_to_bf16_bits_rn(float(values[i]));
+                std::memcpy(dst.data() + i * 2, &v, 2);
+            }
+        } else if (fmt == Format::Fp8Group128Ue8m0)
+            csa2_quantize_fp8_ue8m0(values, 128, dst, plane(k + 1, j, row));
+        else if (k == 0)
+            csa2_quantize_nvfp4_e4m3(values, dst, plane(k + 1, j, row));
+        else
+            csa2_quantize_mxfp4_ue8m0(values, dst, plane(k + 1, j, row));
+    }
+};
+
+void check_ids(const Tensor& t, const std::vector<int>& expected) {
+    auto got = read<int>(t);
+    REQUIRE(got.size() == expected.size());
+    for (size_t i = 0; i < got.size(); i++)
+        if (got[i] != expected[i]) {
+            CAPTURE(i);
+            REQUIRE(got[i] == expected[i]);
+        }
+}
+
+void check_keys(const std::vector<Key>& got, const std::vector<Key>& ref) {
+    REQUIRE(got.size() == ref.size());
+    for (size_t i = 0; i < got.size(); i++)
+        if (got[i] != ref[i]) {
+            CAPTURE(i);
+            CAPTURE(unpack_candidate_score(got[i]));
+            CAPTURE(unpack_candidate_score(ref[i]));
+            REQUIRE(unpack_candidate_id(got[i]) == unpack_candidate_id(ref[i]));
+            REQUIRE(unpack_candidate_score(got[i]) ==
+                    doctest::Approx(unpack_candidate_score(ref[i])));
+        }
+}
+
+void selection(const ExecutionView& e, Csa2KvFormat f, int ratio, bool ties) {
+    const std::vector<int> lengths{0, 1, 7, 8, 9, 511, 512, 513, 16384, 16385};
+    int n = lengths.size(), len = lengths.back();
+    std::vector<int> positions;
+    for (int v : lengths) positions.push_back(v * ratio - 1);
+    Csa2IndexerGeometry g{};
+    g.compress_ratio = ratio;
+    Pool m;
+    // Dyadic inputs lie on all three storage grids. Vary head, quad and
+    // exponent independently, keeping score gaps exact even after ReLU.
+    std::vector<double> q(n * 4096), w(n * 32), k(len * 128);
+    for (int h = 0; h < n * 32; h++) {
+        w[h] = h % 5 == 0 ? -1 : 2;
+        for (int d = 0; d < 128; d++)
+            q[h * 128 + d] =
+                (1 + int((d + h) % 3)) * (h % 7 == 0 ? -1 : 1) * (1 << ((h + d / 32) % 3));
+    }
+    for (int j = 0; j < len; j++)
+        for (int d = 0; d < 128; d++) {
+            int s          = ties ? 0 : j;
+            k[j * 128 + d] = (1 + ((s * 31 + d * 7 + s / 19) % 3)) * (1 << ((s / 3 + d / 32) % 3)) *
+                             (s < 512 ? 2 : 1);
+        }
+    auto query   = m.bf({128, 32, n}, q),
+         weights = m.put(DType::FP32, {32, n}, std::vector<float>(w.begin(), w.end()));
+    auto p = m.ints(positions), rows = m.ints({0}), live = m.ints({n});
+    RaggedBatchView ragged{m.ints({0, 0, 4, n, n}), m.ints({0, 0, 0, 0}), p, 4, n, n - 4};
+    auto size = csa2_sparse_indexer_workspace_capacity_bytes(g, f.index_k_quant, 1, 1, n);
+    REQUIRE(size ==
+            csa2_sparse_indexer_ragged_workspace_capacity_bytes(g, f.index_k_quant, 1, n, 1, 4));
+    WorkspaceArena ws(m.alloc(size));
+    Csa2CandidateBlockSelection blocks{m.make(DType::I32, {2048, n}), m.make(DType::I32, {n}),
+                                       m.make(DType::U64, {2048, n})};
+    Csa2IndexerSelection out{m.make(DType::I32, {512, n}), m.make(DType::I32, {n}),
+                             m.make(DType::U64, {512, n})};
+    bool source = ratio == 1;
+    auto full   = reference_csa2_sparse_indexer_f64(q, w, k, positions, g, source, {}, {});
+    std::vector<Key> slots, cands;
+    for (int mode = 0; mode < 3; mode++) {
+        int cp = mode ? 2 : 1, rank = mode == 2;
+        CAPTURE(cp);
+        CAPTURE(rank);
+        Track tr(m, f, ratio, len * ratio, cp, rank);
+        std::vector<Byte> mask(len);
+        for (int j = 0; j < len; j++)
+            if ((j * ratio / 32) % cp == rank) {
+                mask[j] = 1;
+                tr.put(2, j, std::span(k).subspan(128 * j, 128));
+            }
+        tr.upload();
+        auto expected =
+            mode ? reference_csa2_sparse_indexer_f64(q, w, k, positions, g, source, {}, {}, mask)
+                 : full;
+        out.candidates_out = source ? &blocks : nullptr;
+        out.candidates_in  = nullptr;
+        replay(e, [&] {
+            if (mode == 1)
+                csa2_sparse_indexer(query, weights, tr.binding, ragged, g, ws, out, e);
+            else
+                csa2_sparse_indexer(query, weights, tr.binding, p, live, rows, g, ws, out, e);
+        });
+        check_ids(out.slot_counts, expected.slot_counts);
+        check_ids(out.slot_ids, expected.slot_ids);
+        auto sk = read<Key>(out.slot_keys);
+        check_keys(sk, expected.slot_keys);
+        if (mode) slots.insert(slots.end(), sk.begin(), sk.end());
+        if (!mode && source) {
+            auto dense              = blocks;
+            dense.block_keys        = {};
+            auto ids_only           = out;
+            ids_only.slot_keys      = {};
+            ids_only.candidates_out = &dense;
+            replay(e, [&] {
+                csa2_sparse_indexer(query, weights, tr.binding, p, live, rows, g, ws, ids_only, e);
+            });
+            check_ids(dense.block_ids, full.cand_block_ids);
+            check_ids(dense.block_counts, full.cand_counts);
+            check_ids(ids_only.slot_ids, full.slot_ids);
+        }
+        if (source) {
+            check_ids(blocks.block_counts, expected.cand_counts);
+            check_ids(blocks.block_ids, expected.cand_block_ids);
+            auto bk = read<Key>(blocks.block_keys);
+            check_keys(bk, expected.cand_keys);
+            if (mode) cands.insert(cands.end(), bk.begin(), bk.end());
+            // Reuse global L20 output but make the next layer's bound shorter.
+            auto clipped   = positions;
+            clipped.back() = 100;
+            auto cp_pos    = m.ints(clipped);
+            auto allowed   = full.cand_block_ids;
+            auto counts    = full.cand_counts;
+            // Leave holes in the prefix so a dense rescore cannot pass by
+            // returning the same winners as the source.
+            for (int i = 0; i < n; i++) {
+                int keep = 0;
+                for (int j = 0; j < counts[i]; j++)
+                    if (j % 3 != 0 || j + 1 == counts[i])
+                        allowed[i * 2048 + keep++] = allowed[i * 2048 + j];
+                std::fill(allowed.begin() + i * 2048 + keep, allowed.begin() + (i + 1) * 2048, -1);
+                counts[i] = keep;
+            }
+            blocks.block_ids    = m.put(DType::I32, {2048, n}, allowed);
+            blocks.block_counts = m.ints(counts);
+            out.candidates_out  = nullptr;
+            out.candidates_in   = &blocks;
+            auto filtered = reference_csa2_sparse_indexer_f64(q, w, k, clipped, g, false, allowed,
+                                                              counts, mask);
+            replay(e, [&] {
+                csa2_sparse_indexer(query, weights, tr.binding, cp_pos, live, rows, g, ws, out, e);
+            });
+            check_ids(out.slot_ids, filtered.slot_ids);
+            check_ids(out.slot_counts, filtered.slot_counts);
+            check_keys(read<Key>(out.slot_keys), filtered.slot_keys);
+        }
+    }
+    auto gathered = m.put(DType::U64, {512, n, 2}, slots);
+    if (source) {
+        auto candidates = m.put(DType::U64, {2048, n, 2}, cands);
+        replay(e, [&] { csa2_candidate_block_merge(candidates, blocks, e); });
+        check_ids(blocks.block_ids, full.cand_block_ids);
+        check_ids(blocks.block_counts, full.cand_counts);
+        check_keys(read<Key>(blocks.block_keys), full.cand_keys);
+        blocks.block_keys = {};
+        replay(e, [&] { csa2_candidate_block_merge(candidates, blocks, e); });
+        check_ids(blocks.block_ids, full.cand_block_ids);
+        check_ids(blocks.block_counts, full.cand_counts);
+    }
+    std::vector<std::vector<int>> combined(n);
+    for (int rank = 0; rank < 2; rank++) {
+        replay(e, [&] { csa2_index_topk_merge(gathered, 32 / ratio, rank, 2, out, e); });
+        std::vector<int> ids, counts;
+        reference_csa2_index_topk_merge(slots, n, 512, 32 / ratio, rank, 2, ids, counts);
+        check_ids(out.slot_ids, ids);
+        check_ids(out.slot_counts, counts);
+        auto no_keys      = out;
+        no_keys.slot_keys = {};
+        replay(e, [&] { csa2_index_topk_merge(gathered, 32 / ratio, rank, 2, no_keys, e); });
+        check_ids(no_keys.slot_ids, ids);
+        check_ids(no_keys.slot_counts, counts);
+        for (int i = 0; i < n; i++)
+            for (int j = 0; j < counts[i]; j++) combined[i].push_back(ids[i * 512 + j]);
+    }
+    for (int i = 0; i < n; i++) {
+        std::sort(combined[i].begin(), combined[i].end());
+        REQUIRE(int(combined[i].size()) == full.slot_counts[i]);
+        REQUIRE(
+            std::equal(combined[i].begin(), combined[i].end(), full.slot_ids.begin() + 512 * i));
+    }
+}
+
+TEST_CASE("CSA2 source pin, filtered consumer, sharded selection and exact merge") {
+    DeviceContext dev(0);
+    for (auto f : formats) {
+        CAPTURE(int(f.index_k_quant));
+        selection(dev.execution_view(), f, 1, false);
+    }
+    selection(dev.execution_view(), formats[0], 1, true);
+    selection(dev.execution_view(), formats[1], 2, false);
+}
+} // namespace
+
+namespace {
+RopeSpec rope_spec(int dim, const Tensor& freq) {
+    RopeSpec spec{};
+    spec.layout        = RopeLayout::Interleaved;
+    spec.rotary_dim    = 64;
+    spec.rotary_offset = dim - 64;
+    spec.theta         = 160000;
+    spec.inv_freq      = &freq;
+    return spec;
+}
+
+double rounded(double x) { return bf16_bits_to_float(float_to_bf16_bits_rn(float(x))); }
+
+void rotate(std::vector<double>& x, int pos, const std::vector<float>& freq) {
+    for (int i = 0; i < 32; ++i) {
+        int j    = int(x.size()) - 64 + 2 * i;
+        double a = x[j], b = x[j + 1], angle = pos * freq[i];
+        x[j]     = rounded(a * std::cos(angle) - b * std::sin(angle));
+        x[j + 1] = rounded(a * std::sin(angle) + b * std::cos(angle));
+    }
+}
+
+void prepare_test(const ExecutionView& e, Csa2KvFormat f, int ratio, int cp, int rank, bool ragged,
+                  bool alias) {
+    Pool mem;
+    Track tr(mem, f, ratio, 96, cp, rank, 2);
+    const auto stream = cuda_stream_of(e);
+    std::vector<float> freq(32);
+    for (int i = 0; i < 32; i++) freq[i] = std::pow(160000., -double(i) / 32);
+    auto inv              = mem.put(DType::FP32, {32}, freq);
+    int batch             = ragged ? 4 : 2;
+    std::vector<int> rows = ragged ? std::vector<int>{1, 0, 0, 1} : std::vector<int>{1, 0};
+    auto table            = mem.ints(rows);
+    int image             = 2 * 7 * 512 * 4;
+    auto arena            = mem.alloc(2 * batch * image);
+    memset_sync(arena.data, 0, arena.bytes);
+    std::vector<std::int64_t> src(batch), dst(batch);
+    for (int i = 0; i < batch; i++) {
+        src[i] = i * image;
+        dst[i] = src[i] + (alias ? 0 : batch * image);
+    }
+    const size_t field = image / 2;
+    Csa2CaStateView ca{};
+    ca.state          = {arena, {}, {}, size_t(image), batch};
+    ca.ca_kv_field    = {0, field, field};
+    ca.ca_score_field = {field, field, field};
+    std::vector<double> gain(512), kgain(128);
+    for (int i = 0; i < 512; i++) gain[i] = i < 16 ? 0 : 0.5 + (i % 4) * 0.125;
+    for (int i = 0; i < 128; i++) kgain[i] = i < 32 ? 0 : 1.0 + (i % 3) * 0.25;
+    auto norm = mem.bf({512}, gain);
+    auto kn   = mem.put(DType::FP32, {128}, std::vector<float>(kgain.begin(), kgain.end()));
+    std::vector<int> start{28, 62};
+    std::vector<float> ca_k[2], ca_g[2];
+    for (int step = 0; step < 3; step++) {
+        CAPTURE(step);
+        bool readonly        = step == 2;
+        ca.state.src_offsets = mem.put(DType::I64, {batch}, src);
+        ca.state.dst_offsets = mem.put(DType::I64, {batch}, dst);
+        const int sizes[][2] = {{3, 1}, {4, 5}, {1, 2}};
+        int a = sizes[step][0], b = sizes[step][1], t = std::max(a, b) + 1;
+        int n      = ragged ? a + b : t * batch;
+        auto cu    = mem.ints({0, a, a, a + b, a + b});
+        auto valid = mem.ints({a, b});
+        std::vector<float> raw(n * 512), gate(n * 512);
+        for (int i = 0; i < n * 512; i++) {
+            raw[i]  = float(rounded(0.25 + 0.03 * ((i * 13 + step * 7) % 47)));
+            gate[i] = float((i * 3 + step) % 13) * 0.5f;
+        }
+        std::vector<int> positions(n, -1), origins, expected_rows;
+        std::vector<Word> latents;
+        for (int s = 0; s < 2; s++) {
+            int off = s ? (ragged ? a : t) : 0, len = s ? b : a;
+            std::iota(positions.begin() + off, positions.begin() + off + len, start[s]);
+            auto ref = reference_csa2_compress_host(
+                std::span(raw).subspan(off * 512), std::span(gate).subspan(off * 512), gain, 1e-20f,
+                512, ratio, start[s], len, ca_k[s], ca_g[s]);
+            start[s] += len;
+            for (auto pos : ref.group_origin_positions) {
+                origins.push_back(pos);
+                expected_rows.push_back(1 - s);
+            }
+            latents.insert(latents.end(), ref.unrotated_latents_bf16.begin(),
+                           ref.unrotated_latents_bf16.end());
+        }
+        auto p = mem.put(DType::I32, {ragged ? n : t, ragged ? 1 : batch}, positions);
+        RaggedBatchView rv{cu, table, p, 4, n, std::max(a, b)};
+        Csa2CompressPrepareInput input{};
+        input.compress_ratio        = ratio;
+        input.is_kv_readonly_replay = readonly;
+        input.latent_norm           = norm;
+        if (ratio == 2) {
+            input.wkv_raw   = mem.put(DType::FP32, {512, ragged ? n : t, ragged ? 1 : batch}, raw);
+            input.wgate_raw = mem.put(DType::FP32, {512, ragged ? n : t, ragged ? 1 : batch}, gate);
+        } else
+            input.wkv_raw = mem.bf({512, ragged ? n : t, ragged ? 1 : batch},
+                                   std::vector<double>(raw.begin(), raw.end()));
+        Csa2CompressPrepareOutput out{mem.make(DType::BF16, {512, n}), mem.make(DType::I32, {n}),
+                                      mem.make(DType::I32, {n}), mem.make(DType::I32, {1})};
+        Csa2CaStateView state = ratio == 2 ? ca : Csa2CaStateView{};
+        std::vector<double> keys(n * 128);
+        for (int i = 0; i < n * 128; i++) keys[i] = rounded((i * 17 % 59 - 29) * 0.0625);
+        auto index_raw = mem.bf({128, n}, keys);
+        auto run       = [&] {
+            if (ragged)
+                csa2_compress_prepare(input, rope_spec(512, inv), rv, state, state, tr.binding, f,
+                                            out, e);
+            else
+                csa2_compress_prepare(input, rope_spec(512, inv), p, valid, table, state, state,
+                                            tr.binding, f, out, e);
+            csa2_index_key_prepare(index_raw, kn, 1e-20f, rope_spec(128, inv), out.group_positions,
+                                         out.group_table_rows, out.group_count, ratio, readonly,
+                                         tr.binding, f, e);
+        };
+        if (!alias)
+            replay(e, run);
+        else {
+            run();
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        }
+        int groups = origins.size();
+        check_ids(out.group_count, {groups});
+        origins.resize(n, -1);
+        expected_rows.resize(n, -1);
+        check_ids(out.group_positions, origins);
+        check_ids(out.group_table_rows, expected_rows);
+        auto got = read<Word>(out.unrotated_latent);
+        for (size_t i = 0; i < latents.size(); i++)
+            if (got[i] != latents[i])
+                REQUIRE(bf16_bits_to_float(got[i]) ==
+                        doctest::Approx(bf16_bits_to_float(latents[i])).epsilon(.008));
+        for (int i = 0; i < groups; i++) {
+            if (readonly || origins[i] / 32 % cp != rank) continue;
+            std::vector<double> latent(512);
+            for (int d = 0; d < 512; d++) latent[d] = bf16_bits_to_float(latents[512 * i + d]);
+            rotate(latent, origins[i], freq);
+            tr.put(0, origins[i] / ratio, latent, expected_rows[i]);
+            std::vector<double> key(keys.begin() + i * 128, keys.begin() + (i + 1) * 128);
+            double sum = std::inner_product(key.begin(), key.end(), key.begin(), 0.);
+            for (int d = 0; d < 128; d++)
+                key[d] = rounded(key[d] * kgain[d] / std::sqrt(sum / 128 + 1e-20));
+            rotate(key, origins[i], freq);
+            tr.put(2, origins[i] / ratio, key, expected_rows[i]);
+        }
+        std::vector<Byte> bytes(tr.host.size());
+        CUDA_CHECK(cudaMemcpy(bytes.data(), tr.binding.track.arena_base.data, bytes.size(),
+                              cudaMemcpyDeviceToHost));
+        for (size_t i = 0; i < bytes.size(); i++)
+            if (bytes[i] != tr.host[i]) {
+                CAPTURE(i);
+                REQUIRE(int(bytes[i]) == int(tr.host[i]));
+            }
+        if (ratio == 2)
+            for (int s = 0; s < 2; s++)
+                if (start[s] % 2) {
+                    std::vector<float> state_values(512);
+                    for (int score = 0; score < 2; score++) {
+                        CUDA_CHECK(cudaMemcpy(state_values.data(),
+                                              arena.data + dst[s && ragged ? 2 : s] + score * field,
+                                              512 * 4, cudaMemcpyDeviceToHost));
+                        REQUIRE(std::equal(state_values.begin(), state_values.end(),
+                                           (score ? ca_g[s] : ca_k[s]).begin()));
+                    }
+                }
+        src.swap(dst);
+    }
+}
+
+TEST_CASE("CSA2 chronological carry, RMSNorm and rotated KV and index planes") {
+    DeviceContext dev(0);
+    for (auto f : formats)
+        for (int r : {1, 2})
+            for (int cp : {1, 2})
+                for (int rank = 0; rank < cp; rank++) {
+                    CAPTURE(int(f.compressed_kv_quant));
+                    CAPTURE(r);
+                    CAPTURE(cp);
+                    CAPTURE(rank);
+                    prepare_test(dev.execution_view(), f, r, cp, rank, false, true);
+                    prepare_test(dev.execution_view(), f, r, cp, rank, true, false);
+                }
+}
+
+TEST_CASE("CSA2 candidate merge keeps the highest score per global ID") {
+    DeviceContext dev(0);
+    Pool m;
+    std::vector<Key> v{pack_candidate_order_key(7, 3),
+                       pack_candidate_order_key(6, 4),
+                       0,
+                       pack_candidate_order_key(9, 4),
+                       pack_candidate_order_key(8, 5),
+                       pack_candidate_order_key(6, 6)};
+    auto gathered = m.put(DType::U64, {3, 1, 2}, v);
+    Csa2CandidateBlockSelection out{m.make(DType::I32, {3, 1}), m.make(DType::I32, {1}), {}};
+    auto e = dev.execution_view();
+    replay(e, [&] { csa2_candidate_block_merge(gathered, out, e); });
+    std::vector<int> ids, counts;
+    reference_csa2_candidate_block_merge(v, 1, 3, 2, ids, counts);
+    check_ids(out.block_ids, ids);
+    check_ids(out.block_counts, counts);
+}
+} // namespace
+
+namespace {
+TEST_CASE("CSA2 score error against FP64 for signed, non-grid queries and grouped scales") {
+    DeviceContext dev(0);
+    const auto e = dev.execution_view();
+    for (auto f : formats) {
+        CAPTURE(int(f.index_k_quant));
+        Pool m;
+        constexpr int n = 241;
+        Track tr(m, f, 1, n, 1, 0);
+        std::vector<double> q(4096), w(32), k(n * 128);
+        for (int i = 0; i < 4096; i++)
+            q[i] = rounded(uniform_f32(i, 832, -1, 1) * (1 << (i / 32 % 4)));
+        for (int i = 0; i < 32; i++) w[i] = uniform_f32(i, 451, -1, 1);
+        for (int j = 0; j < n; j++) {
+            auto v = std::span(k).subspan(j * 128, 128);
+            for (int d = 0; d < 128; d++)
+                v[d] = rounded(uniform_f32(j * 128 + d, 754, -1, 1) * (1 << ((j + d / 32) % 3)));
+            tr.put(2, j, v);
+            if (f.index_k_quant == Format::Mxfp4Group32Ue8m0)
+                csa2_dequantize_mxfp4_ue8m0(tr.plane(2, j), tr.plane(3, j), v);
+            if (f.index_k_quant == Format::Fp8Group128Ue8m0)
+                csa2_dequantize_fp8_ue8m0(tr.plane(2, j), tr.plane(3, j), 128, v);
+        }
+        tr.upload();
+        Csa2IndexerGeometry g{};
+        g.compress_ratio = 1;
+        g.score_scale    = 0.125f;
+        auto query       = m.bf({128, 32, 1}, q),
+             weights     = m.put(DType::FP32, {32, 1}, std::vector<float>(w.begin(), w.end()));
+        auto pos = m.ints({n - 1}), rows = m.ints({0}), valid = m.ints({1});
+        WorkspaceArena ws(
+            m.alloc(csa2_sparse_indexer_workspace_capacity_bytes(g, f.index_k_quant, 1, 1, 1)));
+        Csa2IndexerSelection out{m.make(DType::I32, {512}), m.make(DType::I32, {1}),
+                                 m.make(DType::U64, {512})};
+        replay(e, [&] {
+            csa2_sparse_indexer(query, weights, tr.binding, pos, valid, rows, g, ws, out, e);
+        });
+        auto keys      = read<Key>(out.slot_keys);
+        auto reference = [&](const std::vector<double>& qreal) {
+            return reference_csa2_sparse_indexer_f64(qreal, w, k, std::vector<int>{n - 1}, g, false,
+                                                     {}, {});
+        };
+        auto full = reference(q);
+        check_ids(out.slot_ids, full.slot_ids);
+        check_ids(out.slot_counts, full.slot_counts);
+        std::vector<double> baseline(n);
+        for (auto v : full.slot_keys)
+            if (v) baseline[unpack_candidate_id(v)] = unpack_candidate_score(v);
+        if (f.index_k_quant == Format::Mxfp4Group32Ue8m0) {
+            std::vector<Byte> code(q.size() / 2), scale(q.size() / 32);
+            csa2_quantize_mxfp4_ue8m0(q, code, scale);
+            csa2_dequantize_mxfp4_ue8m0(code, scale, q);
+        } else if (f.index_k_quant == Format::Fp8Group128Ue8m0) {
+            std::vector<Byte> code(q.size()), scale(q.size() / 128);
+            csa2_quantize_fp8_ue8m0(q, 128, code, scale);
+            csa2_dequantize_fp8_ue8m0(code, scale, 128, q);
+        }
+        auto rounded_ref = reference(q);
+        std::vector<float> got(n);
+        for (auto v : keys)
+            if (v) {
+                int j = unpack_candidate_id(v);
+                REQUIRE(j >= 0);
+                REQUIRE(j < n);
+                got[j] = unpack_candidate_score(v);
+            }
+        std::vector<double> expected(n);
+        for (auto v : rounded_ref.slot_keys)
+            if (v) expected[unpack_candidate_id(v)] = unpack_candidate_score(v);
+        auto numerical    = compare_f32_vs_f64(got, expected);
+        auto quantization = compare_f32_vs_f64(got, baseline);
+        MESSAGE("index format ", int(f.index_k_quant), "  score relative L2 vs stored Q ",
+                numerical.rel_l2, "  vs input BF16 Q ", quantization.rel_l2);
+        CHECK(numerical.rel_l2 < 1e-4);
+        CHECK(quantization.rel_l2 < (f.index_k_quant == Format::Mxfp4Group32Ue8m0  ? 0.2
+                                     : f.index_k_quant == Format::Fp8Group128Ue8m0 ? 0.05
+                                                                                   : 1e-4));
+    }
+}
+
+TEST_CASE("CSA2 streamed top-k across repeated pruning and inert columns") {
+    DeviceContext dev(0);
+    auto e = dev.execution_view();
+    Pool m;
+    const int n = 8 * dev.multiprocessor_count(), len = 65537;
+    auto f = formats[0];
+    Track tr(m, f, 1, len, 1, 0);
+    std::vector<double> key(128);
+    for (int j = 0; j < len; j++) {
+        std::fill(key.begin(), key.end(), j % 3 == 0 ? 2. : 1.);
+        tr.put(2, j, key);
+    }
+    tr.upload();
+    Csa2IndexerGeometry g{};
+    g.compress_ratio = 1;
+    auto q           = m.bf({128, 32, n}, std::vector<double>(4096 * n, 1));
+    auto w           = m.bf({32, n}, std::vector<double>(32 * n, -1));
+    auto pos = m.ints(std::vector<int>(n, len - 1)), valid = m.ints({1}), rows = m.ints({0});
+    Csa2CandidateBlockSelection cand{m.make(DType::I32, {2048, n}), m.make(DType::I32, {n}), {}};
+    Csa2IndexerSelection out{m.make(DType::I32, {512, n}), m.make(DType::I32, {n}), {}, &cand};
+    WorkspaceArena ws(
+        m.alloc(csa2_sparse_indexer_workspace_capacity_bytes(g, f.index_k_quant, 1, 1, n)));
+    replay(e, [&] { csa2_sparse_indexer(q, w, tr.binding, pos, valid, rows, g, ws, out, e); });
+    std::vector<int> slots(512 * n, -1), blocks(2048 * n, -1), counts(n);
+    for (int i = 0; i < 512; i++) slots[i] = 1 + i + i / 2;
+    std::iota(blocks.begin(), blocks.begin() + 2047, 0);
+    blocks[2047] = 8192;
+    counts[0]    = 512;
+    check_ids(out.slot_ids, slots);
+    check_ids(out.slot_counts, counts);
+    check_ids(cand.block_ids, blocks);
+    counts[0] = 2048;
+    check_ids(cand.block_counts, counts);
+}
+} // namespace
+
+namespace {
+TEST_CASE("CSA2 long-context phase reduction uses the full position product") {
+    DeviceContext dev(0);
+    auto e = dev.execution_view();
+    Pool m;
+    auto format = Csa2KvFormat::unquantized_bf16();
+    Track tr(m, format, 1, 32, 1, 0);
+    auto& track       = tr.binding.track;
+    constexpr int pos = 1048575;
+    std::vector<int> pages(pos / 32 + 1, -1);
+    pages.back()            = tr.table[0];
+    track.max_pages_per_seq = pages.size();
+    track.page_table        = m.ints(pages);
+    std::vector<float> freq(32);
+    for (int i = 0; i < 32; i++) freq[i] = float(std::pow(160000., -double(i) / 32));
+    auto inv  = m.put(DType::FP32, {32}, freq);
+    auto raw  = m.bf({128, 1}, std::vector<double>(128, 1)),
+         gain = m.bf({128}, std::vector<double>(128, 1));
+    auto p = m.ints({pos}), row = m.ints({0});
+    replay(e, [&] {
+        csa2_index_key_prepare(raw, gain, 1e-20f, rope_spec(128, inv), p, row, {}, 1, false,
+                               tr.binding, format, e);
+    });
+    auto view = tr.plane(2, 31);
+    auto* ptr = track.arena_base.data + (view.data() - tr.host.data());
+    std::vector<Word> data(128);
+    CUDA_CHECK(cudaMemcpy(data.data(), ptr, 256, cudaMemcpyDeviceToHost));
+    std::vector<double> expected(128, 1);
+    for (int i = 0; i < 32; i++) {
+        double angle         = double(pos) * freq[i];
+        expected[64 + i * 2] = std::cos(angle) - std::sin(angle);
+        expected[65 + i * 2] = std::cos(angle) + std::sin(angle);
+    }
+    auto err = compare_bf16_vs_f64(data, expected);
+    CHECK(err.max_abs < 0.004);
+}
+} // namespace

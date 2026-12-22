@@ -1,0 +1,126 @@
+#pragma once
+
+#include "common/attention/csa_operands.h"
+#include "common/base/operands.h"
+#include "cuda_bridge.h"
+#include "shared/cuda/primitives/quant/fp8.cuh"
+#include "shared/cuda/primitives/reduce.cuh"
+#include <cuda_fp4.h>
+#include <bit>
+#include <stdexcept>
+
+namespace ninfer::ops::sm12x_attn::csa {
+using BF     = __nv_bfloat16;
+using Format = context::KvQuantFormat;
+using Byte   = std::uint8_t;
+using Key    = std::uint64_t;
+
+inline void require(bool ok, const char* msg) {
+    if (!ok) throw std::invalid_argument(msg);
+}
+
+template <class T>
+T* ptr(const Tensor& t) {
+    return static_cast<T*>(t.data);
+}
+
+inline void check(const Tensor& t, DType type, std::int64_t count, int device, const char* name) {
+    common::check_contiguous_dtype(t, type, name, device, "csa2", false);
+    require(t.numel() == count, name);
+}
+
+struct Batch {
+    const int *pos, *valid, *rows, *cu;
+    int n, t, b;
+
+    __device__ int segment(int i) const {
+        if (!cu) return i / t;
+        int l = 0, h = b;
+        while (l + 1 < h) {
+            int mid = (l + h) / 2;
+            if (cu[mid] <= i)
+                l = mid;
+            else
+                h = mid;
+        }
+        return l;
+    }
+
+    __device__ int begin(int s) const { return cu ? cu[s] : s * t; }
+
+    __device__ int length(int s) const { return cu ? cu[s + 1] - cu[s] : (valid ? valid[s] : t); }
+};
+
+inline Batch batch_view(const Tensor& pos, const Tensor& valid, const Tensor& rows,
+                        const RaggedBatchView* ragged, int device) {
+    const int n = pos.numel(), b = rows.numel();
+    require(b > 0 && n > 0, "csa2: empty batch");
+    check(pos, DType::I32, n, device, "positions");
+    check(rows, DType::I32, b, device, "table_rows");
+    if (ragged) {
+        require(ragged->num_seqs == b && ragged->total_tokens == n && ragged->max_seqlen > 0,
+                "csa2: ragged shape");
+        check(ragged->cu_seqlens, DType::I32, b + 1, device, "cu_seqlens");
+    } else {
+        require(n % b == 0, "csa2: positions shape");
+        if (valid.data) check(valid, DType::I32, b, device, "valid_columns");
+    }
+    return {ptr<int>(pos),
+            ptr<int>(valid),
+            ptr<int>(rows),
+            ragged ? ptr<int>(ragged->cu_seqlens) : nullptr,
+            n,
+            n / b,
+            b};
+}
+
+struct Pages {
+    Byte *codes, *scales;
+    const unsigned* table;
+    unsigned stride, shift, rank, cp;
+
+    __device__ bool owned(unsigned j) const { return cp == 1 || (j >> shift) % cp == rank; }
+
+    __device__ unsigned slot(unsigned j) const { return j & ((1u << shift) - 1); }
+
+    __device__ size_t offset(int row, unsigned j) const {
+        unsigned pg    = j >> shift;
+        unsigned local = cp == 1 ? pg : pg / cp;
+        return size_t(table[size_t(row) * stride + local]) << 8;
+    }
+};
+
+inline Pages pages(const Csa2CompressedTrackBinding& binding, const Csa2KvFormat& f, int ratio,
+                   int device, bool index) {
+    common::validate_csa2_compressed_track(binding, f, 512, 128, ratio, device, "csa2");
+    const auto& tr = binding.track;
+    require(std::has_single_bit(tr.block_tokens) && (ratio == 1 || ratio == 2),
+            "csa2: page geometry");
+    auto plane = [&](unsigned p) {
+        const auto& v = tr.planes[binding.plane_base + (index ? 2 : 0) + p];
+        return reinterpret_cast<Byte*>(tr.arena_base.data) + v.offset_bytes +
+               binding.layer_idx * v.layer_stride_bytes;
+    };
+    return {plane(0),
+            plane(1),
+            ptr<unsigned>(tr.page_table),
+            tr.max_pages_per_seq,
+            unsigned(std::countr_zero(tr.block_tokens / ratio)),
+            tr.cp_rank,
+            tr.cp_size};
+}
+
+__device__ inline int mx_exponent(float mx) {
+    // ceil(log2(mx / 6)), biased by 127. Keep zero groups at 2^-126.
+    unsigned bits = __float_as_uint(mx);
+    return max(1, int(bits >> 23) - 2 + int((bits & 0x7fffff) > 0x400000));
+}
+
+__device__ inline unsigned fp4_pair(float a, float b, float inv) {
+    return __nv_cvt_float2_to_fp4x2(make_float2(a * inv, b * inv), __NV_E2M1, cudaRoundNearest);
+}
+
+__device__ inline unsigned short fp4_four(const float (&v)[4], float inv) {
+    return fp4_pair(v[0], v[1], inv) | (fp4_pair(v[2], v[3], inv) << 8);
+}
+} // namespace ninfer::ops::sm12x_attn::csa

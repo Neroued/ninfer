@@ -2,6 +2,7 @@
 #include "ninfer/ops/attention/kpool_mla.h"
 #include "ninfer/ops/attention/csa.h"
 #include "common/attention/csa_operands.h"
+#include "shared/sm12x/attention/csa2/indexer_plan.cuh"
 #include "shared/sm12x/attention/kpool_mla/launch.h"
 #include "ninfer/ops/attention/qsa.h"
 #include "common/attention/indexer_operands.h"
@@ -997,27 +998,6 @@ void csa2_swa_commit(const Csa2SwaRingStateView&, const Csa2TempSwaBuffer&,
     throw std::logic_error("csa2_swa_commit (ragged): not yet implemented on sm12x");
 }
 
-void csa2_compress_prepare(const Csa2CompressPrepareInput&, const RopeSpec&, const Tensor&,
-                           const Tensor&, const Tensor&, const Csa2CaStateView&,
-                           const Csa2CaStateView&, const Csa2CompressedTrackBinding&,
-                           const Csa2KvFormat&, Csa2CompressPrepareOutput&, const ExecutionView&) {
-    throw std::logic_error("csa2_compress_prepare (batched): not yet implemented on sm12x");
-}
-
-void csa2_compress_prepare(const Csa2CompressPrepareInput&, const RopeSpec&,
-                           const RaggedBatchView&, const Csa2CaStateView&, const Csa2CaStateView&,
-                           const Csa2CompressedTrackBinding&, const Csa2KvFormat&,
-                           Csa2CompressPrepareOutput&, const ExecutionView&) {
-    throw std::logic_error("csa2_compress_prepare (ragged): not yet implemented on sm12x");
-}
-
-void csa2_index_key_prepare(const Tensor&, const Tensor&, float, const RopeSpec&, const Tensor&,
-                            const Tensor&, const Tensor&, std::int32_t, bool,
-                            const Csa2CompressedTrackBinding&, const Csa2KvFormat&,
-                            const ExecutionView&) {
-    throw std::logic_error("csa2_index_key_prepare: not yet implemented on sm12x");
-}
-
 std::size_t csa2_sparse_indexer_workspace_capacity_bytes(Csa2IndexerGeometry geometry,
                                                          context::KvQuantFormat index_k_quant,
                                                          std::int32_t batch_size,
@@ -1025,8 +1005,12 @@ std::size_t csa2_sparse_indexer_workspace_capacity_bytes(Csa2IndexerGeometry geo
                                                          std::int32_t max_tokens,
                                                          std::int32_t sm_count) {
     const std::int32_t sms = sm_count > 0 ? sm_count : target_hw::kChipProfile.sm_count;
-    return common::compute_csa2_indexer_workspace_bytes(geometry, index_k_quant, batch_size,
-                                                        min_tokens, max_tokens, sms);
+    auto bytes = common::compute_csa2_indexer_workspace_bytes(
+        geometry, index_k_quant, batch_size, min_tokens, max_tokens, sms);
+    if (geometry.top_k == 512 && index_k_quant != context::KvQuantFormat::None) {
+        bytes += sm12x_attn::csa::pipeline_bytes(std::size_t(batch_size) * max_tokens, sms);
+    }
+    return bytes;
 }
 
 std::size_t csa2_sparse_indexer_ragged_workspace_capacity_bytes(
@@ -1038,27 +1022,6 @@ std::size_t csa2_sparse_indexer_ragged_workspace_capacity_bytes(
     }
     return csa2_sparse_indexer_workspace_capacity_bytes(geometry, index_k_quant, 1, min_tokens,
                                                         max_tokens, sm_count);
-}
-
-void csa2_sparse_indexer(const Tensor&, const Tensor&, const Csa2CompressedTrackBinding&,
-                         const Tensor&, const Tensor&, const Tensor&, Csa2IndexerGeometry,
-                         WorkspaceArena&, Csa2IndexerSelection&, const ExecutionView&) {
-    throw std::logic_error("csa2_sparse_indexer (batched): not yet implemented on sm12x");
-}
-
-void csa2_sparse_indexer(const Tensor&, const Tensor&, const Csa2CompressedTrackBinding&,
-                         const RaggedBatchView&, Csa2IndexerGeometry, WorkspaceArena&,
-                         Csa2IndexerSelection&, const ExecutionView&) {
-    throw std::logic_error("csa2_sparse_indexer (ragged): not yet implemented on sm12x");
-}
-
-void csa2_candidate_block_merge(const Tensor&, Csa2CandidateBlockSelection&, const ExecutionView&) {
-    throw std::logic_error("csa2_candidate_block_merge: not yet implemented on sm12x");
-}
-
-void csa2_index_topk_merge(const Tensor&, std::uint32_t, std::uint32_t, std::uint32_t,
-                           Csa2IndexerSelection&, const ExecutionView&) {
-    throw std::logic_error("csa2_index_topk_merge: not yet implemented on sm12x");
 }
 
 std::size_t csa2_attention_workspace_capacity_bytes(Csa2Geometry geometry,

@@ -190,7 +190,7 @@ TEST_CASE("GPU MoE route_tokens matches FP64 reference across policies, shapes, 
         check_routing_case(ctx, sqrt_spec, T, 4000 + T, T == 48, true, T != 1);
     }
     sqrt_spec.hidden = 256;
-    for (int T : {512, 2048}) { check_routing_case(ctx, sqrt_spec, T, 4800 + T, true, true, true); }
+    for (int T : {256, 512, 2048}) { check_routing_case(ctx, sqrt_spec, T, 4800 + T, true, true, true); }
     sqrt_spec.hidden = 5120;
     sqrt_spec.experts = 128;
     sqrt_spec.top_k = 3;

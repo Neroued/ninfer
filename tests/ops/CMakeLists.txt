@@ -30,6 +30,8 @@ if(TARGET ninfer_ops_base AND TARGET ninfer_ops_linear)
 endif()
 
 if(TARGET ninfer_ops_attention)
+  ninfer_add_ops_test(test_ops_attention_csa2_comp_idx attention/test_csa2_comp_idx.cu
+    LIBS ninfer_ops_attention)
   ninfer_add_ops_test(test_ops_attention_kpool_mla attention/test_kpool_mla.cu
     LIBS ninfer_ops_attention)
   ninfer_add_ops_test(test_ops_attention_noncausal attention/test_attention_noncausal.cu

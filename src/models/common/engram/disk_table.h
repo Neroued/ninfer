@@ -1,9 +1,11 @@
 #pragma once
 
 #include "common/engram/types.h"
+#include "ninfer/artifact/reader.h"
 #include "ninfer/core/read_queue.h"
 
 #include <memory>
+#include <string_view>
 
 namespace ninfer::models::common::engram {
 
@@ -35,6 +37,9 @@ struct DiskStats {
 class DiskTable final : public RowTable {
 public:
     explicit DiskTable(std::span<const TableFile> tables, DiskOptions options = {});
+    explicit DiskTable(std::span<const TableExtents> tables, DiskOptions options = {});
+    DiskTable(const artifact::Reader& reader, std::span<const std::string_view> object_ids,
+              DiskOptions options = {});
     ~DiskTable() override;
 
     [[nodiscard]] bool gather(const LookupBatch&, std::span<std::byte> output,

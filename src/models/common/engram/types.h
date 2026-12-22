@@ -26,6 +26,18 @@ struct TableFile {
     std::uint64_t offset = 0;
 };
 
+struct FileExtent {
+    std::filesystem::path path;
+    std::uint64_t offset = 0;
+    std::uint64_t bytes  = 0;
+};
+
+// Multi-file logical extent for one sharded Engram layer (e.g. across 32 GB v3 .part files).
+struct TableExtents {
+    std::uint32_t rows = 0;
+    std::vector<FileExtent> segments;
+};
+
 // Layer-major so each layer is a contiguous U8 [264, 24, T] L1 operand.
 // Inactive tokens retain their official all-pad hashes but gather as zero bytes.
 struct LookupBatch {

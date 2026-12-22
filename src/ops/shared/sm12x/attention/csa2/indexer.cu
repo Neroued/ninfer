@@ -160,6 +160,10 @@ struct Buffer {
 
     __device__ void finish(Histogram& hist, Selection out, Key* dst, int width, int* bins) {
         prune(hist, out.k);
+        if (dst && !bins) {
+            for (int i = threadIdx.x; i < width; i += threads) dst[i] = i < size ? keys[i] : 0;
+            return;
+        }
         if (dst) {
             hist.bins[threadIdx.x] = 0;
             __syncthreads();
@@ -172,9 +176,17 @@ struct Buffer {
             bins[threadIdx.x] = hist.bins[threadIdx.x];
             __syncthreads();
         } else {
-            for (int i = size + threadIdx.x; i < out.k; i += threads) keys[i] = 0;
-            __syncthreads();
-            publish_selection(keys, out);
+            // Sort only live keys. On short CP rows scores are still exact,
+            // including the pinned block, but most of the list is padding.
+            for (int i = size + threadIdx.x; i < out.k; i += threads) {
+                out.ids[i] = -1;
+                if (out.keys) out.keys[i] = 0;
+            }
+            if (size) {
+                out.k = size;
+                publish_selection(keys, out);
+            } else if (!threadIdx.x)
+                *out.count = 0;
         }
     }
 };
@@ -182,6 +194,14 @@ struct Buffer {
 __device__ void enumerate(Selection out, int n) {
     if (!threadIdx.x) *out.count = n;
     for (int i = threadIdx.x; i < out.k; i += threads) out.ids[i] = i < n ? i : -1;
+}
+
+__device__ void clear_selection(Selection out) {
+    if (!threadIdx.x) *out.count = 0;
+    for (int i = threadIdx.x; i < out.k; i += threads) {
+        out.ids[i] = -1;
+        if (out.keys) out.keys[i] = 0;
+    }
 }
 
 template <Format F, bool Source>
@@ -195,6 +215,11 @@ __global__ void score_kernel(Index a) {
     __shared__ Histogram hist;
     int q = blockIdx.x / a.splits, split = blockIdx.x % a.splits;
     int vis = a.visible(q), n = a.length(q, vis);
+    if (!vis && a.splits == 1) {
+        clear_selection(a.slots.row(q));
+        if constexpr (Source) clear_selection(a.blocks.row(q));
+        return;
+    }
     int fan = a.fanout(n);
     if (split >= fan) return;
     bool dense = Source && a.dense_candidates(n);
@@ -262,7 +287,7 @@ __global__ void finish_kernel(Index a, int slot_parents = 0, int all_parents = 0
     const Key* src;
     if constexpr (Tree) {
         Partition part(a, q);
-        if (blockIdx.y && a.dense_candidates(part.n)) return;
+        if (!a.visible(q) || (blockIdx.y && a.dense_candidates(part.n))) return;
         fan = part.parents(blockIdx.y);
         if (fan <= 1) return;
         src = a.parents + size_t(q) * all_parents * parent_stride +
@@ -282,7 +307,9 @@ __global__ void finish_kernel(Index a, int slot_parents = 0, int all_parents = 0
     __syncthreads();
     int digit = 0;
     Key cut   = 0;
-    if (n > out.k) {
+    // A short reduction fits entirely in the final CTA. Avoid generating
+    // and reloading a second level of histograms for these rows.
+    if (n > out.k && (!Tree || n > parent_keys)) {
         auto bins = reinterpret_cast<const int*>(src + n);
         int sum   = 0;
 #pragma unroll 8
@@ -391,12 +418,20 @@ void index(const Tensor& q, const Tensor& weights, const Csa2CompressedTrackBind
     a.splits      = std::max(1, std::min(budget, exec.multiprocessor_count() * 2) / b.n);
     // With many independent rows, irregular filtered loads pay the cost
     // of shared staging without sharing K. Keep those tiles register-direct.
-    // MXFP4 source tiles need enough four-query CTAs for two full
-    // resident waves. Below that point one CTA per row fills the grid.
-    const int sms = exec.multiprocessor_count();
-    const bool direct =
-        b.n >= sms * 2 &&
-        (a.filter || (fmt.index_k_quant == mx && (!a.blocks.ids || b.n < sms * 16)));
+    // A single rank has twice the dense candidate frontier of a CP pair.
+    // Prefer direct CTA-wide selection for MXFP4 in that regime, or if a
+    // four-query grid cannot sustain two resident waves.
+    const int sms            = exec.multiprocessor_count();
+    constexpr int query_tile = 4;
+    const bool short_tile    = !b.cu && b.t >= query_tile && b.t < 2 * query_tile;
+    const bool independent   = a.filter && b.t >= query_tile;
+    // Short verify windows have only one full shared tile per sequence.
+    // Avoid a third reduction when direct CTAs already cover the machine.
+    const bool verify = short_tile && ((!a.blocks.ids && b.n < 2 * query_tile) ||
+                                       (a.blocks.ids && p.cp == 1 && b.n >= sms));
+    const bool direct = independent || verify ||
+                        (b.n >= sms * 2 && fmt.index_k_quant == mx &&
+                         (!a.blocks.ids || p.cp == 1 || b.n < sms * 16));
     if (!direct && g.top_k == 512 && (!a.blocks.ids || a.blocks.k == 2048) &&
         fmt.index_k_quant != bf) {
         a.shared  = !b.cu && b.t >= 4 && !a.filter;

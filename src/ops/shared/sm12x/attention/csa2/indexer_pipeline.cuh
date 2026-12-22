@@ -218,8 +218,12 @@ struct Partition {
         n          = length;
         int chunks = max(1, (n + 3) / 4);
         int each   = (chunks + a.splits - 1) / a.splits;
-        width      = each * 4;
-        fan        = (chunks + each - 1) / each;
+        // A full leaf covers sixteen 32-slot chunks. Align medium rows
+        // to that frontier instead of producing a nearly empty last parent.
+        constexpr int leaf_chunks = 512 / 32;
+        if (each > leaf_chunks / 2 && each < leaf_chunks) each = leaf_chunks;
+        width = each * 4;
+        fan   = (chunks + each - 1) / each;
         // A single leaf can defer the exact boundary to the parent CTA.
         sw = min(width * 8, a.splits == 1 ? leaf_slots : 512);
         bw = min(width, a.splits == 1 ? block_queue : 2048);
@@ -253,7 +257,7 @@ __global__ void pipeline_kernel(Index a) {
     }
     int q = first + warp % Width;
     Partition part(a, first);
-    if (split >= part.fan) return;
+    if (!part.n || split >= part.fan) return;
     int row = a.b.rows[seq], end = min(part.n, (split + 1) * part.width),
         begin = split * part.width;
     int vis   = 0;
@@ -299,7 +303,7 @@ __global__ void pipeline_kernel(Index a) {
         else
             __syncwarp();
     }
-    if (!valid) return;
+    if (!valid || !vis) return;
     if (ns > part.sw) queue.compact(queue.keys, ns, 512);
     __syncwarp();
     for (int i = lane; i < part.sw; i += 32) leaf[split * part.sw + i] = i < ns ? queue.keys[i] : 0;
@@ -319,6 +323,10 @@ __global__ void parent_kernel(Index a, int slot_parents, int all_parents) {
     bool blocks = parent >= slot_parents;
     if (blocks) parent -= slot_parents;
     Partition part(a, q);
+    if (!part.n || !a.visible(q)) {
+        if (!parent) clear_selection((blocks ? a.blocks : a.slots).row(q));
+        return;
+    }
     if (blocks && a.dense_candidates(part.n)) {
         if (!parent) enumerate(a.blocks.row(q), a.length(q, a.visible(q)));
         return;
@@ -351,5 +359,7 @@ __global__ void parent_kernel(Index a, int slot_parents, int all_parents) {
             size_t(q) * all_parents * parent_stride + (blocks ? slot_parents * parent_stride : 0);
     int width = min(k, part.total(blocks));
     top.finish(hist, out, fan == 1 ? nullptr : dst + parent * width, width,
-               fan == 1 ? nullptr : reinterpret_cast<int*>(dst + fan * width + parent * extra));
+               fan * width <= parent_keys
+                   ? nullptr
+                   : reinterpret_cast<int*>(dst + fan * width + parent * extra));
 }

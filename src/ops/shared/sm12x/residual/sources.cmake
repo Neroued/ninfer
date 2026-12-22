@@ -1,4 +1,6 @@
 set(NINFER_SM12X_RESIDUAL_NON_RDC_SOURCES
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/residual/engram/dequant.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/residual/engram/gated_residual.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/residual/mhc/launch.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/residual/dynamic_grouped_conv/dynamic_grouped_conv.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/residual/gated_residual/norm_combine.cu"

@@ -197,9 +197,26 @@ void append_media_part(ChatMessage& msg, std::string kind, std::string uri) {
     msg.parts.push_back(std::move(p));
 }
 
-bool is_valid_reasoning_effort(std::string_view v) noexcept {
-    return v == "none" || v == "minimal" || v == "low" || v == "medium" || v == "high" ||
-           v == "xhigh" || v == "max";
+std::string parse_effort(Val value, std::string_view path, bool template_kwarg = false) {
+    if (value.is_string()) {
+        const auto raw  = value.as_string();
+        const auto name = template_kwarg ? detail::canonical_effort(raw) : raw;
+        if (name == "none" || name == "minimal" || name == "low" || name == "medium" ||
+            name == "high" || name == "xhigh" || name == "max")
+            return std::string(name);
+        if (!name.empty() && name.find_first_not_of("0123456789") == name.npos) {
+            if (name == "100" || (name.size() <= 2 && name.front() != '0'))
+                return std::string(name);
+        } else if (template_kwarg) {
+            // Other named template options belong to the selected frontend.
+            return {};
+        }
+    } else if (const auto n = value.try_u64(); n && *n >= 1 && *n <= 100) {
+        return std::to_string(*n);
+    }
+    bad_request("reasoning effort must be none, minimal, low, medium, high, xhigh, max "
+                "or an integer in [1, 100]",
+                std::string(path));
 }
 
 std::optional<bool> parse_optional_bool(Val obj, std::string_view key, std::string_view ptr) {
@@ -535,24 +552,11 @@ void parse_template_and_thinking_options(Val r, CanonicalRequest& req,
 
     const Val effort_v = r.find("reasoning_effort");
     if (effort_v.valid() && !effort_v.is_null()) {
-        if (!effort_v.is_string() || !is_valid_reasoning_effort(effort_v.as_string())) {
-            bad_request("reasoning_effort must be one of none, minimal, low, medium, high, xhigh, "
-                        "or max",
-                        "/reasoning_effort");
-        }
-        req.reasoning_effort = std::string(effort_v.as_string());
+        req.reasoning_effort = parse_effort(effort_v, "/reasoning_effort");
     } else if (responses_mode) {
-        if (const Val robj = r.find("reasoning"); robj.is_object()) {
-            const Val ev = robj.find("effort");
-            if (ev.valid() && !ev.is_null()) {
-                if (!ev.is_string() || !is_valid_reasoning_effort(ev.as_string())) {
-                    bad_request("reasoning.effort must be one of none, minimal, low, medium, "
-                                "high, xhigh, or max",
-                                "/reasoning/effort");
-                }
-                req.reasoning_effort = std::string(ev.as_string());
-            }
-        }
+        const auto effort = r.find("reasoning").find("effort");
+        if (effort && !effort.is_null())
+            req.reasoning_effort = parse_effort(effort, "/reasoning/effort");
     }
 
     const Val ctk = r.find("chat_template_kwargs");
@@ -577,14 +581,12 @@ void parse_template_and_thinking_options(Val r, CanonicalRequest& req,
 
         const Val nested_effort = ctk.find("reasoning_effort");
         if (nested_effort.valid() && !nested_effort.is_null()) {
-            if (!nested_effort.is_string()) {
-                bad_request("chat_template_kwargs.reasoning_effort must be a string",
-                            "/chat_template_kwargs/reasoning_effort");
-            }
-            const auto effort = detail::canonical_effort(nested_effort.as_string());
+            const auto effort =
+                parse_effort(nested_effort, "/chat_template_kwargs/reasoning_effort",
+                             /*template_kwarg=*/true);
             if (req.reasoning_effort && *req.reasoning_effort != effort)
                 bad_request("conflicting reasoning_effort values", "/reasoning_effort");
-            if (is_valid_reasoning_effort(effort)) req.reasoning_effort = effort;
+            if (!effort.empty()) req.reasoning_effort = effort;
         }
     }
 

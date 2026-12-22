@@ -108,7 +108,7 @@ struct Validation {
         require(is_device_memory(kind) && id == device, "operand on wrong device");
     }
 
-    std::array<Range, 12> inputs{}, outputs{};
+    std::array<Range, 16> inputs{}, outputs{};
     int input_count = 0, output_count = 0;
 
     Range tensor(const Tensor& t, DType type, std::initializer_list<int> dims, const char* name) {
@@ -154,15 +154,18 @@ struct Validation {
         const auto& f = w.projection;
         check_device(f.memory_kind, f.device_id);
         const int kRows = g.projection_rows(), kWidth = g.residual_width();
-        require(f.qtype == QType::BF16 && f.layout == QuantLayout::Contiguous && f.ndim == 2 &&
+        const bool is_bf16 = f.qtype == QType::BF16;
+        const bool is_fp32 = f.qtype == QType::FP32;
+        const std::size_t elem_bytes = is_fp32 ? 4ULL : 2ULL;
+        require((is_bf16 || is_fp32) && f.layout == QuantLayout::Contiguous && f.ndim == 2 &&
                     f.n == kRows && f.k == kWidth && f.shape[0] == kRows && f.shape[1] == kWidth &&
                     f.shape[2] == 1 && f.shape[3] == 1 && f.padded_shape[0] == kRows &&
                     f.padded_shape[1] == kWidth && f.padded_shape[2] == 1 &&
                     f.padded_shape[3] == 1 && !f.qhigh && !f.scales && f.high_plane_bytes == 0 &&
                     f.group_size == 0 && f.group == 0 &&
-                    f.payload_bytes >= std::size_t(kRows) * kWidth * 2 && aligned(f.qdata),
-                "projection requires compact BF16 [S*(S+2), S*H]");
-        inputs[input_count++] = range_of(f.qdata, std::size_t(kRows) * kWidth * 2);
+                    f.payload_bytes >= std::size_t(kRows) * kWidth * elem_bytes && aligned(f.qdata),
+                "projection requires compact BF16 or FP32 [S*(S+2), S*H]");
+        inputs[input_count++] = range_of(f.qdata, std::size_t(kRows) * kWidth * elem_bytes);
         parameter(w.base, {kRows}, "base");
         parameter(w.scale, {3}, "scale");
         parameter(w.gamma, {g.hidden}, "gamma");
@@ -217,7 +220,8 @@ std::size_t capacity(Form form, MhcGeometry g, int first, int last, int sm) {
 
 Dispatch validate(const Request& request, WorkspaceArena* arena, int device_id) {
     auto& [form, x, block, c, weights, p, updated, outputs, final_gamma, final_epsilon, hidden,
-           mean_tap]     = request;
+           mean_tap, external_pre_mix, collapse_pre_mix, round_collapse_to_bf16,
+           collapsed_pre_norm_out] = request;
     const bool expand    = form == Form::ExpandPre;
     const auto& geometry = expand ? *updated : x;
     const MhcGeometry g{geometry.ne[0], geometry.ne[1]};
@@ -246,15 +250,28 @@ Dispatch validate(const Request& request, WorkspaceArena* arena, int device_id) 
     if (weights) {
         parameters(*p);
         v.weights(*weights);
-        o.projection = weights->projection.qdata;
-        o.base       = weights->base.data;
-        o.scale      = weights->scale.data;
-        o.gamma      = weights->gamma.data;
-        o.base_type  = weights->base.dtype;
-        o.scale_type = weights->scale.dtype;
-        o.gamma_type = weights->gamma.dtype;
-        o.parameters = *p;
+        o.projection      = weights->projection.qdata;
+        o.projection_type = weights->projection.qtype == QType::FP32 ? DType::FP32 : DType::BF16;
+        o.base            = weights->base.data;
+        o.scale           = weights->scale.data;
+        o.gamma           = weights->gamma.data;
+        o.base_type       = weights->base.dtype;
+        o.scale_type      = weights->scale.dtype;
+        o.gamma_type      = weights->gamma.dtype;
+        o.parameters      = *p;
     }
+    if (external_pre_mix && external_pre_mix->data) {
+        require(weights != nullptr && outputs != nullptr,
+                "external_pre_mix requires pre/expand_pre/post_pre form");
+        v.input(*external_pre_mix, DType::FP32, {kStreams, m}, "external pre_mix");
+        o.external_pre_mix = static_cast<const float*>(external_pre_mix->data);
+    }
+    if (collapse_pre_mix && collapse_pre_mix->data) {
+        require(final_gamma != nullptr, "collapse_pre_mix requires post_mean_norm form");
+        v.input(*collapse_pre_mix, DType::FP32, {kStreams, m}, "collapse pre_mix");
+        o.collapse_pre_mix = static_cast<const float*>(collapse_pre_mix->data);
+    }
+    o.round_collapse_to_bf16 = round_collapse_to_bf16;
     if (updated) {
         // Shapes/strides are checked independently below, so pointer equality implies exact view.
         v.output(*updated, DType::BF16, {kHidden, kStreams, m}, "updated residual",
@@ -269,6 +286,14 @@ Dispatch validate(const Request& request, WorkspaceArena* arena, int device_id) 
         o.output    = outputs->block_input.data;
         o.next_post = static_cast<float*>(outputs->coefficients.post.data);
         o.next_mix  = static_cast<float*>(outputs->coefficients.mix.data);
+        if (outputs->coefficients.pre.data) {
+            v.output(outputs->coefficients.pre, DType::FP32, {kStreams, m},
+                     "next pre coefficients");
+            o.next_pre = static_cast<float*>(outputs->coefficients.pre.data);
+        } else {
+            require(o.external_pre_mix == nullptr,
+                    "external_pre_mix requires non-empty out.coefficients.pre");
+        }
     }
     if (final_gamma) {
         require(final_epsilon > 0 && std::isfinite(final_epsilon),
@@ -279,6 +304,11 @@ Dispatch validate(const Request& request, WorkspaceArena* arena, int device_id) 
         o.gamma_type                = final_gamma->dtype;
         o.output                    = hidden->data;
         o.parameters.branch_epsilon = final_epsilon;
+        if (collapsed_pre_norm_out && collapsed_pre_norm_out->data) {
+            v.output(*collapsed_pre_norm_out, DType::BF16, {kHidden, m},
+                     "collapsed pre-norm output");
+            o.collapsed_pre_norm_out = collapsed_pre_norm_out->data;
+        }
     }
     if (mean_tap && mean_tap->data) {
         const auto& tap = *mean_tap;

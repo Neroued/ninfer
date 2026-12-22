@@ -475,6 +475,13 @@ RopeDeviceParams validate_and_build_rope_params(const Tensor& positions, const R
     if (rotary_dim <= 0 || (rotary_dim & 1) != 0 || rotary_dim > head_dim) {
         throw std::invalid_argument(std::string(op_name) + ": invalid rotary_dim");
     }
+    if (spec.rotary_offset < 0 || spec.rotary_offset + rotary_dim > head_dim) {
+        throw std::invalid_argument(std::string(op_name) + ": invalid rotary_offset");
+    }
+    if (spec.rotary_offset != 0 || spec.inverse) {
+        throw std::logic_error(std::string(op_name) +
+                               ": rotary_offset and inverse RoPE not yet implemented on CUDA target");
+    }
 
     int hk       = 0;
     q_tok_stride = tokens > 0 ? static_cast<std::size_t>(q.nb[2]) : 0ULL;

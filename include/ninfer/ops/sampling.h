@@ -26,6 +26,7 @@ enum SamplePurpose : std::int32_t {
     kSamplePurposeSpeculativeCorrection = 3,
     kSamplePurposeSpeculativeBonus      = 4,
     kSamplePurposeDFlash2Proposal       = 5,
+    kSamplePurposeDSparkProposal        = 6,
 };
 
 // Bit-packed vocabulary grammar mask (1 bit = allowed, 0 = masked out).
@@ -212,5 +213,61 @@ void increment_token_counts(const Tensor& token_ids, Tensor& token_counts,
 void increment_token_counts_batch(const Tensor& token_ids, const Tensor& valid_columns,
                                   const Tensor& slots, Tensor& token_counts,
                                   const ExecutionView& exec);
+
+// ============================================================================
+// DSpark Draft Head & Exact Speculative Rejection Sampling
+// ============================================================================
+
+// Workspace sizing for dspark_markov_candidates over [1, max_batch] rows.
+[[nodiscard]] std::size_t dspark_markov_candidates_workspace_capacity_bytes(
+    std::int32_t physical_rows, std::int32_t max_batch, std::int32_t candidates,
+    CandidateFormat format = CandidateFormat::Keys);
+
+// Fused base_logits + markov_head @ markov_embed -> top-K candidate keys (+ optional LSE).
+// VocabTP-ready: local row v in [0, V_local) carries global token ID token_begin + v.
+//   base_logits:   contiguous Device BF16 or FP32 [V_local, B]
+//   markov_embed:  contiguous Device BF16 [rank, B] (from embedding lookup of previous token)
+//   markov_head:   Device Weight BF16 Contiguous [V_local, rank]
+//   configs:       nullptr (greedy K=1) or Device SamplingConfig[B]
+//   drafts:        empty or Device I32 [D, B] supplying penalty overlay drafts[0:step_index, b]
+//   step_index:    current draft step in [0, D] for penalty overlay (0 when drafts empty)
+//   live_rows:     optional Device I32 [B] (0/1); inactive rows emit empty sentinel keys
+//   out:           contiguous Device I64 [K + (has_lse ? 1 : 0), 1, B], K in {1, 20}
+void dspark_markov_candidates(const Tensor& base_logits, const Tensor& markov_embed,
+                              const Weight& markov_head, std::int32_t token_begin,
+                              std::int32_t token_domain, const SamplingConfig* configs,
+                              const Tensor& drafts, std::int32_t step_index,
+                              const Tensor& live_rows, CandidateFormat format, Tensor& out,
+                              WorkspaceArena& workspace, const ExecutionView& exec);
+
+// DSpark pre-norm confidence head (zero workspace, Graph-safe):
+//   out_confidence[c] = sum_i FP32(proj[i]) * FP32(hidden[i, c])
+//                     + sum_j FP32(proj[H + j]) * FP32(markov_embeds[j, c])
+//   hidden:         contiguous Device BF16 [H, K, B] (or [H, N]) — MUST be pre-post_norm collapsed state
+//   markov_embeds:  contiguous Device BF16 [rank, K, B] (or [rank, N]) matching outer shape of hidden
+//   proj:           contiguous Device FP32 or BF16 [H + rank]
+//   out_confidence: contiguous Device FP32 [K, B] (or [N])
+void dspark_confidence_head(const Tensor& hidden, const Tensor& markov_embeds, const Tensor& proj,
+                            Tensor& out_confidence, const ExecutionView& exec);
+
+// Exact lossless speculative rejection sampling for arbitrary proposal distribution Q with
+// counter-based RNG decoupling via step_nonces (prevents RNG draw reuse after rejected steps).
+//   keys:                   Device I64 [K_t, W, B, R] (W = D + 1, R = 1..16)
+//   drafts:                 Device I32 [D, B]
+//   proposal_candidate_ids: Device I32 [K_q, D, B] (support token IDs for Q; -1 for empty entries)
+//   proposal_probs:         Device FP32 [K_q, D, B] (normalized probabilities Q over proposal support)
+//   current_extents:        Device I32 [B] in [0, D]
+//   base_positions:         Device I32 [B]
+//   step_nonces:            optional Device U64 [B] mixed into RNG subkey per verify step (empty => 0)
+//   licensed_tokens:        Device I32 [W, B]
+//   licensed_counts:        Device I32 [B] in [1, W]
+//   live_rows:              optional Device I32 [B] (0/1)
+void accept_vocabulary_candidates_exact(const Tensor& keys, const SamplingConfig* configs,
+                                        const Tensor& drafts, const Tensor& proposal_candidate_ids,
+                                        const Tensor& proposal_probs, const Tensor& current_extents,
+                                        const Tensor& base_positions, const Tensor& step_nonces,
+                                        Tensor& licensed_tokens, Tensor& licensed_counts,
+                                        const LogprobOutputs& logprobs, const Tensor& live_rows,
+                                        const ExecutionView& exec);
 
 } // namespace ninfer::ops

@@ -13,7 +13,7 @@
 
 namespace ninfer::ops {
 
-inline constexpr std::size_t kMaxPagedTrackPlanes = 6;
+inline constexpr std::size_t kMaxPagedTrackPlanes = 8;
 
 // Compact Ragged multi-sequence batch descriptor (Device-resident index vectors).
 // L1 Compact Ragged Invariant:

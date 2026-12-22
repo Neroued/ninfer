@@ -177,4 +177,185 @@ void reference_l2norm_f64(std::span<const std::uint16_t> x, std::int32_t d, std:
     }
 }
 
+void reference_rope_1d_f64(std::span<const std::uint16_t> x_bf16,
+                           std::span<const std::int32_t> positions, std::int32_t head_dim,
+                           std::int32_t heads, const RopeSpec& spec,
+                           std::span<const float> inv_freq, std::vector<double>& out_f64) {
+    const auto T          = static_cast<std::int32_t>(positions.size());
+    const std::int32_t rd = spec.rotary_dim == 0 ? head_dim : spec.rotary_dim;
+    const std::int32_t off = spec.rotary_offset;
+    const std::int32_t half_r = rd / 2;
+    out_f64.resize(x_bf16.size());
+    for (std::size_t i = 0; i < x_bf16.size(); ++i) {
+        out_f64[i] = static_cast<double>(bf16_bits_to_float(x_bf16[i]));
+    }
+    const double log_theta = std::log(static_cast<double>(spec.theta));
+    const double att_scale = static_cast<double>(spec.attention_scale);
+    for (std::int32_t t = 0; t < T; ++t) {
+        const double pos = static_cast<double>(positions[static_cast<std::size_t>(t)]);
+        for (std::int32_t pair = 0; pair < half_r; ++pair) {
+            const double freq =
+                !inv_freq.empty()
+                    ? static_cast<double>(inv_freq[static_cast<std::size_t>(pair)])
+                    : std::exp(-log_theta * (2.0 * static_cast<double>(pair) / static_cast<double>(rd)));
+            const double angle = pos * freq;
+            const double c     = std::cos(angle) * att_scale;
+            const double s     = (spec.inverse ? -std::sin(angle) : std::sin(angle)) * att_scale;
+            const std::int32_t i0 =
+                off + (spec.layout == RopeLayout::Interleaved ? (2 * pair) : pair);
+            const std::int32_t i1 =
+                off + (spec.layout == RopeLayout::Interleaved ? (2 * pair + 1) : (pair + half_r));
+            for (std::int32_t h = 0; h < heads; ++h) {
+                const std::size_t base =
+                    (static_cast<std::size_t>(t) * static_cast<std::size_t>(heads) +
+                     static_cast<std::size_t>(h)) *
+                    static_cast<std::size_t>(head_dim);
+                const double x0 = out_f64[base + static_cast<std::size_t>(i0)];
+                const double x1 = out_f64[base + static_cast<std::size_t>(i1)];
+                out_f64[base + static_cast<std::size_t>(i0)] = x0 * c - x1 * s;
+                out_f64[base + static_cast<std::size_t>(i1)] = x1 * c + x0 * s;
+            }
+        }
+    }
+}
+
+void reference_dspark_markov_logits_f64(std::span<const double> base_logits,
+                                        std::span<const std::uint16_t> markov_embed_bf16,
+                                        std::span<const std::uint16_t> markov_head_bf16,
+                                        std::int32_t vocab_size, std::int32_t rank,
+                                        std::int32_t batch_size, std::vector<double>& out_f64) {
+    const auto V = static_cast<std::size_t>(vocab_size);
+    const auto R = static_cast<std::size_t>(rank);
+    const auto B = static_cast<std::size_t>(batch_size);
+    out_f64.resize(B * V);
+    for (std::size_t b = 0; b < B; ++b) {
+        for (std::size_t v = 0; v < V; ++v) {
+            double acc = base_logits[b * V + v];
+            for (std::size_t r = 0; r < R; ++r) {
+                acc += static_cast<double>(bf16_bits_to_float(markov_head_bf16[v * R + r])) *
+                       static_cast<double>(bf16_bits_to_float(markov_embed_bf16[b * R + r]));
+            }
+            out_f64[b * V + v] = acc;
+        }
+    }
+}
+
+void reference_dspark_confidence_head_f64(std::span<const std::uint16_t> hidden_bf16,
+                                          std::span<const std::uint16_t> markov_embeds_bf16,
+                                          std::span<const double> proj_f64, std::int32_t hidden,
+                                          std::int32_t rank, std::int32_t columns,
+                                          std::vector<double>& out_f64) {
+    const auto H = static_cast<std::size_t>(hidden);
+    const auto R = static_cast<std::size_t>(rank);
+    const auto C = static_cast<std::size_t>(columns);
+    out_f64.resize(C);
+    for (std::size_t c = 0; c < C; ++c) {
+        double acc = 0.0;
+        for (std::size_t i = 0; i < H; ++i) {
+            acc += proj_f64[i] * static_cast<double>(bf16_bits_to_float(hidden_bf16[c * H + i]));
+        }
+        for (std::size_t j = 0; j < R; ++j) {
+            acc += proj_f64[H + j] *
+                   static_cast<double>(bf16_bits_to_float(markov_embeds_bf16[c * R + j]));
+        }
+        out_f64[c] = acc;
+    }
+}
+
+double reference_dspark_uniform_f64(std::uint64_t seed, std::int32_t pos, std::int32_t purpose,
+                                    std::uint64_t step_nonce) noexcept {
+    // SplitMix64 counter-based hash decoupling (seed, pos, purpose, step_nonce).
+    auto mix = [](std::uint64_t z) noexcept {
+        z += 0x9E3779B97F4A7C15ULL;
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    };
+    std::uint64_t h = mix(seed ^ (step_nonce * 0xD6E8FEB86659FD93ULL));
+    h               = mix(h ^ static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos)));
+    h               = mix(h ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(purpose)) << 32));
+    return static_cast<double>(h >> 11) * (1.0 / 9007199254740992.0); // [0, 1) with 53-bit precision
+}
+
+DSparkAcceptResult reference_dspark_accept_exact_f64(
+    std::span<const double> target_probs, std::span<const double> proposal_probs,
+    std::span<const std::int32_t> drafts, std::int32_t vocab_size, std::int32_t current_extent,
+    std::int32_t base_position, std::uint64_t seed, std::uint64_t step_nonce, bool greedy) {
+    DSparkAcceptResult res;
+    const auto V = static_cast<std::size_t>(vocab_size);
+    auto argmax_dist = [&](std::span<const double> dist) -> std::int32_t {
+        std::int32_t best = 0;
+        for (std::size_t v = 1; v < dist.size(); ++v) {
+            if (dist[v] > dist[static_cast<std::size_t>(best)]) {
+                best = static_cast<std::int32_t>(v);
+            }
+        }
+        return best;
+    };
+    auto sample_dist = [&](std::span<const double> dist, double u) -> std::int32_t {
+        double cdf = 0.0;
+        for (std::size_t v = 0; v < dist.size(); ++v) {
+            cdf += dist[v];
+            if (u < cdf) { return static_cast<std::int32_t>(v); }
+        }
+        return static_cast<std::int32_t>(dist.size() - 1);
+    };
+
+    for (std::int32_t step = 0; step < current_extent; ++step) {
+        const auto p_row = target_probs.subspan(static_cast<std::size_t>(step) * V, V);
+        const auto q_row = proposal_probs.subspan(static_cast<std::size_t>(step) * V, V);
+        const std::int32_t d = drafts[static_cast<std::size_t>(step)];
+        if (greedy) {
+            const std::int32_t tok = argmax_dist(p_row);
+            if (tok == d) {
+                res.licensed_tokens.push_back(d);
+            } else {
+                res.licensed_tokens.push_back(tok);
+                res.licensed_count = static_cast<std::int32_t>(res.licensed_tokens.size());
+                res.rejected       = true;
+                return res;
+            }
+            continue;
+        }
+        const double pd = p_row[static_cast<std::size_t>(d)];
+        const double qd = q_row[static_cast<std::size_t>(d)];
+        const double accept_prob = qd <= 0.0 ? 0.0 : std::min(1.0, pd / qd);
+        const double u_acc = reference_dspark_uniform_f64(
+            seed, base_position + step, kSamplePurposeSpeculativeAccept, step_nonce);
+        if (u_acc < accept_prob) {
+            res.licensed_tokens.push_back(d);
+        } else {
+            std::vector<double> residual(V, 0.0);
+            double res_sum = 0.0;
+            for (std::size_t v = 0; v < V; ++v) {
+                residual[v] = std::max(0.0, p_row[v] - q_row[v]);
+                res_sum += residual[v];
+            }
+            if (res_sum > 0.0) {
+                for (double& r : residual) { r /= res_sum; }
+            } else {
+                residual.assign(p_row.begin(), p_row.end());
+            }
+            const double u_cor = reference_dspark_uniform_f64(
+                seed, base_position + step, kSamplePurposeSpeculativeCorrection, step_nonce);
+            res.licensed_tokens.push_back(sample_dist(residual, u_cor));
+            res.licensed_count = static_cast<std::int32_t>(res.licensed_tokens.size());
+            res.rejected       = true;
+            return res;
+        }
+    }
+
+    // All current_extent drafts accepted -> draw bonus token at column current_extent.
+    const auto bonus_row = target_probs.subspan(static_cast<std::size_t>(current_extent) * V, V);
+    if (greedy) {
+        res.licensed_tokens.push_back(argmax_dist(bonus_row));
+    } else {
+        const double u_bon = reference_dspark_uniform_f64(
+            seed, base_position + current_extent, kSamplePurposeSpeculativeBonus, step_nonce);
+        res.licensed_tokens.push_back(sample_dist(bonus_row, u_bon));
+    }
+    res.licensed_count = static_cast<std::int32_t>(res.licensed_tokens.size());
+    return res;
+}
+
 } // namespace ninfer::ops::common

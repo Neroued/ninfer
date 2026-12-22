@@ -13,8 +13,10 @@ class WorkspaceArena;
 namespace ninfer::ops {
 
 struct MoeRoutingInputs {
-    Weight control;         // BF16 [E, H], or [E + 1, H] when TopKSoftmax && has_shared_gate
-    Tensor correction_bias; // FP32 [E] for TopKSigmoid / GroupLimitedTopK; empty for TopKSoftmax
+    Weight control;              // BF16 [E, H], or [E + 1, H] when TopKSoftmax && has_shared_gate
+    Tensor correction_bias;      // FP32 [E] for TopKSigmoid / GroupLimitedTopK / TopKSqrtSoftplus; empty for TopKSoftmax
+    Tensor correction_bias_vl{}; // Optional Device FP32 [E] selection bias for image tokens (used when image_token_mask[t] != 0)
+    Tensor image_token_mask{};   // Optional Device U8 or BOOL [T]; selects correction_bias_vl on non-zero entries
 };
 
 // Startup workspace sizing over inclusive [min_tokens, max_tokens].

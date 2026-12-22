@@ -93,6 +93,9 @@ enum class QType : std::uint16_t {
     INT4_ROW_FP32                = 18,
     INT4_G128_FP32               = 19,
     INT4_G256_FP32               = 20,
+    EXL3_MUL1_B2                 = 21,
+    EXL3_MUL1_B3                 = 22,
+    EXL3_MUL1_B4                 = 23,
 };
 
 // On-disk v3 .ninfer tensor layout descriptors (pure runtime kernel repacks stay private in L1).
@@ -109,6 +112,9 @@ enum class QuantLayout : std::uint16_t {
     RowGroupScale              = 9,
     Ix30KMajorPack32           = 10,
     RowPagedG32_4K             = 11,
+    Exl3TileNMajor             = 12,
+    Exl3TileKMajor             = 13,
+    RowInterleavedMxfp8        = 14,
 };
 
 enum class MatrixScaleOperation : std::uint8_t { None, Divide, Multiply };

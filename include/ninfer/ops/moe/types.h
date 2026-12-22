@@ -47,6 +47,7 @@ enum class MoeRoutingKind : std::uint8_t {
     TopKSoftmax      = 0, // Select top-k logits; softmax over top-k (renormalize=true) or all E; optional sigmoid shared gate
     TopKSigmoid      = 1, // Select by sigmoid(logit) + correction_bias[e]; weight = scaling_factor * sigmoid(logit) / (sum + eps)
     GroupLimitedTopK = 2, // Partition E into num_groups; pick top_k_groups by top-2 score sum, then top_k within selected groups
+    TopKSqrtSoftplus = 3, // Select by sqrt(softplus(logit / gate_temperature)) + bias[e]; weight = scaling_factor * score / (sum + eps)
 };
 
 struct MoeRoutingSpec {
@@ -60,6 +61,7 @@ struct MoeRoutingSpec {
     float normalization_epsilon = 1e-20F;
     std::int32_t num_groups     = 1;     // GroupLimitedTopK: E % num_groups == 0
     std::int32_t top_k_groups   = 1;     // GroupLimitedTopK: 1 <= top_k_groups <= num_groups
+    float gate_temperature      = 1.0F;  // TopKSqrtSoftplus: positive finite logit divisor
 
     friend bool operator==(const MoeRoutingSpec&, const MoeRoutingSpec&) = default;
 };

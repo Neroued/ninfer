@@ -190,7 +190,9 @@ TEST_CASE("GPU MoE route_tokens matches FP64 reference across policies, shapes, 
         check_routing_case(ctx, sqrt_spec, T, 4000 + T, T == 48, true, T != 1);
     }
     sqrt_spec.hidden = 256;
-    for (int T : {256, 512, 2048}) { check_routing_case(ctx, sqrt_spec, T, 4800 + T, true, true, true); }
+    for (int T : {129, 256, 512, 2048}) {
+        check_routing_case(ctx, sqrt_spec, T, 4800 + T, T % 4 == 0, true, true);
+    }
     sqrt_spec.hidden = 5120;
     sqrt_spec.experts = 128;
     sqrt_spec.top_k = 3;
@@ -357,7 +359,7 @@ TEST_CASE("Sqrt-softplus routes feed EP dispatch, packed and fused experts with 
     DeviceContext ctx(0);
     const auto exec   = ctx.compute_view();
     const auto stream = cuda_stream_of(exec);
-    constexpr int H = 256, I = 128, E = 32, K = 3, T = 12;
+    constexpr int H = 256, I = 128, E = 128, K = 3, T = 12;
     constexpr int active = 10, offset = 7, bad_token = 4;
     constexpr auto subset_kind = ExpertSubsetKind::BucketMask32;
     const MoeRoutingSpec spec{

@@ -795,8 +795,8 @@ void run_route_tokens_impl(const Tensor& x, const MoeRoutingSpec& spec,
     const auto ctrl_rows =
         spec.experts + ((spec.kind == MoeRoutingKind::TopKSoftmax && spec.has_shared_gate) ? 1 : 0);
     const auto padded_rows = common::moe_align_up(static_cast<std::size_t>(ctrl_rows), 16);
-    auto* scores           = reinterpret_cast<float*>(
-        workspace.alloc_bytes(padded_rows * static_cast<std::size_t>(T) * sizeof(float)).data);
+    const auto score_count = padded_rows * T * sm12x::moe::decode_partitions(spec, T);
+    auto* scores = reinterpret_cast<float*>(workspace.alloc_bytes(score_count * sizeof(float)).data);
     float* sh_ptr =
         (spec.has_shared_gate && shared_coefficients)
             ? static_cast<float*>(shared_coefficients->data)

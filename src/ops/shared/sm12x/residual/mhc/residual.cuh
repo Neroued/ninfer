@@ -32,6 +32,47 @@ __device__ __forceinline__ void store_mean_tap(Operands o, std::int64_t m, int d
     }
 }
 
+// Produce both the optional confidence input and the norm operand from the
+// same rounded post words. The extra store is independent of RMS rounding.
+template <bool Extended, int Values>
+__device__ __forceinline__ void collapse_post(const Operands& o, std::int64_t m, int d,
+                                              const common::Bf16Vector<Values> (&residual)[4],
+                                              float (&values)[Values], float& square) {
+    common::F32Vector<4> weights{};
+    if constexpr (Extended) {
+        if (o.collapse_pre_mix)
+            weights = common::F32Vector<4>::load(o.collapse_pre_mix + m * 4);
+        else
+            weights = {{.25F, .25F, .25F, .25F}};
+    }
+    common::Bf16Vector<Values> rounded;
+#pragma unroll
+    for (int v = 0; v < Values; ++v) {
+        float value = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float x = __bfloat162float(residual[j].word[v]);
+            if constexpr (Extended)
+                value = fmaf(weights.word[j], x, value);
+            else
+                value += x;
+        }
+        if constexpr (Extended) {
+            rounded.word[v] = __float2bfloat16_rn(value);
+            if (o.round_collapse_to_bf16) value = __bfloat162float(rounded.word[v]);
+        } else {
+            value *= .25F;
+        }
+        values[v] = value;
+        square    = fmaf(value, value, square);
+    }
+    if constexpr (Extended) {
+        if (o.collapsed_pre_norm_out)
+            rounded.store(static_cast<__nv_bfloat16*>(o.collapsed_pre_norm_out) +
+                          m * o.geometry.hidden + d);
+    }
+}
+
 // All old streams are held before any output is stored, including exact in-place updates.
 __device__ __forceinline__ void mix_streams(const float (&x)[4], float y, const float* q,
                                             const float* c, float (&out)[4]) {

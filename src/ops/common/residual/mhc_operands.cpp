@@ -170,8 +170,9 @@ struct Validation {
 };
 
 void parameters(const MhcParams& p) {
-    for (float value :
-         {p.coeff_epsilon, p.branch_epsilon, p.pre_epsilon, p.sinkhorn_epsilon, p.post_multiplier})
+    require(p.pre_epsilon == 0.F || (p.pre_epsilon > 0.F && std::isnormal(p.pre_epsilon)),
+            "pre epsilon must be zero or a positive normal FP32 value");
+    for (float value : {p.coeff_epsilon, p.branch_epsilon, p.sinkhorn_epsilon, p.post_multiplier})
         require(value > 0 && std::isnormal(value),
                 "parameters must be positive normal FP32 values");
     require(p.sinkhorn_iters > 0, "Sinkhorn iterations must be positive");

@@ -380,6 +380,13 @@ TEST_CASE("Tokenizer supports O200k and DeepSeek 4-stage Sequence pre_tokenizer"
     CHECK(!ids.empty());
     CHECK(ds_tok.decode(ids) == sample);
 
+    auto with_sequence = ds_json;
+    with_sequence.replace(with_sequence.find("null"), 4, R"({"type":"Sequence","normalizers":[]})");
+    const ninfer::text::Tokenizer identity({with_sequence, "{}"});
+    CHECK(identity.encode("e\u0301") == ds_tok.encode("e\u0301"));
+    with_sequence.replace(with_sequence.find("[]"), 2, R"([{"type":"NFC"}])");
+    CHECK_THROWS_AS((ninfer::text::Tokenizer({with_sequence, "{}"})), std::invalid_argument);
+
     // Stream byte-level BPE tokens through Utf8IncrementalDecoder (every CJK/emoji char is split across 3..4 tokens!).
     ninfer::text::Utf8IncrementalDecoder inc;
     std::string streamed;
@@ -396,4 +403,45 @@ TEST_CASE("Tokenizer supports O200k and DeepSeek 4-stage Sequence pre_tokenizer"
     const auto o200k_tok = ninfer::text::Tokenizer({o200k_json, "{}"});
     const auto oids      = o200k_tok.encode("It's 123456\n  hello!");
     CHECK(o200k_tok.decode(oids) == "It's 123456\n  hello!");
+}
+
+TEST_CASE("Control token declarations may repeat an identical base vocabulary mapping") {
+    using ninfer::json::MutDoc;
+    const auto load = [](bool config_entry, std::string_view normalizer, int id,
+                         std::string_view content, bool duplicate = false) {
+        auto data       = MutDoc::parse(glm_asset);
+        auto cfg        = MutDoc::parse(glm_config);
+        const auto root = data.root();
+        data.obj_put(root, "normalizer", data.copy(Doc::parse(normalizer).root()));
+        data.obj_put(root.at("model").at("vocab"), "<|control|>", data.i64(155000));
+        auto& owner = config_entry ? cfg : data;
+        auto token  = owner.obj();
+        owner.obj_put(token, "content", owner.str(content));
+        for (const auto key : {"lstrip", "rstrip", "single_word"})
+            owner.obj_put(token, key, owner.boolean(false));
+        owner.obj_put(token, "normalized", owner.boolean(true));
+        owner.obj_put(token, "special", owner.boolean(true));
+        if (config_entry) {
+            cfg.obj_put(cfg.root().at("added_tokens_decoder"), std::to_string(id), token);
+        } else {
+            data.obj_put(token, "id", data.i64(id));
+            data.arr_push(root.at("added_tokens"), token);
+            if (duplicate) data.arr_push(root.at("added_tokens"), data.copy(token));
+        }
+        return Tokenizer({data.dump(), cfg.dump()});
+    };
+    for (bool decoder : {false, true}) {
+        for (auto identity : {"null", R"({"type":"Sequence","normalizers":[]})"}) {
+            const auto tok = load(decoder, identity, 155000, "<|control|>");
+            CHECK(tok.encode("<|control|>") == std::vector<int>{155000});
+            CHECK(tok.is_special_token(155000));
+            CHECK(tok.decode_token_bytes(155000) == "<|control|>");
+            CHECK(tok.encode("<|control|>", {.parse_added_tokens = false}).size() > 1);
+            CHECK_THROWS_AS(load(decoder, identity, 155000, "different"), std::invalid_argument);
+            CHECK_THROWS_AS(load(decoder, identity, 155001, "<|control|>"), std::invalid_argument);
+        }
+        CHECK_THROWS_AS(load(decoder, R"({"type":"NFC"})", 155000, "<|control|>"),
+                        std::invalid_argument);
+    }
+    CHECK_THROWS_AS(load(false, "null", 155000, "<|control|>", true), std::invalid_argument);
 }

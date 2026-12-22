@@ -53,8 +53,12 @@ BpePipeline parse_pipeline(Val root, Val model) {
     };
     BpePipeline pipeline;
     if (root.contains("normalizer") && !root.at("normalizer").is_null()) {
-        require(type(root.at("normalizer"), "NFC"), "normalizer");
-        pipeline.normalize_nfc = true;
+        const auto normalizer  = root.at("normalizer");
+        const auto stages      = normalizer.find("normalizers");
+        pipeline.normalize_nfc = type(normalizer, "NFC");
+        require(pipeline.normalize_nfc ||
+                    (type(normalizer, "Sequence") && stages.is_array() && stages.empty()),
+                "normalizer");
     }
     require(root.contains("pre_tokenizer"), "pre_tokenizer");
     {
@@ -269,15 +273,16 @@ AddedToken parse_added_token_decoder_entry(int id, Val item, std::string_view la
     return token;
 }
 
-void validate_supported_added_token(const AddedToken& token, std::string_view label) {
+void validate_supported_added_token(const AddedToken& token, std::string_view label, bool nfc) {
     if (token.content.empty()) {
         throw std::invalid_argument("added token content must not be empty in " +
                                     std::string(label));
     }
-    if (token.single_word || token.lstrip || token.rstrip || token.normalized) {
-        throw std::invalid_argument("Tokenizer only supports added tokens with single_word=false, "
-                                    "lstrip=false, rstrip=false, and normalized=false in " +
-                                    std::string(label));
+    if (token.single_word || token.lstrip || token.rstrip || (token.normalized && nfc)) {
+        throw std::invalid_argument(
+            "added tokens require single_word=false, lstrip=false, rstrip=false, and "
+            "normalized=false when NFC is enabled in " +
+            std::string(label));
     }
 }
 
@@ -298,10 +303,25 @@ int parse_added_token_decoder_id(std::string_view key, std::string_view label) {
     return static_cast<int>(parsed);
 }
 
-std::vector<AddedToken>
-load_added_tokens(Val root, std::string_view label, std::vector<std::string>& id_to_token,
-                  const std::unordered_set<int>& occupied_vocab_ids,
-                  const std::unordered_map<std::string, int>& occupied_vocab_tokens) {
+// A token can be registered as a control in either resource while retaining its
+// original vocabulary entry. Both directions of the mapping must agree.
+void bind_added_token(const AddedToken& token, const VocabMetadata& vocab,
+                      std::vector<std::string>& id_to_token, std::string_view label) {
+    const auto base = vocab.token_to_id.find(token.content);
+    if (base != vocab.token_to_id.end()) {
+        if (base->second == token.id) return;
+        throw std::invalid_argument("conflicting added-token content in " + std::string(label));
+    }
+    if (vocab.occupied_ids.contains(token.id))
+        throw std::invalid_argument("conflicting added-token id in " + std::string(label));
+    const auto index = static_cast<std::size_t>(token.id);
+    if (index >= id_to_token.size()) id_to_token.resize(index + 1);
+    id_to_token[index] = token.content;
+}
+
+std::vector<AddedToken> load_added_tokens(Val root, std::string_view label,
+                                          std::vector<std::string>& id_to_token,
+                                          const VocabMetadata& vocab, bool nfc) {
     Val added = require_array_field(root, "added_tokens", label);
     std::vector<AddedToken> tokens;
     tokens.reserve(added.size());
@@ -309,33 +329,24 @@ load_added_tokens(Val root, std::string_view label, std::vector<std::string>& id
     std::unordered_map<std::string, int> seen_added_contents;
     for (auto item : added.array()) {
         AddedToken token = parse_added_token(item, label);
-        validate_supported_added_token(token, label);
-        const auto index = static_cast<std::size_t>(token.id);
-        if (occupied_vocab_ids.contains(token.id)) {
-            throw std::invalid_argument("field added_tokens overlaps existing id in " +
-                                        std::string(label));
-        }
+        validate_supported_added_token(token, label, nfc);
         if (!seen_added_ids.insert(token.id).second) {
             throw std::invalid_argument("field added_tokens has duplicate id in " +
                                         std::string(label));
         }
-        if (occupied_vocab_tokens.contains(token.content) ||
-            !seen_added_contents.emplace(token.content, token.id).second) {
+        if (!seen_added_contents.emplace(token.content, token.id).second) {
             throw std::invalid_argument("field added_tokens has duplicate content mapping in " +
                                         std::string(label));
         }
-        if (index >= id_to_token.size()) { id_to_token.resize(index + 1); }
-        id_to_token.at(static_cast<std::size_t>(token.id)) = token.content;
+        bind_added_token(token, vocab, id_to_token, label);
         tokens.push_back(std::move(token));
     }
     return tokens;
 }
 
 void merge_added_tokens_decoder(Val root, std::string_view label,
-                                std::vector<std::string>& id_to_token,
-                                const std::unordered_set<int>& occupied_vocab_ids,
-                                const std::unordered_map<std::string, int>& occupied_vocab_tokens,
-                                std::vector<AddedToken>& tokens) {
+                                std::vector<std::string>& id_to_token, const VocabMetadata& vocab,
+                                std::vector<AddedToken>& tokens, bool nfc) {
     if (!root.contains("added_tokens_decoder")) return;
     Val decoder = require_object_field(root, "added_tokens_decoder", label);
     std::unordered_map<int, std::size_t> token_by_id;
@@ -355,7 +366,7 @@ void merge_added_tokens_decoder(Val root, std::string_view label,
                                         std::string(label));
         }
         AddedToken token = parse_added_token_decoder_entry(id, value, label);
-        validate_supported_added_token(token, label);
+        validate_supported_added_token(token, label, nfc);
 
         const auto existing_id = token_by_id.find(id);
         if (existing_id != token_by_id.end()) {
@@ -366,22 +377,12 @@ void merge_added_tokens_decoder(Val root, std::string_view label,
             }
             continue;
         }
-        if (occupied_vocab_ids.contains(id)) {
-            throw std::invalid_argument("added_tokens_decoder overlaps vocabulary id " +
-                                        std::to_string(id));
-        }
-        if (token_by_content.contains(token.content) ||
-            occupied_vocab_tokens.contains(token.content)) {
+        if (token_by_content.contains(token.content)) {
             throw std::invalid_argument("conflicting added-token content mapping for " +
                                         token.content);
         }
 
-        const auto index = static_cast<std::size_t>(id);
-        if (index >= id_to_token.size()) { id_to_token.resize(index + 1); }
-        if (!id_to_token[index].empty()) {
-            throw std::invalid_argument("duplicate tokenizer mapping for id " + std::to_string(id));
-        }
-        id_to_token[index] = token.content;
+        bind_added_token(token, vocab, id_to_token, label);
         token_by_id.emplace(id, tokens.size());
         token_by_content.emplace(token.content, id);
         tokens.push_back(std::move(token));
@@ -1112,11 +1113,10 @@ Tokenizer::Tokenizer(TokenizerResources resources) try {
     for (const int id : vocab_metadata.occupied_ids) {
         valid_token_ids_.set(static_cast<std::size_t>(id));
     }
-    added_tokens_ = load_added_tokens(root, tokenizer_label, decoded_token_bytes_,
-                                      vocab_metadata.occupied_ids, vocab_metadata.token_to_id);
+    added_tokens_ = load_added_tokens(root, tokenizer_label, decoded_token_bytes_, vocab_metadata,
+                                      pipeline_.normalize_nfc);
     merge_added_tokens_decoder(tokenizer_config, tokenizer_config_label, decoded_token_bytes_,
-                               vocab_metadata.occupied_ids, vocab_metadata.token_to_id,
-                               added_tokens_);
+                               vocab_metadata, added_tokens_, pipeline_.normalize_nfc);
     if (!resources.visible_added_tokens.empty()) {
         for (auto& token : added_tokens_) {
             if (std::ranges::find(resources.visible_added_tokens, token.content) !=

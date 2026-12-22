@@ -1,4 +1,5 @@
 #include "cuda_bridge.h"
+#include "pdl.cuh"
 #include "shared/sm12x/moe/exl3/launch.h"
 
 #include "shared/cuda/primitives/convert.cuh"
@@ -8,6 +9,7 @@
 #include "shared/sm12x/moe/exl3/exl3_codec.cuh"
 #include "shared/sm12x/moe/exl3/exl3_fwht.cuh"
 #include "shared/sm12x/primitives/mma.cuh"
+#include "shared/sm12x/primitives/pipeline.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -21,12 +23,13 @@ namespace {
 using namespace exl3;
 
 // ============================================================================
-// Small-T Decode GateUp: 16-row (1 nt-tile) per CTA, 4 warps K-parallel!
-// Eliminates tail-wave starvation at T=1..8 (e.g. DSpark K=3, I=1152 -> 432 CTAs = 9.0 waves).
+// Small-T Decode GateUp: NtPerCta x 16 rows per CTA, 4 warps K-parallel!
+//   - NtPerCta=1 (B3/B4): 16 rows/CTA -> 432 CTAs on DSpark K=3 (zero tail-wave starvation!)
+//   - NtPerCta=2 (B2)   : 32 rows/CTA -> halves FWHT(diag(suh)*x) & x/suh L2 reads for tiny 2-bit!
 // Zero local memory spill (sXsum accumulated directly in SMEM), 128B-aligned quad-tile loads
-// for NMajor (B2/B3/B4), padded sX rows zeroed ONCE per task!
+// for NMajor (B2/B3/B4), padded sX rows zeroed ONCE per task, PDL trigger on completion!
 // ============================================================================
-template <int Bits, bool NMajor>
+template <int Bits, bool NMajor, int NtPerCta>
 __global__ __launch_bounds__(128, 6) void exl3_small_t_gate_up_kernel(
     const __nv_bfloat16* __restrict__ x, ExpertMatrixDeviceView gate_bank,
     ExpertMatrixDeviceView up_bank, GroupedRoutingBuffers grp,
@@ -35,7 +38,7 @@ __global__ __launch_bounds__(128, 6) void exl3_small_t_gate_up_kernel(
     constexpr int kTileM = 8;
 
     __shared__ __align__(16) __half sX[kWarps][kTileM * 128];
-    __shared__ __align__(16) float sAcc[kWarps][16 * kTileM];
+    __shared__ __align__(16) float sAcc[kWarps][NtPerCta * 16 * kTileM];
     __shared__ float sXsum[kWarps][kTileM];
     __shared__ std::int32_t sTok[kTileM];
 
@@ -50,28 +53,31 @@ __global__ __launch_bounds__(128, 6) void exl3_small_t_gate_up_kernel(
 
     const std::int32_t num_jobs  = grp.meta[0];
     const std::int32_t n_tiles   = intermediate >> 4;
+    const std::int32_t nt_groups = n_tiles / NtPerCta;
     const std::int32_t k_tiles   = hidden >> 4;
     const std::int32_t k_blocks  = hidden >> 7;
-    const std::int32_t strips_pe = n_tiles * 2;
+    const std::int32_t strips_pe = nt_groups * 2;
     const std::int32_t total     = num_jobs * strips_pe;
 
     for (std::int32_t task = static_cast<std::int32_t>(blockIdx.x); task < total;
          task += static_cast<std::int32_t>(gridDim.x)) {
         const std::int32_t job  = task / strips_pe;
         const std::int32_t rem  = task - job * strips_pe;
-        const std::int32_t proj = rem / n_tiles; // 0 = gate (w1), 1 = up (w3)
-        const std::int32_t nt   = rem - proj * n_tiles;
+        const std::int32_t proj = rem / nt_groups; // 0 = gate (w1), 1 = up (w3)
+        const std::int32_t nt0  = (rem - proj * nt_groups) * NtPerCta;
         const std::int32_t exp  = grp.job_experts[job];
         const std::int32_t p0   = grp.job_starts[job];
         const std::int32_t cols = grp.job_counts[job];
 
         const auto mat = resolve_expert_matrix(proj == 0 ? gate_bank : up_bank, exp);
         if (!mat.valid) {
-            if (tid < cols * 16) {
-                const int c = tid >> 4;
-                const int r = tid & 15;
-                partial_gu[(static_cast<std::int64_t>(p0 + c) * 2 + proj) * intermediate +
-                           nt * 16 + r] = 0.0F;
+            for (int ni = 0; ni < NtPerCta; ++ni) {
+                if (tid < cols * 16) {
+                    const int c = tid >> 4;
+                    const int r = tid & 15;
+                    partial_gu[(static_cast<std::int64_t>(p0 + c) * 2 + proj) * intermediate +
+                               (nt0 + ni) * 16 + r] = 0.0F;
+                }
             }
             __syncthreads();
             continue;
@@ -91,13 +97,23 @@ __global__ __launch_bounds__(128, 6) void exl3_small_t_gate_up_kernel(
         __syncthreads();
 
         const auto* suh = reinterpret_cast<const __half*>(mat.high);
-        float acc[4]    = {0.0F, 0.0F, 0.0F, 0.0F};
+        float acc[NtPerCta][4];
+#pragma unroll
+        for (int ni = 0; ni < NtPerCta; ++ni) {
+            acc[ni][0] = 0.0F;
+            acc[ni][1] = 0.0F;
+            acc[ni][2] = 0.0F;
+            acc[ni][3] = 0.0F;
+        }
 
         for (std::int32_t kb = warp; kb < k_blocks; kb += kWarps) {
             const int kt_base = kb * 8;
-            // Issue first 4-tile weight batch BEFORE FWHT so DRAM loads overlap x * suh + FWHT!
-            QuadTileBatch<Bits, NMajor, true> batch0, batch1;
-            batch0.load(mat.codes, nt, kt_base, n_tiles, k_tiles, lane);
+            // Issue first 4-tile weight batch(es) BEFORE FWHT so DRAM loads overlap x * suh + FWHT!
+            QuadTileBatch<Bits, NMajor, true> batch0[NtPerCta];
+#pragma unroll
+            for (int ni = 0; ni < NtPerCta; ++ni) {
+                batch0[ni].load(mat.codes, nt0 + ni, kt_base, n_tiles, k_tiles, lane);
+            }
 
             float suh_s[4];
             load_suh_scaled4(suh + kb * 128, lane, suh_s);
@@ -109,23 +125,32 @@ __global__ __launch_bounds__(128, 6) void exl3_small_t_gate_up_kernel(
                     x_blk, suh_s, sX[warp] + c * 128, c, lane);
                 if (lane == 0) { sXsum[warp][c] += blk_sum; }
             }
-            // Issue second 4-tile batch before consuming batch0 (4-tile / 384B lookahead!)
-            batch1.load(mat.codes, nt, kt_base + 4, n_tiles, k_tiles, lane);
+            // Issue second 4-tile batch(es) BEFORE consuming batch0!
+            QuadTileBatch<Bits, NMajor, true> batch1[NtPerCta];
+#pragma unroll
+            for (int ni = 0; ni < NtPerCta; ++ni) {
+                batch1[ni].load(mat.codes, nt0 + ni, kt_base + 4, n_tiles, k_tiles, lane);
+            }
             __syncwarp();
 
-            auto run_quad = [&](const QuadTileBatch<Bits, NMajor, true>& batch, int kt_off) {
+            auto run_quad = [&](const QuadTileBatch<Bits, NMajor, true> (&batches)[NtPerCta],
+                                int kt_off) {
                 auto step = [&]<int TIdx>() {
-                    std::uint32_t c[8];
-                    batch.template extract<TIdx>(lane, b3, c);
-                    unsigned a0, a1, a2, a3;
-                    codes_to_mma_f16_a(c, a0, a1, a2, a3);
                     unsigned b0, b1;
                     const int bc = (kt_off + TIdx) * 16 + b_koff;
                     common::ldmatrix_x2(
                         b0, b1,
                         common::smem_addr(sX[warp] + b_rin * 128 +
                                           common::swizzle_xor_64(b_rin, bc)));
-                    common::mma_f16(acc[0], acc[1], acc[2], acc[3], a0, a1, a2, a3, b0, b1);
+#pragma unroll
+                    for (int ni = 0; ni < NtPerCta; ++ni) {
+                        std::uint32_t c[8];
+                        batches[ni].template extract<TIdx>(lane, b3, c);
+                        unsigned a0, a1, a2, a3;
+                        codes_to_mma_f16_a(c, a0, a1, a2, a3);
+                        common::mma_f16(acc[ni][0], acc[ni][1], acc[ni][2], acc[ni][3], a0, a1, a2,
+                                        a3, b0, b1);
+                    }
                 };
                 step.template operator()<0>();
                 step.template operator()<1>();
@@ -134,44 +159,57 @@ __global__ __launch_bounds__(128, 6) void exl3_small_t_gate_up_kernel(
             };
             run_quad(batch0, 0);
             run_quad(batch1, 4);
+            __syncwarp();
         }
 
         // Dump warp partial accumulators to SMEM for 4-warp reduction
-        sAcc[warp][gid * kTileM + 2 * lid + 0]       = acc[0];
-        sAcc[warp][gid * kTileM + 2 * lid + 1]       = acc[1];
-        sAcc[warp][(gid + 8) * kTileM + 2 * lid + 0] = acc[2];
-        sAcc[warp][(gid + 8) * kTileM + 2 * lid + 1] = acc[3];
+#pragma unroll
+        for (int ni = 0; ni < NtPerCta; ++ni) {
+            const int base                                   = ni * 16 * kTileM;
+            sAcc[warp][base + gid * kTileM + 2 * lid + 0]    = acc[ni][0];
+            sAcc[warp][base + gid * kTileM + 2 * lid + 1]    = acc[ni][1];
+            sAcc[warp][base + (gid + 8) * kTileM + 2 * lid + 0] = acc[ni][2];
+            sAcc[warp][base + (gid + 8) * kTileM + 2 * lid + 1] = acc[ni][3];
+        }
         __syncthreads();
 
         const int r = tid >> 3;
         const int c = tid & 7;
         if (c < cols) {
-            const float sum_acc =
-                (sAcc[0][tid] + sAcc[1][tid]) + (sAcc[2][tid] + sAcc[3][tid]);
             const float sum_x =
                 (sXsum[0][c] + sXsum[1][c]) + (sXsum[2][c] + sXsum[3][c]);
-            const float val = fmaf(sum_acc, kMul1InvScale, kMul1Bias * sum_x);
-            partial_gu[(static_cast<std::int64_t>(p0 + c) * 2 + proj) * intermediate +
-                       nt * 16 + r] = val;
+#pragma unroll
+            for (int ni = 0; ni < NtPerCta; ++ni) {
+                const int idx = ni * 128 + tid;
+                const float sum_acc =
+                    (sAcc[0][idx] + sAcc[1][idx]) + (sAcc[2][idx] + sAcc[3][idx]);
+                const float val = fmaf(sum_acc, kMul1InvScale, kMul1Bias * sum_x);
+                partial_gu[(static_cast<std::int64_t>(p0 + c) * 2 + proj) * intermediate +
+                           (nt0 + ni) * 16 + r] = val;
+            }
         }
         __syncthreads();
     }
+    if (tid == 0) { pdl::trigger_dependents(); }
 }
 
 // ============================================================================
 // Small-T GateUp Finalize: L2-resident partial_gu -> H_128 * svh -> Act -> * suh_w2 -> H_128 -> mid_had
+// PDL consumer of gate_up (overlaps svh/suh prefetch before wait) & PDL producer of small_t_down!
+// Note: partial_gu intentionally omits __restrict__ per pdl.cuh memory-qualification invariant.
 // ============================================================================
 __global__ __launch_bounds__(128, 8) void exl3_small_t_finalize_gu_kernel(
-    const float* __restrict__ partial_gu, ExpertMatrixDeviceView gate_bank,
-    ExpertMatrixDeviceView up_bank, ExpertMatrixDeviceView down_bank,
-    GroupedRoutingBuffers grp, MoeActivationSpec act, __half* __restrict__ mid_had,
-    std::int32_t intermediate) {
-    const int warp                     = static_cast<int>(threadIdx.x) >> 5;
-    const int lane                     = static_cast<int>(threadIdx.x) & 31;
+    const float* partial_gu, ExpertMatrixDeviceView gate_bank, ExpertMatrixDeviceView up_bank,
+    ExpertMatrixDeviceView down_bank, GroupedRoutingBuffers grp, MoeActivationSpec act,
+    __half* __restrict__ mid_had, std::int32_t intermediate) {
+    const int tid                      = static_cast<int>(threadIdx.x);
+    const int warp                     = tid >> 5;
+    const int lane                     = tid & 31;
     const std::int32_t i_blks          = intermediate >> 7;
     const std::int32_t num_jobs        = grp.meta[0];
     const std::int32_t total_jobs_blks = num_jobs * i_blks;
 
+    bool waited_pdl = false;
     for (std::int32_t task = static_cast<std::int32_t>(blockIdx.x) * 4 + warp;
          task < total_jobs_blks; task += static_cast<std::int32_t>(gridDim.x) * 4) {
         const std::int32_t job   = task / i_blks;
@@ -185,6 +223,10 @@ __global__ __launch_bounds__(128, 8) void exl3_small_t_finalize_gu_kernel(
         const auto w3 = resolve_expert_matrix(up_bank, exp);
         const auto w2 = resolve_expert_matrix(down_bank, exp);
         if (!w1.valid || !w3.valid || !w2.valid) {
+            if (!waited_pdl) {
+                pdl::wait_for_dependencies();
+                waited_pdl = true;
+            }
             const uint2 z = make_uint2(0U, 0U);
             for (int c = 0; c < cols; ++c) {
                 common::store_vec(
@@ -193,6 +235,7 @@ __global__ __launch_bounds__(128, 8) void exl3_small_t_finalize_gu_kernel(
             continue;
         }
 
+        // Prefetch static svh/suh scales BEFORE PDL wait to hide DRAM latency during gate_up tail!
         const auto* svh1 = reinterpret_cast<const __half*>(w1.scales) + i0 + lane * 4;
         const auto* svh3 = reinterpret_cast<const __half*>(w3.scales) + i0 + lane * 4;
         const auto* suh2 = reinterpret_cast<const __half*>(w2.high) + i0 + lane * 4;
@@ -213,6 +256,11 @@ __global__ __launch_bounds__(128, 8) void exl3_small_t_finalize_gu_kernel(
                              v3b.y * kInvSqrt128};
         const float u2[4] = {u2a.x * kInvSqrt128, u2a.y * kInvSqrt128, u2b.x * kInvSqrt128,
                              u2b.y * kInvSqrt128};
+
+        if (!waited_pdl) {
+            pdl::wait_for_dependencies();
+            waited_pdl = true;
+        }
 
         for (int c = 0; c < cols; ++c) {
             const std::int64_t p = p0 + c;
@@ -240,22 +288,33 @@ __global__ __launch_bounds__(128, 8) void exl3_small_t_finalize_gu_kernel(
             common::store_vec(mid_had + p * intermediate + i0 + lane * 4, packed);
         }
     }
+    __syncthreads();
+    if (tid == 0) { pdl::trigger_dependents(); }
 }
 
 // ============================================================================
 // Small-T Decode Down: 128-row Hadamard block per CTA, 4 warps (2 nt-tiles/warp).
-// Double-buffered sX[2] cuts __syncthreads() in half, 2-step weight prefetch!
+//   - sOut overlays sX (halves base SMEM from 8 KB to 4 KB -> >=6 CTAs/SM!).
+//   - KMajor B2 & B3: CTA-wide 128B-coalesced cp.async.cg.16 into double-buffered sCode[2]!
+//       * B2: 4 kts x 8 tiles = 128 x 16B = EXACTLY 1 cp.async.cg.16 per thread (4 KB SMEM!)
+//       * B3: 4 kts x 8 tiles = 192 x 16B = 1.5 cp.async.cg.16 per thread (6 KB SMEM!)
+//   - PDL consumer of finalize_gu: pre-issues first cold w2 loads BEFORE pdl::wait_for_dependencies!
+// Note: mid_had intentionally omits __restrict__ per pdl.cuh memory-qualification invariant.
 // ============================================================================
 template <int Bits, bool NMajor, int SplitK>
 __global__ __launch_bounds__(128, 6) void exl3_small_t_down_kernel(
-    const __half* __restrict__ mid_had, ExpertMatrixDeviceView down_bank,
-    GroupedRoutingBuffers grp, float* __restrict__ routed_sum, std::int32_t hidden,
-    std::int32_t intermediate) {
-    constexpr int kWarps = 4;
-    constexpr int kTileM = 8;
+    const __half* mid_had, ExpertMatrixDeviceView down_bank, GroupedRoutingBuffers grp,
+    float* __restrict__ routed_sum, std::int32_t hidden, std::int32_t intermediate) {
+    constexpr int kWarps         = 4;
+    constexpr int kTileM         = 8;
+    constexpr bool kCoalesceCode = (!NMajor && (Bits == 2 || Bits == 3));
+    constexpr int kWordsPerTile  = 8 * Bits;       // 16 (B2) / 24 (B3)
+    constexpr int kWordsPerKt    = 8 * kWordsPerTile; // 128 (B2) / 192 (B3)
+    constexpr int kVecsPerKt     = 16 * Bits;      // 32 (B2) / 48 (B3)
 
-    __shared__ __align__(16) __half sX[2][kTileM * 128];
-    __shared__ __align__(16) float sOut[kTileM * 128];
+    __shared__ __align__(16) __half sX[2][kTileM * 128]; // 4 KB; reused as float sOut[8*128]
+    __shared__ __align__(16) std::uint32_t
+        sCode[kCoalesceCode ? 2 : 1][kCoalesceCode ? (4 * kWordsPerKt) : 1];
     __shared__ float sXsum[kTileM];
 
     const int tid       = static_cast<int>(threadIdx.x);
@@ -272,6 +331,8 @@ __global__ __launch_bounds__(128, 6) void exl3_small_t_down_kernel(
     const std::int32_t n_tiles  = hidden >> 4;
     const std::int32_t k_tiles  = intermediate >> 4;
     const std::int32_t total    = num_jobs * h_blks * SplitK;
+
+    bool waited_pdl = false;
 
     for (std::int32_t task = static_cast<std::int32_t>(blockIdx.x); task < total;
          task += static_cast<std::int32_t>(gridDim.x)) {
@@ -326,71 +387,152 @@ __global__ __launch_bounds__(128, 6) void exl3_small_t_down_kernel(
             }
         };
 
-        int stage = 0;
-        stage_chunk(0, kt_begin, min(8, kt_end - kt_begin) * 16);
-        __syncthreads();
+        if constexpr (kCoalesceCode) {
+            // KMajor B2/B3: 8 contiguous tiles per kt = 32/48 x 16B (exact multiples of 128B!).
+            // 4 kts = 128/192 x 16B cooperative cp.async.cg.16 into double-buffered sCode[2]!
+            auto issue_cp_code = [&](int cs, std::int32_t kt_base, int kt_rem) {
+                const int total_vecs = kt_rem * kVecsPerKt;
+                for (int v = tid; v < total_vecs; v += 128) {
+                    const int kt_in = v / kVecsPerKt;
+                    const int v_in  = v - kt_in * kVecsPerKt;
+                    const auto* src =
+                        exl3_tile_ptr<Bits, false>(mat.codes, h_blk * 8, kt_base + kt_in, n_tiles,
+                                                   k_tiles) +
+                        v_in * 4;
+                    common::cp_async<16, Cache::cg>(&sCode[cs][kt_in * kWordsPerKt + v_in * 4], src);
+                }
+                common::cp_commit();
+            };
 
-        for (std::int32_t kt0 = kt_begin; kt0 < kt_end; kt0 += 8) {
-            const int chunk_kt     = min(8, kt_end - kt0);
-            const int next_stage   = stage ^ 1;
-            const bool has_next_ch = (kt0 + 8 < kt_end);
+            // Pre-issue first 4 K-tiles (2 KB B2 / 3 KB B3) BEFORE PDL wait!
+            issue_cp_code(0, kt_begin, min(4, kt_end - kt_begin));
+            if (!waited_pdl) {
+                pdl::wait_for_dependencies();
+                waited_pdl = true;
+            }
+            int stage_x = 0;
+            stage_chunk(0, kt_begin, min(8, kt_end - kt_begin) * 16);
+            common::cp_wait<0>();
+            __syncthreads();
 
-            // Issue first 2 K-tiles (4 tile loads across nt0/nt1) immediately
-            std::uint32_t r0a = load_tile_word_cs<Bits>(
-                exl3_tile_ptr<Bits, NMajor>(mat.codes, nt0, kt0, n_tiles, k_tiles), lane);
-            std::uint32_t r1a = load_tile_word_cs<Bits>(
-                exl3_tile_ptr<Bits, NMajor>(mat.codes, nt1, kt0, n_tiles, k_tiles), lane);
-            std::uint32_t r0b = (chunk_kt > 1)
-                                    ? load_tile_word_cs<Bits>(
-                                          exl3_tile_ptr<Bits, NMajor>(mat.codes, nt0, kt0 + 1,
-                                                                      n_tiles, k_tiles),
-                                          lane)
-                                    : 0U;
-            std::uint32_t r1b = (chunk_kt > 1)
-                                    ? load_tile_word_cs<Bits>(
-                                          exl3_tile_ptr<Bits, NMajor>(mat.codes, nt1, kt0 + 1,
-                                                                      n_tiles, k_tiles),
-                                          lane)
-                                    : 0U;
+            for (std::int32_t kt_q = kt_begin; kt_q < kt_end; kt_q += 4) {
+                const int q_idx        = (kt_q - kt_begin) >> 2;
+                const int cs           = q_idx & 1;
+                const int kt_rem       = min(4, kt_end - kt_q);
+                const bool has_next_q  = (kt_q + 4 < kt_end);
+                const bool second_half = ((q_idx & 1) == 1);
+                const int kt_off_in_x  = second_half ? 4 : 0;
 
-            for (int kt_in = 0; kt_in < chunk_kt; ++kt_in) {
-                const std::uint32_t cur0 = r0a;
-                const std::uint32_t cur1 = r1a;
-                r0a                      = r0b;
-                r1a                      = r1b;
-                if (kt_in + 2 < chunk_kt) {
-                    r0b = load_tile_word_cs<Bits>(
-                        exl3_tile_ptr<Bits, NMajor>(mat.codes, nt0, kt0 + kt_in + 2, n_tiles,
-                                                    k_tiles),
-                        lane);
-                    r1b = load_tile_word_cs<Bits>(
-                        exl3_tile_ptr<Bits, NMajor>(mat.codes, nt1, kt0 + kt_in + 2, n_tiles,
-                                                    k_tiles),
-                        lane);
+                if (has_next_q) {
+                    issue_cp_code(cs ^ 1, kt_q + 4, min(4, kt_end - (kt_q + 4)));
+                }
+                if (second_half && has_next_q) {
+                    stage_chunk(stage_x ^ 1, kt_q + 4, min(8, kt_end - (kt_q + 4)) * 16);
                 }
 
-                unsigned b0, b1;
-                const int bc = kt_in * 16 + b_koff;
-                common::ldmatrix_x2(
-                    b0, b1,
-                    common::smem_addr(sX[stage] + b_rin * 128 +
-                                      common::swizzle_xor_64(b_rin, bc)));
+#pragma unroll
+                for (int kt_in = 0; kt_in < 4; ++kt_in) {
+                    if (kt_in >= kt_rem) { break; }
+                    const int row_base = kt_in * kWordsPerKt + warp * (2 * kWordsPerTile);
+                    const std::uint32_t cur0 =
+                        (lane < kWordsPerTile) ? sCode[cs][row_base + lane] : 0U;
+                    const std::uint32_t cur1 =
+                        (lane < kWordsPerTile) ? sCode[cs][row_base + kWordsPerTile + lane] : 0U;
 
-                unsigned a0, a1, a2, a3;
-                decode_tile_to_mma_f16_a<Bits>(cur0, lane, b3, a0, a1, a2, a3);
-                common::mma_f16(acc0[0], acc0[1], acc0[2], acc0[3], a0, a1, a2, a3, b0, b1);
+                    unsigned b0, b1;
+                    const int bc = (kt_off_in_x + kt_in) * 16 + b_koff;
+                    common::ldmatrix_x2(
+                        b0, b1,
+                        common::smem_addr(sX[stage_x] + b_rin * 128 +
+                                          common::swizzle_xor_64(b_rin, bc)));
 
-                decode_tile_to_mma_f16_a<Bits>(cur1, lane, b3, a0, a1, a2, a3);
-                common::mma_f16(acc1[0], acc1[1], acc1[2], acc1[3], a0, a1, a2, a3, b0, b1);
+                    unsigned a0, a1, a2, a3;
+                    decode_tile_to_mma_f16_a<Bits>(cur0, lane, b3, a0, a1, a2, a3);
+                    common::mma_f16(acc0[0], acc0[1], acc0[2], acc0[3], a0, a1, a2, a3, b0, b1);
+
+                    decode_tile_to_mma_f16_a<Bits>(cur1, lane, b3, a0, a1, a2, a3);
+                    common::mma_f16(acc1[0], acc1[1], acc1[2], acc1[3], a0, a1, a2, a3, b0, b1);
+                }
+
+                if (has_next_q) {
+                    common::cp_wait<0>();
+                    __syncthreads();
+                    if (second_half) { stage_x ^= 1; }
+                }
             }
-            if (has_next_ch) {
-                stage_chunk(next_stage, kt0 + 8, min(8, kt_end - (kt0 + 8)) * 16);
-                __syncthreads();
-                stage = next_stage;
+        } else {
+            // B4 (already 128B full-warp coalesced per tile) and NMajor fallback:
+            // Pre-issue first 2 K-tiles BEFORE PDL wait!
+            std::uint32_t r0a = load_tile_word_cs<Bits>(
+                exl3_tile_ptr<Bits, NMajor>(mat.codes, nt0, kt_begin, n_tiles, k_tiles), lane);
+            std::uint32_t r1a = load_tile_word_cs<Bits>(
+                exl3_tile_ptr<Bits, NMajor>(mat.codes, nt1, kt_begin, n_tiles, k_tiles), lane);
+            std::uint32_t r0b =
+                (kt_begin + 1 < kt_end)
+                    ? load_tile_word_cs<Bits>(exl3_tile_ptr<Bits, NMajor>(
+                                                  mat.codes, nt0, kt_begin + 1, n_tiles, k_tiles),
+                                              lane)
+                    : 0U;
+            std::uint32_t r1b =
+                (kt_begin + 1 < kt_end)
+                    ? load_tile_word_cs<Bits>(exl3_tile_ptr<Bits, NMajor>(
+                                                  mat.codes, nt1, kt_begin + 1, n_tiles, k_tiles),
+                                              lane)
+                    : 0U;
+
+            if (!waited_pdl) {
+                pdl::wait_for_dependencies();
+                waited_pdl = true;
+            }
+            int stage = 0;
+            stage_chunk(0, kt_begin, min(8, kt_end - kt_begin) * 16);
+            __syncthreads();
+
+            for (std::int32_t kt0 = kt_begin; kt0 < kt_end; kt0 += 8) {
+                const int chunk_kt     = min(8, kt_end - kt0);
+                const int next_stage   = stage ^ 1;
+                const bool has_next_ch = (kt0 + 8 < kt_end);
+
+                for (int kt_in = 0; kt_in < chunk_kt; ++kt_in) {
+                    const std::uint32_t cur0 = r0a;
+                    const std::uint32_t cur1 = r1a;
+                    r0a                      = r0b;
+                    r1a                      = r1b;
+                    const std::int32_t kn    = kt0 + kt_in + 2;
+                    if (kn < kt_end) {
+                        r0b = load_tile_word_cs<Bits>(
+                            exl3_tile_ptr<Bits, NMajor>(mat.codes, nt0, kn, n_tiles, k_tiles),
+                            lane);
+                        r1b = load_tile_word_cs<Bits>(
+                            exl3_tile_ptr<Bits, NMajor>(mat.codes, nt1, kn, n_tiles, k_tiles),
+                            lane);
+                    }
+
+                    unsigned b0, b1;
+                    const int bc = kt_in * 16 + b_koff;
+                    common::ldmatrix_x2(
+                        b0, b1,
+                        common::smem_addr(sX[stage] + b_rin * 128 +
+                                          common::swizzle_xor_64(b_rin, bc)));
+
+                    unsigned a0, a1, a2, a3;
+                    decode_tile_to_mma_f16_a<Bits>(cur0, lane, b3, a0, a1, a2, a3);
+                    common::mma_f16(acc0[0], acc0[1], acc0[2], acc0[3], a0, a1, a2, a3, b0, b1);
+
+                    decode_tile_to_mma_f16_a<Bits>(cur1, lane, b3, a0, a1, a2, a3);
+                    common::mma_f16(acc1[0], acc1[1], acc1[2], acc1[3], a0, a1, a2, a3, b0, b1);
+                }
+                if (has_next_ch) {
+                    stage_chunk(next_stage, kt0 + 8, min(8, kt_end - (kt0 + 8)) * 16);
+                    __syncthreads();
+                    stage = next_stage;
+                }
             }
         }
 
-        // Dump 128 rows x cols into zero-bank-conflict XOR-swizzled sOut
+        // Reuse sX (4 KB) as zero-bank-conflict XOR-swizzled float sOut[8 * 128] (4 KB)!
+        __syncthreads();
+        auto* sOut    = reinterpret_cast<float*>(sX);
         const int r0a = warp * 32 + gid;
         const int r0b = r0a + 8;
         const int r1a = warp * 32 + 16 + gid;
@@ -462,17 +604,28 @@ void launch_exl3_small_t_gate_up(const __nv_bfloat16* x, const ExpertBankDeviceV
                                  float* partial_gu, __half* mid_had, int sm_count,
                                  cudaStream_t stream) {
     const int grid_gu = std::max(1, sm_count * 12);
+    const int n_tiles = ffn.intermediate >> 4;
     dispatch_exl3_cfg(ffn.gate_up_qtype, ffn.gate_up_layout, [&]<int Bits, bool NMajor>() {
-        exl3_small_t_gate_up_kernel<Bits, NMajor><<<grid_gu, 128, 0, stream>>>(
-            x, bank.gate_up, bank.up, grp, partial_gu, ffn.hidden, ffn.intermediate);
+        if constexpr (Bits == 2) {
+            if ((n_tiles % 3) == 0) {
+                exl3_small_t_gate_up_kernel<2, NMajor, 3><<<grid_gu, 128, 0, stream>>>(
+                    x, bank.gate_up, bank.up, grp, partial_gu, ffn.hidden, ffn.intermediate);
+            } else {
+                exl3_small_t_gate_up_kernel<2, NMajor, 2><<<grid_gu, 128, 0, stream>>>(
+                    x, bank.gate_up, bank.up, grp, partial_gu, ffn.hidden, ffn.intermediate);
+            }
+        } else {
+            exl3_small_t_gate_up_kernel<Bits, NMajor, 1><<<grid_gu, 128, 0, stream>>>(
+                x, bank.gate_up, bank.up, grp, partial_gu, ffn.hidden, ffn.intermediate);
+        }
     });
     CUDA_CHECK(cudaGetLastError());
 
     const int grid_fin = std::max(1, sm_count * 4);
-    exl3_small_t_finalize_gu_kernel<<<grid_fin, 128, 0, stream>>>(
+    CUDA_CHECK(pdl::launch_dependent(
+        pdl::LaunchConfig{dim3(grid_fin), dim3(128), 0, stream}, exl3_small_t_finalize_gu_kernel,
         partial_gu, bank.gate_up, bank.up, bank.down, grp, ffn.activation, mid_had,
-        ffn.intermediate);
-    CUDA_CHECK(cudaGetLastError());
+        ffn.intermediate));
 }
 
 void launch_exl3_small_t_down(const __half* mid_had, const ExpertBankDeviceView& bank,
@@ -482,14 +635,17 @@ void launch_exl3_small_t_down(const __half* mid_had, const ExpertBankDeviceView&
     const bool split_k = (ffn.intermediate >= 256);
     dispatch_exl3_cfg(ffn.down_qtype, ffn.down_layout, [&]<int Bits, bool NMajor>() {
         if (split_k) {
-            exl3_small_t_down_kernel<Bits, NMajor, 2><<<grid_dn, 128, 0, stream>>>(
-                mid_had, bank.down, grp, routed_sum, ffn.hidden, ffn.intermediate);
+            CUDA_CHECK(pdl::launch_dependent(
+                pdl::LaunchConfig{dim3(grid_dn), dim3(128), 0, stream},
+                exl3_small_t_down_kernel<Bits, NMajor, 2>, mid_had, bank.down, grp, routed_sum,
+                ffn.hidden, ffn.intermediate));
         } else {
-            exl3_small_t_down_kernel<Bits, NMajor, 1><<<grid_dn, 128, 0, stream>>>(
-                mid_had, bank.down, grp, routed_sum, ffn.hidden, ffn.intermediate);
+            CUDA_CHECK(pdl::launch_dependent(
+                pdl::LaunchConfig{dim3(grid_dn), dim3(128), 0, stream},
+                exl3_small_t_down_kernel<Bits, NMajor, 1>, mid_had, bank.down, grp, routed_sum,
+                ffn.hidden, ffn.intermediate));
         }
     });
-    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace ninfer::ops::sm12x::moe

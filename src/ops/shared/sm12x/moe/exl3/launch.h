@@ -39,6 +39,8 @@ struct Exl3MoeScratch {
     std::size_t routed_sum_bytes = 0;       // Byte size of routed_sum
     std::byte* x_stage           = nullptr; // Optional staging buffer for chunked INT8 pre-transform (defaults to routed_sum)
     std::size_t x_stage_bytes    = 0;       // Byte size of x_stage
+    std::byte* mid_s8            = nullptr; // Optional compacted [A, I+16] INT8 mid buffer for Down
+    std::size_t mid_s8_bytes     = 0;       // Byte size of mid_s8
 };
 
 // Internal launch entry points implemented across exl3_{decode,grouped_f16,grouped_i8}.cu.

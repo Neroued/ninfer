@@ -10,6 +10,7 @@
 #include "suites/qsa_suite.cuh"
 #include "suites/indexer_suite.cuh"
 #include "suites/kpool_mla_suite.cuh"
+#include "suites/csa2_attn_suite.cuh"
 
 #include <cstdio>
 #include <cstring>
@@ -21,7 +22,7 @@ using namespace ninfer::ops::bench_attn;
 
 namespace {
 
-namespace csa2_bench {
+namespace csa2_comp_idx_bench {
 using namespace ninfer::ops;
 
 struct Workload {
@@ -341,7 +342,7 @@ void suite(Workload work, std::vector<indexer_bench::Case> shapes) {
                 for (int mode : {0, 1, 2}) work.index(c, cp, mode);
     }
 }
-} // namespace csa2_bench
+} // namespace csa2_comp_idx_bench
 
 
 bool starts_with(const char* s, const char* prefix) {
@@ -351,9 +352,10 @@ bool starts_with(const char* s, const char* prefix) {
 void print_usage() {
     std::printf(
         "Usage: ninfer_bench_attention [options]\n"
-        "  --suite=all|decode|verify|prefill|ragged|swa|context|lse_merge|vision|qsa|indexer|kpool_mla|csa2_comp_idx\n"
+        "  --suite=all|decode|verify|prefill|ragged|swa|context|lse_merge|vision|qsa|indexer|kpool_mla|csa2_comp_idx|csa2_attn\n"
         "  --format=all|bf16|int8|fp8|fp4|nvfp4|k8v4\n"
         "  --profile=quick|full\n"
+        "  --csa2-case=kind,fmt,B,T[,L[,cp_size[,mode]]] (repeatable)\n"
         "  --kpool-case=op,B,T,L,mode,form[,format] (repeatable, cold graph body only)\n"
         "    sparse|dsa with bf16|mxfp8 and dense|ragged|skew\n"
         "    breakdown|prepare|ordered|split|post with full|query-history|history and update|record\n"
@@ -371,6 +373,7 @@ void print_usage() {
 int main(int argc, char** argv) {
     BenchConfig cfg{};
     std::vector<kpool_bench::Case> kpool_shapes;
+    std::vector<csa2_bench::Case> csa2_cases;
     bool explicit_timing = false;
     std::vector<indexer_bench::Case> indexer_shapes;
     for (int i = 1; i < argc; ++i) {
@@ -386,6 +389,13 @@ int main(int argc, char** argv) {
             cfg.format = a + 9;
         } else if (starts_with(a, "--profile=")) {
             cfg.profile = a + 10;
+        } else if (starts_with(a, "--csa2-case=")) {
+            try {
+                csa2_cases.push_back(csa2_bench::parse(a + 12));
+            } catch (const std::invalid_argument& e) {
+                std::fprintf(stderr, "%s\n", e.what());
+                return 2;
+            }
         } else if (starts_with(a, "--kpool-case=")) {
             try {
                 kpool_shapes.push_back(kpool_bench::parse(a + 13));
@@ -439,6 +449,10 @@ int main(int argc, char** argv) {
         cfg.body_timing = true;
         cfg.flush_mib = std::max<std::size_t>(96, cfg.flush_mib);
     }
+    if (cfg.suite == "csa2_attn") {
+        if (!explicit_timing) { cfg.body_timing = true; }
+        if (!cfg.flush_mib) { cfg.flush_mib = 72; }
+    }
     DeviceContext dev(0);
     ops::bench::L2FlushContext flush(dev, cfg.flush_mib << 20);
     flush.wake_clocks(dev);
@@ -481,7 +495,15 @@ int main(int argc, char** argv) {
         }
     }
     if (cfg.suite == "csa2_comp_idx") {
-        csa2_bench::suite({dev, hw, cfg, flush, records, true, {}}, indexer_shapes);
+        csa2_comp_idx_bench::suite({dev, hw, cfg, flush, records, true, {}}, indexer_shapes);
+    }
+    if (cfg.suite == "csa2_attn") {
+        try {
+            csa2_bench::suite({dev, hw, cfg, flush, records}, csa2_cases);
+        } catch (const std::invalid_argument& e) {
+            std::fprintf(stderr, "%s\n", e.what());
+            return 2;
+        }
     }
     if (want_suite(cfg, "indexer")) {
         run_indexer_suite(dev, hw, cfg, flush, records, indexer_shapes);

@@ -3,6 +3,8 @@
 #include "ninfer/ops/attention/csa.h"
 #include "common/attention/csa_operands.h"
 #include "shared/sm12x/attention/csa2/indexer_plan.cuh"
+#include "shared/sm12x/attention/csa2/attention_launch.h"
+#include "shared/sm12x/attention/csa2/swa_launch.h"
 #include "shared/sm12x/attention/kpool_mla/launch.h"
 #include "ninfer/ops/attention/qsa.h"
 #include "common/attention/indexer_operands.h"
@@ -975,27 +977,35 @@ void kpool_sparse_mla(const Tensor& q, const KpoolMlaFactors& f, const PagedKvTr
 }
 
 // ============================================================================
-// CSA2 — Compressed Sparse Attention v2 (Wave 0 contract stubs -> Wave 3A)
+// CSA2 — Compressed Sparse Attention v2 (Wave 3A: SWA Prepare/Commit & Attention)
 // ============================================================================
-void csa2_swa_prepare(const Tensor&, const Tensor&, float, const RopeSpec&, const Tensor&,
-                      const Tensor&, Csa2TempSwaBuffer&, const ExecutionView&) {
-    throw std::logic_error("csa2_swa_prepare (batched): not yet implemented on sm12x");
+void csa2_swa_prepare(const Tensor& kv_raw, const Tensor& kv_norm, float norm_epsilon,
+                      const RopeSpec& rope_spec, const Tensor& positions,
+                      const Tensor& valid_columns, Csa2TempSwaBuffer& temp_swa,
+                      const ExecutionView& exec) {
+    sm12x_attn::csa2::run_swa_prepare_batched(kv_raw, kv_norm, norm_epsilon, rope_spec, positions,
+                                              valid_columns, temp_swa, exec);
 }
 
-void csa2_swa_prepare(const Tensor&, const Tensor&, float, const RopeSpec&, const RaggedBatchView&,
-                      Csa2TempSwaBuffer&, const ExecutionView&) {
-    throw std::logic_error("csa2_swa_prepare (ragged): not yet implemented on sm12x");
+void csa2_swa_prepare(const Tensor& kv_raw, const Tensor& kv_norm, float norm_epsilon,
+                      const RopeSpec& rope_spec, const RaggedBatchView& batch,
+                      Csa2TempSwaBuffer& temp_swa, const ExecutionView& exec) {
+    sm12x_attn::csa2::run_swa_prepare_ragged(kv_raw, kv_norm, norm_epsilon, rope_spec, batch,
+                                             temp_swa, exec);
 }
 
-void csa2_swa_commit(const Csa2SwaRingStateView&, const Csa2TempSwaBuffer&, const Tensor&,
-                     const Tensor&, const Tensor&, const Csa2SwaRingStateView&,
-                     const ExecutionView&) {
-    throw std::logic_error("csa2_swa_commit (batched): not yet implemented on sm12x");
+void csa2_swa_commit(const Csa2SwaRingStateView& before_swa, const Csa2TempSwaBuffer& temp_swa,
+                     const Tensor& positions, const Tensor& accepted_columns,
+                     const Tensor& live_rows, const Csa2SwaRingStateView& after_swa,
+                     const ExecutionView& exec) {
+    sm12x_attn::csa2::run_swa_commit_batched(before_swa, temp_swa, positions, accepted_columns,
+                                             live_rows, after_swa, exec);
 }
 
-void csa2_swa_commit(const Csa2SwaRingStateView&, const Csa2TempSwaBuffer&,
-                     const RaggedBatchView&, const Csa2SwaRingStateView&, const ExecutionView&) {
-    throw std::logic_error("csa2_swa_commit (ragged): not yet implemented on sm12x");
+void csa2_swa_commit(const Csa2SwaRingStateView& before_swa, const Csa2TempSwaBuffer& temp_swa,
+                     const RaggedBatchView& batch, const Csa2SwaRingStateView& after_swa,
+                     const ExecutionView& exec) {
+    sm12x_attn::csa2::run_swa_commit_ragged(before_swa, temp_swa, batch, after_swa, exec);
 }
 
 std::size_t csa2_sparse_indexer_workspace_capacity_bytes(Csa2IndexerGeometry geometry,
@@ -1044,17 +1054,31 @@ std::size_t csa2_attention_ragged_workspace_capacity_bytes(
                                                    sm_count);
 }
 
-void csa2_attention(const Tensor&, const Csa2SwaRingStateView&, const Csa2TempSwaBuffer&,
-                    const Csa2CompressedTrackBinding*, const Csa2IndexerSelection*, const Tensor&,
-                    const Tensor&, const Tensor&, Csa2Geometry, const Csa2KvFormat&,
-                    WorkspaceArena&, Tensor&, const ExecutionView&, Csa2AttentionOptions) {
-    throw std::logic_error("csa2_attention (batched): not yet implemented on sm12x");
+void csa2_attention(const Tensor& query, const Csa2SwaRingStateView& before_swa,
+                    const Csa2TempSwaBuffer& temp_swa,
+                    const Csa2CompressedTrackBinding* compressed_track,
+                    const Csa2IndexerSelection* selected, const Tensor& positions,
+                    const Tensor& valid_columns, const Tensor& table_rows, Csa2Geometry geometry,
+                    const Csa2KvFormat& kv_format, WorkspaceArena& workspace, Tensor& out,
+                    const ExecutionView& exec, Csa2AttentionOptions opts) {
+    const int sms = exec.multiprocessor_count() > 0 ? exec.multiprocessor_count()
+                                                    : target_hw::kChipProfile.sm_count;
+    sm12x_attn::csa2::run_csa2_attention_batched(query, before_swa, temp_swa, compressed_track,
+                                                 selected, positions, valid_columns, table_rows,
+                                                 geometry, kv_format, workspace, out, exec, opts,
+                                                 sms);
 }
 
-void csa2_attention(const Tensor&, const Csa2SwaRingStateView&, const Csa2TempSwaBuffer&,
-                    const Csa2CompressedTrackBinding*, const Csa2IndexerSelection*,
-                    const RaggedBatchView&, Csa2Geometry, const Csa2KvFormat&, WorkspaceArena&,
-                    Tensor&, const ExecutionView&, Csa2AttentionOptions) {
-    throw std::logic_error("csa2_attention (ragged): not yet implemented on sm12x");
+void csa2_attention(const Tensor& query, const Csa2SwaRingStateView& before_swa,
+                    const Csa2TempSwaBuffer& temp_swa,
+                    const Csa2CompressedTrackBinding* compressed_track,
+                    const Csa2IndexerSelection* selected, const RaggedBatchView& batch,
+                    Csa2Geometry geometry, const Csa2KvFormat& kv_format, WorkspaceArena& workspace,
+                    Tensor& out, const ExecutionView& exec, Csa2AttentionOptions opts) {
+    const int sms = exec.multiprocessor_count() > 0 ? exec.multiprocessor_count()
+                                                    : target_hw::kChipProfile.sm_count;
+    sm12x_attn::csa2::run_csa2_attention_ragged(query, before_swa, temp_swa, compressed_track,
+                                                selected, batch, geometry, kv_format, workspace,
+                                                out, exec, opts, sms);
 }
 } // namespace ninfer::ops

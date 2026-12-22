@@ -21,6 +21,7 @@ from .codecs.q8_paged import q8_paged_rows
 from .codecs.row_split import encode_row_split, split_row_planes
 from .formats import (
     DirectFormat,
+    Int4G128Format,
     Fp4G256Format,
     Fp8BlockFormat,
     Fp8RowFormat,
@@ -32,6 +33,7 @@ from .formats import (
 )
 from .layouts import (
     block_scale_geometry,
+    exl3_geometry,
     fp8_block_geometry,
     row_scale_geometry,
     row_split_geometry,
@@ -80,7 +82,7 @@ class TensorOutput:
             for _, offset, size in g.planes:
                 gaps.append((previous, offset))
                 previous = offset + size
-        elif obj.layout == "row_paged_g32_4k_v1":
+        elif obj.layout in ("row_paged_g32_4k_v1", "row_interleaved_mxfp8_v1"):
             gaps = ()
         elif isinstance(self.format, QuantFormat):
             g = row_split_geometry(self.format, obj.shape)
@@ -94,7 +96,7 @@ class TensorOutput:
         elif isinstance(self.format, Fp8BlockFormat):
             g = fp8_block_geometry(self.format, obj.shape)
             gaps = ((g.code_plane_bytes, g.scale_plane_offset),)
-        elif isinstance(self.format, (Mxfp8Format, Fp4G256Format)):
+        elif isinstance(self.format, (Mxfp8Format, Fp4G256Format, Int4G128Format)):
             g = row_group_scale_geometry(self.format, obj.shape)
             gaps = ((g.code_plane_bytes, g.scale_plane_offset),)
         elif isinstance(self.format, Nvfp4Format):
@@ -123,6 +125,24 @@ class TensorOutput:
         if raw:
             self.write_bytes(offset + byte_offset, raw)
 
+    def write_exl3(self, matrix: int, trellis, suh, svh) -> None:
+        """Write one expert in destination tile order without decoding words."""
+        g = exl3_geometry(self.format, self.object.shape)
+        if not 0 <= matrix < g.matrices:
+            raise ValueError("EXL3 matrix index outside bank")
+        axes = (g.n // 16, g.k // 16)
+        if self.object.layout == "exl3_tile_kmajor_v1":
+            axes = axes[::-1]
+        for data, dtype, shape, offset in (
+            (trellis, torch.int16, (*axes, 16 * self.format.bits), matrix * g.matrix_code_bytes),
+            (suh, torch.float16, (g.k,), g.suh_offset + matrix * g.k * 2),
+            (svh, torch.float16, (g.n,), g.svh_offset + matrix * g.n * 2),
+        ):
+            if data.dtype != dtype or tuple(data.shape) != shape:
+                raise ValueError(f"expected EXL3 plane {dtype} {shape}")
+            raw = data.contiguous().view(torch.uint8).numpy()
+            self.write_bytes(offset, memoryview(raw).cast("B"))
+
     def write_codes(
         self,
         row_begin: int,
@@ -148,6 +168,17 @@ class TensorOutput:
         self._padding()
         if isinstance(self.format, Nf4Format):
             self._write_nf4(row_begin, codes, scales, weight_scale)
+        elif isinstance(self.format, Mxfp8Format) and obj.layout in (
+            "row_interleaved_mxfp8_v1", "row_paged_g32_4k_v1"
+        ):
+            q = _exact_uint8_matrix(codes, (rows, k), "MXFP8 codes")
+            s = _exact_uint8_matrix(scales, (rows, k // 32), "MXFP8 scales")
+            validate_mxfp8_words(q, s)
+            interleaved = np.concatenate((q.numpy(), s.numpy()), axis=1)
+            if obj.layout == "row_paged_g32_4k_v1":
+                self._write_pages(row_begin, interleaved)
+            else:
+                self.write_bytes(row_begin * interleaved.shape[1], memoryview(interleaved).cast("B"))
         elif obj.layout == "row_paged_g32_4k_v1":
             self._write_q8_paged(row_begin, codes, scales, weight_scale)
         elif isinstance(self.format, QuantFormat):
@@ -202,18 +233,21 @@ class TensorOutput:
                 g.scale_plane_offset + parent_row * g.groups_per_row,
                 memoryview(s.numpy()).cast("B"),
             )
-        elif isinstance(self.format, Fp4G256Format):
+        elif isinstance(self.format, (Fp4G256Format, Int4G128Format)):
             g = row_group_scale_geometry(self.format, obj.shape)
-            q = _exact_uint8_matrix(codes, (rows, k // 2), "FP4 G256 codes")
+            q = _exact_uint8_matrix(codes, (rows, k // 2), f"{obj.format} codes")
             if scales.dtype != torch.float32 or tuple(scales.shape) != (
                 rows,
                 g.groups_per_row,
             ):
                 raise TypeError(
-                    "FP4 G256 scales must be FP32 with shape (rows, groups_per_row)"
+                    f"{obj.format} scales must be FP32 with shape (rows, groups_per_row)"
                 )
             s = scales.detach().contiguous().cpu()
-            validate_fp4_g256_words(q, s)
+            if isinstance(self.format, Fp4G256Format):
+                validate_fp4_g256_words(q, s)
+            elif not bool(torch.isfinite(s).all()) or bool((s < 0).any()):
+                raise ValueError("INT4 G128 requires finite nonnegative scales")
             self.write_bytes(parent_row * (k // 2), memoryview(q.numpy()).cast("B"))
             self.write_bytes(
                 g.scale_plane_offset + parent_row * g.groups_per_row * 4,
@@ -280,10 +314,12 @@ class TensorOutput:
     def _write_q8_paged(self, row_begin, codes, scales, weight_scale):
         if weight_scale is not None:
             raise ValueError("paged Q8 does not accept a matrix weight scale")
+        self._write_pages(row_begin, q8_paged_rows(codes, scales, self.object.shape[-1]))
+
+    def _write_pages(self, row_begin, rows):
         g = row_paged_geometry(self.format, self.object.shape)
         if row_begin != self._next_row:
-            raise ValueError("paged Q8 streaming output requires consecutive rows")
-        rows = q8_paged_rows(codes, scales, g.k)
+            raise ValueError("paged streaming output requires consecutive rows")
         self._next_row += rows.shape[0]
         if self._pending_rows is not None:
             rows = np.concatenate((self._pending_rows, rows), axis=0)

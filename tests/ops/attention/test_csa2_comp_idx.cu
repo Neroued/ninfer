@@ -612,36 +612,40 @@ TEST_CASE("CSA2 streamed top-k across repeated pruning and inert columns") {
     auto e = dev.execution_view();
     Pool m;
     constexpr int len = 65537;
-    auto f            = formats[0];
-    Track tr(m, f, 1, len, 1, 0);
-    std::vector<double> key(128);
-    for (int j = 0; j < len; j++) {
-        std::fill(key.begin(), key.end(), j % 3 == 0 ? 2. : 1.);
-        tr.put(2, j, key);
-    }
-    tr.upload();
-    Csa2IndexerGeometry g{};
-    g.compress_ratio = 1;
-    for (int n : {8 * dev.multiprocessor_count(), 16 * dev.multiprocessor_count()}) {
-        auto q   = m.bf({128, 32, n}, std::vector<double>(4096 * n, 1));
-        auto w   = m.bf({32, n}, std::vector<double>(32 * n, -1));
-        auto pos = m.ints(std::vector<int>(n, len - 1)), valid = m.ints({1}), rows = m.ints({0});
-        Csa2CandidateBlockSelection cand{
-            m.make(DType::I32, {2048, n}), m.make(DType::I32, {n}), {}};
-        Csa2IndexerSelection out{m.make(DType::I32, {512, n}), m.make(DType::I32, {n}), {}, &cand};
-        WorkspaceArena ws(
-            m.alloc(csa2_sparse_indexer_workspace_capacity_bytes(g, f.index_k_quant, 1, 1, n)));
-        replay(e, [&] { csa2_sparse_indexer(q, w, tr.binding, pos, valid, rows, g, ws, out, e); });
-        std::vector<int> slots(512 * n, -1), blocks(2048 * n, -1), counts(n);
-        for (int i = 0; i < 512; i++) slots[i] = 1 + i + i / 2;
-        std::iota(blocks.begin(), blocks.begin() + 2047, 0);
-        blocks[2047] = 8192;
-        counts[0]    = 512;
-        check_ids(out.slot_ids, slots);
-        check_ids(out.slot_counts, counts);
-        check_ids(cand.block_ids, blocks);
-        counts[0] = 2048;
-        check_ids(cand.block_counts, counts);
+    for (auto f : {formats[0], formats[1]}) {
+        Track tr(m, f, 1, len, 1, 0);
+        std::vector<double> key(128);
+        for (int j = 0; j < len; j++) {
+            std::fill(key.begin(), key.end(), j % 3 == 0 ? 2. : 1.);
+            tr.put(2, j, key);
+        }
+        tr.upload();
+        Csa2IndexerGeometry g{};
+        g.compress_ratio = 1;
+        for (int n : {8 * dev.multiprocessor_count(), 16 * dev.multiprocessor_count()}) {
+            auto q   = m.bf({128, 32, n}, std::vector<double>(4096 * n, 1));
+            auto w   = m.bf({32, n}, std::vector<double>(32 * n, -1));
+            auto pos = m.ints(std::vector<int>(n, len - 1)), valid = m.ints({1}),
+                 rows = m.ints({0});
+            Csa2CandidateBlockSelection cand{
+                m.make(DType::I32, {2048, n}), m.make(DType::I32, {n}), {}};
+            Csa2IndexerSelection out{
+                m.make(DType::I32, {512, n}), m.make(DType::I32, {n}), {}, &cand};
+            WorkspaceArena ws(
+                m.alloc(csa2_sparse_indexer_workspace_capacity_bytes(g, f.index_k_quant, 1, 1, n)));
+            replay(e,
+                   [&] { csa2_sparse_indexer(q, w, tr.binding, pos, valid, rows, g, ws, out, e); });
+            std::vector<int> slots(512 * n, -1), blocks(2048 * n, -1), counts(n);
+            for (int i = 0; i < 512; i++) slots[i] = 1 + i + i / 2;
+            std::iota(blocks.begin(), blocks.begin() + 2047, 0);
+            blocks[2047] = 8192;
+            counts[0]    = 512;
+            check_ids(out.slot_ids, slots);
+            check_ids(out.slot_counts, counts);
+            check_ids(cand.block_ids, blocks);
+            counts[0] = 2048;
+            check_ids(cand.block_counts, counts);
+        }
     }
 }
 } // namespace

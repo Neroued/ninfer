@@ -141,3 +141,9 @@ ninfer_add_unit_test(test_glm5next_foundation
   LIBS ninfer_base ninfer_io ninfer_context ninfer_weight_meta ninfer_model_contract ninfer_artifact ninfer_ops_common
   PRIVATE_INCLUDES "${PROJECT_SOURCE_DIR}/src/models"
 )
+
+ninfer_add_unit_test(test_deepseek_frontend
+  SOURCES test_deepseek_frontend.cpp
+  LIBS ninfer_frontend_grammar
+  DEFS NINFER_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
+)

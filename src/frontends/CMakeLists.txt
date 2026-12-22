@@ -11,6 +11,10 @@ add_library(ninfer_frontends STATIC
   glm/tool_contract.cpp
   glm/tool_call_parser.cpp
   glm/glm_frontend.cpp
+  deepseek/prompt_layout.cpp
+  deepseek/tool_contract.cpp
+  deepseek/tool_call_parser.cpp
+  deepseek/deepseek_frontend.cpp
 )
 # Use the converter's canonical templates even when no artifact template is supplied.
 set(qwen4_template_path "${PROJECT_SOURCE_DIR}/tools/chat_templates/qwen4.jinja")
@@ -30,6 +34,16 @@ file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/glm_template.h" CONTENT [=[
 #pragma once
 namespace ninfer::frontend::glm_detail {
 inline constexpr char kDefaultGlmChatTemplate[] = R"JINJA(@glm_template@)JINJA";
+}
+]=] @ONLY)
+
+set(deepseek_v41_template_path "${PROJECT_SOURCE_DIR}/tools/chat_templates/deepseek_v41.jinja")
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${deepseek_v41_template_path}")
+file(READ "${deepseek_v41_template_path}" deepseek_v41_template)
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/deepseek_v41_template.h" CONTENT [=[
+#pragma once
+namespace ninfer::frontend::deepseek_detail {
+inline constexpr char kDefaultChatTemplate[] = R"JINJA(@deepseek_v41_template@)JINJA";
 }
 ]=] @ONLY)
 target_include_directories(ninfer_frontends PRIVATE
@@ -54,6 +68,8 @@ add_library(ninfer_frontend_grammar STATIC
   qwen/tool_grammar.cpp
   glm/tool_name_constraint.cpp
   glm/tool_grammar.cpp
+  deepseek/tool_name_constraint.cpp
+  deepseek/tool_grammar.cpp
 )
 target_include_directories(ninfer_frontend_grammar
   PRIVATE

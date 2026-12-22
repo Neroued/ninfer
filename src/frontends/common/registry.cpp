@@ -7,6 +7,7 @@ namespace ninfer::frontend {
 std::unique_ptr<FrontendFactory> generic_factory();
 std::unique_ptr<FrontendFactory> qwen_factory();
 std::unique_ptr<FrontendFactory> glm_factory();
+std::unique_ptr<FrontendFactory> deepseek_factory();
 
 FrontendRegistry& FrontendRegistry::instance() {
     static FrontendRegistry registry;
@@ -17,6 +18,7 @@ FrontendRegistry::FrontendRegistry() {
     register_factory(generic_factory());
     register_factory(qwen_factory());
     register_factory(glm_factory());
+    register_factory(deepseek_factory());
 }
 
 void FrontendRegistry::register_factory(std::unique_ptr<FrontendFactory> factory) {

@@ -632,9 +632,23 @@ TEST_CASE("Engram two-layer direct read benchmark") {
             for (auto& id : ids) id = dist(rng);
         }
         History history{-1, -1, -1};
+        std::vector<std::size_t> chunk_sizes{2048, 4096};
+        if (const auto* tok_list = std::getenv("NINFER_ENGRAM_TOKENS")) {
+            chunk_sizes.clear();
+            std::string_view sv(tok_list);
+            while (!sv.empty()) {
+                const auto comma = sv.find(',');
+                const auto part  = sv.substr(0, comma);
+                if (!part.empty()) chunk_sizes.push_back(std::stoull(std::string(part)));
+                if (comma == std::string_view::npos) break;
+                sv.remove_prefix(comma + 1);
+            }
+            REQUIRE(!chunk_sizes.empty());
+        }
         std::vector<LookupBatch> batches;
         auto remaining = std::span(ids);
-        for (std::size_t count : {2048, 4096}) {
+        for (std::size_t count : chunk_sizes) {
+            REQUIRE(count <= remaining.size());
             const TokenSequence seq{remaining.first(count), {}, history, history};
             batches.push_back(plan.hash(std::array{seq}));
             remaining = remaining.subspan(count);

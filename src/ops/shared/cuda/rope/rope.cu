@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace ninfer::ops {
 namespace {
@@ -25,6 +26,9 @@ enum class PosMode : int {
 struct RopeDeviceParams {
     const std::int32_t* positions = nullptr;
     const float* inv_freq         = nullptr;
+    double log_step               = 0.0;
+    float sin_scale               = 1.0F;
+    int offset                    = 0;
     float log_theta               = 0.0F;
     float attention_scale         = 1.0F;
     int head_dim                  = 0;
@@ -39,14 +43,12 @@ struct RopeDeviceParams {
     bool interleaved              = false;
 };
 
-__device__ __forceinline__ float compute_rope_angle(const RopeDeviceParams& p, int pair, int tok) {
-    float freq = 0.0F;
-    int pos    = 0;
+__device__ __forceinline__ float2 compute_rope_phase(const RopeDeviceParams& p, int pair, int tok) {
+    double freq = 0.0;
+    int pos     = 0;
     if (p.pos_mode == static_cast<int>(PosMode::Text1D)) {
         pos  = p.positions[tok];
-        freq = p.inv_freq ? p.inv_freq[pair]
-                          : __expf(-p.log_theta * (2.0F * static_cast<float>(pair) /
-                                                   static_cast<float>(p.rotary_dim)));
+        freq = p.inv_freq ? p.inv_freq[pair] : exp(p.log_step * pair);
     } else if (p.pos_mode == static_cast<int>(PosMode::Vision2D)) {
         const int half_pairs = p.half_r >> 1;
         const bool second    = pair >= half_pairs;
@@ -55,33 +57,179 @@ __device__ __forceinline__ float compute_rope_angle(const RopeDeviceParams& p, i
         pos                  = p.positions[static_cast<std::int64_t>(axis) * p.tokens + tok];
         freq                 = p.inv_freq ? p.inv_freq[pair]
                                           : __expf(-p.log_theta * (static_cast<float>(local_pair) /
-                                                                   static_cast<float>(half_pairs)));
+                                                   static_cast<float>(half_pairs)));
     } else {
         int axis = 0;
         if (p.mrope_sectioned && p.mrope_interleaved) {
             const int candidate = pair % 3;
-            axis = pair / 3 < p.mrope_sec[candidate] ? candidate : 0;
+            // Candidate zero maps to axis zero regardless of its section length.
+            // Static indexing keeps section bounds in parameter space.
+            const int limit = candidate == 1 ? p.mrope_sec[1] : p.mrope_sec[2];
+            axis            = pair / 3 < limit ? candidate : 0;
         } else if (p.mrope_sectioned) {
-            if (pair < p.mrope_sec[0]) axis = 0;
-            else if (pair < p.mrope_sec[0] + p.mrope_sec[1]) axis = 1;
-            else axis = 2;
+            if (pair < p.mrope_sec[0])
+                axis = 0;
+            else if (pair < p.mrope_sec[0] + p.mrope_sec[1])
+                axis = 1;
+            else
+                axis = 2;
         } else {
             axis = pair % 3;
         }
         pos  = p.positions[static_cast<std::int64_t>(axis) * p.tokens + tok];
-        freq = p.inv_freq ? p.inv_freq[pair]
-                          : __expf(-p.log_theta * (2.0F * static_cast<float>(pair) /
-                                                   static_cast<float>(p.rotary_dim)));
+        freq = p.inv_freq ? p.inv_freq[pair] : exp(p.log_step * pair);
     }
-    // Range-reduce in FP64 so large positions (>100K) retain exact phase accuracy
-    const double angle = static_cast<double>(pos) * static_cast<double>(freq);
-    return static_cast<float>(
-        angle - nearbyint(angle * 0.159154943091895336) * 6.28318530717958648);
+    // Limit the argument of the hardware sin/cos instructions to [-pi, pi].
+    // Reducing in FP64 keeps phase accuracy for million-token positions.
+    const double angle = static_cast<double>(pos) * freq;
+    const float reduced =
+        static_cast<float>(angle - nearbyint(angle * 0.159154943091895336) * 6.28318530717958648);
+    float c, s;
+    __sincosf(reduced, &s, &c);
+    return make_float2(c * p.attention_scale, s * p.sin_scale);
 }
 
-// Fast token-shared SMEM RoPE kernel for half_r <= 128 (head_dim <= 256):
-// Each CTA processes up to 8 heads of ONE token, computing cos/sin ONCE per token in SMEM
-// (8x less SFU math!) and using coalesced bf16x2 32-bit loads/stores when aligned.
+__device__ __forceinline__ __nv_bfloat162 rotate_pair(float2 v, float2 cs) {
+    return __floats2bfloat162_rn(v.x * cs.x - v.y * cs.y, v.y * cs.x + v.x * cs.y);
+}
+
+// Four heads per warp. Eight lanes cover one entire 128 B window, so each
+// CTA can reuse a single set of 32 phases over as many as 32 heads.
+__launch_bounds__(256) __global__
+    void rope_512_kernel(__nv_bfloat16* q, std::size_t q_stride, int hq, __nv_bfloat16* k,
+                         std::size_t k_stride, int hk, RopeDeviceParams p) {
+    __shared__ float2 phase[32];
+    const int tok    = blockIdx.x;
+    const int head   = blockIdx.y * 32 + threadIdx.x / 8;
+    const int lane   = threadIdx.x % 8;
+    const bool valid = head < hq + hk;
+    auto* row        = head < hq ? q + tok * q_stride + head * 512
+                                 : (valid ? k + tok * k_stride + (head - hq) * 512 : nullptr);
+    common::Bf16x8Bits data;
+    if (valid) data.raw = common::load_vec<uint4>(row + 8 * lane);
+    if (threadIdx.x < 32) phase[threadIdx.x] = compute_rope_phase(p, threadIdx.x, tok);
+    __syncthreads();
+    if (!valid) return;
+    if (p.interleaved) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            data.pair[j] = rotate_pair(__bfloat1622float2(data.pair[j]), phase[4 * lane + j]);
+    } else {
+        const unsigned mask = 0xffU << (threadIdx.x & 24);
+        const float sign    = lane < 4 ? -1.F : 1.F;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 v = __bfloat1622float2(data.pair[j]);
+            const float x  = __shfl_xor_sync(mask, v.x, 4);
+            const float y  = __shfl_xor_sync(mask, v.y, 4);
+            const int i    = 8 * (lane % 4) + 2 * j;
+            const float2 a = phase[i], b = phase[i + 1];
+            data.pair[j] =
+                __floats2bfloat162_rn(v.x * a.x + sign * x * a.y, v.y * b.x + sign * y * b.y);
+        }
+    }
+    common::store_vec(row + 8 * lane, data.raw);
+}
+
+// Two contiguous vector transactions per lane, with the rotary window in
+// the last 64 elements of the second stripe (swap stripes for a D128 prefix).
+template <int D, bool Fp32W>
+__launch_bounds__(256) __global__
+    void rmsnorm_rope_64_kernel(__nv_bfloat16* q, std::size_t q_stride, int hq,
+                                const void* __restrict__ qw, __nv_bfloat16* k, std::size_t k_stride,
+                                int hk, const void* __restrict__ kw, int groups, float eps,
+                                bool unit_offset, RopeDeviceParams p) {
+    constexpr int Width = D / 64;
+    using Bits          = std::conditional_t<D == 512, uint4, unsigned>;
+
+    union Pack {
+        Bits raw;
+        __nv_bfloat162 pair[Width / 2];
+    };
+
+    __shared__ float2 phase[32];
+    const int tok       = blockIdx.x / groups;
+    const int head      = (blockIdx.x - tok * groups) * 8 + threadIdx.x / 32;
+    const int lane      = threadIdx.x % 32;
+    const bool valid    = head < hq + hk;
+    auto* row           = head < hq ? q + tok * q_stride + head * D
+                                    : (valid ? k + tok * k_stride + (head - hq) * D : nullptr);
+    const void* weights = head < hq ? qw : kw;
+    const int start     = D == 128 ? 64 - p.offset : 0;
+    const int index[2]  = {start + lane * Width, D / 2 - start + lane * Width};
+    Pack data[2];
+    if (valid) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) data[i].raw = common::load_vec<Bits>(row + index[i]);
+    }
+    if (threadIdx.x < 32) phase[threadIdx.x] = compute_rope_phase(p, threadIdx.x, tok);
+    __syncthreads();
+    if (!valid) return;
+
+    float values[2][Width];
+    float ss = 0.F;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+#pragma unroll
+        for (int j = 0; j < Width / 2; ++j) {
+            const float2 v       = __bfloat1622float2(data[i].pair[j]);
+            values[i][2 * j]     = v.x;
+            values[i][2 * j + 1] = v.y;
+            ss                   = fmaf(v.x, v.x, fmaf(v.y, v.y, ss));
+        }
+    }
+    const float inv = rsqrtf(common::warp_sum(ss) * (1.F / D) + eps);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        // Read-only vector loads share the tiny gain vector through L1.
+        if constexpr (Fp32W) {
+            const auto w =
+                common::F32Vector<Width>::load(static_cast<const float*>(weights) + index[i]);
+#pragma unroll
+            for (int j = 0; j < Width; ++j)
+                values[i][j] *= inv * (unit_offset ? 1.F + w.word[j] : w.word[j]);
+        } else {
+            const Pack w{
+                common::load_ldg<Bits>(static_cast<const __nv_bfloat16*>(weights) + index[i])};
+#pragma unroll
+            for (int j = 0; j < Width / 2; ++j) {
+                const float2 gain = __bfloat1622float2(w.pair[j]);
+                values[i][2 * j] *= inv * (unit_offset ? 1.F + gain.x : gain.x);
+                values[i][2 * j + 1] *= inv * (unit_offset ? 1.F + gain.y : gain.y);
+            }
+        }
+    }
+    const int local = lane * Width - (D / 2 - 64);
+    if (local >= 0) {
+        if (p.interleaved) {
+#pragma unroll
+            for (int j = 0; j < Width; j += 2) {
+                const float2 cs = phase[(local + j) / 2];
+                const float x = values[1][j], y = values[1][j + 1];
+                values[1][j]     = x * cs.x - y * cs.y;
+                values[1][j + 1] = y * cs.x + x * cs.y;
+            }
+        } else {
+            constexpr unsigned mask = common::kFullWarpMask << (32 - 64 / Width);
+            const float sign        = local < 32 ? -1.F : 1.F;
+#pragma unroll
+            for (int j = 0; j < Width; ++j) {
+                const float2 cs   = phase[local % 32 + j];
+                const float other = __shfl_xor_sync(mask, values[1][j], 32 / Width);
+                values[1][j]      = values[1][j] * cs.x + sign * other * cs.y;
+            }
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+#pragma unroll
+        for (int j = 0; j < Width / 2; ++j)
+            data[i].pair[j] = __floats2bfloat162_rn(values[i][2 * j], values[i][2 * j + 1]);
+        common::store_vec(row + index[i], data[i].raw);
+    }
+}
+
+// Share phases across up to eight heads, using BF16x2 when aligned.
 __launch_bounds__(256) __global__ void rope_shared_phase_kernel(
     __nv_bfloat16* __restrict__ q, std::size_t q_tok_stride, int hq,
     __nv_bfloat16* __restrict__ k, std::size_t k_tok_stride, int hk, int groups_per_tok,
@@ -97,11 +245,9 @@ __launch_bounds__(256) __global__ void rope_shared_phase_kernel(
     const int total_heads = hq + hk;
 
     if (tid < p.half_r) {
-        const float angle = compute_rope_angle(p, tid, tok);
-        float sn = 0.0F, cs = 1.0F;
-        sincosf(angle, &sn, &cs);
-        cos_s[tid] = cs * p.attention_scale;
-        sin_s[tid] = sn * p.attention_scale;
+        const float2 phase = compute_rope_phase(p, tid, tok);
+        cos_s[tid] = phase.x;
+        sin_s[tid] = phase.y;
     }
     __syncthreads();
 
@@ -171,11 +317,7 @@ __global__ void rope_generic_kernel(__nv_bfloat16* __restrict__ q, std::size_t q
             static_cast<std::size_t>(tok) * (is_k ? k_tok_stride : q_tok_stride) +
             static_cast<std::size_t>(h) * static_cast<std::size_t>(p.head_dim) * 2ULL);
 
-        const float angle = compute_rope_angle(p, pair, tok);
-        float s = 0.0F, c = 1.0F;
-        sincosf(angle, &s, &c);
-        c *= p.attention_scale;
-        s *= p.attention_scale;
+        const auto [c, s] = compute_rope_phase(p, pair, tok);
 
         const int i0   = p.interleaved ? (2 * pair) : pair;
         const int i1   = p.interleaved ? (2 * pair + 1) : (pair + p.half_r);
@@ -242,18 +384,29 @@ __launch_bounds__(128) __global__
     data[lane + 16] = __floats2bfloat162_rn(b.x * c0 + a.x * s0, b.y * c1 + a.y * s1);
 }
 
-// Fast token-shared SMEM fused RMSNorm + RoPE for head_dim <= 256:
-// 1 CTA (256 threads = 8 warps) processes 8 heads of ONE token:
-//   - computes cos/sin[0..half_r) ONCE in SMEM (8x less SFU math!)
-//   - each warp register-caches 1 complete head (up to 4 pairs = 8 elems per lane)
-//   - coalesced bf16x2 loads/stores when aligned!
-template <bool Fp32W>
+// Enumerate rotary pairs first, then the prefix and suffix as one compact sequence.
+// A pair can straddle the gap for odd offsets, so map its two elements independently.
+template <bool Offset, int Width = 1>
+__device__ __forceinline__ int2 norm_indices(const RopeDeviceParams& p, int pair) {
+    const int half = p.half_r / Width;
+    const int off  = Offset ? p.offset / Width : 0;
+    if (pair < half) {
+        if (Width == 1 && p.interleaved) return make_int2(off + 2 * pair, off + 2 * pair + 1);
+        return make_int2(off + pair, off + pair + half);
+    }
+    if constexpr (!Offset) return make_int2(2 * pair, 2 * pair + 1);
+    const int i = 2 * (pair - half);
+    return make_int2(i + (i < off ? 0 : 2 * half), i + 1 + (i + 1 < off ? 0 : 2 * half));
+}
+
+// One warp caches a complete head and shares phases with up to seven other warps.
+template <bool Fp32W, int MaxDim, bool Offset>
 __launch_bounds__(256) __global__ void rmsnorm_rope_shared_kernel(
     __nv_bfloat16* __restrict__ q, std::size_t q_tok_stride, int hq, const void* __restrict__ qw,
     __nv_bfloat16* __restrict__ k, std::size_t k_tok_stride, int hk, const void* __restrict__ kw,
     int groups_per_tok, float eps, bool unit_offset, RopeDeviceParams p) {
-    __shared__ float cos_s[128];
-    __shared__ float sin_s[128];
+    __shared__ float cos_s[MaxDim / 2];
+    __shared__ float sin_s[MaxDim / 2];
 
     const int tid         = static_cast<int>(threadIdx.x);
     const int warp        = tid >> 5;
@@ -263,11 +416,9 @@ __launch_bounds__(256) __global__ void rmsnorm_rope_shared_kernel(
     const int total_heads = hq + hk;
 
     if (tid < p.half_r) {
-        const float angle = compute_rope_angle(p, tid, tok);
-        float sn = 0.0F, cs = 1.0F;
-        sincosf(angle, &sn, &cs);
-        cos_s[tid] = cs * p.attention_scale;
-        sin_s[tid] = sn * p.attention_scale;
+        const float2 phase = compute_rope_phase(p, tid, tok);
+        cos_s[tid] = phase.x;
+        sin_s[tid] = phase.y;
     }
     __syncthreads();
 
@@ -283,7 +434,7 @@ __launch_bounds__(256) __global__ void rmsnorm_rope_shared_kernel(
         static_cast<std::size_t>(h) * static_cast<std::size_t>(p.head_dim) * 2ULL);
 
     const bool aligned_vec2 =
-        !p.interleaved && (p.half_r & 1) == 0 && (p.head_dim & 3) == 0 &&
+        (!Offset || !(p.offset & 1)) && (p.half_r & 1) == 0 && (p.head_dim & 3) == 0 &&
         (reinterpret_cast<std::uintptr_t>(ptr) & 3U) == 0U &&
         (reinterpret_cast<std::uintptr_t>(wptr) & (Fp32W ? 7U : 3U)) == 0U;
 
@@ -291,19 +442,17 @@ __launch_bounds__(256) __global__ void rmsnorm_rope_shared_kernel(
         auto* ptr2             = reinterpret_cast<__nv_bfloat162*>(ptr);
         const int half2        = p.half_r >> 1;
         const int total_pairs2 = p.head_dim >> 2; // pairs of bf16x2 (4 elements per unit)
-        float2 a[2]{}, b[2]{};
+        float2 a[MaxDim / 128]{}, b[MaxDim / 128]{};
         float sum_sq = 0.0F;
 #pragma unroll
-        for (int s = 0; s < 2; ++s) {
+        for (int s = 0; s < MaxDim / 128; ++s) {
             const int u = lane + s * 32;
             if (u < total_pairs2) {
-                const bool in_rot = u < half2;
-                const int i0      = in_rot ? u : (2 * half2 + 2 * (u - half2));
-                const int i1      = in_rot ? (u + half2) : (i0 + 1);
-                a[s]              = __bfloat1622float2(ptr2[i0]);
-                b[s]              = __bfloat1622float2(ptr2[i1]);
-                sum_sq = fmaf(a[s].x, a[s].x, fmaf(a[s].y, a[s].y, sum_sq));
-                sum_sq = fmaf(b[s].x, b[s].x, fmaf(b[s].y, b[s].y, sum_sq));
+                const auto [i0, i1] = norm_indices<Offset, 2>(p, u);
+                a[s]                = __bfloat1622float2(ptr2[i0]);
+                b[s]                = __bfloat1622float2(ptr2[i1]);
+                sum_sq              = fmaf(a[s].x, a[s].x, fmaf(a[s].y, a[s].y, sum_sq));
+                sum_sq              = fmaf(b[s].x, b[s].x, fmaf(b[s].y, b[s].y, sum_sq));
             }
         }
         sum_sq    = common::warp_reduce_sum(sum_sq);
@@ -311,19 +460,22 @@ __launch_bounds__(256) __global__ void rmsnorm_rope_shared_kernel(
         inv       = __shfl_sync(common::kFullWarpMask, inv, 0);
 
 #pragma unroll
-        for (int s = 0; s < 2; ++s) {
+        for (int s = 0; s < MaxDim / 128; ++s) {
             const int u = lane + s * 32;
             if (u < total_pairs2) {
-                const bool in_rot = u < half2;
-                const int i0      = in_rot ? u : (2 * half2 + 2 * (u - half2));
-                const int i1      = in_rot ? (u + half2) : (i0 + 1);
-                const float2 w0   = load_norm_w2<Fp32W>(wptr, i0, unit_offset);
-                const float2 w1   = load_norm_w2<Fp32W>(wptr, i1, unit_offset);
-                const float ax    = a[s].x * inv * w0.x;
-                const float ay    = a[s].y * inv * w0.y;
-                const float bx    = b[s].x * inv * w1.x;
-                const float by    = b[s].y * inv * w1.y;
-                if (in_rot) {
+                const auto [i0, i1] = norm_indices<Offset, 2>(p, u);
+                const float2 w0     = load_norm_w2<Fp32W>(wptr, i0, unit_offset);
+                const float2 w1     = load_norm_w2<Fp32W>(wptr, i1, unit_offset);
+                const float ax      = a[s].x * inv * w0.x;
+                const float ay      = a[s].y * inv * w0.y;
+                const float bx      = b[s].x * inv * w1.x;
+                const float by      = b[s].y * inv * w1.y;
+                if (u < half2 && p.interleaved) {
+                    // Each BF16x2 is a complete adjacent pair. Their phase
+                    // indices follow the same two coalesced stripes as the loads.
+                    ptr2[i0] = rotate_pair({ax, ay}, {cos_s[u], sin_s[u]});
+                    ptr2[i1] = rotate_pair({bx, by}, {cos_s[u + half2], sin_s[u + half2]});
+                } else if (u < half2) {
                     const float c0 = cos_s[2 * u];
                     const float s0 = sin_s[2 * u];
                     const float c1 = cos_s[2 * u + 1];
@@ -339,19 +491,15 @@ __launch_bounds__(256) __global__ void rmsnorm_rope_shared_kernel(
         return;
     }
 
-    // General head_dim <= 256 (Interleaved or odd half_r)
-    float v0[4]{}, v1[4]{};
+    // Odd half_r or unaligned
+    float v0[MaxDim / 64]{}, v1[MaxDim / 64]{};
     float sum_sq          = 0.0F;
     const int pairs_total = p.head_dim >> 1;
 #pragma unroll
-    for (int s = 0; s < 4; ++s) {
+    for (int s = 0; s < MaxDim / 64; ++s) {
         const int pair = lane + s * 32;
         if (pair < pairs_total) {
-            const bool in_rot = pair < p.half_r;
-            const int i0      = (in_rot && p.interleaved) ? (2 * pair)
-                                : (in_rot ? pair : (p.rotary_dim + 2 * (pair - p.half_r)));
-            const int i1      = (in_rot && p.interleaved) ? (2 * pair + 1)
-                                : (in_rot ? (pair + p.half_r) : (i0 + 1));
+            const auto [i0, i1] = norm_indices<Offset>(p, pair);
             const float x0    = __bfloat162float(ptr[i0]);
             const float x1    = __bfloat162float(ptr[i1]);
             v0[s]             = x0;
@@ -364,17 +512,13 @@ __launch_bounds__(256) __global__ void rmsnorm_rope_shared_kernel(
     inv       = __shfl_sync(common::kFullWarpMask, inv, 0);
 
 #pragma unroll
-    for (int s = 0; s < 4; ++s) {
+    for (int s = 0; s < MaxDim / 64; ++s) {
         const int pair = lane + s * 32;
         if (pair < pairs_total) {
-            const bool in_rot = pair < p.half_r;
-            const int i0      = (in_rot && p.interleaved) ? (2 * pair)
-                                : (in_rot ? pair : (p.rotary_dim + 2 * (pair - p.half_r)));
-            const int i1      = (in_rot && p.interleaved) ? (2 * pair + 1)
-                                : (in_rot ? (pair + p.half_r) : (i0 + 1));
+            const auto [i0, i1] = norm_indices<Offset>(p, pair);
             const float n0    = v0[s] * inv * load_norm_w<Fp32W>(wptr, i0, unit_offset);
             const float n1    = v1[s] * inv * load_norm_w<Fp32W>(wptr, i1, unit_offset);
-            if (in_rot) {
+            if (pair < p.half_r) {
                 const float cs = cos_s[pair];
                 const float sn = sin_s[pair];
                 ptr[i0]        = __float2bfloat16_rn(n0 * cs - n1 * sn);
@@ -387,7 +531,7 @@ __launch_bounds__(256) __global__ void rmsnorm_rope_shared_kernel(
     }
 }
 
-// Generic CTA-per-head fused RMSNorm + RoPE for head_dim > 256
+// Generic CTA-per-head fused RMSNorm + RoPE for head_dim > 512
 template <bool Fp32W>
 __global__ void rmsnorm_rope_generic_kernel(__nv_bfloat16* __restrict__ q, std::size_t q_tok_stride,
                                             int hq, const void* __restrict__ qw,
@@ -422,19 +566,11 @@ __global__ void rmsnorm_rope_generic_kernel(__nv_bfloat16* __restrict__ q, std::
         const float inv = inv_s;
 
         for (int pair = static_cast<int>(threadIdx.x); pair < pairs_total; pair += 256) {
-            const bool in_rot = pair < p.half_r;
-            const int i0      = (in_rot && p.interleaved) ? (2 * pair)
-                                : (in_rot ? pair : (p.rotary_dim + 2 * (pair - p.half_r)));
-            const int i1      = (in_rot && p.interleaved) ? (2 * pair + 1)
-                                : (in_rot ? (pair + p.half_r) : (i0 + 1));
+            const auto [i0, i1] = norm_indices<true>(p, pair);
             const float n0    = __bfloat162float(ptr[i0]) * inv * load_norm_w<Fp32W>(wptr, i0, unit_offset);
             const float n1    = __bfloat162float(ptr[i1]) * inv * load_norm_w<Fp32W>(wptr, i1, unit_offset);
-            if (in_rot) {
-                const float angle = compute_rope_angle(p, pair, tok);
-                float sn = 0.0F, cs = 1.0F;
-                sincosf(angle, &sn, &cs);
-                cs *= p.attention_scale;
-                sn *= p.attention_scale;
+            if (pair < p.half_r) {
+                const auto [cs, sn] = compute_rope_phase(p, pair, tok);
                 ptr[i0] = __float2bfloat16_rn(n0 * cs - n1 * sn);
                 ptr[i1] = __float2bfloat16_rn(n1 * cs + n0 * sn);
             } else {
@@ -475,14 +611,9 @@ RopeDeviceParams validate_and_build_rope_params(const Tensor& positions, const R
     if (rotary_dim <= 0 || (rotary_dim & 1) != 0 || rotary_dim > head_dim) {
         throw std::invalid_argument(std::string(op_name) + ": invalid rotary_dim");
     }
-    if (spec.rotary_offset < 0 || spec.rotary_offset + rotary_dim > head_dim) {
+    if (spec.rotary_offset < 0 || spec.rotary_offset > head_dim - rotary_dim) {
         throw std::invalid_argument(std::string(op_name) + ": invalid rotary_offset");
     }
-    if (spec.rotary_offset != 0 || spec.inverse) {
-        throw std::logic_error(std::string(op_name) +
-                               ": rotary_offset and inverse RoPE not yet implemented on CUDA target");
-    }
-
     int hk       = 0;
     q_tok_stride = tokens > 0 ? static_cast<std::size_t>(q.nb[2]) : 0ULL;
     k_tok_stride = 0ULL;
@@ -543,6 +674,9 @@ RopeDeviceParams validate_and_build_rope_params(const Tensor& positions, const R
     return RopeDeviceParams{
         .positions       = static_cast<const std::int32_t*>(positions.data),
         .inv_freq        = inv_freq_ptr,
+        .log_step        = -std::log(static_cast<double>(spec.theta)) / (rotary_dim / 2),
+        .sin_scale       = spec.inverse ? -spec.attention_scale : spec.attention_scale,
+        .offset          = spec.rotary_offset,
         .log_theta       = std::log(spec.theta),
         .attention_scale = spec.attention_scale,
         .head_dim        = head_dim,
@@ -566,20 +700,26 @@ void rope_impl(const Tensor& positions, const RopeSpec& spec, Tensor& q, Tensor*
     const auto p = validate_and_build_rope_params(positions, spec, q, k, exec.device_id(), "rope",
                                                   hq, hk, q_str, k_str);
     if (p.tokens == 0) { return; }
-    if (p.half_r <= 128) {
+    // Keep the head stride, but expose only the rotary subrange to pure RoPE.
+    auto* q_rot = static_cast<__nv_bfloat16*>(q.data) + p.offset;
+    auto* k_rot = k ? static_cast<__nv_bfloat16*>(k->data) + p.offset : nullptr;
+    if (p.head_dim == 512 && p.rotary_dim == 64 && (q_str | k_str) % 16 == 0 &&
+        common::is_aligned_ptr(q_rot, 16) && (!k || common::is_aligned_ptr(k_rot, 16))) {
+        const int groups = (hq + hk + 31) / 32;
+        rope_512_kernel<<<dim3(p.tokens, groups), 256, 0, cuda_stream_of(exec)>>>(
+            q_rot, q_str / 2, hq, k_rot, k_str / 2, hk, p);
+    } else if (p.half_r <= 128) {
         const int groups = (hq + hk + 7) / 8;
         const unsigned blocks = static_cast<unsigned>(p.tokens * groups);
         rope_shared_phase_kernel<<<blocks, 256, 0, cuda_stream_of(exec)>>>(
-            static_cast<__nv_bfloat16*>(q.data), q_str, hq,
-            k ? static_cast<__nv_bfloat16*>(k->data) : nullptr, k_str, hk, groups, p);
+            q_rot, q_str, hq, k_rot, k_str, hk, groups, p);
     } else {
         const std::int64_t total_pairs =
             static_cast<std::int64_t>(p.tokens) * (hq + hk) * p.half_r;
         const unsigned blocks =
             static_cast<unsigned>(std::min<std::int64_t>((total_pairs + 255) / 256, 65535));
         rope_generic_kernel<<<blocks, 256, 0, cuda_stream_of(exec)>>>(
-            static_cast<__nv_bfloat16*>(q.data), q_str, hq,
-            k ? static_cast<__nv_bfloat16*>(k->data) : nullptr, k_str, hk, p);
+            q_rot, q_str, hq, k_rot, k_str, hk, p);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -615,7 +755,7 @@ void rmsnorm_rope_impl(const Tensor& positions, const Tensor& qw, const Tensor* 
 
     if (p.pos_mode == static_cast<int>(PosMode::Vision2D) && p.head_dim == 64 &&
         p.rotary_dim == 64 && !p.interleaved && !p.vision_2d_swap && !p.inv_freq &&
-        p.attention_scale == 1.0F && !unit_offset && qw.dtype == DType::BF16 &&
+        p.sin_scale == 1.0F && !unit_offset && qw.dtype == DType::BF16 &&
         (hq + hk) % 8 == 0 && (q_str | k_str) % 4 == 0 && common::is_aligned_ptr(q.data, 4) &&
         common::is_aligned_ptr(qw.data, 4) &&
         (!k || (common::is_aligned_ptr(k->data, 4) && common::is_aligned_ptr(kw->data, 4)))) {
@@ -632,22 +772,51 @@ void rmsnorm_rope_impl(const Tensor& positions, const Tensor& qw, const Tensor* 
 
     const std::int64_t total_rows = static_cast<std::int64_t>(p.tokens) * (hq + hk);
     auto launch                   = [&]<bool FW>() {
-        if (p.head_dim <= 256) {
-            const int groups      = (hq + hk + 7) / 8;
-            const unsigned blocks = static_cast<unsigned>(p.tokens * groups);
-            rmsnorm_rope_shared_kernel<FW><<<blocks, 256, 0, cuda_stream_of(exec)>>>(
-                static_cast<__nv_bfloat16*>(q.data), q_str, hq, qw.data,
-                k ? static_cast<__nv_bfloat16*>(k->data) : nullptr, k_str, hk,
+        const int groups      = (hq + hk + 7) / 8;
+        const unsigned blocks = static_cast<unsigned>(p.tokens * groups);
+        auto shared           = [&]<int MaxDim, bool Offset>() {
+            rmsnorm_rope_shared_kernel<FW, MaxDim, Offset>
+                <<<blocks, 256, 0, cuda_stream_of(exec)>>>(
+                    static_cast<__nv_bfloat16*>(q.data), q_str, hq, qw.data,
+                    k ? static_cast<__nv_bfloat16*>(k->data) : nullptr, k_str, hk,
+                    kw ? kw->data : nullptr, groups, epsilon, unit_offset, p);
+        };
+        auto window = [&]<int D>() {
+            constexpr int alignment      = D / 32;
+            constexpr int gain_alignment = FW ? std::min(16, alignment * 2) : alignment;
+            if ((q_str | k_str) % alignment != 0 || !common::is_aligned_ptr(q.data, alignment) ||
+                !common::is_aligned_ptr(qw.data, gain_alignment) ||
+                (k && (!common::is_aligned_ptr(k->data, alignment) ||
+                       !common::is_aligned_ptr(kw->data, gain_alignment))))
+                return false;
+            rmsnorm_rope_64_kernel<D, FW><<<blocks, 256, 0, cuda_stream_of(exec)>>>(
+                static_cast<__nv_bfloat16*>(q.data), q_str / 2, hq, qw.data,
+                k ? static_cast<__nv_bfloat16*>(k->data) : nullptr, k_str / 2, hk,
                 kw ? kw->data : nullptr, groups, epsilon, unit_offset, p);
+            return true;
+        };
+        if (p.rotary_dim == 64) {
+            if (p.head_dim == 512 && p.offset == 448 && window.template operator()<512>()) return;
+            if (p.head_dim == 128 && p.offset % 64 == 0 && window.template operator()<128>())
+                return;
+        }
+        if (p.head_dim <= 256 && !p.offset) {
+            shared.template operator()<256, false>();
+        } else if (p.head_dim <= 256) {
+            shared.template operator()<256, true>();
+        } else if (p.head_dim <= 512) {
+            shared.template operator()<512, true>();
         } else {
-            const unsigned blocks = static_cast<unsigned>(std::min<std::int64_t>(total_rows, 65535));
+            const unsigned blocks =
+                static_cast<unsigned>(std::min<std::int64_t>(total_rows, 65535));
             rmsnorm_rope_generic_kernel<FW><<<blocks, 256, 0, cuda_stream_of(exec)>>>(
                 static_cast<__nv_bfloat16*>(q.data), q_str, hq, qw.data,
                 k ? static_cast<__nv_bfloat16*>(k->data) : nullptr, k_str, hk,
                 kw ? kw->data : nullptr, epsilon, unit_offset, p);
         }
     };
-    if (qw.dtype == DType::FP32) launch.template operator()<true>();
+    if (qw.dtype == DType::FP32)
+        launch.template operator()<true>();
     else launch.template operator()<false>();
     CUDA_CHECK(cudaGetLastError());
 }

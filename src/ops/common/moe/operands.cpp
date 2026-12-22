@@ -290,9 +290,12 @@ void validate_moe_ffn_spec(const MoeFfnSpec& spec, const char* context) {
     if ((spec.hidden % gu_k_align) != 0 || (spec.hidden % dn_n_align) != 0 || (spec.hidden % 16) != 0) {
         throw std::invalid_argument(std::string(context) + ": hidden does not satisfy format alignment");
     }
-    // gate_up has 2 * I rows and H cols; down has H rows and I cols (supports ETP2 I=320 with 2*I=640).
-    if (((2 * spec.intermediate) % gu_n_align) != 0 || (spec.intermediate % dn_k_align) != 0 ||
-        (spec.intermediate % 16) != 0) {
+    // gate_up has 2 * I rows and H cols (or split I + I for EXL3 dual-suh); down has H rows and I cols.
+    const bool gu_is_exl3 = spec.gate_up_layout == QuantLayout::Exl3TileNMajor ||
+                            spec.gate_up_layout == QuantLayout::Exl3TileKMajor;
+    if ((gu_is_exl3 && (spec.intermediate % gu_n_align) != 0) ||
+        (!gu_is_exl3 && ((2 * spec.intermediate) % gu_n_align) != 0) ||
+        (spec.intermediate % dn_k_align) != 0 || (spec.intermediate % 16) != 0) {
         throw std::invalid_argument(
             std::string(context) + ": intermediate does not satisfy format alignment");
     }
@@ -522,6 +525,22 @@ void validate_moe_experts_device(const MoeExpertsView& experts, const RoutedMoeS
     }
     if (!b.gate_up.codes || !b.down.codes) {
         throw std::invalid_argument("routed_moe: expert bank codes pointer is null");
+    }
+    const bool gu_is_exl3 = b.gate_up.layout == QuantLayout::Exl3TileNMajor ||
+                            b.gate_up.layout == QuantLayout::Exl3TileKMajor;
+    const bool dn_is_exl3 = b.down.layout == QuantLayout::Exl3TileNMajor ||
+                            b.down.layout == QuantLayout::Exl3TileKMajor;
+    if (gu_is_exl3) {
+        if (!b.up.codes || !b.up.high || !b.up.scales || !b.gate_up.high || !b.gate_up.scales) {
+            throw std::invalid_argument(
+                "routed_moe: EXL3 experts require separate gate (w1) and up (w3) banks with suh/svh");
+        }
+        if (b.up.format != spec.ffn.gate_up_qtype || b.up.layout != spec.ffn.gate_up_layout) {
+            throw std::invalid_argument("routed_moe: EXL3 up bank format/layout disagrees with spec");
+        }
+    }
+    if (dn_is_exl3 && (!b.down.high || !b.down.scales)) {
+        throw std::invalid_argument("routed_moe: EXL3 down bank requires suh and svh planes");
     }
     if ((is_moe_nvfp4_qtype(b.gate_up.format) && !b.gate_up.matrix_scales) ||
         (is_moe_nvfp4_qtype(b.down.format) && !b.down.matrix_scales)) {

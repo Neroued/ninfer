@@ -55,6 +55,7 @@ struct HostMoeBankRef {
     const WeightParent* down_parent          = nullptr;
     const std::uint32_t* expert_indices      = nullptr; // Optional [E] logical -> physical
     std::uint32_t experts                    = 0;
+    const WeightParent* up_parent            = nullptr; // Optional separate w3 [E, I, H] (e.g. EXL3 dual suh)
 };
 
 struct HostSharedExpertRef {

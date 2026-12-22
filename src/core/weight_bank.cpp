@@ -178,7 +178,21 @@ ExpertBankDeviceView device_expert_bank(const WeightBankView& gate_up, const Wei
         gate_up.layout.region.count != down.layout.region.count)
         throw std::invalid_argument("expert bank matrices differ in device or count");
     return {device_weight_bank(gate_up), device_weight_bank(down), gate_up.layout.region.count,
-            gate_up.parent->memory_kind, gate_up.parent->device_id};
+            gate_up.parent->memory_kind, gate_up.parent->device_id, {}};
+}
+
+ExpertBankDeviceView device_expert_bank(const WeightBankView& gate, const WeightBankView& up,
+                                        const WeightBankView& down) {
+    if (!gate.parent || !up.parent || !down.parent ||
+        gate.parent->memory_kind != up.parent->memory_kind ||
+        gate.parent->memory_kind != down.parent->memory_kind ||
+        gate.parent->device_id != up.parent->device_id ||
+        gate.parent->device_id != down.parent->device_id ||
+        gate.layout.region.count != up.layout.region.count ||
+        gate.layout.region.count != down.layout.region.count)
+        throw std::invalid_argument("split expert bank matrices differ in device or count");
+    return {device_weight_bank(gate), device_weight_bank(down), gate.layout.region.count,
+            gate.parent->memory_kind, gate.parent->device_id, device_weight_bank(up)};
 }
 
 ExpertMatrixEntryLayout plan_expert_matrix(LayoutBuilder& builder, const WeightBankLayout& matrix) {

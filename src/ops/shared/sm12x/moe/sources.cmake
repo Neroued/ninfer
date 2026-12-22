@@ -16,5 +16,8 @@ set(NINFER_SM12X_MOE_NON_RDC_SOURCES
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/fp8/fp8_tma_mma.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/groupwise_int/int_decode.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/groupwise_int/int_grouped.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/exl3/exl3_decode.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/exl3/exl3_grouped_f16.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/moe/exl3/exl3_grouped_i8.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/cuda/moe/ep_wire.cu"
 )

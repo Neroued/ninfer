@@ -12,6 +12,7 @@
 #include "shared/sm12x/moe/nvfp4/launch.h"
 #include "shared/sm12x/moe/fp8/launch.h"
 #include "shared/sm12x/moe/groupwise_int/launch.h"
+#include "shared/sm12x/moe/exl3/launch.h"
 #include "shared/sm12x/moe/core/epilogue.cuh"
 #include "shared/sm12x/moe/core/expert_access.cuh"
 #include "shared/sm12x/moe/core/grouping.cuh"
@@ -34,6 +35,7 @@ void launch_shared_tma(const __nv_bfloat16* x, int tokens, const MoeFfnSpec& spe
 namespace {
 
 using sm12x::moe::Bf16MoeScratch;
+using sm12x::moe::Exl3MoeScratch;
 using sm12x::moe::GroupedRoutingBuffers;
 using sm12x::moe::Fp8MoeScratch;
 using sm12x::moe::IntMoeScratch;
@@ -186,6 +188,10 @@ bool routed_produces_fp32_sum(const RoutedMoeSpec& spec, const ExpertActivationC
         const bool use_direct_a16 =
             (x_bf16 != nullptr) && (force_a16 || (!has_preq_a8 && tokens <= eff_fp8_limit));
         return !use_direct_a16 && atomic_sched;
+    }
+    if (sm12x::moe::is_exl3_qtype(spec.ffn.gate_up_qtype) &&
+        sm12x::moe::is_exl3_qtype(spec.ffn.down_qtype)) {
+        return tokens > 8;
     }
     return false;
 }
@@ -404,8 +410,11 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
     if (shared_out == nullptr && !fuse_int_q8_shared && !defer_fused_fp8_shared && !defer_shared_down &&
         shared.kind != SharedExpertKind::None) {
         wait_route_pdl = false;
+        const bool is_exl3_pair = sm12x::moe::is_exl3_qtype(spec.ffn.gate_up_qtype) &&
+                                  sm12x::moe::is_exl3_qtype(spec.ffn.down_qtype);
         if (subset.kind != ExpertSubsetKind::None && x_bf16 &&
             ((is_nvfp4_pair && tokens <= kConcurrentSharedMaxTokens) ||
+             (is_exl3_pair && tokens <= kConcurrentSharedMaxTokens) ||
              (fp8_pair && tokens <= 16 && shared_spec.ffn.gate_up_qtype == QType::Q8_G32_FP16))) {
             shared_out = launch_shared_expert_concurrent(x_bf16, tokens, shared_spec, shared,
                                                          validity, ws, exec, local_shared_guard);
@@ -760,6 +769,64 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
             opts.hit_counter, shared_out, shared_coeff, res_ptr, out.data, out.dtype, epilogue, sc,
             exec.multiprocessor_count(), pol.grouped_waves_per_sm, pol.compact_sm_schedule,
             tile_n, use_atomic, exec.device_id(), cuda_stream_of(exec));
+        return;
+    }
+
+    if (sm12x::moe::is_exl3_qtype(spec.ffn.gate_up_qtype) &&
+        sm12x::moe::is_exl3_qtype(spec.ffn.down_qtype)) {
+        const auto shared_ready = active_shared_guard ? active_shared_guard->event() : nullptr;
+        const std::size_t A     = static_cast<std::size_t>(tokens) * static_cast<std::size_t>(spec.top_k);
+        const std::size_t H     = static_cast<std::size_t>(spec.ffn.hidden);
+        const std::size_t I     = static_cast<std::size_t>(spec.ffn.intermediate);
+        Exl3MoeScratch sc{};
+        sc.routed_sum_bytes = static_cast<std::size_t>(tokens) * H * sizeof(float);
+        if (defer_shared_down) {
+            sc.routed_sum = reinterpret_cast<float*>(ws.alloc_bytes(sc.routed_sum_bytes).data);
+        }
+        {
+            auto scope = ws.scope();
+            sc.grp     = alloc_grouping_buffers(ws, tokens, spec.experts, spec.top_k);
+            sc.mid_had = reinterpret_cast<__half*>(ws.alloc_bytes(A * I * sizeof(__half)).data);
+            if (!defer_shared_down) {
+                // For tokens > 8, place routed_sum last so ALL remaining contiguous workspace is
+                // available for L2-resident INT8 pre-transform staging before Down zeros routed_sum!
+                const std::size_t avail = (ws.remaining_bytes() > 256U)
+                                              ? ((ws.remaining_bytes() - 256U) & ~std::size_t{255U})
+                                              : sc.routed_sum_bytes;
+                const std::size_t alloc_b =
+                    (tokens > 8)
+                        ? std::max(sc.routed_sum_bytes,
+                                   std::min<std::size_t>(
+                                       avail, std::max<std::size_t>(sc.routed_sum_bytes,
+                                                                    96U * 1024U * 1024U)))
+                        : sc.routed_sum_bytes;
+                sc.routed_sum    = reinterpret_cast<float*>(ws.alloc_bytes(alloc_b).data);
+                sc.x_stage       = reinterpret_cast<std::byte*>(sc.routed_sum);
+                sc.x_stage_bytes = alloc_b;
+            }
+            const std::size_t partial_gu_bytes = A * 2U * I * sizeof(float);
+            const bool want_small_t =
+                (tokens <= 8) && (ws.remaining_bytes() >= partial_gu_bytes + 512U);
+            if (want_small_t) {
+                sc.partial_gu = reinterpret_cast<float*>(ws.alloc_bytes(partial_gu_bytes).data);
+            } else if (defer_shared_down && tokens > 8 &&
+                       ws.remaining_bytes() > sc.routed_sum_bytes + 512U) {
+                const std::size_t avail = (ws.remaining_bytes() - 256U) & ~std::size_t{255U};
+                const std::size_t want  = std::min<std::size_t>(avail, 48U * 1024U * 1024U);
+                if (want > sc.routed_sum_bytes) {
+                    sc.x_stage       = ws.alloc_bytes(want).data;
+                    sc.x_stage_bytes = want;
+                }
+            }
+            sm12x::moe::launch_exl3_routed_moe(
+                x_bf16, tokens, spec, experts.bank, route_ids, route_weights, dsubset, validity,
+                opts.hit_counter, shared_out, shared_coeff, res_ptr,
+                defer_shared_down ? nullptr : out.data, out.dtype, epilogue, sc,
+                exec.multiprocessor_count(), pol.hw.l2_bytes, exec.device_id(), shared_ready,
+                defer_shared_down, cuda_stream_of(exec));
+            if (active_shared_guard) { active_shared_guard->mark_joined(); }
+        }
+        if (defer_shared_down) { join_shared_down(sc.routed_sum); }
         return;
     }
 

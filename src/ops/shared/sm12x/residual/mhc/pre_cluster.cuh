@@ -7,21 +7,24 @@
 #include "projection_math.cuh"
 
 namespace ninfer::ops::sm12x::residual::mhc {
-template <int D, int Tokens, int Cluster, int BK, int Stages>
+template <int D, int Tokens, int Cluster, int BK, int Stages, bool Expand = false>
 struct ClusterPreTile {
     static constexpr int kThreads = 512;
     static constexpr int kTokens  = Tokens;
     static constexpr int kSharedBytes =
-        4 * Tokens * (D / Cluster) * 2 +
+        (Expand ? 1 : 4) * Tokens * (D / Cluster) * 2 +
         (Stages == 0 ? 8 * Tokens * 32 * sizeof(float) : Stages * kRows * BK * 2);
 };
 
 // A cluster owns complete token columns and partitions their hidden dimension.
 // Each CTA retains its rounded residual words until collapse, so the complete
 // pre/post-pre needs neither a residual reread nor global projection/norm scratch.
-template <int D, class Gamma, Form F, int Tokens, int Cluster, int BK, int Stages, bool Tap = false>
+template <int D, class Gamma, Form F, int Tokens, int Cluster, int BK, int Stages, bool Tap,
+          bool Extended>
 __global__ __launch_bounds__(512, 2) void __cluster_dims__(Cluster, 1, 1)
     pre_cluster_kernel(Operands o, std::int64_t tile_offset) {
+    constexpr bool EarlyGamma = F == Form::Pre && !std::is_same_v<Gamma, float>;
+    constexpr bool Expand     = F == Form::ExpandPre;
     constexpr int H           = D / Cluster;
     constexpr int Threads     = ClusterPreTile<D, Tokens, Cluster, BK, Stages>::kThreads;
     constexpr int Warps       = Threads / 32;
@@ -30,12 +33,13 @@ __global__ __launch_bounds__(512, 2) void __cluster_dims__(Cluster, 1, 1)
     constexpr int Groups = (H + 32 * V - 1) / (32 * V);
     static_assert(Tokens <= Cluster && Cluster == 8);
     static_assert(H % BK == 0 && Stages <= 4 * H / BK);
-    static_assert(F == Form::Pre || F == Form::PostPre);
+    static_assert(F == Form::Pre || F == Form::PostPre || (Expand && Stages == 0));
 
     static_assert(Stages == 0 || Stages * kRows * BK * 2 >= KParts * Tokens * 32 * sizeof(float));
     extern __shared__ __align__(16) __nv_bfloat16 cluster_memory[];
     auto* x        = cluster_memory;
-    auto* a        = reinterpret_cast<__nv_bfloat16(*)[24 * BK]>(cluster_memory + 4 * Tokens * H);
+    auto* a =
+        reinterpret_cast<__nv_bfloat16(*)[24 * BK]>(cluster_memory + (Expand ? 1 : 4) * Tokens * H);
     auto* data     = reinterpret_cast<float*>(a);
     auto cluster   = cooperative_groups::this_cluster();
     const int rank = cluster.block_rank(), tid = threadIdx.x, lane = tid & 31, warp = tid / 32;
@@ -80,10 +84,30 @@ __global__ __launch_bounds__(512, 2) void __cluster_dims__(Cluster, 1, 1)
                 common::cp_wait<0>();
                 __syncthreads();
             }
-        } else {
+        } else if constexpr (Expand) {
+            // One shared embedding feeds all four projection slices and the
+            // rounded branch reduction. A scalar gain cannot reproduce RN_BF16.
             for (int i = tid * 8; i < Tokens * H; i += Threads * 8) {
+                const int t = i / H, d = i % H;
+                common::Bf16Vector<8> v{};
+                if (m0 + t < o.columns) {
+                    v = common::Bf16Vector<8>::load(static_cast<const __nv_bfloat16*>(o.residual) +
+                                                    (m0 + t) * D + rank * H + d);
+#pragma unroll
+                    for (int s = 0; s < 4; ++s)
+                        v.store(static_cast<__nv_bfloat16*>(o.updated) + ((m0 + t) * 4 + s) * D +
+                                rank * H + d);
+                }
+                v.store(x + t * H + projection_shared_column(t, d));
+            }
+            __syncthreads();
+        } else {
+            // The tap adds live mixed vectors to the address and projection
+            // state. Use two smaller loads to stay within the dual-CTA budget.
+            constexpr int Width = Tap && D == 5120 ? 4 : 8;
+            for (int i = tid * Width; i < Tokens * H; i += Threads * Width) {
                 int t = i / H, d = i % H;
-                common::Bf16Vector<8> values[4] = {};
+                common::Bf16Vector<Width> values[4] = {};
                 if (m0 + t < o.columns) {
                     mixed_vectors<D>(o, m0 + t, rank * H + d, data + t * 20, data + t * 20 + 4,
                                      values);
@@ -115,7 +139,8 @@ __global__ __launch_bounds__(512, 2) void __cluster_dims__(Cluster, 1, 1)
                 const auto* fp = static_cast<const __nv_bfloat16*>(o.projection) + r0 * (4 * D) +
                                  stream * D + rank * H + col + (lane & 3) * 2;
                 const int bt = (lane & 7) % Tokens, bc = col + (((lane >> 3) & 1) * 8);
-                const auto* bp = x + (stream * Tokens + bt) * H + projection_shared_column(bt, bc);
+                const auto* bp = x + ((Expand ? 0 : stream) * Tokens + bt) * H +
+                                 projection_shared_column(bt, bc);
                 unsigned bf[2];
                 common::ldmatrix_x2(bf[0], bf[1], common::smem_addr(bp));
                 auto a0 = common::load_vec<unsigned>(fp);
@@ -212,14 +237,16 @@ __global__ __launch_bounds__(512, 2) void __cluster_dims__(Cluster, 1, 1)
                 for (int c = 0; c < Cluster; ++c)
                     value += cluster.map_shared_rank(data, c)[rank * 32 + lane];
             }
-            logit = activate_coefficients<D>(o, value, m0 + rank, pre + rank * 4,
-                                             m0 + rank < o.columns);
-            __syncwarp();
-            const auto gates = common::F32Vector<4>::load(pre + rank * 4);
-            __syncwarp();
-            if (lane < Cluster) {
-                gates.store(cluster.map_shared_rank(pre, lane) + rank * 4);
-                arrive_cluster_barrier(cluster.map_shared_rank(gate_ready, lane) + rank);
+            logit = activate_coefficients<D, Extended>(o, value, m0 + rank, pre + rank * 4,
+                                                       m0 + rank < o.columns);
+            if (!(Extended && o.external_pre_mix)) {
+                __syncwarp();
+                const auto gates = common::F32Vector<4>::load(pre + rank * 4);
+                __syncwarp();
+                if (lane < Cluster) {
+                    gates.store(cluster.map_shared_rank(pre, lane) + rank * 4);
+                    arrive_cluster_barrier(cluster.map_shared_rank(gate_ready, lane) + rank);
+                }
             }
         }
         // The owner finishes Sinkhorn while workers acquire the gates, collapse the
@@ -227,18 +254,24 @@ __global__ __launch_bounds__(512, 2) void __cluster_dims__(Cluster, 1, 1)
         float values[Groups][V], square = 0;
         const int token = warp - FirstWorker;
         if (warp < FirstWorker) {
-            if (warp == 0 && rank < Tokens && m0 + rank < o.columns) sinkhorn(o, logit, m0 + rank);
+            if (warp == 0 && rank < Tokens && m0 + rank < o.columns)
+                sinkhorn<0, true>(o, logit, m0 + rank);
         } else {
-            wait_cluster_barrier(gate_ready + token, phase);
-            auto* local_pre = pre + token * 4;
-            float gates[4];
-#pragma unroll
-            for (int i = 0; i < 4; ++i) gates[i] = local_pre[i];
+            // External weights are already available. These workers can start
+            // the collapse independently of the distributed projection reduction.
+            common::F32Vector<4> gates{};
+            if (Extended && o.external_pre_mix) {
+                if (m0 + token < o.columns)
+                    gates = common::F32Vector<4>::load(o.external_pre_mix + (m0 + token) * 4);
+            } else {
+                wait_cluster_barrier(gate_ready + token, phase);
+                gates = common::F32Vector<4>::load(pre + token * 4);
+            }
 #pragma unroll
             for (int g = 0; g < Groups; ++g) {
                 int d = (g * 32 + lane) * V;
                 GammaVector<Gamma, V> gamma;
-                if constexpr (F == Form::Pre)
+                if constexpr (EarlyGamma)
                     gamma = GammaVector<Gamma, V>::load(static_cast<const Gamma*>(o.gamma) +
                                                         rank * H + d);
 #pragma unroll
@@ -248,13 +281,14 @@ __global__ __launch_bounds__(512, 2) void __cluster_dims__(Cluster, 1, 1)
 #pragma unroll
                         for (int s = 0; s < 4; ++s)
                             value =
-                                fmaf(gates[s],
-                                     __bfloat162float(x[(s * Tokens + token) * H +
+                                fmaf(gates.word[s],
+                                     __bfloat162float(x[((Expand ? 0 : s) * Tokens + token) * H +
                                                         projection_shared_column(token, d + v)]),
                                      value);
+                        value  = branch_input<Extended>(o, value);
                         square = fmaf(value, value, square);
                     }
-                    if constexpr (F == Form::Pre)
+                    if constexpr (EarlyGamma)
                         values[g][v] = value * float(gamma.word[v]);
                     else
                         values[g][v] = value;
@@ -305,14 +339,14 @@ __global__ __launch_bounds__(512, 2) void __cluster_dims__(Cluster, 1, 1)
                     int d = (g * 32 + lane) * V;
                     if (d < H) {
                         GammaVector<Gamma, V> gamma;
-                        if constexpr (F != Form::Pre)
+                        if constexpr (!EarlyGamma)
                             gamma = GammaVector<Gamma, V>::load(static_cast<const Gamma*>(o.gamma) +
                                                                 rank * H + d);
                         common::Bf16Vector<V> output;
 #pragma unroll
                         for (int v = 0; v < V; ++v) {
                             float value = values[g][v];
-                            if constexpr (F != Form::Pre) value *= float(gamma.word[v]);
+                            if constexpr (!EarlyGamma) value *= float(gamma.word[v]);
                             output.word[v] = __float2bfloat16_rn(value * inverse);
                         }
                         output.store(static_cast<__nv_bfloat16*>(o.output) + (m0 + token) * D +

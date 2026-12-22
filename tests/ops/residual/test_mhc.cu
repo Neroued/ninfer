@@ -66,9 +66,16 @@ void check_pre(const MhcPreOutputs& out, const common::MhcReferencePre& ref) {
     check_normalized(out.block_input, ref.block_input);
     auto q = compare_f32_vs_f64(download<float>(out.coefficients.post), ref.post);
     auto c = compare_f32_vs_f64(download<float>(out.coefficients.mix), ref.mix);
+    if (out.coefficients.pre.data) {
+        auto pre = compare_f32_vs_f64(download<float>(out.coefficients.pre), ref.pre);
+        CHECK(pre.max_abs < 5e-5);
+    }
     CHECK(q.max_abs < 5e-5);
     CHECK(c.max_abs < 5e-5);
 }
+
+enum class Mode { Standard, Interleaved, GatesOnly, RoundedMean, Unrounded };
+enum class Data { Normal, Zero, Tiny, Large, ExtremeLogits };
 
 struct Case {
     MhcGeometry g;
@@ -77,10 +84,16 @@ struct Case {
     bool fp32;
     bool alias;
     bool replay;
+    Mode mode = Mode::Standard;
+    Data data = Data::Normal;
 };
 
 void run_case(const DeviceContext& dev, Case test) {
-    auto [g, m, it, fp, alias, replay] = test;
+    auto [g, m, it, fp, alias, replay, mode, data] = test;
+    const bool extended                            = mode != Mode::Standard;
+    const bool external      = mode == Mode::Interleaved || mode == Mode::Unrounded;
+    const bool round         = mode == Mode::Interleaved || mode == Mode::RoundedMean;
+    const bool export_hidden = extended && mode != Mode::GatesOnly && data != Data::Large;
     int h = g.hidden, s = g.streams, k = g.residual_width(), a = g.projection_rows(),
         id = dev.device_id();
     CAPTURE(h);
@@ -89,16 +102,30 @@ void run_case(const DeviceContext& dev, Case test) {
     CAPTURE(it);
     CAPTURE(alias);
     CAPTURE(fp);
+    CAPTURE(static_cast<int>(mode));
+    CAPTURE(static_cast<int>(data));
     auto exec         = dev.compute_view();
     auto stream       = cuda_stream_of(exec);
     constexpr auto bf = DType::BF16, f32 = DType::FP32;
     Buffer x(id, bf, {h, s, m}), y(id, bf, {h, m}), next(id, bf, {h, s, m}), u(id, bf, {h, m}),
         post(id, f32, {s, m}), mix(id, f32, {s, s, m}), nq(id, f32, {s, m}), nc(id, f32, {s, s, m}),
-        proj(id, bf, {k, a});
+        proj(id, bf, {k, a}), np(id, f32, {s, m}), prior(id, f32, {s, m}),
+        collapsed(id, bf, {h, m});
     auto weights = make_host_bf16(a * k, 111, 0.017F);
     proj.upload(weights);
-    Parameter base(id, fp ? f32 : bf, a, 123), scale(id, (fp != replay) ? f32 : bf, 3, 124),
-        gamma(id, fp ? f32 : bf, h, 125);
+    Parameter base(id, extended || fp ? f32 : bf, a, 123),
+        scale(id, extended || (fp != replay) ? f32 : bf, 3, 124), gamma(id, fp ? f32 : bf, h, 125);
+    if (data == Data::ExtremeLogits) {
+        // One saturated column, a near-epsilon column, and underflowing tails.
+        // Set the bias directly so the test isolates the Sinkhorn iterations.
+        std::fill(scale.fp.begin(), scale.fp.end(), 0.F);
+        for (int i = 0; i < 2 * s; ++i) base.fp[i] = i % 2 ? 120.F : -120.F;
+        for (int i = 0; i < s; ++i)
+            for (int j = 0; j < s; ++j)
+                base.fp[(i + 2) * s + j] = j == 0 ? 0.F : j == 1 ? -45.F - i : -150.F - i;
+        scale.buf.upload(scale.fp);
+        base.buf.upload(base.fp);
+    }
     MhcPreWeights w{{}, base.buf.t, scale.buf.t, gamma.buf.t};
     Weight& f     = w.projection;
     f.memory_kind = MemoryKind::Device;
@@ -120,8 +147,18 @@ void run_case(const DeviceContext& dev, Case test) {
                 .sinkhorn_epsilon = 0.0004F,
                 .post_multiplier  = 1.6F,
                 .sinkhorn_iters   = it};
+    if (extended)
+        p = {.coeff_epsilon              = 1.e-20F,
+             .branch_epsilon             = 1.e-20F,
+             .pre_epsilon                = 0.F,
+             .sinkhorn_epsilon           = 1.e-20F,
+             .sinkhorn_iters             = it,
+             .round_pre_collapse_to_bf16 = round};
+    const float final_eps    = extended ? 1.e-20F : 0.01F;
+    const auto* external_pre = external ? &prior.t : nullptr;
     MhcCoefficients prev{post.t, mix.t};
     MhcPreOutputs out{u.t, {nq.t, nc.t}};
+    if (extended) out.coefficients.pre = np.t;
     auto& updated = alias ? x.t : next.t;
 
     // Bounded dyadic inputs make the old-stream dot products exactly representable
@@ -132,12 +169,25 @@ void run_case(const DeviceContext& dev, Case test) {
         return v;
     };
     auto q = dyadic(s * m, 140), c = dyadic(s * s * m, 141);
+    std::vector<float> gates;
+    auto set_gates = [&](int seed) {
+        if (!external) return;
+        gates = dyadic(s * m, seed);
+        for (float& value : gates) value = std::abs(value);
+        prior.upload(gates);
+    };
+    set_gates(144);
     post.upload(q);
     mix.upload(c);
     auto inputs = [&](int count, int seed) {
         std::vector<Word> words;
         words.reserve(count);
-        for (float val : dyadic(count, seed)) words.push_back(common::float_to_bf16_bits_rn(val));
+        float amplitude = data == Data::Zero    ? 0.F
+                          : data == Data::Tiny  ? 0x1p-36F
+                          : data == Data::Large ? 0x1p+24F
+                                                : 1.F;
+        for (float val : dyadic(count, seed))
+            words.push_back(common::float_to_bf16_bits_rn(amplitude * val));
         return words;
     };
     auto hx = inputs(k * m, 142), hy = inputs(h * m, 143);
@@ -153,7 +203,11 @@ void run_case(const DeviceContext& dev, Case test) {
     std::vector<Word> expected_tap(tap.t.numel(), 0xa5a5);
     Tensor host_view = view;
     host_view.data   = expected_tap.data();
-    auto ref = common::reference_mhc_post_f64(g, hx, hy, q, c, gamma.host, 0.01F, &host_view);
+    auto reference_post = [&] {
+        return common::reference_mhc_post_f64(g, hx, hy, q, c, gamma.host, final_eps, &host_view,
+                                              gates, round);
+    };
+    auto ref           = reference_post();
     auto check_rounded = [&](const Tensor& t, const std::vector<Word>& words) {
         auto values = download<Word>(t);
         // Compare the rounded post and tap numerically. The untouched padding
@@ -171,10 +225,45 @@ void run_case(const DeviceContext& dev, Case test) {
         }
         CHECK(errors == 0);
     };
+    // When the gate itself is computed, tiny FP32 projection errors can place
+    // a collapse on the other side of a BF16 midpoint. Check the complete chain
+    // against FP64 and the rounding boundary separately with the emitted gates.
+    std::vector<float> measured;
+    auto check_branch = [&](const std::vector<Word>& input, const common::MhcReferencePre& golden) {
+        if (mode != Mode::RoundedMean) {
+            check_pre(out, golden);
+            return;
+        }
+        auto full = compare_bf16_vs_f64(download<Word>(u.t), golden.block_input);
+        CHECK(full.rel_l2 < 0.0025);
+        if (out.coefficients.pre.data) measured = download<float>(np.t);
+        auto rounded = golden;
+        // One RN_BF16 after the FP32 inner product, then independent FP64 RMS.
+        for (int col = 0; col < m; ++col) {
+            auto* v       = rounded.block_input.data() + col * h;
+            double square = 0;
+            for (int d = 0; d < h; ++d) {
+                float sum = 0;
+                for (int i = 0; i < s; ++i) {
+                    const auto x = common::bf16_bits_to_float(input[(col * s + i) * h + d]);
+                    sum          = std::fma(measured[col * s + i], x, sum);
+                }
+                v[d] = common::bf16_bits_to_float(common::float_to_bf16_bits_rn(sum));
+                square += v[d] * v[d];
+            }
+            for (int d = 0; d < h; ++d) {
+                const float gain = fp ? gamma.fp[d] : common::bf16_bits_to_float(gamma.bf[d]);
+                v[d] *= gain / std::sqrt(square / h + p.branch_epsilon);
+            }
+        }
+        check_pre(out, rounded);
+    };
     auto poison_output = [&] {
         test_poison::poison_bf16_qnan(u.storage.span(), stream);
         test_poison::poison_f32_qnan(nq.storage.span(), stream);
         test_poison::poison_f32_qnan(nc.storage.span(), stream);
+        if (out.coefficients.pre.data) test_poison::poison_f32_qnan(np.storage.span(), stream);
+        if (export_hidden) test_poison::poison_bf16_qnan(collapsed.storage.span(), stream);
     };
     auto run = [&](std::size_t bytes, auto fn, bool graph = false) {
         CanaryDeviceBuffer scratch(id, bytes);
@@ -196,16 +285,17 @@ void run_case(const DeviceContext& dev, Case test) {
             for (int step = 0; step < 2; ++step) {
                 hx = inputs(k * m, 155 + step);
                 hy = inputs(h * m, 157 + step);
+                set_gates(159 + step);
                 x.upload(hx);
                 y.upload(hy);
                 reset();
                 CUDA_CHECK(cudaGraphLaunch(executable, stream));
                 CUDA_CHECK(cudaStreamSynchronize(stream));
-                ref =
-                    common::reference_mhc_post_f64(g, hx, hy, q, c, gamma.host, 0.01F, &host_view);
+                ref = reference_post();
                 check_rounded(updated, ref.residual);
                 check_rounded(tap.t, expected_tap);
-                check_pre(out, common::reference_mhc_pre_f64(g, ref.residual, host, p));
+                check_branch(ref.residual,
+                             common::reference_mhc_pre_f64(g, ref.residual, host, p, gates));
             }
             CUDA_CHECK(cudaGraphExecDestroy(executable));
             CUDA_CHECK(cudaGraphDestroy(captured));
@@ -221,38 +311,46 @@ void run_case(const DeviceContext& dev, Case test) {
     if (alias) x.upload(hx);
 
     run(mhc_post_mean_norm_workspace_capacity_bytes(g, m, m), [&](auto& arena) {
-        mhc_post_mean_norm(x.t, y.t, prev, gamma.buf.t, 0.01F, u.t, arena, exec);
+        mhc_post_mean_norm(x.t, y.t, prev, gamma.buf.t, final_eps, u.t, arena, exec, external_pre,
+                           round, export_hidden ? &collapsed.t : nullptr);
     });
     check_normalized(u.t, ref.hidden);
+    if (export_hidden) check_rounded(collapsed.t, ref.collapsed_pre_norm);
 
     run(mhc_pre_workspace_capacity_bytes(g, m, m),
-        [&](auto& arena) { mhc_pre(x.t, w, p, out, arena, exec); });
-    check_pre(out, common::reference_mhc_pre_f64(g, hx, host, p));
+        [&](auto& arena) { mhc_pre(x.t, w, p, out, arena, exec, external_pre); });
+    check_branch(hx, common::reference_mhc_pre_f64(g, hx, host, p, gates));
 
     run(mhc_expand_pre_workspace_capacity_bytes(g, m, m),
-        [&](auto& arena) { mhc_expand_pre(y.t, w, p, next.t, out, arena, exec); });
+        [&](auto& arena) { mhc_expand_pre(y.t, w, p, next.t, out, arena, exec, external_pre); });
     auto expanded = common::reference_mhc_expand(g, hy);
     CHECK(download<Word>(next.t) == expanded);
-    check_pre(out, common::reference_mhc_pre_f64(g, expanded, host, p));
+    check_branch(expanded, common::reference_mhc_pre_f64(g, expanded, host, p, gates));
 
     const auto bytes = mhc_post_pre_workspace_capacity_bytes(g, m, m);
-    auto fused_ref   = common::reference_mhc_pre_f64(g, ref.residual, host, p);
+    auto fused_ref   = common::reference_mhc_pre_f64(g, ref.residual, host, p, gates);
     Tensor empty{};
     run(bytes, [&](auto& arena) {
-        mhc_post_pre(x.t, y.t, prev, w, p, updated, out, arena, exec, fp ? &empty : nullptr);
+        mhc_post_pre(x.t, y.t, prev, w, p, updated, out, arena, exec, fp ? &empty : nullptr,
+                     external_pre);
     });
     check_rounded(updated, ref.residual);
-    check_pre(out, fused_ref);
+    check_branch(ref.residual, fused_ref);
     if (alias) x.upload(hx);
+    // Reuse the measured gates above as the reference for the same rounded
+    // collapse with the optional coefficient output omitted.
+    if (mode == Mode::RoundedMean) out.coefficients.pre = {};
     run(
         bytes,
-        [&](auto& arena) { mhc_post_pre(x.t, y.t, prev, w, p, updated, out, arena, exec, &view); },
+        [&](auto& arena) {
+            mhc_post_pre(x.t, y.t, prev, w, p, updated, out, arena, exec, &view, external_pre);
+        },
         replay);
     check_rounded(updated, ref.residual);
     check_rounded(tap.t, expected_tap);
-    if (!replay) check_pre(out, fused_ref);
-    for (auto* b :
-         {&x, &y, &next, &u, &post, &mix, &nq, &nc, &proj, &tap, &base.buf, &scale.buf, &gamma.buf})
+    if (!replay) check_branch(ref.residual, fused_ref);
+    for (auto* b : {&x, &y, &next, &u, &post, &mix, &nq, &nc, &proj, &tap, &np, &prior, &collapsed,
+                    &base.buf, &scale.buf, &gamma.buf})
         CHECK(b->storage.verify_guards());
 }
 } // namespace
@@ -281,6 +379,25 @@ TEST_CASE("mHC projection, Sinkhorn, in-place update, strided mean and mutated g
                                            {g, 1029, 20, true, true, false}})
             run_case(dev, test);
     }
+}
+
+TEST_CASE("mHC interleaved gates, BF16 collapse and optional pre-norm output") {
+    DeviceContext dev(0);
+    for (auto g :
+         {MhcGeometry{256, 3}, MhcGeometry{5120, 2}, MhcGeometry{4096, 4}, MhcGeometry{5120, 4}}) {
+        for (auto mode : {Mode::GatesOnly, Mode::RoundedMean, Mode::Unrounded, Mode::Interleaved})
+            run_case(dev, {g, 6, 20, true, true, mode == Mode::Interleaved, mode});
+        for (auto data : {Data::Zero, Data::Tiny, Data::Large, Data::ExtremeLogits})
+            run_case(dev, {g, 1, 20, false, true, false, Mode::Interleaved, data});
+    }
+    for (int h : {4096, 5120}) {
+        for (int m : {1, 4, 12, 48, 97, 151, 512, 613}) {
+            run_case(dev, {{h, 4}, m, 20, m % 2 == 0, m % 2 != 0, m == 613, Mode::Interleaved});
+        }
+    }
+    for (int m : {2, 8, 16, 24, 32, 64, 128, 256, 1024, 2048, 4096})
+        run_case(dev, {{5120, 4}, m, 20, false, false, false, Mode::Interleaved});
+    run_case(dev, {{5120, 4}, 17, 20, true, false, false, Mode::Interleaved, Data::ExtremeLogits});
 }
 
 TEST_CASE("mHC public capacity is the high water across the inclusive token interval") {

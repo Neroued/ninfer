@@ -51,11 +51,20 @@ __device__ __forceinline__ float reduce_projection(const float* partial, int par
     return value;
 }
 
+template <bool Extended>
+__device__ __forceinline__ float branch_input(const Operands& o, float value) {
+    if constexpr (Extended) {
+        if (o.parameters.round_pre_collapse_to_bf16)
+            return __bfloat162float(__float2bfloat16_rn(value));
+    }
+    return value;
+}
+
 // A warp holds [pre:4 | post:4 | mix:16 | square sum] after the projection reduction.
 // The returned lane value is a mix logit, consumed by sinkhorn after gates are published.
-template <int D>
+template <int D, bool Extended = false>
 __device__ __forceinline__ float activate_coefficients(Operands o, float value, std::int64_t m,
-                                                       float* pre, bool publish_post = true) {
+                                                       float* pre, bool valid = true) {
     const int lane = threadIdx.x & 31;
     const float r =
         rsqrtf(__shfl_sync(0xffffffffu, value, 24) / float((4 * D)) + o.parameters.coeff_epsilon);
@@ -65,17 +74,25 @@ __device__ __forceinline__ float activate_coefficients(Operands o, float value, 
         logit           = fmaf(coefficient(o.scale, o.scale_type, group), value * r,
                                coefficient(o.base, o.base_type, lane));
     }
-    if (lane < 4)
-        pre[lane] =
+    if (lane < 4) {
+        const float gate =
             common::rcp_approx_ftz(1.F + common::exp_approx_ftz(-logit)) + o.parameters.pre_epsilon;
-    if (publish_post && lane >= 4 && lane < 8)
+        if constexpr (Extended) {
+            // Cluster tails also participate in the barriers, but own no global gate.
+            if (valid && o.next_pre) o.next_pre[m * 4 + lane] = gate;
+            if (!o.external_pre_mix) pre[lane] = gate;
+        } else {
+            pre[lane] = gate;
+        }
+    }
+    if (valid && lane >= 4 && lane < 8)
         o.next_post[m * 4 + lane - 4] =
             o.parameters.post_multiplier *
             common::rcp_approx_ftz(1.F + common::exp_approx_ftz(-logit));
     return __shfl_sync(0xffffffffu, logit, (lane + 8) & 31);
 }
 
-template <int FixedIterations = 0>
+template <int FixedIterations = 0, bool Cluster = false>
 __device__ __forceinline__ void sinkhorn(Operands o, float logit, std::int64_t m) {
     const int lane = threadIdx.x & 31;
     float values[4];
@@ -111,6 +128,13 @@ __device__ __forceinline__ void sinkhorn(Operands o, float logit, std::int64_t m
     } else {
         for (int iteration = 1; iteration < o.parameters.sinkhorn_iters; ++iteration) round();
     }
-    if (lane < 16) o.next_mix[m * 16 + lane] = values[lane / 4];
+    if constexpr (Cluster) {
+        // Dynamic array indexing otherwise puts the rows in local memory in the cluster kernel.
+        const float pair0 = (lane & 4) ? values[1] : values[0];
+        const float pair1 = (lane & 4) ? values[3] : values[2];
+        if (lane < 16) o.next_mix[m * 16 + lane] = (lane & 8) ? pair1 : pair0;
+    } else if (lane < 16) {
+        o.next_mix[m * 16 + lane] = values[lane / 4];
+    }
 }
 } // namespace ninfer::ops::sm12x::residual::mhc

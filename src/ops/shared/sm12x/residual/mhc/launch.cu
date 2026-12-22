@@ -73,9 +73,9 @@ void launch_cluster_tiles(Operands o, const ExecutionView& e) {
     }
 }
 
-template <int D, class Gamma, Form F, bool Tap = false>
+template <int D, class Gamma, Form F, bool Extended, bool Tap = false>
 void launch_cluster(Operands o, const ExecutionView& e) {
-    if constexpr (F == Form::ExpandPre) {
+    if constexpr (F == Form::ExpandPre && !Extended) {
         launch_cluster_tiles<ExpandClusterTile<D, 512, 128>,
                              expand_cluster_kernel<D, Gamma, 512, 128>>(o, e);
     } else {
@@ -86,13 +86,13 @@ void launch_cluster(Operands o, const ExecutionView& e) {
         constexpr bool WidePost = D == 5120 && F == Form::PostPre;
         constexpr int Tokens = WidePost ? 6 : 8, BK = WidePost ? 64 : 128;
         constexpr int Stages = WidePost ? 4 : (D == 4096 && F == Form::Pre ? 2 : 0);
-        launch_cluster_tiles<ClusterPreTile<D, Tokens, 8, BK, Stages>,
-                             pre_cluster_kernel<D, Gamma, F, Tokens, 8, BK, Stages, Tap>,
+        launch_cluster_tiles<ClusterPreTile<D, Tokens, 8, BK, Stages, F == Form::ExpandPre>,
+                             pre_cluster_kernel<D, Gamma, F, Tokens, 8, BK, Stages, Tap, Extended>,
                              F == Form::Pre>(o, e);
     }
 }
 
-template <int D, class Gamma, Form F, bool Tap = false>
+template <int D, class Gamma, Form F, bool Extended, bool Tap = false>
 void launch_pre(Operands o, Plan p, float* scratch, const ExecutionView& e) {
     if (p.method == Method::VectorProjection) {
         if constexpr (F == Form::Pre || F == Form::ExpandPre) {
@@ -100,9 +100,10 @@ void launch_pre(Operands o, Plan p, float* scratch, const ExecutionView& e) {
             projection_vector_kernel<D, F, Parts, Threads>
                 <<<dim3(Parts, kRows), Threads, 0, cuda_stream_of(e)>>>(o, scratch);
             CUDA_CHECK(cudaGetLastError());
-            if constexpr (F == Form::Pre)
-                launch_dependent_finish<
-                    (D / 8 + 32), pre_finish_kernel<D, Gamma, (D / 8 + 32), 8, Parts, true, true>>(
+            if constexpr (F == Form::Pre || Extended)
+                launch_dependent_finish<(D / 8 + 32),
+                                        pre_finish_kernel<D, Gamma, Extended, F == Form::ExpandPre,
+                                                          (D / 8 + 32), 8, Parts, true, true>>(
                     o.columns, e, o, scratch, Parts);
             else
                 launch_dependent_finish<
@@ -132,7 +133,7 @@ void launch_pre(Operands o, Plan p, float* scratch, const ExecutionView& e) {
         launch_projection<D, F, 128, 16, Tap>(o, scratch, e);
     else
         launch_projection<D, F, 256, 32>(o, scratch, e);
-    if constexpr (F == Form::ExpandPre) {
+    if constexpr (F == Form::ExpandPre && !Extended) {
         if (p.output_threads == (D / 8 + 32))
             launch_dependent_finish<
                 (D / 8 + 32), expand_finish_kernel<D, Gamma, (D / 8 + 32), 8, D / 64, true>>(
@@ -147,18 +148,25 @@ void launch_pre(Operands o, Plan p, float* scratch, const ExecutionView& e) {
     } else {
         if constexpr (F == Form::PostPre) o.residual = o.updated;
         if (p.output_threads == (D / 8 + 32))
-            launch_dependent_finish<(D / 8 + 32), pre_finish_kernel<D, Gamma, (D / 8 + 32), 8,
-                                                                    D / 64, true, F == Form::Pre>>(
+            launch_dependent_finish<
+                (D / 8 + 32), pre_finish_kernel<D, Gamma, Extended, F == Form::ExpandPre,
+                                                (D / 8 + 32), 8, D / 64, true, F != Form::PostPre>>(
                 o.columns, e, o, scratch, D / 64);
         else if (p.output_threads == (D / 16 + 32))
-            launch_dependent_finish<(D / 16 + 32), pre_finish_kernel<D, Gamma, (D / 16 + 32), 16,
-                                                                     D / 64, true, F == Form::Pre>>(
-                o.columns, e, o, scratch, D / 64);
+            launch_dependent_finish<
+                (D / 16 + 32),
+                pre_finish_kernel<D, Gamma, Extended, F == Form::ExpandPre, (D / 16 + 32), 16,
+                                  D / 64, true, F != Form::PostPre>>(o.columns, e, o, scratch,
+                                                                     D / 64);
+        else if constexpr (F == Form::ExpandPre)
+            pre_finish_kernel<D, Gamma, Extended, true, 128, 8, D / 256>
+                <<<o.columns, 128, 0, cuda_stream_of(e)>>>(o, scratch, p.partials);
         else if (p.output_threads == 128)
-            pre_finish_kernel<D, Gamma, 128, 8, D / 128, false, false, true>
+            pre_finish_kernel<D, Gamma, Extended, F == Form::ExpandPre, 128, 8, D / 128, false,
+                              false, true>
                 <<<o.columns, 128, 0, cuda_stream_of(e)>>>(o, scratch, D / 128);
         else if (p.output_threads == 512)
-            pre_finish_kernel<D, Gamma, 512, 4, D / 128>
+            pre_finish_kernel<D, Gamma, Extended, F == Form::ExpandPre, 512, 4, D / 128>
                 <<<o.columns, 512, 0, cuda_stream_of(e)>>>(o, scratch, p.partials);
         else
             throw std::logic_error("mhc: invalid pre finish plan");
@@ -166,28 +174,39 @@ void launch_pre(Operands o, Plan p, float* scratch, const ExecutionView& e) {
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <int D, class Gamma>
+template <int D, class Gamma, bool Extended>
 void launch_typed(Form form, Operands o, Plan p, void* scratch, const ExecutionView& e) {
     auto* partial = static_cast<float*>(scratch);
+    // Only the launch layer has the actual SM count. The common plan still
+    // reserves the full scratch budget, so these scratch-free overrides are
+    // safe for every requested capacity interval.
+    if (D == 5120 && e.multiprocessor_count() == 48) {
+        // Avoid rereading the updated residual after it starts spilling out
+        // of the 24 MiB L2. A live tap moves the crossover earlier.
+        if ((form == Form::Pre && o.columns > 528) ||
+            (form == Form::PostPre && o.columns >= (o.mean_tap ? 384 : 432)))
+            p.method = Method::ClusterProjection;
+        if (p.method == Method::SplitMean && o.columns > 6) p.method = Method::ClusterMean;
+    }
     switch (form) {
     case Form::Pre:
         if (p.method == Method::ClusterProjection)
-            launch_cluster<D, Gamma, Form::Pre>(o, e);
+            launch_cluster<D, Gamma, Form::Pre, Extended>(o, e);
         else
-            launch_pre<D, Gamma, Form::Pre>(o, p, partial, e);
+            launch_pre<D, Gamma, Form::Pre, Extended>(o, p, partial, e);
         return;
     case Form::ExpandPre:
         if (p.method == Method::ClusterProjection)
-            launch_cluster<D, Gamma, Form::ExpandPre>(o, e);
+            launch_cluster<D, Gamma, Form::ExpandPre, Extended>(o, e);
         else
-            launch_pre<D, Gamma, Form::ExpandPre>(o, p, partial, e);
+            launch_pre<D, Gamma, Form::ExpandPre, Extended>(o, p, partial, e);
         return;
     case Form::PostPre: {
         const auto submit = [&]<bool Tap>() {
             if (p.method == Method::ClusterProjection)
-                launch_cluster<D, Gamma, Form::PostPre, Tap>(o, e);
+                launch_cluster<D, Gamma, Form::PostPre, Extended, Tap>(o, e);
             else
-                launch_pre<D, Gamma, Form::PostPre, Tap>(o, p, partial, e);
+                launch_pre<D, Gamma, Form::PostPre, Extended, Tap>(o, p, partial, e);
         };
         if (o.mean_tap)
             submit.template operator()<true>();
@@ -198,26 +217,26 @@ void launch_typed(Form form, Operands o, Plan p, void* scratch, const ExecutionV
     case Form::PostMeanNorm:
         if (p.method == Method::SplitMean) {
             if (p.partials == D / 128) {
-                post_mean_norm_partial_kernel<D, 128, 1>
+                post_mean_norm_partial_kernel<D, 128, 1, Extended>
                     <<<o.columns*(D / 128), 128, 0, cuda_stream_of(e)>>>(o, partial);
                 CUDA_CHECK(cudaGetLastError());
                 post_mean_norm_finish_kernel<D, Gamma, D / 128, 128, 4>
                     <<<o.columns*(D / 512), 128, 0, cuda_stream_of(e)>>>(o, partial);
             } else {
-                post_mean_norm_partial_kernel<D, 128, 2>
+                post_mean_norm_partial_kernel<D, 128, 2, Extended>
                     <<<o.columns*(D / 256), 128, 0, cuda_stream_of(e)>>>(o, partial);
                 CUDA_CHECK(cudaGetLastError());
                 post_mean_norm_finish_kernel<D, Gamma, D / 256, 128, 4>
                     <<<o.columns*(D / 512), 128, 0, cuda_stream_of(e)>>>(o, partial);
             }
         } else if (p.method == Method::ClusterMean) {
-            post_mean_norm_cluster_kernel<D, Gamma, 4, D / 32, 4>
+            post_mean_norm_cluster_kernel<D, Gamma, 4, D / 32, 4, Extended>
                 <<<o.columns * 4, D / 32, 0, cuda_stream_of(e)>>>(o);
         } else if (p.output_vector == 8) {
-            post_mean_norm_vector_kernel<D, Gamma, D / 16, 8>
+            post_mean_norm_vector_kernel<D, Gamma, D / 16, 8, Extended>
                 <<<o.columns, D / 16, 0, cuda_stream_of(e)>>>(o);
         } else {
-            post_mean_norm_vector_kernel<D, Gamma, (D == 4096 ? 1024 : 640), 4>
+            post_mean_norm_vector_kernel<D, Gamma, (D == 4096 ? 1024 : 640), 4, Extended>
                 <<<o.columns, (D == 4096 ? 1024 : 640), 0, cuda_stream_of(e)>>>(o);
         }
         CUDA_CHECK(cudaGetLastError());
@@ -255,21 +274,28 @@ void launch_typed(Form form, Operands o, Plan p, void* scratch, const ExecutionV
 
 void launch(Form form, const Dispatch& dispatch, const ExecutionView& e) {
     const auto& [o, p, scratch] = dispatch;
-    if (o.external_pre_mix != nullptr || o.next_pre != nullptr ||
-        o.parameters.round_pre_collapse_to_bf16 || o.collapse_pre_mix != nullptr ||
-        o.round_collapse_to_bf16 || o.collapsed_pre_norm_out != nullptr) {
-        throw std::logic_error(
-            "mhc: interleaved pre_mix extensions not yet implemented on sm12x");
-    }
+    // Validation requires next_pre whenever external_pre_mix is present.
+    const bool extended = o.next_pre || o.parameters.round_pre_collapse_to_bf16 ||
+                          o.collapse_pre_mix || o.round_collapse_to_bf16 ||
+                          o.collapsed_pre_norm_out;
     if (p.method == Method::Generic) {
-        launch_generic(form, o, scratch, e);
+        if (extended)
+            launch_generic<true>(form, o, scratch, e);
+        else
+            launch_generic<false>(form, o, scratch, e);
         return;
     }
     auto submit = [&]<int D>() {
+        auto typed = [&]<class Gamma>() {
+            if (extended)
+                launch_typed<D, Gamma, true>(form, o, p, scratch, e);
+            else
+                launch_typed<D, Gamma, false>(form, o, p, scratch, e);
+        };
         if (o.gamma_type == DType::FP32)
-            launch_typed<D, float>(form, o, p, scratch, e);
+            typed.template operator()<float>();
         else
-            launch_typed<D, __nv_bfloat16>(form, o, p, scratch, e);
+            typed.template operator()<__nv_bfloat16>();
     };
     if (o.geometry.hidden == 4096)
         submit.template operator()<4096>();

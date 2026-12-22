@@ -4,7 +4,7 @@
 #include "shared/cuda/primitives/reduce.cuh"
 
 namespace ninfer::ops::sm12x::residual::mhc {
-template <int D, class Gamma, int Threads, int Values>
+template <int D, class Gamma, int Threads, int Values, bool Extended>
 __global__ void post_mean_norm_vector_kernel(Operands o) {
     constexpr int Groups = D / (Threads * Values);
     const auto m         = std::int64_t(blockIdx.x);
@@ -19,14 +19,8 @@ __global__ void post_mean_norm_vector_kernel(Operands o) {
     for (int group = 0; group < Groups; ++group) {
         common::Bf16Vector<Values> residual[4];
         mixed_vectors<D>(o, m, (group * Threads + tid) * Values, post.word, mix.word, residual);
-#pragma unroll
-        for (int v = 0; v < Values; ++v) {
-            float mean = 0;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) mean += __bfloat162float(residual[j].word[v]);
-            values[group][v] = mean * 0.25F;
-            square           = fmaf(values[group][v], values[group][v], square);
-        }
+        collapse_post<Extended>(o, m, (group * Threads + tid) * Values, residual, values[group],
+                                square);
     }
     square = common::block_reduce_sum<Threads>(square, sums);
     if (tid == 0) inverse = rsqrtf(square / D + o.parameters.branch_epsilon);

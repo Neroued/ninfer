@@ -12,6 +12,7 @@ constexpr int Threads = 256;
 
 // Cache all streams for a feature tile before writing any updated stream.
 // The tile shrinks with S so even exact alias needs no global post scratch.
+template <bool Extended>
 __global__ void generic_post(Operands o, float* means, int features) {
     extern __shared__ Bf16 old[];
     const int h = o.geometry.hidden, s = o.geometry.streams, tid = threadIdx.x;
@@ -31,9 +32,25 @@ __global__ void generic_post(Operands o, float* means, int features) {
                     v = fmaf(o.mix[(m * s + i) * s + j], float(old[i * n + tid]), v);
                 const auto word = __float2bfloat16_rn(fmaf(o.post[m * s + j], float(y[d]), v));
                 if (o.updated) static_cast<Bf16*>(o.updated)[(m * s + j) * h + d] = word;
+                if constexpr (Extended) {
+                    if (o.collapse_pre_mix) {
+                        mean = fmaf(o.collapse_pre_mix[m * s + j], float(word), mean);
+                        continue;
+                    }
+                }
                 mean += float(word);
             }
-            if (means) means[m * h + d] = mean / s;
+            if (means) {
+                float value = mean / s;
+                if constexpr (Extended) {
+                    if (o.collapse_pre_mix) value = mean;
+                    const auto rounded = __float2bfloat16_rn(value);
+                    if (o.collapsed_pre_norm_out)
+                        static_cast<Bf16*>(o.collapsed_pre_norm_out)[m * h + d] = rounded;
+                    if (o.round_collapse_to_bf16) value = float(rounded);
+                }
+                means[m * h + d] = value;
+            }
             if (o.mean_tap)
                 static_cast<Bf16*>(o.mean_tap)[tap_offset(o, m) + d] =
                     __float2bfloat16_rn(mean / s);
@@ -101,7 +118,7 @@ __global__ void generic_pre(Operands o, float* work, bool expand) {
     }
 }
 
-template <bool Mean>
+template <bool Mean, bool Extended>
 __global__ void generic_norm(Operands o, const float* work) {
     const int h = o.geometry.hidden, s = o.geometry.streams, tid = threadIdx.x;
     const std::int64_t m = blockIdx.x;
@@ -112,7 +129,7 @@ __global__ void generic_norm(Operands o, const float* work) {
         for (int i = 0; i < s; ++i)
             v = fmaf(work[m * s + i],
                      float(static_cast<const Bf16*>(o.residual)[(m * s + i) * h + d]), v);
-        return v;
+        return branch_input<Extended>(o, v);
     };
     float ss = 0;
     for (int d = tid; d < h; d += Threads) {
@@ -127,25 +144,29 @@ __global__ void generic_norm(Operands o, const float* work) {
             __float2bfloat16_rn(value(d) * inv * coefficient(o.gamma, o.gamma_type, d));
 }
 
+template <bool Extended>
 void launch_generic(Form f, Operands o, float* work, const ExecutionView& e) {
     auto stream = cuda_stream_of(e);
     if (f == Form::Post || f == Form::PostPre || f == Form::PostMeanNorm) {
         // S*(S+2) fits an int32, so a single feature always fits in 96 KiB.
         int s        = o.geometry.streams;
         int features = std::max(1, std::min(Threads, 8192 / s));
-        if (s > 24576) common::prepare_shared<96 * 1024, generic_post>(e.device_id());
-        generic_post<<<o.columns, Threads, 2 * s * features, stream>>>(
+        if (s > 24576) common::prepare_shared<96 * 1024, generic_post<Extended>>(e.device_id());
+        generic_post<Extended><<<o.columns, Threads, 2 * s * features, stream>>>(
             o, f == Form::PostMeanNorm ? work : nullptr, features);
         CUDA_CHECK(cudaGetLastError());
         o.residual = o.updated;
     }
     if (f == Form::PostMeanNorm) {
-        generic_norm<true><<<o.columns, Threads, 0, stream>>>(o, work);
+        generic_norm<true, false><<<o.columns, Threads, 0, stream>>>(o, work);
     } else if (f != Form::Post) {
-        generic_pre<<<o.columns, Threads, 0, stream>>>(o, work, f == Form::ExpandPre);
+        // The requested new pre tensor can double as the projection result.
+        auto* gates = o.next_pre ? o.next_pre : work;
+        generic_pre<<<o.columns, Threads, 0, stream>>>(o, gates, f == Form::ExpandPre);
         CUDA_CHECK(cudaGetLastError());
         if (f == Form::ExpandPre) o.residual = o.updated;
-        generic_norm<false><<<o.columns, Threads, 0, stream>>>(o, work);
+        generic_norm<false, Extended>
+            <<<o.columns, Threads, 0, stream>>>(o, o.external_pre_mix ? o.external_pre_mix : gates);
     }
     CUDA_CHECK(cudaGetLastError());
 }

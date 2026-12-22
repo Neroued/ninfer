@@ -4,9 +4,9 @@
 #include "shared/cuda/primitives/reduce.cuh"
 
 namespace ninfer::ops::sm12x::residual::mhc {
-// Small-column decomposition spreads the post and mean over SMs. The scratch mean
-// remains FP32; only post's four mixed stream values cross the BF16 boundary.
-template <int D, int Threads, int V>
+// Small-column decomposition spreads the post and mean over SMs. Store the selected RMS
+// operand in FP32 scratch, including any requested BF16 rounding.
+template <int D, int Threads, int V, bool Extended>
 __global__ void post_mean_norm_partial_kernel(Operands o, float* work) {
     constexpr int H = Threads * V, Parts = D / H;
     auto m   = std::int64_t(blockIdx.x / Parts);
@@ -15,15 +15,9 @@ __global__ void post_mean_norm_partial_kernel(Operands o, float* work) {
     common::Bf16Vector<V> residual[4];
     mixed_vectors<D>(o, m, d, o.post + m * 4, o.mix + m * 16, residual);
     float values[V], ss = 0;
+    collapse_post<Extended>(o, m, d, residual, values, ss);
 #pragma unroll
-    for (int v = 0; v < V; ++v) {
-        float mean = 0;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) mean += __bfloat162float(residual[j].word[v]);
-        values[v]           = mean * 0.25F;
-        ss                  = fmaf(values[v], values[v], ss);
-        work[m * D + d + v] = values[v];
-    }
+    for (int v = 0; v < V; ++v) work[m * D + d + v] = values[v];
     ss = common::block_reduce_sum<Threads>(ss, sums);
     if (tid == 0) work[std::int64_t(o.columns) * D + m * Parts + part] = ss;
 }

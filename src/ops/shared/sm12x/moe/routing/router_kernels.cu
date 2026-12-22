@@ -659,13 +659,6 @@ void dispatch_routes(const __nv_bfloat16* x, std::int32_t tokens, const MoeRouti
         static_cast<std::int32_t>(common::moe_align_up(static_cast<std::size_t>(ctrl_rows), 16));
 
     const bool sqrt_route = spec.kind == MoeRoutingKind::TopKSqrtSoftplus;
-    if (sqrt_route && spec.hidden % 32 == 0 && spec.experts % 16 == 0 &&
-        spec.experts / 16 <= 32 && tokens <= 48 && (spec.top_k == 6 || spec.top_k == 3)) {
-        launch_decode(x, control, scratch_scores, tokens, spec, bias, out_ids, out_weights,
-                      validity, trigger_pdl, stream);
-        return;
-    }
-
     // Stage 1: Compute exact FP32 logits into scratch_scores[tokens, padded_rows]
     auto launch_scores = [&](auto mask) {
         if (tokens == 1) {
@@ -728,8 +721,10 @@ void dispatch_routes(const __nv_bfloat16* x, std::int32_t tokens, const MoeRouti
             }
         }
     };
-    if (sqrt_route && tokens > 16 && spec.hidden % 64 == 0 && ctrl_rows % 16 == 0 &&
-        tokens <= 65535) {
+    if (decode_partitions(spec, tokens) > 1) {
+        launch_decode(x, control, scratch_scores, tokens, spec, stream);
+    } else if (sqrt_route && tokens > 16 && spec.hidden % 64 == 0 && ctrl_rows % 16 == 0 &&
+               tokens <= 65535) {
         project_sqrt_scores(x, control, {scratch_scores, ctrl_rows}, tokens, spec.hidden,
                             sm_count, dev, stream);
     } else if (compact && tokens > 1 && spec.kind == MoeRoutingKind::TopKSigmoid &&
@@ -762,7 +757,7 @@ void dispatch_routes(const __nv_bfloat16* x, std::int32_t tokens, const MoeRouti
     }
     CUDA_CHECK(cudaGetLastError());
 
-    if (sqrt_route && tokens > 16 &&
+    if (sqrt_route &&
         launch_sqrt_select(scratch_scores, tokens, spec, bias, out_ids, out_weights, validity,
                            trigger_pdl, stream)) {
         return;

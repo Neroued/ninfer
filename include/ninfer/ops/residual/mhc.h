@@ -65,7 +65,7 @@ struct MhcParams {
 };
 
 struct MhcPreWeights {
-    Weight projection{}; // BF16 or FP32 Contiguous [S*(S+2), S*H], 16-byte aligned
+    Weight projection{}; // BF16 Contiguous [S*(S+2), S*H], 16-byte aligned
     Tensor base{};       // BF16 or FP32 [S*(S+2)]
     Tensor scale{};      // BF16 or FP32 [3]
     Tensor gamma{};      // BF16 or FP32 [H], direct gain

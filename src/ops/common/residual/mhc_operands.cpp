@@ -154,18 +154,15 @@ struct Validation {
         const auto& f = w.projection;
         check_device(f.memory_kind, f.device_id);
         const int kRows = g.projection_rows(), kWidth = g.residual_width();
-        const bool is_bf16 = f.qtype == QType::BF16;
-        const bool is_fp32 = f.qtype == QType::FP32;
-        const std::size_t elem_bytes = is_fp32 ? 4ULL : 2ULL;
-        require((is_bf16 || is_fp32) && f.layout == QuantLayout::Contiguous && f.ndim == 2 &&
+        require(f.qtype == QType::BF16 && f.layout == QuantLayout::Contiguous && f.ndim == 2 &&
                     f.n == kRows && f.k == kWidth && f.shape[0] == kRows && f.shape[1] == kWidth &&
                     f.shape[2] == 1 && f.shape[3] == 1 && f.padded_shape[0] == kRows &&
                     f.padded_shape[1] == kWidth && f.padded_shape[2] == 1 &&
                     f.padded_shape[3] == 1 && !f.qhigh && !f.scales && f.high_plane_bytes == 0 &&
                     f.group_size == 0 && f.group == 0 &&
-                    f.payload_bytes >= std::size_t(kRows) * kWidth * elem_bytes && aligned(f.qdata),
-                "projection requires compact BF16 or FP32 [S*(S+2), S*H]");
-        inputs[input_count++] = range_of(f.qdata, std::size_t(kRows) * kWidth * elem_bytes);
+                    f.payload_bytes >= std::size_t(kRows) * kWidth * 2 && aligned(f.qdata),
+                "projection requires compact BF16 [S*(S+2), S*H]");
+        inputs[input_count++] = range_of(f.qdata, std::size_t(kRows) * kWidth * 2);
         parameter(w.base, {kRows}, "base");
         parameter(w.scale, {3}, "scale");
         parameter(w.gamma, {g.hidden}, "gamma");
@@ -250,15 +247,14 @@ Dispatch validate(const Request& request, WorkspaceArena* arena, int device_id) 
     if (weights) {
         parameters(*p);
         v.weights(*weights);
-        o.projection      = weights->projection.qdata;
-        o.projection_type = weights->projection.qtype == QType::FP32 ? DType::FP32 : DType::BF16;
-        o.base            = weights->base.data;
-        o.scale           = weights->scale.data;
-        o.gamma           = weights->gamma.data;
-        o.base_type       = weights->base.dtype;
-        o.scale_type      = weights->scale.dtype;
-        o.gamma_type      = weights->gamma.dtype;
-        o.parameters      = *p;
+        o.projection = weights->projection.qdata;
+        o.base       = weights->base.data;
+        o.scale      = weights->scale.data;
+        o.gamma      = weights->gamma.data;
+        o.base_type  = weights->base.dtype;
+        o.scale_type = weights->scale.dtype;
+        o.gamma_type = weights->gamma.dtype;
+        o.parameters = *p;
     }
     if (external_pre_mix && external_pre_mix->data) {
         require(weights != nullptr && outputs != nullptr,

@@ -16,7 +16,6 @@ struct Operands {
     const void* base       = nullptr;
     const void* scale      = nullptr;
     const void* gamma      = nullptr;
-    DType projection_type  = DType::BF16;
     DType base_type = DType::BF16, scale_type = DType::BF16, gamma_type = DType::BF16;
     void* updated    = nullptr;
     void* output     = nullptr;

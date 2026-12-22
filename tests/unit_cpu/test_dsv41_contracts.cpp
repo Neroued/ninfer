@@ -566,23 +566,24 @@ TEST_CASE("dsv41: RoPE head_dim=512, rotary_offset=448 & inverse exact invertibi
     }
 }
 
-TEST_CASE("dsv41: Interleaved pre_mix mHC with FP32 projection & DSpark pre-norm tap") {
+TEST_CASE("dsv41: Interleaved pre_mix mHC with BF16 projection, FP32 base/scale & DSpark pre-norm tap") {
     const MhcGeometry g{32, 4};
     const int rows = g.projection_rows(), width = g.residual_width(), m = 2;
     std::vector<std::uint16_t> res(static_cast<std::size_t>(m * width));
     for (std::size_t i = 0; i < res.size(); ++i) {
         res[i] = float_to_bf16_bits_rn(std::cos(static_cast<float>(i) * 0.11F));
     }
-    std::vector<float> proj_f32(static_cast<std::size_t>(rows * width), 0.01F);
+    std::vector<std::uint16_t> proj_bf16(static_cast<std::size_t>(rows * width),
+                                         float_to_bf16_bits_rn(0.01F));
     std::vector<float> base_f32(static_cast<std::size_t>(rows), 0.05F);
     std::vector<float> scale_f32 = {0.1F, 0.1F, 0.1F};
     std::vector<float> gamma_f32(static_cast<std::size_t>(g.hidden), 1.0F);
     std::vector<float> ext_pre   = {1.0F, 0.0F, 0.0F, 0.0F, 0.25F, 0.25F, 0.25F, 0.25F};
 
     MhcPreWeights w{};
-    w.projection.qtype  = QType::FP32;
+    w.projection.qtype  = QType::BF16;
     w.projection.layout = QuantLayout::Contiguous;
-    w.projection.qdata  = proj_f32.data();
+    w.projection.qdata  = proj_bf16.data();
     w.base.dtype        = DType::FP32;
     w.base.data         = base_f32.data();
     w.scale.dtype       = DType::FP32;

@@ -53,14 +53,9 @@ MhcReferencePre reference_mhc_pre_f64(MhcGeometry g, std::span<const std::uint16
     r.mix.resize(count * s * s);
     r.block_input.resize(count * h);
     std::vector<double> x(k), v(h), z(rows), projection(std::size_t(rows) * k);
-    if (w.projection.qtype == QType::FP32) {
-        const auto* pf = static_cast<const float*>(w.projection.qdata);
-        for (std::size_t i = 0; i < projection.size(); ++i) { projection[i] = static_cast<double>(pf[i]); }
-    } else {
-        std::transform(static_cast<const std::uint16_t*>(w.projection.qdata),
-                       static_cast<const std::uint16_t*>(w.projection.qdata) + projection.size(),
-                       projection.begin(), bf16_bits_to_float);
-    }
+    std::transform(static_cast<const std::uint16_t*>(w.projection.qdata),
+                   static_cast<const std::uint16_t*>(w.projection.qdata) + projection.size(),
+                   projection.begin(), bf16_bits_to_float);
     const bool use_external = !external_pre_mix.empty();
     for (std::size_t m = 0; m < count; ++m) {
         std::transform(residual.data() + m * k, residual.data() + (m + 1) * k, x.begin(),

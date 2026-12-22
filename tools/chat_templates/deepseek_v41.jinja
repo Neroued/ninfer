@@ -1,0 +1,98 @@
+{#- User blocks include sorted tool results. The frontend supplies qualified tool names and decoded argument objects. -#}
+{%- macro body(blocks) -%}
+    {%- if blocks is string -%}{{- blocks -}}
+    {%- else -%}
+        {%- for b in blocks -%}
+            {%- if not loop.first -%}{{- '\n\n' -}}{%- endif -%}
+            {%- if b.type == 'image' -%}{{- '<｜deepseek_image｜>' -}}
+            {%- elif b.type == 'tool_result' -%}{{- '<tool_result>' -}}{{- body(b.content) -}}{{- '</tool_result>' -}}
+            {%- else -%}{{- b.text -}}
+            {%- endif -%}
+        {%- endfor -%}
+    {%- endif -%}
+{%- endmacro -%}
+{%- macro tool_prompt() -%}
+    {{- '\n\n## Tools\n\n' -}}
+You have access to a set of tools to help answer the user's question. You can invoke tools by writing a "<｜DSML｜ calls>" block like the following:
+
+<｜DSML｜ calls>
+<｜DSML｜ invoke name="$TOOL_NAME">
+<｜DSML｜ parameter name="$PARAMETER_NAME" string="true|false">$PARAMETER_VALUE</｜DSML｜ parameter>
+...
+</｜DSML｜ invoke>
+<｜DSML｜ invoke name="$TOOL_NAME2">
+...
+</｜DSML｜ invoke>
+</｜DSML｜ calls>
+
+String parameters should be specified as is and set `string="true"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string="false"`.
+
+If thinking_mode is enabled (triggered by <think>), you MUST output your complete reasoning inside <think>...</think> BEFORE any tool calls or final response.
+
+Otherwise, output directly after </think> with tool calls or final response.
+
+### Available Tool Schemas
+    {%- for tool in tools -%}
+        {{- '\n\n' if loop.first else '\n' -}}{{- tool.function | tojson(ensure_ascii=false) -}}
+    {%- endfor -%}
+    {{- '\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n' -}}
+{%- endmacro -%}
+{%- macro calls(items) -%}
+    {{- '\n\n<｜DSML｜ calls>\n' -}}
+    {%- for tc in items -%}
+        {{- '<｜DSML｜ invoke name="' -}}{{- tc.function.name -}}{{- '">\n' -}}
+        {%- for k,v in tc.function.arguments.items() -%}
+            {%- if not loop.first -%}{{- '\n' -}}{%- endif -%}
+            {{- '<｜DSML｜ parameter name="' -}}{{- k -}}
+            {%- if v is string -%}{{- '" string="true">' -}}{{- v -}}
+            {%- else -%}{{- '" string="false">' -}}{{- v | tojson(ensure_ascii=false) -}}
+            {%- endif -%}{{- '</｜DSML｜ parameter>' -}}
+        {%- endfor -%}
+        {{- '\n</｜DSML｜ invoke>\n' -}}
+    {%- endfor -%}
+    {{- '</｜DSML｜ calls>' -}}
+{%- endmacro -%}
+{%- set tasks = {'action':'<｜action｜>', 'query':'<｜query｜>', 'authority':'<｜authority｜>', 'domain':'<｜domain｜>', 'title':'<｜title｜>', 'read_url':'<｜read_url｜>'} -%}
+{%- set turn = namespace(last=-1) -%}
+{%- for m in messages -%}
+    {%- if (m.role == 'system' and not loop.first) or (m.role == 'user' and not m.tool_only) -%}
+        {%- set turn.last = loop.index0 -%}
+    {%- endif -%}
+{%- endfor -%}
+{{- '<｜begin▁of▁sentence｜>' -}}
+{%- for m in messages -%}
+    {%- set i = loop.index0 -%}
+    {%- set keep = enable_thinking and (tools or not drop_thinking or i >= turn.last) -%}
+    {%- if loop.first and enable_thinking -%}
+        {{- '<｜System｜>Reasoning Effort: ' -}}{{- reasoning_effort -}}{{- ' (range 1-100, the higher the value, the more thorough the reasoning)\n\n' -}}
+    {%- endif -%}
+    {%- if m.role == 'system' -%}
+        {%- if not loop.first or not enable_thinking -%}{{- '<｜System｜>' -}}{%- endif -%}
+        {{- body(m.content) -}}
+        {%- if tools and i == tools_message_index -%}{{- tool_prompt() -}}{%- endif -%}
+        {%- if m.response_format is defined -%}
+            {{- '\n\n## Response Format:\n\nYou MUST strictly adhere to the following schema to reply:\n' -}}
+            {{- m.response_format | tojson(ensure_ascii=false) -}}
+        {%- endif -%}
+    {%- elif m.role == 'user' -%}
+        {{- '<｜User｜>' -}}{{- body(m.content) -}}
+    {%- elif m.role == 'latest_reminder' -%}
+        {{- '<｜latest_reminder｜>' -}}{{- body(m.content) -}}
+    {%- elif m.role == 'assistant' -%}
+        {%- if keep and (loop.first or messages[i-1].task is not defined) -%}
+            {{- m.reasoning_content -}}{{- '</think>' -}}
+        {%- endif -%}
+        {{- body(m.content) -}}
+        {%- if m.tool_calls -%}{{- calls(m.tool_calls) -}}{%- endif -%}
+        {%- if not (loop.last and continue_final_message) -%}{{- '<｜end▁of▁sentence｜>' -}}{%- endif -%}
+    {%- endif -%}
+    {%- if loop.last or messages[i+1].role in ['assistant','latest_reminder'] -%}
+        {%- if m.task is defined -%}
+            {%- if m.task not in tasks -%}{{- raise_exception('invalid task') -}}{%- endif -%}
+            {%- if m.task == 'action' -%}{{- '<｜Assistant｜>' -}}{{- '<think>' if enable_thinking else '</think>' -}}{%- endif -%}
+            {{- tasks[m.task] -}}
+        {%- elif (m.role == 'user' or (m.role == 'system' and not loop.first)) and (add_generation_prompt or not loop.last) -%}
+            {{- '<｜Assistant｜>' -}}{{- '<think>' if keep else '</think>' -}}
+        {%- endif -%}
+    {%- endif -%}
+{%- endfor -%}

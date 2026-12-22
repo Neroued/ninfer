@@ -7,6 +7,7 @@ namespace ninfer::frontend {
 
 std::unique_ptr<FrontendGrammarCompiler> qwen_grammar(text::GrammarCompiler&, std::string_view);
 std::unique_ptr<FrontendGrammarCompiler> glm_grammar(text::GrammarCompiler&, std::string_view);
+std::unique_ptr<FrontendGrammarCompiler> deepseek_grammar(text::GrammarCompiler&, std::string_view);
 
 namespace {
 class GenericGrammar final : public FrontendGrammarCompiler {
@@ -47,6 +48,7 @@ FrontendGrammarRegistry::FrontendGrammarRegistry() {
                      });
     register_factory("qwen", qwen_grammar);
     register_factory("glm", glm_grammar);
+    register_factory("deepseek", deepseek_grammar);
 }
 
 void FrontendGrammarRegistry::register_factory(std::string family, Factory factory) {

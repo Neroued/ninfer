@@ -424,7 +424,9 @@ void index(const Tensor& q, const Tensor& weights, const Csa2CompressedTrackBind
     const int sms            = exec.multiprocessor_count();
     constexpr int query_tile = 4;
     const bool short_tile    = !b.cu && b.t >= query_tile && b.t < 2 * query_tile;
-    const bool independent   = a.filter && b.t >= query_tile;
+    const bool gather_pipeline =
+        fmt.index_k_quant == mx && p.cp == 1 && b.n >= sms && b.n < sms * 2;
+    const bool independent = a.filter && b.t >= query_tile && !gather_pipeline;
     // Short verify windows have only one full shared tile per sequence.
     // Avoid a third reduction when direct CTAs already cover the machine.
     const bool verify = short_tile && ((!a.blocks.ids && b.n < 2 * query_tile) ||
@@ -435,7 +437,7 @@ void index(const Tensor& q, const Tensor& weights, const Csa2CompressedTrackBind
     if (!direct && g.top_k == 512 && (!a.blocks.ids || a.blocks.k == 2048) &&
         fmt.index_k_quant != bf) {
         a.shared  = !b.cu && b.t >= 4 && !a.filter;
-        a.splits  = std::max(1, exec.multiprocessor_count() * 6 / b.n);
+        a.splits  = std::max(1, sms * 6 / b.n);
         a.parents = a.partial + size_t(b.n) * a.splits * leaf_stride;
     }
     auto stream = cuda_stream_of(exec);

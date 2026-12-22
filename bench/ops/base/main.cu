@@ -14,6 +14,7 @@
 #include "ninfer/ops/sequence.h"
 #include "common/testing/linear/weight_factory.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -137,9 +138,113 @@ void bench_selector(const DeviceContext& dev, bool dense, const MeasureConfig& c
     }
 }
 
+void bench_dspark(const DeviceContext& dev, const MeasureConfig& cfg, L2FlushContext& flush,
+                  const HardwareRoofline& rf, AuditSummary& audit, int rows, int batch) {
+    const auto exec = dev.compute_view();
+    const int id    = dev.device_id();
+    auto upload     = [&](const auto& v) {
+        DeviceBuffer buf(id, v.size() * sizeof(v[0]));
+        buf.copy_from_host(v.data(), buf.size());
+        return buf;
+    };
+    auto bf16 = [&](int count, int seed) {
+        DeviceBuffer buf(id, count * 2);
+        fill_bf16_uniform_kernel<<<1024, 256, 0, cuda_stream_of(exec)>>>(
+            reinterpret_cast<__nv_bfloat16*>(buf.data()), count, seed, -0.25F, 0.25F);
+        return buf;
+    };
+    std::printf("op,V,B,read_B,write_B,flops,workspace_B,median_us,min_us,p95_us,mandatory_GBs,"
+                "logical_GBs,TFLOPs\n");
+    auto run = [&](const char* op, int v, int b, WorkloadModel work, std::size_t scratch, auto fn) {
+        flush.wake_clocks(dev);
+        auto s   = measure_op(dev, cfg, flush, fn);
+        auto chk = evaluate_roofline_check(rf, s, work, cfg.cache);
+        audit.record(chk);
+        const double mandatory = work.read_bytes + std::max(0., work.write_bytes - rf.l2_bytes);
+        std::printf("%s,%d,%d,%.0f,%.0f,%.0f,%zu,%.4f,%.4f,%.4f,%.3f,%.3f,%.4f\n", op, v, b,
+                    work.read_bytes, work.write_bytes, work.flops, scratch, s.median_us, s.min_us,
+                    s.p95_us, mandatory / (1e3 * s.median_us), chk.eff_bw_gbs, chk.eff_tflops);
+    };
+    constexpr int h = 5120, rank = 256, k = 20, d = 5, w = d + 1, ranks = 2;
+    std::vector<SamplingConfig> configs(64);
+    for (int i = 0; i < 64; ++i) {
+        configs[i].temperature = 0.8F;
+        configs[i].seed        = 181 + i;
+    }
+    auto dc            = upload(configs);
+    const auto* params = reinterpret_cast<const SamplingConfig*>(dc.data());
+    for (int v : {64640, 129280}) {
+        if (rows && rows != v) continue;
+        auto head = make_test_weight(dev, QType::BF16, v, rank, 261, 0.1F, false);
+        auto x = bf16(v * 64, 262), e = bf16(rank * 64, 263);
+        DeviceBuffer o(id, 64 * (k + 1) * 8);
+        constexpr auto fmt = CandidateFormat::KeysWithLse;
+        DeviceBuffer buf(id, dspark_markov_candidates_workspace_capacity_bytes(v, 64, k, fmt));
+        WorkspaceArena ws(buf.span());
+        for (int b : {1, 2, 4, 8, 16, 32, 64}) {
+            if (batch && b != batch) continue;
+            Tensor base(x.span(), DType::BF16, {v, b}), emb(e.span(), DType::BF16, {rank, b});
+            Tensor out(o.span(), DType::I64, {k + 1, 1, b});
+            run("markov", v, b,
+                {2. * (v * rank + (v + rank) * b) + b * sizeof(SamplingConfig), 8. * (k + 1) * b,
+                 2. * b * v * rank, rf.bf16_f32_tflops},
+                dspark_markov_candidates_workspace_capacity_bytes(v, b, k, fmt), [&] {
+                    dspark_markov_candidates(base, emb, head.weight, 0, 129280, params, {}, 0, {},
+                                             fmt, out, ws, exec);
+                });
+        }
+    }
+    if (rows > 0) return;
+    for (int b : {1, 4, 8, 32, 64}) {
+        if (batch && b != batch) continue;
+        const int n = d * b;
+        auto x = bf16(n * h, 264), e = bf16(n * rank, 265);
+        std::vector<float> proj(h + rank);
+        for (int i = 0; i < h + rank; ++i) proj[i] = uniform_f32(i, 266, -0.125F, 0.125F);
+        auto p = upload(proj);
+        DeviceBuffer o(id, n * 4);
+        Tensor hidden(x.span(), DType::BF16, {h, d, b}), emb(e.span(), DType::BF16, {rank, d, b});
+        Tensor weights(p.span(), DType::FP32, {h + rank}), out(o.span(), DType::FP32, {d, b});
+        run("confidence", 0, b, {(2. * n + 4) * (h + rank), 4. * n, 2. * n * (h + rank)}, 0,
+            [&] { dspark_confidence_head(hidden, emb, weights, out, exec); });
+    }
+    for (int b : {1, 8, 32, 64}) {
+        if (batch && b != batch) continue;
+        std::vector<std::uint64_t> keys(k * w * b * ranks), nonces(b);
+        std::vector<int> drafts(d * b), ids(k * d * b);
+        for (int i = 0; i < k * w * b * ranks; ++i) {
+            int tok = 2 * (i % k) + i / (k * w * b);
+            keys[i] = pack_candidate_order_key(-0.12F * tok, tok);
+        }
+        for (int i = 0; i < k * d * b; ++i) ids[i] = i % k;
+        for (int i = 0; i < d * b; ++i) drafts[i] = splitmix64(277 + i) % k;
+        for (int i = 0; i < b; ++i) nonces[i] = splitmix64(278 + i);
+        auto kt = upload(keys), dt = upload(drafts), it = upload(ids),
+             qt  = upload(std::vector<float>(ids.size(), 1.F / k));
+        auto ext = upload(std::vector<int>(b, d)), pos = upload(std::vector<int>(b, 4096)),
+             nn = upload(nonces);
+        DeviceBuffer o(id, w * b * 4), c(id, b * 4);
+        Tensor out(o.span(), DType::I32, {w, b}), counts(c.span(), DType::I32, {b});
+        Tensor target(kt.span(), DType::I64, {k, w, b, ranks}),
+            draft(dt.span(), DType::I32, {d, b});
+        Tensor support(it.span(), DType::I32, {k, d, b}), q(qt.span(), DType::FP32, {k, d, b});
+        Tensor extent(ext.span(), DType::I32, {b}), base(pos.span(), DType::I32, {b}),
+            nonce(nn.span(), DType::U64, {b});
+        run("exact", 0, b,
+            {double(b * (8 * k * w * ranks + 4 * d + 8 * k * d + 16 + sizeof(SamplingConfig))),
+             4. * b * (w + 1)},
+            0, [&] {
+                accept_vocabulary_candidates_exact(target, params, draft, support, q, extent, base,
+                                                   nonce, out, counts, {}, {}, exec);
+            });
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    bool dspark = false;
+    int dspark_rows = 0, dspark_batch = 0;
     bool dsv41_rope = false;
     std::string rope_case;
     int rope_tokens = 0;
@@ -155,6 +260,9 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string a(argv[i]);
         if (a == "--selector") selector = true;
+        else if (a == "--dsv41-dspark") dspark = body_timing = true;
+        else if (a == "--dspark-rows" && i + 1 < argc) dspark_rows = std::stoi(argv[++i]);
+        else if (a == "--dspark-batch" && i + 1 < argc) dspark_batch = std::stoi(argv[++i]);
         else if (a == "--selector-grid") selector = dense = true;
         else if (a == "--glm5next") glm5next = true;
         else if (a == "--dsv41-rope") dsv41_rope = body_timing = true;
@@ -189,6 +297,11 @@ int main(int argc, char** argv) {
     const auto rf         = detect_roofline(dev, &flush);
     AuditSummary audit{};
 
+    if (dspark) {
+        bench_dspark(dev, mcfg, flush, rf, audit, dspark_rows, dspark_batch);
+        print_audit_footer(flush, mcfg, rf, audit);
+        return 0;
+    }
     if (dgc) {
 #ifdef NINFER_BENCH_DGC
         bench_dgc(dev, mcfg, flush, rf, audit);

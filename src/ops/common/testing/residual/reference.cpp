@@ -2,6 +2,7 @@
 
 #include "ninfer/core/weight_view.h"
 #include "common/residual/operands.h"
+#include "common/testing/parallel_for.h"
 
 #include <algorithm>
 #include <cmath>
@@ -127,24 +128,29 @@ void reference_hc_mix_f64(std::span<const std::uint16_t> normalized_bf16, const 
     for (std::size_t i = 0; i < u_f64.size(); ++i) { u_f64[i] = silu_f64(0.25 * down_f64[i]); }
 
     // 2. up = W_up @ u  (exact FP64 contraction without intermediate BF16 rounding of u)
-    std::vector<double> up_row(static_cast<std::size_t>(R));
     x_out_f64.assign(static_cast<std::size_t>(H) * static_cast<std::size_t>(M), 0.0);
-    for (std::int32_t s = 0; s < kHcStreams; ++s) {
-        for (std::int32_t d = 0; d < H; ++d) {
-            decode_weight_row_f64(w_up, s * H + d, up_row.data());
-            for (std::int32_t m = 0; m < M; ++m) {
-                double dot = 0.0;
-                for (std::int32_t r = 0; r < R; ++r) {
-                    dot += up_row[static_cast<std::size_t>(r)] *
-                           u_f64[static_cast<std::size_t>(m) * R + r];
+    const std::size_t up_work = static_cast<std::size_t>(kHcStreams) * static_cast<std::size_t>(H) *
+                                static_cast<std::size_t>(M) * static_cast<std::size_t>(R);
+    parallel_for_range(static_cast<std::size_t>(H), up_work, [&](std::size_t d_begin, std::size_t d_end) {
+        std::vector<double> up_row(static_cast<std::size_t>(R));
+        for (std::size_t du = d_begin; du < d_end; ++du) {
+            const auto d = static_cast<std::int32_t>(du);
+            for (std::int32_t s = 0; s < kHcStreams; ++s) {
+                decode_weight_row_f64(w_up, s * H + d, up_row.data());
+                for (std::int32_t m = 0; m < M; ++m) {
+                    const double* um = u_f64.data() + static_cast<std::size_t>(m) * R;
+                    double dot       = 0.0;
+                    for (std::int32_t r = 0; r < R; ++r) {
+                        dot += up_row[static_cast<std::size_t>(r)] * um[r];
+                    }
+                    const double g = sigmoid_f64(dot);
+                    const double z = static_cast<double>(bf16_bits_to_float(
+                        normalized_bf16[static_cast<std::size_t>(m) * D + s * H + d]));
+                    x_out_f64[static_cast<std::size_t>(m) * H + d] += 0.25 * z * g;
                 }
-                const double g = sigmoid_f64(dot);
-                const double z = static_cast<double>(bf16_bits_to_float(
-                    normalized_bf16[static_cast<std::size_t>(m) * D + s * H + d]));
-                x_out_f64[static_cast<std::size_t>(m) * H + d] += 0.25 * z * g;
             }
         }
-    }
+    });
 }
 
 void reference_hc_mix_f64(std::span<const std::uint16_t> normalized_bf16, const HostWeightView& w_down,

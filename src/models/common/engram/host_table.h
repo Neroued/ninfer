@@ -1,9 +1,11 @@
 #pragma once
 
 #include "common/engram/types.h"
+#include "ninfer/artifact/reader.h"
 #include "ninfer/hash.h"
 
 #include <memory>
+#include <string_view>
 
 namespace ninfer::models::common::engram {
 
@@ -14,6 +16,9 @@ namespace ninfer::models::common::engram {
 class HostTable final : public RowTable {
 public:
     explicit HostTable(std::span<const TableFile> tables, std::uint32_t workers = 1);
+    explicit HostTable(std::span<const TableExtents> tables, std::uint32_t workers = 1);
+    HostTable(const artifact::Reader& reader, std::span<const std::string_view> object_ids,
+              std::uint32_t workers = 1);
     ~HostTable() override;
 
     [[nodiscard]] Hash128 resource_id(std::size_t table) const;

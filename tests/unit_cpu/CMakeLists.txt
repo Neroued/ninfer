@@ -170,6 +170,6 @@ ninfer_add_unit_test(test_engram_storage
           "${PROJECT_SOURCE_DIR}/src/models/common/engram/host_table.cpp"
           "${PROJECT_SOURCE_DIR}/src/models/common/engram/staging.cpp"
           "${PROJECT_SOURCE_DIR}/src/models/common/engram/pipeline.cpp"
-  LIBS ninfer_io ninfer_internal_containers ninfer_model_contract ninfer_ops_common
+  LIBS ninfer_io ninfer_artifact ninfer_internal_containers ninfer_model_contract ninfer_ops_common
   PRIVATE_INCLUDES "${PROJECT_SOURCE_DIR}/src/models"
 )

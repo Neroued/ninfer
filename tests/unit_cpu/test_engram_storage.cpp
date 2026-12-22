@@ -451,54 +451,217 @@ namespace {
 // A single fresh queue/cache per point. Time the full synchronous gather
 // (dedup, reads, optional cache fill and scatter), excluding hash generation,
 // opening files, and output allocation. No synthetic fixture timings.
-void bench_gather(std::span<const TableFile> files, DiskOptions options, const LookupBatch& batch,
-                  const char* workload) {
-    DiskTable disk(files, options);
+void bench_gather_table(DiskTable& disk, const LookupBatch& batch, DiskOptions options,
+                        const char* workload, std::size_t round_idx, bool expect_cold) {
     std::vector<std::byte> out(batch.bytes());
+    const auto prev                             = disk.stats();
     const auto start                            = std::chrono::steady_clock::now();
     const bool complete                         = disk.gather(batch, out);
     const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
     REQUIRE(complete);
-    const auto s = disk.stats();
-    REQUIRE(s.page_reads == s.cache_misses);
-    REQUIRE(s.io_bytes == 4096 * s.page_reads);
-    REQUIRE(s.logical_rows == batch.rows.size());
+    const auto now          = disk.stats();
+    const auto logical_rows = now.logical_rows - prev.logical_rows;
+    const auto cache_hits   = now.cache_hits - prev.cache_hits;
+    const auto cache_misses = now.cache_misses - prev.cache_misses;
+    const auto page_reads   = now.page_reads - prev.page_reads;
+    const auto io_bytes     = now.io_bytes - prev.io_bytes;
+    REQUIRE(page_reads == cache_misses);
+    REQUIRE(io_bytes == 4096 * page_reads);
+    REQUIRE(logical_rows == batch.rows.size());
+    if (expect_cold) REQUIRE(cache_hits == 0);
+    const double dedup_ratio =
+        logical_rows ? 1.0 - static_cast<double>(cache_hits + cache_misses) /
+                                 static_cast<double>(logical_rows)
+                     : 0.0;
+    const double hit_rate = (cache_hits + cache_misses)
+                                ? static_cast<double>(cache_hits) /
+                                      static_cast<double>(cache_hits + cache_misses)
+                                : 0.0;
     if (workload)
-        std::cout << "Engram O_DIRECT io_uring first gather workload=" << workload
-                  << " tokens=" << batch.tokens << " qd=" << options.io_depth
-                  << " peak_outstanding=" << s.peak_outstanding
-                  << " cache_bytes=" << options.cache_bytes << " logical_rows=" << s.logical_rows
-                  << " dedup_ratio=" << s.dedup_ratio() << " page_reads=" << s.page_reads
-                  << " io_bytes=" << s.io_bytes << " gather_ms=" << elapsed.count() * 1000
-                  << " effective_iops=" << s.page_reads / elapsed.count() << '\n';
+        std::cout << "Engram O_DIRECT io_uring gather workload=" << workload
+                  << " round=" << round_idx << " tokens=" << batch.tokens
+                  << " qd=" << options.io_depth << " peak_outstanding=" << now.peak_outstanding
+                  << " cache_bytes=" << options.cache_bytes << " logical_rows=" << logical_rows
+                  << " unique_pages=" << (cache_hits + cache_misses)
+                  << " dedup_ratio=" << dedup_ratio << " cache_hits=" << cache_hits
+                  << " cache_hit_rate=" << hit_rate << " page_reads=" << page_reads
+                  << " io_bytes=" << io_bytes << " gather_ms=" << elapsed.count() * 1000
+                  << " effective_iops=" << (elapsed.count() > 0 ? page_reads / elapsed.count() : 0.0)
+                  << '\n';
+}
+
+void bench_gather(std::span<const TableFile> files, DiskOptions options, const LookupBatch& batch,
+                  const char* workload) {
+    DiskTable disk(files, options);
+    bench_gather_table(disk, batch, options, workload, 0, true);
+}
+
+template <class T>
+std::vector<T> read_resource_vec(const artifact::Reader& reader, std::string_view id) {
+    const auto raw = reader.read_object(reader.find(id));
+    REQUIRE(raw.size() % sizeof(T) == 0);
+    std::vector<T> out(raw.size() / sizeof(T));
+    std::memcpy(out.data(), raw.data(), raw.size());
+    return out;
 }
 
 } // namespace
 
-// NINFER_ENGRAM_L1=/data/l1 NINFER_ENGRAM_L14=/data/l14 test_engram_storage -tc='*benchmark*'
-// Offsets in bytes default to 0. A trace contains 6144 consecutive compressed
-// int32 text IDs in native order (2048 then 4096), with shared history.
+TEST_CASE("Engram disk and host tables span multi-file extents cleanly") {
+    TempDir dir;
+    constexpr std::uint32_t kRows = 70; // 5 disk pages (15*4 + 10), 18,480 dense bytes
+    std::mt19937 rng(991);
+    std::vector<std::byte> dense(kRows * kEngramRowBytes);
+    for (auto& b : dense) b = static_cast<std::byte>(rng() & 255);
+
+    // 1. Sharded 4K-paged DiskTable across 3 files (2 + 2 + 1 pages, with 4K prefixes).
+    std::vector<std::byte> paged_all(5 * kEngramDiskPageBytes, std::byte{0xA5});
+    for (std::uint32_t r = 0; r < kRows; ++r) {
+        const auto p = r / kEngramRowsPerDiskPage;
+        const auto o = (r % kEngramRowsPerDiskPage) * kEngramRowBytes;
+        std::memcpy(paged_all.data() + p * kEngramDiskPageBytes + o,
+                    dense.data() + r * kEngramRowBytes, kEngramRowBytes);
+    }
+    const std::array<std::size_t, 3> page_splits{2, 2, 1};
+    TableExtents disk_extents{kRows, {}};
+    std::size_t p_cursor = 0;
+    for (std::size_t i = 0; i < page_splits.size(); ++i) {
+        const auto path  = dir.path / ("disk_part_" + std::to_string(i));
+        const auto bytes = page_splits[i] * kEngramDiskPageBytes;
+        std::ofstream out(path, std::ios::binary);
+        out << std::string(4096, 'P');
+        out.write(reinterpret_cast<const char*>(paged_all.data() + p_cursor * kEngramDiskPageBytes),
+                  static_cast<std::streamsize>(bytes));
+        out.close();
+        disk_extents.segments.push_back(FileExtent{path, 4096, bytes});
+        p_cursor += page_splits[i];
+    }
+    DiskTable sharded_disk(std::array{disk_extents},
+                           {.cache_bytes = 2 * kEngramDiskPageBytes,
+                            .io_depth    = 16,
+                            .backend     = io::ReadQueueBackend::IoUring,
+                            .mode        = io::ReadMode::Direct,
+                            .allow_buffered_fallback = true});
+
+    // 2. Sharded dense HostTable across 3 files split mid-row (4096 + 4096 + 10288 bytes:
+    //    4096 % 264 == 136, so rows 15 and 31 intentionally straddle file boundaries!).
+    const std::array<std::size_t, 3> host_splits{4096, 4096, dense.size() - 8192};
+    TableExtents host_extents{kRows, {}};
+    std::size_t h_cursor = 0;
+    for (std::size_t i = 0; i < host_splits.size(); ++i) {
+        const auto path  = dir.path / ("host_part_" + std::to_string(i));
+        const auto bytes = host_splits[i];
+        std::ofstream out(path, std::ios::binary);
+        out << std::string(17, 'H');
+        out.write(reinterpret_cast<const char*>(dense.data() + h_cursor),
+                  static_cast<std::streamsize>(bytes));
+        out.close();
+        host_extents.segments.push_back(FileExtent{path, 17, bytes});
+        h_cursor += bytes;
+    }
+    HostTable sharded_host(std::array{host_extents}, 4);
+
+    // Query all 70 rows (including straddling rows 15 & 31 and final partial page rows 60..69).
+    LookupBatch batch;
+    batch.tokens = 24;
+    batch.rows.resize(batch.tokens * kColumns);
+    for (std::size_t i = 0; i < batch.rows.size(); ++i)
+        batch.rows[i] = static_cast<std::int64_t>((i * 7 + 15) % kRows);
+
+    std::vector<std::byte> expected(batch.bytes());
+    for (std::size_t i = 0; i < batch.rows.size(); ++i) {
+        std::memcpy(expected.data() + i * kEngramRowBytes,
+                    dense.data() + static_cast<std::size_t>(batch.rows[i]) * kEngramRowBytes,
+                    kEngramRowBytes);
+    }
+
+    std::vector<std::byte> out_disk(batch.bytes());
+    std::vector<std::byte> out_host(batch.bytes());
+    REQUIRE(sharded_disk.gather(batch, out_disk));
+    REQUIRE(sharded_host.gather(batch, out_host));
+    CHECK(out_disk == expected);
+    CHECK(out_host == expected);
+}
+
+// NINFER_ENGRAM_ARTIFACT=/path/to/deepseek_v41_spark_exl3.ninfer
+//   OR NINFER_ENGRAM_L1=/data/l1 NINFER_ENGRAM_L14=/data/l14
+// test_engram_storage -tc='*benchmark*'
+// Optional: NINFER_ENGRAM_QD (default 512), NINFER_ENGRAM_CACHE_MIB (default 0),
+// NINFER_ENGRAM_ROUNDS (default 1), NINFER_ENGRAM_TRACE (6144 int32 raw or compressed IDs).
 TEST_CASE("Engram two-layer direct read benchmark") {
+    const auto* art = std::getenv("NINFER_ENGRAM_ARTIFACT");
     const auto* l1  = std::getenv("NINFER_ENGRAM_L1");
     const auto* l14 = std::getenv("NINFER_ENGRAM_L14");
-    if (!l1 && !l14) {
+    if (!art && !l1 && !l14) {
         Fixture fixture(2, 16, true);
         bench_gather(fixture.files, {.cache_bytes = 0}, {1, std::vector<std::int64_t>(48, 15), {}},
                      nullptr);
         return;
     }
-    REQUIRE(l1);
-    REQUIRE(l14);
     const auto option = [](const char* name, std::uint64_t fallback) -> std::uint64_t {
         const auto* value = std::getenv(name);
         return value ? std::stoull(value) : fallback;
     };
-    const auto qd  = option("NINFER_ENGRAM_QD", 512);
-    const auto mib = option("NINFER_ENGRAM_CACHE_MIB", 0);
+    const auto qd     = option("NINFER_ENGRAM_QD", 512);
+    const auto mib    = option("NINFER_ENGRAM_CACHE_MIB", 0);
+    const auto rounds = option("NINFER_ENGRAM_ROUNDS", 1);
     REQUIRE(qd >= 1);
     REQUIRE(qd <= 512);
     REQUIRE(mib <= 1024);
+    REQUIRE(rounds >= 1);
     const DiskOptions opts{.cache_bytes = mib << 20, .io_depth = static_cast<std::uint32_t>(qd)};
+
+    if (art) {
+        const artifact::Reader reader(art);
+        for (std::size_t i = 0; i < reader.directory().objects.size(); ++i)
+            reader.validate_object(artifact::ObjectHandle{i});
+        const auto map   = read_resource_vec<std::int32_t>(reader, "resource/text/compressed_token_map");
+        const auto mults = read_resource_vec<std::int64_t>(reader, "resource/text/engram_multipliers");
+        const auto prms  = read_resource_vec<std::int64_t>(reader, "resource/text/engram_primes");
+        const HashPlan plan(map, mults, prms);
+        const std::array<std::string_view, 2> objs{"text/layers/1/engram/embed",
+                                                   "text/layers/14/engram/embed"};
+        const auto* trace = std::getenv("NINFER_ENGRAM_TRACE");
+        std::vector<TokenId> ids(6144);
+        if (trace) {
+            std::ifstream input(trace, std::ios::binary);
+            REQUIRE(input.read(reinterpret_cast<char*>(ids.data()), ids.size() * sizeof(TokenId)));
+        } else {
+            std::mt19937 rng(42);
+            std::uniform_int_distribution<TokenId> dist(0, static_cast<TokenId>(map.size() - 1));
+            for (auto& id : ids) id = dist(rng);
+        }
+        History history{-1, -1, -1};
+        std::vector<LookupBatch> batches;
+        auto remaining = std::span(ids);
+        for (std::size_t count : {2048, 4096}) {
+            const TokenSequence seq{remaining.first(count), {}, history, history};
+            batches.push_back(plan.hash(std::array{seq}));
+            remaining = remaining.subspan(count);
+        }
+        if (rounds == 1) {
+            for (const auto& batch : batches) {
+                DiskTable disk(reader, objs, opts);
+                bench_gather_table(disk, batch, opts,
+                                   trace ? "artifact_real_trace" : "artifact_synthetic_uniform", 0,
+                                   true);
+            }
+        } else {
+            DiskTable disk(reader, objs, opts);
+            for (std::size_t r = 0; r < rounds; ++r) {
+                for (const auto& batch : batches) {
+                    bench_gather_table(disk, batch, opts,
+                                       trace ? "artifact_real_trace_warm"
+                                             : "artifact_synthetic_uniform_warm",
+                                       r, r == 0 && &batch == &batches[0]);
+                }
+            }
+        }
+        return;
+    }
+
+    REQUIRE(l1);
+    REQUIRE(l14);
     std::vector<std::int32_t> map(99092);
     std::iota(map.begin(), map.end(), 0);
     const HashPlan plan(map, multipliers, primes);

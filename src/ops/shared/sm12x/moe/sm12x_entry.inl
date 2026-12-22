@@ -15,7 +15,7 @@
 #include "shared/sm12x/moe/core/epilogue.cuh"
 #include "shared/sm12x/moe/core/expert_access.cuh"
 #include "shared/sm12x/moe/core/grouping.cuh"
-#include "shared/sm12x/moe/routing/launch.h"
+#include "shared/sm12x/moe/routing/selection.h"
 #include "shared/sm12x/moe/sm12x_dispatch.h"
 
 #include <cuda_bf16.h>
@@ -791,28 +791,18 @@ void run_route_tokens_impl(const Tensor& x, const MoeRoutingSpec& spec,
                            bool trigger_pdl) {
     common::validate_routing_tensors(x, spec, weights, &routes, shared_coefficients,
                                      exec.device_id(), opts);
-    if (weights.image_token_mask.data != nullptr) {
-        throw std::logic_error(
-            "route_tokens: image_token_mask / correction_bias_vl not yet implemented on sm12x");
-    }
     const std::int32_t T = x.ne[1];
     const auto ctrl_rows =
         spec.experts + ((spec.kind == MoeRoutingKind::TopKSoftmax && spec.has_shared_gate) ? 1 : 0);
     const auto padded_rows = common::moe_align_up(static_cast<std::size_t>(ctrl_rows), 16);
     auto* scores           = reinterpret_cast<float*>(
         workspace.alloc_bytes(padded_rows * static_cast<std::size_t>(T) * sizeof(float)).data);
-    const auto* ctrl_ptr =
-        static_cast<const __nv_bfloat16*>(weights.control.qdata ? weights.control.qdata
-                                                                : weights.control.payload);
-    const float* bias_ptr =
-        weights.correction_bias.data ? static_cast<const float*>(weights.correction_bias.data)
-                                     : nullptr;
     float* sh_ptr =
         (spec.has_shared_gate && shared_coefficients)
             ? static_cast<float*>(shared_coefficients->data)
             : nullptr;
     sm12x::moe::launch_route_tokens(
-        static_cast<const __nv_bfloat16*>(x.data), T, spec, ctrl_ptr, bias_ptr,
+        static_cast<const __nv_bfloat16*>(x.data), T, spec, weights,
         static_cast<std::int32_t*>(routes.ids.data), static_cast<float*>(routes.coefficients.data),
         sh_ptr, sm12x::moe::make_device_validity(opts), opts.read_ahead, opts.read_ahead_bytes,
         scores, exec.multiprocessor_count(), trigger_pdl,

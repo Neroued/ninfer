@@ -27,17 +27,14 @@ __global__ void pack_token_packet_kernel(const __nv_bfloat16* __restrict__ x,
     const __nv_bfloat16* xt = x + static_cast<std::int64_t>(t) * hidden;
     const bool valid        = validity.is_valid(t, tokens);
 
-    // 1. Pack routes (ids = -1, weights = 0 for inactive tokens)
+    // All encodings carry the exact router result, including -1/0 slots for
+    // inactive tokens and non-finite logits. Validity still gates the payload.
     auto* w_dst  = reinterpret_cast<float*>(pkt + layout.weight_offset);
     auto* id_dst = reinterpret_cast<std::int32_t*>(pkt + layout.id_offset);
     for (int k = tid; k < top_k; k += blockDim.x) {
-        if (valid) {
-            w_dst[k]  = route_weights[static_cast<std::int64_t>(t) * top_k + k];
-            id_dst[k] = route_ids[static_cast<std::int64_t>(t) * top_k + k];
-        } else {
-            w_dst[k]  = 0.0F;
-            id_dst[k] = -1;
-        }
+        const auto slot = static_cast<std::int64_t>(t) * top_k + k;
+        w_dst[k]  = route_weights[slot];
+        id_dst[k] = route_ids[slot];
     }
 
     // 2. Pack activation payload according to opaque layout tag

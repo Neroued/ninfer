@@ -1,8 +1,8 @@
 #include "cuda_bridge.h"
-#include "shared/sm12x/moe/routing/launch.h"
+#include "shared/sm12x/moe/routing/selection.h"
 
 #include "pdl.cuh"
-#include "shared/sm12x/moe/routing/dense_scores.cuh"
+#include "shared/sm12x/moe/routing/sqrt_softplus.cuh"
 #include "common/moe/operands.h"
 #include "shared/cuda/primitives/convert.cuh"
 #include "shared/cuda/primitives/launch.h"
@@ -384,10 +384,10 @@ __global__ __launch_bounds__(Warps * 32) void select_sigmoid_top8(const float* l
 
 // Stage 2: Warp-Per-Token Zero-Barrier TopK Selection.
 // Handles arbitrary E (register-cached fast path: RegCap=8 for E<=256, RegCap=16 for E<=512,
-// streaming fallback for E>512 or K>32) and all 3 policies.
-template <MoeRoutingKind Kind, int RegCap, int WarpsPerCta>
+// streaming fallback for E>512 or K>32) and all scoring policies.
+template <MoeRoutingKind Kind, int RegCap, int WarpsPerCta, bool Mixed>
 __global__ __launch_bounds__(WarpsPerCta * 32) void topk_select_warp_kernel(
-    const float* scores, const float* __restrict__ correction_bias,
+    const float* scores, RoutingBias bias, float temperature,
     std::int32_t* __restrict__ out_ids, float* __restrict__ out_weights,
     float* __restrict__ out_shared_gate, std::int32_t experts, std::int32_t padded_rows,
     std::int32_t top_k, std::int32_t tokens, bool has_shared_gate, bool renormalize,
@@ -413,6 +413,8 @@ __global__ __launch_bounds__(WarpsPerCta * 32) void topk_select_warp_kernel(
         return;
     }
 
+    const float* correction_bias = Mixed ? bias(t) : bias.text;
+    const bool normalize = Kind != MoeRoutingKind::TopKSqrtSoftplus || (renormalize && top_k > 1);
     const float* row = scores + static_cast<std::int64_t>(t) * padded_rows;
     // Register-resident cache for E <= 256 (RegCap=8) / E <= 512 (RegCap=16); avoids HBM re-reads!
     constexpr bool kUseReg  = (RegCap > 0);
@@ -465,9 +467,9 @@ __global__ __launch_bounds__(WarpsPerCta * 32) void topk_select_warp_kernel(
                     r_raw[i]   = isfinite(l) ? l : -CUDART_INF_F;
                     r_score[i] = r_raw[i];
                 } else {
-                    const float sig = 1.0F / (1.0F + __expf(-l));
-                    r_raw[i]        = sig;
-                    float sc        = sig + (correction_bias ? correction_bias[e] : 0.0F);
+                    const float raw = route_score<Kind>(l, temperature);
+                    r_raw[i]        = raw;
+                    float sc        = raw + (correction_bias ? correction_bias[e] : 0.0F);
                     if constexpr (Kind == MoeRoutingKind::GroupLimitedTopK) {
                         if (num_groups <= 32) {
                             const int g = e / gsize;
@@ -528,15 +530,15 @@ __global__ __launch_bounds__(WarpsPerCta * 32) void topk_select_warp_kernel(
                 if (!isfinite(l)) { continue; }
                 float sc      = l;
                 if constexpr (Kind != MoeRoutingKind::TopKSoftmax) {
-                    const float sig = 1.0F / (1.0F + __expf(-l));
-                    sc              = sig + (correction_bias ? correction_bias[e] : 0.0F);
+                    const float raw = route_score<Kind>(l, temperature);
+                    sc              = raw + (correction_bias ? correction_bias[e] : 0.0F);
                     if constexpr (Kind == MoeRoutingKind::GroupLimitedTopK) {
                         if (num_groups <= 32 && !(active_grp_mask & (1U << (e / gsize)))) {
                             continue;
                         }
                     }
                 }
-                if (sc > best_v) {
+                if (isfinite(sc) && sc > best_v) {
                     best_v  = sc;
                     best_id = e;
                 }
@@ -568,7 +570,7 @@ __global__ __launch_bounds__(WarpsPerCta * 32) void topk_select_warp_kernel(
             }
         } else {
             const float l = row[win_id];
-            win_raw       = (Kind == MoeRoutingKind::TopKSoftmax) ? l : (1.0F / (1.0F + __expf(-l)));
+            win_raw       = (Kind == MoeRoutingKind::TopKSoftmax) ? l : route_score<Kind>(l, temperature);
             if (lane == 0) {
                 dst_ids[k] = win_id;
                 dst_wts[k] = win_raw;
@@ -605,7 +607,7 @@ __global__ __launch_bounds__(WarpsPerCta * 32) void topk_select_warp_kernel(
             if constexpr (Kind == MoeRoutingKind::TopKSoftmax) {
                 dst_wts[j] = __expf(dst_wts[j] - m) / sum;
             } else {
-                dst_wts[j] *= sum > 0.0F ? scaling_factor / (sum + eps) : 0.0F;
+                dst_wts[j] *= weight_multiplier(sum, scaling_factor, eps, normalize);
             }
         }
         return;
@@ -636,7 +638,7 @@ __global__ __launch_bounds__(WarpsPerCta * 32) void topk_select_warp_kernel(
         }
     } else {
         const float sum = __shfl_sync(0xFFFFFFFFU, common::warp_reduce_sum((lane < top_k) ? my_sel_raw : 0.0F), 0);
-        const float inv = sum > 0.0F ? scaling_factor / (sum + eps) : 0.0F;
+        const float inv = weight_multiplier(sum, scaling_factor, eps, normalize);
         if (lane < top_k) {
             const bool valid_id = my_sel_id >= 0;
             dst_ids[lane]       = my_sel_id;
@@ -645,18 +647,24 @@ __global__ __launch_bounds__(WarpsPerCta * 32) void topk_select_warp_kernel(
     }
 }
 
-} // namespace
-
-void launch_route_tokens(const __nv_bfloat16* x, std::int32_t tokens, const MoeRoutingSpec& spec,
-                         const __nv_bfloat16* control, const float* correction_bias,
-                         std::int32_t* out_ids, float* out_weights, float* out_shared_gate,
-                         DeviceValidity validity, const void* read_ahead,
-                         std::size_t read_ahead_bytes, float* scratch_scores, int sm_count,
-                         bool trigger_pdl, bool compact, int dev, cudaStream_t stream) {
+template <bool Mixed>
+void dispatch_routes(const __nv_bfloat16* x, std::int32_t tokens, const MoeRoutingSpec& spec,
+                     const __nv_bfloat16* control, RoutingBias bias, std::int32_t* out_ids,
+                     float* out_weights, float* out_shared_gate, DeviceValidity validity,
+                     const void* read_ahead, std::size_t read_ahead_bytes, float* scratch_scores,
+                     int sm_count, bool trigger_pdl, bool compact, int dev, cudaStream_t stream) {
     const std::int32_t ctrl_rows =
         spec.experts + ((spec.kind == MoeRoutingKind::TopKSoftmax && spec.has_shared_gate) ? 1 : 0);
     const std::int32_t padded_rows =
         static_cast<std::int32_t>(common::moe_align_up(static_cast<std::size_t>(ctrl_rows), 16));
+
+    const bool sqrt_route = spec.kind == MoeRoutingKind::TopKSqrtSoftplus;
+    if (sqrt_route && spec.hidden % 32 == 0 && spec.experts % 16 == 0 &&
+        spec.experts / 16 <= 32 && tokens <= 48 && (spec.top_k == 6 || spec.top_k == 3)) {
+        launch_decode(x, control, scratch_scores, tokens, spec, bias, out_ids, out_weights,
+                      validity, trigger_pdl, stream);
+        return;
+    }
 
     // Stage 1: Compute exact FP32 logits into scratch_scores[tokens, padded_rows]
     auto launch_scores = [&](auto mask) {
@@ -720,7 +728,11 @@ void launch_route_tokens(const __nv_bfloat16* x, std::int32_t tokens, const MoeR
             }
         }
     };
-    if (compact && tokens > 1 && spec.kind == MoeRoutingKind::TopKSigmoid &&
+    if (sqrt_route && tokens > 16 && spec.hidden % 64 == 0 && ctrl_rows % 16 == 0 &&
+        tokens <= 65535) {
+        project_sqrt_scores(x, control, {scratch_scores, ctrl_rows}, tokens, spec.hidden,
+                            sm_count, dev, stream);
+    } else if (compact && tokens > 1 && spec.kind == MoeRoutingKind::TopKSigmoid &&
         ctrl_rows % 48 == 0 && spec.hidden % 1024 == 0 && !read_ahead &&
         tokens <= 65535) {
         // Keep wider projections on ties. A narrower tile may remove
@@ -750,11 +762,17 @@ void launch_route_tokens(const __nv_bfloat16* x, std::int32_t tokens, const MoeR
     }
     CUDA_CHECK(cudaGetLastError());
 
-    if (spec.kind == MoeRoutingKind::TopKSigmoid && spec.top_k == 8 && spec.renormalize &&
+    if (sqrt_route && tokens > 16 &&
+        launch_sqrt_select(scratch_scores, tokens, spec, bias, out_ids, out_weights, validity,
+                           trigger_pdl, stream)) {
+        return;
+    }
+
+    if (!Mixed && spec.kind == MoeRoutingKind::TopKSigmoid && spec.top_k == 8 && spec.renormalize &&
         spec.experts == 9 * 32) {
         auto launch = [&]<int W>() {
             select_sigmoid_top8<W, 9><<<(tokens + W - 1) / W, W * 32, 0, stream>>>(
-                scratch_scores, correction_bias, out_ids, out_weights, tokens,
+                scratch_scores, bias.text, out_ids, out_weights, tokens,
                 spec.scaling_factor, spec.normalization_epsilon, validity, trigger_pdl);
             CUDA_CHECK(cudaGetLastError());
         };
@@ -771,25 +789,31 @@ void launch_route_tokens(const __nv_bfloat16* x, std::int32_t tokens, const MoeR
             if (tokens <= 16) {
                 CUDA_CHECK(pdl::launch_dependent(
                     pdl::LaunchConfig{dim3(static_cast<unsigned>(tokens)), dim3(32), 0, stream},
-                    topk_select_warp_kernel<K, RegCap, 1>, scratch_scores, correction_bias, out_ids,
-                    out_weights, out_shared_gate, spec.experts, padded_rows, spec.top_k, tokens,
-                    spec.has_shared_gate, spec.renormalize, spec.scaling_factor,
-                    spec.normalization_epsilon, spec.num_groups, spec.top_k_groups, validity,
-                    trigger_pdl));
+                    topk_select_warp_kernel<K, RegCap, 1, Mixed>, scratch_scores, bias,
+                    spec.gate_temperature, out_ids, out_weights, out_shared_gate, spec.experts,
+                    padded_rows, spec.top_k, tokens, spec.has_shared_gate, spec.renormalize,
+                    spec.scaling_factor, spec.normalization_epsilon, spec.num_groups,
+                    spec.top_k_groups, validity, trigger_pdl));
             } else {
                 const dim3 sel_grid((tokens + 3) / 4);
-                topk_select_warp_kernel<K, RegCap, 4><<<sel_grid, 128, 0, stream>>>(
-                    scratch_scores, correction_bias, out_ids, out_weights, out_shared_gate,
-                    spec.experts, padded_rows, spec.top_k, tokens, spec.has_shared_gate,
-                    spec.renormalize, spec.scaling_factor, spec.normalization_epsilon,
-                    spec.num_groups, spec.top_k_groups, validity, trigger_pdl);
+                topk_select_warp_kernel<K, RegCap, 4, Mixed><<<sel_grid, 128, 0, stream>>>(
+                    scratch_scores, bias, spec.gate_temperature, out_ids, out_weights,
+                    out_shared_gate, spec.experts, padded_rows, spec.top_k, tokens,
+                    spec.has_shared_gate, spec.renormalize, spec.scaling_factor,
+                    spec.normalization_epsilon, spec.num_groups, spec.top_k_groups, validity,
+                    trigger_pdl);
                 CUDA_CHECK(cudaGetLastError());
             }
         };
-        if (spec.top_k > 32) { go.template operator()<0>(); }
-        else if (spec.experts <= 256) { go.template operator()<8>(); }
-        else if (spec.experts <= 512) { go.template operator()<16>(); }
-        else { go.template operator()<0>(); }
+        if (spec.top_k > 32) {
+            go.template operator()<0>();
+        } else if (spec.experts <= 256) {
+            go.template operator()<8>();
+        } else if (spec.experts <= 512) {
+            go.template operator()<16>();
+        } else {
+            go.template operator()<0>();
+        }
     };
     if (spec.kind == MoeRoutingKind::TopKSoftmax) {
         launch_topk.template operator()<MoeRoutingKind::TopKSoftmax>();
@@ -798,8 +822,42 @@ void launch_route_tokens(const __nv_bfloat16* x, std::int32_t tokens, const MoeR
     } else if (spec.kind == MoeRoutingKind::GroupLimitedTopK) {
         launch_topk.template operator()<MoeRoutingKind::GroupLimitedTopK>();
     } else {
-        throw std::logic_error("route_tokens: TopKSqrtSoftplus not yet implemented on sm12x");
+        launch_topk.template operator()<MoeRoutingKind::TopKSqrtSoftplus>();
     }
+}
+
+} // namespace
+
+void launch_route_tokens(const __nv_bfloat16* x, std::int32_t tokens, const MoeRoutingSpec& spec,
+                         const __nv_bfloat16* control, const float* correction_bias,
+                         std::int32_t* out_ids, float* out_weights, float* out_shared_gate,
+                         DeviceValidity validity, const void* read_ahead,
+                         std::size_t read_ahead_bytes, float* scratch_scores, int sm_count,
+                         bool trigger_pdl, bool compact, int dev, cudaStream_t stream) {
+    dispatch_routes<false>(x, tokens, spec, control, {correction_bias, nullptr, nullptr}, out_ids,
+                           out_weights, out_shared_gate, validity, read_ahead, read_ahead_bytes,
+                           scratch_scores, sm_count, trigger_pdl, compact, dev, stream);
+}
+
+void launch_route_tokens(const __nv_bfloat16* x, std::int32_t tokens, const MoeRoutingSpec& spec,
+                         const MoeRoutingInputs& weights, std::int32_t* out_ids, float* out_weights,
+                         float* out_shared_gate, DeviceValidity validity, const void* read_ahead,
+                         std::size_t read_ahead_bytes, float* scratch_scores, int sm_count,
+                         bool trigger_pdl, bool compact, int dev, cudaStream_t stream) {
+    const auto* control = static_cast<const __nv_bfloat16*>(
+        weights.control.qdata ? weights.control.qdata : weights.control.payload);
+    const auto* text = static_cast<const float*>(weights.correction_bias.data);
+    if (!weights.image_token_mask.data) {
+        launch_route_tokens(x, tokens, spec, control, text, out_ids, out_weights, out_shared_gate,
+                            validity, read_ahead, read_ahead_bytes, scratch_scores, sm_count,
+                            trigger_pdl, compact, dev, stream);
+        return;
+    }
+    const RoutingBias bias{text, static_cast<const float*>(weights.correction_bias_vl.data),
+                           static_cast<const std::uint8_t*>(weights.image_token_mask.data)};
+    dispatch_routes<true>(x, tokens, spec, control, bias, out_ids, out_weights, out_shared_gate,
+                          validity, read_ahead, read_ahead_bytes, scratch_scores, sm_count,
+                          trigger_pdl, compact, dev, stream);
 }
 
 } // namespace ninfer::ops::sm12x::moe

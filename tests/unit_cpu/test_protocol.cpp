@@ -83,7 +83,22 @@ TEST_CASE("OpenAI budget and multiplicity use strict integer fields") {
             parse(R"("reasoning_effort":"none","chat_template_kwargs":{"reasoning_effort":"off"})")
                 .reasoning_effort == "none");
         check_invalid(parse, R"("reasoning_effort":"off")", "/reasoning_effort");
+        for (const auto* n : {"1", "50", "100"}) {
+            const std::string value(n);
+            CHECK(parse("\"reasoning_effort\":" + value).reasoning_effort == value);
+            CHECK(parse("\"chat_template_kwargs\":{\"reasoning_effort\":\"" + value + "\"}")
+                      .reasoning_effort == value);
+        }
+        for (const auto* n : {"0", "101", "-1", "1.0", "true", "\"01\"", "\"101\""}) {
+            check_invalid(parse, std::string("\"reasoning_effort\":") + n, "/reasoning_effort");
+            check_invalid(parse,
+                          std::string("\"chat_template_kwargs\":{\"reasoning_effort\":") + n + "}",
+                          "/chat_template_kwargs/reasoning_effort");
+        }
     }
+    CHECK(responses(R"("reasoning":{"effort":63})").reasoning_effort == "63");
+    CHECK(responses(R"("reasoning":{"effort":"42"})").reasoning_effort == "42");
+    check_invalid(responses, R"("reasoning":{"effort":101})", "/reasoning/effort");
     check_invalid(responses, R"("reasoning":{"effort":"off"})", "/reasoning/effort");
 }
 

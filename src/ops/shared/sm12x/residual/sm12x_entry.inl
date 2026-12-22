@@ -372,15 +372,18 @@ void mhc_post_mean_norm(const Tensor& x, const Tensor& block, const MhcCoefficie
             workspace, exec);
 }
 
-// ============================================================================
-// Engram Conditional N-gram Memory (Wave 0 contract stubs -> Wave 3A W-S-Engram)
-// ============================================================================
+} // namespace ninfer::ops
+
+#include "shared/sm12x/residual/engram/launch.h"
+
+namespace ninfer::ops {
+
 void engram_mxfp8_dequant(const Tensor& packed_rows, std::int32_t num_hash_cols,
                           std::int32_t row_dim, Tensor& out_bf16, const ExecutionView& exec) {
     if (!exec.valid()) { throw std::invalid_argument("engram_mxfp8_dequant: invalid ExecutionView"); }
-    (void)common::validate_engram_mxfp8_dequant(packed_rows, num_hash_cols, row_dim, out_bf16,
-                                                exec.device_id());
-    throw std::logic_error("engram_mxfp8_dequant: not yet implemented on sm12x");
+    const auto shape = common::validate_engram_mxfp8_dequant(
+        packed_rows, num_hash_cols, row_dim, out_bf16, exec.device_id());
+    sm12x::residual::engram::launch_dequant(packed_rows, out_bf16, shape, cuda_stream_of(exec));
 }
 
 void engram_gated_residual(const Tensor& key, const Tensor& value, const Tensor& qk_weight,
@@ -389,9 +392,10 @@ void engram_gated_residual(const Tensor& key, const Tensor& value, const Tensor&
     if (!exec.valid()) {
         throw std::invalid_argument("engram_gated_residual: invalid ExecutionView");
     }
-    (void)common::validate_engram_gated_residual(key, value, qk_weight, residual, active_mask,
-                                                 params, out, exec.device_id());
-    throw std::logic_error("engram_gated_residual: not yet implemented on sm12x");
+    const auto shape = common::validate_engram_gated_residual(
+        key, value, qk_weight, residual, active_mask, params, out, exec.device_id());
+    sm12x::residual::engram::launch_gated_residual(
+        key, value, qk_weight, residual, active_mask, params, out, shape, cuda_stream_of(exec));
 }
 
 } // namespace ninfer::ops

@@ -6,6 +6,7 @@
 #include "ninfer/core/weight.h"
 #include "ninfer/core/weight_view.h"
 #include "ninfer/ops/residual/dynamic_grouped_conv.h"
+#include "ninfer/ops/residual/engram.h"
 #include "ninfer/ops/residual/gated_residual.h"
 #include "ninfer/ops/residual/ple.h"
 #include "ninfer/ops/residual/mhc.h"
@@ -33,6 +34,7 @@ namespace {
 
 struct BenchCfg {
     std::string suite = "all";
+    std::vector<int> engram_tokens{1, 6, 8, 16, 48, 64, 256, 1024, 2048, 4096};
     std::vector<int> mhc_columns{1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64,
                                  96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096};
     bool use_graph    = true;
@@ -190,6 +192,92 @@ TimingStats run_timing(const DeviceContext& dev, const BenchCfg& cfg, const L2Fl
 }
 
 #include "mhc_suite.cuh"
+
+__global__ void fill_engram_rows_kernel(std::uint8_t* dst, int rows) {
+    for (int r = blockIdx.x; r < rows; r += gridDim.x) {
+        auto* row           = dst + r * kEngramMxfp8RowBytes;
+        const unsigned d    = threadIdx.x;
+        const unsigned bits = res_hash32(r * kEngramRowDim + d);
+        row[d]              = (bits & 0x80U) | ((bits >> 8) % 127U);
+        if (d < kEngramRowDim / kEngramMxfp8GroupSize) {
+            row[kEngramRowDim + d] = 116U + ((bits >> 24) & 7U);
+        }
+    }
+}
+
+void bench_engram_suite(const DeviceContext& dev, const BenchCfg& cfg, const L2FlushContext& flush,
+                        const HardwareRoofline& hw, AuditSummary& audit) {
+    const auto exec    = dev.compute_view();
+    const auto stream  = cuda_stream_of(exec);
+    const auto& chip   = common::target_chip_profile(dev.device_id());
+    const auto measure = make_measure_cfg(cfg);
+    if (cfg.inplace && measure.calls_per_sample != 1) {
+        throw std::invalid_argument("in-place Engram requires one call per restored sample");
+    }
+    auto report = [&](const char* op, int t, const TimingStats& st, WorkloadModel work) {
+        const auto check = evaluate_roofline_check(hw, st, work, measure.cache);
+        audit.record(check);
+        const double writeback = std::max(0.0, work.write_bytes - hw.l2_bytes);
+        const double mandatory = work.read_bytes + writeback;
+        const double floor     = work.read_bytes / (hw.sustained_read_gbs * 1e3) +
+                             writeback / (hw.effective_write_gbs() * 1e3);
+        std::printf("%s T=%d R=%.0f W=%.0f min_us=%.3f med_us=%.3f p95_us=%.3f "
+                    "logical_io_GBs=%.2f mixed_pct=%.2f mandatory_dram_GBs=%.2f "
+                    "mandatory_us=%.3f floor_pct=%.2f %s%s%s\n",
+                    op, t, work.read_bytes, work.write_bytes, st.min_us, st.median_us, st.p95_us,
+                    check.eff_bw_gbs, 100.0 * check.eff_bw_gbs / chip.mixed_bw_gbps,
+                    mandatory / (1e3 * st.median_us), floor, 100.0 * floor / st.median_us,
+                    floor < chip.launch_overhead_us ? "LAUNCH" : "MEM", warm_marker(measure.cache),
+                    check.flag_over_live_bw ? " [CHECK:OVER_LIVE_BW]" : "");
+    };
+    constexpr int cols = 24, h = 5120, s = 4;
+    for (int t : cfg.engram_tokens) {
+        if (!cfg.inplace) {
+            auto packed = alloc_t(dev, DType::U8, {int(kEngramMxfp8RowBytes), cols, t});
+            auto out    = alloc_t(dev, DType::BF16, {kEngramRowDim * cols, t});
+            // alloc_t initializes U8 and empty outputs on the default stream.
+            CUDA_CHECK(cudaStreamSynchronize(nullptr));
+            fill_engram_rows_kernel<<<256, kEngramRowDim, 0, stream>>>(
+                static_cast<std::uint8_t*>(packed.t.data), cols * t);
+            CUDA_CHECK(cudaGetLastError());
+            const auto stats = measure_op(dev, measure, flush, [&] {
+                engram_mxfp8_dequant(packed.t, cols, kEngramRowDim, out.t, exec);
+            });
+            report("engram_dequant", t, stats,
+                   {static_cast<double>(packed.t.bytes()), static_cast<double>(out.t.bytes())});
+        }
+
+        auto key      = alloc_t(dev, DType::BF16, {h, s, t}, 821);
+        auto value    = alloc_t(dev, DType::BF16, {h, t}, 822);
+        auto weight   = alloc_t(dev, DType::FP32, {h, s}, 823, -1.0F, 1.0F);
+        auto residual = alloc_t(dev, DType::BF16, {h, s, t}, 824);
+        auto dst      = alloc_t(dev, DType::BF16, {h, s, t});
+        auto mask     = alloc_t(dev, DType::U8, {t});
+        CUDA_CHECK(cudaStreamSynchronize(nullptr));
+        CUDA_CHECK(cudaMemsetAsync(mask.t.data, 1, mask.t.bytes(), stream));
+        // For in-place calls retain a pristine source outside the timed graph.
+        Tensor& input = cfg.inplace ? dst.t : residual.t;
+        auto restore  = [&] {
+            if (cfg.inplace) {
+                CUDA_CHECK(cudaMemcpyAsync(dst.t.data, residual.t.data, residual.t.bytes(),
+                                            cudaMemcpyDeviceToDevice, stream));
+            }
+        };
+        restore();
+        const auto stats = measure_op(
+            dev, measure, flush,
+            [&] {
+                engram_gated_residual(key.t, value.t, weight.t, input, mask.t, {}, dst.t, exec);
+            },
+            restore);
+        // Count each unique input once, including value shared across streams
+        // and weights reused across tokens.
+        const double read =
+            key.t.bytes() + value.t.bytes() + weight.t.bytes() + input.bytes() + mask.t.bytes();
+        report(cfg.inplace ? "engram_gate_in" : "engram_gate_out", t, stats,
+               {read, static_cast<double>(dst.t.bytes())});
+    }
+}
 
 void bench_hc_suite(const DeviceContext& dev, const BenchCfg& cfg, const L2FlushContext& flush,
                     const HardwareRoofline& hw, AuditSummary& audit) {
@@ -577,6 +665,13 @@ int main(int argc, char** argv) {
         else if (a == "--warmup" && i + 1 < argc) { cfg.warmup = std::stoi(argv[++i]); }
         else if (a == "--repeat" && i + 1 < argc) { cfg.repeat = std::stoi(argv[++i]); }
         else if (a == "--flush-mib" && i + 1 < argc) { cfg.flush_mib = std::stoull(argv[++i]); }
+        else if (a == "--engram-tokens" && i + 1 < argc) {
+            cfg.engram_tokens = parse_tokens(argv[++i]);
+            if (cfg.engram_tokens.empty() ||
+                *std::min_element(cfg.engram_tokens.begin(), cfg.engram_tokens.end()) < 1) {
+                throw std::invalid_argument("expected positive Engram token counts");
+            }
+        }
         else if (a == "--mhc-columns" && i + 1 < argc) {
             std::istringstream columns(argv[++i]);
             std::string item;
@@ -602,6 +697,9 @@ int main(int argc, char** argv) {
     const auto hw = detect_roofline(dev, &flush);
     AuditSummary audit{};
 
+    if (cfg.suite == "all" || cfg.suite == "engram") {
+        bench_engram_suite(dev, cfg, flush, hw, audit);
+    }
     if (cfg.suite == "all" || cfg.suite == "mhc") { bench_mhc_suite(dev, cfg, flush, hw, audit); }
     const bool has_hc_ple = ops::common::target_capabilities().has_hc_ple;
     if ((cfg.suite == "all" && has_hc_ple) || cfg.suite == "hc") { bench_hc_suite(dev, cfg, flush, hw, audit); }

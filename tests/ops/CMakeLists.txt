@@ -5,7 +5,7 @@ function(ninfer_add_ops_test target source)
   ninfer_gpu_library(${target})
   ninfer_apply_warnings(${target})
   add_test(NAME ${target} COMMAND ${target})
-  set_tests_properties(${target} PROPERTIES TIMEOUT 300)
+  set_tests_properties(${target} PROPERTIES TIMEOUT 300 LABELS "gpu;ops")
 endfunction()
 
 if(TARGET ninfer_ops_linear)

@@ -5,6 +5,7 @@
 #include "common/quant/csf32.h"
 #include "common/quant/nvfp4.h"
 #include "common/testing/linear/reference.h"
+#include "common/testing/parallel_for.h"
 #include "common/testing/prng.h"
 
 #include <algorithm>
@@ -31,23 +32,28 @@ namespace ninfer::ops::common {
     return static_cast<std::uint16_t>(sign | (static_cast<std::uint32_t>(exp) << 10) | (mant >> 13));
 }
 
-// Pure-CPU float -> FP8 E4M3FN byte helper (finite sat, positive or signed).
+// Pure-CPU float -> FP8 E4M3FN byte helper (O(1) RNE finite sat, positive or signed).
 [[nodiscard]] inline std::uint8_t float_to_fp8_e4m3fn_host(float v) noexcept {
     if (v == 0.0F) { return 0; }
-    const bool neg = v < 0.0F;
-    float av       = std::fabs(v);
-    av             = std::min(av, 448.0F);
-    std::uint8_t best = 0;
-    float best_err    = av;
-    for (std::uint32_t code = 1; code < 127; ++code) {
-        const float cand = fp8_e4m3fn_to_float(static_cast<std::uint8_t>(code));
-        const float err  = std::fabs(cand - av);
-        if (err < best_err) {
-            best_err = err;
-            best     = static_cast<std::uint8_t>(code);
-        }
+    const bool neg    = v < 0.0F;
+    const float av    = std::min(std::fabs(v), 448.0F);
+    std::uint32_t raw = 0;
+    if (av < 0.015625F) {
+        const float scaled = av * 512.0F;
+        raw                = static_cast<std::uint32_t>(scaled);
+        const float frac   = scaled - static_cast<float>(raw);
+        if (frac > 0.5F || (frac == 0.5F && (raw & 1U) != 0U)) { ++raw; }
+    } else {
+        std::uint32_t u = 0;
+        std::memcpy(&u, &av, 4);
+        const std::uint32_t exp_fp8 = ((u >> 23) & 0xFFU) - 120U;
+        const std::uint32_t mant    = (u >> 20) & 7U;
+        raw                         = (exp_fp8 << 3) | mant;
+        const std::uint32_t rem     = u & 0xFFFFFU;
+        if (rem > 0x80000U || (rem == 0x80000U && (raw & 1U) != 0U)) { ++raw; }
+        if (raw > 0x7EU) { raw = 0x7EU; }
     }
-    return static_cast<std::uint8_t>(best | (neg ? 0x80U : 0x00U));
+    return static_cast<std::uint8_t>(raw | (neg ? 0x80U : 0x00U));
 }
 
 [[nodiscard]] inline std::uint8_t float_to_fp4_e2m1_host(float v) noexcept {
@@ -106,9 +112,6 @@ inline SyntheticWeightBank make_synthetic_moe_bank(QType format, QuantLayout lay
                                                    float weight_amp = 0.25F) {
     SyntheticWeightBank out;
     std::uint64_t rng_seq = 0;
-    auto next_u64 = [&]() -> std::uint64_t {
-        return test_util::splitmix64((rng_seq++) ^ (seed * 0x9e3779b97f4a7c15ULL));
-    };
     auto rand_signed = [&]() -> float {
         return test_util::uniform_f32(rng_seq++, seed, -weight_amp, weight_amp);
     };
@@ -134,25 +137,41 @@ inline SyntheticWeightBank make_synthetic_moe_bank(QType format, QuantLayout lay
         out.matrix_scales.resize(matrices);
         for (std::uint64_t m = 0; m < matrices; ++m) {
             out.matrix_scales[m] = 0.04F + 0.01F * static_cast<float>((m % 5) + 1);
-            for (std::uint64_t r = 0; r < rows; ++r) {
-                for (std::uint64_t g = 0; g < scols; ++g) {
-                    // Generate realistic clustered E4M3FN scales with occasional exception outliers.
-                    const bool outlier = ((next_u64() & 63U) == 0U);
-                    const std::uint8_t base_s =
-                        static_cast<std::uint8_t>(48 + ((r + m * 3) % 12));
-                    const std::uint8_t s =
-                        outlier ? static_cast<std::uint8_t>(base_s + 22)
-                                : static_cast<std::uint8_t>(base_s + (next_u64() % 10));
-                    raw_scales[(m * rows + r) * scols + g] = s;
-                    for (std::uint64_t j = 0; j < 16; j += 2) {
-                        const std::uint8_t n0 = float_to_fp4_e2m1_host(rand_signed() * 12.0F);
-                        const std::uint8_t n1 = float_to_fp4_e2m1_host(rand_signed() * 12.0F);
-                        raw_codes[(m * rows + r) * (cols / 2) + g * 8 + (j / 2)] =
-                            static_cast<std::uint8_t>(n0 | (n1 << 4));
+        }
+        const std::uint64_t total_rows = matrices * rows;
+        parallel_for_range(
+            static_cast<std::size_t>(total_rows),
+            static_cast<std::size_t>(total_rows * cols),
+            [&](std::size_t r_begin, std::size_t r_end) {
+                for (std::size_t mr = r_begin; mr < r_end; ++mr) {
+                    const std::uint64_t m = mr / rows;
+                    const std::uint64_t r = mr % rows;
+                    for (std::uint64_t g = 0; g < scols; ++g) {
+                        const std::uint64_t gidx = mr * scols + g;
+                        const std::uint64_t h0 =
+                            test_util::splitmix64((gidx * 2U) ^ (seed * 0x9e3779b97f4a7c15ULL));
+                        const std::uint64_t h1 =
+                            test_util::splitmix64((gidx * 2U + 1U) ^ (seed * 0x9e3779b97f4a7c15ULL));
+                        const bool outlier = ((h0 & 63U) == 0U);
+                        const std::uint8_t base_s =
+                            static_cast<std::uint8_t>(48 + ((r + m * 3) % 12));
+                        const std::uint8_t s =
+                            outlier ? static_cast<std::uint8_t>(base_s + 22)
+                                    : static_cast<std::uint8_t>(base_s + (h1 % 10));
+                        raw_scales[gidx] = s;
+                        for (std::uint64_t j = 0; j < 16; j += 2) {
+                            const std::uint64_t e0 = mr * cols + g * 16 + j;
+                            const std::uint8_t n0  = float_to_fp4_e2m1_host(
+                                test_util::uniform_f32(e0, seed, -weight_amp, weight_amp) * 12.0F);
+                            const std::uint8_t n1 = float_to_fp4_e2m1_host(
+                                test_util::uniform_f32(e0 + 1, seed, -weight_amp, weight_amp) *
+                                12.0F);
+                            raw_codes[mr * (cols / 2) + g * 8 + (j / 2)] =
+                                static_cast<std::uint8_t>(n0 | (n1 << 4));
+                        }
                     }
                 }
-            }
-        }
+            });
         const auto enc = csf32_encode_bank_scales(matrices, rows, cols, raw_scales.data());
         WeightLayoutParameters params{};
         params.exception_count = enc.exceptions.size();
@@ -183,36 +202,53 @@ inline SyntheticWeightBank make_synthetic_moe_bank(QType format, QuantLayout lay
 
     if (format == QType::BF16) {
         auto* dst = reinterpret_cast<std::uint16_t*>(out.storage.data());
-        for (std::uint64_t i = 0; i < g.elements; ++i) {
-            dst[i] = float_to_bf16_bits_rn(rand_signed());
-        }
+        parallel_for_range(
+            static_cast<std::size_t>(g.elements), static_cast<std::size_t>(g.elements),
+            [&](std::size_t b, std::size_t e) {
+                for (std::size_t i = b; i < e; ++i) {
+                    dst[i] = float_to_bf16_bits_rn(
+                        test_util::uniform_f32(i, seed, -weight_amp, weight_amp));
+                }
+            });
     } else if (format == QType::NVFP4 || format == QType::NVFP4_MUL) {
         out.matrix_scales.resize(matrices);
-        const std::uint64_t scols     = cols / 16;
-        const std::uint64_t s_mat_b   = rows * g.scale_row_bytes;
-        const std::uint64_t c_mat_b   = rows * g.code_bytes_per_row;
+        const std::uint64_t scols   = cols / 16;
+        const std::uint64_t s_mat_b = rows * g.scale_row_bytes;
+        const std::uint64_t c_mat_b = rows * g.code_bytes_per_row;
         for (std::uint64_t m = 0; m < matrices; ++m) {
             out.matrix_scales[m] = (format == QType::NVFP4)
                                        ? (8.0F + 2.0F * static_cast<float>(m % 4))
                                        : (0.05F + 0.015F * static_cast<float>((m % 4) + 1));
-            auto* c_dst = reinterpret_cast<std::uint8_t*>(out.storage.data() + m * c_mat_b);
-            auto* s_dst =
-                reinterpret_cast<std::uint8_t*>(out.storage.data() + g.scale_offset + m * s_mat_b);
-            for (std::uint64_t r = 0; r < rows; ++r) {
-                for (std::uint64_t grp = 0; grp < scols; ++grp) {
-                    const std::uint8_t sb =
-                        float_to_fp8_e4m3fn_host(0.5F + 0.25F * static_cast<float>((r + grp) % 4));
-                    s_dst[nvfp4_scale_byte_offset(static_cast<int>(r), static_cast<int>(grp),
-                                                  static_cast<int>(cols))] = sb;
-                    for (std::uint64_t j = 0; j < 16; j += 2) {
-                        const std::uint8_t n0 = float_to_fp4_e2m1_host(rand_signed() * 16.0F);
-                        const std::uint8_t n1 = float_to_fp4_e2m1_host(rand_signed() * 16.0F);
-                        c_dst[r * (cols / 2) + grp * 8 + (j / 2)] =
-                            static_cast<std::uint8_t>(n0 | (n1 << 4));
+        }
+        const std::uint64_t total_rows = matrices * rows;
+        parallel_for_range(
+            static_cast<std::size_t>(total_rows),
+            static_cast<std::size_t>(total_rows * cols),
+            [&](std::size_t r_begin, std::size_t r_end) {
+                for (std::size_t mr = r_begin; mr < r_end; ++mr) {
+                    const std::uint64_t m = mr / rows;
+                    const std::uint64_t r = mr % rows;
+                    auto* c_dst = reinterpret_cast<std::uint8_t*>(out.storage.data() + m * c_mat_b);
+                    auto* s_dst = reinterpret_cast<std::uint8_t*>(
+                        out.storage.data() + g.scale_offset + m * s_mat_b);
+                    for (std::uint64_t grp = 0; grp < scols; ++grp) {
+                        const std::uint8_t sb = float_to_fp8_e4m3fn_host(
+                            0.5F + 0.25F * static_cast<float>((r + grp) % 4));
+                        s_dst[nvfp4_scale_byte_offset(static_cast<int>(r), static_cast<int>(grp),
+                                                      static_cast<int>(cols))] = sb;
+                        for (std::uint64_t j = 0; j < 16; j += 2) {
+                            const std::uint64_t e0 = mr * cols + grp * 16 + j;
+                            const std::uint8_t n0  = float_to_fp4_e2m1_host(
+                                test_util::uniform_f32(e0, seed, -weight_amp, weight_amp) * 16.0F);
+                            const std::uint8_t n1 = float_to_fp4_e2m1_host(
+                                test_util::uniform_f32(e0 + 1, seed, -weight_amp, weight_amp) *
+                                16.0F);
+                            c_dst[r * (cols / 2) + grp * 8 + (j / 2)] =
+                                static_cast<std::uint8_t>(n0 | (n1 << 4));
+                        }
                     }
                 }
-            }
-        }
+            });
         std::memcpy(out.storage.data() + g.matrix_scale_offset, out.matrix_scales.data(),
                     out.matrix_scales.size() * sizeof(float));
     } else if (format == QType::FP8_E4M3FN_BLOCK128X128_BF16 ||
@@ -220,11 +256,16 @@ inline SyntheticWeightBank make_synthetic_moe_bank(QType format, QuantLayout lay
                format == QType::FP8_E4M3FN_BLOCK64X64_BF16) {
         const std::uint64_t blk =
             (format == QType::FP8_E4M3FN_BLOCK64X64_BF16) ? 64ULL : 128ULL;
-        const bool fp32_s       = (format == QType::FP8_E4M3FN_BLOCK128X128_FP32);
-        auto* c_dst             = reinterpret_cast<std::uint8_t*>(out.storage.data());
-        for (std::uint64_t i = 0; i < g.elements; ++i) {
-            c_dst[i] = float_to_fp8_e4m3fn_host(rand_signed() * 4.0F);
-        }
+        const bool fp32_s = (format == QType::FP8_E4M3FN_BLOCK128X128_FP32);
+        auto* c_dst       = reinterpret_cast<std::uint8_t*>(out.storage.data());
+        parallel_for_range(
+            static_cast<std::size_t>(g.elements), static_cast<std::size_t>(g.elements) * 4U,
+            [&](std::size_t b, std::size_t e) {
+                for (std::size_t i = b; i < e; ++i) {
+                    c_dst[i] = float_to_fp8_e4m3fn_host(
+                        test_util::uniform_f32(i, seed, -weight_amp, weight_amp) * 4.0F);
+                }
+            });
         const std::uint64_t s_rows = (rows + blk - 1) / blk;
         const std::uint64_t s_cols = cols / blk;
         const std::uint64_t total  = matrices * s_rows * s_cols;
@@ -241,18 +282,28 @@ inline SyntheticWeightBank make_synthetic_moe_bank(QType format, QuantLayout lay
         }
     } else if (format == QType::FP8_E4M3FN_ROW_BF16) {
         auto* c_dst = reinterpret_cast<std::uint8_t*>(out.storage.data());
-        for (std::uint64_t i = 0; i < g.elements; ++i) {
-            c_dst[i] = float_to_fp8_e4m3fn_host(rand_signed() * 4.0F);
-        }
+        parallel_for_range(
+            static_cast<std::size_t>(g.elements), static_cast<std::size_t>(g.elements) * 4U,
+            [&](std::size_t b, std::size_t e) {
+                for (std::size_t i = b; i < e; ++i) {
+                    c_dst[i] = float_to_fp8_e4m3fn_host(
+                        test_util::uniform_f32(i, seed, -weight_amp, weight_amp) * 4.0F);
+                }
+            });
         auto* s_dst = reinterpret_cast<std::uint16_t*>(out.storage.data() + g.scale_offset);
         for (std::uint64_t r = 0; r < matrices * rows; ++r) {
             s_dst[r] = float_to_bf16_bits_rn(0.08F + 0.02F * static_cast<float>(r % 7));
         }
     } else if (format == QType::MXFP8) {
         auto* c_dst = reinterpret_cast<std::uint8_t*>(out.storage.data());
-        for (std::uint64_t i = 0; i < g.elements; ++i) {
-            c_dst[i] = float_to_fp8_e4m3fn_host(rand_signed() * 4.0F);
-        }
+        parallel_for_range(
+            static_cast<std::size_t>(g.elements), static_cast<std::size_t>(g.elements) * 4U,
+            [&](std::size_t b, std::size_t e) {
+                for (std::size_t i = b; i < e; ++i) {
+                    c_dst[i] = float_to_fp8_e4m3fn_host(
+                        test_util::uniform_f32(i, seed, -weight_amp, weight_amp) * 4.0F);
+                }
+            });
         auto* s_dst = reinterpret_cast<std::uint8_t*>(out.storage.data() + g.scale_offset);
         const std::uint64_t total_groups = matrices * rows * (cols / 32);
         for (std::uint64_t i = 0; i < total_groups; ++i) {

@@ -2,6 +2,7 @@
 
 #include "common/numeric/math.h"
 #include "common/quant/nvfp4.h"
+#include "common/testing/parallel_for.h"
 
 #include <algorithm>
 #include <bit>
@@ -276,24 +277,29 @@ void reference_linear_f64(const HostWeightView& w, const std::uint16_t* x_bf16,
         }
     }
 
-    std::vector<double> w_row(static_cast<std::size_t>(w.k));
-    for (std::size_t idx = 0; idx < out_rows; ++idx) {
-        const std::int32_t row =
-            rows_to_eval.empty() ? static_cast<std::int32_t>(idx) : rows_to_eval[idx];
-        decode_weight_row_f64(w, row, w_row.data());
-        const double b = bias_bf16 ? static_cast<double>(bf16_bits_to_float(bias_bf16[row])) : 0.0;
-        for (std::int32_t t = 0; t < tokens; ++t) {
-            const double* xt = x_f64.data() + static_cast<std::size_t>(t) * w.k;
-            double acc       = 0.0;
-            for (std::int32_t c = 0; c < w.k; ++c) { acc += w_row[c] * xt[c]; }
-            acc += b;
-            if (residual_bf16) {
-                acc += static_cast<double>(
-                    bf16_bits_to_float(residual_bf16[static_cast<std::size_t>(t) * w.n + row]));
+    const std::size_t work =
+        out_rows * static_cast<std::size_t>(tokens) * static_cast<std::size_t>(w.k);
+    parallel_for_range(out_rows, work, [&](std::size_t begin, std::size_t end) {
+        std::vector<double> w_row(static_cast<std::size_t>(w.k));
+        for (std::size_t idx = begin; idx < end; ++idx) {
+            const std::int32_t row =
+                rows_to_eval.empty() ? static_cast<std::int32_t>(idx) : rows_to_eval[idx];
+            decode_weight_row_f64(w, row, w_row.data());
+            const double b =
+                bias_bf16 ? static_cast<double>(bf16_bits_to_float(bias_bf16[row])) : 0.0;
+            for (std::int32_t t = 0; t < tokens; ++t) {
+                const double* xt = x_f64.data() + static_cast<std::size_t>(t) * w.k;
+                double acc       = 0.0;
+                for (std::int32_t c = 0; c < w.k; ++c) { acc += w_row[c] * xt[c]; }
+                acc += b;
+                if (residual_bf16) {
+                    acc += static_cast<double>(bf16_bits_to_float(
+                        residual_bf16[static_cast<std::size_t>(t) * w.n + row]));
+                }
+                out_f64[static_cast<std::size_t>(t) * out_rows + idx] = acc;
             }
-            out_f64[static_cast<std::size_t>(t) * out_rows + idx] = acc;
         }
-    }
+    });
 }
 
 void reference_linear_swiglu_f64(const HostWeightView& w, const std::uint16_t* x_bf16,
@@ -316,35 +322,40 @@ void reference_linear_swiglu_f64(const HostWeightView& w, const std::uint16_t* x
         }
     }
 
-    std::vector<double> g_row(static_cast<std::size_t>(w.k));
-    std::vector<double> u_row(static_cast<std::size_t>(w.k));
     const double lim = static_cast<double>(clamp_limit);
-    for (std::size_t idx = 0; idx < out_rows; ++idx) {
-        const std::int32_t row =
-            rows_to_eval.empty() ? static_cast<std::int32_t>(idx) : rows_to_eval[idx];
-        decode_weight_row_f64(w, row, g_row.data());
-        decode_weight_row_f64(w, row + half_n, u_row.data());
-        const double bg = bias_bf16 ? static_cast<double>(bf16_bits_to_float(bias_bf16[row])) : 0.0;
-        const double bu =
-            bias_bf16 ? static_cast<double>(bf16_bits_to_float(bias_bf16[row + half_n])) : 0.0;
-        for (std::int32_t t = 0; t < tokens; ++t) {
-            const double* xt = x_f64.data() + static_cast<std::size_t>(t) * w.k;
-            double g = 0.0, u = 0.0;
-            for (std::int32_t c = 0; c < w.k; ++c) {
-                g += g_row[c] * xt[c];
-                u += u_row[c] * xt[c];
+    const std::size_t work =
+        out_rows * static_cast<std::size_t>(tokens) * static_cast<std::size_t>(w.k) * 2U;
+    parallel_for_range(out_rows, work, [&](std::size_t begin, std::size_t end) {
+        std::vector<double> g_row(static_cast<std::size_t>(w.k));
+        std::vector<double> u_row(static_cast<std::size_t>(w.k));
+        for (std::size_t idx = begin; idx < end; ++idx) {
+            const std::int32_t row =
+                rows_to_eval.empty() ? static_cast<std::int32_t>(idx) : rows_to_eval[idx];
+            decode_weight_row_f64(w, row, g_row.data());
+            decode_weight_row_f64(w, row + half_n, u_row.data());
+            const double bg =
+                bias_bf16 ? static_cast<double>(bf16_bits_to_float(bias_bf16[row])) : 0.0;
+            const double bu =
+                bias_bf16 ? static_cast<double>(bf16_bits_to_float(bias_bf16[row + half_n])) : 0.0;
+            for (std::int32_t t = 0; t < tokens; ++t) {
+                const double* xt = x_f64.data() + static_cast<std::size_t>(t) * w.k;
+                double g = 0.0, u = 0.0;
+                for (std::int32_t c = 0; c < w.k; ++c) {
+                    g += g_row[c] * xt[c];
+                    u += u_row[c] * xt[c];
+                }
+                g += bg;
+                u += bu;
+                if (lim > 0.0) {
+                    g = std::min(g, lim);
+                    u = std::clamp(u, -lim, lim);
+                }
+                const double silu = g >= 0.0 ? g / (1.0 + std::exp(-g))
+                                             : (g * std::exp(g)) / (1.0 + std::exp(g));
+                out_f64[static_cast<std::size_t>(t) * out_rows + idx] = silu * u;
             }
-            g += bg;
-            u += bu;
-            if (lim > 0.0) {
-                g = std::min(g, lim);
-                u = std::clamp(u, -lim, lim);
-            }
-            const double silu = g >= 0.0 ? g / (1.0 + std::exp(-g))
-                                         : (g * std::exp(g)) / (1.0 + std::exp(g));
-            out_f64[static_cast<std::size_t>(t) * out_rows + idx] = silu * u;
         }
-    }
+    });
 }
 
 void reference_linear_candidates_f64(const HostWeightView& w, const std::uint16_t* x_bf16,

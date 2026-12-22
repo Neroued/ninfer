@@ -1,4 +1,5 @@
 #include "common/testing/attention/reference.h"
+#include "common/testing/parallel_for.h"
 
 #include "common/quant/nvfp4.h"
 
@@ -24,20 +25,24 @@ double sigmoid_f64(double x) noexcept {
 std::uint8_t float_to_fp8_e4m3fn_rn(float val) noexcept {
     if (std::isnan(val)) { return 0x7FU; }
     const std::uint8_t sign = std::signbit(val) ? 0x80U : 0x00U;
-    float a                 = std::fabs(val);
+    const float a           = std::fabs(val);
     if (a >= 448.0F) { return static_cast<std::uint8_t>(sign | 0x7EU); }
-    // Brute-force nearest finite nonnegative E4M3FN code (only 127 codes, exact tie-to-even!).
-    std::uint8_t best_code = 0;
-    float best_diff        = a;
-    for (std::uint8_t code = 1; code < 127; ++code) {
-        const float rep  = fp8_e4m3fn_to_float(code);
-        const float diff = std::fabs(a - rep);
-        if (diff < best_diff || (diff == best_diff && (code & 1U) == 0U && (best_code & 1U) == 1U)) {
-            best_diff = diff;
-            best_code = code;
-        }
+    std::uint32_t raw = 0;
+    if (a < 0.015625F) {
+        const float scaled = a * 512.0F;
+        raw                = static_cast<std::uint32_t>(scaled);
+        const float frac   = scaled - static_cast<float>(raw);
+        if (frac > 0.5F || (frac == 0.5F && (raw & 1U) != 0U)) { ++raw; }
+    } else {
+        const auto u                = std::bit_cast<std::uint32_t>(a);
+        const std::uint32_t exp_fp8 = ((u >> 23) & 0xFFU) - 120U;
+        const std::uint32_t mant    = (u >> 20) & 7U;
+        raw                         = (exp_fp8 << 3) | mant;
+        const std::uint32_t rem     = u & 0xFFFFFU;
+        if (rem > 0x80000U || (rem == 0x80000U && (raw & 1U) != 0U)) { ++raw; }
+        if (raw > 0x7EU) { raw = 0x7EU; }
     }
-    return static_cast<std::uint8_t>(sign | best_code);
+    return static_cast<std::uint8_t>(sign | raw);
 }
 
 std::uint8_t float_to_fp4_e2m1_rn(float val) noexcept {
@@ -351,59 +356,73 @@ void reference_causal_sequence_f64(std::span<const std::uint16_t> q_seq_bf16,
                         -std::numeric_limits<double>::infinity());
     }
 
-    std::vector<double> q_row(static_cast<std::size_t>(D));
-    std::vector<double> vis_k, vis_v;
-
-    for (std::int32_t i = 0; i < valid_queries; ++i) {
-        const std::int32_t p_i = q_positions[static_cast<std::size_t>(i)];
-        const std::int32_t k_end = std::min(p_i + 1, kv_total_len);
-        std::int32_t k_begin = 0;
-        if (mods.sliding_window > 0U && p_i + 1 > static_cast<std::int32_t>(mods.sliding_window)) {
-            k_begin = p_i + 1 - static_cast<std::int32_t>(mods.sliding_window);
-        }
-
-        for (std::int32_t h = 0; h < Hq; ++h) {
-            const std::int32_t kvh = h / G;
-            const std::size_t qb =
-                (static_cast<std::size_t>(i) * static_cast<std::size_t>(Hq) +
-                 static_cast<std::size_t>(h)) *
-                static_cast<std::size_t>(D);
-            for (std::int32_t d = 0; d < D; ++d) {
-                q_row[static_cast<std::size_t>(d)] =
-                    static_cast<double>(bf16_bits_to_float(q_seq_bf16[qb + static_cast<std::size_t>(d)]));
-            }
-            if (mods.hadamard_k) { reference_hadamard_d256_f64(q_row.data()); }
-
-            vis_k.clear();
-            vis_v.clear();
-            for (std::int32_t p = k_begin; p < k_end; ++p) {
-                if (cp_size > 1U) {
-                    const std::uint32_t lpage = static_cast<std::uint32_t>(p) / block_tokens;
-                    if ((lpage % cp_size) != cp_rank) { continue; }
+    const std::size_t causal_work = static_cast<std::size_t>(valid_queries) *
+                                    static_cast<std::size_t>(Hq) *
+                                    static_cast<std::size_t>(std::max(1, kv_total_len)) *
+                                    static_cast<std::size_t>(D);
+    parallel_for_range(
+        static_cast<std::size_t>(valid_queries), causal_work,
+        [&](std::size_t i_begin, std::size_t i_end) {
+            std::vector<double> q_row(static_cast<std::size_t>(D));
+            std::vector<double> vis_k, vis_v;
+            for (std::size_t iu = i_begin; iu < i_end; ++iu) {
+                const std::int32_t p_i   = q_positions[iu];
+                const std::int32_t k_end = std::min(p_i + 1, kv_total_len);
+                std::int32_t k_begin     = 0;
+                if (mods.sliding_window > 0U &&
+                    p_i + 1 > static_cast<std::int32_t>(mods.sliding_window)) {
+                    k_begin = p_i + 1 - static_cast<std::int32_t>(mods.sliding_window);
                 }
-                const std::size_t src =
-                    (static_cast<std::size_t>(p) * static_cast<std::size_t>(Hkv) +
-                     static_cast<std::size_t>(kvh)) *
-                    static_cast<std::size_t>(D);
-                vis_k.insert(vis_k.end(), kv_k_decoded.begin() + static_cast<std::ptrdiff_t>(src),
-                             kv_k_decoded.begin() + static_cast<std::ptrdiff_t>(src + static_cast<std::size_t>(D)));
-                vis_v.insert(vis_v.end(), kv_v_decoded.begin() + static_cast<std::ptrdiff_t>(src),
-                             kv_v_decoded.begin() + static_cast<std::ptrdiff_t>(src + static_cast<std::size_t>(D)));
+
+                for (std::int32_t h = 0; h < Hq; ++h) {
+                    const std::int32_t kvh = h / G;
+                    const std::size_t qb   = (iu * static_cast<std::size_t>(Hq) +
+                                            static_cast<std::size_t>(h)) *
+                                           static_cast<std::size_t>(D);
+                    for (std::int32_t d = 0; d < D; ++d) {
+                        q_row[static_cast<std::size_t>(d)] = static_cast<double>(
+                            bf16_bits_to_float(q_seq_bf16[qb + static_cast<std::size_t>(d)]));
+                    }
+                    if (mods.hadamard_k) { reference_hadamard_d256_f64(q_row.data()); }
+
+                    vis_k.clear();
+                    vis_v.clear();
+                    for (std::int32_t p = k_begin; p < k_end; ++p) {
+                        if (cp_size > 1U) {
+                            const std::uint32_t lpage = static_cast<std::uint32_t>(p) / block_tokens;
+                            if ((lpage % cp_size) != cp_rank) { continue; }
+                        }
+                        const std::size_t src =
+                            (static_cast<std::size_t>(p) * static_cast<std::size_t>(Hkv) +
+                             static_cast<std::size_t>(kvh)) *
+                            static_cast<std::size_t>(D);
+                        vis_k.insert(vis_k.end(),
+                                     kv_k_decoded.begin() + static_cast<std::ptrdiff_t>(src),
+                                     kv_k_decoded.begin() +
+                                         static_cast<std::ptrdiff_t>(src + static_cast<std::size_t>(D)));
+                        vis_v.insert(vis_v.end(),
+                                     kv_v_decoded.begin() + static_cast<std::ptrdiff_t>(src),
+                                     kv_v_decoded.begin() +
+                                         static_cast<std::ptrdiff_t>(src + static_cast<std::size_t>(D)));
+                    }
+                    const std::int32_t nkeys =
+                        static_cast<std::int32_t>(vis_k.size() / static_cast<std::size_t>(D));
+                    const bool has_sink     = !mods.sinks.empty();
+                    const double sink_logit = has_sink ? mods.sinks[static_cast<std::size_t>(h)] : 0.0;
+                    const std::uint16_t* gate_ptr =
+                        mods.gate.empty() ? nullptr : (mods.gate.data() + qb);
+                    double* lse_ptr =
+                        lse_f64 != nullptr
+                            ? (lse_f64->data() + iu * static_cast<std::size_t>(Hq) +
+                               static_cast<std::size_t>(h))
+                            : nullptr;
+                    attend_one_query_row(q_row.data(), D, nkeys, vis_k.data(), vis_v.data(), scale,
+                                         static_cast<double>(mods.logit_softcap), has_sink,
+                                         sink_logit, mods.hadamard_v, gate_ptr, out_f64.data() + qb,
+                                         lse_ptr);
+                }
             }
-            const std::int32_t nkeys = static_cast<std::int32_t>(vis_k.size() / static_cast<std::size_t>(D));
-            const bool has_sink      = !mods.sinks.empty();
-            const double sink_logit  = has_sink ? mods.sinks[static_cast<std::size_t>(h)] : 0.0;
-            const std::uint16_t* gate_ptr = mods.gate.empty() ? nullptr : (mods.gate.data() + qb);
-            double* lse_ptr =
-                lse_f64 != nullptr
-                    ? (lse_f64->data() + static_cast<std::size_t>(i) * static_cast<std::size_t>(Hq) +
-                       static_cast<std::size_t>(h))
-                    : nullptr;
-            attend_one_query_row(q_row.data(), D, nkeys, vis_k.data(), vis_v.data(), scale,
-                                 static_cast<double>(mods.logit_softcap), has_sink, sink_logit,
-                                 mods.hadamard_v, gate_ptr, out_f64.data() + qb, lse_ptr);
-        }
-    }
+        });
 }
 
 void reference_context_query_sequence_f64(
@@ -732,26 +751,32 @@ void reference_sparse_block_indexer_f64(std::span<const std::uint16_t> index_que
         if (D != 128) throw std::invalid_argument("H128 index head dimension");
         for (int h = 0; h < HI; ++h) rotate_and_quantize_index_f64(query.data() + h * D, true);
     }
-    for (std::int32_t g = 0; g < C; ++g) {
-        const double* kvec = index_keys_f64.data() + static_cast<std::size_t>(g) * D;
-        double key[128];
-        if (geometry.hadamard_keys) {
-            std::copy_n(kvec, D, key);
-            rotate_and_quantize_index_f64(key, false);
-            kvec = key;
-        }
-        double sum = 0.0;
-        for (std::int32_t h = 0; h < HI; ++h) {
-            const double* qvec        = query.data() + static_cast<std::size_t>(h) * D;
-            double dot                = 0.0;
-            for (std::int32_t d = 0; d < D; ++d) { dot += qvec[d] * kvec[d]; }
-            const double w = (geometry.weighted && !head_weights_f64.empty())
-                                 ? head_weights_f64[static_cast<std::size_t>(h)]
-                                 : 1.0;
-            if (dot > 0.0) { sum += w * dot; }
-        }
-        cands[static_cast<std::size_t>(g)] = {sum, g};
-    }
+    const std::size_t idx_work =
+        static_cast<std::size_t>(C) * static_cast<std::size_t>(HI) * static_cast<std::size_t>(D);
+    parallel_for_range(
+        static_cast<std::size_t>(C), idx_work, [&](std::size_t g_begin, std::size_t g_end) {
+            double key[128];
+            for (std::size_t gu = g_begin; gu < g_end; ++gu) {
+                const auto g       = static_cast<std::int32_t>(gu);
+                const double* kvec = index_keys_f64.data() + gu * static_cast<std::size_t>(D);
+                if (geometry.hadamard_keys) {
+                    std::copy_n(kvec, D, key);
+                    rotate_and_quantize_index_f64(key, false);
+                    kvec = key;
+                }
+                double sum = 0.0;
+                for (std::int32_t h = 0; h < HI; ++h) {
+                    const double* qvec = query.data() + static_cast<std::size_t>(h) * D;
+                    double dot         = 0.0;
+                    for (std::int32_t d = 0; d < D; ++d) { dot += qvec[d] * kvec[d]; }
+                    const double w = (geometry.weighted && !head_weights_f64.empty())
+                                         ? head_weights_f64[static_cast<std::size_t>(h)]
+                                         : 1.0;
+                    if (dot > 0.0) { sum += w * dot; }
+                }
+                cands[gu] = {sum, g};
+            }
+        });
     std::partial_sort(cands.begin(), cands.begin() + block_count_out, cands.end(),
                       [](const Cand& a, const Cand& b) {
                           if (a.score != b.score) { return a.score > b.score; }

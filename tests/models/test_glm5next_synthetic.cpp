@@ -43,6 +43,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <limits>
 #include <memory>
@@ -150,17 +151,22 @@ struct Rng {
     if (v == 0.0F) { return 0U; }
     const bool neg    = v < 0.0F;
     const float av    = std::min(std::fabs(v), 448.0F);
-    std::uint8_t best = 0U;
-    float best_err    = av;
-    for (std::uint32_t code = 1U; code < 127U; ++code) {
-        const float cand = fp8_e4m3fn_to_f32(static_cast<std::uint8_t>(code));
-        const float err  = std::fabs(cand - av);
-        if (err < best_err) {
-            best_err = err;
-            best     = static_cast<std::uint8_t>(code);
-        }
+    std::uint32_t raw = 0U;
+    if (av < 0.015625F) {
+        const float scaled = av * 512.0F;
+        raw                = static_cast<std::uint32_t>(scaled);
+        const float frac   = scaled - static_cast<float>(raw);
+        if (frac > 0.5F || (frac == 0.5F && (raw & 1U) != 0U)) { ++raw; }
+    } else {
+        const auto u                = std::bit_cast<std::uint32_t>(av);
+        const std::uint32_t exp_fp8 = ((u >> 23U) & 0xFFU) - 120U;
+        const std::uint32_t mant    = (u >> 20U) & 7U;
+        raw                         = (exp_fp8 << 3U) | mant;
+        const std::uint32_t rem     = u & 0xFFFFFU;
+        if (rem > 0x80000U || (rem == 0x80000U && (raw & 1U) != 0U)) { ++raw; }
+        if (raw > 0x7EU) { raw = 0x7EU; }
     }
-    return static_cast<std::uint8_t>(best | (neg ? 0x80U : 0x00U));
+    return static_cast<std::uint8_t>(raw | (neg ? 0x80U : 0x00U));
 }
 
 [[nodiscard]] float fp4_e2m1_to_f32(std::uint8_t nib) noexcept {
@@ -332,29 +338,75 @@ struct EncodedTensor {
     std::optional<std::uint64_t> exception_count;
 };
 
+template <class Fn>
+void synth_parallel_rows(std::uint64_t count, std::uint64_t work, Fn&& fn) {
+    if (count == 0U) { return; }
+    static const std::uint64_t kMaxThreads = []() noexcept -> std::uint64_t {
+        if (const char* env = std::getenv("NINFER_TEST_THREADS")) {
+            const long v = std::strtol(env, nullptr, 10);
+            if (v >= 1 && v <= 64) { return static_cast<std::uint64_t>(v); }
+        }
+        const unsigned hw = std::thread::hardware_concurrency();
+        return hw <= 1U ? 1U : std::min<std::uint64_t>(hw, 16U);
+    }();
+    if (kMaxThreads <= 1U || count <= 1U || work < 262144ULL) {
+        fn(0U, count);
+        return;
+    }
+    const std::uint64_t nthreads = std::min(kMaxThreads, count);
+    std::vector<std::thread> workers;
+    workers.reserve(static_cast<std::size_t>(nthreads - 1U));
+    for (std::uint64_t t = 1U; t < nthreads; ++t) {
+        const std::uint64_t b = (count * t) / nthreads;
+        const std::uint64_t e = (count * (t + 1U)) / nthreads;
+        workers.emplace_back([&, b, e]() {
+            if (b < e) { fn(b, e); }
+        });
+    }
+    fn(0U, count / nthreads);
+    for (auto& w : workers) { w.join(); }
+}
+
+using SynthSignalFn = std::function<float(std::uint64_t, std::uint64_t, std::uint64_t)>;
+
 // Synthesizes a valid non-zero quantized tensor of exact shape/format/layout AND its
 // exact mathematically dequantized BF16 counterpart for dual-recipe equivalence checks!
 EncodedTensor synthesize_quant_tensor(const std::vector<std::uint64_t>& shape, QType qtype,
-                                      QuantLayout layout, std::uint64_t seed, float amp = 0.06F) {
+                                      QuantLayout layout, std::uint64_t seed, float amp = 0.06F,
+                                      const SynthSignalFn& signal_fn = {}) {
     EncodedTensor out;
-    Rng rng(seed);
     std::uint64_t total_elems = 1U;
     for (const auto d : shape) { total_elems *= d; }
     out.dequant_bf16.resize(total_elems * 2U, std::byte{0});
     auto* dq = reinterpret_cast<std::uint16_t*>(out.dequant_bf16.data());
 
-    const std::uint64_t cols     = shape.size() >= 2U ? shape.back() : 1U;
-    const std::uint64_t rows     = shape.size() >= 2U ? shape[shape.size() - 2U] : shape[0];
-    const std::uint64_t matrices = (shape.size() == 3U) ? shape[0] : 1U;
+    const std::uint64_t cols       = shape.size() >= 2U ? shape.back() : 1U;
+    const std::uint64_t rows       = shape.size() >= 2U ? shape[shape.size() - 2U] : shape[0];
+    const std::uint64_t matrices   = (shape.size() == 3U) ? shape[0] : 1U;
+    const std::uint64_t total_rows = matrices * rows;
+    const bool has_sig             = static_cast<bool>(signal_fn);
+
+    auto make_row_rng = [seed](std::uint64_t mr) noexcept {
+        return Rng(splitmix64(seed ^ (mr * 0x9e3779b97f4a7c15ULL)));
+    };
 
     if (qtype == QType::BF16) {
         out.raw_bytes.resize(total_elems * 2U, std::byte{0});
         auto* p = reinterpret_cast<std::uint16_t*>(out.raw_bytes.data());
-        for (std::uint64_t i = 0; i < total_elems; ++i) {
-            const std::uint16_t b = f32_to_bf16(rng.uniform(-amp, amp));
-            p[i]                  = b;
-            dq[i]                 = b;
-        }
+        synth_parallel_rows(total_rows, total_elems, [&](std::uint64_t rb, std::uint64_t re) {
+            for (std::uint64_t mr = rb; mr < re; ++mr) {
+                Rng rng               = make_row_rng(mr);
+                const std::uint64_t m = mr / rows;
+                const std::uint64_t r = mr % rows;
+                for (std::uint64_t c = 0; c < cols; ++c) {
+                    const float sig       = has_sig ? signal_fn(m, r, c) : 0.0F;
+                    const std::uint16_t b = f32_to_bf16(rng.uniform(-amp, amp) + sig);
+                    const std::uint64_t i = mr * cols + c;
+                    p[i]                  = b;
+                    dq[i]                 = b;
+                }
+            }
+        });
         return out;
     }
 
@@ -364,29 +416,34 @@ EncodedTensor synthesize_quant_tensor(const std::vector<std::uint64_t>& shape, Q
         std::vector<std::uint8_t> raw_codes(matrices * rows * (cols / 2U));
         std::vector<float> mat_scales(matrices);
         for (std::uint64_t m = 0; m < matrices; ++m) {
-            const float ws = (amp / 4.0F) * (0.8F + 0.1F * static_cast<float>(m % 4U));
-            mat_scales[m]  = ws;
-            for (std::uint64_t r = 0; r < rows; ++r) {
+            mat_scales[m] = (amp / 4.0F) * (0.8F + 0.1F * static_cast<float>(m % 4U));
+        }
+        synth_parallel_rows(total_rows, total_elems, [&](std::uint64_t rb, std::uint64_t re) {
+            for (std::uint64_t mr = rb; mr < re; ++mr) {
+                Rng rng               = make_row_rng(mr);
+                const std::uint64_t m = mr / rows;
+                const std::uint64_t r = mr % rows;
+                const float ws        = mat_scales[m];
                 for (std::uint64_t g = 0; g < scols; ++g) {
                     const bool outlier        = ((rng.next_u64() & 63U) == 0U);
                     const std::uint8_t base_s = static_cast<std::uint8_t>(48U + ((r + m * 3U) % 8U));
                     const std::uint8_t sb =
                         outlier ? static_cast<std::uint8_t>(base_s + 20U)
                                 : static_cast<std::uint8_t>(base_s + (rng.next_u64() % 8U));
-                    raw_scales[(m * rows + r) * scols + g] = sb;
-                    const float sf                         = fp8_e4m3fn_to_f32(sb);
+                    raw_scales[mr * scols + g] = sb;
+                    const float sf             = fp8_e4m3fn_to_f32(sb);
                     for (std::uint64_t j = 0; j < 16U; j += 2U) {
                         const std::uint8_t n0 = f32_to_fp4_e2m1(rng.uniform(-4.0F, 4.0F));
                         const std::uint8_t n1 = f32_to_fp4_e2m1(rng.uniform(-4.0F, 4.0F));
-                        raw_codes[(m * rows + r) * (cols / 2U) + g * 8U + (j / 2U)] =
+                        raw_codes[mr * (cols / 2U) + g * 8U + (j / 2U)] =
                             static_cast<std::uint8_t>(n0 | (n1 << 4U));
-                        const std::uint64_t e0 = (m * rows + r) * cols + g * 16U + j;
+                        const std::uint64_t e0 = mr * cols + g * 16U + j;
                         dq[e0]                 = f32_to_bf16(fp4_e2m1_to_f32(n0) * sf * ws);
                         dq[e0 + 1U]            = f32_to_bf16(fp4_e2m1_to_f32(n1) * sf * ws);
                     }
                 }
             }
-        }
+        });
         const auto enc      = encode_csf32_bank_scales(matrices, rows, cols, raw_scales.data());
         out.exception_count = enc.exceptions.size();
         const auto geom     = weight_geometry(qtype, layout, shape, {out.exception_count});
@@ -420,10 +477,16 @@ EncodedTensor synthesize_quant_tensor(const std::vector<std::uint64_t>& shape, Q
         for (std::uint64_t m = 0; m < matrices; ++m) {
             const float eff_alpha = (amp / 4.0F) * (0.8F + 0.1F * static_cast<float>(m % 4U));
             mat_scales[m]         = (qtype == QType::NVFP4_MUL) ? eff_alpha : (1.0F / eff_alpha);
-            auto* c_dst = reinterpret_cast<std::uint8_t*>(out.raw_bytes.data() + m * c_mat_b);
-            auto* s_dst = reinterpret_cast<std::uint8_t*>(out.raw_bytes.data() + geom.scale_offset +
-                                                          m * s_mat_b);
-            for (std::uint64_t r = 0; r < rows; ++r) {
+        }
+        synth_parallel_rows(total_rows, total_elems, [&](std::uint64_t rb, std::uint64_t re) {
+            for (std::uint64_t mr = rb; mr < re; ++mr) {
+                Rng rng               = make_row_rng(mr);
+                const std::uint64_t m = mr / rows;
+                const std::uint64_t r = mr % rows;
+                const float eff_alpha = (amp / 4.0F) * (0.8F + 0.1F * static_cast<float>(m % 4U));
+                auto* c_dst = reinterpret_cast<std::uint8_t*>(out.raw_bytes.data() + m * c_mat_b);
+                auto* s_dst = reinterpret_cast<std::uint8_t*>(
+                    out.raw_bytes.data() + geom.scale_offset + m * s_mat_b);
                 for (std::uint64_t grp = 0; grp < scols; ++grp) {
                     const std::uint8_t sb =
                         f32_to_fp8_e4m3fn(0.5F + 0.25F * static_cast<float>((r + grp) % 4U));
@@ -435,13 +498,13 @@ EncodedTensor synthesize_quant_tensor(const std::vector<std::uint64_t>& shape, Q
                         const std::uint8_t n1 = f32_to_fp4_e2m1(rng.uniform(-4.0F, 4.0F));
                         c_dst[r * (cols / 2U) + grp * 8U + (j / 2U)] =
                             static_cast<std::uint8_t>(n0 | (n1 << 4U));
-                        const std::uint64_t e0 = (m * rows + r) * cols + grp * 16U + j;
+                        const std::uint64_t e0 = mr * cols + grp * 16U + j;
                         dq[e0]                 = f32_to_bf16(fp4_e2m1_to_f32(n0) * sf * eff_alpha);
                         dq[e0 + 1U]            = f32_to_bf16(fp4_e2m1_to_f32(n1) * sf * eff_alpha);
                     }
                 }
             }
-        }
+        });
         std::memcpy(out.raw_bytes.data() + geom.matrix_scale_offset, mat_scales.data(),
                     mat_scales.size() * sizeof(float));
         return out;
@@ -465,17 +528,22 @@ EncodedTensor synthesize_quant_tensor(const std::vector<std::uint64_t>& shape, Q
                 s_f32[i]                                                                      = bf16_to_f32(b);
             }
         }
-        for (std::uint64_t m = 0; m < matrices; ++m) {
-            for (std::uint64_t r = 0; r < rows; ++r) {
+        synth_parallel_rows(total_rows, total_elems, [&](std::uint64_t rb, std::uint64_t re) {
+            for (std::uint64_t mr = rb; mr < re; ++mr) {
+                Rng rng               = make_row_rng(mr);
+                const std::uint64_t m = mr / rows;
+                const std::uint64_t r = mr % rows;
                 for (std::uint64_t c = 0; c < cols; ++c) {
-                    const std::uint64_t idx = (m * rows + r) * cols + c;
-                    const std::uint8_t cb   = f32_to_fp8_e4m3fn(rng.uniform(-4.0F, 4.0F));
-                    c_dst[idx]              = cb;
+                    const std::uint64_t idx = mr * cols + c;
                     const std::uint64_t si  = (m * s_rows + r / 128U) * s_cols + (c / 128U);
+                    const float sig         = has_sig ? signal_fn(m, r, c) : 0.0F;
+                    const float raw_val     = rng.uniform(-4.0F, 4.0F) + (sig / s_f32[si]);
+                    const std::uint8_t cb   = f32_to_fp8_e4m3fn(raw_val);
+                    c_dst[idx]              = cb;
                     dq[idx]                 = f32_to_bf16(fp8_e4m3fn_to_f32(cb) * s_f32[si]);
                 }
             }
-        }
+        });
         return out;
     }
 
@@ -483,26 +551,29 @@ EncodedTensor synthesize_quant_tensor(const std::vector<std::uint64_t>& shape, Q
         const std::uint64_t gpr = cols / 32U;
         auto* c_dst             = reinterpret_cast<std::uint8_t*>(out.raw_bytes.data());
         auto* s_dst = reinterpret_cast<std::uint8_t*>(out.raw_bytes.data() + geom.scale_offset);
-        for (std::uint64_t m = 0; m < matrices; ++m) {
-            for (std::uint64_t r = 0; r < rows; ++r) {
+        const int target_exp    = std::clamp(
+            127 + static_cast<int>(std::floor(std::log2(std::max(amp / 4.0F, 1e-4F)))), 114, 125);
+        synth_parallel_rows(total_rows, total_elems, [&](std::uint64_t rb, std::uint64_t re) {
+            for (std::uint64_t mr = rb; mr < re; ++mr) {
+                Rng rng               = make_row_rng(mr);
+                const std::uint64_t m = mr / rows;
+                const std::uint64_t r = mr % rows;
                 for (std::uint64_t grp = 0; grp < gpr; ++grp) {
-                    const std::uint64_t gi = (m * rows + r) * gpr + grp;
-                    // Choose exponent near amp / 4.0 (e.g. 2^-6 .. 2^-5 -> 121..122).
-                    const int target_exp   = std::clamp(
-                        127 + static_cast<int>(std::floor(std::log2(std::max(amp / 4.0F, 1e-4F)))),
-                        114, 125);
+                    const std::uint64_t gi = mr * gpr + grp;
                     const std::uint8_t ue  = static_cast<std::uint8_t>(target_exp + (gi % 2U));
                     s_dst[gi]              = ue;
                     const float sf         = ue8m0_to_f32(ue);
                     for (std::uint64_t j = 0; j < 32U; ++j) {
-                        const std::uint64_t idx = (m * rows + r) * cols + grp * 32U + j;
-                        const std::uint8_t cb   = f32_to_fp8_e4m3fn(rng.uniform(-4.0F, 4.0F));
+                        const std::uint64_t col = grp * 32U + j;
+                        const std::uint64_t idx = mr * cols + col;
+                        const float sig         = has_sig ? signal_fn(m, r, col) : 0.0F;
+                        const std::uint8_t cb   = f32_to_fp8_e4m3fn(rng.uniform(-4.0F, 4.0F) + (sig / sf));
                         c_dst[idx]              = cb;
                         dq[idx]                 = f32_to_bf16(fp8_e4m3fn_to_f32(cb) * sf);
                     }
                 }
             }
-        }
+        });
         return out;
     }
 
@@ -510,50 +581,55 @@ EncodedTensor synthesize_quant_tensor(const std::vector<std::uint64_t>& shape, Q
         const bool is_q8         = (qtype == QType::Q8_G32_FP16);
         const std::uint64_t gsz  = is_q8 ? 32U : 64U;
         const std::uint64_t gpr  = geom.padded_columns / gsz;
-        const std::uint64_t nr   = matrices * rows;
         auto* c_dst              = reinterpret_cast<std::uint8_t*>(out.raw_bytes.data());
         auto* s_dst              = reinterpret_cast<std::uint16_t*>(out.raw_bytes.data() + geom.scale_offset);
-        for (std::uint64_t r = 0; r < nr; ++r) {
-            for (std::uint64_t grp = 0; grp < gpr; ++grp) {
-                const std::uint64_t gi = r * gpr + grp;
-                const float raw_s      = (is_q8 ? (amp / 100.0F) : (amp / 6.0F)) *
-                                         (0.75F + 0.1F * static_cast<float>(gi % 5U));
-                const std::uint16_t hs = f32_to_fp16(raw_s);
-                s_dst[gi]              = hs;
-                const float sf         = fp16_to_f32(hs);
-                auto* cg               = c_dst + gi * 32U;
-                if (is_q8) {
-                    for (std::uint64_t j = 0; j < 32U; ++j) {
-                        const std::uint64_t col = grp * 32U + j;
-                        const int q             = (col < cols)
-                                                      ? std::clamp(static_cast<int>(std::lround(
-                                                                       rng.uniform(-amp, amp) / sf)),
-                                                                   -127, 127)
-                                                      : 0;
-                        cg[j]                   = static_cast<std::uint8_t>(static_cast<std::int8_t>(q));
-                        if (col < cols) { dq[r * cols + col] = f32_to_bf16(static_cast<float>(q) * sf); }
-                    }
-                } else {
-                    for (std::uint64_t j = 0; j < 64U; j += 2U) {
-                        const std::uint64_t c0 = grp * 64U + j;
-                        const std::uint64_t c1 = c0 + 1U;
-                        const int q0           = (c0 < cols)
-                                                     ? std::clamp(static_cast<int>(std::lround(
-                                                                      rng.uniform(-amp, amp) / sf)),
-                                                                  -8, 7)
-                                                     : 0;
-                        const int q1           = (c1 < cols)
-                                                     ? std::clamp(static_cast<int>(std::lround(
-                                                                      rng.uniform(-amp, amp) / sf)),
-                                                                  -8, 7)
-                                                     : 0;
-                        cg[j / 2U] = static_cast<std::uint8_t>((q0 & 0x0F) | ((q1 & 0x0F) << 4));
-                        if (c0 < cols) { dq[r * cols + c0] = f32_to_bf16(static_cast<float>(q0) * sf); }
-                        if (c1 < cols) { dq[r * cols + c1] = f32_to_bf16(static_cast<float>(q1) * sf); }
+        synth_parallel_rows(total_rows, total_elems, [&](std::uint64_t rb, std::uint64_t re) {
+            for (std::uint64_t mr = rb; mr < re; ++mr) {
+                Rng rng               = make_row_rng(mr);
+                const std::uint64_t m = mr / rows;
+                const std::uint64_t r = mr % rows;
+                for (std::uint64_t grp = 0; grp < gpr; ++grp) {
+                    const std::uint64_t gi = mr * gpr + grp;
+                    const float raw_s      = (is_q8 ? (amp / 100.0F) : (amp / 6.0F)) *
+                                             (0.75F + 0.1F * static_cast<float>(gi % 5U));
+                    const std::uint16_t hs = f32_to_fp16(raw_s);
+                    s_dst[gi]              = hs;
+                    const float sf         = fp16_to_f32(hs);
+                    auto* cg               = c_dst + gi * 32U;
+                    if (is_q8) {
+                        for (std::uint64_t j = 0; j < 32U; ++j) {
+                            const std::uint64_t col = grp * 32U + j;
+                            const float sig = (has_sig && col < cols) ? signal_fn(m, r, col) : 0.0F;
+                            const int q     = (col < cols)
+                                                  ? std::clamp(static_cast<int>(std::lround(
+                                                                   (rng.uniform(-amp, amp) + sig) / sf)),
+                                                               -127, 127)
+                                                  : 0;
+                            cg[j]           = static_cast<std::uint8_t>(static_cast<std::int8_t>(q));
+                            if (col < cols) { dq[mr * cols + col] = f32_to_bf16(static_cast<float>(q) * sf); }
+                        }
+                    } else {
+                        for (std::uint64_t j = 0; j < 64U; j += 2U) {
+                            const std::uint64_t c0 = grp * 64U + j;
+                            const std::uint64_t c1 = c0 + 1U;
+                            const int q0           = (c0 < cols)
+                                                         ? std::clamp(static_cast<int>(std::lround(
+                                                                          rng.uniform(-amp, amp) / sf)),
+                                                                      -8, 7)
+                                                         : 0;
+                            const int q1           = (c1 < cols)
+                                                         ? std::clamp(static_cast<int>(std::lround(
+                                                                          rng.uniform(-amp, amp) / sf)),
+                                                                      -8, 7)
+                                                         : 0;
+                            cg[j / 2U] = static_cast<std::uint8_t>((q0 & 0x0F) | ((q1 & 0x0F) << 4));
+                            if (c0 < cols) { dq[mr * cols + c0] = f32_to_bf16(static_cast<float>(q0) * sf); }
+                            if (c1 < cols) { dq[mr * cols + c1] = f32_to_bf16(static_cast<float>(q1) * sf); }
+                        }
                     }
                 }
             }
-        }
+        });
         return out;
     }
 
@@ -704,6 +780,8 @@ struct SynthArtifactOpts {
     bool include_dflash2       = true;
     bool include_vision        = true;
     std::uint64_t seed         = 0x51A7F00DULL;
+
+    friend bool operator==(const SynthArtifactOpts&, const SynthArtifactOpts&) noexcept = default;
 };
 
 struct ArtifactBuilder {
@@ -956,6 +1034,27 @@ struct SyntheticGlm5NextGpuArtifact {
     std::filesystem::path dir;
     std::filesystem::path entry;
     std::vector<std::uint16_t> host_output_head_bf16;
+    bool owns_dir = false;
+
+    struct ArtifactCache {
+        struct Entry {
+            SynthArtifactOpts opt;
+            std::filesystem::path dir;
+            std::filesystem::path entry;
+            std::vector<std::uint16_t> head;
+        };
+        std::mutex mu;
+        std::vector<Entry> entries;
+        ~ArtifactCache() {
+            std::error_code ec;
+            for (const auto& e : entries) { std::filesystem::remove_all(e.dir, ec); }
+        }
+    };
+
+    static ArtifactCache& cache() {
+        static ArtifactCache inst;
+        return inst;
+    }
 
     static std::uint64_t next_id() {
         static std::atomic<std::uint64_t> counter{0};
@@ -972,11 +1071,24 @@ struct SyntheticGlm5NextGpuArtifact {
     }
 
     explicit SyntheticGlm5NextGpuArtifact(const SynthArtifactOpts& opt = {}) {
+        {
+            std::lock_guard<std::mutex> lock(cache().mu);
+            for (const auto& ce : cache().entries) {
+                if (ce.opt == opt) {
+                    dir                   = ce.dir;
+                    entry                 = ce.entry;
+                    host_output_head_bf16 = ce.head;
+                    owns_dir              = false;
+                    return;
+                }
+            }
+        }
         dir = std::filesystem::temp_directory_path() /
               ("ninfer_glm5next_gpu_" + std::to_string(static_cast<long>(::getpid())) + "_" +
                std::to_string(next_id()));
         std::filesystem::create_directories(dir);
-        entry = dir / "glm5next.ninfer";
+        entry    = dir / "glm5next.ninfer";
+        owns_dir = true;
 
         const bool is_rec_a = (opt.recipe == SynthRecipe::RecipeA);
         const bool is_rec_b = (opt.recipe == SynthRecipe::RecipeB);
@@ -1002,9 +1114,10 @@ struct SyntheticGlm5NextGpuArtifact {
             b.bind_whole(name, o);
         };
         auto bind_bf16_mat = [&](const std::string& name, std::vector<std::uint64_t> shape,
-                                 float amp = 0.05F) -> std::vector<std::byte> {
+                                 float amp = 0.05F,
+                                 const SynthSignalFn& sig = {}) -> std::vector<std::byte> {
             auto enc = synthesize_quant_tensor(shape, QType::BF16, QuantLayout::Contiguous,
-                                               tag_seed(opt.seed, name), amp);
+                                               tag_seed(opt.seed, name), amp, sig);
             const auto o = b.add_tensor("obj/" + name, std::move(shape), QType::BF16,
                                         QuantLayout::Contiguous, enc.raw_bytes);
             b.bind_whole(name, o);
@@ -1017,7 +1130,20 @@ struct SyntheticGlm5NextGpuArtifact {
         };
 
         // 1. Embeddings, final norm, output head, proposal head
-        (void)bind_bf16_mat("text/token_embedding", {kV, kH}, 0.25F);
+        // Inject coherent zero-mean anchor (dims 0..15) and graded token salience (dims 16..31)
+        // so the 32-head sparse block indexer maintains a realistic non-degenerate score margin
+        // across blocks without breaking quantization/parallel equivalence.
+        const SynthSignalFn emb_sig = [](std::uint64_t, std::uint64_t tok, std::uint64_t c) noexcept -> float {
+            if (c < 8U) { return 0.55F; }
+            if (c < 16U) { return -0.55F; }
+            if (c < 32U) {
+                const float base = ((tok % 8U) == 0U) ? 1.35F : (((tok % 4U) == 2U) ? 0.45F : -0.40F);
+                const float sal  = base + 0.18F * std::sin(static_cast<float>(tok) * 0.71F);
+                return (c < 24U) ? sal : -sal;
+            }
+            return 0.0F;
+        };
+        (void)bind_bf16_mat("text/token_embedding", {kV, kH}, 0.25F, emb_sig);
         bind_norm("text/final_norm", kH);
         {
             const auto head_bytes = bind_bf16_mat("text/output_head", {kV, kH}, 0.08F);
@@ -1150,25 +1276,63 @@ struct SyntheticGlm5NextGpuArtifact {
             const std::string a  = prefix + "attention/";
             const std::string in = prefix + "attention_input";
 
+            // Coherent low-rank indexer coupling (within [-amp, +amp] so quantized & dequantized
+            // recipes remain exact counterparts) prevents 32-head CLT cancellation and near-tie
+            // discrete block flips across differing SM counts / FP reduction orders.
+            auto qa_sig_at = [](std::uint64_t r, std::uint64_t c) noexcept -> float {
+                if (r < 16U && c < 16U) {
+                    const float s = ((r < 8U) == (c < 8U)) ? 1.0F : -1.0F;
+                    return 0.032F * s;
+                }
+                return 0.0F;
+            };
+            auto ik_sig_at = [](std::uint64_t r, std::uint64_t c) noexcept -> float {
+                if (r < 16U && c >= 16U && c < 32U) {
+                    const float s = ((r < 8U) == (c < 24U)) ? 1.0F : -1.0F;
+                    return 0.032F * s;
+                }
+                return 0.0F;
+            };
+            auto iw_sig_at = [](std::uint64_t, std::uint64_t c) noexcept -> float {
+                if (c < 8U) { return 0.032F; }
+                if (c < 16U) { return -0.032F; }
+                return 0.0F;
+            };
+            auto iq_sig_at = [](std::uint64_t r, std::uint64_t c) noexcept -> float {
+                const std::uint64_t d = r % kMlaDi;
+                if (d < 16U && c < 16U) {
+                    const float s = ((d < 8U) == (c < 8U)) ? 1.0F : -1.0F;
+                    return 0.020F * s;
+                }
+                return 0.0F;
+            };
+
             // Generate the 5 prepare projections using canonical recipe source so DequantBf16From* matches bit-for-bit!
             const bool rec_b_src = (is_rec_b || dq_from_b);
             EncodedTensor lat_e, ik_e, pg_e, qa_e, iw_e;
             if (rec_b_src && !is_mtp) {
+                const SynthSignalFn g0_sig = [&](std::uint64_t, std::uint64_t r, std::uint64_t c) noexcept {
+                    return (r >= kMlaDc) ? qa_sig_at(r - kMlaDc, c) : 0.0F;
+                };
                 auto g0_enc = synthesize_quant_tensor({kMlaDc + kMlaRq, kH},
                                                       QType::FP8_E4M3FN_BLOCK128X128_FP32,
                                                       QuantLayout::BlockScaleM128K128,
-                                                      tag_seed(opt.seed, a + "prep_g0"), 0.05F);
+                                                      tag_seed(opt.seed, a + "prep_g0"), 0.05F, g0_sig);
                 const std::size_t lat_b = std::size_t{kMlaDc} * kH * 2U;
                 lat_e.dequant_bf16.assign(g0_enc.dequant_bf16.begin(),
                                           g0_enc.dequant_bf16.begin() + static_cast<std::ptrdiff_t>(lat_b));
                 qa_e.dequant_bf16.assign(g0_enc.dequant_bf16.begin() + static_cast<std::ptrdiff_t>(lat_b),
                                          g0_enc.dequant_bf16.end());
-                ik_e = synthesize_quant_tensor({kMlaDi, kH}, QType::BF16, QuantLayout::Contiguous,
-                                               tag_seed(opt.seed, a + "ik"), 0.05F);
+                ik_e = synthesize_quant_tensor(
+                    {kMlaDi, kH}, QType::BF16, QuantLayout::Contiguous,
+                    tag_seed(opt.seed, a + "ik"), 0.05F,
+                    [&](std::uint64_t, std::uint64_t r, std::uint64_t c) noexcept { return ik_sig_at(r, c); });
                 pg_e = synthesize_quant_tensor({kMlaDi, kH}, QType::BF16, QuantLayout::Contiguous,
                                                tag_seed(opt.seed, a + "pg"), 0.05F);
-                iw_e = synthesize_quant_tensor({kMlaHi, kH}, QType::BF16, QuantLayout::Contiguous,
-                                               tag_seed(opt.seed, a + "iw"), 0.05F);
+                iw_e = synthesize_quant_tensor(
+                    {kMlaHi, kH}, QType::BF16, QuantLayout::Contiguous,
+                    tag_seed(opt.seed, a + "iw"), 0.05F,
+                    [&](std::uint64_t, std::uint64_t r, std::uint64_t c) noexcept { return iw_sig_at(r, c); });
                 if (is_rec_b) {
                     const auto g0 = b.add_tensor("obj/" + a + "prep_g0", {kMlaDc + kMlaRq, kH},
                                                  QType::FP8_E4M3FN_BLOCK128X128_FP32,
@@ -1197,9 +1361,15 @@ struct SyntheticGlm5NextGpuArtifact {
                 }
             } else if (rec_b_src && is_mtp) {
                 const std::uint64_t g0_rows = kMlaDc + kMlaDi + kMlaRq + kMlaHi;
+                const SynthSignalFn m4_sig  = [&](std::uint64_t, std::uint64_t r, std::uint64_t c) noexcept {
+                    if (r < kMlaDc) { return 0.0F; }
+                    if (r < kMlaDc + kMlaDi) { return ik_sig_at(r - kMlaDc, c); }
+                    if (r < kMlaDc + kMlaDi + kMlaRq) { return qa_sig_at(r - (kMlaDc + kMlaDi), c); }
+                    return iw_sig_at(r - (kMlaDc + kMlaDi + kMlaRq), c);
+                };
                 auto g0_enc = synthesize_quant_tensor({g0_rows, kH}, QType::MXFP8,
                                                       QuantLayout::RowGroupScale,
-                                                      tag_seed(opt.seed, a + "prep_mtp4"), 0.05F);
+                                                      tag_seed(opt.seed, a + "prep_mtp4"), 0.05F, m4_sig);
                 auto slice_dq = [&](std::uint64_t r0, std::uint64_t rn) {
                     const std::size_t off = r0 * kH * 2U;
                     const std::size_t len = rn * kH * 2U;
@@ -1237,14 +1407,20 @@ struct SyntheticGlm5NextGpuArtifact {
             } else {
                 lat_e = synthesize_quant_tensor({kMlaDc, kH}, QType::BF16, QuantLayout::Contiguous,
                                                 tag_seed(opt.seed, a + "lat"), 0.05F);
-                ik_e  = synthesize_quant_tensor({kMlaDi, kH}, QType::BF16, QuantLayout::Contiguous,
-                                                tag_seed(opt.seed, a + "ik"), 0.05F);
+                ik_e  = synthesize_quant_tensor(
+                    {kMlaDi, kH}, QType::BF16, QuantLayout::Contiguous,
+                    tag_seed(opt.seed, a + "ik"), 0.05F,
+                    [&](std::uint64_t, std::uint64_t r, std::uint64_t c) noexcept { return ik_sig_at(r, c); });
                 pg_e  = synthesize_quant_tensor({kMlaDi, kH}, QType::BF16, QuantLayout::Contiguous,
                                                 tag_seed(opt.seed, a + "pg"), 0.05F);
-                qa_e  = synthesize_quant_tensor({kMlaRq, kH}, QType::BF16, QuantLayout::Contiguous,
-                                                tag_seed(opt.seed, a + "qa"), 0.05F);
-                iw_e  = synthesize_quant_tensor({kMlaHi, kH}, QType::BF16, QuantLayout::Contiguous,
-                                                tag_seed(opt.seed, a + "iw"), 0.05F);
+                qa_e  = synthesize_quant_tensor(
+                    {kMlaRq, kH}, QType::BF16, QuantLayout::Contiguous,
+                    tag_seed(opt.seed, a + "qa"), 0.05F,
+                    [&](std::uint64_t, std::uint64_t r, std::uint64_t c) noexcept { return qa_sig_at(r, c); });
+                iw_e  = synthesize_quant_tensor(
+                    {kMlaHi, kH}, QType::BF16, QuantLayout::Contiguous,
+                    tag_seed(opt.seed, a + "iw"), 0.05F,
+                    [&](std::uint64_t, std::uint64_t r, std::uint64_t c) noexcept { return iw_sig_at(r, c); });
             }
 
             if (!is_rec_b) {
@@ -1326,9 +1502,12 @@ struct SyntheticGlm5NextGpuArtifact {
             const std::uint64_t HqD  = std::uint64_t{kMlaHeads} * kMlaDq;
             const std::uint64_t HiDi = std::uint64_t{kMlaHi} * kMlaDi;
             if (!rec_b_src) {
+                const SynthSignalFn qi_sig = [&](std::uint64_t, std::uint64_t r, std::uint64_t c) noexcept {
+                    return (r >= HqD) ? iq_sig_at(r - HqD, c) : 0.0F;
+                };
                 auto qi_enc = synthesize_quant_tensor({HqD + HiDi, kMlaRq}, QType::Q8_G32_FP16,
                                                       QuantLayout::RowSplit,
-                                                      tag_seed(opt.seed, a + "qi"), 0.03F);
+                                                      tag_seed(opt.seed, a + "qi"), 0.03F, qi_sig);
                 const auto qi_obj =
                     is_rec_a ? b.add_tensor("obj/" + a + "qi", {HqD + HiDi, kMlaRq},
                                             QType::Q8_G32_FP16, QuantLayout::RowSplit,
@@ -1343,9 +1522,10 @@ struct SyntheticGlm5NextGpuArtifact {
                 auto qb_enc = synthesize_quant_tensor({HqD, kMlaRq}, QType::MXFP8,
                                                       QuantLayout::RowGroupScale,
                                                       tag_seed(opt.seed, a + "qb"), 0.03F);
-                auto iq_enc = synthesize_quant_tensor({HiDi, kMlaRq}, QType::MXFP8,
-                                                      QuantLayout::RowGroupScale,
-                                                      tag_seed(opt.seed, a + "iq"), 0.03F);
+                auto iq_enc = synthesize_quant_tensor(
+                    {HiDi, kMlaRq}, QType::MXFP8, QuantLayout::RowGroupScale,
+                    tag_seed(opt.seed, a + "iq"), 0.03F,
+                    [&](std::uint64_t, std::uint64_t r, std::uint64_t c) noexcept { return iq_sig_at(r, c); });
                 if (is_rec_b) {
                     const auto qbo = b.add_tensor("obj/" + a + "query_b", {HqD, kMlaRq},
                                                   QType::MXFP8, QuantLayout::RowGroupScale,
@@ -1864,11 +2044,18 @@ struct SyntheticGlm5NextGpuArtifact {
         comps << "}";
 
         b.write_to(entry, comps.str());
+        {
+            std::lock_guard<std::mutex> lock(cache().mu);
+            cache().entries.push_back({opt, dir, entry, host_output_head_bf16});
+            owns_dir = false;
+        }
     }
 
     ~SyntheticGlm5NextGpuArtifact() {
-        std::error_code ec;
-        std::filesystem::remove_all(dir, ec);
+        if (owns_dir) {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
     }
 };
 

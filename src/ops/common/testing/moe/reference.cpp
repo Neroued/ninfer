@@ -3,11 +3,13 @@
 #include "common/moe/bucket_hash.h"
 #include "common/quant/csf32.h"
 #include "common/quant/nvfp4.h"
+#include "common/testing/parallel_for.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -335,17 +337,34 @@ void reference_routed_moe_f64(const std::uint16_t* x_bf16, std::int32_t tokens,
         out_hits->assign(static_cast<std::size_t>(spec.experts), 0U);
     }
 
-    std::vector<double> x_row(H);
-    std::vector<double> w_row(std::max(H, I));
-    std::vector<double> mid(I);
+    std::vector<std::int32_t> valid_tokens;
+    valid_tokens.reserve(static_cast<std::size_t>(tokens));
+    for (std::int32_t t = 0; t < tokens; ++t) {
+        if (is_token_valid_host(t, valid_columns, tokens_per_row, active_tokens)) {
+            valid_tokens.push_back(t);
+        }
+    }
+    if (valid_tokens.empty()) { return; }
 
-    // 1. Routed expert contributions
+    std::vector<double> x_f64(static_cast<std::size_t>(tokens) * static_cast<std::size_t>(H), 0.0);
+    for (const std::int32_t t : valid_tokens) {
+        double* dst = x_f64.data() + static_cast<std::size_t>(t) * static_cast<std::size_t>(H);
+        const std::uint16_t* src =
+            x_bf16 + static_cast<std::size_t>(t) * static_cast<std::size_t>(H);
+        for (std::int32_t h = 0; h < H; ++h) {
+            dst[h] = static_cast<double>(bf16_bits_to_float(src[h]));
+        }
+    }
+
+    // 1. Routed expert contributions (expert-major: decode each active expert row ONCE,
+    //    parallelized across I and H to avoid O(T) repeated weight decoding).
     if (subset_kind != ExpertSubsetKind::None) {
-        for (std::int32_t t = 0; t < tokens; ++t) {
-            if (!is_token_valid_host(t, valid_columns, tokens_per_row, active_tokens)) { continue; }
-            for (std::int32_t h = 0; h < H; ++h) {
-                x_row[h] = static_cast<double>(bf16_bits_to_float(x_bf16[t * H + h]));
-            }
+        struct Assignment {
+            std::int32_t token;
+            double coeff;
+        };
+        std::map<std::uint32_t, std::vector<Assignment>> by_phys;
+        for (const std::int32_t t : valid_tokens) {
             for (std::int32_t j = 0; j < K; ++j) {
                 const std::int32_t e = route_ids[t * K + j];
                 if (e < 0) { continue; }
@@ -358,64 +377,129 @@ void reference_routed_moe_f64(const std::uint16_t* x_bf16, std::int32_t tokens,
                 const std::uint32_t phys =
                     experts.expert_indices ? experts.expert_indices[e] : static_cast<std::uint32_t>(e);
                 if (phys == UINT32_MAX) { continue; }
-                const double coeff = static_cast<double>(route_weights[t * K + j]);
-
-                const bool gu_2d = (experts.gate_up_parent->geometry.shape.size() == 2);
-                const bool dn_2d = (experts.down_parent->geometry.shape.size() == 2);
-                const std::uint64_t gu_m = gu_2d ? 0ULL : static_cast<std::uint64_t>(phys);
-                const std::uint64_t dn_m = dn_2d ? 0ULL : static_cast<std::uint64_t>(phys);
-                const std::int32_t gu_r0 = gu_2d ? static_cast<std::int32_t>(phys) * (2 * I) : 0;
-                const std::int32_t dn_r0 = dn_2d ? static_cast<std::int32_t>(phys) * H : 0;
-
-                for (std::int32_t i = 0; i < I; ++i) {
-                    decode_moe_matrix_row_f64(*experts.gate_up_parent, gu_m, gu_r0 + i, w_row.data());
-                    double gate = 0.0;
-                    for (std::int32_t h = 0; h < H; ++h) { gate += w_row[h] * x_row[h]; }
-                    decode_moe_matrix_row_f64(*experts.gate_up_parent, gu_m, gu_r0 + I + i, w_row.data());
-                    double up = 0.0;
-                    for (std::int32_t h = 0; h < H; ++h) { up += w_row[h] * x_row[h]; }
-                    mid[i] = eval_moe_activation_f64(spec.ffn.activation, gate, up);
-                }
-                for (std::int32_t h = 0; h < H; ++h) {
-                    decode_moe_matrix_row_f64(*experts.down_parent, dn_m, dn_r0 + h, w_row.data());
-                    double acc = 0.0;
-                    for (std::int32_t i = 0; i < I; ++i) { acc += w_row[i] * mid[i]; }
-                    out_f64[t * H + h] += coeff * acc;
-                }
+                by_phys[phys].push_back(
+                    Assignment{t, static_cast<double>(route_weights[t * K + j])});
             }
+        }
+
+        const bool gu_2d = (experts.gate_up_parent->geometry.shape.size() == 2);
+        const bool dn_2d = (experts.down_parent->geometry.shape.size() == 2);
+
+        for (const auto& [phys, list] : by_phys) {
+            const std::size_t cnt    = list.size();
+            const std::uint64_t gu_m = gu_2d ? 0ULL : static_cast<std::uint64_t>(phys);
+            const std::uint64_t dn_m = dn_2d ? 0ULL : static_cast<std::uint64_t>(phys);
+            const std::int32_t gu_r0 = gu_2d ? static_cast<std::int32_t>(phys) * (2 * I) : 0;
+            const std::int32_t dn_r0 = dn_2d ? static_cast<std::int32_t>(phys) * H : 0;
+
+            std::vector<double> mid(cnt * static_cast<std::size_t>(I), 0.0);
+            const std::size_t gu_work =
+                cnt * static_cast<std::size_t>(I) * static_cast<std::size_t>(H) * 2U;
+            parallel_for_range(
+                static_cast<std::size_t>(I), gu_work, [&](std::size_t i_begin, std::size_t i_end) {
+                    std::vector<double> g_row(static_cast<std::size_t>(H));
+                    std::vector<double> u_row(static_cast<std::size_t>(H));
+                    for (std::size_t iu = i_begin; iu < i_end; ++iu) {
+                        const auto i = static_cast<std::int32_t>(iu);
+                        decode_moe_matrix_row_f64(*experts.gate_up_parent, gu_m, gu_r0 + i,
+                                                  g_row.data());
+                        decode_moe_matrix_row_f64(*experts.gate_up_parent, gu_m, gu_r0 + I + i,
+                                                  u_row.data());
+                        for (std::size_t k = 0; k < cnt; ++k) {
+                            const double* x_row =
+                                x_f64.data() +
+                                static_cast<std::size_t>(list[k].token) * static_cast<std::size_t>(H);
+                            double gate = 0.0;
+                            double up   = 0.0;
+                            for (std::int32_t h = 0; h < H; ++h) {
+                                gate += g_row[static_cast<std::size_t>(h)] * x_row[h];
+                                up += u_row[static_cast<std::size_t>(h)] * x_row[h];
+                            }
+                            mid[k * static_cast<std::size_t>(I) + iu] =
+                                eval_moe_activation_f64(spec.ffn.activation, gate, up);
+                        }
+                    }
+                });
+
+            const std::size_t dn_work =
+                cnt * static_cast<std::size_t>(H) * static_cast<std::size_t>(I);
+            parallel_for_range(
+                static_cast<std::size_t>(H), dn_work, [&](std::size_t h_begin, std::size_t h_end) {
+                    std::vector<double> d_row(static_cast<std::size_t>(I));
+                    for (std::size_t hu = h_begin; hu < h_end; ++hu) {
+                        const auto h = static_cast<std::int32_t>(hu);
+                        decode_moe_matrix_row_f64(*experts.down_parent, dn_m, dn_r0 + h,
+                                                  d_row.data());
+                        for (std::size_t k = 0; k < cnt; ++k) {
+                            const double* m_row = mid.data() + k * static_cast<std::size_t>(I);
+                            double acc          = 0.0;
+                            for (std::int32_t i = 0; i < I; ++i) {
+                                acc += d_row[static_cast<std::size_t>(i)] * m_row[i];
+                            }
+                            out_f64[static_cast<std::size_t>(list[k].token) *
+                                        static_cast<std::size_t>(H) +
+                                    hu] += list[k].coeff * acc;
+                        }
+                    }
+                });
         }
     }
 
     // 2. Optional Shared Expert contribution (computed once per active token, even for Subset::None)
     if (shared.kind != SharedExpertKind::None) {
-        const auto Is =
-            static_cast<std::int32_t>(shared.down->geometry.shape.back());
-        std::vector<double> w_sh(std::max(H, Is));
-        std::vector<double> mid_sh(Is);
-        for (std::int32_t t = 0; t < tokens; ++t) {
-            if (!is_token_valid_host(t, valid_columns, tokens_per_row, active_tokens)) { continue; }
-            for (std::int32_t h = 0; h < H; ++h) {
-                x_row[h] = static_cast<double>(bf16_bits_to_float(x_bf16[t * H + h]));
-            }
-            const double coeff = (shared.kind == SharedExpertKind::Scaled)
-                                     ? static_cast<double>(shared.coefficients[t])
-                                     : 1.0;
-            for (std::int32_t i = 0; i < Is; ++i) {
-                decode_moe_matrix_row_f64(*shared.gate_up, 0, i, w_sh.data());
-                double gate = 0.0;
-                for (std::int32_t h = 0; h < H; ++h) { gate += w_sh[h] * x_row[h]; }
-                decode_moe_matrix_row_f64(*shared.gate_up, 0, Is + i, w_sh.data());
-                double up = 0.0;
-                for (std::int32_t h = 0; h < H; ++h) { up += w_sh[h] * x_row[h]; }
-                mid_sh[i] = eval_moe_activation_f64(shared.activation, gate, up);
-            }
-            for (std::int32_t h = 0; h < H; ++h) {
-                decode_moe_matrix_row_f64(*shared.down, 0, h, w_sh.data());
-                double acc = 0.0;
-                for (std::int32_t i = 0; i < Is; ++i) { acc += w_sh[i] * mid_sh[i]; }
-                out_f64[t * H + h] += coeff * acc;
-            }
-        }
+        const auto Is       = static_cast<std::int32_t>(shared.down->geometry.shape.back());
+        const std::size_t cnt = valid_tokens.size();
+        std::vector<double> mid_sh(cnt * static_cast<std::size_t>(Is), 0.0);
+
+        const std::size_t gu_work =
+            cnt * static_cast<std::size_t>(Is) * static_cast<std::size_t>(H) * 2U;
+        parallel_for_range(
+            static_cast<std::size_t>(Is), gu_work, [&](std::size_t i_begin, std::size_t i_end) {
+                std::vector<double> g_row(static_cast<std::size_t>(H));
+                std::vector<double> u_row(static_cast<std::size_t>(H));
+                for (std::size_t iu = i_begin; iu < i_end; ++iu) {
+                    const auto i = static_cast<std::int32_t>(iu);
+                    decode_moe_matrix_row_f64(*shared.gate_up, 0, i, g_row.data());
+                    decode_moe_matrix_row_f64(*shared.gate_up, 0, Is + i, u_row.data());
+                    for (std::size_t k = 0; k < cnt; ++k) {
+                        const double* x_row =
+                            x_f64.data() + static_cast<std::size_t>(valid_tokens[k]) *
+                                               static_cast<std::size_t>(H);
+                        double gate = 0.0;
+                        double up   = 0.0;
+                        for (std::int32_t h = 0; h < H; ++h) {
+                            gate += g_row[static_cast<std::size_t>(h)] * x_row[h];
+                            up += u_row[static_cast<std::size_t>(h)] * x_row[h];
+                        }
+                        mid_sh[k * static_cast<std::size_t>(Is) + iu] =
+                            eval_moe_activation_f64(shared.activation, gate, up);
+                    }
+                }
+            });
+
+        const std::size_t dn_work =
+            cnt * static_cast<std::size_t>(H) * static_cast<std::size_t>(Is);
+        parallel_for_range(
+            static_cast<std::size_t>(H), dn_work, [&](std::size_t h_begin, std::size_t h_end) {
+                std::vector<double> d_row(static_cast<std::size_t>(Is));
+                for (std::size_t hu = h_begin; hu < h_end; ++hu) {
+                    const auto h = static_cast<std::int32_t>(hu);
+                    decode_moe_matrix_row_f64(*shared.down, 0, h, d_row.data());
+                    for (std::size_t k = 0; k < cnt; ++k) {
+                        const std::int32_t t = valid_tokens[k];
+                        const double coeff   = (shared.kind == SharedExpertKind::Scaled)
+                                                   ? static_cast<double>(shared.coefficients[t])
+                                                   : 1.0;
+                        const double* m_row  = mid_sh.data() + k * static_cast<std::size_t>(Is);
+                        double acc           = 0.0;
+                        for (std::int32_t i = 0; i < Is; ++i) {
+                            acc += d_row[static_cast<std::size_t>(i)] * m_row[i];
+                        }
+                        out_f64[static_cast<std::size_t>(t) * static_cast<std::size_t>(H) + hu] +=
+                            coeff * acc;
+                    }
+                }
+            });
     }
 }
 

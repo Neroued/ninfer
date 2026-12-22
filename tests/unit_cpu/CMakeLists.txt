@@ -10,7 +10,7 @@ function(ninfer_add_unit_test name)
   endif()
   ninfer_apply_warnings(${name})
   add_test(NAME ${name} COMMAND ${name})
-  set_tests_properties(${name} PROPERTIES TIMEOUT 30)
+  set_tests_properties(${name} PROPERTIES TIMEOUT 30 LABELS "unit_cpu;fast")
 endfunction()
 
 ninfer_add_unit_test(test_core

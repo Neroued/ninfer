@@ -1,4 +1,5 @@
 #include "ninfer/core/weight_view.h"
+#include "ninfer/core/weight_bank.h"
 
 #include <algorithm>
 #include <cmath>
@@ -93,7 +94,9 @@ WeightStorageGeometry weight_storage_geometry(QType format, QuantLayout layout,
     const bool nvfp4_bank = layout == QuantLayout::BatchedBlockScaleK16M128x4;
     const bool fp8_block =
         layout == QuantLayout::BlockScaleM128K128 || layout == QuantLayout::BlockScaleM64K64;
-    const bool matrix_bank = fp8_block || layout == QuantLayout::Csf32 ||
+    const bool exl3 =
+        layout == QuantLayout::Exl3TileNMajor || layout == QuantLayout::Exl3TileKMajor;
+    const bool matrix_bank = exl3 || fp8_block || layout == QuantLayout::Csf32 ||
                              layout == QuantLayout::RowGroupScale ||
                              layout == QuantLayout::RowScale ||
                              layout == QuantLayout::Ix30KMajorPack32;
@@ -105,6 +108,62 @@ WeightStorageGeometry weight_storage_geometry(QType format, QuantLayout layout,
     const auto k        = shape.back();
     const auto matrices = shape.size() == 3 ? shape[0] : 1;
     out.padded_columns  = k;
+    if (exl3) {
+        if (n % 128 || k % 128)
+            throw std::invalid_argument(
+                "EXL3 requires complete 128-element Hadamard blocks on N and K");
+        std::uint64_t bits;
+        switch (format) {
+        case QType::EXL3_MUL1_B2:
+            bits = 2;
+            break;
+        case QType::EXL3_MUL1_B3:
+            bits = 3;
+            break;
+        case QType::EXL3_MUL1_B4:
+            bits = 4;
+            break;
+        default:
+            throw std::invalid_argument("EXL3 tiles require mul1 B2, B3 or B4");
+        }
+        // 16x16 trellis tiles, then one FP16 suh[K] and one FP16 svh[N] per matrix.
+        // code_bytes_per_row measures volume. Only complete tile strips are contiguous.
+        out.group_size         = k;
+        out.code_bytes_per_row = mul(k / 8, bits);
+        out.code_bytes         = mul(out.elements / 8, bits);
+        out.high_offset        = out.code_bytes;
+        out.high_bytes         = mul(mul(matrices, k), 2);
+        out.scale_offset       = add(out.high_offset, out.high_bytes);
+        out.scale_word_bytes   = 2;
+        out.scale_row_bytes    = 2;
+        out.scale_bytes        = mul(mul(matrices, n), 2);
+        out.bytes              = add(out.scale_offset, out.scale_bytes);
+        return out;
+    }
+    if (layout == QuantLayout::RowInterleavedMxfp8 ||
+        (layout == QuantLayout::RowPagedG32_4K && format == QType::MXFP8)) {
+        if (format != QType::MXFP8 || k != 256)
+            throw std::invalid_argument("interleaved MXFP8 requires logical [rows,256]");
+        // Logical K excludes the UE8M0 suffix. Disk pages contain 15 complete rows
+        // followed by 136 zero bytes. Host rows have no gap or trailing scalar.
+        out.group_size         = 32;
+        out.code_bytes_per_row = k;
+        out.scale_word_bytes   = 1;
+        out.scale_row_bytes    = k / 32;
+        out.row_bytes          = k + out.scale_row_bytes;
+        out.code_bytes         = out.elements;
+        out.scale_bytes        = mul(n, out.scale_row_bytes);
+        out.scale_offset       = k;
+        if (layout == QuantLayout::RowPagedG32_4K) {
+            out.alignment     = 4096;
+            out.rows_per_page = 4096 / out.row_bytes;
+            out.page_count    = add(n, out.rows_per_page - 1) / out.rows_per_page;
+            out.bytes         = mul(out.page_count, 4096);
+        } else {
+            out.bytes = mul(n, out.row_bytes);
+        }
+        return out;
+    }
     if (layout == QuantLayout::Csf32) {
         if (format != QType::NVFP4_MUL || n % 32 || k % 16)
             throw std::invalid_argument("CSF32 requires multiplier NVFP4 with N%32=0 and K%16=0");
@@ -426,6 +485,8 @@ std::uint64_t weight_scale_offset(const WeightGeometry& geometry, std::uint64_t 
         geometry.layout == QuantLayout::RowPagedG32_4K)
         return weight_paged_row_offset(geometry, row) + geometry.code_bytes_per_row +
                group * geometry.scale_word_bytes;
+    if (geometry.layout == QuantLayout::RowInterleavedMxfp8)
+        return row * geometry.row_bytes + geometry.scale_offset + group;
     if (geometry.layout == QuantLayout::Csf32)
         throw std::invalid_argument("compressed scales require CSF block addressing");
     if (geometry.layout == QuantLayout::Ix30KMajorPack32) {
@@ -458,7 +519,8 @@ WeightRowPlanes weight_row_planes(const WeightRegion& region) {
     const auto& parent = *region.parent;
     const auto& g      = parent.geometry;
     if (g.layout == QuantLayout::RowPagedG16_4K || g.layout == QuantLayout::RowPagedG32_4K ||
-        g.layout == QuantLayout::Csf32 ||
+        g.layout == QuantLayout::RowInterleavedMxfp8 || g.layout == QuantLayout::Exl3TileNMajor ||
+        g.layout == QuantLayout::Exl3TileKMajor || g.layout == QuantLayout::Csf32 ||
         g.layout == QuantLayout::Ix30KMajorPack32)
         throw std::invalid_argument("encoded weight layout requires its native addressing");
     if (!parent.data || g.shape.size() < 2 || region.begin % g.shape.back() ||
@@ -540,6 +602,31 @@ Weight native_weight(const WeightView& view, float input_scale) {
         out.weight_scale = region.parent->matrix_scales[matrix];
         if (!std::isfinite(out.weight_scale) || out.weight_scale <= 0)
             throw std::invalid_argument("native weight requires a positive finite matrix scale");
+    }
+    if (g.layout == QuantLayout::Exl3TileNMajor || g.layout == QuantLayout::Exl3TileKMajor) {
+        const auto bank =
+            describe_weight_bank(g, {row_begin, 1, row_count, g.shape[g.shape.size() - 2]});
+        out.qdata      = region.parent->data + bank.codes.offset;
+        out.qhigh      = region.parent->data + bank.high.offset;
+        out.scales     = region.parent->data + bank.scales.offset;
+        out.group_size = out.group = out.k;
+        out.scale_dtype            = DType::FP16;
+        out.scale_ne[0]            = out.n;
+        out.scale_nb[0]            = 2;
+        out.scale_nb[1] = out.scale_nb[2] = out.scale_nb[3] = static_cast<std::int64_t>(out.n) * 2;
+        return out;
+    }
+    if (g.layout == QuantLayout::RowInterleavedMxfp8) {
+        out.qdata      = region.parent->data + row_begin * g.row_bytes;
+        out.scales     = region.parent->data + weight_scale_offset(g, row_begin, 0);
+        out.group_size = out.group = 32;
+        out.scale_dtype            = DType::U8;
+        out.scale_ne[0]            = dimension(g.scale_row_bytes);
+        out.scale_ne[1]            = out.n;
+        out.scale_nb[0]            = 1;
+        out.scale_nb[1]            = static_cast<std::int64_t>(g.row_bytes);
+        out.scale_nb[2] = out.scale_nb[3] = out.scale_nb[1] * out.n;
+        return out;
     }
     if (g.layout == QuantLayout::Csf32) {
         if (row_begin % 32 || row_count % 32)

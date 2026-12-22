@@ -61,12 +61,17 @@ Coefficients<Weight> coefficients(int input, int output) {
     return out;
 }
 
-Coefficients<int> fixed_coefficients(int input, int output) {
+Coefficients<int> fixed_coefficients(int input, int output, bool pillow) {
     auto floating = coefficients<double>(input, output);
     Coefficients<int> out{std::move(floating.starts), std::move(floating.offsets), {}, 0};
-    const auto maximum = *std::max_element(floating.weights.begin(), floating.weights.end());
-    while (out.precision < 22 && static_cast<int>(0.5 + maximum * (1 << (out.precision + 1))) < (1 << 15)) {
-        ++out.precision;
+    if (pillow) {
+        out.precision = 22;
+    } else {
+        const auto maximum = *std::max_element(floating.weights.begin(), floating.weights.end());
+        while (out.precision < 22 &&
+               static_cast<int>(0.5 + maximum * (1 << (out.precision + 1))) < (1 << 15)) {
+            ++out.precision;
+        }
     }
     for (const auto weight : floating.weights) {
         const auto scaled = weight * (1 << out.precision);
@@ -77,11 +82,11 @@ Coefficients<int> fixed_coefficients(int input, int output) {
 
 template <bool FixedPoint>
 void resize_impl(decode::Image& input, int height, int width,
-                 const std::function<void()>& checkpoint) {
+                 const std::function<void()>& checkpoint, bool pillow = false) {
     if (input.width == width && input.height == height) { return; }
-    const auto coefficients_for = [](int in_n, int out_n) {
+    const auto coefficients_for = [pillow](int in_n, int out_n) {
         if constexpr (FixedPoint) {
-            return fixed_coefficients(in_n, out_n);
+            return fixed_coefficients(in_n, out_n, pillow);
         } else {
             return coefficients<float>(in_n, out_n);
         }
@@ -167,6 +172,11 @@ void resize_bicubic(decode::Image& input, int height, int width,
 void resize_bicubic_uint8(decode::Image& input, int height, int width,
                           const std::function<void()>& checkpoint) {
     resize_impl<true>(input, height, width, checkpoint);
+}
+
+void resize_bicubic_pillow(decode::Image& input, int height, int width,
+                           const std::function<void()>& checkpoint) {
+    resize_impl<true>(input, height, width, checkpoint, true);
 }
 
 } // namespace ninfer::media

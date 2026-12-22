@@ -12,6 +12,8 @@
 #include <system_error>
 #include <unordered_map>
 
+#include <sys/mman.h>
+
 namespace ninfer::models::common::engram {
 namespace {
 
@@ -96,6 +98,13 @@ public:
         if (bytes > (std::size_t{1} << 30) || bytes % kPage)
             throw std::invalid_argument("Engram page cache requires whole pages up to 1 GiB");
         data_ = HostBuffer(bytes, kPage);
+        if (bytes) {
+#ifdef MADV_HUGEPAGE
+            if (bytes >= (std::size_t{2} << 20)) (void)::madvise(data_.data(), bytes, MADV_HUGEPAGE);
+#endif
+            // Prefault once at init so cold prefill steps never pay minor-fault tax inside I/O.
+            std::memset(data_.data(), 0, bytes);
+        }
         entries_.resize(bytes / kPage);
         index_.reserve(entries_.size());
     }

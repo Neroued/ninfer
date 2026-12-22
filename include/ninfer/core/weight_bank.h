@@ -115,6 +115,10 @@ struct ExpertBankDeviceView {
     std::uint32_t count    = 0;
     MemoryKind memory_kind = MemoryKind::Device;
     std::int32_t device_id = -1;
+    // Optional separate up-projection (w3) bank when gate (w1) and up (w3) carry independent
+    // input transforms (e.g. EXL3 dual suh). When up.codes != nullptr, gate_up holds w1 [I, H]
+    // and up holds w3 [I, H].
+    ExpertMatrixDeviceView up{};
 };
 
 [[nodiscard]] ExpertMatrixEntryLayout plan_expert_matrix(LayoutBuilder&, const WeightBankLayout&);
@@ -131,6 +135,9 @@ struct ExpertBankDeviceView {
                                    float input_scale = 0.0F);
 [[nodiscard]] ExpertMatrixDeviceView device_weight_bank(const WeightBankView& bank);
 [[nodiscard]] ExpertBankDeviceView device_expert_bank(const WeightBankView& gate_up,
+                                                      const WeightBankView& down);
+[[nodiscard]] ExpertBankDeviceView device_expert_bank(const WeightBankView& gate,
+                                                      const WeightBankView& up,
                                                       const WeightBankView& down);
 
 } // namespace ninfer

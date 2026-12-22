@@ -382,8 +382,17 @@ void reference_routed_moe_f64(const std::uint16_t* x_bf16, std::int32_t tokens,
             }
         }
 
-        const bool gu_2d = (experts.gate_up_parent->geometry.shape.size() == 2);
-        const bool dn_2d = (experts.down_parent->geometry.shape.size() == 2);
+        const bool gu_2d   = (experts.gate_up_parent->geometry.shape.size() == 2);
+        const bool dn_2d   = (experts.down_parent->geometry.shape.size() == 2);
+        const bool is_exl3 = (experts.gate_up_parent->geometry.layout == QuantLayout::Exl3TileNMajor ||
+                              experts.gate_up_parent->geometry.layout == QuantLayout::Exl3TileKMajor);
+
+        const auto exl3_bits = [](QType qt) -> int {
+            if (qt == QType::EXL3_MUL1_B2) return 2;
+            if (qt == QType::EXL3_MUL1_B3) return 3;
+            if (qt == QType::EXL3_MUL1_B4) return 4;
+            throw std::invalid_argument("reference_routed_moe_f64: invalid EXL3 QType");
+        };
 
         for (const auto& [phys, list] : by_phys) {
             const std::size_t cnt    = list.size();
@@ -393,6 +402,80 @@ void reference_routed_moe_f64(const std::uint16_t* x_bf16, std::int32_t tokens,
             const std::int32_t dn_r0 = dn_2d ? static_cast<std::int32_t>(phys) * H : 0;
 
             std::vector<double> mid(cnt * static_cast<std::size_t>(I), 0.0);
+            if (is_exl3) {
+                if (!experts.up_parent) {
+                    throw std::invalid_argument(
+                        "reference_routed_moe_f64: EXL3 requires separate up_parent");
+                }
+                const auto decode_exl3_expert = [&](const WeightParent& parent, std::int32_t n_dim,
+                                                    std::int32_t k_dim) {
+                    const auto& g            = parent.geometry;
+                    const int bits           = exl3_bits(g.format);
+                    const std::uint64_t cpm  = static_cast<std::uint64_t>(n_dim) *
+                                              static_cast<std::uint64_t>(k_dim) *
+                                              static_cast<std::uint64_t>(bits) / 8ULL;
+                    const auto* trellis = reinterpret_cast<const std::uint16_t*>(
+                        parent.data + static_cast<std::uint64_t>(phys) * cpm);
+                    const auto* suh = reinterpret_cast<const std::uint16_t*>(
+                        parent.data + g.high_offset +
+                        static_cast<std::uint64_t>(phys) * static_cast<std::uint64_t>(k_dim) * 2ULL);
+                    const auto* svh = reinterpret_cast<const std::uint16_t*>(
+                        parent.data + g.scale_offset +
+                        static_cast<std::uint64_t>(phys) * static_cast<std::uint64_t>(n_dim) * 2ULL);
+                    std::vector<double> kn;
+                    decode_exl3_matrix_f64(trellis, suh, svh, k_dim, n_dim, bits, g.layout, kn);
+                    return kn;
+                };
+                const auto w1_kn = decode_exl3_expert(*experts.gate_up_parent, I, H);
+                const auto w3_kn = decode_exl3_expert(*experts.up_parent, I, H);
+                const auto w2_kn = decode_exl3_expert(*experts.down_parent, H, I);
+                const std::size_t gu_work =
+                    cnt * static_cast<std::size_t>(I) * static_cast<std::size_t>(H) * 2U;
+                parallel_for_range(
+                    static_cast<std::size_t>(I), gu_work,
+                    [&](std::size_t i_begin, std::size_t i_end) {
+                        for (std::size_t iu = i_begin; iu < i_end; ++iu) {
+                            for (std::size_t k = 0; k < cnt; ++k) {
+                                const double* x_row =
+                                    x_f64.data() + static_cast<std::size_t>(list[k].token) *
+                                                       static_cast<std::size_t>(H);
+                                double gate = 0.0;
+                                double up   = 0.0;
+                                for (std::int32_t h = 0; h < H; ++h) {
+                                    const std::size_t idx =
+                                        static_cast<std::size_t>(h) * static_cast<std::size_t>(I) +
+                                        iu;
+                                    gate += w1_kn[idx] * x_row[h];
+                                    up += w3_kn[idx] * x_row[h];
+                                }
+                                mid[k * static_cast<std::size_t>(I) + iu] =
+                                    eval_moe_activation_f64(spec.ffn.activation, gate, up);
+                            }
+                        }
+                    });
+                const std::size_t dn_work =
+                    cnt * static_cast<std::size_t>(H) * static_cast<std::size_t>(I);
+                parallel_for_range(
+                    static_cast<std::size_t>(H), dn_work,
+                    [&](std::size_t h_begin, std::size_t h_end) {
+                        for (std::size_t hu = h_begin; hu < h_end; ++hu) {
+                            for (std::size_t k = 0; k < cnt; ++k) {
+                                const double* m_row = mid.data() + k * static_cast<std::size_t>(I);
+                                double acc          = 0.0;
+                                for (std::int32_t i = 0; i < I; ++i) {
+                                    acc += w2_kn[static_cast<std::size_t>(i) *
+                                                     static_cast<std::size_t>(H) +
+                                                 hu] *
+                                           m_row[i];
+                                }
+                                out_f64[static_cast<std::size_t>(list[k].token) *
+                                            static_cast<std::size_t>(H) +
+                                        hu] += list[k].coeff * acc;
+                            }
+                        }
+                    });
+                continue;
+            }
             const std::size_t gu_work =
                 cnt * static_cast<std::size_t>(I) * static_cast<std::size_t>(H) * 2U;
             parallel_for_range(

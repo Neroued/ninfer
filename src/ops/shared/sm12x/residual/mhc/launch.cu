@@ -255,6 +255,13 @@ void launch_typed(Form form, Operands o, Plan p, void* scratch, const ExecutionV
 
 void launch(Form form, const Dispatch& dispatch, const ExecutionView& e) {
     const auto& [o, p, scratch] = dispatch;
+    if (o.projection_type == DType::FP32 || o.external_pre_mix != nullptr ||
+        o.next_pre != nullptr || o.parameters.round_pre_collapse_to_bf16 ||
+        o.collapse_pre_mix != nullptr || o.round_collapse_to_bf16 ||
+        o.collapsed_pre_norm_out != nullptr) {
+        throw std::logic_error(
+            "mhc: interleaved pre_mix / FP32 projection extensions not yet implemented on sm12x");
+    }
     if (p.method == Method::Generic) {
         launch_generic(form, o, scratch, e);
         return;

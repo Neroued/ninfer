@@ -1,0 +1,240 @@
+#include "common/attention/csa_operands.h"
+#include "common/base/operands.h"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <stdexcept>
+#include <string>
+
+namespace ninfer::ops::common {
+namespace {
+
+std::size_t align_up_256(std::size_t n) noexcept { return (n + 255ULL) & ~255ULL; }
+
+void require_csa(bool cond, const char* op, const char* msg) {
+    if (!cond) { throw std::invalid_argument(std::string(op) + ": " + msg); }
+}
+
+bool is_valid_compressed_kv_quant(context::KvQuantFormat q, std::int32_t head_dim) noexcept {
+    switch (q) {
+    case context::KvQuantFormat::None:
+        return head_dim > 0 && (head_dim % 32) == 0;
+    case context::KvQuantFormat::Fp8Group128Ue8m0:
+        return head_dim > 0 && (head_dim % 128) == 0;
+    case context::KvQuantFormat::Nvfp4Group16Ue4m3:
+        return head_dim > 0 && (head_dim % 16) == 0;
+    default:
+        return false;
+    }
+}
+
+bool is_valid_index_k_quant(context::KvQuantFormat q, std::int32_t index_dim) noexcept {
+    switch (q) {
+    case context::KvQuantFormat::None:
+        return index_dim > 0 && (index_dim % 32) == 0;
+    case context::KvQuantFormat::Fp8Group128Ue8m0:
+        return index_dim > 0 && (index_dim % 128) == 0;
+    case context::KvQuantFormat::Mxfp4Group32Ue8m0:
+        return index_dim > 0 && (index_dim % 32) == 0;
+    default:
+        return false;
+    }
+}
+
+} // namespace
+
+bool is_valid_csa2_kv_format(const Csa2KvFormat& fmt, std::int32_t head_dim,
+                             std::int32_t index_dim) noexcept {
+    if (fmt.page_tokens == 0 || !std::has_single_bit(fmt.page_tokens)) { return false; }
+    if (fmt.swa_slot_bytes(head_dim) == 0) { return false; }
+    if (!is_valid_compressed_kv_quant(fmt.compressed_kv_quant, head_dim)) { return false; }
+    if (index_dim > 0 && !is_valid_index_k_quant(fmt.index_k_quant, index_dim)) { return false; }
+    return true;
+}
+
+void validate_csa2_compressed_track(const Csa2CompressedTrackBinding& binding,
+                                    const Csa2KvFormat& kv_format, std::int32_t head_dim,
+                                    std::int32_t index_dim, std::int32_t compress_ratio,
+                                    std::int32_t exec_device, const char* op_name) {
+    const auto& tr = binding.track;
+    require_csa(compress_ratio > 0, op_name, "compressed track requires compress_ratio > 0");
+    require_csa(tr.arena_base.data != nullptr && tr.arena_base.bytes > 0 &&
+                    is_device_memory(tr.arena_base.kind) &&
+                    (exec_device < 0 || tr.arena_base.device_id == exec_device),
+                op_name, "compressed track arena_base invalid");
+    require_csa(tr.residency == context::TrackResidency::DeviceResident, op_name,
+                "compressed track must be DeviceResident");
+    require_csa(tr.block_tokens == kv_format.page_tokens &&
+                    (tr.block_tokens % static_cast<std::uint32_t>(compress_ratio)) == 0,
+                op_name, "compressed track block_tokens must match kv_format and divide by ratio");
+    require_csa(tr.cp_size >= 1U && tr.cp_rank < tr.cp_size, op_name,
+                "compressed track invalid cp_rank/cp_size");
+    require_csa(tr.num_planes <= kMaxPagedTrackPlanes, op_name,
+                "compressed track num_planes exceeds kMaxPagedTrackPlanes");
+    require_csa(binding.plane_base + 4U <= tr.num_planes, op_name,
+                "compressed track plane_base + 4 exceeds num_planes");
+    require_csa(tr.page_table.data != nullptr && tr.page_table.dtype == DType::I32 &&
+                    tr.page_table.is_contiguous() && tr.max_pages_per_seq > 0 &&
+                    tr.page_table.ne[0] == static_cast<std::int32_t>(tr.max_pages_per_seq) &&
+                    tr.page_table.ne[1] >= 1 && tr.page_table.ne[2] == 1 &&
+                    tr.page_table.ne[3] == 1,
+                op_name, "compressed track page_table must be contiguous I32 [max_pages, rows]");
+    check_device_tensor(tr.page_table, "page_table", exec_device, op_name, false);
+
+    const auto& p_kv  = tr.planes[binding.plane_base + 0];
+    const auto& p_kvs = tr.planes[binding.plane_base + 1];
+    const auto& p_ik  = tr.planes[binding.plane_base + 2];
+    const auto& p_iks = tr.planes[binding.plane_base + 3];
+    require_csa(binding.layer_idx < p_kv.layers && binding.layer_idx < p_ik.layers, op_name,
+                "compressed track layer_idx out of range");
+    require_csa(p_kv.leading_extent == static_cast<std::uint32_t>(head_dim) &&
+                    p_kv.tokens_per_row == static_cast<std::uint32_t>(compress_ratio) &&
+                    p_kv.quant == kv_format.compressed_kv_quant,
+                op_name, "compressed KV code plane geometry or quant mismatch");
+    require_csa(p_ik.leading_extent == static_cast<std::uint32_t>(index_dim) &&
+                    p_ik.tokens_per_row == static_cast<std::uint32_t>(compress_ratio) &&
+                    p_ik.quant == kv_format.index_k_quant,
+                op_name, "index K code plane geometry or quant mismatch");
+    if (kv_format.compressed_kv_quant != context::KvQuantFormat::None) {
+        const std::uint32_t g =
+            kv_format.compressed_kv_quant == context::KvQuantFormat::Nvfp4Group16Ue4m3 ? 16U : 128U;
+        require_csa(binding.layer_idx < p_kvs.layers &&
+                        p_kvs.leading_extent == static_cast<std::uint32_t>(head_dim) / g &&
+                        p_kvs.tokens_per_row == static_cast<std::uint32_t>(compress_ratio),
+                    op_name, "compressed KV scale plane geometry mismatch");
+    }
+    if (kv_format.index_k_quant != context::KvQuantFormat::None) {
+        const std::uint32_t g =
+            kv_format.index_k_quant == context::KvQuantFormat::Mxfp4Group32Ue8m0 ? 32U : 128U;
+        require_csa(binding.layer_idx < p_iks.layers &&
+                        p_iks.leading_extent == static_cast<std::uint32_t>(index_dim) / g &&
+                        p_iks.tokens_per_row == static_cast<std::uint32_t>(compress_ratio),
+                    op_name, "index K scale plane geometry mismatch");
+    }
+}
+
+void validate_csa2_swa_ring_view(const Csa2SwaRingStateView& swa, std::int32_t expected_batch,
+                                 std::int32_t exec_device, const char* op_name) {
+    require_csa(swa.cp_size >= 1U && swa.cp_rank < swa.cp_size, op_name,
+                "swa ring invalid cp_rank/cp_size");
+    require_csa(swa.swa_ring_slots > 0 && swa.head_dim > 0, op_name,
+                "swa ring invalid swa_ring_slots or head_dim");
+    Csa2KvFormat fmt{};
+    fmt.swa_kv_quant            = swa.quant;
+    const std::size_t slot_b    = fmt.swa_slot_bytes(swa.head_dim);
+    require_csa(slot_b > 0, op_name, "unsupported SWA ring KvQuantFormat");
+    const std::size_t local_slots =
+        (static_cast<std::size_t>(swa.swa_ring_slots) + swa.cp_size - 1U) / swa.cp_size;
+    const std::size_t needed_bytes = local_slots * slot_b;
+    validate_state_image_batch(swa.state, swa.swa_field, swa.layer_idx, expected_batch,
+                               needed_bytes, exec_device, op_name);
+}
+
+void validate_csa2_temp_swa_buffer(const Csa2TempSwaBuffer& buf, bool is_ragged,
+                                   std::int32_t tokens_or_t, std::int32_t batch_or_1,
+                                   std::int32_t exec_device, const char* op_name) {
+    Csa2KvFormat fmt{};
+    fmt.swa_kv_quant         = buf.quant;
+    const std::size_t slot_b = fmt.swa_slot_bytes(buf.head_dim);
+    require_csa(slot_b > 0, op_name, "temp_swa unsupported KvQuantFormat or head_dim");
+    check_contiguous_dtype(buf.data, DType::U8, "temp_swa", exec_device, op_name, true);
+    if (is_ragged) {
+        require_csa(buf.data.ne[0] == static_cast<std::int32_t>(slot_b) &&
+                        buf.data.ne[1] == tokens_or_t && buf.data.ne[2] == 1 &&
+                        buf.data.ne[3] == 1,
+                    op_name, "temp_swa ragged shape must be U8 [slot_bytes, N]");
+    } else {
+        require_csa(buf.data.ne[0] == static_cast<std::int32_t>(slot_b) &&
+                        buf.data.ne[1] == tokens_or_t && buf.data.ne[2] == batch_or_1 &&
+                        buf.data.ne[3] == 1,
+                    op_name, "temp_swa batched shape must be U8 [slot_bytes, T, B]");
+    }
+}
+
+void validate_csa2_ca_state_view(const Csa2CaStateView& ca, std::int32_t head_dim,
+                                 std::int32_t compress_ratio, std::int32_t expected_batch,
+                                 std::int32_t exec_device, const char* op_name) {
+    require_csa(compress_ratio > 1, op_name, "ca_state requires compress_ratio > 1");
+    require_csa(ca.ca_slots >= compress_ratio, op_name, "ca_slots must be >= compress_ratio");
+    const std::size_t bytes =
+        static_cast<std::size_t>(head_dim) * static_cast<std::size_t>(ca.ca_slots) * sizeof(float);
+    validate_state_image_batch(ca.state, ca.ca_kv_field, ca.layer_idx, expected_batch, bytes,
+                               exec_device, op_name);
+    validate_state_image_batch(ca.state, ca.ca_score_field, ca.layer_idx, expected_batch, bytes,
+                               exec_device, op_name);
+}
+
+void validate_csa2_rope_spec(const RopeSpec& spec, std::int32_t head_dim, const char* op_name) {
+    require_csa(head_dim > 0, op_name, "invalid head_dim");
+    const std::int32_t rdim = spec.rotary_dim == 0 ? head_dim : spec.rotary_dim;
+    require_csa(rdim > 0 && (rdim & 1) == 0 && rdim <= head_dim, op_name, "invalid rotary_dim");
+    require_csa(spec.rotary_offset >= 0 && spec.rotary_offset + rdim <= head_dim, op_name,
+                "rotary_offset + rotary_dim exceeds head_dim");
+    require_csa(std::isfinite(spec.theta) && spec.theta > 0.0F, op_name,
+                "rope theta must be positive finite");
+    require_csa(std::isfinite(spec.attention_scale) && spec.attention_scale > 0.0F, op_name,
+                "rope attention_scale must be positive finite");
+}
+
+std::size_t compute_csa2_indexer_workspace_bytes(Csa2IndexerGeometry geometry,
+                                                 context::KvQuantFormat index_k_quant,
+                                                 std::int32_t batch_size, std::int32_t min_tokens,
+                                                 std::int32_t max_tokens, std::int32_t sm_count) {
+    constexpr const char* kOp = "csa2_sparse_indexer_workspace";
+    require_csa(geometry.valid(), kOp, "invalid Csa2IndexerGeometry");
+    require_csa(is_valid_index_k_quant(index_k_quant, geometry.head_dim), kOp,
+                "unsupported index_k_quant");
+    require_csa(batch_size >= 1 && min_tokens >= 1 && max_tokens >= min_tokens && sm_count > 0,
+                kOp, "invalid batch/token/sm_count range");
+
+    // O(1) strictly independent of context length L:
+    //  - Quantized query scratch: max_q * H_I * (D bytes + scale bytes)
+    //  - Per-CTA split-K top-k partial merge buffer bounded by sm_count * top_k * 8 B
+    //  - Optional candidate block partial merge buffer bounded by sm_count * candidate_topk * 8 B
+    const std::size_t max_q =
+        static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(max_tokens);
+    const std::size_t q_bytes =
+        align_up_256(max_q * static_cast<std::size_t>(geometry.index_heads) *
+                     (static_cast<std::size_t>(geometry.head_dim) + 4ULL));
+    const std::size_t splits =
+        std::min<std::size_t>(static_cast<std::size_t>(sm_count) * 4ULL,
+                              std::max<std::size_t>(max_q * 8ULL, 64ULL));
+    const std::size_t slot_merge =
+        align_up_256(splits * static_cast<std::size_t>(geometry.top_k) * sizeof(std::uint64_t));
+    const std::size_t cand_merge =
+        geometry.candidate_topk_blocks > 0
+            ? align_up_256(splits * static_cast<std::size_t>(geometry.candidate_topk_blocks) *
+                           sizeof(std::uint64_t))
+            : 0ULL;
+    return q_bytes + slot_merge + cand_merge;
+}
+
+std::size_t compute_csa2_attention_workspace_bytes(Csa2Geometry geometry,
+                                                   const Csa2KvFormat& kv_format,
+                                                   std::int32_t batch_size,
+                                                   std::int32_t min_tokens,
+                                                   std::int32_t max_tokens,
+                                                   std::int32_t sm_count) {
+    constexpr const char* kOp = "csa2_attention_workspace";
+    require_csa(geometry.valid(), kOp, "invalid Csa2Geometry");
+    require_csa(is_valid_csa2_kv_format(kv_format, geometry.head_dim,
+                                        geometry.compress_ratio > 0 ? geometry.index_dim : 0),
+                kOp, "invalid Csa2KvFormat");
+    require_csa(batch_size >= 1 && min_tokens >= 1 && max_tokens >= min_tokens && sm_count > 0,
+                kOp, "invalid batch/token/sm_count range");
+
+    // O(1) dynamic Split-KV workspace bounded strictly by (Hq, D, max_q, sm_count):
+    //   max_splits = clamp(ceil(sm_count * 2 / max_q), 1, 16)
+    //   partials = max_q * max_splits * Hq * (head_dim + 1) * sizeof(float)
+    const std::size_t max_q =
+        static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(max_tokens);
+    const std::size_t max_splits = std::clamp<std::size_t>(
+        (static_cast<std::size_t>(sm_count) * 2ULL + max_q - 1ULL) / max_q, 1ULL, 16ULL);
+    const std::size_t partial_elems = max_q * max_splits *
+                                      static_cast<std::size_t>(geometry.query_heads) *
+                                      static_cast<std::size_t>(geometry.head_dim + 1);
+    return align_up_256(partial_elems * sizeof(float));
+}
+
+} // namespace ninfer::ops::common

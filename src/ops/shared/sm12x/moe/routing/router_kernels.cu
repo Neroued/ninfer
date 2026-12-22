@@ -795,8 +795,10 @@ void launch_route_tokens(const __nv_bfloat16* x, std::int32_t tokens, const MoeR
         launch_topk.template operator()<MoeRoutingKind::TopKSoftmax>();
     } else if (spec.kind == MoeRoutingKind::TopKSigmoid) {
         launch_topk.template operator()<MoeRoutingKind::TopKSigmoid>();
-    } else {
+    } else if (spec.kind == MoeRoutingKind::GroupLimitedTopK) {
         launch_topk.template operator()<MoeRoutingKind::GroupLimitedTopK>();
+    } else {
+        throw std::logic_error("route_tokens: TopKSqrtSoftplus not yet implemented on sm12x");
     }
 }
 

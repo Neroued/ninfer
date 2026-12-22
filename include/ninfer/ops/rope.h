@@ -26,11 +26,14 @@ struct RopeSpec {
     std::array<std::int32_t, 3> mrope_sections = {0, 0, 0}; // 3D M-RoPE [T,3]: {0,0,0}=unbounded interleaved (i%3), else sections
     bool mrope_interleaved                    = false;   // 3D M-RoPE with non-zero sections: false=contiguous, true=bounded interleaved
     bool vision_2d_swap_axes                  = false;   // 2D [T,2]: false => first half axis 0, second half axis 1; true => axis 1 then axis 0
+    std::int32_t rotary_offset                = 0;       // Feature offset in [0, head_dim - rotary_dim] (e.g. 448 for tail-64 of 512)
+    bool inverse                              = false;   // true => conjugate rotation (sin -> -sin) for post-attention inverse RoPE
 };
 
 // In-place RoPE on Q and K (or single tensor X).
 // q, k, x: Device BF16 [head_dim, heads, T] (or [head_dim, heads, W, B]), contiguous features & heads,
-// optional padded token stride.
+// optional padded token stride. Supports arbitrary head_dim (including head_dim = 512), non-zero
+// rotary_offset (untouched features outside [rotary_offset, rotary_offset + rotary_dim)), and inverse.
 // positions: contiguous Device I32:
 //   - 1D: [T] or [W, B] (product == total_tokens)
 //   - 2D vision: [T, 2]

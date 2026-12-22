@@ -791,6 +791,10 @@ void run_route_tokens_impl(const Tensor& x, const MoeRoutingSpec& spec,
                            bool trigger_pdl) {
     common::validate_routing_tensors(x, spec, weights, &routes, shared_coefficients,
                                      exec.device_id(), opts);
+    if (weights.image_token_mask.data != nullptr) {
+        throw std::logic_error(
+            "route_tokens: image_token_mask / correction_bias_vl not yet implemented on sm12x");
+    }
     const std::int32_t T = x.ne[1];
     const auto ctrl_rows =
         spec.experts + ((spec.kind == MoeRoutingKind::TopKSoftmax && spec.has_shared_gate) ? 1 : 0);

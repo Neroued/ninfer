@@ -32,6 +32,9 @@ constexpr std::array kFormats = {
     std::pair{QType::INT4_ROW_FP32, std::string_view{"int4_row_fp32"}},
     std::pair{QType::INT4_G128_FP32, std::string_view{"int4_g128_fp32"}},
     std::pair{QType::INT4_G256_FP32, std::string_view{"int4_g256_fp32"}},
+    std::pair{QType::EXL3_MUL1_B2, std::string_view{"exl3_mul1_b2"}},
+    std::pair{QType::EXL3_MUL1_B3, std::string_view{"exl3_mul1_b3"}},
+    std::pair{QType::EXL3_MUL1_B4, std::string_view{"exl3_mul1_b4"}},
 };
 
 constexpr std::array kLayouts = {
@@ -48,6 +51,9 @@ constexpr std::array kLayouts = {
     std::pair{QuantLayout::RowGroupScale, std::string_view{"row_group_scale_v1"}},
     std::pair{QuantLayout::Ix30KMajorPack32, std::string_view{"ix30_kmajor_pack32_v1"}},
     std::pair{QuantLayout::RowPagedG32_4K, std::string_view{"row_paged_g32_4k_v1"}},
+    std::pair{QuantLayout::Exl3TileNMajor, std::string_view{"exl3_tile_nmajor_v1"}},
+    std::pair{QuantLayout::Exl3TileKMajor, std::string_view{"exl3_tile_kmajor_v1"}},
+    std::pair{QuantLayout::RowInterleavedMxfp8, std::string_view{"row_interleaved_mxfp8_v1"}},
 };
 
 } // namespace

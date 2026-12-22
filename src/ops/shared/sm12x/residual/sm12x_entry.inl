@@ -3,6 +3,8 @@
 #include "ninfer/ops/residual/dynamic_grouped_conv.h"
 #include "ninfer/ops/residual/gated_residual.h"
 #include "ninfer/ops/residual/mhc.h"
+#include "ninfer/ops/residual/engram.h"
+#include "common/residual/engram_operands.h"
 #include "shared/sm12x/residual/mhc/launch.h"
 #include "ninfer/ops/residual/ple.h"
 #include "common/residual/operands.h"
@@ -305,9 +307,15 @@ std::size_t mhc_post_mean_norm_workspace_capacity_bytes(MhcGeometry g, int first
 }
 
 void mhc_pre(const Tensor& x, const MhcPreWeights& w, const MhcParams& p, MhcPreOutputs& out,
-             WorkspaceArena& workspace, const ExecutionView& exec) {
-    run_mhc({.form = MhcForm::Pre, .input = x, .weights = &w, .params = &p, .out = &out}, workspace,
-            exec);
+             WorkspaceArena& workspace, const ExecutionView& exec,
+             const Tensor* external_pre_mix) {
+    run_mhc({.form             = MhcForm::Pre,
+             .input            = x,
+             .weights          = &w,
+             .params           = &p,
+             .out              = &out,
+             .external_pre_mix = external_pre_mix},
+            workspace, exec);
 }
 
 void mhc_post(const Tensor& x, const Tensor& block, const MhcCoefficients& c, Tensor& updated,
@@ -317,36 +325,73 @@ void mhc_post(const Tensor& x, const Tensor& block, const MhcCoefficients& c, Te
 }
 
 void mhc_expand_pre(const Tensor& x, const MhcPreWeights& w, const MhcParams& p, Tensor& residual,
-                    MhcPreOutputs& out, WorkspaceArena& workspace, const ExecutionView& exec) {
-    run_mhc({MhcForm::ExpandPre, x, nullptr, nullptr, &w, &p, &residual, &out}, workspace, exec);
+                    MhcPreOutputs& out, WorkspaceArena& workspace, const ExecutionView& exec,
+                    const Tensor* external_pre_mix) {
+    run_mhc({.form             = MhcForm::ExpandPre,
+             .input            = x,
+             .weights          = &w,
+             .params           = &p,
+             .updated          = &residual,
+             .out              = &out,
+             .external_pre_mix = external_pre_mix},
+            workspace, exec);
 }
 
 void mhc_post_pre(const Tensor& x, const Tensor& block, const MhcCoefficients& c,
                   const MhcPreWeights& w, const MhcParams& p, Tensor& updated, MhcPreOutputs& out,
-                  WorkspaceArena& workspace, const ExecutionView& exec, const Tensor* tap) {
-    run_mhc({.form    = MhcForm::PostPre,
-             .input   = x,
-             .block   = &block,
-             .coeff   = &c,
-             .weights = &w,
-             .params  = &p,
-             .updated = &updated,
-             .out     = &out,
-             .tap     = tap},
+                  WorkspaceArena& workspace, const ExecutionView& exec, const Tensor* tap,
+                  const Tensor* external_pre_mix) {
+    run_mhc({.form             = MhcForm::PostPre,
+             .input            = x,
+             .block            = &block,
+             .coeff            = &c,
+             .weights          = &w,
+             .params           = &p,
+             .updated          = &updated,
+             .out              = &out,
+             .tap              = tap,
+             .external_pre_mix = external_pre_mix},
             workspace, exec);
 }
 
 void mhc_post_mean_norm(const Tensor& x, const Tensor& block, const MhcCoefficients& c,
                         const Tensor& gamma, float epsilon, Tensor& hidden,
-                        WorkspaceArena& workspace, const ExecutionView& exec) {
-    run_mhc({.form    = MhcForm::PostMeanNorm,
-             .input   = x,
-             .block   = &block,
-             .coeff   = &c,
-             .gamma   = &gamma,
-             .epsilon = epsilon,
-             .hidden  = &hidden},
+                        WorkspaceArena& workspace, const ExecutionView& exec,
+                        const Tensor* collapse_pre_mix, bool round_collapse_to_bf16,
+                        Tensor* collapsed_pre_norm_out) {
+    run_mhc({.form                   = MhcForm::PostMeanNorm,
+             .input                  = x,
+             .block                  = &block,
+             .coeff                  = &c,
+             .gamma                  = &gamma,
+             .epsilon                = epsilon,
+             .hidden                 = &hidden,
+             .collapse_pre_mix       = collapse_pre_mix,
+             .round_collapse_to_bf16 = round_collapse_to_bf16,
+             .collapsed_pre_norm_out = collapsed_pre_norm_out},
             workspace, exec);
+}
+
+// ============================================================================
+// Engram Conditional N-gram Memory (Wave 0 contract stubs -> Wave 3A W-S-Engram)
+// ============================================================================
+void engram_mxfp8_dequant(const Tensor& packed_rows, std::int32_t num_hash_cols,
+                          std::int32_t row_dim, Tensor& out_bf16, const ExecutionView& exec) {
+    if (!exec.valid()) { throw std::invalid_argument("engram_mxfp8_dequant: invalid ExecutionView"); }
+    (void)common::validate_engram_mxfp8_dequant(packed_rows, num_hash_cols, row_dim, out_bf16,
+                                                exec.device_id());
+    throw std::logic_error("engram_mxfp8_dequant: not yet implemented on sm12x");
+}
+
+void engram_gated_residual(const Tensor& key, const Tensor& value, const Tensor& qk_weight,
+                           const Tensor& residual, const Tensor& active_mask,
+                           EngramGateParams params, Tensor& out, const ExecutionView& exec) {
+    if (!exec.valid()) {
+        throw std::invalid_argument("engram_gated_residual: invalid ExecutionView");
+    }
+    (void)common::validate_engram_gated_residual(key, value, qk_weight, residual, active_mask,
+                                                 params, out, exec.device_id());
+    throw std::logic_error("engram_gated_residual: not yet implemented on sm12x");
 }
 
 } // namespace ninfer::ops

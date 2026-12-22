@@ -3439,4 +3439,31 @@ void increment_token_counts_batch(const Tensor& token_ids, const Tensor& valid_c
     CUDA_CHECK(cudaGetLastError());
 }
 
+std::size_t dspark_markov_candidates_workspace_capacity_bytes(std::int32_t physical_rows,
+                                                              std::int32_t max_batch,
+                                                              std::int32_t candidates,
+                                                              CandidateFormat format) {
+    return vocabulary_candidates_workspace_capacity_bytes(physical_rows, max_batch, candidates,
+                                                          format);
+}
+
+void dspark_markov_candidates(const Tensor&, const Tensor&, const Weight&, std::int32_t,
+                              std::int32_t, const SamplingConfig*, const Tensor&, std::int32_t,
+                              const Tensor&, CandidateFormat, Tensor&, WorkspaceArena&,
+                              const ExecutionView&) {
+    throw std::logic_error("dspark_markov_candidates: not yet implemented on CUDA target");
+}
+
+void dspark_confidence_head(const Tensor&, const Tensor&, const Tensor&, Tensor&,
+                            const ExecutionView&) {
+    throw std::logic_error("dspark_confidence_head: not yet implemented on CUDA target");
+}
+
+void accept_vocabulary_candidates_exact(const Tensor&, const SamplingConfig*, const Tensor&,
+                                        const Tensor&, const Tensor&, const Tensor&, const Tensor&,
+                                        const Tensor&, Tensor&, Tensor&, const LogprobOutputs&,
+                                        const Tensor&, const ExecutionView&) {
+    throw std::logic_error("accept_vocabulary_candidates_exact: not yet implemented on CUDA target");
+}
+
 } // namespace ninfer::ops

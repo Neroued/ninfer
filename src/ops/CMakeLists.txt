@@ -6,8 +6,10 @@ add_library(ninfer_ops_common STATIC
   common/attention/indexer_operands.cpp
   common/attention/qsa_operands.cpp
   common/attention/kpool_mla_operands.cpp
+  common/attention/csa_operands.cpp
   common/residual/operands.cpp
   common/residual/mhc_operands.cpp
+  common/residual/engram_operands.cpp
   common/linear_attention/operands.cpp
   common/linear_attention/replay_layout.cpp
   common/moe/operands.cpp
@@ -24,9 +26,11 @@ add_library(ninfer_ops_test_support STATIC
   common/testing/base/reference.cpp
   common/testing/attention/reference.cpp
   common/testing/attention/kpool_mla_reference.cpp
+  common/testing/attention/csa_reference.cpp
   common/testing/linear_attention/reference.cpp
   common/testing/moe/reference.cpp
   common/testing/residual/mhc_reference.cpp
+  common/testing/residual/engram_reference.cpp
   common/testing/residual/reference.cpp)
 target_link_libraries(ninfer_ops_test_support
   PUBLIC ninfer_ops_common)

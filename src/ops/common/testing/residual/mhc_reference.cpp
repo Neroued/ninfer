@@ -43,17 +43,25 @@ void sinkhorn(double* c, int s, double eps, int iterations) {
 } // namespace
 
 MhcReferencePre reference_mhc_pre_f64(MhcGeometry g, std::span<const std::uint16_t> residual,
-                                      const MhcPreWeights& w, const MhcParams& p) {
+                                      const MhcPreWeights& w, const MhcParams& p,
+                                      std::span<const float> external_pre_mix) {
     const int s = g.streams, h = g.hidden, k = g.residual_width(), rows = g.projection_rows();
     const std::size_t count = residual.size() / k;
     MhcReferencePre r;
+    r.pre.resize(count * s);
     r.post.resize(count * s);
     r.mix.resize(count * s * s);
     r.block_input.resize(count * h);
     std::vector<double> x(k), v(h), z(rows), projection(std::size_t(rows) * k);
-    std::transform(static_cast<const std::uint16_t*>(w.projection.qdata),
-                   static_cast<const std::uint16_t*>(w.projection.qdata) + projection.size(),
-                   projection.begin(), bf16_bits_to_float);
+    if (w.projection.qtype == QType::FP32) {
+        const auto* pf = static_cast<const float*>(w.projection.qdata);
+        for (std::size_t i = 0; i < projection.size(); ++i) { projection[i] = static_cast<double>(pf[i]); }
+    } else {
+        std::transform(static_cast<const std::uint16_t*>(w.projection.qdata),
+                       static_cast<const std::uint16_t*>(w.projection.qdata) + projection.size(),
+                       projection.begin(), bf16_bits_to_float);
+    }
+    const bool use_external = !external_pre_mix.empty();
     for (std::size_t m = 0; m < count; ++m) {
         std::transform(residual.data() + m * k, residual.data() + (m + 1) * k, x.begin(),
                        bf16_bits_to_float);
@@ -68,8 +76,17 @@ MhcReferencePre reference_mhc_pre_f64(MhcGeometry g, std::span<const std::uint16
         std::fill(v.begin(), v.end(), 0.);
         for (int i = 0; i < s; ++i) {
             const double gate = 1. / (1. + std::exp(-z[i])) + p.pre_epsilon;
+            r.pre[m * s + i]  = gate;
             r.post[m * s + i] = p.post_multiplier / (1. + std::exp(-z[s + i]));
-            for (int d = 0; d < h; ++d) v[d] += gate * x[i * h + d];
+            const double collapse_w =
+                use_external ? static_cast<double>(external_pre_mix[m * s + i]) : gate;
+            for (int d = 0; d < h; ++d) v[d] += collapse_w * x[i * h + d];
+        }
+        if (p.round_pre_collapse_to_bf16) {
+            for (int d = 0; d < h; ++d) {
+                v[d] = static_cast<double>(
+                    bf16_bits_to_float(float_to_bf16_bits_rn(static_cast<float>(v[d]))));
+            }
         }
         auto* matrix = r.mix.data() + m * s * s;
         std::copy(z.begin() + 2 * s, z.end(), matrix);
@@ -89,15 +106,20 @@ std::vector<std::uint16_t> reference_mhc_expand(MhcGeometry g, std::span<const s
 MhcReferencePost reference_mhc_post_f64(MhcGeometry g, std::span<const std::uint16_t> residual,
                                         std::span<const std::uint16_t> block,
                                         std::span<const float> q, std::span<const float> c,
-                                        const Tensor& gamma, float eps, const Tensor* tap) {
+                                        const Tensor& gamma, float eps, const Tensor* tap,
+                                        std::span<const float> collapse_pre_mix,
+                                        bool round_collapse_to_bf16) {
     const int s = g.streams, h = g.hidden;
+    const bool use_collapse = !collapse_pre_mix.empty();
     MhcReferencePost r;
     r.residual.resize(residual.size());
     r.hidden.resize(block.size());
-    std::vector<double> mean(h);
+    r.collapsed_pre_norm.resize(block.size());
+    std::vector<double> collapsed(h);
     for (std::size_t m = 0; m < block.size() / h; ++m) {
         for (int d = 0; d < h; ++d) {
-            double sum = 0;
+            double mean_sum     = 0;
+            double weighted_sum = 0;
             for (int j = 0; j < s; ++j) {
                 double v = double(q[m * s + j]) * bf16_bits_to_float(block[m * h + d]);
                 for (int i = 0; i < s; ++i)
@@ -105,17 +127,23 @@ MhcReferencePost reference_mhc_post_f64(MhcGeometry g, std::span<const std::uint
                          bf16_bits_to_float(residual[(m * s + i) * h + d]);
                 auto word                       = float_to_bf16_bits_rn(static_cast<float>(v));
                 r.residual[(m * s + j) * h + d] = word;
-                sum += bf16_bits_to_float(word);
+                const double wf                 = bf16_bits_to_float(word);
+                mean_sum += wf;
+                if (use_collapse) { weighted_sum += double(collapse_pre_mix[m * s + j]) * wf; }
             }
-            mean[d] = sum / s;
+            const double val = use_collapse ? weighted_sum : (mean_sum / s);
+            const auto bf_w  = float_to_bf16_bits_rn(static_cast<float>(val));
+            r.collapsed_pre_norm[m * h + d] = bf_w;
+            collapsed[d] =
+                round_collapse_to_bf16 ? static_cast<double>(bf16_bits_to_float(bf_w)) : val;
             if (tap && tap->data) {
                 auto* col = static_cast<std::byte*>(tap->data) + (m % tap->ne[1]) * tap->nb[1] +
                             (m / tap->ne[1]) * tap->nb[2];
                 reinterpret_cast<std::uint16_t*>(col)[d] =
-                    float_to_bf16_bits_rn(static_cast<float>(mean[d]));
+                    float_to_bf16_bits_rn(static_cast<float>(mean_sum / s));
             }
         }
-        normalize(mean, gamma, eps, r.hidden.data() + m * h);
+        normalize(collapsed, gamma, eps, r.hidden.data() + m * h);
     }
     return r;
 }

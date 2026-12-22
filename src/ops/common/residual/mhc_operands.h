@@ -16,11 +16,17 @@ struct Operands {
     const void* base       = nullptr;
     const void* scale      = nullptr;
     const void* gamma      = nullptr;
+    DType projection_type  = DType::BF16;
     DType base_type = DType::BF16, scale_type = DType::BF16, gamma_type = DType::BF16;
     void* updated    = nullptr;
     void* output     = nullptr;
     float* next_post = nullptr;
     float* next_mix  = nullptr;
+    float* next_pre  = nullptr;
+    const float* external_pre_mix = nullptr;
+    const float* collapse_pre_mix = nullptr;
+    bool round_collapse_to_bf16   = false;
+    void* collapsed_pre_norm_out  = nullptr;
     int columns      = 0;
     MhcParams parameters{};
     void* mean_tap                 = nullptr;
@@ -60,8 +66,12 @@ struct Request {
     const MhcPreOutputs* out     = nullptr;
     const Tensor* gamma          = nullptr;
     float epsilon                = 0;
-    const Tensor* hidden         = nullptr;
-    const Tensor* tap            = nullptr;
+    const Tensor* hidden                 = nullptr;
+    const Tensor* tap                    = nullptr;
+    const Tensor* external_pre_mix       = nullptr;
+    const Tensor* collapse_pre_mix       = nullptr;
+    bool round_collapse_to_bf16          = false;
+    const Tensor* collapsed_pre_norm_out = nullptr;
 };
 
 struct Dispatch {

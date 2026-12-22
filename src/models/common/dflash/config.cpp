@@ -155,10 +155,13 @@ bool can_tp_row_shard_feature_projection(const artifact::Reader& reader, std::st
             break;
         case QuantLayout::BlockScaleK16M128x4:
         case QuantLayout::BatchedBlockScaleK16M128x4:
+        case QuantLayout::Exl3TileNMajor:
+        case QuantLayout::Exl3TileKMajor:
             row_align = 128U;
             break;
         case QuantLayout::RowPagedG16_4K:
         case QuantLayout::RowPagedG32_4K:
+        case QuantLayout::RowInterleavedMxfp8:
             return false;
         }
         if ((shard_rows % row_align) != 0U) { return false; }

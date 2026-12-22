@@ -80,6 +80,10 @@ bool is_valid_moe_weight_format(QType qtype, QuantLayout layout) noexcept {
     case QType::Q6_G64_FP16:
     case QType::Q8_G32_FP16:
         return layout == QuantLayout::RowSplit;
+    case QType::EXL3_MUL1_B2:
+    case QType::EXL3_MUL1_B3:
+    case QType::EXL3_MUL1_B4:
+        return layout == QuantLayout::Exl3TileNMajor || layout == QuantLayout::Exl3TileKMajor;
     default:
         return false;
     }
@@ -112,6 +116,10 @@ std::int32_t moe_weight_k_alignment(QType qtype, QuantLayout layout) noexcept {
         return 64;
     case QType::Q8_G32_FP16:
         return 32;
+    case QType::EXL3_MUL1_B2:
+    case QType::EXL3_MUL1_B3:
+    case QType::EXL3_MUL1_B4:
+        return 128;
     default:
         return 1;
     }
@@ -138,6 +146,10 @@ std::int32_t moe_weight_n_alignment(QType qtype, QuantLayout layout) noexcept {
     case QType::Q6_G64_FP16:
     case QType::Q8_G32_FP16:
         return 16;
+    case QType::EXL3_MUL1_B2:
+    case QType::EXL3_MUL1_B3:
+    case QType::EXL3_MUL1_B4:
+        return 128;
     default:
         return 1;
     }
@@ -172,6 +184,12 @@ double moe_weight_bytes_per_element(QType qtype, QuantLayout layout) noexcept {
         return 0.75 + 2.0 / 64.0;
     case QType::Q8_G32_FP16:
         return 1.0 + 2.0 / 32.0;
+    case QType::EXL3_MUL1_B2:
+        return 0.25;
+    case QType::EXL3_MUL1_B3:
+        return 0.375;
+    case QType::EXL3_MUL1_B4:
+        return 0.5;
     default:
         return 2.0;
     }
@@ -236,6 +254,18 @@ void validate_moe_routing_spec(const MoeRoutingSpec& spec) {
         if (spec.top_k > spec.top_k_groups * (spec.experts / spec.num_groups)) {
             throw std::invalid_argument(
                 "GroupLimitedTopK: top_k exceeds experts available in top_k_groups");
+        }
+        return;
+    case MoeRoutingKind::TopKSqrtSoftplus:
+        if (spec.has_shared_gate) {
+            throw std::invalid_argument(
+                "TopKSqrtSoftplus does not support control shared_gate row");
+        }
+        if (!std::isfinite(spec.scaling_factor) || spec.scaling_factor <= 0.0F ||
+            !std::isfinite(spec.normalization_epsilon) || spec.normalization_epsilon < 0.0F ||
+            !std::isfinite(spec.gate_temperature) || spec.gate_temperature <= 0.0F) {
+            throw std::invalid_argument(
+                "TopKSqrtSoftplus requires valid scaling_factor, epsilon, and gate_temperature");
         }
         return;
     }
@@ -406,7 +436,9 @@ void validate_routing_tensors(const Tensor& x, const MoeRoutingSpec& spec,
     check_weight_matches_spec(weights.control, QType::BF16, QuantLayout::Contiguous, expected_rows,
                               spec.hidden, device_id, "moe routing control");
 
-    if (spec.kind == MoeRoutingKind::TopKSigmoid || spec.kind == MoeRoutingKind::GroupLimitedTopK) {
+    if (spec.kind == MoeRoutingKind::TopKSigmoid ||
+        spec.kind == MoeRoutingKind::GroupLimitedTopK ||
+        spec.kind == MoeRoutingKind::TopKSqrtSoftplus) {
         if (!is_contiguous_1d(weights.correction_bias, spec.experts, DType::FP32)) {
             throw std::invalid_argument(
                 "moe routing: correction_bias must be contiguous FP32 [E]");
@@ -415,6 +447,33 @@ void validate_routing_tensors(const Tensor& x, const MoeRoutingSpec& spec,
     }
 
     const std::int32_t tokens = x.ne[1];
+    if (weights.correction_bias_vl.data != nullptr) {
+        if (spec.kind == MoeRoutingKind::TopKSoftmax) {
+            throw std::invalid_argument(
+                "moe routing: correction_bias_vl is unsupported for TopKSoftmax");
+        }
+        if (!is_contiguous_1d(weights.correction_bias_vl, spec.experts, DType::FP32)) {
+            throw std::invalid_argument(
+                "moe routing: correction_bias_vl must be contiguous FP32 [E]");
+        }
+        check_tensor_mem(weights.correction_bias_vl, true, device_id,
+                         "moe routing correction_bias_vl");
+    }
+    if (weights.image_token_mask.data != nullptr) {
+        if (weights.correction_bias_vl.data == nullptr) {
+            throw std::invalid_argument(
+                "moe routing: image_token_mask requires correction_bias_vl");
+        }
+        const bool valid_mask_dt = weights.image_token_mask.dtype == DType::U8 ||
+                                   weights.image_token_mask.dtype == DType::BOOL;
+        if (!valid_mask_dt || !is_contiguous_1d(weights.image_token_mask, tokens,
+                                                weights.image_token_mask.dtype)) {
+            throw std::invalid_argument(
+                "moe routing: image_token_mask must be contiguous U8 or BOOL [T]");
+        }
+        check_tensor_mem(weights.image_token_mask, true, device_id,
+                         "moe routing image_token_mask");
+    }
     validate_token_validity(opts.validity, tokens, true, device_id);
     if (routes) {
         validate_moe_routes(*routes, spec.top_k, tokens, true, device_id);

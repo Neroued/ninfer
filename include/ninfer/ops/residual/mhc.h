@@ -55,16 +55,17 @@ struct MhcGeometry {
 };
 
 struct MhcParams {
-    float coeff_epsilon         = 1e-6F;
-    float branch_epsilon        = 1e-5F;
-    float pre_epsilon           = 1e-6F;
-    float sinkhorn_epsilon      = 1e-6F;
-    float post_multiplier       = 2.0F;
-    std::int32_t sinkhorn_iters = 20;
+    float coeff_epsilon           = 1e-6F;
+    float branch_epsilon          = 1e-5F;
+    float pre_epsilon             = 1e-6F;
+    float sinkhorn_epsilon        = 1e-6F;
+    float post_multiplier         = 2.0F;
+    std::int32_t sinkhorn_iters   = 20;
+    bool round_pre_collapse_to_bf16 = false; // true => RN_BF16(sum_i pre[i]*X[i]) before branch RMSNorm (DeepSeek-V4.1)
 };
 
 struct MhcPreWeights {
-    Weight projection{}; // BF16 Contiguous [S*(S+2), S*H], 16-byte aligned
+    Weight projection{}; // BF16 or FP32 Contiguous [S*(S+2), S*H], 16-byte aligned
     Tensor base{};       // BF16 or FP32 [S*(S+2)]
     Tensor scale{};      // BF16 or FP32 [3]
     Tensor gamma{};      // BF16 or FP32 [H], direct gain
@@ -73,6 +74,7 @@ struct MhcPreWeights {
 struct MhcCoefficients {
     Tensor post{}; // FP32 [S, M]
     Tensor mix{};  // FP32 [S_new, S_old, M]: mix[j, i, m] = C[i, j, m]
+    Tensor pre{};  // Optional FP32 [S, M]: newly computed p[i, m] for interleaved pre_mix pipelines (DeepSeek-V4.1)
 };
 
 struct MhcPreOutputs {
@@ -103,33 +105,47 @@ struct MhcPreOutputs {
                                                                       std::int32_t max_tokens,
                                                                       std::int32_t sm_count = 0);
 
-// 1. mhc_pre: compute next post/mix coefficients and normalized block_input from residual [H, S, M].
+// 1. mhc_pre: compute next post/mix (and optional pre) coefficients and normalized block_input from residual [H, S, M].
+//    Optional external_pre_mix (Device FP32 [S, M]): when non-null & non-empty, collapses residual using
+//    *external_pre_mix instead of newly computed p and writes newly computed p into out.coefficients.pre (required).
 void mhc_pre(const Tensor& residual, const MhcPreWeights& weights, const MhcParams& params,
-             MhcPreOutputs& out, WorkspaceArena& workspace, const ExecutionView& exec);
+             MhcPreOutputs& out, WorkspaceArena& workspace, const ExecutionView& exec,
+             const Tensor* external_pre_mix = nullptr);
 
 // 2. mhc_post: apply post+mix update into updated_residual [H, S, M] (zero scratch, supports exact in-place alias).
 void mhc_post(const Tensor& residual, const Tensor& block_output, const MhcCoefficients& coeff,
               Tensor& updated_residual, const ExecutionView& exec);
 
 // 3. mhc_expand_pre: copy BF16 embedding [H, M] bit-exactly to every stream of residual [H, S, M] and run mhc_pre.
+//    Supports optional external_pre_mix (Device FP32 [S, M]) with the same interleaved pre_mix semantics as mhc_pre.
 void mhc_expand_pre(const Tensor& embedding, const MhcPreWeights& weights, const MhcParams& params,
                     Tensor& residual, MhcPreOutputs& out, WorkspaceArena& workspace,
-                    const ExecutionView& exec);
+                    const ExecutionView& exec, const Tensor* external_pre_mix = nullptr);
 
 // 4. mhc_post_pre: fused mhc_post + next mhc_pre preserving the BF16 updated_residual representation boundary.
 //    updated_residual may exact-alias residual; next_out is disjoint from inputs and old coeff.
 //    Optional mean_tap: BF16 [H, C, B] (C * B == M, contiguous features, positive naturally aligned non-overlapping
 //    column/batch strides, 16-byte aligned base). Writes RN_BF16(sum_j FP32(updated_residual[d,j,m]) / S)
-//    directly without final norm (used by DFlash2 feature tap). nullptr or empty Tensor disables the tap.
+//    directly without final norm (used by DFlash2 / DSpark feature tap). nullptr or empty Tensor disables the tap.
+//    Optional external_pre_mix: Device FP32 [S, M] for interleaved pre_mix collapse of updated_residual.
+//    NOTE: Layers with intervening residual injection (e.g. Engram) must break fusion via mhc_post -> inject -> mhc_pre.
 void mhc_post_pre(const Tensor& residual, const Tensor& block_output, const MhcCoefficients& coeff,
                   const MhcPreWeights& next_weights, const MhcParams& next_params,
                   Tensor& updated_residual, MhcPreOutputs& next_out, WorkspaceArena& workspace,
-                  const ExecutionView& exec, const Tensor* mean_tap = nullptr);
+                  const ExecutionView& exec, const Tensor* mean_tap = nullptr,
+                  const Tensor* external_pre_mix = nullptr);
 
-// 5. mhc_post_mean_norm: on-chip mhc_post BF16 boundary -> FP32 stream mean -> final RMSNorm -> BF16 hidden [H, M].
+// 5. mhc_post_mean_norm: on-chip mhc_post BF16 boundary -> stream collapse -> final RMSNorm -> BF16 hidden [H, M].
+//    - collapse_pre_mix == nullptr (or empty): equal-weight 1/S stream mean.
+//    - collapse_pre_mix != nullptr (Device FP32 [S, M]): weighted collapse sum_j collapse_pre_mix[j, m] * updated[d, j, m]
+//      (optionally rounded to BF16 before final RMSNorm when round_collapse_to_bf16 == true).
+//    - collapsed_pre_norm_out: optional Device BF16 [H, M]; when non-null & non-empty, writes RN_BF16(collapsed)
+//      before final RMSNorm (used by DSpark confidence_head).
 void mhc_post_mean_norm(const Tensor& residual, const Tensor& block_output,
                         const MhcCoefficients& coeff, const Tensor& gamma_final,
                         float final_epsilon, Tensor& hidden, WorkspaceArena& workspace,
-                        const ExecutionView& exec);
+                        const ExecutionView& exec, const Tensor* collapse_pre_mix = nullptr,
+                        bool round_collapse_to_bf16 = false,
+                        Tensor* collapsed_pre_norm_out = nullptr);
 
 } // namespace ninfer::ops

@@ -48,6 +48,10 @@ double sigmoid_f64(double x) noexcept {
     return 1.0 / (1.0 + std::exp(-x));
 }
 
+double softplus_f64(double x) noexcept {
+    return x > 20.0 ? x : std::log1p(std::exp(x));
+}
+
 } // namespace
 
 double eval_moe_activation_f64(const MoeActivationSpec& spec, double gate, double up) noexcept {
@@ -158,7 +162,9 @@ void reference_route_tokens_f64(const std::uint16_t* x_bf16, std::int32_t tokens
                                 std::int32_t tokens_per_row, std::uint32_t active_tokens,
                                 std::vector<std::int32_t>& out_ids,
                                 std::vector<float>& out_weights,
-                                std::vector<float>* out_shared_gate) {
+                                std::vector<float>* out_shared_gate,
+                                const float* correction_bias_vl,
+                                const std::uint8_t* image_token_mask) {
     const std::int32_t H = spec.hidden;
     const std::int32_t E = spec.experts;
     const std::int32_t K = spec.top_k;
@@ -199,6 +205,11 @@ void reference_route_tokens_f64(const std::uint16_t* x_bf16, std::int32_t tokens
             return a.second < b.second;
         };
 
+        const float* active_bias =
+            (image_token_mask && correction_bias_vl && image_token_mask[t] != 0U)
+                ? correction_bias_vl
+                : correction_bias;
+
         if (spec.kind == MoeRoutingKind::TopKSoftmax) {
             for (std::int32_t e = 0; e < E; ++e) { scored[e] = {logits[e], e}; }
             std::partial_sort(scored.begin(), scored.begin() + K, scored.end(), cmp_desc);
@@ -223,7 +234,7 @@ void reference_route_tokens_f64(const std::uint16_t* x_bf16, std::int32_t tokens
         } else if (spec.kind == MoeRoutingKind::TopKSigmoid) {
             for (std::int32_t e = 0; e < E; ++e) {
                 const double sig = sigmoid_f64(logits[e]);
-                const double b   = correction_bias ? static_cast<double>(correction_bias[e]) : 0.0;
+                const double b   = active_bias ? static_cast<double>(active_bias[e]) : 0.0;
                 scored[e]        = {sig + b, e};
             }
             std::partial_sort(scored.begin(), scored.begin() + K, scored.end(), cmp_desc);
@@ -236,6 +247,26 @@ void reference_route_tokens_f64(const std::uint16_t* x_bf16, std::int32_t tokens
                 out_weights[t * K + k] = static_cast<float>(
                     static_cast<double>(spec.scaling_factor) * sigmoid_f64(logits[id]) / denom);
             }
+        } else if (spec.kind == MoeRoutingKind::TopKSqrtSoftplus) {
+            const double inv_temp = 1.0 / static_cast<double>(spec.gate_temperature);
+            std::vector<double> raw_scores(static_cast<std::size_t>(E));
+            for (std::int32_t e = 0; e < E; ++e) {
+                const double s = std::sqrt(softplus_f64(logits[e] * inv_temp));
+                raw_scores[e]  = s;
+                const double b = active_bias ? static_cast<double>(active_bias[e]) : 0.0;
+                scored[e]      = {s + b, e};
+            }
+            std::partial_sort(scored.begin(), scored.begin() + K, scored.end(), cmp_desc);
+            double sum = 0.0;
+            for (std::int32_t k = 0; k < K; ++k) { sum += raw_scores[scored[k].second]; }
+            const bool do_norm = spec.renormalize && K > 1;
+            const double denom = do_norm ? (sum + static_cast<double>(spec.normalization_epsilon)) : 1.0;
+            for (std::int32_t k = 0; k < K; ++k) {
+                const std::int32_t id  = scored[k].second;
+                out_ids[t * K + k]     = id;
+                out_weights[t * K + k] = static_cast<float>(
+                    static_cast<double>(spec.scaling_factor) * raw_scores[id] / denom);
+            }
         } else { // GroupLimitedTopK
             const std::int32_t G   = spec.num_groups;
             const std::int32_t Epg = E / G;
@@ -246,7 +277,7 @@ void reference_route_tokens_f64(const std::uint16_t* x_bf16, std::int32_t tokens
                 for (std::int32_t j = 0; j < Epg; ++j) {
                     const std::int32_t e = g * Epg + j;
                     const double s       = sigmoid_f64(logits[e]) +
-                                     (correction_bias ? static_cast<double>(correction_bias[e]) : 0.0);
+                                     (active_bias ? static_cast<double>(active_bias[e]) : 0.0);
                     if (s > top1) {
                         top2 = top1;
                         top1 = s;
@@ -266,7 +297,7 @@ void reference_route_tokens_f64(const std::uint16_t* x_bf16, std::int32_t tokens
                 for (std::int32_t j = 0; j < Epg; ++j) {
                     const std::int32_t e = g * Epg + j;
                     const double s       = sigmoid_f64(logits[e]) +
-                                     (correction_bias ? static_cast<double>(correction_bias[e]) : 0.0);
+                                     (active_bias ? static_cast<double>(active_bias[e]) : 0.0);
                     cand.emplace_back(s, e);
                 }
             }
@@ -384,6 +415,121 @@ void reference_routed_moe_f64(const std::uint16_t* x_bf16, std::int32_t tokens,
                 for (std::int32_t i = 0; i < Is; ++i) { acc += w_sh[i] * mid_sh[i]; }
                 out_f64[t * H + h] += coeff * acc;
             }
+        }
+    }
+}
+
+float decode_exl3_mul1_code_f32(std::uint16_t code) noexcept {
+    // Bit-exact CPU mirror of ExLlamaV3 codebook.cuh decode_3inst<2> (mul1).
+    const std::uint32_t x = static_cast<std::uint32_t>(code) * 0x83DCD12DU;
+    const std::uint32_t byte_sum =
+        (x & 0xFFU) + ((x >> 8) & 0xFFU) + ((x >> 16) & 0xFFU) + ((x >> 24) & 0xFFU);
+    const auto h_bits = static_cast<std::uint16_t>(0x6400U + byte_sum);
+    const float h     = fp16_bits_to_float(h_bits);
+    const float k_inv = fp16_bits_to_float(0x1EEEU);
+    const float k_b   = fp16_bits_to_float(0xC931U);
+    return std::fma(h, k_inv, k_b);
+}
+
+void decode_exl3_mul1_tile_f64(const std::uint16_t* tile_words, int bits, double* out_16x16) {
+    if (bits < 1 || bits > 8) {
+        throw std::invalid_argument("decode_exl3_mul1_tile_f64: bits must be in [1, 8]");
+    }
+    const int words_u32 = (bits * 256) / 32;
+    std::vector<std::uint32_t> ptr(static_cast<std::size_t>(words_u32));
+    for (int w = 0; w < words_u32; ++w) {
+        ptr[static_cast<std::size_t>(w)] =
+            static_cast<std::uint32_t>(tile_words[2 * w]) |
+            (static_cast<std::uint32_t>(tile_words[2 * w + 1]) << 16);
+    }
+    // Exact bit extraction (exl3_dq.cuh dq<bits,2>) + tensor-core lane->(r,c) unshuffle (reconstruct.cu).
+    for (int lane = 0; lane < 32; ++lane) {
+        for (int j = 0; j < 8; ++j) {
+            const int t_offset = lane * 8 + j;
+            const int b0       = t_offset * bits + bits - 16 + 256 * bits;
+            const int b1       = b0 + 16;
+            const int i0       = b0 / 32;
+            const int i1       = (b1 - 1) / 32;
+            const int s0       = (i1 + 1) * 32 - b1;
+            const std::uint32_t a = ptr[static_cast<std::size_t>(i0 % words_u32)];
+            const std::uint32_t b = ptr[static_cast<std::size_t>(i1 % words_u32)];
+            const std::uint64_t merged =
+                (static_cast<std::uint64_t>(a) << 32) | static_cast<std::uint64_t>(b);
+            const auto code = static_cast<std::uint16_t>((merged >> s0) & 0xFFFFU);
+            const int r     = ((lane & 3) << 1) + (((j >> 1) & 1) << 3) + (j & 1);
+            const int c     = ((lane >> 3) << 1) + ((lane >> 2) & 1) + ((j >> 2) << 3);
+            out_16x16[r * 16 + c] = static_cast<double>(decode_exl3_mul1_code_f32(code));
+        }
+    }
+}
+
+void fwht_128_blocks_f64(std::span<double> values) {
+    if ((values.size() % 128ULL) != 0ULL) {
+        throw std::invalid_argument("fwht_128_blocks_f64: length must be a multiple of 128");
+    }
+    const double inv_sqrt_128 = 1.0 / std::sqrt(128.0);
+    for (std::size_t base = 0; base < values.size(); base += 128ULL) {
+        for (std::size_t stride = 1; stride < 128ULL; stride <<= 1) {
+            for (std::size_t i = 0; i < 128ULL; i += (stride << 1)) {
+                for (std::size_t j = 0; j < stride; ++j) {
+                    const double u            = values[base + i + j];
+                    const double v            = values[base + i + j + stride];
+                    values[base + i + j]          = u + v;
+                    values[base + i + j + stride] = u - v;
+                }
+            }
+        }
+        for (std::size_t i = 0; i < 128ULL; ++i) { values[base + i] *= inv_sqrt_128; }
+    }
+}
+
+void decode_exl3_matrix_f64(const std::uint16_t* trellis, const std::uint16_t* suh_fp16,
+                            const std::uint16_t* svh_fp16, std::int32_t k_dim, std::int32_t n_dim,
+                            int bits, QuantLayout layout, std::vector<double>& out_kn_f64) {
+    if (k_dim <= 0 || n_dim <= 0 || (k_dim % 128) != 0 || (n_dim % 128) != 0) {
+        throw std::invalid_argument("decode_exl3_matrix_f64: k_dim and n_dim must be multiples of 128");
+    }
+    if (layout != QuantLayout::Exl3TileKMajor && layout != QuantLayout::Exl3TileNMajor) {
+        throw std::invalid_argument("decode_exl3_matrix_f64: invalid EXL3 QuantLayout");
+    }
+    const auto K        = static_cast<std::size_t>(k_dim);
+    const auto N        = static_cast<std::size_t>(n_dim);
+    const auto k_tiles  = K / 16ULL;
+    const auto n_tiles  = N / 16ULL;
+    const auto tile_u16 = static_cast<std::size_t>(16 * bits);
+    out_kn_f64.assign(K * N, 0.0);
+
+    double tile[256]{};
+    for (std::size_t kt = 0; kt < k_tiles; ++kt) {
+        for (std::size_t nt = 0; nt < n_tiles; ++nt) {
+            const std::size_t tile_idx =
+                (layout == QuantLayout::Exl3TileKMajor) ? (kt * n_tiles + nt) : (nt * k_tiles + kt);
+            decode_exl3_mul1_tile_f64(trellis + tile_idx * tile_u16, bits, tile);
+            for (std::size_t r = 0; r < 16ULL; ++r) {
+                for (std::size_t c = 0; c < 16ULL; ++c) {
+                    out_kn_f64[(kt * 16ULL + r) * N + (nt * 16ULL + c)] = tile[r * 16ULL + c];
+                }
+            }
+        }
+    }
+
+    // Apply H_128 along N (rows)
+    for (std::size_t r = 0; r < K; ++r) {
+        fwht_128_blocks_f64(std::span<double>(out_kn_f64.data() + r * N, N));
+    }
+    // Apply H_128 along K (columns)
+    std::vector<double> col_buf(K);
+    for (std::size_t c = 0; c < N; ++c) {
+        for (std::size_t r = 0; r < K; ++r) { col_buf[r] = out_kn_f64[r * N + c]; }
+        fwht_128_blocks_f64(col_buf);
+        for (std::size_t r = 0; r < K; ++r) { out_kn_f64[r * N + c] = col_buf[r]; }
+    }
+    // Apply diag(suh) on K and diag(svh) on N
+    for (std::size_t r = 0; r < K; ++r) {
+        const double su = suh_fp16 ? static_cast<double>(fp16_bits_to_float(suh_fp16[r])) : 1.0;
+        for (std::size_t c = 0; c < N; ++c) {
+            const double sv = svh_fp16 ? static_cast<double>(fp16_bits_to_float(svh_fp16[c])) : 1.0;
+            out_kn_f64[r * N + c] *= su * sv;
         }
     }
 }

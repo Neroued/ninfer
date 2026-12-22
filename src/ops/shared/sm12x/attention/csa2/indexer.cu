@@ -391,8 +391,12 @@ void index(const Tensor& q, const Tensor& weights, const Csa2CompressedTrackBind
     a.splits      = std::max(1, std::min(budget, exec.multiprocessor_count() * 2) / b.n);
     // With many independent rows, irregular filtered loads pay the cost
     // of shared staging without sharing K. Keep those tiles register-direct.
-    const bool direct = b.n >= exec.multiprocessor_count() * 2 &&
-                        (a.filter || (fmt.index_k_quant == mx && !a.blocks.ids));
+    // MXFP4 source tiles need enough four-query CTAs for two full
+    // resident waves. Below that point one CTA per row fills the grid.
+    const int sms = exec.multiprocessor_count();
+    const bool direct =
+        b.n >= sms * 2 &&
+        (a.filter || (fmt.index_k_quant == mx && (!a.blocks.ids || b.n < sms * 16)));
     if (!direct && g.top_k == 512 && (!a.blocks.ids || a.blocks.k == 2048) &&
         fmt.index_k_quant != bf) {
         a.shared  = !b.cu && b.t >= 4 && !a.filter;

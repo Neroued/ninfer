@@ -116,7 +116,10 @@ MoeHwRoofline detect_moe_roofline(const DeviceContext& dev) {
 
 double peak_tflops_for(const MoeHwRoofline& hw, QType qt) {
     if (qt == QType::NVFP4 || qt == QType::NVFP4_MUL) { return hw.peak_fp4_tf; }
-    if (qt == QType::INT4_ROW_FP32) { return hw.peak_int8_tf; }
+    if (qt == QType::INT4_ROW_FP32 || qt == QType::EXL3_MUL1_B2 ||
+        qt == QType::EXL3_MUL1_B3 || qt == QType::EXL3_MUL1_B4) {
+        return hw.peak_int8_tf;
+    }
     if (qt == QType::FP8_E4M3FN_BLOCK128X128_BF16 || qt == QType::FP8_E4M3FN_BLOCK128X128_FP32 ||
         qt == QType::FP8_E4M3FN_BLOCK64X64_BF16 || qt == QType::FP8_E4M3FN_ROW_BF16 ||
         qt == QType::MXFP8 || qt == QType::FP4_E2M1_G256_FP32) {
@@ -358,6 +361,14 @@ struct GpuBenchBank {
             fill_f32_scales_kernel<<<1024, 256>>>(
                 reinterpret_cast<float*>(base_ptr + g.scale_offset), scale_elems, seed + 1, 0.02F,
                 0.08F);
+        } else if (qtype == QType::EXL3_MUL1_B2 || qtype == QType::EXL3_MUL1_B3 ||
+                   qtype == QType::EXL3_MUL1_B4) {
+            const std::size_t code_bytes = static_cast<std::size_t>(g.code_bytes);
+            const std::size_t hs_elems   = static_cast<std::size_t>((g.bytes - g.high_offset) / 2);
+            fill_random_u32_kernel<<<1024, 256>>>(reinterpret_cast<std::uint32_t*>(base_ptr),
+                                                  code_bytes / 4, seed);
+            fill_fp16_scales_kernel<<<1024, 256>>>(
+                reinterpret_cast<std::uint16_t*>(base_ptr + g.high_offset), hs_elems, seed + 1);
         } else {
             const std::size_t code_bytes  = static_cast<std::size_t>(g.scale_offset);
             const std::size_t scale_elems = static_cast<std::size_t>((g.bytes - g.scale_offset) / 2);
@@ -606,7 +617,9 @@ Options parse_args(int argc, char** argv) {
         else if (a == "--workers") { o.workers = parse_csv_ints(next()); }
         else if (a == "--help" || a == "-h") {
             std::puts(
-                "ninfer_bench_moe --suite all|routing|qwen4|qwen35|glm|glm5next|inkling|ep|cpu\n"
+                "ninfer_bench_moe --suite all|routing|qwen4|qwen35|glm|glm5next|inkling|exl3|ep|cpu\n"
+                "  --suite exl3 --case main_etp2|main_full|dspark_etp2|dspark_full\n"
+                "               --format exl3_b3|exl3_b3_a16|exl3_b2_b3|exl3_b2_b3_a16|exl3_b3_b2|exl3_b2|exl3_b2_a16|exl3_b4|exl3_b4_a16\n"
                 "  --suite glm5next --case tp2|ep2 --format "
                 "nvfp4|nvfp4_csf|fp8_b128|nvfp4_mul_a16\n"
                 "  --body-timing --graph-batch N  --format "
@@ -798,9 +811,18 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw,
     const bool interleaved = local && cfg.gu_q == QType::NVFP4_MUL;
     const bool calibrated = glm5next && cfg.gu_l == QuantLayout::Csf32;
     const int matrices = local ? cfg.local_experts : cfg.E;
-    GpuBenchBank gu_bank(dev, cfg.gu_q, cfg.gu_l, matrices, 2 * cfg.I, cfg.H, 201, calibrated);
+    const bool is_exl3 = (cfg.gu_q == QType::EXL3_MUL1_B2 || cfg.gu_q == QType::EXL3_MUL1_B3 ||
+                          cfg.gu_q == QType::EXL3_MUL1_B4);
+    GpuBenchBank gu_bank(dev, cfg.gu_q, cfg.gu_l, matrices, is_exl3 ? cfg.I : (2 * cfg.I), cfg.H,
+                         201, calibrated);
+    std::unique_ptr<GpuBenchBank> up_bank;
+    if (is_exl3) {
+        up_bank = std::make_unique<GpuBenchBank>(dev, cfg.gu_q, cfg.gu_l, matrices, cfg.I, cfg.H,
+                                                 205, false);
+    }
     GpuBenchBank dn_bank(dev, cfg.dn_q, cfg.dn_l, matrices, cfg.H, cfg.I, 202, calibrated);
-    auto bank = device_expert_bank(gu_bank.view, dn_bank.view);
+    auto bank = is_exl3 ? device_expert_bank(gu_bank.view, up_bank->view, dn_bank.view)
+                        : device_expert_bank(gu_bank.view, dn_bank.view);
     const auto logical_id = [&](int e) { return interleaved ? 2 * e : e; };
     DeviceBuffer slots;
     if (local) {
@@ -1068,7 +1090,9 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw,
                 rd.unique_experts = static_cast<int>(active.size());
             }
             const double per_expert_bytes =
-                static_cast<double>(gu_bank.bytes_per_expert + dn_bank.bytes_per_expert) +
+                static_cast<double>(gu_bank.bytes_per_expert +
+                                    (up_bank ? up_bank->bytes_per_expert : 0ULL) +
+                                    dn_bank.bytes_per_expert) +
                 (calibrated ? 2 * sizeof(float) : 0) + (local ? sizeof(std::uint32_t) : 0);
             const double routed_w_bytes = static_cast<double>(rd.unique_experts) * per_expert_bytes;
             const double out_elem_b = (routed_out_dtype == DType::BF16) ? 2.0 : 4.0;
@@ -1707,6 +1731,71 @@ int main(int argc, char** argv) {
         };
         for (const auto& c : cfgs) {
             if (cfg_supported(c) && want_case(opt, c.case_name) && want_format(opt, c.fmt_name)) {
+                run_moe_config(dev, hw, bench_hw, audit, opt, c, flush);
+            }
+        }
+    }
+
+    if (want_suite(opt, "exl3")) {
+        const std::vector<MoeBenchConfig> cfgs = {
+            {"exl3", "main_etp2", "exl3_b3", 5120, 1152, 384, 6, QType::EXL3_MUL1_B3,
+             QType::EXL3_MUL1_B3, QuantLayout::Exl3TileNMajor, QuantLayout::Exl3TileKMajor,
+             ActivationPolicy::AllowA8, {MoeActivationKind::ClampedSwiGlu, 10.0F},
+             MoeRoutingKind::TopKSigmoid, true, SharedExpertKind::Unscaled, 1152, QType::MXFP8,
+             QuantLayout::RowGroupScale, 384},
+            {"exl3", "main_etp2", "exl3_b3_a16", 5120, 1152, 384, 6, QType::EXL3_MUL1_B3,
+             QType::EXL3_MUL1_B3, QuantLayout::Exl3TileNMajor, QuantLayout::Exl3TileKMajor,
+             ActivationPolicy::A16Only, {MoeActivationKind::ClampedSwiGlu, 10.0F},
+             MoeRoutingKind::TopKSigmoid, true, SharedExpertKind::Unscaled, 1152, QType::MXFP8,
+             QuantLayout::RowGroupScale, 384},
+            {"exl3", "main_etp2", "exl3_b2_b3", 5120, 1152, 384, 6, QType::EXL3_MUL1_B2,
+             QType::EXL3_MUL1_B3, QuantLayout::Exl3TileNMajor, QuantLayout::Exl3TileKMajor,
+             ActivationPolicy::AllowA8, {MoeActivationKind::ClampedSwiGlu, 10.0F},
+             MoeRoutingKind::TopKSigmoid, true, SharedExpertKind::Unscaled, 1152, QType::MXFP8,
+             QuantLayout::RowGroupScale, 384},
+            {"exl3", "main_etp2", "exl3_b2_b3_a16", 5120, 1152, 384, 6, QType::EXL3_MUL1_B2,
+             QType::EXL3_MUL1_B3, QuantLayout::Exl3TileNMajor, QuantLayout::Exl3TileKMajor,
+             ActivationPolicy::A16Only, {MoeActivationKind::ClampedSwiGlu, 10.0F},
+             MoeRoutingKind::TopKSigmoid, true, SharedExpertKind::Unscaled, 1152, QType::MXFP8,
+             QuantLayout::RowGroupScale, 384},
+            {"exl3", "main_etp2", "exl3_b3_b2", 5120, 1152, 384, 6, QType::EXL3_MUL1_B3,
+             QType::EXL3_MUL1_B2, QuantLayout::Exl3TileNMajor, QuantLayout::Exl3TileKMajor,
+             ActivationPolicy::AllowA8, {MoeActivationKind::ClampedSwiGlu, 10.0F},
+             MoeRoutingKind::TopKSigmoid, true, SharedExpertKind::Unscaled, 1152, QType::MXFP8,
+             QuantLayout::RowGroupScale, 384},
+            {"exl3", "main_etp2", "exl3_b2", 5120, 1152, 384, 6, QType::EXL3_MUL1_B2,
+             QType::EXL3_MUL1_B2, QuantLayout::Exl3TileNMajor, QuantLayout::Exl3TileKMajor,
+             ActivationPolicy::AllowA8, {MoeActivationKind::ClampedSwiGlu, 10.0F},
+             MoeRoutingKind::TopKSigmoid, true, SharedExpertKind::Unscaled, 1152, QType::MXFP8,
+             QuantLayout::RowGroupScale, 384},
+            {"exl3", "main_etp2", "exl3_b2_a16", 5120, 1152, 384, 6, QType::EXL3_MUL1_B2,
+             QType::EXL3_MUL1_B2, QuantLayout::Exl3TileNMajor, QuantLayout::Exl3TileKMajor,
+             ActivationPolicy::A16Only, {MoeActivationKind::ClampedSwiGlu, 10.0F},
+             MoeRoutingKind::TopKSigmoid, true, SharedExpertKind::Unscaled, 1152, QType::MXFP8,
+             QuantLayout::RowGroupScale, 384},
+            {"exl3", "main_full", "exl3_b3", 5120, 2304, 384, 6, QType::EXL3_MUL1_B3,
+             QType::EXL3_MUL1_B3, QuantLayout::Exl3TileNMajor, QuantLayout::Exl3TileKMajor,
+             ActivationPolicy::AllowA8, {MoeActivationKind::ClampedSwiGlu, 10.0F},
+             MoeRoutingKind::TopKSigmoid, true, SharedExpertKind::Unscaled, 2304, QType::MXFP8,
+             QuantLayout::RowGroupScale, 384},
+            {"exl3", "dspark_etp2", "exl3_b4", 5120, 1152, 128, 3, QType::EXL3_MUL1_B4,
+             QType::EXL3_MUL1_B4, QuantLayout::Exl3TileNMajor, QuantLayout::Exl3TileKMajor,
+             ActivationPolicy::AllowA8, {MoeActivationKind::ClampedSwiGlu, 10.0F},
+             MoeRoutingKind::TopKSigmoid, true, SharedExpertKind::Unscaled, 1152, QType::MXFP8,
+             QuantLayout::RowGroupScale, 128},
+            {"exl3", "dspark_etp2", "exl3_b4_a16", 5120, 1152, 128, 3, QType::EXL3_MUL1_B4,
+             QType::EXL3_MUL1_B4, QuantLayout::Exl3TileNMajor, QuantLayout::Exl3TileKMajor,
+             ActivationPolicy::A16Only, {MoeActivationKind::ClampedSwiGlu, 10.0F},
+             MoeRoutingKind::TopKSigmoid, true, SharedExpertKind::Unscaled, 1152, QType::MXFP8,
+             QuantLayout::RowGroupScale, 128},
+            {"exl3", "dspark_full", "exl3_b4", 5120, 2304, 128, 3, QType::EXL3_MUL1_B4,
+             QType::EXL3_MUL1_B4, QuantLayout::Exl3TileNMajor, QuantLayout::Exl3TileKMajor,
+             ActivationPolicy::AllowA8, {MoeActivationKind::ClampedSwiGlu, 10.0F},
+             MoeRoutingKind::TopKSigmoid, true, SharedExpertKind::Unscaled, 2304, QType::MXFP8,
+             QuantLayout::RowGroupScale, 128},
+        };
+        for (const auto& c : cfgs) {
+            if (want_case(opt, c.case_name) && want_format(opt, c.fmt_name)) {
                 run_moe_config(dev, hw, bench_hw, audit, opt, c, flush);
             }
         }

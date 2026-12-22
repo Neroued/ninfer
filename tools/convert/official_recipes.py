@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+from .deepseek_v41 import (
+    deepseek_v41_spark_exl3,
+    deepseek_v41_f4f8,
+    deepseek_v41_int4_g128,
+)
 from .methods import (
     AuxiliaryValue,
     cast_direct,
@@ -959,6 +964,9 @@ def inkling2(model, recipe, sources):
 
 
 RECIPES = {
+    "deepseek_v41_spark_exl3": deepseek_v41_spark_exl3,
+    "deepseek_v41_f4f8": deepseek_v41_f4f8,
+    "deepseek_v41_int4_g128": deepseek_v41_int4_g128,
     "glm5next": glm5next,
     "glm5next_fp4_local": glm5next_fp4_local,
     "inkling2": inkling2,

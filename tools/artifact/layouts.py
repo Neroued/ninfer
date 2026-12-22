@@ -16,6 +16,9 @@ from typing import Mapping, Sequence
 
 from .formats import (
     DirectFormat,
+    EXL3_FORMATS,
+    Exl3Format,
+    Int4G128Format,
     Fp8BlockFormat,
     Fp8RowFormat,
     Nvfp4Format,
@@ -172,10 +175,13 @@ ROW_PAGED_G16_4K_V1 = Layout(
     "row_paged_g16_4k_v1", 4096, frozenset(("nf4_g16_e4m3fn",))
 )
 ROW_PAGED_G32_4K_V1 = Layout(
-    "row_paged_g32_4k_v1", 4096, frozenset(("q8_g32_fp16",))
+    "row_paged_g32_4k_v1", 4096, frozenset(("q8_g32_fp16", "mxfp8"))
 )
+ROW_INTERLEAVED_MXFP8_V1 = Layout("row_interleaved_mxfp8_v1", 256, frozenset(("mxfp8",)))
+EXL3_TILE_NMAJOR_V1 = Layout("exl3_tile_nmajor_v1", 256, frozenset(EXL3_FORMATS))
+EXL3_TILE_KMAJOR_V1 = Layout("exl3_tile_kmajor_v1", 256, frozenset(EXL3_FORMATS))
 ROW_GROUP_SCALE_V1 = Layout(
-    "row_group_scale_v1", 256, frozenset(("mxfp8", "fp4_e2m1_g256_fp32"))
+    "row_group_scale_v1", 256, frozenset(("mxfp8", "fp4_e2m1_g256_fp32", "int4_g128_fp32"))
 )
 CSF_32X2_V1 = Layout("csf_32x2_v1", 256, frozenset(("nvfp4_mul",)))
 
@@ -192,6 +198,9 @@ LAYOUTS = MappingProxyType(
             ROW_PAGED_G16_4K_V1,
             ROW_PAGED_G32_4K_V1,
             ROW_GROUP_SCALE_V1,
+            ROW_INTERLEAVED_MXFP8_V1,
+            EXL3_TILE_NMAJOR_V1,
+            EXL3_TILE_KMAJOR_V1,
             CSF_32X2_V1,
         )
     }
@@ -372,8 +381,41 @@ def row_scale_geometry(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class Exl3Geometry:
+    matrices: int
+    n: int
+    k: int
+    matrix_code_bytes: int
+    suh_offset: int
+    svh_offset: int
+    payload_bytes: int
+
+
+def exl3_geometry(format: str | Exl3Format, shape: Sequence[int]) -> Exl3Geometry:
+    spec = _format(format)
+    dims = _shape(shape)
+    if not isinstance(spec, Exl3Format) or len(dims) not in (2, 3):
+        raise ValueError("EXL3 mul1 requires [N,K] or [E,N,K]")
+    n, k = dims[-2:]
+    if n % 128 or k % 128:
+        raise ValueError("EXL3 requires complete 128-element Hadamard blocks")
+    matrices = prod(dims[:-2])
+    codes = n * k * spec.bits // 8
+    suh = matrices * codes
+    svh = suh + matrices * k * 2
+    return Exl3Geometry(matrices, n, k, codes, suh, svh, svh + matrices * n * 2)
+
+
+def interleaved_mxfp8_row_bytes(shape: Sequence[int]) -> int:
+    _, k = _shape(shape, rank=2)
+    if k != 256:
+        raise ValueError("interleaved MXFP8 requires logical [rows,256]")
+    return k + k // 32
+
+
 def row_paged_geometry(
-    format: str | Nf4Format | QuantFormat, shape: Sequence[int]
+    format: str | Nf4Format | QuantFormat | Mxfp8Format, shape: Sequence[int]
 ) -> RowPagedGeometry:
     spec = _format(format)
     n, k = _shape(shape, rank=2)
@@ -388,6 +430,11 @@ def row_paged_geometry(
         return RowPagedGeometry(
             n, k, row_bytes, rows_per_page, pages, pages * 4096, pages * 4096 + 4
         )
+    if isinstance(spec, Mxfp8Format):
+        row_bytes = interleaved_mxfp8_row_bytes(shape)
+        rows_per_page = 4096 // row_bytes
+        pages = (n + rows_per_page - 1) // rows_per_page
+        return RowPagedGeometry(n, k, row_bytes, rows_per_page, pages, 0, pages * 4096)
     if isinstance(spec, QuantFormat) and spec.name == "q8_g32_fp16":
         if k % 32:
             raise ValueError("paged Q8 requires K divisible by 32")
@@ -398,16 +445,16 @@ def row_paged_geometry(
         pages = (n + rows_per_page - 1) // rows_per_page
         return RowPagedGeometry(n, k, row_bytes, rows_per_page, pages, 0, pages * 4096)
     raise ValueError(
-        f"paged 4K row layout requires nf4_g16_e4m3fn or q8_g32_fp16, got {spec.name!r}"
+        f"paged 4K row layout requires mxfp8, nf4_g16_e4m3fn or q8_g32_fp16, got {spec.name!r}"
     )
 
 
 def row_group_scale_geometry(
-    format: str | Mxfp8Format | Fp4G256Format, shape: Sequence[int]
+    format: str | Mxfp8Format | Fp4G256Format | Int4G128Format, shape: Sequence[int]
 ) -> RowGroupScaleGeometry:
     spec = _format(format)
-    if not isinstance(spec, (Mxfp8Format, Fp4G256Format)):
-        raise ValueError("row_group_scale_v1 requires MXFP8 or FP4_E2M1_G256_FP32")
+    if not isinstance(spec, (Mxfp8Format, Fp4G256Format, Int4G128Format)):
+        raise ValueError("row_group_scale_v1 requires MXFP8, INT4_G128_FP32 or FP4_E2M1_G256_FP32")
     dims = _shape(shape)
     if len(dims) not in (2, 3):
         raise ValueError(f"{spec.name} requires [N,K] or [E,N,K]")
@@ -520,6 +567,10 @@ def encoded_size(
         return row_scale_geometry(numeric_spec, shape).payload_bytes
     if layout_spec in (ROW_PAGED_G16_4K_V1, ROW_PAGED_G32_4K_V1):
         return row_paged_geometry(numeric_spec, shape).payload_bytes
+    if layout_spec is ROW_INTERLEAVED_MXFP8_V1:
+        return interleaved_mxfp8_row_bytes(shape) * shape[0]
+    if layout_spec in (EXL3_TILE_NMAJOR_V1, EXL3_TILE_KMAJOR_V1):
+        return exl3_geometry(numeric_spec, shape).payload_bytes
     if layout_spec is ROW_GROUP_SCALE_V1:
         return row_group_scale_geometry(numeric_spec, shape).payload_bytes
     if layout_spec is CSF_32X2_V1:

@@ -20,12 +20,14 @@ _DTYPES = {
     "F16": (torch.float16, 2),
     "F32": (torch.float32, 4),
     "F64": (torch.float64, 8),
+    "I16": (torch.int16, 2),
     "I32": (torch.int32, 4),
     "I64": (torch.int64, 8),
     "I8": (torch.int8, 1),
     "U8": (torch.uint8, 1),
     "U16": (torch.uint16, 2),
     "U32": (torch.uint32, 4),
+    "F8_E8M0": (torch.uint8, 1),  # preserve unsigned exponent words
     "F8_E4M3": (torch.float8_e4m3fn, 1),
 }
 

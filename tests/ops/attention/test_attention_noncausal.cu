@@ -7,12 +7,14 @@
 #include "ninfer/ops/attention/dense.h"
 #include "common/testing/attention/reference.h"
 #include "common/testing/prng.h"
+#include "common/testing/parallel_for.h"
 
 #include <doctest.h>
 
 #include <cmath>
 #include <cstdint>
 #include <initializer_list>
+#include <span>
 #include <vector>
 
 using namespace ninfer;
@@ -147,10 +149,30 @@ void run_packed_case(const DeviceContext& dev, AttentionHeadGeometry g,
     CHECK(out_canary.verify_guards());
 
     std::vector<double> ref_out, ref_lse;
-    reference_packed_attention_f64(hq, static_cast<std::int64_t>(g.head_dim) * g.query_heads, hk,
-                                   static_cast<std::int64_t>(g.head_dim) * g.kv_heads, hv,
-                                   static_cast<std::int64_t>(g.head_dim) * g.kv_heads, cu, g,
-                                   causal, rmods, ref_out, with_lse ? &ref_lse : nullptr);
+    if (T >= 576 && g.query_heads == g.kv_heads && !with_modifiers && !with_lse) {
+        // Full FP64 reference, one independent head per task for long images.
+        const int stride = g.head_dim * g.query_heads;
+        ref_out.resize(q_el);
+        parallel_for_range(g.query_heads, q_el * T, [&](std::size_t lo, std::size_t hi) {
+            std::vector<double> head;
+            for (auto h = lo; h < hi; ++h) {
+                const auto offset = h * g.head_dim;
+                reference_packed_attention_f64(
+                    std::span(hq).subspan(offset), stride, std::span(hk).subspan(offset), stride,
+                    std::span(hv).subspan(offset), stride, cu, {g.head_dim, 1, 1}, causal, rmods,
+                    head, nullptr);
+                for (int t = 0; t < T; ++t) {
+                    std::copy_n(head.data() + t * g.head_dim, g.head_dim,
+                                ref_out.data() + t * stride + offset);
+                }
+            }
+        });
+    } else {
+        reference_packed_attention_f64(hq, static_cast<std::int64_t>(g.head_dim) * g.query_heads, hk,
+                                       static_cast<std::int64_t>(g.head_dim) * g.kv_heads, hv,
+                                       static_cast<std::int64_t>(g.head_dim) * g.kv_heads, cu, g,
+                                       causal, rmods, ref_out, with_lse ? &ref_lse : nullptr);
+    }
 
     std::vector<std::uint16_t> got(q_el);
     d2h_sync(got.data(), dout.data, q_el * 2);
@@ -188,4 +210,14 @@ TEST_CASE("dense_attention and packed_attention match FP64 across D=64/72/128/96
     run_packed_case(dev, {128, 8, 2}, {1, 63, 64, 65, 127, 129}, false, false, true, false, 110,
                     true);
     run_packed_case(dev, {64, 8, 2}, {37}, false, false, true, true, 109);
+}
+
+TEST_CASE("ViT non-causal attention matches FP64 for full images and packed segments") {
+    DeviceContext dev(0);
+    constexpr AttentionHeadGeometry geometry{72, 16, 16};
+    for (const int tokens : {576, 2304, 9216}) {
+        CAPTURE(tokens);
+        run_packed_case(dev, geometry, {tokens}, false, false, false, false, 200 + tokens);
+    }
+    run_packed_case(dev, geometry, {576, 1024, 2304}, false, false, false, false, 201, true);
 }

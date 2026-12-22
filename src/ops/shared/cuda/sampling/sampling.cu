@@ -1660,7 +1660,17 @@ __device__ __forceinline__ void write_column_logprobs(int lane, const Support& s
     }
 }
 
-template <bool RelativeLse = false, bool KeepTopLogprobs = false>
+__device__ __forceinline__ float warp_inclusive_scan(float weight) {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+#pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+        const float earlier = __shfl_up_sync(0xffffffffU, weight, offset);
+        if (lane >= offset) { weight += earlier; }
+    }
+    return weight;
+}
+
+template <bool RelativeLse = false, bool KeepTopLogprobs = false, bool ParallelFilter = false>
 __device__ void build_distribution(const unsigned long long* input, int cap, int tokens, int batch,
                                    int ranks, int row, int col, const SamplingConfig& cfg,
                                    Support& s) {
@@ -1771,12 +1781,31 @@ __device__ void build_distribution(const unsigned long long* input, int cap, int
                                                  lane == 0 ? score_from_order_key(lane_key) : 0.0F, 0)
                                    : s.scores[0];
     const float m            = max_s * inv_temp;
+    float weight             = 0;
     if (lane < sampling_count) {
-        const float score     = ranks <= 2 ? score_from_order_key(lane_key) : s.scores[lane];
-        s.probabilities[lane] = __expf(score * inv_temp - m);
+        const float score = ranks <= 2 ? score_from_order_key(lane_key) : s.scores[lane];
+        weight            = __expf(score * inv_temp - m);
     }
-    __syncwarp();
-    if (lane == 0) { sampling_finalize_support_weights(cfg, s.probabilities, &s.size, sampling_count); }
+    if constexpr (ParallelFilter) {
+        // The support is score-sorted: both truncations select prefixes. Compute
+        // top-p against the original top-k mass before renormalizing the prefix.
+        const float prefix     = warp_inclusive_scan(weight);
+        const float total      = __shfl_sync(0xffffffffU, prefix, sampling_count - 1);
+        const float prev       = __shfl_up_sync(0xffffffffU, prefix, 1);
+        const float max_weight = __shfl_sync(0xffffffffU, weight, 0);
+        const bool keep = lane == 0 || (lane < sampling_count && weight >= max_weight * cfg.min_p &&
+                                        (cfg.top_p >= 1.F || prev < cfg.top_p * total));
+        const int support = __popc(__ballot_sync(0xffffffffU, keep));
+        const float sum   = __shfl_sync(0xffffffffU, prefix, support - 1);
+        if (lane < support) { s.probabilities[lane] = weight / sum; }
+        if (lane == 0) { s.size = support; }
+    } else {
+        if (lane < sampling_count) { s.probabilities[lane] = weight; }
+        __syncwarp();
+        if (lane == 0) {
+            sampling_finalize_support_weights(cfg, s.probabilities, &s.size, sampling_count);
+        }
+    }
     __syncwarp();
 }
 
@@ -1879,16 +1908,6 @@ __global__ void sample_kernel(const unsigned long long* keys, int cap, int batch
     }
 }
 
-__device__ __forceinline__ float warp_inclusive_scan(float weight) {
-    const int lane = static_cast<int>(threadIdx.x) & 31;
-#pragma unroll
-    for (int offset = 1; offset < 32; offset <<= 1) {
-        const float earlier = __shfl_up_sync(0xffffffffU, weight, offset);
-        if (lane >= offset) { weight += earlier; }
-    }
-    return weight;
-}
-
 template <bool EmitLogprobs>
 __global__ void accept_kernel(const unsigned long long* keys, int cap, int drafts_count, int batch,
                               int ranks, const SamplingConfig* configs, TokenRows drafts,
@@ -1989,12 +2008,57 @@ __global__ void accept_kernel(const unsigned long long* keys, int cap, int draft
     }
 }
 
-template <bool EmitLogprobs>
+// The exact verifier has its own full-width counter domain. Keep the mapping in
+// sync with reference_dspark_uniform_f64, including the 53 random mantissa bits.
+__device__ double exact_uniform(unsigned long long seed, unsigned long long nonce, int pos,
+                                SamplePurpose purpose) {
+    auto key = sampling_splitmix64(seed ^ (nonce * 0xD6E8FEB86659FD93ULL));
+    key      = sampling_splitmix64(key ^ static_cast<unsigned>(pos));
+    key      = sampling_splitmix64(key ^ (static_cast<unsigned long long>(purpose) << 32));
+    return static_cast<double>(key >> 11) * 0x1p-53;
+}
+
+// Each lane owns one target token. Traverse Q in warp-sized chunks so the proposal
+// width is independent of the target cap. Empty proposal entries carry id -1.
+__device__ float exact_proposal_mass(SparseProposalView proposal, int row, int col, int width,
+                                     int token) {
+    const int lane = threadIdx.x & 31;
+    float mass     = 0.0F;
+    for (int start = 0; start < width; start += 32) {
+        const int i   = start + lane;
+        const int id  = i < width ? proposal.ids.at(row, col)[i] : -1;
+        const float q = id >= 0 ? proposal.q.at(row, col)[i] : 0.0F;
+#pragma unroll 4
+        for (int j = 0; j < min(32, width - start); ++j) {
+            const int other  = __shfl_sync(0xffffffffU, id, j);
+            const float prob = __shfl_sync(0xffffffffU, q, j);
+            if (token == other) { mass += prob; }
+        }
+    }
+    return mass;
+}
+
+// Use token order for the CDF, independent of shard placement or score order.
+__device__ int exact_draw(int token, float weight, double uniform) {
+    double cdf = 0.0, total = 0.0;
+#pragma unroll
+    for (int i = 0; i < kSamplerCandidateCap; ++i) {
+        const int id  = __shfl_sync(0xffffffffU, token, i);
+        const float p = __shfl_sync(0xffffffffU, weight, i);
+        total += p;
+        if (id <= token) { cdf += p; }
+    }
+    const int hit = weight > 0 && uniform * total < cdf ? token : INT_MAX;
+    return __reduce_min_sync(0xffffffffU, hit);
+}
+
+template <bool EmitLogprobs, bool Exact = false>
 __global__ void accept_sparse_kernel(const unsigned long long* keys, int cap, int d, int batch,
                                      int ranks, const SamplingConfig* configs, TokenRows drafts,
                                      SparseProposalView proposal, const int* extents,
                                      const int* positions, int* licensed, int* counts,
-                                     const int* live, DeviceLogprobView lp) {
+                                     const int* live, DeviceLogprobView lp, int proposal_width,
+                                     const std::uint64_t* nonces) {
     const int row  = static_cast<int>(blockIdx.x);
     const int col  = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -2020,7 +2084,7 @@ __global__ void accept_sparse_kernel(const unsigned long long* keys, int cap, in
     float col_lz = 0.0F;
     if (col <= extent) {
         auto& s = supports[col];
-        build_distribution<EmitLogprobs, EmitLogprobs>(keys, cap, w, batch, ranks, row, col, cfg, s);
+        build_distribution<EmitLogprobs, EmitLogprobs, Exact>(keys, cap, w, batch, ranks, row, col, cfg, s);
         if constexpr (EmitLogprobs) {
             if (s.raw_size > 0) {
                 col_lz = compute_unit_temp_log_z(keys, cap, w, batch, ranks, row, col, s.scores[0]);
@@ -2037,6 +2101,27 @@ __global__ void accept_sparse_kernel(const unsigned long long* keys, int cap, in
             int selected    = s.ids[0];
             if (!(cfg.temperature > 0.0F)) {
                 reject = (col < extent && draft != selected);
+            } else if constexpr (Exact) {
+                const int token  = lane < s.size ? s.ids[lane] : INT_MAX;
+                const float p    = lane < s.size ? s.probabilities[lane] : 0.0F;
+                const auto nonce = nonces ? nonces[row] : 0ULL;
+                float weight     = p;
+                if (col < extent) {
+                    const float q  = exact_proposal_mass(proposal, row, col, proposal_width, token);
+                    const double u = exact_uniform(cfg.seed, nonce, position + col,
+                                                   kSamplePurposeSpeculativeAccept);
+                    // A draft outside the filtered target support cannot be accepted.
+                    const bool accept = token == draft && p > 0.0F && (p >= q || u * q < p);
+                    reject            = !__any_sync(0xffffffffU, accept);
+                    weight            = fmaxf(0.0F, p - q);
+                    if (!__any_sync(0xffffffffU, weight > 0.0F)) { weight = p; }
+                }
+                if (reject || col == extent) {
+                    const auto purpose = reject ? kSamplePurposeSpeculativeCorrection
+                                                : kSamplePurposeSpeculativeBonus;
+                    selected           = exact_draw(token, weight,
+                                                    exact_uniform(cfg.seed, nonce, position + col, purpose));
+                }
             } else {
                 const int token = lane < s.size ? s.ids[lane] : INT_MAX;
                 float weight    = lane < s.size ? s.probabilities[lane] : 0.0F;
@@ -3258,15 +3343,17 @@ void accept_vocabulary_candidates(const Tensor& keys, const SamplingConfig* conf
                                  licensed_tokens, licensed_counts, LogprobOutputs{}, live_rows, exec);
 }
 
-void accept_vocabulary_candidates_sparse(const Tensor& keys, const SamplingConfig* configs,
-                                         const Tensor& drafts, const Tensor& candidate_ids,
-                                         const Tensor& proposal_q, const Tensor& current_extents,
-                                         const Tensor& base_positions, Tensor& licensed_tokens,
-                                         Tensor& licensed_counts, const LogprobOutputs& logprobs,
-                                         const Tensor& live_rows, const ExecutionView& exec) {
-    constexpr const char* kOp = "accept_vocabulary_candidates_sparse";
-    if (!exec.valid() || !configs) {
-        throw std::invalid_argument("accept_vocabulary_candidates_sparse: invalid exec/configs");
+template <bool Exact>
+static void accept_vocabulary_candidates_impl(
+    const Tensor& keys, const SamplingConfig* configs, const Tensor& drafts,
+    const Tensor& candidate_ids, const Tensor& proposal_q, const Tensor& current_extents,
+    const Tensor& base_positions, const Tensor& step_nonces, Tensor& licensed_tokens,
+    Tensor& licensed_counts, const LogprobOutputs& logprobs, const Tensor& live_rows,
+    const ExecutionView& exec) {
+    constexpr const char* kOp =
+        Exact ? "accept_vocabulary_candidates_exact" : "accept_vocabulary_candidates_sparse";
+    if (!exec.valid() || !configs || !is_aligned_ptr(configs, alignof(SamplingConfig))) {
+        throw std::invalid_argument(std::string(kOp) + ": invalid exec/configs");
     }
     const auto dev     = exec.device_id();
     const bool has_lps = logprobs.enabled();
@@ -3278,18 +3365,18 @@ void accept_vocabulary_candidates_sparse(const Tensor& keys, const SamplingConfi
     const int d     = w - 1;
     if ((cap != 1 && cap != kSamplerCandidateCap) || w < 2 || w > kMaxVerifyWarps || batch < 1 ||
         ranks < 1 || ranks > 16) {
-        throw std::invalid_argument("accept_vocabulary_candidates_sparse: invalid keys shape");
+        throw std::invalid_argument(std::string(kOp) + ": invalid keys shape");
     }
     check_device_tensor(drafts, "drafts", dev, kOp, false);
     check_device_tensor(candidate_ids, "candidate_ids", dev, kOp, false);
     check_device_tensor(proposal_q, "proposal_q", dev, kOp, false);
     if (drafts.dtype != DType::I32 || drafts.ne[0] < 1 || drafts.ne[1] != batch ||
-        candidate_ids.dtype != DType::I32 || candidate_ids.ne[0] != kPathCands ||
-        candidate_ids.ne[1] != drafts.ne[0] || candidate_ids.ne[2] != batch ||
-        candidate_ids.nb[0] != 4 || proposal_q.dtype != DType::FP32 ||
-        proposal_q.ne[0] != kPathCands || proposal_q.ne[1] != drafts.ne[0] ||
-        proposal_q.ne[2] != batch || proposal_q.nb[0] != 4) {
-        throw std::invalid_argument("accept_vocabulary_candidates_sparse: proposal shape mismatch");
+        candidate_ids.dtype != DType::I32 || candidate_ids.ne[0] < 1 ||
+        (!Exact && candidate_ids.ne[0] != kPathCands) || candidate_ids.ne[1] != drafts.ne[0] ||
+        candidate_ids.ne[2] != batch || candidate_ids.nb[0] != 4 ||
+        proposal_q.dtype != DType::FP32 || proposal_q.ne[0] != candidate_ids.ne[0] ||
+        proposal_q.ne[1] != drafts.ne[0] || proposal_q.ne[2] != batch || proposal_q.nb[0] != 4) {
+        throw std::invalid_argument(std::string(kOp) + ": proposal shape mismatch");
     }
     check_contiguous_dtype(current_extents, DType::I32, "current_extents", dev, kOp, false);
     check_contiguous_dtype(base_positions, DType::I32, "base_positions", dev, kOp, false);
@@ -3298,29 +3385,76 @@ void accept_vocabulary_candidates_sparse(const Tensor& keys, const SamplingConfi
     if (current_extents.ne[0] != batch || base_positions.ne[0] != batch ||
         licensed_tokens.ne[0] != w || licensed_tokens.ne[1] != batch ||
         licensed_counts.ne[0] != batch) {
-        throw std::invalid_argument("accept_vocabulary_candidates_sparse: shape mismatch");
+        throw std::invalid_argument(std::string(kOp) + ": shape mismatch");
     }
     const DeviceLogprobView lp_view = validate_logprob_outputs(logprobs, w, batch, dev, kOp);
     check_live_rows(live_rows, batch, dev, kOp);
 
+    if constexpr (Exact) {
+        if (drafts.ne[0] != d || drafts.ne[2] != 1 || drafts.ne[3] != 1 ||
+            candidate_ids.ne[3] != 1 || proposal_q.ne[3] != 1 || current_extents.numel() != batch ||
+            base_positions.numel() != batch ||
+            licensed_tokens.numel() != static_cast<std::int64_t>(w) * batch ||
+            licensed_counts.numel() != batch || drafts.nb[0] % 4 || drafts.nb[1] % 4 ||
+            candidate_ids.nb[1] % 4 || candidate_ids.nb[2] % 4 || proposal_q.nb[1] % 4 ||
+            proposal_q.nb[2] % 4) {
+            throw std::invalid_argument("accept_vocabulary_candidates_exact: invalid tensor shape");
+        }
+        if (step_nonces.data) {
+            check_contiguous_dtype(step_nonces, DType::U64, "step_nonces", dev, kOp, false);
+            if (step_nonces.ne[0] != batch || step_nonces.numel() != batch) {
+                throw std::invalid_argument(
+                    "accept_vocabulary_candidates_exact: invalid step_nonces");
+            }
+        }
+    }
     if (has_lps) {
-        accept_sparse_kernel<true><<<static_cast<unsigned>(batch), static_cast<unsigned>(w * 32), 0,
-                                     cuda_stream_of(exec)>>>(
-            static_cast<const unsigned long long*>(keys.data), cap, d, batch, ranks, configs,
-            make_token_rows(drafts), make_sparse_proposal(candidate_ids, proposal_q),
-            static_cast<const int*>(current_extents.data), static_cast<const int*>(base_positions.data),
-            static_cast<int*>(licensed_tokens.data), static_cast<int*>(licensed_counts.data),
-            static_cast<const int*>(live_rows.data), lp_view);
+        accept_sparse_kernel<true, Exact>
+            <<<static_cast<unsigned>(batch), static_cast<unsigned>(w * 32), 0,
+               cuda_stream_of(exec)>>>(
+                static_cast<const unsigned long long*>(keys.data), cap, d, batch, ranks, configs,
+                make_token_rows(drafts), make_sparse_proposal(candidate_ids, proposal_q),
+                static_cast<const int*>(current_extents.data),
+                static_cast<const int*>(base_positions.data),
+                static_cast<int*>(licensed_tokens.data), static_cast<int*>(licensed_counts.data),
+                static_cast<const int*>(live_rows.data), lp_view, candidate_ids.ne[0],
+                static_cast<const std::uint64_t*>(step_nonces.data));
     } else {
-        accept_sparse_kernel<false><<<static_cast<unsigned>(batch), static_cast<unsigned>(w * 32), 0,
-                                      cuda_stream_of(exec)>>>(
-            static_cast<const unsigned long long*>(keys.data), cap, d, batch, ranks, configs,
-            make_token_rows(drafts), make_sparse_proposal(candidate_ids, proposal_q),
-            static_cast<const int*>(current_extents.data), static_cast<const int*>(base_positions.data),
-            static_cast<int*>(licensed_tokens.data), static_cast<int*>(licensed_counts.data),
-            static_cast<const int*>(live_rows.data), DeviceLogprobView{});
+        accept_sparse_kernel<false, Exact>
+            <<<static_cast<unsigned>(batch), static_cast<unsigned>(w * 32), 0,
+               cuda_stream_of(exec)>>>(
+                static_cast<const unsigned long long*>(keys.data), cap, d, batch, ranks, configs,
+                make_token_rows(drafts), make_sparse_proposal(candidate_ids, proposal_q),
+                static_cast<const int*>(current_extents.data),
+                static_cast<const int*>(base_positions.data),
+                static_cast<int*>(licensed_tokens.data), static_cast<int*>(licensed_counts.data),
+                static_cast<const int*>(live_rows.data), DeviceLogprobView{}, candidate_ids.ne[0],
+                static_cast<const std::uint64_t*>(step_nonces.data));
     }
     CUDA_CHECK(cudaGetLastError());
+}
+
+void accept_vocabulary_candidates_sparse(const Tensor& keys, const SamplingConfig* configs,
+                                         const Tensor& drafts, const Tensor& candidate_ids,
+                                         const Tensor& proposal_q, const Tensor& current_extents,
+                                         const Tensor& base_positions, Tensor& licensed_tokens,
+                                         Tensor& licensed_counts, const LogprobOutputs& logprobs,
+                                         const Tensor& live_rows, const ExecutionView& exec) {
+    accept_vocabulary_candidates_impl<false>(keys, configs, drafts, candidate_ids, proposal_q,
+                                             current_extents, base_positions, {}, licensed_tokens,
+                                             licensed_counts, logprobs, live_rows, exec);
+}
+
+void accept_vocabulary_candidates_exact(const Tensor& keys, const SamplingConfig* configs,
+                                        const Tensor& drafts, const Tensor& candidate_ids,
+                                        const Tensor& proposal_q, const Tensor& current_extents,
+                                        const Tensor& base_positions, const Tensor& step_nonces,
+                                        Tensor& licensed_tokens, Tensor& licensed_counts,
+                                        const LogprobOutputs& logprobs, const Tensor& live_rows,
+                                        const ExecutionView& exec) {
+    accept_vocabulary_candidates_impl<true>(
+        keys, configs, drafts, candidate_ids, proposal_q, current_extents, base_positions,
+        step_nonces, licensed_tokens, licensed_counts, logprobs, live_rows, exec);
 }
 
 void accept_vocabulary_candidates_sparse(const Tensor& keys, const SamplingConfig* configs,
@@ -3439,31 +3573,573 @@ void increment_token_counts_batch(const Tensor& token_ids, const Tensor& valid_c
     CUDA_CHECK(cudaGetLastError());
 }
 
-std::size_t dspark_markov_candidates_workspace_capacity_bytes(std::int32_t physical_rows,
-                                                              std::int32_t max_batch,
-                                                              std::int32_t candidates,
+namespace {
+
+constexpr int kMarkovTile = 256;
+using KeyWord             = unsigned long long;
+using Bf                  = __nv_bfloat16;
+
+SelectPlan markov_plan(int rows, int batch, int cap, CandidateFormat format) {
+    if (rows <= 0 || batch <= 0 || (cap != 1 && cap != kSamplerCandidateCap) ||
+        (format != CandidateFormat::Keys && format != CandidateFormat::KeysWithLse &&
+         format != CandidateFormat::KeysWithLogprobLse)) {
+        throw std::invalid_argument("dspark_markov_candidates: invalid profile");
+    }
+    const int parts = 1 + (rows - 1) / kMarkovTile;
+    const int width = cap + (format != CandidateFormat::Keys);
+    auto bytes      = [&](int lists) {
+        return (static_cast<std::size_t>(lists) * std::min(batch, kColumnSlab) * width * 8 + 255) &
+               ~std::size_t{255};
+    };
+    return {parts, kMarkovTile, parts > 1 ? bytes(parts) : 0,
+            cap > 1 && parts > 512 ? bytes(div_up(parts, kMergeFanInLarge)) : 0};
+}
+
+struct MarkovArgs {
+    const void* base;
+    const Bf* head;
+    const Bf* embed;
+    const SamplingConfig* configs;
+    const int* live;
+    TokenRows drafts;
+    int step, begin, domain, rows, rank, cap;
+    bool fp32, aligned;
+    CandidateFormat format;
+};
+
+// Head and embedding use the same permutation of each group of 32 features.
+// Four lanes read a contiguous 64-byte segment of a row. Taking the two low
+// words of every lane, then the two high words, supplies two K=16 fragments.
+__device__ __forceinline__ void markov_mma(float* d, unsigned a, unsigned b, unsigned c, unsigned e,
+                                           unsigned x, unsigned y) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a), "r"(b), "r"(c), "r"(e), "r"(x), "r"(y));
+}
+
+// A warp owns 32 vocabulary rows. Across batch tiles, adjacent CTAs consume
+// the same head before advancing to the next tile.
+template <int Columns>
+__device__ __forceinline__ void markov_project(const MarkovArgs& a, int start, int batch, int n,
+                                               float* scores) {
+    constexpr int stride = kMarkovTile + 4;
+    const int warp       = threadIdx.x / 32;
+    const int row        = warp * 32 + (threadIdx.x % 32) / 4;
+    const int lane       = threadIdx.x % 4;
+    const int b          = threadIdx.x % 32 / 4;
+    float acc[Columns / 8][2][4]{};
+#pragma unroll
+    for (int k = 0; k < 256; k += 32) {
+        const int slice = k / 8;
+        uint4 head[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int v   = min(start + row + i * 8, a.rows - 1);
+            const auto* p = reinterpret_cast<const uint4*>(a.head) +
+                            static_cast<std::int64_t>(v) * 32 + slice + lane;
+            auto& x = head[i];
+            asm("ld.global.L2::128B.v4.u32 {%0,%1,%2,%3}, [%4];"
+                : "=r"(x.x), "=r"(x.y), "=r"(x.z), "=r"(x.w)
+                : "l"(p));
+        }
+#pragma unroll
+        for (int j = 0; j < Columns / 8; ++j) {
+            const int col  = batch + min(j * 8 + b, n - 1);
+            const auto emb = reinterpret_cast<const uint4*>(a.embed)[col * 32 + slice + lane];
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const auto u = head[i * 2], v = head[i * 2 + 1];
+                markov_mma(acc[j][i], u.x, v.x, u.y, v.y, emb.x, emb.y);
+                markov_mma(acc[j][i], u.z, v.z, u.w, v.w, emb.z, emb.w);
+            }
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < Columns / 8; ++j) {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                scores[(j * 8 + 2 * lane + t % 2) * stride + row + i * 16 + t / 2 * 8] =
+                    acc[j][i][t];
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ int markov_cap(const MarkovArgs& a, const SamplingConfig* cfg) {
+    const int sample = cfg && cfg->temperature > 0 ? sampling_candidate_cap(*cfg, a.domain) : 1;
+    const int lp = cfg && a.format == CandidateFormat::KeysWithLogprobLse ? cfg->logprob_top_k : 0;
+    return min(a.cap, max(sample, lp));
+}
+
+__device__ __forceinline__ void markov_select(const MarkovArgs& a, int b, int start,
+                                              const float* scores, KeyWord* out, bool final) {
+    constexpr int items = kMarkovTile / 32;
+    const int lane      = threadIdx.x & 31;
+    const bool lse      = a.format != CandidateFormat::Keys;
+    if (a.live && !a.live[b]) {
+        if (lane < a.cap + lse) { out[lane] = 0; }
+        return;
+    }
+    const auto* cfg   = a.configs ? a.configs + b : nullptr;
+    const float temp  = cfg ? cfg->temperature : 0;
+    const bool unit   = a.format == CandidateFormat::KeysWithLogprobLse;
+    const float tau   = unit || temp <= 0 ? 1 : temp;
+    const int cap     = markov_cap(a, cfg);
+    const int first   = start + lane * items;
+    const int token   = a.begin + first;
+    const int avail   = min(a.rows - first, a.domain - token);
+    const auto offset = static_cast<std::int64_t>(b) * a.rows + first;
+    float values[items]{};
+    if (avail > 0) {
+        if (a.fp32) {
+            load_f32x8(static_cast<const float*>(a.base) + offset, avail, a.aligned, values);
+        } else {
+            Bf base[items];
+            load_bf16x8(static_cast<const Bf*>(a.base) + offset, avail, a.aligned, base);
+#pragma unroll
+            for (int i = 0; i < items; ++i) { values[i] = __bfloat162float(base[i]); }
+        }
+    }
+    const auto mask = cfg ? cfg->mask : SamplingMask{};
+    const auto* bits =
+        mask.words ? mask.words + static_cast<std::int64_t>(a.step) * mask.stride : nullptr;
+    unsigned allowed = load_mask8(bits, token, mask.vocab_begin, mask.stride, avail);
+    if (cfg && a.step < cfg->min_tokens_remaining) {
+        allowed = apply_banned_mask8(allowed, token, cfg->banned_tokens, cfg->num_banned_tokens);
+    }
+#pragma unroll
+    for (int i = 0; i < items; ++i) { values[i] += scores[lane * items + i]; }
+    if (cfg && (cfg->presence_penalty != 0 || cfg->frequency_penalty != 0 ||
+                cfg->repetition_penalty != 1)) {
+        int counts[items]{};
+        if (cfg->token_counts && avail > 0) {
+            load_i32x8(cfg->token_counts + token, avail, (token & 3) == 0, counts);
+        }
+        for (int d = 0; d < a.step; ++d) {
+            const int draft = a.drafts[b][d];
+#pragma unroll
+            for (int i = 0; i < items; ++i) { counts[i] += draft == token + i; }
+        }
+#pragma unroll
+        for (int i = 0; i < items; ++i) {
+            values[i] = sampling_penalized_logit_params(values[i], cfg->presence_penalty,
+                                                        cfg->frequency_penalty,
+                                                        cfg->repetition_penalty, counts[i]);
+        }
+    }
+    unsigned keys[items];
+    float high = -CUDART_INF_F;
+#pragma unroll
+    for (int i = 0; i < items; ++i) {
+        const float x    = values[i];
+        const bool valid = (allowed & (1u << i)) && !isnan(x);
+        keys[i]          = valid ? ordered_score_bits(x) : 0;
+        if (valid && isfinite(x)) { high = fmaxf(high, x); }
+    }
+    if (lse) {
+        high      = warp_max(high);
+        float sum = 0;
+#pragma unroll
+        for (int i = 0; i < items; ++i) {
+            if (keys[i] && isfinite(values[i])) {
+                sum += __expf(scaled_score_difference(values[i], high, tau));
+            }
+        }
+        sum = warp_reduce_sum(sum);
+        if (!lane) { write_mass(sum, out + a.cap, final); }
+    }
+    // Reduce scores and then the first matching ID. A zero score key is
+    // reserved for masked entries. Local keys stay in registers throughout.
+    KeyWord result = 0;
+#pragma unroll 1
+    for (int j = 0; j < cap; ++j) {
+        unsigned best = 0;
+#pragma unroll
+        for (int i = 0; i < items; ++i) { best = max(best, keys[i]); }
+        best   = __reduce_max_sync(0xffffffffU, best);
+        int id = INT_MAX;
+#pragma unroll
+        for (int i = items - 1; i >= 0; --i) { id = keys[i] == best ? token + i : id; }
+        id = __reduce_min_sync(0xffffffffU, id);
+        if (j == lane && best) { result = (KeyWord(best) << 32) | ~static_cast<unsigned>(id); }
+#pragma unroll
+        for (int i = 0; i < items; ++i) {
+            if (id == token + i) { keys[i] = 0; }
+        }
+    }
+    if (lane < a.cap) { out[lane] = result; }
+}
+
+template <int Columns, bool Rank256>
+__global__ void markov_partial(MarkovArgs a, int offset, int batch, int blocks, KeyWord* partial) {
+    constexpr int stride = kMarkovTile + 4;
+    __shared__ float scores[Columns][stride];
+    const int part  = blockIdx.x / blocks;
+    const int first = (blockIdx.x % blocks) * Columns;
+    const int n     = min(Columns, batch - first);
+    const int start = kMarkovTile * part;
+    if constexpr (Rank256 && Columns <= 8) {
+        // A warp reads whole 512-byte weight rows. Keep its slice of each
+        // embedding in registers and interleave rows from successive warps.
+        const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
+        Bf16Vector<8> x[Columns];
+#pragma unroll
+        for (int c = 0; c < Columns; ++c)
+            x[c] = Bf16Vector<8>::load(a.embed + 256 * (offset + first + min(c, n - 1)) + lane * 8);
+#pragma unroll(Columns <= 4 ? 8 : 4)
+        for (int j = 0; j < 32; ++j) {
+            const int v = warp + j * 8;
+            const auto w =
+                Bf16Vector<8>::load(a.head + 256LL * min(start + v, a.rows - 1) + lane * 8);
+#pragma unroll
+            for (int c = 0; c < Columns; ++c) {
+                float val = 0;
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+                    val += __bfloat162float(w.word[i]) * __bfloat162float(x[c].word[i]);
+                val = warp_reduce_sum(val);
+                if (!lane) scores[c][v] = val;
+            }
+        }
+    } else if constexpr (Rank256) {
+        markov_project<Columns>(a, start, offset + first, n, scores[0]);
+    } else {
+        const int v = start + threadIdx.x;
+        for (int j = 0; j < n; ++j) {
+            float sum = 0;
+            if (v < a.rows) {
+                const auto base = static_cast<std::int64_t>(v) * a.rank;
+                const auto emb  = static_cast<std::int64_t>(offset + first + j) * a.rank;
+                for (int i = 0; i < a.rank; ++i) {
+                    sum = fmaf(__bfloat162float(a.head[base + i]),
+                               __bfloat162float(a.embed[emb + i]), sum);
+                }
+            }
+            scores[j][threadIdx.x] = sum;
+        }
+    }
+    __syncthreads();
+    const int parts = gridDim.x / blocks;
+    for (int j = threadIdx.x / 32; j < n; j += kBlockThreads / 32) {
+        const auto record = static_cast<std::int64_t>(first + j) * parts + part;
+        markov_select(a, offset + first + j, start, scores[j],
+                      partial + record * (a.cap + (a.format != CandidateFormat::Keys)), parts == 1);
+    }
+}
+
+// A lane owns a sorted list. Ties among lists always favor the lower
+// lane because consecutive lists cover increasing ranges of global IDs.
+template <int Cached>
+__device__ KeyWord markov_merge_warp(const KeyWord* prefix, const KeyWord* list, int count) {
+    const int lane = threadIdx.x & 31;
+    int cursor     = 0;
+    KeyWord result = 0;
+#pragma unroll 2
+    for (int j = 0; j < kSamplerCandidateCap; ++j) {
+        KeyWord k = 0;
+        if (lane < count) {
+            if constexpr (Cached == kSamplerCandidateCap)
+                k = prefix[cursor];
+            else
+                k = cursor < Cached ? prefix[cursor] : list[cursor];
+        }
+        const auto score    = static_cast<unsigned>(k >> 32);
+        const unsigned best = __reduce_max_sync(0xffffffffU, score);
+        const auto winner   = __ffs(__ballot_sync(0xffffffffU, score == best)) - 1;
+        const auto key      = __shfl_sync(0xffffffffU, k, winner);
+        if (lane == j) { result = key; }
+        cursor += lane == winner;
+    }
+    return result;
+}
+
+template <int Threads>
+__global__ void markov_merge(MarkovArgs a, const KeyWord* in, int parts, KeyWord* out, int offset) {
+    constexpr int cached = 5;
+    constexpr int warps  = Threads / 32;
+    constexpr int cap    = kSamplerCandidateCap;
+    __shared__ KeyWord prefix[Threads][cached];
+    __shared__ KeyWord winners[warps][cap];
+    const int b    = offset + blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int warp = tid / 32, lane = tid % 32;
+    const bool lse  = a.format != CandidateFormat::Keys;
+    const int width = cap + lse;
+    auto* result    = out + blockIdx.x * width;
+    if (a.live && !a.live[b]) {
+        if (tid < width) { result[tid] = 0; }
+        return;
+    }
+    const auto* list = in + (static_cast<std::int64_t>(blockIdx.x) * parts + tid) * width;
+    // Most lists contribute at most one key. Stage only the leading prefix,
+    // following the original list on skewed distributions.
+    SoftmaxMass mass;
+    if (tid < parts) {
+#pragma unroll
+        for (int i = 0; i < cached; ++i) { prefix[tid][i] = list[i]; }
+        if (lse) { mass = read_mass(list, cap); }
+    }
+    if (lse) {
+        const float tau = a.format == CandidateFormat::KeysWithLse && a.configs[b].temperature > 0
+                              ? a.configs[b].temperature
+                              : 1.F;
+        mass            = block_softmax_mass<Threads>(mass, tau);
+        if (!tid) { write_mass(mass.sum, result + cap, true); }
+    }
+    const auto key = markov_merge_warp<cached>(prefix[tid], list, parts - warp * 32);
+    if (lane < cap) { winners[warp][lane] = key; }
+    __syncthreads();
+    if (warp == 0) {
+        const auto merged = markov_merge_warp<cap>(winners[lane % warps], nullptr, warps);
+        if (lane < cap) { result[lane] = lane < markov_cap(a, a.configs + b) ? merged : 0; }
+    }
+}
+
+template <CandidateFormat Format>
+void merge_markov(const MarkovArgs& a, int lists, int offset, int batch, KeyWord* partial,
+                  KeyWord* next, KeyWord* result, cudaStream_t stream) {
+    if (a.cap == 1) {
+        merge_greedy<Format>
+            <<<batch, 128, 0, stream>>>(partial, result, lists, a.configs, a.live, 1, offset);
+        return;
+    }
+    while (lists > 1) {
+        const int groups = div_up(lists, kMergeFanInLarge);
+        merge_topk<16, Format><<<dim3(groups, batch), kBlockThreads, 0, stream>>>(
+            partial, groups == 1 ? result : next, lists, groups, a.configs, 1, offset, a.live);
+        std::swap(partial, next);
+        lists = groups;
+    }
+}
+
+} // namespace
+
+std::size_t dspark_markov_candidates_workspace_capacity_bytes(std::int32_t rows, std::int32_t batch,
+                                                              std::int32_t cap,
                                                               CandidateFormat format) {
-    return vocabulary_candidates_workspace_capacity_bytes(physical_rows, max_batch, candidates,
-                                                          format);
+    return markov_plan(rows, batch, cap, format).bytes();
 }
 
-void dspark_markov_candidates(const Tensor&, const Tensor&, const Weight&, std::int32_t,
-                              std::int32_t, const SamplingConfig*, const Tensor&, std::int32_t,
-                              const Tensor&, CandidateFormat, Tensor&, WorkspaceArena&,
-                              const ExecutionView&) {
-    throw std::logic_error("dspark_markov_candidates: not yet implemented on CUDA target");
+void dspark_markov_candidates(const Tensor& base, const Tensor& embed, const Weight& head,
+                              std::int32_t begin, std::int32_t domain,
+                              const SamplingConfig* configs, const Tensor& drafts,
+                              std::int32_t step, const Tensor& live, CandidateFormat format,
+                              Tensor& out, WorkspaceArena& workspace, const ExecutionView& exec) {
+    constexpr const char* op = "dspark_markov_candidates";
+    if (!exec.valid()) { throw std::invalid_argument("dspark_markov_candidates: invalid exec"); }
+    const int dev = exec.device_id(), rows = base.ne[0], batch = base.ne[1], rank = embed.ne[0];
+    check_contiguous_dtype(base, base.dtype, "base_logits", dev, op, false);
+    check_contiguous_dtype(embed, DType::BF16, "markov_embed", dev, op, false);
+    check_contiguous_dtype(out, DType::I64, "out", dev, op, false);
+    check_live_rows(live, batch, dev, op);
+    const int cap   = out.ne[0] - (format != CandidateFormat::Keys);
+    const auto plan = markov_plan(rows, batch, cap, format);
+    if ((base.dtype != DType::BF16 && base.dtype != DType::FP32) || base.ne[2] != 1 ||
+        base.ne[3] != 1 || embed.ne[1] != batch || embed.ne[2] != 1 || embed.ne[3] != 1 ||
+        rank < 1 || begin < 0 || domain <= 0 || out.ne[1] != 1 || out.ne[2] != batch ||
+        out.ne[3] != 1 || (!configs && cap != 1) ||
+        (configs && !is_aligned_ptr(configs, alignof(SamplingConfig)))) {
+        throw std::invalid_argument(
+            "dspark_markov_candidates: invalid logits, embedding or selection");
+    }
+    if (!is_device_memory(head.memory_kind) || head.device_id != dev || !head.qdata ||
+        head.qtype != QType::BF16 || head.layout != QuantLayout::Contiguous || head.ndim != 2 ||
+        head.n != rows || head.k != rank || head.shape[0] != rows || head.shape[1] != rank ||
+        head.padded_shape[0] != rows || head.padded_shape[1] != rank) {
+        throw std::invalid_argument("dspark_markov_candidates: invalid Markov head");
+    }
+    if (drafts.data) {
+        check_device_tensor(drafts, "drafts", dev, op, false);
+        if (drafts.dtype != DType::I32 || drafts.ne[1] != batch || drafts.ne[2] != 1 ||
+            drafts.ne[3] != 1 || drafts.nb[0] % 4 || drafts.nb[1] % 4) {
+            throw std::invalid_argument("dspark_markov_candidates: invalid drafts");
+        }
+    }
+    if (step < 0 || step > (drafts.data ? drafts.ne[0] : 0)) {
+        throw std::invalid_argument("dspark_markov_candidates: invalid step");
+    }
+    check_disjoint(out, base, "out and logits", op);
+    check_disjoint(out, embed, "out and embedding", op);
+    auto scope     = workspace.scope();
+    KeyWord *first = nullptr, *second = nullptr;
+    if (plan.bytes()) {
+        const auto scratch = workspace.alloc_bytes(plan.bytes());
+        if (!is_device_memory(scratch.kind) || scratch.device_id != dev) {
+            throw std::invalid_argument("dspark_markov_candidates: invalid workspace");
+        }
+        first  = reinterpret_cast<KeyWord*>(scratch.data);
+        second = first + plan.first_bytes / 8;
+    }
+    const bool fp32    = base.dtype == DType::FP32;
+    const bool aligned = is_aligned_ptr(base.data, 16) && rows % (fp32 ? 4 : 8) == 0;
+    const MarkovArgs args{base.data,
+                          static_cast<const Bf*>(head.qdata),
+                          static_cast<const Bf*>(embed.data),
+                          configs,
+                          static_cast<const int*>(live.data),
+                          make_token_rows(drafts),
+                          step,
+                          begin,
+                          domain,
+                          rows,
+                          rank,
+                          cap,
+                          fp32,
+                          aligned,
+                          format};
+    const auto stream = cuda_stream_of(exec);
+    for (int offset = 0; offset < batch; offset += kColumnSlab) {
+        const int n = std::min(kColumnSlab, batch - offset);
+        auto* result =
+            static_cast<KeyWord*>(out.data) + static_cast<std::int64_t>(offset) * out.ne[0];
+        auto* partial = plan.partials == 1 ? result : first;
+        auto launch   = [&]<int Columns, bool Rank256>() {
+            const int blocks = div_up(n, Columns);
+            markov_partial<Columns, Rank256><<<plan.partials * blocks, kBlockThreads, 0, stream>>>(
+                args, offset, n, blocks, partial);
+        };
+        if (rank != 256 || !is_aligned_ptr(head.qdata, 16) || !is_aligned_ptr(embed.data, 16)) {
+            launch.template operator()<1, false>();
+        } else if (n == 1) {
+            launch.template operator()<1, true>();
+        } else if (n == 2) {
+            launch.template operator()<2, true>();
+        } else if (n <= 4) {
+            launch.template operator()<4, true>();
+        } else if (n <= 8) {
+            launch.template operator()<8, true>();
+        } else {
+            launch.template operator()<16, true>();
+        }
+        if (plan.partials == 1) { continue; }
+        if (cap > 1 && plan.partials <= 512) {
+            if (plan.partials <= 256) {
+                markov_merge<256>
+                    <<<n, 256, 0, stream>>>(args, partial, plan.partials, result, offset);
+            } else {
+                markov_merge<512>
+                    <<<n, 512, 0, stream>>>(args, partial, plan.partials, result, offset);
+            }
+            continue;
+        }
+        auto merge = [&]<CandidateFormat F>() {
+            merge_markov<F>(args, plan.partials, offset, n, partial, second, result, stream);
+        };
+        switch (format) {
+        case CandidateFormat::Keys:
+            merge.template operator()<CandidateFormat::Keys>();
+            break;
+        case CandidateFormat::KeysWithLse:
+            merge.template operator()<CandidateFormat::KeysWithLse>();
+            break;
+        case CandidateFormat::KeysWithLogprobLse:
+            merge.template operator()<CandidateFormat::KeysWithLogprobLse>();
+            break;
+        }
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
-void dspark_confidence_head(const Tensor&, const Tensor&, const Tensor&, Tensor&,
-                            const ExecutionView&) {
-    throw std::logic_error("dspark_confidence_head: not yet implemented on CUDA target");
+namespace {
+
+template <class P, bool Vector, int Threads = kBlockThreads, int Packs = 0, int Columns = 1>
+__global__ void confidence_kernel(const Bf* hidden, const Bf* embed, const P* proj, float* out,
+                                  int h, int rank) {
+    const auto col = static_cast<std::int64_t>(blockIdx.x) * Columns;
+    hidden += col * h;
+    embed += col * rank;
+    float sum[Columns]{};
+    if constexpr (Vector) {
+        float acc[Columns][8]{};
+#pragma unroll 3
+        for (int group = 0; group < (Packs ? Packs : (h + rank + Threads * 8 - 1) / (Threads * 8));
+             ++group) {
+            const int i = (group * Threads + threadIdx.x) * 8;
+            if (!Packs && i >= h + rank) break;
+            using ProjVector =
+                std::conditional_t<std::is_same_v<P, float>, F32Vector<8>, Bf16Vector<8>>;
+            const auto w = ProjVector::load(proj + i);
+#pragma unroll
+            for (int c = 0; c < Columns; ++c) {
+                const auto x =
+                    Bf16Vector<8>::load(i < h ? hidden + c * h + i : embed + c * rank + (i - h));
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    acc[c][j] += static_cast<float>(w.word[j]) * __bfloat162float(x.word[j]);
+                }
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < Columns; ++c) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { sum[c] += acc[c][j]; }
+        }
+    } else {
+        for (int i = threadIdx.x; i < h + rank; i += Threads) {
+            const float x = __bfloat162float(i < h ? hidden[i] : embed[i - h]);
+            sum[0] += static_cast<float>(proj[i]) * x;
+        }
+    }
+    __shared__ float sums[Columns][Threads / 32];
+#pragma unroll
+    for (int c = 0; c < Columns; ++c) {
+        sum[c] = block_reduce_sum<Threads>(sum[c], sums[c]);
+        if (!threadIdx.x) { out[col + c] = sum[c]; }
+    }
 }
 
-void accept_vocabulary_candidates_exact(const Tensor&, const SamplingConfig*, const Tensor&,
-                                        const Tensor&, const Tensor&, const Tensor&, const Tensor&,
-                                        const Tensor&, Tensor&, Tensor&, const LogprobOutputs&,
-                                        const Tensor&, const ExecutionView&) {
-    throw std::logic_error("accept_vocabulary_candidates_exact: not yet implemented on CUDA target");
+} // namespace
+
+void dspark_confidence_head(const Tensor& hidden, const Tensor& embed, const Tensor& proj,
+                            Tensor& out, const ExecutionView& exec) {
+    constexpr const char* op = "dspark_confidence_head";
+    if (!exec.valid()) { throw std::invalid_argument("dspark_confidence_head: invalid exec"); }
+    const int dev = exec.device_id();
+    check_contiguous_dtype(hidden, DType::BF16, "hidden", dev, op, false);
+    check_contiguous_dtype(embed, DType::BF16, "markov_embeds", dev, op, false);
+    check_contiguous_dtype(proj, proj.dtype, "proj", dev, op, false);
+    check_contiguous_dtype(out, DType::FP32, "out", dev, op, false);
+    const int h = hidden.ne[0], rank = embed.ne[0];
+    if ((proj.dtype != DType::BF16 && proj.dtype != DType::FP32) ||
+        proj.ne[0] != static_cast<std::int64_t>(h) + rank || proj.numel() != proj.ne[0] ||
+        hidden.ne[3] != 1 || embed.ne[3] != 1 || hidden.ne[1] != embed.ne[1] ||
+        hidden.ne[2] != embed.ne[2] || out.ne[0] != hidden.ne[1] || out.ne[1] != hidden.ne[2] ||
+        out.ne[2] != 1 || out.ne[3] != 1) {
+        throw std::invalid_argument("dspark_confidence_head: invalid shapes or projection type");
+    }
+    check_disjoint(out, hidden, "out and hidden", op);
+    check_disjoint(out, embed, "out and embedding", op);
+    check_disjoint(out, proj, "out and projection", op);
+    const bool vec = ((h | rank) & 7) == 0 && is_aligned_ptr(hidden.data, 16) &&
+                     is_aligned_ptr(embed.data, 16) && is_aligned_ptr(proj.data, 16);
+    auto launch = [&]<class P>() {
+        // 5376 features fill either one vector on 21 warps or three
+        // per lane on seven warps. Pair columns only with enough parallelism.
+        const bool full   = vec && h + rank == 5376;
+        const bool single = full && out.numel() <= 8;
+        const bool pair   = full && out.numel() >= 256 && out.numel() % 2 == 0;
+        auto kernel       = pair     ? confidence_kernel<P, true, 224, 3, 2>
+                            : single ? confidence_kernel<P, true, 672, 1>
+                            : full   ? confidence_kernel<P, true, 224, 3>
+                            : vec    ? confidence_kernel<P, true>
+                                     : confidence_kernel<P, false>;
+        kernel<<<static_cast<unsigned>(out.numel() / (pair ? 2 : 1)),
+                 single ? 672
+                 : full ? 224
+                        : kBlockThreads,
+                 0, cuda_stream_of(exec)>>>(
+            static_cast<const Bf*>(hidden.data), static_cast<const Bf*>(embed.data),
+            static_cast<const P*>(proj.data), static_cast<float*>(out.data), h, rank);
+    };
+    if (proj.dtype == DType::FP32) {
+        launch.template operator()<float>();
+    } else {
+        launch.template operator()<Bf>();
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace ninfer::ops

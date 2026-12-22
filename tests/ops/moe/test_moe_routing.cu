@@ -1,6 +1,7 @@
 #include "cuda_bridge.h"
 #include "../common/poison_arena.cuh"
 #include "moe_test_helpers.cuh"
+#include "ninfer/ops/moe/ep_wire.h"
 #include "ninfer/ops/moe/moe.h"
 #include "ninfer/ops/moe/routing.h"
 
@@ -18,7 +19,8 @@ using namespace ninfer::test::moe_util;
 namespace {
 
 void check_routing_case(DeviceContext& ctx, const MoeRoutingSpec& spec, std::int32_t T,
-                        std::uint64_t seed, bool test_validity, bool test_graph) {
+                        std::uint64_t seed, bool test_validity, bool test_graph, bool mixed = false) {
+    INFO("H=" << spec.hidden << " E=" << spec.experts << " K=" << spec.top_k << " T=" << T);
     const std::int32_t H = spec.hidden;
     const std::int32_t E = spec.experts;
     const std::int32_t K = spec.top_k;
@@ -54,6 +56,24 @@ void check_routing_case(DeviceContext& ctx, const MoeRoutingSpec& spec, std::int
     inputs.control = d_ctrl.dev_single_weight;
     if (spec.kind != MoeRoutingKind::TopKSoftmax) { inputs.correction_bias = t_bias; }
 
+    std::vector<float> h_vl(E);
+    std::vector<std::uint8_t> h_mask(T);
+    DeviceBuffer d_vl, d_mask;
+    if (mixed) {
+        for (auto& v : h_vl) { v = test_util::uniform_f32(seq++, seed + 69, -1.F, 1.F); }
+        for (int t = 0; t < T; ++t) { h_mask[t] = (t & 1) ? 0 : 7; }
+        d_vl = DeviceBuffer(ctx.device_id(), E * 4);
+        d_mask = DeviceBuffer(ctx.device_id(), T);
+        CUDA_CHECK(cudaMemcpy(d_vl.data(), h_vl.data(), E * 4, cudaMemcpyHostToDevice));
+        inputs.correction_bias_vl = make_dev_tensor(d_vl, DType::FP32, {E});
+        inputs.image_token_mask = make_dev_tensor(d_mask, DType::U8, {T});
+        if (test_graph) {
+            CUDA_CHECK(cudaMemset(d_mask.data(), 0, T));
+        } else {
+            CUDA_CHECK(cudaMemcpy(d_mask.data(), h_mask.data(), T, cudaMemcpyHostToDevice));
+        }
+    }
+
     const std::size_t ws_bytes = route_tokens_workspace_capacity_bytes(spec, 1, T);
     DeviceBuffer d_ws(ctx.device_id(), ws_bytes);
     WorkspaceArena ws(d_ws.span());
@@ -86,6 +106,11 @@ void check_routing_case(DeviceContext& ctx, const MoeRoutingSpec& spec, std::int
         route_tokens(t_x, spec, inputs, routes, spec.has_shared_gate ? &t_sh : nullptr, ws, exec, opts);
         CUDA_CHECK(cudaStreamEndCapture(cuda_stream_of(exec), &graph));
         CUDA_CHECK(cudaGraphInstantiate(&gexec, graph, nullptr, nullptr, 0));
+        if (mixed) {
+            CUDA_CHECK(cudaGraphLaunch(gexec, cuda_stream_of(exec)));
+            CUDA_CHECK(cudaMemcpyAsync(d_mask.data(), h_mask.data(), T, cudaMemcpyHostToDevice,
+                                       cuda_stream_of(exec)));
+        }
         CUDA_CHECK(cudaGraphLaunch(gexec, cuda_stream_of(exec)));
         CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CUDA_CHECK(cudaGraphExecDestroy(gexec));
@@ -110,11 +135,13 @@ void check_routing_case(DeviceContext& ctx, const MoeRoutingSpec& spec, std::int
         h_x.data(), T, spec, reinterpret_cast<const std::uint16_t*>(d_ctrl.host.storage.data()),
         spec.kind != MoeRoutingKind::TopKSoftmax ? h_bias.data() : nullptr,
         h_valid.empty() ? nullptr : h_valid.data(), w_per_row, static_cast<std::uint32_t>(T),
-        ref_ids, ref_wts, spec.has_shared_gate ? &ref_sh : nullptr);
+        ref_ids, ref_wts, spec.has_shared_gate ? &ref_sh : nullptr,
+        mixed ? h_vl.data() : nullptr, mixed ? h_mask.data() : nullptr);
 
     int id_mismatch = 0;
     double max_w_err = 0.0, max_sh_err = 0.0;
     for (std::size_t i = 0; i < ref_ids.size(); ++i) {
+        REQUIRE(std::isfinite(got_wts[i]));
         if (got_ids[i] != ref_ids[i]) { ++id_mismatch; }
         const double e = std::fabs(static_cast<double>(got_wts[i]) - static_cast<double>(ref_wts[i]));
         if (e > max_w_err) { max_w_err = e; }
@@ -132,7 +159,7 @@ void check_routing_case(DeviceContext& ctx, const MoeRoutingSpec& spec, std::int
 
 } // namespace
 
-TEST_CASE("GPU MoE route_tokens matches FP64 reference across all 3 policies, shapes, validity, and Graph") {
+TEST_CASE("GPU MoE route_tokens matches FP64 reference across policies, shapes, validity, and Graph") {
     DeviceContext ctx(0);
     // 1. Qwen3.5 TopKSoftmax + shared_gate across T=1 (GEMV), T=4 (TokenTile), T=8, T=32 (BF16 MMA)
     MoeRoutingSpec qwen{256, 64, 8, MoeRoutingKind::TopKSoftmax, true, true, 1.0F, 1e-20F, 1, 1};
@@ -148,10 +175,36 @@ TEST_CASE("GPU MoE route_tokens matches FP64 reference across all 3 policies, sh
     for (int T : {1, 2, 17, 33, 65, 129, 257, 513, 768}) {
         check_routing_case(ctx, glm, T, 2100 + T, false, true);
     }
+    check_routing_case(ctx, glm, 24, 2201, true, true, true);
     // 3. DeepSeek GroupLimitedTopK (E=128, 8 groups, top 4 groups, K=8)
     MoeRoutingSpec ds{256, 128, 8, MoeRoutingKind::GroupLimitedTopK, false, true, 2.5F, 1e-20F, 8, 4};
     for (int T : {1, 5, 24}) {
         check_routing_case(ctx, ds, T, 3000 + T, T == 24, T == 24);
+    }
+    check_routing_case(ctx, ds, 24, 3030, true, true, true);
+
+    // Check each decode tile and the transition to TMA, including token tails.
+    MoeRoutingSpec sqrt_spec{5120, 384, 6, MoeRoutingKind::TopKSqrtSoftplus,
+                             false, true, 1.5F, 1e-20F, 1, 1, 0.625F};
+    for (int T : {1, 6, 16, 23, 48, 49, 128}) {
+        check_routing_case(ctx, sqrt_spec, T, 4000 + T, T == 48, true, T != 1);
+    }
+    sqrt_spec.hidden = 256;
+    for (int T : {512, 2048}) { check_routing_case(ctx, sqrt_spec, T, 4800 + T, true, true, true); }
+    sqrt_spec.hidden = 5120;
+    sqrt_spec.experts = 128;
+    sqrt_spec.top_k = 3;
+    for (int T : {1, 8, 48, 65}) {
+        check_routing_case(ctx, sqrt_spec, T, 4100 + T, T == 8, true, T != 48);
+    }
+    sqrt_spec.hidden = 128;
+    sqrt_spec.renormalize = false;
+    for (int T : {4, 517}) { check_routing_case(ctx, sqrt_spec, T, 4200 + T, false, true, true); }
+    sqrt_spec.renormalize = true;
+    for (auto [E, K] : {std::pair{80, 1}, {127, 5}, {144, 6}, {528, 3}, {65, 33}}) {
+        sqrt_spec.experts = E;
+        sqrt_spec.top_k = K;
+        check_routing_case(ctx, sqrt_spec, 4, 4300 + E, false, true, true);
     }
 }
 
@@ -172,6 +225,10 @@ TEST_CASE("MoE poisoned router rejects non-finite logits and writes every inacti
           Case{32, 64, 8, 256, MoeRoutingKind::GroupLimitedTopK, true},
           Case{32, 64, 8, 80, softmax, true}, Case{516, 64, 8, 256, softmax, true},
           Case{4, 520, 8, 128, softmax, false}, Case{4, 64, 36, 128, softmax, true},
+          Case{1, 384, 6, 5120, MoeRoutingKind::TopKSqrtSoftplus, true},
+          Case{6, 384, 6, 5120, MoeRoutingKind::TopKSqrtSoftplus, true},
+          Case{48, 128, 3, 128, MoeRoutingKind::TopKSqrtSoftplus, true},
+          Case{68, 384, 6, 128, MoeRoutingKind::TopKSqrtSoftplus, true},
           Case{4, 128, 65, 128, softmax, true}}) {
         const bool gate = kind == softmax;
         const int stride = T == 1 ? 1 : 2;
@@ -242,6 +299,218 @@ TEST_CASE("MoE poisoned router rejects non-finite logits and writes every inacti
                     }
                 }
             }
+        }
+    }
+}
+
+TEST_CASE("Sqrt-softplus keeps FP32 logits, breaks ties across tiles and scales unbiased scores") {
+    DeviceContext ctx(0);
+    const auto exec = ctx.compute_view();
+    constexpr int H = 256, E = 384, K = 6;
+    auto ctrl =
+        DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, 1, E, H, 602);
+    std::vector<std::uint16_t> w(H * E, 0);
+    // 32 + 1/32 and 32 would round to the same BF16 logit. The first
+    // five winners have identical nonzero logits in disjoint expert tiles.
+    const int order[] = {15, 16, 31, 32, 383, 255};
+    for (int e : order) { w[e * H] = float_to_bf16_bits_rn(32.F); }
+    w[0]           = float_to_bf16_bits_rn(32.F);
+    w[255 * H + 1] = float_to_bf16_bits_rn(0.03125F);
+    std::vector<float> b(E, 0.F), vl(E, 0.F);
+    for (int j = 0; j < K - 1; ++j) { b[order[j]] = 1.F; }
+    vl[0] = 20.F;
+    ctrl.dev_buf.copy_from_host(w.data(), w.size() * 2);
+    DeviceBuffer text(0, E * 4), image(0, E * 4);
+    text.copy_from_host(b.data(), E * 4);
+    image.copy_from_host(vl.data(), E * 4);
+    for (int T : {1, 6, 48, 128}) {
+        const MoeRoutingSpec spec{
+            H, E, K, MoeRoutingKind::TopKSqrtSoftplus, false, false, 1.5F, 1e-20F, 1, 1, 0.5F};
+        std::vector<std::uint16_t> x(T * H, float_to_bf16_bits_rn(1.F));
+        DeviceBuffer dx(0, T * H * 2), ids(0, T * K * 4), coeff(0, T * K * 4);
+        DeviceBuffer scratch(0, route_tokens_workspace_capacity_bytes(spec, T, T));
+        WorkspaceArena ws(scratch.span());
+        dx.copy_from_host(x.data(), dx.size());
+        const MoeRoutingInputs inputs{ctrl.dev_single_weight,
+                                      make_dev_tensor(text, DType::FP32, {E}),
+                                      make_dev_tensor(image, DType::FP32, {E}),
+                                      {}};
+        ExpertRoutes routes{make_dev_tensor(ids, DType::I32, {K, T}),
+                            make_dev_tensor(coeff, DType::FP32, {K, T})};
+        route_tokens(make_dev_tensor(dx, DType::BF16, {H, T}), spec, inputs, routes, nullptr, ws,
+                     exec);
+        ctx.synchronize();
+        std::vector<int> got(T * K);
+        std::vector<float> weights(T * K);
+        ids.copy_to_host(got.data(), ids.size());
+        coeff.copy_to_host(weights.data(), coeff.size());
+        for (int i = 0; i < T * K; ++i) {
+            const int j = i % K;
+            REQUIRE(got[i] == order[j]);
+            const double score = std::sqrt(j == K - 1 ? 64.0625 : 64.0);
+            REQUIRE(weights[i] == doctest::Approx(1.5 * score));
+        }
+    }
+}
+
+TEST_CASE("Sqrt-softplus routes feed EP dispatch, packed and fused experts with logical hits") {
+    DeviceContext ctx(0);
+    const auto exec   = ctx.compute_view();
+    const auto stream = cuda_stream_of(exec);
+    constexpr int H = 256, I = 128, E = 32, K = 3, T = 12;
+    constexpr int active = 10, offset = 7, bad_token = 4;
+    constexpr auto subset_kind = ExpertSubsetKind::BucketMask32;
+    const MoeRoutingSpec spec{
+        H, E, K, MoeRoutingKind::TopKSqrtSoftplus, false, true, 1.5F, 1e-20F, 1, 1, 1.25F};
+    auto ctrl =
+        DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, 1, E, H, 806);
+    std::vector<std::uint16_t> hx(H * T), got(H * T);
+    for (std::size_t i = 0; i < hx.size(); ++i) {
+        hx[i] = float_to_bf16_bits_rn(test_util::uniform_f32(i, 801, -0.6F, 0.6F));
+    }
+    std::vector<float> text(E), vl(E);
+    std::vector<std::uint8_t> image(T);
+    std::vector<std::uint32_t> buckets(E);
+    for (int e = 0; e < E; ++e) {
+        text[e]    = e < K ? 2.F : 0.F;
+        vl[e]      = e >= E - K ? 2.F : 0.F;
+        buckets[e] = e % 2 == 0 ? 0xffff0000U : 0x0000ffffU;
+    }
+    for (int t = 0; t < T; ++t) { image[t] = t % 2; }
+    const int columns[] = {3, 4, 4};
+    const int limit     = offset + active;
+    std::vector<int> expected_ids;
+    std::vector<float> expected_weights;
+    reference_route_tokens_f64(hx.data(), T, spec,
+                               reinterpret_cast<const std::uint16_t*>(ctrl.host.storage.data()),
+                               text.data(), columns, 4, active, expected_ids, expected_weights,
+                               nullptr, vl.data(), image.data());
+    // A live NaN row yields no assignments. Keep NaNs out of the reference sort.
+    hx[bad_token * H] = test_poison::kBf16QuietNaN;
+    std::fill_n(expected_ids.begin() + bad_token * K, K, -1);
+    std::fill_n(expected_weights.begin() + bad_token * K, K, 0.F);
+
+    DeviceBuffer dx(0, H * T * 2), dy(0, H * T * 2), dt(0, E * 4), dv(0, E * 4), dm(0, T);
+    DeviceBuffer db(0, E * 4), dc(0, sizeof(columns)), dl(0, 4), hits(0, E * 4);
+    dx.copy_from_host(hx.data(), dx.size());
+    dt.copy_from_host(text.data(), dt.size());
+    dv.copy_from_host(vl.data(), dv.size());
+    dm.copy_from_host(image.data(), dm.size());
+    db.copy_from_host(buckets.data(), db.size());
+    dc.copy_from_host(columns, dc.size());
+    dl.copy_from_host(&limit, dl.size());
+    const auto x = make_dev_tensor(dx, DType::BF16, {H, T});
+    auto y       = make_dev_tensor(dy, DType::BF16, {H, T});
+    const MoeRoutingInputs inputs{ctrl.dev_single_weight, make_dev_tensor(dt, DType::FP32, {E}),
+                                  make_dev_tensor(dv, DType::FP32, {E}),
+                                  make_dev_tensor(dm, DType::BOOL, {T})};
+    const ExpertSubset subset{subset_kind, make_dev_tensor(db, DType::U32, {E})};
+    MoeExecOptions opts{};
+    opts.validity = {make_dev_tensor(dc, DType::I32, {3}), 4, make_dev_tensor(dl, DType::I32, {1}),
+                     offset};
+    opts.global_token_offset = 311;
+    opts.hit_counter.base    = reinterpret_cast<std::uint32_t*>(hits.data());
+
+    // Force text and image experts to different EP peers and verify the dispatch counts.
+    {
+        constexpr int peers = 2;
+        const auto layout   = plan_ep_dispatch_meta(peers);
+        const auto stride =
+            ep_align256(sizeof(EpWireHeader) + T * H * 2 + T * K * sizeof(EpWireRoute));
+        DeviceBuffer slab(0, layout.total_bytes), send(0, stride * peers), recv(0, stride * peers);
+        DeviceBuffer pti(0, peers * T * 4), u2t(0, peers * T * 4), owner(0, E * 4);
+        DeviceBuffer ids(0, T * K * 4), weights(0, T * K * 4);
+        DeviceBuffer scratch(0, route_tokens_workspace_capacity_bytes(spec, T, T));
+        WorkspaceArena ws(scratch.span());
+        const auto meta = bind_ep_dispatch_meta(slab.data(), layout);
+        std::vector<int> owners(E);
+        for (int e = 0; e < E; ++e) { owners[e] = e / (E / peers); }
+        owner.copy_from_host(owners.data(), owner.size());
+        ExpertRoutes routes{make_dev_tensor(ids, DType::I32, {K, T}),
+                            make_dev_tensor(weights, DType::FP32, {K, T})};
+        route_tokens(x, spec, inputs, routes, nullptr, ws, exec, opts);
+        ep_prepare_dispatch(x.data, reinterpret_cast<int*>(ids.data()),
+                            reinterpret_cast<float*>(weights.data()),
+                            {reinterpret_cast<int*>(owner.data())},
+                            reinterpret_cast<int*>(pti.data()), reinterpret_cast<int*>(u2t.data()),
+                            send.data(), recv.data(), stride, meta, H, 0, T, K, 0, exec);
+        ctx.synchronize();
+        std::uint32_t counts[peers]{}, expected[peers]{};
+        CUDA_CHECK(cudaMemcpy(counts, meta.send_routes, sizeof(counts), cudaMemcpyDeviceToHost));
+        for (int e : expected_ids) {
+            if (e >= 0) { ++expected[owners[e]]; }
+        }
+        for (int i = 0; i < peers; ++i) { REQUIRE(counts[i] == expected[i]); }
+    }
+
+    struct Format {
+        QType type;
+        QuantLayout layout;
+        ActivationPolicy policy;
+        double max_rel_l2;
+    };
+
+    for (auto [type, layout, policy, max_rel_l2] :
+         {Format{QType::BF16, QuantLayout::Contiguous, ActivationPolicy::A16Only, 0.015},
+          Format{QType::Q4_G64_FP16, QuantLayout::RowSplit, ActivationPolicy::AllowA8, 0.04},
+          Format{QType::FP8_E4M3FN_BLOCK128X128_FP32, QuantLayout::BlockScaleM128K128,
+                 ActivationPolicy::AllowA8, 0.08},
+          Format{QType::MXFP8, QuantLayout::RowGroupScale, ActivationPolicy::AllowA8, 0.08},
+          Format{QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4, ActivationPolicy::AllowA4,
+                 0.20}}) {
+        INFO("QType=" << int(type));
+        const RoutedMoeSpec consumer{{H, I, type, type, layout, layout, policy, policy}, E, K};
+        const FusedMoeSpec fused{spec, consumer};
+        auto gu = DeviceSyntheticBank::create(ctx, type, layout, E, 2 * I, H, 803);
+        auto dn = DeviceSyntheticBank::create(ctx, type, layout, E, H, I, 804);
+        const ExpertBankDeviceView bank{gu.dev_matrix_view, dn.dev_matrix_view, E,
+                                        MemoryKind::Device, ctx.device_id()};
+        const FusedMoeWeights fw{inputs, {bank, {}}};
+        std::vector<double> expected;
+        std::vector<std::uint32_t> expected_hits, got_hits(E);
+        reference_routed_moe_f64(hx.data(), T, consumer,
+                                 {&gu.host.parent, &dn.host.parent, nullptr, E},
+                                 expected_ids.data(), expected_weights.data(), subset_kind,
+                                 buckets.data(), {}, MoeEpilogue::Write, nullptr, columns, 4,
+                                 active, opts.global_token_offset, expected, &expected_hits);
+        const auto plan        = plan_moe_token_packet(spec, consumer, T, T);
+        const auto fused_bytes = fused_moe_workspace_capacity_bytes(fused, subset_kind, DType::BF16,
+                                                                    MoeEpilogue::Write, T, T);
+        const auto routed_bytes = routed_moe_workspace_capacity_bytes(
+            consumer, {}, subset_kind, DType::BF16, MoeEpilogue::Write, T, T);
+        DeviceBuffer packet_data(0, plan.bytes_per_token * T);
+        MoeTokenPacket packet{packet_data.span()};
+        for (bool packed : {false, true}) {
+            INFO("packed=" << packed);
+            DeviceBuffer scratch(0, packed ? std::max(plan.prepare_scratch_bytes, routed_bytes)
+                                           : fused_bytes);
+            WorkspaceArena ws(scratch.span());
+            cudaGraph_t graph{};
+            cudaGraphExec_t instance{};
+            CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+            CUDA_CHECK(cudaMemsetAsync(hits.data(), 0, hits.size(), stream));
+            if (packed) {
+                route_and_pack_tokens(x, spec, inputs, plan, packet, nullptr, ws, exec, opts);
+                routed_moe(packet, consumer, fw.routed, subset, {}, MoeEpilogue::Write, y, ws, exec,
+                           opts);
+            } else {
+                fused_moe(x, fused, fw, subset, MoeEpilogue::Write, y, ws, exec, opts);
+            }
+            CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+            CUDA_CHECK(cudaGraphInstantiate(&instance, graph, nullptr, nullptr, 0));
+            for (int i = 0; i < 2; ++i) {
+                CUDA_CHECK(cudaMemsetAsync(scratch.data(), i ? 0xff : 0, scratch.size(), stream));
+                CUDA_CHECK(cudaGraphLaunch(instance, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                hits.copy_to_host(got_hits.data(), hits.size());
+                dy.copy_to_host(got.data(), dy.size());
+                const auto m = compare_f64_vs_bf16(expected, got);
+                CHECK(got_hits == expected_hits);
+                CHECK(m.nonfinite == 0);
+                CHECK(m.rel_l2 < max_rel_l2);
+            }
+            CUDA_CHECK(cudaGraphExecDestroy(instance));
+            CUDA_CHECK(cudaGraphDestroy(graph));
         }
     }
 }

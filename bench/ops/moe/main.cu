@@ -658,11 +658,15 @@ void run_suite_routing(const DeviceContext& dev, const MoeHwRoofline& hw,
     struct RouteCase {
         const char* name;
         MoeRoutingSpec spec;
+        bool mixed = false;
     };
     const std::vector<RouteCase> cases = {
         {"softmax_qwen4", {2560, 512, 10, MoeRoutingKind::TopKSoftmax, true, true, 1.0F, 1e-20F, 1, 1}},
         {"softmax_qwen35", {2048, 256, 8, MoeRoutingKind::TopKSoftmax, true, true, 1.0F, 1e-20F, 1, 1}},
         {"sigmoid_glm", {4096, 288, 8, MoeRoutingKind::TopKSigmoid, false, true, 2.5F, 1e-20F, 1, 1}},
+        {"sqrt_softplus", {5120, 384, 6, MoeRoutingKind::TopKSqrtSoftplus, false, true, 1.5F, 1e-20F, 1, 1, 0.8F}},
+        {"sqrt_softplus_vl", {5120, 384, 6, MoeRoutingKind::TopKSqrtSoftplus, false, true, 1.5F, 1e-20F, 1, 1, 0.8F}, true},
+        {"sqrt_softplus_small", {5120, 128, 3, MoeRoutingKind::TopKSqrtSoftplus, false, true, 1.5F, 1e-20F, 1, 1, 0.8F}},
         {"group_ds", {7168, 256, 8, MoeRoutingKind::GroupLimitedTopK, false, true, 2.5F, 1e-20F, 8, 4}},
     };
 
@@ -691,6 +695,18 @@ void run_suite_routing(const DeviceContext& dev, const MoeHwRoofline& hw,
                                              -0.1F, 0.1F);
         CUDA_CHECK(cudaDeviceSynchronize());
 
+        DeviceBuffer d_vl, d_mask;
+        if (rc.mixed) {
+            d_vl   = DeviceBuffer(dev.device_id(), E * sizeof(float));
+            d_mask = DeviceBuffer(dev.device_id(), max_T);
+            std::vector<std::uint8_t> mask(max_T);
+            for (int t = 0; t < max_T; ++t) { mask[t] = (t % 2 == 0); }
+            fill_f32_scales_kernel<<<256, 256>>>(reinterpret_cast<float*>(d_vl.data()), E, 104,
+                                                 -0.1F, 0.1F);
+            CUDA_CHECK(cudaMemcpy(d_mask.data(), mask.data(), max_T, cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaDeviceSynchronize());
+        }
+
         const std::size_t ws_cap = route_tokens_workspace_capacity_bytes(rc.spec, 1, max_T);
         DeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_cap, 256));
         WorkspaceArena ws(MemorySpan{d_ws.data(), d_ws.size(), MemoryKind::Device, dev.device_id()});
@@ -707,6 +723,10 @@ void run_suite_routing(const DeviceContext& dev, const MoeHwRoofline& hw,
         std::snprintf(shape_buf, sizeof(shape_buf), "H%d_E%d_K%d", H, E, K);
 
         for (int T : opt.tokens) {
+            if (rc.mixed) {
+                rw.correction_bias_vl = Tensor(d_vl.span(), DType::FP32, {E});
+                rw.image_token_mask = Tensor(d_mask.span().subspan(0, T), DType::U8, {T});
+            }
             Tensor tx(MemorySpan{d_x.data(), static_cast<std::size_t>(T) * H * 2,
                                  MemoryKind::Device, dev.device_id()},
                       DType::BF16, {H, T});
@@ -727,6 +747,8 @@ void run_suite_routing(const DeviceContext& dev, const MoeHwRoofline& hw,
             const double bytes =
                 static_cast<double>(R) * H * 2.0 +
                 (rc.spec.kind == MoeRoutingKind::TopKSoftmax ? 0.0 : E * 4.0) +
+                // The one-token VL case reads only the image bias.
+                (rc.mixed ? T + (T > 1 ? E * 4.0 : 0.0) : 0.0) +
                 static_cast<double>(T) * (H * 2.0 + K * 8.0 + (rc.spec.has_shared_gate ? 4.0 : 0.0));
             const double flops = 2.0 * static_cast<double>(T) * R * H;
 

@@ -46,6 +46,12 @@ EncodedTensor slice_tensor(const Reader& reader, std::span<const std::uint64_t> 
         format = QType::FP8_E4M3FN_BLOCK64X64_BF16;
         layout = QuantLayout::BlockScaleM64K64;
     }
+    const bool exl3 =
+        layout == QuantLayout::Exl3TileNMajor || layout == QuantLayout::Exl3TileKMajor;
+    if (format == QType::FP4_E2M1_G256_FP32 && !shape.empty() && shape.back() % 256)
+        throw ArtifactError("FP4_E2M1_G256_FP32 requires K slices divisible by 256");
+    if (exl3 && shape.size() >= 2 && (shape.back() % 128 || shape[shape.size() - 2] % 128))
+        throw ArtifactError("EXL3 destination splits a 128-element Hadamard block");
     EncodedTensor out;
     out.geometry  = weight_geometry(format, layout, shape);
     const auto& d = out.geometry;
@@ -57,6 +63,11 @@ EncodedTensor slice_tensor(const Reader& reader, std::span<const std::uint64_t> 
     std::uint64_t covered = 0;
     std::vector<std::optional<std::pair<ObjectHandle, std::uint64_t>>> matrix_scales(
         d.matrix_scale_count);
+    // Overlapping transform ranges (e.g. a shared suh for two N rectangles)
+    // must refer to the same input, and only one copy may write each block.
+    using TransformOrigin = std::pair<ObjectHandle, std::uint64_t>;
+    std::vector<std::optional<TransformOrigin>> transforms;
+    if (exl3) transforms.resize((d.bytes - d.high_offset) / 256);
     for (std::size_t i = 0; i < slices.size(); ++i) {
         const auto& s = slices[i];
         const auto& g = reader.geometry(s.object);
@@ -100,6 +111,63 @@ EncodedTensor slice_tensor(const Reader& reader, std::span<const std::uint64_t> 
                  sk * word, dk * word);
             continue;
         }
+        if (layout == QuantLayout::RowInterleavedMxfp8) {
+            if (s.columns != dk) throw ArtifactError("interleaved MXFP8 requires whole rows");
+            copy(s.row * g.row_bytes, s.destination_row * d.row_bytes, s.rows * d.row_bytes, 1, 0,
+                 0);
+            continue;
+        }
+        if (exl3) {
+            if (s.row % 128 || s.column % 128 || s.rows % 128 || s.columns % 128 ||
+                s.destination_row % 128 || s.destination_column % 128)
+                throw ArtifactError("EXL3 slice splits a 128-element Hadamard block");
+            const auto transform = [&](std::uint64_t src, std::uint64_t dst, std::uint64_t length) {
+                std::uint64_t run = 0;
+                for (std::uint64_t pos = 0; pos < length * 2; pos += 256) {
+                    auto& prev = transforms[(dst + pos - d.high_offset) / 256];
+                    const TransformOrigin origin{s.object, src + pos};
+                    if (prev) {
+                        if (*prev != origin)
+                            throw ArtifactError("EXL3 slice mixes independent transforms");
+                        copy(src + run, dst + run, pos - run, 1, 0, 0);
+                        run = pos + 256;
+                    }
+                    prev = origin;
+                }
+                copy(src + run, dst + run, length * 2 - run, 1, 0, 0);
+            };
+            const auto src_rows = g.shape[g.shape.size() - 2];
+            const auto dst_rows = d.shape[d.shape.size() - 2];
+            const auto tile     = g.code_bytes / (g.elements / 256); // 32 * bits
+            const bool n_major  = layout == QuantLayout::Exl3TileNMajor;
+            for (std::uint64_t row = 0; row < s.rows;) {
+                const auto sr     = s.row + row;
+                const auto dr     = s.destination_row + row;
+                const auto sm     = sr / src_rows;
+                const auto dm     = dr / dst_rows;
+                const auto sl     = sr % src_rows;
+                const auto dl     = dr % dst_rows;
+                const auto chunk  = std::min({s.rows - row, src_rows - sl, dst_rows - dl});
+                const auto offset = [=](std::uint64_t matrix, std::uint64_t n, std::uint64_t k,
+                                        std::uint64_t r, std::uint64_t c) {
+                    const auto index = n_major ? (matrix * n + r) / 16 * (k / 16) + c / 16
+                                               : (matrix * k + c) / 16 * (n / 16) + r / 16;
+                    return index * tile;
+                };
+                copy(offset(sm, src_rows, sk, sl, s.column),
+                     offset(dm, dst_rows, dk, dl, s.destination_column),
+                     (n_major ? s.columns : chunk) / 16 * tile, (n_major ? chunk : s.columns) / 16,
+                     (n_major ? sk : src_rows) / 16 * tile, (n_major ? dk : dst_rows) / 16 * tile);
+                transform(g.high_offset + (sm * sk + s.column) * 2,
+                          d.high_offset + (dm * dk + s.destination_column) * 2, s.columns);
+                transform(g.scale_offset + sr * 2, d.scale_offset + dr * 2, chunk);
+                row += chunk;
+            }
+            continue;
+        }
+        if (format == QType::FP4_E2M1_G256_FP32 && layout == QuantLayout::RowGroupScale &&
+            (s.column % 256 || s.columns % 256 || s.destination_column % 256))
+            throw ArtifactError("FP4_E2M1_G256_FP32 slice splits a 256-column K group");
         if (layout == QuantLayout::Ix30KMajorPack32) {
             if (s.column % 256 || s.columns % 256 || s.destination_column % 256) {
                 throw ArtifactError("Ix30KMajorPack32 encoded selection splits a K256 scale group");

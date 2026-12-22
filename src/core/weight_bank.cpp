@@ -16,7 +16,8 @@ void check_expert(const WeightBankView& bank, std::uint32_t expert) {
 
 WeightBankLayout describe_weight_bank(const WeightGeometry& g, const WeightBankRegion& r) {
     if (g.shape.size() < 2 || g.layout == QuantLayout::RowPagedG16_4K ||
-        g.layout == QuantLayout::RowPagedG32_4K || !r.count || !r.rows || r.row_stride < r.rows)
+        g.layout == QuantLayout::RowPagedG32_4K || g.layout == QuantLayout::RowInterleavedMxfp8 ||
+        !r.count || !r.rows || r.row_stride < r.rows)
         throw std::invalid_argument("weight bank requires independently addressable matrices");
     const auto total_rows = g.elements / g.shape.back();
     if (r.row_begin >= total_rows || r.rows > total_rows - r.row_begin ||
@@ -41,6 +42,20 @@ WeightBankLayout describe_weight_bank(const WeightGeometry& g, const WeightBankR
                                r.row_stride / block * bytes};
     };
     out.codes = plane(0, g.code_bytes_per_row, 1);
+    if (g.layout == QuantLayout::Exl3TileNMajor || g.layout == QuantLayout::Exl3TileKMajor) {
+        const auto rows = g.shape[g.shape.size() - 2];
+        if (r.row_begin % 128 || r.rows % 128 || r.row_begin % rows + r.rows > rows ||
+            (r.count > 1 && r.row_stride % rows) ||
+            (g.layout == QuantLayout::Exl3TileKMajor && r.rows != rows))
+            throw std::invalid_argument(
+                "EXL3 bank splits a Hadamard block or noncontiguous matrix");
+        // Each projection owns a separate bank. Even a partial N view retains its
+        // complete input transform. K sharding is materialized by slice_tensor.
+        const auto suh = out.columns * 2;
+        out.high       = {g.high_offset + r.row_begin / rows * suh, suh, r.row_stride / rows * suh};
+        out.scales     = plane(g.scale_offset, g.scale_row_bytes, 1);
+        return out;
+    }
     if (g.high_bytes) out.high = plane(g.high_offset, g.high_bytes_per_row, 1);
     if (g.layout == QuantLayout::Csf32) {
         const auto rows = g.shape[g.shape.size() - 2];

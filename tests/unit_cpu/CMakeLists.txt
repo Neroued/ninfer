@@ -147,3 +147,8 @@ ninfer_add_unit_test(test_deepseek_frontend
   LIBS ninfer_frontend_grammar
   DEFS NINFER_TEST_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures"
 )
+
+ninfer_add_unit_test(test_exl3_slice
+  SOURCES test_exl3_slice.cpp
+  LIBS ninfer_base ninfer_artifact ninfer_weight_meta ninfer_ops_test_support
+)

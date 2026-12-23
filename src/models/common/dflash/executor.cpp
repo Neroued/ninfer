@@ -53,7 +53,8 @@ bool can_use_context_kv_materialize(const DFlashLayerWeights& dl,
     const auto& wv     = dl.context_v;
     const auto kv_rows = local_hk * head_dim;
     if (wk.qtype != wv.qtype || wk.n != kv_rows || wk.k != hidden_size || wv.n != kv_rows ||
-        wv.k != hidden_size || !wk.qdata || !wv.qdata) {
+        wv.k != hidden_size || !wk.qdata || !wv.qdata || wk.prepared.storage_tag != 0U ||
+        wv.prepared.storage_tag != 0U) {
         return false;
     }
     const bool supported_weight =

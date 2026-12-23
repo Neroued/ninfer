@@ -55,7 +55,14 @@ struct DeviceSyntheticBank {
         DeviceSyntheticBank out;
         out.host = ops::common::make_synthetic_moe_bank(format, layout, matrices, rows, cols, seed,
                                                         amp);
-        out.dev_buf = DeviceBuffer(ctx.device_id(), out.host.storage.size());
+        const WeightUsage usage =
+            (matrices == 1U) ? WeightUsage::LinearMatrix : WeightUsage::ExpertBank;
+        auto preparer = ops::make_weight_preparer();
+        artifact::WeightPrepPlan prep{};
+        if (preparer) { prep = preparer->plan_device_weight(out.host.parent.geometry, usage); }
+        const std::size_t alloc_bytes = std::max<std::size_t>(
+            out.host.storage.size(), static_cast<std::size_t>(prep.total_bytes));
+        out.dev_buf = DeviceBuffer(ctx.device_id(), alloc_bytes);
         // In-place layout preparation and its upload must share the nonblocking stream.
         const auto exec = ctx.compute_view();
         CUDA_CHECK(cudaMemcpyAsync(out.dev_buf.data(), out.host.storage.data(),
@@ -65,10 +72,19 @@ struct DeviceSyntheticBank {
         out.dev_parent.memory_kind = MemoryKind::Device;
         out.dev_parent.device_id   = ctx.device_id();
         out.dev_parent.data        = out.dev_buf.data();
-        if (auto preparer = ops::make_weight_preparer()) {
-            preparer->prepare_device_weight(out.dev_parent, out.dev_buf.span(), exec);
+        if (preparer) {
+            DeviceBuffer scratch;
+            if (prep.scratch_bytes > 0U) {
+                scratch = DeviceBuffer(ctx.device_id(), static_cast<std::size_t>(prep.scratch_bytes));
+            }
+            preparer->prepare_device_weight(
+                out.dev_parent, usage, out.dev_buf.span(),
+                prep.scratch_bytes > 0U ? scratch.span() : MemorySpan{}, exec);
+            out.dev_parent.prepared = prep.meta;
+            ctx.synchronize();
+        } else {
+            ctx.synchronize();
         }
-        ctx.synchronize();
         if (!out.host.matrix_scales.empty()) {
             out.dev_matrix_scales =
                 DeviceBuffer(ctx.device_id(), out.host.matrix_scales.size() * sizeof(float));

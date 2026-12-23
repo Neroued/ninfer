@@ -952,7 +952,6 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
         {"KDA48B-FP8_BLOCK", QType::FP8_E4M3FN_BLOCK128X128_FP32, 4096, 12288, 4096, 4096, 4096},
     };
     const auto& caps    = common::target_capabilities();
-    const auto preparer = make_weight_preparer();
     for (const auto& pc : pcases) {
         if (cfg.glm5next && pc.qtype != QType::Q8_G32_FP16 && pc.qtype != QType::MXFP8) {
             continue;
@@ -962,12 +961,7 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
             continue;
         }
         auto wb = test_util::make_test_weight(dev, pc.qtype, pc.C, pc.K, 0x77ULL, 0.05F, false);
-        const std::uint64_t wshape[]{static_cast<std::uint64_t>(pc.C),
-                                     static_cast<std::uint64_t>(pc.K)};
-        const auto wspan = wb.dev_buf.span();
-        const WeightParent wp{weight_geometry(pc.qtype, wb.weight.layout, wshape), wspan.kind,
-                              wspan.device_id, wspan.data, {}};
-        preparer->prepare_device_weight(wp, wspan, exec);
+        test_util::prepare_test_weight(wb, exec);
         CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
         const int max_m = 4096;

@@ -2,12 +2,17 @@
 
 #include "ninfer/artifact/encoded_slice.h"
 #include "ninfer/core/layout.h"
+#include "ninfer/core/weight_view.h"
 #include "ninfer/types.h"
 
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <vector>
+
+namespace ninfer {
+class ExecutionView;
+} // namespace ninfer
 
 namespace ninfer::artifact {
 
@@ -40,9 +45,35 @@ struct PlacementRequest {
     HostAccess host_access = HostAccess::CpuOnly;
 };
 
+struct WeightPrepPlan {
+    std::uint64_t total_bytes   = 0;
+    std::uint64_t alignment     = 256;
+    std::uint64_t scratch_bytes = 0;
+    PreparedWeightMeta meta{};
+
+    friend bool operator==(const WeightPrepPlan&, const WeightPrepPlan&) = default;
+};
+
+// Platform-independent hook invoked during placement planning and once per materialized
+// device tensor after H2D upload and before upload stream synchronization.
+struct WeightStoragePreparer {
+    virtual ~WeightStoragePreparer() = default;
+
+    [[nodiscard]] virtual WeightPrepPlan plan_device_weight(const WeightGeometry& geometry,
+                                                            WeightUsage /*usage*/) const {
+        return {geometry.bytes, geometry.alignment, 0, {}};
+    }
+
+    virtual void prepare_device_weight(const WeightParent& parent, WeightUsage usage,
+                                       MemorySpan mutable_device_bytes, MemorySpan scratch,
+                                       const ExecutionView& upload_stream) const = 0;
+};
+
 struct TensorPlacement {
     StorageId storage;
     LayoutRegion region;
+    WeightUsage usage = WeightUsage::DirectTensor;
+    WeightPrepPlan prep{};
 };
 
 struct TensorRequest {
@@ -51,6 +82,7 @@ struct TensorRequest {
     std::int32_t device_id       = -1;
     HostAccess host_access       = HostAccess::CpuOnly;
     std::uint64_t storage_domain = 0;
+    WeightUsage usage            = WeightUsage::DirectTensor;
 };
 
 struct MaterializationPlan {
@@ -59,6 +91,7 @@ struct MaterializationPlan {
     std::int32_t device_id               = -1;
     std::size_t device_capacity_bytes    = 0;
     std::size_t device_alignment         = 256;
+    std::size_t max_prep_scratch_bytes   = 0;
     std::size_t host_capacity_bytes      = 0;
     std::size_t host_alignment           = 256;
     std::size_t registered_host_bytes    = 0;
@@ -75,12 +108,14 @@ struct MaterializationPlan {
 [[nodiscard]] LayoutRegion plan_host_tensor_region(LayoutBuilder& layout, const Reader& reader,
                                                    ObjectHandle handle);
 
-[[nodiscard]] MaterializationPlan plan_materialization(const Reader& reader,
-                                                       std::span<const PlacementRequest> requests,
-                                                       PreparedResources resources = {});
+[[nodiscard]] MaterializationPlan
+plan_materialization(const Reader& reader, std::span<const PlacementRequest> requests,
+                     PreparedResources resources                   = {},
+                     const WeightStoragePreparer* storage_preparer = nullptr);
 
-[[nodiscard]] MaterializationPlan plan_materialization(const Reader& reader,
-                                                       std::span<const TensorRequest> requests,
-                                                       PreparedResources resources = {});
+[[nodiscard]] MaterializationPlan
+plan_materialization(const Reader& reader, std::span<const TensorRequest> requests,
+                     PreparedResources resources                   = {},
+                     const WeightStoragePreparer* storage_preparer = nullptr);
 
 } // namespace ninfer::artifact

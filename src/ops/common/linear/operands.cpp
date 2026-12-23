@@ -133,11 +133,10 @@ void validate_device_weight_2d(const Weight& w, const char* op_name) {
         }
         break;
     case QType::FP4_E2M1_G256_FP32:
-        if ((w.layout != QuantLayout::RowGroupScale && w.layout != QuantLayout::Ix30KMajorPack32) ||
-            !w.scales || (w.k % 256) != 0) {
+        if (w.layout != QuantLayout::RowGroupScale || !w.scales || (w.k % 256) != 0) {
             throw std::invalid_argument(
                 std::string(op_name) +
-                ": FP4_E2M1_G256_FP32 weight requires RowGroupScale or Ix30KMajorPack32 layout, scales, and K%256==0");
+                ": FP4_E2M1_G256_FP32 weight requires RowGroupScale layout, scales, and K%256==0");
         }
         break;
     case QType::INT8_ROW_FP32:

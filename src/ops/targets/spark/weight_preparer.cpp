@@ -4,7 +4,7 @@ namespace ninfer::ops {
 namespace {
 
 struct Sm12xWeightPreparer final : artifact::WeightStoragePreparer {
-    void prepare_device_weight(const ninfer::WeightParent&, MemorySpan,
+    void prepare_device_weight(const ninfer::WeightParent&, WeightUsage, MemorySpan, MemorySpan,
                                const ExecutionView&) const override {}
 };
 

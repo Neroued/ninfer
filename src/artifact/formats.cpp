@@ -46,7 +46,6 @@ constexpr std::array kLayouts = {
     std::pair{QuantLayout::BlockScaleM64K64, std::string_view{"block_scale_m64_k64_v1"}},
     std::pair{QuantLayout::Csf32, std::string_view{"csf_32x2_v1"}},
     std::pair{QuantLayout::RowGroupScale, std::string_view{"row_group_scale_v1"}},
-    std::pair{QuantLayout::Ix30KMajorPack32, std::string_view{"ix30_kmajor_pack32_v1"}},
     std::pair{QuantLayout::RowPagedG32_4K, std::string_view{"row_paged_g32_4k_v1"}},
     std::pair{QuantLayout::Exl3TileNMajor, std::string_view{"exl3_tile_nmajor_v1"}},
     std::pair{QuantLayout::Exl3TileKMajor, std::string_view{"exl3_tile_kmajor_v1"}},

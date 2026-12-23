@@ -18,6 +18,26 @@ struct Csf32ScaleView {
     std::uint64_t exception_count = 0;
 };
 
+// Target-defined metadata describing a device-prepared (repacked) weight buffer.
+// storage_tag == 0 indicates the raw hardware-neutral artifact layout.
+struct PreparedWeightMeta {
+    std::uint32_t storage_tag       = 0;
+    std::uint32_t panel_rows        = 0;
+    std::uint32_t padded_rows       = 0;
+    std::uint32_t padded_cols       = 0;
+    std::uint64_t total_bytes       = 0;
+    std::uint64_t code_offset       = 0;
+    std::uint64_t code_bytes        = 0;
+    std::uint64_t scale_offset      = 0;
+    std::uint64_t scale_bytes       = 0;
+    std::uint64_t code_stride       = 0;
+    std::uint64_t scale_stride      = 0;
+    std::uint64_t panel_code_bytes  = 0;
+    std::uint64_t panel_scale_bytes = 0;
+
+    friend bool operator==(const PreparedWeightMeta&, const PreparedWeightMeta&) = default;
+};
+
 struct Weight {
     MemoryKind memory_kind         = MemoryKind::Cpu;
     std::int32_t device_id         = -1;
@@ -43,6 +63,7 @@ struct Weight {
     float weight_scale       = 0.0F;
     float input_scale        = 0.0F;
     Csf32ScaleView csf;
+    PreparedWeightMeta prepared{};
 };
 
 } // namespace ninfer

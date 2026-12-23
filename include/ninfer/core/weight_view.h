@@ -103,6 +103,7 @@ struct WeightParent {
     const std::byte* data  = nullptr;
     // Host matrix scalars borrowed from the backing owner; their arithmetic belongs to format.
     std::span<const float> matrix_scales;
+    PreparedWeightMeta prepared{};
 };
 
 [[nodiscard]] Csf32ScaleView csf32_scale_view(const WeightParent&, std::uint64_t matrix);

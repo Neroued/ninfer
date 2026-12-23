@@ -75,12 +75,14 @@ model::ShardingRule stage_gqa_head_rep(model::StageRole role, model::ParallelAxi
 }
 
 void add_spec(std::vector<model::WeightParamSpec>& list, std::string name,
-              std::vector<std::uint64_t> shape, model::ShardingRule rule) {
+              std::vector<std::uint64_t> shape, model::ShardingRule rule,
+              WeightUsage usage = WeightUsage::DirectTensor) {
     model::WeightParamSpec s{};
     s.param_id     = static_cast<std::uint32_t>(list.size());
     s.name         = std::move(name);
     s.global_shape = std::move(shape);
     s.rule         = std::move(rule);
+    s.usage        = usage;
     list.push_back(std::move(s));
 }
 
@@ -116,9 +118,10 @@ void register_moe_block(const artifact::Reader& reader, const TextConfig& tc,
     const std::array<std::string_view, 2> sgu_parts{sg_name, su_name};
     dev_comp.emplace(sgu_name, artifact::concat_bindings(reader, sgu_parts));
     add_spec(dev_specs, sgu_name, {2 * Is, H},
-             stage_fused_row_sharded(role, shared_axis, {Is, Is}, layer_idx));
+             stage_fused_row_sharded(role, shared_axis, {Is, Is}, layer_idx),
+             WeightUsage::LinearMatrix);
     add_spec(dev_specs, prefix + "moe/shared/down", {H, Is},
-             stage_col_sharded(role, shared_axis, layer_idx));
+             stage_col_sharded(role, shared_axis, layer_idx), WeightUsage::LinearMatrix);
 
     // Routed experts: build 3D composite bindings [E, 2*Ir, H] (gate_up) and [E, H, Ir] (down)
     std::vector<std::string> gu_names;
@@ -176,8 +179,8 @@ void register_moe_block(const artifact::Reader& reader, const TextConfig& tc,
         dn_rule.inner_kind = model::ShardingKind::Replicated;
     }
 
-    add_spec(dst_specs, egu_name, {E, 2 * Ir, H}, std::move(gu_rule));
-    add_spec(dst_specs, edn_name, {E, H, Ir}, std::move(dn_rule));
+    add_spec(dst_specs, egu_name, {E, 2 * Ir, H}, std::move(gu_rule), WeightUsage::ExpertBank);
+    add_spec(dst_specs, edn_name, {E, H, Ir}, std::move(dn_rule), WeightUsage::ExpertBank);
 }
 
 void register_full_attn_block(const artifact::Reader& reader, const TextConfig& tc,
@@ -210,10 +213,12 @@ void register_full_attn_block(const artifact::Reader& reader, const TextConfig& 
     if (split_4) {
         add_spec(dev_specs, q_s, {HqD, H},
                  shard_attn ? stage_row_sharded(role, attn_axis, layer_idx)
-                            : stage_replicated(role, layer_idx));
+                            : stage_replicated(role, layer_idx),
+                 WeightUsage::LinearMatrix);
         add_spec(dev_specs, g_s, {HqD, H},
                  shard_attn ? stage_row_sharded(role, attn_axis, layer_idx)
-                            : stage_replicated(role, layer_idx));
+                            : stage_replicated(role, layer_idx),
+                 WeightUsage::LinearMatrix);
         auto make_kv_rule = [&]() -> model::ShardingRule {
             if (kv_head_tp <= 1U) { return stage_replicated(role, layer_idx); }
             if (dcp_sz <= 1U) {
@@ -244,8 +249,8 @@ void register_full_attn_block(const artifact::Reader& reader, const TextConfig& 
             };
             return r;
         };
-        add_spec(dev_specs, k_s, {HkD, H}, make_kv_rule());
-        add_spec(dev_specs, v_s, {HkD, H}, make_kv_rule());
+        add_spec(dev_specs, k_s, {HkD, H}, make_kv_rule(), WeightUsage::LinearMatrix);
+        add_spec(dev_specs, v_s, {HkD, H}, make_kv_rule(), WeightUsage::LinearMatrix);
     } else if (layout.attn_single_parent) {
         const std::string qkgv = prefix + "attention/qkgv";
         const std::array<std::string_view, 4> parts{q_s, k_s, g_s, v_s};
@@ -253,7 +258,8 @@ void register_full_attn_block(const artifact::Reader& reader, const TextConfig& 
         add_spec(dev_specs, qkgv, {2 * HqD + 2 * HkD, H},
                  shard_attn
                      ? stage_fused_row_sharded(role, attn_axis, {HqD, HkD, HqD, HkD}, layer_idx)
-                     : stage_replicated(role, layer_idx));
+                     : stage_replicated(role, layer_idx),
+                 WeightUsage::LinearMatrix);
     } else {
         const std::string qk = prefix + "attention/qk";
         const std::string gv = prefix + "attention/gv";
@@ -263,36 +269,23 @@ void register_full_attn_block(const artifact::Reader& reader, const TextConfig& 
         dev_comp.emplace(gv, artifact::concat_bindings(reader, p1));
         add_spec(dev_specs, qk, {HqD + HkD, H},
                  shard_attn ? stage_fused_row_sharded(role, attn_axis, {HqD, HkD}, layer_idx)
-                            : stage_replicated(role, layer_idx));
+                            : stage_replicated(role, layer_idx),
+                 WeightUsage::LinearMatrix);
         add_spec(dev_specs, gv, {HqD + HkD, H},
                  shard_attn ? stage_fused_row_sharded(role, attn_axis, {HqD, HkD}, layer_idx)
-                            : stage_replicated(role, layer_idx));
+                            : stage_replicated(role, layer_idx),
+                 WeightUsage::LinearMatrix);
     }
 
     add_spec(dev_specs, prefix + "attention/query_norm", {D}, stage_replicated(role, layer_idx));
     add_spec(dev_specs, prefix + "attention/key_norm", {D}, stage_replicated(role, layer_idx));
     add_spec(dev_specs, prefix + "attention/output", {H, HqD},
              shard_attn ? stage_col_sharded(role, attn_axis, layer_idx)
-                        : stage_replicated(role, layer_idx));
+                        : stage_replicated(role, layer_idx),
+             WeightUsage::LinearMatrix);
 }
 
 } // namespace
-
-TiedOutputHead bind_tied_output_head(const WeightParent& embedding,
-                                      const model::ExecutionTopology& topo, model::RankId rank) {
-    // Plan the logical projection with the same row rule as an untied head.
-    // Only the table is materialized, so this view owns no additional storage.
-    const auto& shape = embedding.geometry.shape;
-    const model::WeightParamSpec head{
-        0, "text/output_head", shape,
-        stage_row_sharded(model::StageRole::LmHead, model::ParallelAxis::VocabTp)};
-    const auto plan = model::plan_rank_weights({&head, 1}, topo, rank);
-    const auto& rows = plan.assignments.front().axis_slices.front();
-    WeightView view{};
-    view.shape = {rows.size(), shape.back()};
-    view.parts.push_back({&embedding, rows.begin * shape.back(), rows.end * shape.back()});
-    return {native_weight(view), static_cast<std::int32_t>(rows.begin)};
-}
 
 Qwen35ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwen35Config& cfg,
                                        const model::ExecutionTopology& topo,
@@ -311,19 +304,25 @@ Qwen35ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwe
     const auto vtp_axis         = model::ParallelAxis::VocabTp;
 
     // 1. Text Stem & Head
-    // A tied head and a draft both consume the same replicated embedding table on the last stage.
-    const auto role = (tc.tie_word_embeddings || (opts.load_mtp && cfg.mtp.present) ||
-                       (opts.load_dflash && cfg.dflash.present))
+    // Draft models consume the replicated embedding table on the last stage; output_head is always
+    // planned as an explicit LinearMatrix so targets may repack it independently of LookupTable
+    // while targets with storage_tag==0 automatically deduplicate tied storage.
+    const auto role = ((opts.load_mtp && cfg.mtp.present) || (opts.load_dflash && cfg.dflash.present))
                           ? model::StageRole::TiedEmbeddingLmHead
                           : model::StageRole::Embedding;
-    add_spec(plan.device_specs, "text/token_embedding", {V, H}, stage_replicated(role));
+    add_spec(plan.device_specs, "text/token_embedding", {V, H}, stage_replicated(role),
+             WeightUsage::LookupTable);
     add_spec(plan.device_specs, "text/final_norm", {H},
              stage_replicated(model::StageRole::LmHead));
-    if (!tc.tie_word_embeddings) {
-        add_spec(plan.device_specs, "text/output_head", {V, H},
-                 shard_vtp ? stage_row_sharded(model::StageRole::LmHead, vtp_axis)
-                           : stage_replicated(model::StageRole::LmHead));
+    if (tc.tie_word_embeddings) {
+        const std::array<std::string_view, 1> emb_ref{"text/token_embedding"};
+        plan.device_composites.emplace("text/output_head",
+                                       artifact::concat_bindings(reader, emb_ref));
     }
+    add_spec(plan.device_specs, "text/output_head", {V, H},
+             shard_vtp ? stage_row_sharded(model::StageRole::LmHead, vtp_axis)
+                       : stage_replicated(model::StageRole::LmHead),
+             WeightUsage::LinearMatrix);
 
     // 2. Text Backbone Layers
     plan.text_layer_layouts.resize(tc.num_hidden_layers);
@@ -360,7 +359,8 @@ Qwen35ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwe
                 add_spec(plan.device_specs, qkvz, {2 * Kq + 2 * Kv, H},
                          shard_gdn ? stage_fused_row_sharded(model::StageRole::Layer, gdn_axis,
                                                              {Kq, Kq, Kv, Kv}, l)
-                                   : stage_replicated(model::StageRole::Layer, l));
+                                   : stage_replicated(model::StageRole::Layer, l),
+                         WeightUsage::LinearMatrix);
             } else {
                 const std::string qk = p + "gdn/qk";
                 const std::string vz = p + "gdn/vz";
@@ -371,11 +371,13 @@ Qwen35ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwe
                 add_spec(plan.device_specs, qk, {2 * Kq, H},
                          shard_gdn ? stage_fused_row_sharded(model::StageRole::Layer, gdn_axis,
                                                              {Kq, Kq}, l)
-                                   : stage_replicated(model::StageRole::Layer, l));
+                                   : stage_replicated(model::StageRole::Layer, l),
+                         WeightUsage::LinearMatrix);
                 add_spec(plan.device_specs, vz, {2 * Kv, H},
                          shard_gdn ? stage_fused_row_sharded(model::StageRole::Layer, gdn_axis,
                                                              {Kv, Kv}, l)
-                                   : stage_replicated(model::StageRole::Layer, l));
+                                   : stage_replicated(model::StageRole::Layer, l),
+                         WeightUsage::LinearMatrix);
             }
 
             if (lay.gdn_ab_combined) {
@@ -443,7 +445,8 @@ Qwen35ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwe
                      stage_replicated(model::StageRole::Layer, l));
             add_spec(plan.device_specs, p + "gdn/output", {H, Kv},
                      shard_gdn ? stage_col_sharded(model::StageRole::Layer, gdn_axis, l)
-                               : stage_replicated(model::StageRole::Layer, l));
+                               : stage_replicated(model::StageRole::Layer, l),
+                     WeightUsage::LinearMatrix);
         } else {
             register_full_attn_block(reader, tc, topo, p, model::StageRole::Layer, l, lay,
                                      plan.device_specs, plan.device_composites);
@@ -461,11 +464,13 @@ Qwen35ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwe
                      topo.config.tp_size > 1U
                          ? stage_fused_row_sharded(model::StageRole::Layer,
                                                    model::ParallelAxis::Tp, {I, I}, l)
-                         : stage_replicated(model::StageRole::Layer, l));
+                         : stage_replicated(model::StageRole::Layer, l),
+                     WeightUsage::LinearMatrix);
             add_spec(plan.device_specs, p + "mlp/down", {H, I},
                      topo.config.tp_size > 1U
                          ? stage_col_sharded(model::StageRole::Layer, model::ParallelAxis::Tp, l)
-                         : stage_replicated(model::StageRole::Layer, l));
+                         : stage_replicated(model::StageRole::Layer, l),
+                     WeightUsage::LinearMatrix);
         } else {
             register_moe_block(reader, tc, topo, p, model::StageRole::Layer, l,
                                opts.offload_moe_experts, plan.device_specs, plan.device_composites,
@@ -484,7 +489,8 @@ Qwen35ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwe
         const std::uint64_t PR = tc.proposal_rows;
         add_spec(plan.device_specs, "proposal/head", {PR, H},
                  shard_vtp ? stage_row_sharded(model::StageRole::LmHead, vtp_axis)
-                           : stage_replicated(model::StageRole::LmHead));
+                           : stage_replicated(model::StageRole::LmHead),
+                 WeightUsage::LinearMatrix);
         if (tc.has_indexed_proposal) {
             add_spec(plan.device_specs, "proposal/token_ids", {PR},
                      shard_vtp ? stage_row_sharded(model::StageRole::LmHead, vtp_axis)
@@ -499,7 +505,7 @@ Qwen35ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwe
         add_spec(plan.device_specs, "mtp/hidden_norm", {H},
                  stage_replicated(model::StageRole::Draft));
         add_spec(plan.device_specs, "mtp/input_projection", {H, 2 * H},
-                 stage_replicated(model::StageRole::Draft));
+                 stage_replicated(model::StageRole::Draft), WeightUsage::LinearMatrix);
         add_spec(plan.device_specs, "mtp/final_norm", {H},
                  stage_replicated(model::StageRole::Draft));
 
@@ -521,11 +527,13 @@ Qwen35ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwe
                      topo.config.tp_size > 1U
                          ? stage_fused_row_sharded(model::StageRole::Draft, model::ParallelAxis::Tp,
                                                    {I, I})
-                         : stage_replicated(model::StageRole::Draft));
+                         : stage_replicated(model::StageRole::Draft),
+                     WeightUsage::LinearMatrix);
             add_spec(plan.device_specs, p + "mlp/down", {H, I},
                      topo.config.tp_size > 1U
                          ? stage_col_sharded(model::StageRole::Draft, model::ParallelAxis::Tp)
-                         : stage_replicated(model::StageRole::Draft));
+                         : stage_replicated(model::StageRole::Draft),
+                     WeightUsage::LinearMatrix);
         } else {
             // Keep MTP experts GPU-resident so speculative draft steps never stall on CPU offload.
             register_moe_block(reader, tc, topo, p, model::StageRole::Draft, 0,
@@ -550,7 +558,8 @@ Qwen35ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwe
             reader, fp_name, H, topo.config.tp_size);
         add_spec(plan.device_specs, fp_name, {H, NT * H},
                  shard_fp ? stage_row_sharded(model::StageRole::Draft, model::ParallelAxis::Tp)
-                          : stage_replicated(model::StageRole::Draft));
+                          : stage_replicated(model::StageRole::Draft),
+                 WeightUsage::LinearMatrix);
         add_spec(plan.device_specs, pref + "/context_norm", {H},
                  stage_replicated(model::StageRole::Draft));
         add_spec(plan.device_specs, pref + "/final_norm", {H},
@@ -573,7 +582,8 @@ Qwen35ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwe
                      shard_df_tp ? stage_fused_row_sharded(model::StageRole::Draft,
                                                            model::ParallelAxis::Tp,
                                                            {DHq, DHk, DHk})
-                                 : stage_replicated(model::StageRole::Draft));
+                                 : stage_replicated(model::StageRole::Draft),
+                     WeightUsage::LinearMatrix);
             add_spec(plan.device_specs, lp + "attention/query_norm", {DD},
                      stage_replicated(model::StageRole::Draft));
             add_spec(plan.device_specs, lp + "attention/key_norm", {DD},
@@ -581,7 +591,8 @@ Qwen35ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwe
             add_spec(plan.device_specs, lp + "attention/output", {H, DHq},
                      shard_df_tp ? stage_col_sharded(model::StageRole::Draft,
                                                      model::ParallelAxis::Tp)
-                                 : stage_replicated(model::StageRole::Draft));
+                                 : stage_replicated(model::StageRole::Draft),
+                     WeightUsage::LinearMatrix);
 
             const std::string mg_s = lp + "mlp/gate";
             const std::string mu_s = lp + "mlp/up";
@@ -591,33 +602,35 @@ Qwen35ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwe
             add_spec(plan.device_specs, mgu, {2 * DI, H},
                      shard_df_tp ? stage_fused_row_sharded(model::StageRole::Draft,
                                                            model::ParallelAxis::Tp, {DI, DI})
-                                 : stage_replicated(model::StageRole::Draft));
+                                 : stage_replicated(model::StageRole::Draft),
+                     WeightUsage::LinearMatrix);
             add_spec(plan.device_specs, lp + "mlp/down", {H, DI},
                      shard_df_tp ? stage_col_sharded(model::StageRole::Draft,
                                                      model::ParallelAxis::Tp)
-                                 : stage_replicated(model::StageRole::Draft));
+                                 : stage_replicated(model::StageRole::Draft),
+                     WeightUsage::LinearMatrix);
 
             if (df.is_v2) {
                 const std::uint64_t G = H / df.conv_group_size;
                 add_spec(plan.device_specs, lp + "attention_conv/base_kernel", {2, 2, H},
                          stage_replicated(model::StageRole::Draft));
                 add_spec(plan.device_specs, lp + "attention_conv/kernel_projection", {4 * G, H},
-                         stage_replicated(model::StageRole::Draft));
+                         stage_replicated(model::StageRole::Draft), WeightUsage::LinearMatrix);
                 add_spec(plan.device_specs, lp + "mlp_conv/base_kernel", {2, 2, H},
                          stage_replicated(model::StageRole::Draft));
                 add_spec(plan.device_specs, lp + "mlp_conv/kernel_projection", {4 * G, H},
-                         stage_replicated(model::StageRole::Draft));
+                         stage_replicated(model::StageRole::Draft), WeightUsage::LinearMatrix);
             }
         }
 
         if (df.is_v2) {
             const std::uint64_t R = df.selector_rank;
             add_spec(plan.device_specs, pref + "/candidate_selector/hidden_projection", {R, H},
-                     stage_replicated(model::StageRole::Draft));
+                     stage_replicated(model::StageRole::Draft), WeightUsage::LinearMatrix);
             add_spec(plan.device_specs, pref + "/candidate_selector/predecessor_codebook", {V, R},
-                     stage_replicated(model::StageRole::Draft));
+                     stage_replicated(model::StageRole::Draft), WeightUsage::LookupTable);
             add_spec(plan.device_specs, pref + "/candidate_selector/successor_codebook", {V, R},
-                     stage_replicated(model::StageRole::Draft));
+                     stage_replicated(model::StageRole::Draft), WeightUsage::LookupTable);
         }
     }
 

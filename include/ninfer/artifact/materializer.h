@@ -21,15 +21,6 @@ namespace ninfer::artifact {
 
 class Reader;
 
-// Platform-independent hook invoked once per materialized device tensor after H2D upload
-// and before upload stream synchronization. Target plugins implement this hook to
-// repack weights in place.
-struct WeightStoragePreparer {
-    virtual ~WeightStoragePreparer() = default;
-    virtual void prepare_device_weight(const WeightParent& parent, MemorySpan mutable_device_bytes,
-                                       const ExecutionView& upload_stream) const = 0;
-};
-
 struct MaterializeOptions {
     // When unset, resolves NINFER_WEIGHT_IO=auto|buffered|direct using page_cache_can_fit().
     std::optional<io::ReadMode> read_mode_override;

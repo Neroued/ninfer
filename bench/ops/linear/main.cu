@@ -264,13 +264,8 @@ static int run_case(DeviceContext& dev, std::unique_ptr<L2FlushContext>& context
     } else {
         wb = make_test_weight(dev, qtype, n, k, 0x51ULL, 0.05F, /*host_mirror=*/false);
     }
-    const auto weight_preparer = make_weight_preparer();
     auto prepare_weight = [&](TestWeightBundle& bundle) {
-        const std::uint64_t shape[]{static_cast<std::uint64_t>(n), static_cast<std::uint64_t>(k)};
-        const auto bytes = bundle.dev_buf.span();
-        const WeightParent parent{weight_geometry(qtype, bundle.weight.layout, shape),
-                                  bytes.kind, bytes.device_id, bytes.data, {}};
-        weight_preparer->prepare_device_weight(parent, bytes, exec);
+        prepare_test_weight(bundle, exec);
     };
     prepare_weight(wb);
     if (qtype == QType::NVFP4_MUL) wb.weight.input_scale = 16.0F;

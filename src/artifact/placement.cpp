@@ -67,19 +67,21 @@ bool same_tensor(const EncodedTensor& a, const EncodedTensor& b) {
 
 MaterializationPlan plan_materialization(const Reader& reader,
                                          std::span<const PlacementRequest> requests,
-                                         PreparedResources resources) {
+                                         PreparedResources resources,
+                                         const WeightStoragePreparer* storage_preparer) {
     std::vector<TensorRequest> tensors;
     tensors.reserve(requests.size());
     for (const auto& r : requests) {
-        tensors.push_back(
-            {whole_tensor(reader, r.object), r.memory_kind, r.device_id, r.host_access, 0});
+        tensors.push_back({whole_tensor(reader, r.object), r.memory_kind, r.device_id,
+                           r.host_access, 0, WeightUsage::DirectTensor});
     }
-    return plan_materialization(reader, tensors, std::move(resources));
+    return plan_materialization(reader, tensors, std::move(resources), storage_preparer);
 }
 
 MaterializationPlan plan_materialization(const Reader& reader,
                                          std::span<const TensorRequest> requests,
-                                         PreparedResources resources) {
+                                         PreparedResources resources,
+                                         const WeightStoragePreparer* storage_preparer) {
     if (resources.source && resources.source != &reader) {
         throw ArtifactError("prepared resources belong to another load session");
     }
@@ -94,6 +96,8 @@ MaterializationPlan plan_materialization(const Reader& reader,
     std::vector<bool> registered;
     std::vector<bool> device;
     std::vector<std::uint64_t> domains;
+    std::vector<WeightUsage> device_usages;
+    std::vector<WeightPrepPlan> device_preps;
     bool has_device = false;
     for (const auto& request : requests) {
         const auto& preparation = request.tensor.preparation;
@@ -101,16 +105,30 @@ MaterializationPlan plan_materialization(const Reader& reader,
             out.preparation_read_bytes = checked_add(
                 out.preparation_read_bytes, preparation->read_bytes, "encoded preparation reads");
         }
+        WeightPrepPlan req_prep{};
+        if (request.memory_kind == MemoryKind::Device && storage_preparer != nullptr) {
+            req_prep =
+                storage_preparer->plan_device_weight(request.tensor.geometry, request.usage);
+        } else {
+            req_prep.total_bytes = request.tensor.geometry.bytes;
+            req_prep.alignment   = request.tensor.geometry.alignment;
+        }
         const auto key =
             tensor_hash(request.tensor) ^ std::hash<std::uint64_t>{}(request.storage_domain);
         const auto [begin, end] = catalog.equal_range(key);
         auto found              = end;
         for (auto it = begin; it != end; ++it) {
-            if (domains[it->second.index] == request.storage_domain &&
-                same_tensor(out.tensors[it->second.index], request.tensor)) {
-                found = it;
-                break;
+            const auto idx = it->second.index;
+            if (domains[idx] != request.storage_domain ||
+                !same_tensor(out.tensors[idx], request.tensor)) {
+                continue;
             }
+            if (request.memory_kind == MemoryKind::Device && device[idx] &&
+                device_preps[idx].meta.storage_tag != req_prep.meta.storage_tag) {
+                continue;
+            }
+            found = it;
+            break;
         }
         StorageId id;
         if (found == end) {
@@ -121,11 +139,18 @@ MaterializationPlan plan_materialization(const Reader& reader,
             host.push_back(false);
             registered.push_back(false);
             device.push_back(false);
+            device_usages.push_back(request.usage);
+            device_preps.push_back(req_prep);
             if (request.tensor.whole_object && !request.storage_domain) {
-                out.objects.at(request.tensor.whole_object->index) = id;
+                auto& slot = out.objects.at(request.tensor.whole_object->index);
+                if (!slot.has_value() || req_prep.meta.storage_tag == 0U) { slot = id; }
             }
         } else {
             id = found->second;
+            if (request.memory_kind == MemoryKind::Device && !device[id.index]) {
+                device_usages[id.index] = request.usage;
+                device_preps[id.index]  = req_prep;
+            }
         }
         out.requests.push_back(id);
         if (request.memory_kind == MemoryKind::Cpu) {
@@ -163,10 +188,18 @@ MaterializationPlan plan_materialization(const Reader& reader,
                           static_cast<std::size_t>(kPayloadAlignment)});
         }
         if (device[i]) {
+            auto prep = device_preps[i];
+            prep.total_bytes = std::max<std::uint64_t>(g.bytes, prep.total_bytes);
+            prep.alignment   = std::max<std::uint64_t>(g.alignment, prep.alignment);
             out.device_objects.push_back(
-                {{i}, device_layout.add(g.bytes, g.alignment, "device tensor")});
+                {{i},
+                 device_layout.add(prep.total_bytes, prep.alignment, "device tensor"),
+                 device_usages[i],
+                 prep});
             out.device_alignment =
-                std::max(out.device_alignment, static_cast<std::size_t>(g.alignment));
+                std::max(out.device_alignment, static_cast<std::size_t>(prep.alignment));
+            out.max_prep_scratch_bytes =
+                std::max(out.max_prep_scratch_bytes, static_cast<std::size_t>(prep.scratch_bytes));
         }
     }
     if (!out.registered_host_objects.empty()) {

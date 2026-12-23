@@ -141,7 +141,6 @@ bool can_tp_row_shard_feature_projection(const artifact::Reader& reader, std::st
         case QuantLayout::RowSplit:
         case QuantLayout::RowScale:
         case QuantLayout::RowGroupScale:
-        case QuantLayout::Ix30KMajorPack32:
             row_align = 1U;
             break;
         case QuantLayout::Csf32:

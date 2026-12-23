@@ -197,25 +197,14 @@ void decode_weight_row_f64(const HostWeightView& w, std::int32_t row, double* ds
         const auto* codes         = static_cast<const std::uint8_t*>(w.qdata);
         const auto* scales        = static_cast<const float*>(w.scales);
         const std::int32_t groups = k / 256;
-        if (w.layout == QuantLayout::Ix30KMajorPack32) {
-            for (std::int32_t col = 0; col < k; ++col) {
-                const std::uint8_t byte   = codes[static_cast<std::int64_t>(col >> 1) * w.n + row];
-                const std::uint8_t nibble = (col & 1) ? static_cast<std::uint8_t>(byte >> 4)
-                                                      : static_cast<std::uint8_t>(byte & 0x0fU);
-                const double s =
-                    static_cast<double>(scales[static_cast<std::int64_t>(col >> 8) * w.n + row]);
-                dst[col] = static_cast<double>(fp4_e2m1_to_float(nibble)) * s;
-            }
-        } else {
-            const auto* rcodes  = codes + static_cast<std::int64_t>(row) * (k / 2);
-            const auto* rscales = scales + static_cast<std::int64_t>(row) * groups;
-            for (std::int32_t col = 0; col < k; ++col) {
-                const std::uint8_t byte   = rcodes[col >> 1];
-                const std::uint8_t nibble = (col & 1) ? static_cast<std::uint8_t>(byte >> 4)
-                                                      : static_cast<std::uint8_t>(byte & 0x0fU);
-                dst[col] =
-                    static_cast<double>(fp4_e2m1_to_float(nibble)) * static_cast<double>(rscales[col >> 8]);
-            }
+        const auto* rcodes        = codes + static_cast<std::int64_t>(row) * (k / 2);
+        const auto* rscales       = scales + static_cast<std::int64_t>(row) * groups;
+        for (std::int32_t col = 0; col < k; ++col) {
+            const std::uint8_t byte   = rcodes[col >> 1];
+            const std::uint8_t nibble = (col & 1) ? static_cast<std::uint8_t>(byte >> 4)
+                                                  : static_cast<std::uint8_t>(byte & 0x0fU);
+            dst[col] = static_cast<double>(fp4_e2m1_to_float(nibble)) *
+                       static_cast<double>(rscales[col >> 8]);
         }
         return;
     }

@@ -13,16 +13,6 @@
 
 namespace ninfer::models::qwen3_5 {
 
-struct TiedOutputHead {
-    Weight weight;
-    std::int32_t begin;
-};
-
-// Borrow the local output rows from the full input table on the final stage.
-[[nodiscard]] TiedOutputHead bind_tied_output_head(const WeightParent& embedding,
-                                                    const model::ExecutionTopology& topo,
-                                                    model::RankId rank);
-
 struct LayerProjectionLayout {
     // GDN: 1 parent (qkvz) OR 2 parents (qk + vz); a+b combined OR separate
     bool gdn_single_parent  = true;

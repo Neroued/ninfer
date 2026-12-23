@@ -1,5 +1,6 @@
 """Exact tensor-word packing and decoding for the supported physical layouts.
 
-Import the concrete codec: direct, row_split, fp8_row, fp8_block, nvfp4, nf4, or q8_paged. Quantization
-algorithms live in tools.convert.quantization; file publication lives in writer.
+Import each codec from its own module, including int4_row and int8_row.
+Quantization algorithms live in tools.convert.quantization and file publication
+lives in writer.
 """

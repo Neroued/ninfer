@@ -15,7 +15,9 @@ class RowScaledFp8Words:
     scales: torch.Tensor
 
 
-def _rows(weight, phase_mode, src_block_scales, src_block_rows, return_diagnostics):
+def _rows(
+    weight, phase_mode, src_block_scales, src_block_rows, return_diagnostics, top01_threshold
+):
     codes, scales, diag = quantize(
         "fp8_row",
         weight,
@@ -23,6 +25,7 @@ def _rows(weight, phase_mode, src_block_scales, src_block_rows, return_diagnosti
         source_scales=src_block_scales,
         src_block_rows=src_block_rows,
         return_diagnostics=return_diagnostics,
+        top01_threshold=top01_threshold,
     )
     words = RowScaledFp8Words(codes, scales)
     return (words, diag) if return_diagnostics else words
@@ -35,10 +38,13 @@ def quantize_fp32_rows(
     src_block_scales: torch.Tensor | None = None,
     src_block_rows: int = 128,
     return_diagnostics: bool = False,
+    top01_threshold: float | None = None,
 ) -> RowScaledFp8Words | tuple[RowScaledFp8Words, QuantDiagnostics]:
     if weight.dtype != torch.float32 or weight.ndim != 2:
         raise TypeError("FP8 quantization source must be a rank-two FP32 tensor")
-    return _rows(weight, phase_mode, src_block_scales, src_block_rows, return_diagnostics)
+    return _rows(
+        weight, phase_mode, src_block_scales, src_block_rows, return_diagnostics, top01_threshold
+    )
 
 
 def quantize_bf16_rows(
@@ -48,7 +54,10 @@ def quantize_bf16_rows(
     src_block_scales: torch.Tensor | None = None,
     src_block_rows: int = 128,
     return_diagnostics: bool = False,
+    top01_threshold: float | None = None,
 ) -> RowScaledFp8Words | tuple[RowScaledFp8Words, QuantDiagnostics]:
     if weight.dtype != torch.bfloat16 or weight.ndim != 2:
         raise TypeError("FP8 quantization source must be a rank-two BF16 tensor")
-    return _rows(weight, phase_mode, src_block_scales, src_block_rows, return_diagnostics)
+    return _rows(
+        weight, phase_mode, src_block_scales, src_block_rows, return_diagnostics, top01_threshold
+    )

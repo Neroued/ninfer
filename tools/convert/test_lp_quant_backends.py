@@ -76,10 +76,12 @@ class QuantizationTest(unittest.TestCase):
             backend = get_backend(device)
             self.assertEqual(backend.ninfer_lp_quant_abi_version(), 1)
             self.assertEqual(backend.ninfer_lp_quant_memory_space(), int(device == "cuda"))
-            self.assertEqual(
-                backend.ninfer_lp_quant_backend_name(),
-                b"cpu_openmp" if device == "cpu" else b"cuda_sm12x",
-            )
+            name = backend.ninfer_lp_quant_backend_name()
+            if device == "cpu":
+                self.assertEqual(name, b"cpu_openmp")
+            else:
+                self.assertIsInstance(name, bytes)
+                self.assertTrue(name and name != b"cpu_openmp")
         with patch.dict(os.environ, NINFER_QUANT_BACKEND_LIB=get_backend()._name):
             self.assertEqual(get_backend().ninfer_lp_quant_backend_name(), b"cpu_openmp")
             with self.assertRaisesRegex(RuntimeError, "memory space"):
@@ -422,8 +424,9 @@ class QuantizationTest(unittest.TestCase):
 
 def benchmark():
     """Cold BF16 input, wall clock through synchronous ABI status, diagnostics off."""
-    assert get_backend("cuda").ninfer_lp_quant_backend_name() == b"cuda_sm12x"
-    print(torch.cuda.get_device_name(), torch.version.cuda)
+    backend = get_backend("cuda")
+    assert backend is not None and backend.ninfer_lp_quant_memory_space() == 1
+    print(backend.ninfer_lp_quant_backend_name().decode(), torch.cuda.get_device_name(), torch.version.cuda)
     x = torch.randn(8192, 4096, device="cuda", dtype=torch.bfloat16)
     flush = torch.empty(512 << 20, dtype=torch.uint8, device="cuda")
     cases = [

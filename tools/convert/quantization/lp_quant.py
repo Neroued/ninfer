@@ -243,6 +243,7 @@ def quantize(
     src_block_rows=128,
     return_diagnostics=False,
     moments_only=False,
+    top01_threshold=None,
 ):
     """Run the ABI on the input device. Return codes, scales and optional statistics."""
     if weight.dtype not in (torch.bfloat16, torch.float32) or weight.ndim != 2:
@@ -283,7 +284,15 @@ def quantize(
             src = _aux(source_scales, shape, dev, "src_block_scales")
         args = [phase, _ptr(src), src_block_rows, src.size(1) if src is not None else 0]
 
-    threshold = estimate_top01_threshold(x) if return_diagnostics else -1.0
+    if return_diagnostics:
+        if top01_threshold is None:
+            threshold = estimate_top01_threshold(x)
+        else:
+            threshold = float(top01_threshold)
+            if not math.isfinite(threshold) or threshold < 0.0:
+                raise ValueError("top01_threshold must be nonnegative and finite")
+    else:
+        threshold = -1.0
     backend = get_backend(dev)
     if backend is None:
         return _portable(

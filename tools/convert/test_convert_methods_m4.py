@@ -311,6 +311,133 @@ class ConvertMethodsM4Test(unittest.TestCase):
                 )
                 self.assertEqual(float((nv_vals - ref_vals).abs().max()), 0.0)
 
+    def test_audit_regressions_cpu(self):
+        # 1. Chunk-size invariance of top01_mse_share and status (exact audit repro)
+        g = torch.Generator().manual_seed(25)
+        w = torch.randn(16, 512, generator=g) * 0.01
+        w[:4] *= 3.0
+        reports = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for chunk in (1, 16):
+                model = _make_model([Parameter("p/w", (16, 512), array_source(w, "w"))])
+                recipe = Recipe(model)
+                recipe.assign("p/w", format="int4_row_fp32", method="int4_row_lp")
+                rep = convert(
+                    model, recipe, root / f"c{chunk}.ninfer", device="cpu", rows_per_chunk=chunk
+                )
+                reports[chunk] = rep["methods"][0]["quantization"]
+        self.assertAlmostEqual(
+            reports[1]["top01_mse_share"], reports[16]["top01_mse_share"], places=12
+        )
+        self.assertEqual(reports[1]["status"], reports[16]["status"])
+
+        # 2. 3D [2, 128, 256] block FP8 bank via matrix_sources + explicit src_block
+        g2 = torch.Generator().manual_seed(77)
+        c0 = torch.randn(128, 256, generator=g2).to(torch.float8_e4m3fn).view(torch.uint8)
+        c1 = torch.randn(128, 256, generator=g2).to(torch.float8_e4m3fn).view(torch.uint8)
+        s0 = torch.tensor([[0.125, 0.125]], dtype=torch.bfloat16)
+        s1 = torch.tensor([[0.25, 0.25]], dtype=torch.float32)
+
+        def _bf16_blk(codes_u8, scales_bf16, label):
+            n, k = codes_u8.shape
+            def re(b, e):
+                return EncodedRows("fp8_e4m3fn_block128x128_bf16", codes_u8[b:e], scales_bf16[b // 128 : e // 128])
+            def rv(b, e):
+                r0, r1 = (b // (128 * k)) * 128, ((e + 128 * k - 1) // (128 * k)) * 128
+                w_ = re(r0, r1)
+                v = w_.codes.view(torch.float8_e4m3fn).float().reshape(-1, 128, k // 128, 128) * w_.scales.float()[:, None, :, None]
+                return v.reshape(-1)[b - r0 * k : e - r0 * k]
+            return LogicalSource((n, k), label, rv, re, encoded_format="fp8_e4m3fn_block128x128_bf16")
+
+        src0 = _bf16_blk(c0, s0, "b0")
+        src1 = _block_fp8_logical(c1, s1, "b1")
+        bank_src = LogicalSource(
+            (2, 128, 256),
+            "bank_blk",
+            lambda a, b: torch.cat([src0.values(), src1.values()])[a:b],
+            encoded_format="fp8_e4m3fn_block128x128_fp32",
+            matrix_sources=(src0, src1),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 3D bank + mixed BF16/FP32 grouped 2D at chunk=256
+            model = _make_model(
+                [
+                    Parameter("p/bank", (2, 128, 256), bank_src),
+                    Parameter("p/g0", (128, 256), src0),
+                    Parameter("p/g1", (128, 256), src1),
+                ]
+            )
+            recipe = Recipe(model)
+            recipe.assign(
+                "p/bank",
+                format="fp8_e4m3fn_row_bf16",
+                method="fp8_row_maxabs",
+                parameters={"phase_mode": "src_block"},
+            )
+            recipe.group("p/bank", shape=(2, 128, 256))
+            recipe.assign(("p/g0", "p/g1"), format="fp8_e4m3fn_row_bf16", method="fp8_row_maxabs")
+            recipe.group(("p/g0", "p/g1"))
+            out = root / "blk_mix.ninfer"
+            convert(model, recipe, out, device="cpu", rows_per_chunk=256)
+            with Artifact(out) as art:
+                obj = art.object(art.directory.bindings["p/bank"]["object"])
+                recon_bank = dequantize_fp8_row_scaled(art.read_object(obj.id), obj.shape)
+                ref_bank = torch.stack([src0.values().reshape(128, 256), src1.values().reshape(128, 256)])
+                self.assertEqual(float((recon_bank - ref_bank).abs().max()), 0.0)
+                obj_g = art.object(art.directory.bindings["p/g0"]["parts"][0]["object"])
+                recon_g = dequantize_fp8_row_scaled(art.read_object(obj_g.id), obj_g.shape)
+                ref_g = torch.cat([src0.values().reshape(128, 256), src1.values().reshape(128, 256)])
+                self.assertEqual(float((recon_g - ref_g).abs().max()), 0.0)
+
+        # 3. Same-path updated calibration.json reload + Tensor channel_weights in grouped assign
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cal = root / "cal.json"
+            cw_a = [1.0] * 256
+            cw_b = [1.0] * 128 + [100.0] * 128
+            w_cal = torch.randn(4, 256, generator=torch.Generator().manual_seed(11))
+            scales_out = []
+            for idx, cw_vec in enumerate((cw_a, cw_b)):
+                cal.write_text(json.dumps({"p/x": cw_vec}))
+                model = _make_model([Parameter("p/x", (4, 256), array_source(w_cal, "x"))])
+                recipe = Recipe(model)
+                recipe.assign(
+                    "p/x",
+                    format="fp4_e2m1_g256_fp32",
+                    method="fp4_g256_lp",
+                    parameters={"calibration": str(cal)},
+                )
+                out = root / f"cal_{idx}.ninfer"
+                convert(model, recipe, out, device="cpu")
+                with Artifact(out) as art:
+                    obj = art.object(art.directory.bindings["p/x"]["object"])
+                    scales_out.append(art.read_object(obj.id))
+            self.assertNotEqual(scales_out[0], scales_out[1])
+
+            # Tensor channel_weights across grouped parameters + JSON serialization
+            cw_t = torch.ones(256, dtype=torch.float32)
+            model = _make_model(
+                [
+                    Parameter("p/a", (4, 256), array_source(w_cal, "a")),
+                    Parameter("p/b", (4, 256), array_source(w_cal, "b")),
+                ]
+            )
+            recipe = Recipe(model)
+            recipe.assign(
+                ("p/a", "p/b"),
+                format="int4_row_fp32",
+                method="int4_row_lp",
+                parameters={"channel_weights": cw_t},
+            )
+            recipe.group(("p/a", "p/b"))
+            rep = convert(model, recipe, root / "tensor_cw.ninfer", device="cpu")
+            self.assertEqual(
+                rep["methods"][0]["method_parameters"]["channel_weights"],
+                {"type": "vector", "length": 256},
+            )
+
     def test_cpu_end_to_end(self):
         self._run_case("cpu")
 

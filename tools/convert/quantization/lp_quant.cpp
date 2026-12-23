@@ -332,7 +332,13 @@ const char* ninfer_lp_quant_backend_name() { return "cpu_openmp"; }
 int32_t ninfer_quant_fp4_g256(const void* weight, int dtype, int64_t n, int64_t k, const float* src,
                               const float* h, float lp, float alpha, int grid, int refine,
                               int flags, uint8_t* codes, float* scales, Diagnostics* diag, void*) {
-    if (k <= 0 || k % 256) return NINFER_QUANT_ERR_INVALID_ARG;
+    if (n <= 0 || k <= 0 || k % 256) return NINFER_QUANT_ERR_INVALID_ARG;
+    if (h)
+        for (int64_t j = 0; j < k; ++j)
+            if (!std::isfinite(h[j]) || !(h[j] > 0.f)) return NINFER_QUANT_ERR_INVALID_ARG;
+    if (src)
+        for (int64_t j = 0; j < n * (k / 32); ++j)
+            if (!std::isfinite(src[j]) || src[j] < 0.f) return NINFER_QUANT_ERR_INVALID_ARG;
     const float p    = lp > 0 ? lp : 3;
     const bool lower = src || (flags & NINFER_FP4_FLAG_LOWER_TIES);
     const double a   = alpha == .45f ? .45 : alpha > 0 ? alpha : .35;
@@ -378,6 +384,9 @@ int32_t ninfer_quant_fp4_g256(const void* weight, int dtype, int64_t n, int64_t 
 int32_t ninfer_quant_int4_row(const void* w, int d, int64_t n, int64_t k, const float* h, float p,
                               float a, int grid, int refine, int flags, uint8_t* codes,
                               float* scales, Diagnostics* diag, void*) {
+    if (h && k > 0)
+        for (int64_t j = 0; j < k; ++j)
+            if (!std::isfinite(h[j]) || !(h[j] > 0.f)) return NINFER_QUANT_ERR_INVALID_ARG;
     return integer_rows(w, d, n, k, h, p, a, grid, refine, flags, codes, scales, diag, true);
 }
 
@@ -389,8 +398,14 @@ int32_t ninfer_quant_int8_row(const void* w, int d, int64_t n, int64_t k, int fl
 int32_t ninfer_quant_fp8_row(const void* w, int d, int64_t n, int64_t k, int mode, const float* src,
                              int block_rows, int count, int, uint8_t* codes, uint16_t* scales,
                              Diagnostics* diag, void*) {
-    if (mode < 0 || mode > 2 || (mode == 2 && (!src || count <= 0 || block_rows <= 0)))
+    if (n <= 0 || k <= 0 || mode < 0 || mode > 2 ||
+        (mode == 2 && (!src || count <= 0 || block_rows <= 0)))
         return NINFER_QUANT_ERR_INVALID_ARG;
+    if (mode == 2) {
+        const int64_t blocks = ((n + block_rows - 1) / block_rows) * count;
+        for (int64_t j = 0; j < blocks; ++j)
+            if (!std::isfinite(src[j]) || src[j] < 0.f) return NINFER_QUANT_ERR_INVALID_ARG;
+    }
     return rows(
         w, d, n, k, codes, scales, diag, false, [&](int64_t r, const Row& row, auto record) {
             scales[r] =

@@ -6,7 +6,9 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from fnmatch import fnmatchcase
 from math import prod
-from typing import Sequence
+from typing import Mapping, Sequence
+
+import torch
 
 from tools.artifact.layouts import BATCHED_BLOCK_SCALE_K16_M128X4_V1, encoded_size
 from tools.artifact.formats import (
@@ -114,6 +116,20 @@ def _slice_source(source: LogicalSource, begin: int, end: int) -> LogicalSource:
         encoded_format=source.encoded_format,
         matrix_sources=source.matrix_sources[begin // width : end // width],
     )
+
+
+def _normalize_parameters(parameters: Mapping[str, object] | None) -> dict:
+    if not parameters:
+        return {}
+    normalized = {}
+    for key, value in parameters.items():
+        if isinstance(value, torch.Tensor):
+            normalized[key] = value.detach().cpu().float().tolist()
+        elif isinstance(value, tuple):
+            normalized[key] = list(value)
+        else:
+            normalized[key] = deepcopy(value)
+    return normalized
 
 
 class Recipe:
@@ -245,7 +261,7 @@ class Recipe:
                             changes[key] = (
                                 None
                                 if key == "layout" and value == "auto"
-                                else deepcopy(value) if key == "parameters" else value
+                                else _normalize_parameters(value) if key == "parameters" else value
                             )
                     updated.append(replace(previous, **changes))
                     if high < previous.end:
@@ -345,7 +361,7 @@ class Recipe:
                     layout,
                     method,
                     source,
-                    dict(parameters or {}),
+                    _normalize_parameters(parameters),
                     begin,
                 )
             )

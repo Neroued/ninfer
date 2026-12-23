@@ -20,6 +20,7 @@ import torch
 from .methods import QuantizationStats, fp8_row_maxabs, import_encoded
 from .model import Model, Parameter
 from .quantization.fp4_g256 import quantize_fp4_g256
+from .quantization.lp_quant import estimate_top01_threshold
 from .resources import TOKENIZER_RESOURCES, load_resources
 from .engram_resources import bake_engram_resources
 from .sources.exl3 import expert_banks
@@ -365,6 +366,22 @@ def requantize_mxfp4(request):
     )
 
     def produce(output):
+        total_rows = experts * n
+        top01_thr = None
+        if experts > 1 or n > chunk:
+            sample_rows = min(total_rows, max(16, (16384 + k - 1) // k))
+            parts = []
+            for i in range(sample_rows):
+                r = i * total_rows // sample_rows
+                w = source.read_encoded(r, r + 1)
+                if bool((w.scales == 255).any()):
+                    raise ValueError(f"{source.label}: invalid UE8M0 scale")
+                p_u8 = w.codes.to(request.device)
+                nibs = torch.stack((p_u8 & 15, p_u8 >> 4), dim=-1)
+                sc = torch.exp2(w.scales.to(request.device).float() - 127)
+                vals = (levels[nibs.long()].reshape(1, -1, 32) * sc.unsqueeze(-1)).reshape(1, k)
+                parts.append(vals)
+            top01_thr = estimate_top01_threshold(torch.cat(parts))
         for matrix in range(experts):
 
             def read(begin, end):
@@ -379,7 +396,7 @@ def requantize_mxfp4(request):
                 values = levels[nibbles.long()].reshape(end - begin, -1, 32)
                 values = (values * scales.unsqueeze(-1)).reshape(end - begin, k)
                 result, diag = quantize_fp4_g256(
-                    values, scales, return_diagnostics=True
+                    values, scales, return_diagnostics=True, top01_threshold=top01_thr
                 )
                 stats.merge_diagnostics(diag)
                 output.write_codes(begin, result.codes.cpu(), result.scales.cpu(), matrix=matrix)

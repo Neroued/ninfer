@@ -43,14 +43,25 @@ def encode_fp8_row_scaled(
     """Encode exact E4M3FN code words and BF16 row multipliers."""
 
     geometry = row_scale_geometry("fp8_e4m3fn_row_bf16", shape)
+    total_rows = geometry.matrices * geometry.n
+    flat_codes = (
+        code_words.reshape(total_rows, geometry.k)
+        if tuple(code_words.shape) == tuple(shape)
+        else code_words
+    )
+    flat_scales = (
+        row_scales.reshape(total_rows)
+        if tuple(row_scales.shape) == tuple(shape[:-1])
+        else row_scales
+    )
     codes = _exact_uint8_matrix(
-        code_words,
-        (geometry.n, geometry.k),
+        flat_codes,
+        (total_rows, geometry.k),
         "row-scaled FP8 codes",
     )
     scales = _exact_bf16_vector(
-        row_scales,
-        geometry.n,
+        flat_scales,
+        total_rows,
         "row-scaled FP8 scales",
     )
     validate_fp8_row_words(codes, scales)
@@ -75,13 +86,14 @@ def decode_fp8_row_scaled_words(
             f"row-scaled FP8 payload has {_payload_length(payload)} bytes, "
             f"expected {geometry.payload_bytes}"
         )
+    total_rows = geometry.matrices * geometry.n
     raw = _payload_tensor(payload, torch.device("cpu"))
-    codes = raw[: geometry.code_plane_bytes].clone().reshape(geometry.n, geometry.k)
+    codes = raw[: geometry.code_plane_bytes].clone().reshape(total_rows, geometry.k)
     scale_begin = geometry.scale_plane_offset
     scale_bytes = raw[scale_begin : scale_begin + geometry.scale_plane_bytes]
-    scales = decode_direct(scale_bytes, "bf16", (geometry.n,))
+    scales = decode_direct(scale_bytes, "bf16", (total_rows,))
     validate_fp8_row_words(codes, scales)
-    return codes, scales
+    return codes.reshape(tuple(shape)), scales.reshape(tuple(shape[:-1]))
 
 
 def dequantize_fp8_row_scaled(
@@ -89,9 +101,9 @@ def dequantize_fp8_row_scaled(
     shape: Sequence[int],
     dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    """Reconstruct a row-scaled FP8 matrix from its exact stored words."""
+    """Reconstruct a row-scaled FP8 matrix or bank from its exact stored words."""
 
     codes, scales = decode_fp8_row_scaled_words(payload, shape)
-    return (codes.view(torch.float8_e4m3fn).float() * scales.float().unsqueeze(1)).to(
+    return (codes.view(torch.float8_e4m3fn).float() * scales.float().unsqueeze(-1)).to(
         dtype
     )

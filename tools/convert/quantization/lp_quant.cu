@@ -2,6 +2,7 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
+#include <mutex>
 
 namespace {
 using Moments         = NinferQuantMoments;
@@ -739,6 +740,40 @@ struct Scratch {
     }
 };
 
+struct DynamicSmemConfig {
+    int max_dynamic = 0;
+    int static_smem = 0;
+    bool initialized = false;
+};
+
+int configure_dynamic_smem(const void* kernel, int slot, int64_t requested_bytes) {
+    if (requested_bytes <= 0) return 0;
+    static std::mutex mu;
+    static DynamicSmemConfig cache[64][2];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return -1;
+    std::lock_guard<std::mutex> lock(mu);
+    DynamicSmemConfig& cfg = cache[dev][slot];
+    if (!cfg.initialized) {
+        cudaFuncAttributes attr{};
+        int max_optin = 0;
+        if (cudaFuncGetAttributes(&attr, kernel) != cudaSuccess ||
+            cudaDeviceGetAttribute(&max_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) !=
+                cudaSuccess)
+            return -1;
+        cfg.static_smem = static_cast<int>(attr.sharedSizeBytes);
+        int limit       = max_optin > cfg.static_smem ? max_optin - cfg.static_smem : 0;
+        cfg.max_dynamic = limit < 96 * 1024 ? limit : 96 * 1024;
+        if (cfg.max_dynamic > 0 && cfg.max_dynamic + cfg.static_smem > 48 * 1024) {
+            if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     cfg.max_dynamic) != cudaSuccess)
+                return -1;
+        }
+        cfg.initialized = true;
+    }
+    return requested_bytes <= cfg.max_dynamic ? static_cast<int>(requested_bytes) : 0;
+}
+
 int run(Params a, Format fmt, Diag* diag, void* handle) {
     if (!a.input || !a.codes || !a.scales || a.n <= 0 || a.k <= 0 ||
         (a.dtype != 0 && a.dtype != 1) || (fmt == Format::FP4 && a.k % 256) ||
@@ -764,11 +799,13 @@ int run(Params a, Format fmt, Diag* diag, void* handle) {
         fp4<<<(count + warps - 1) / warps, threads, 0, stream>>>(a);
     else {
         const int64_t bytes = a.k * (a.dtype ? 2 : 4);
-        int smem = bytes <= 96 * 1024 && (fmt == Format::INT4 || a.mode == 2) ? int(bytes) : 0;
-        if (smem > 48 * 1024 && cudaFuncSetAttribute(fmt == Format::INT4 ? integer<true> : fp8,
-                                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                     96 * 1024) != cudaSuccess)
-            return NINFER_QUANT_ERR_RUNTIME;
+        int smem            = 0;
+        if (fmt == Format::INT4 || a.mode == 2) {
+            const void* fn = fmt == Format::INT4 ? reinterpret_cast<const void*>(integer<true>)
+                                                 : reinterpret_cast<const void*>(fp8);
+            smem           = configure_dynamic_smem(fn, fmt == Format::INT4 ? 0 : 1, bytes);
+            if (smem < 0) return NINFER_QUANT_ERR_RUNTIME;
+        }
         if (fmt == Format::INT4)
             integer<true><<<count, threads, smem, stream>>>(a, smem != 0);
         else if (fmt == Format::INT8)

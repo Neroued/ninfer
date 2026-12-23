@@ -30,6 +30,7 @@ def quantize_fp4_g256(
     lp: float = 3.0,
     channel_weights: torch.Tensor | None = None,
     return_diagnostics: bool = False,
+    top01_threshold: float | None = None,
 ) -> Fp4G256Words | tuple[Fp4G256Words, QuantDiagnostics]:
     """Fit Lp using decoded G32 scales or the eight local peak/6 candidates."""
     flags = LOWER_TIES | (AUTO_G32_PEAKS if source_scales is None else RETAIN_G32_GRID)
@@ -41,6 +42,7 @@ def quantize_fp4_g256(
         source_scales=source_scales,
         channel_weights=channel_weights,
         return_diagnostics=return_diagnostics,
+        top01_threshold=top01_threshold,
     )
     words = Fp4G256Words(codes, scales)
     return (words, diag) if return_diagnostics else words

@@ -180,6 +180,18 @@ def _build_record(
     return rec, list(result.chunk_itl_ms)
 
 
+def _apply_thinking_budget(
+    payload: dict[str, Any], thinking_budget: int | None, max_tokens: int
+) -> None:
+    """Attach bounded thinking_budget when requested, keeping enable_thinking compatible."""
+    if thinking_budget is None or int(thinking_budget) <= 0:
+        return
+    cap = (max_tokens - 16) if max_tokens > 16 else max(1, max_tokens // 2)
+    eff = max(1, min(int(thinking_budget), cap))
+    payload["thinking_budget"] = eff
+    payload["chat_template_kwargs"] = build_chat_template_kwargs(True)
+
+
 async def run_context_suite(
     client: AsyncHttpClient,
     *,
@@ -191,6 +203,7 @@ async def run_context_suite(
     seeds: list[int],
     max_tokens: int,
     sampling_mode: str,
+    thinking_budget: int | None = None,
     timeout_s: float = 600.0,
 ) -> dict[str, Any]:
     """Suite A: Long-context sweep (`none` ignore_eos=true, or Spec ignore_eos=false + needle)."""
@@ -237,6 +250,7 @@ async def run_context_suite(
                 "chat_template_kwargs": build_chat_template_kwargs(False),
                 **build_sampling_params(sampling_mode, seed=seed),
             }
+            _apply_thinking_budget(payload, thinking_budget, max_tokens)
             res = await client.stream_chat_completion(payload, timeout_s=timeout_s)
             rec, _ = _build_record(
                 res,
@@ -372,6 +386,7 @@ async def run_agentic_suite(
     concurrencies: list[int],
     sampling_mode: str,
     reasoning_max_tokens: int | None = None,
+    thinking_budget: int | None = None,
     tool_think_delay_ms: int = 0,
     timeout_s: float = 600.0,
 ) -> dict[str, Any]:
@@ -448,6 +463,7 @@ async def run_agentic_suite(
                     "chat_template_kwargs": build_chat_template_kwargs(thinking),
                     **build_sampling_params(sampling_mode, seed=seed),
                 }
+                _apply_thinking_budget(payload, thinking_budget, max_tok)
                 res = await client.stream_chat_completion(payload, timeout_s=timeout_s)
                 rec, itls = _build_record(
                     res,
@@ -496,6 +512,7 @@ async def run_agentic_suite(
                     "chat_template_kwargs": build_chat_template_kwargs(thinking),
                     **build_sampling_params(sampling_mode, seed=seed + t_idx),
                 }
+                _apply_thinking_budget(payload, thinking_budget, max_tok)
                 if tools:
                     payload["tools"] = tools
                     payload["tool_choice"] = "auto"
@@ -699,6 +716,7 @@ async def run_batch_suite(
     prompt_tokens_target: int = 2048,
     decode_tokens: int = 256,
     sampling_mode: str = "common",
+    thinking_budget: int | None = None,
     timeout_s: float = 600.0,
 ) -> dict[str, Any]:
     """Suite C: Simultaneous batch-scaling waves with exact /stats steady deltas."""
@@ -750,16 +768,16 @@ async def run_batch_suite(
                 nonce=nonce,
                 with_needle_instruction=False,
             )
-            lane_payloads.append(
-                {
-                    "model": model_id,
-                    "messages": msgs,
-                    "max_tokens": decode_tokens,
-                    "ignore_eos": True,
-                    "chat_template_kwargs": build_chat_template_kwargs(False),
-                    **build_sampling_params(sampling_mode, seed=1001 + lane),
-                }
-            )
+            p_lane: dict[str, Any] = {
+                "model": model_id,
+                "messages": msgs,
+                "max_tokens": decode_tokens,
+                "ignore_eos": True,
+                "chat_template_kwargs": build_chat_template_kwargs(False),
+                **build_sampling_params(sampling_mode, seed=1001 + lane),
+            }
+            _apply_thinking_budget(p_lane, thinking_budget, decode_tokens)
+            lane_payloads.append(p_lane)
 
         stats_before = await wait_server_drained(client)
         t_start_ns = time.perf_counter_ns()
@@ -831,6 +849,7 @@ async def run_saturation_suite(
     run_id: str,
     batch_sizes: list[int],
     max_tokens: int = 4096,
+    thinking_budget: int | None = None,
     timeout_s: float = 900.0,
 ) -> dict[str, Any]:
     """Suite D: Peak speculative ceiling reference via deterministic JSONL->TOML transcoding."""
@@ -887,16 +906,16 @@ async def run_saturation_suite(
             msgs = build_saturation_transcode_messages(
                 jsonl_blob, nonce=f"{run_id}-sat-B{b}-lane{lane}"
             )
-            lane_payloads.append(
-                {
-                    "model": model_id,
-                    "messages": msgs,
-                    "max_tokens": max_tokens,
-                    "ignore_eos": False,
-                    "chat_template_kwargs": build_chat_template_kwargs(False),
-                    **build_sampling_params("saturation", seed=2001 + lane),
-                }
-            )
+            p_sat: dict[str, Any] = {
+                "model": model_id,
+                "messages": msgs,
+                "max_tokens": max_tokens,
+                "ignore_eos": False,
+                "chat_template_kwargs": build_chat_template_kwargs(False),
+                **build_sampling_params("saturation", seed=2001 + lane),
+            }
+            _apply_thinking_budget(p_sat, thinking_budget, max_tokens)
+            lane_payloads.append(p_sat)
 
         stats_before = await wait_server_drained(client)
         t_start_ns = time.perf_counter_ns()

@@ -1271,12 +1271,20 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
         return out;
     };
 
+    // Unified requests stay reserved through first token. A worker snapshot
+    // can already include that work. Tagged PD reservations instead represent
+    // dispatches not yet reflected in the reconciled snapshot.
+    const auto prefill_load = [](const ReplicaSnapshotEntry& r, auto reported, auto reserved) {
+        return r.endpoint.role == ServingRole::Unified ? std::max(reported, reserved)
+                                                       : reported + reserved;
+    };
+
     for (const auto& r : snap->replicas) {
         if (r.endpoint.coupled_ep_domain_id == 0 || !r.telemetry.healthy || r.telemetry.draining) {
             continue;
         }
         const auto rs            = load_res(r.slot_id);
-        const std::uint32_t load = r.telemetry.active_requests + rs.prefill_active;
+        const std::uint32_t load = prefill_load(r, r.telemetry.active_requests, rs.prefill_active);
         auto [it, inserted]      = sc.domain_min_active.emplace(r.endpoint.coupled_ep_domain_id, load);
         if (!inserted) it->second = std::min(it->second, load);
     }
@@ -1326,7 +1334,7 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
     const auto prefill_feasible = [&](const ReplicaSnapshotEntry& p,
                                       std::uint32_t p_cached_blocks) -> bool {
         const auto rs = load_res(p.slot_id);
-        if (p.telemetry.active_requests + rs.prefill_active >=
+        if (prefill_load(p, p.telemetry.active_requests, rs.prefill_active) >=
             p.telemetry.max_prefill_concurrency) {
             return false;
         }
@@ -1350,12 +1358,39 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
         return true;
     };
 
+    double fallback_prefill_rate = impl_->config.prefill_ms_per_token;
+    {
+        SmallVector<double, 16> measured_rates;
+        for (const auto& r : snap->replicas) {
+            if (matches_basics(r) && r.telemetry.prefill_ms_per_token > 0.0) {
+                measured_rates.push_back(r.telemetry.prefill_ms_per_token);
+            }
+        }
+        if (!measured_rates.empty()) {
+            const std::size_t mid = measured_rates.size() / 2U;
+            std::nth_element(measured_rates.begin(),
+                             measured_rates.begin() + static_cast<std::ptrdiff_t>(mid),
+                             measured_rates.end());
+            fallback_prefill_rate = measured_rates[mid];
+        }
+    }
+
+    const auto prefill_cost = [&](const ReplicaSnapshotEntry& replica, std::uint32_t uncached,
+                                  std::uint64_t reserved) {
+        const auto& telemetry = replica.telemetry;
+        const auto backlog    = prefill_load(replica, telemetry.queued_prefill_tokens, reserved);
+        const double rate     = telemetry.prefill_ms_per_token > 0.0
+                                    ? telemetry.prefill_ms_per_token
+                                    : fallback_prefill_rate;
+        return (static_cast<double>(backlog) + uncached) * rate;
+    };
+
     const auto ep_skew_penalty = [&](const ReplicaSnapshotEntry& r) -> double {
         if (r.endpoint.coupled_ep_domain_id == 0) return 0.0;
         const auto it = sc.domain_min_active.find(r.endpoint.coupled_ep_domain_id);
         if (it == sc.domain_min_active.end()) return 0.0;
         const auto rs            = load_res(r.slot_id);
-        const std::uint32_t load = r.telemetry.active_requests + rs.prefill_active;
+        const std::uint32_t load = prefill_load(r, r.telemetry.active_requests, rs.prefill_active);
         return load > it->second
                    ? static_cast<double>(load - it->second) * impl_->config.ep_skew_penalty_ms
                    : 0.0;
@@ -1392,16 +1427,16 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
         const std::uint32_t cached_toks =
             std::min(req.prompt_tokens, u_cached * req.block_tokens);
         const std::uint32_t uncached = req.prompt_tokens - cached_toks;
-        double cost =
-            static_cast<double>(uncached) * impl_->config.prefill_ms_per_token +
-            static_cast<double>(u.telemetry.queued_prefill_tokens + rs.prefill_tokens) *
-                impl_->config.prefill_ms_per_token +
+        const std::uint32_t u_active =
+            std::max({u.telemetry.active_requests, rs.prefill_active, rs.decode_active});
+        const double cost =
+            prefill_cost(u, uncached, rs.prefill_tokens) +
             static_cast<double>(u_host) * impl_->config.host_promote_ms_per_block +
-            static_cast<double>(u.telemetry.active_requests + rs.prefill_active) *
-                impl_->config.decode_active_load_weight_ms +
-            ep_skew_penalty(u) - impl_->config.unified_bypass_bonus_ms;
-        if (sc.mm_hits[u.slot_id] > 0) cost -= impl_->config.mm_hash_affinity_bonus_ms;
-        cost = std::max(0.0, cost);
+            static_cast<double>(u_active) * impl_->config.decode_active_load_weight_ms +
+            ep_skew_penalty(u);
+        // Bonuses affect ranking only. Clamping the score would tie short cache misses with hits.
+        double score = cost - impl_->config.unified_bypass_bonus_ms;
+        if (sc.mm_hits[u.slot_id] > 0) score -= impl_->config.mm_hash_affinity_bonus_ms;
 
         RouteDecision dec;
         dec.mode                  = RouteMode::DirectUnified;
@@ -1412,7 +1447,7 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
         dec.prefill_cached_blocks = u_cached;
         dec.decode_cached_blocks  = u_cached;
         dec.estimated_cost_ms     = cost;
-        sc.candidates.push_back(RouteScratch::Candidate{std::move(dec), cost});
+        sc.candidates.push_back(RouteScratch::Candidate{std::move(dec), score});
     }
 
     // 2. Collect feasible Prefill & Decode candidates, apply locality-aware Top-K pruning, score P x D.
@@ -1441,9 +1476,7 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
                 std::min(req.prompt_tokens, p_cached * req.block_tokens);
             const std::uint32_t p_uncached = req.prompt_tokens - p_cached_toks;
             double p_cost =
-                static_cast<double>(p_uncached) * impl_->config.prefill_ms_per_token +
-                static_cast<double>(r.telemetry.queued_prefill_tokens + rs.prefill_tokens) *
-                    impl_->config.prefill_ms_per_token +
+                prefill_cost(r, p_uncached, rs.prefill_tokens) +
                 static_cast<double>(p_host) * impl_->config.host_promote_ms_per_block;
             if (sc.mm_hits[r.slot_id] > 0) {
                 p_cost = std::max(0.0, p_cost - impl_->config.mm_hash_affinity_bonus_ms);
@@ -1591,12 +1624,12 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
             const std::uint32_t cached_toks =
                 std::min(req.prompt_tokens, u_cached * req.block_tokens);
             const std::uint32_t uncached = req.prompt_tokens - cached_toks;
+            const std::uint32_t u_active =
+                std::max({u.telemetry.active_requests, rs.prefill_active, rs.decode_active});
             double cost =
-                static_cast<double>(uncached) * impl_->config.prefill_ms_per_token +
-                static_cast<double>(u.telemetry.queued_prefill_tokens + rs.prefill_tokens) *
-                    impl_->config.prefill_ms_per_token +
+                prefill_cost(u, uncached, rs.prefill_tokens) +
                 static_cast<double>(u_host) * impl_->config.host_promote_ms_per_block +
-                static_cast<double>(u.telemetry.active_requests + rs.prefill_active) *
+                static_cast<double>(u_active) *
                     impl_->config.decode_active_load_weight_ms +
                 u.telemetry.decode_step_ms + ep_skew_penalty(u);
             if (sc.mm_hits[u.slot_id] > 0) cost -= impl_->config.mm_hash_affinity_bonus_ms;
@@ -1677,8 +1710,9 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
                           return a.decision.decode_slot < b.decision.decode_slot;
                       });
 
+    const double best = sc.candidates.front().cost_ms;
     if (impl_->config.top2_random_tiebreak && sc.candidates.size() >= 2 &&
-        sc.candidates[1].cost_ms <= sc.candidates[0].cost_ms * 1.05 + 0.01) {
+        sc.candidates[1].cost_ms <= best + std::max(0.0, best) * 0.05 + 0.01) {
         static thread_local std::mt19937_64 rng{std::random_device{}()};
         return sc.candidates[(rng() & 1U)].decision;
     }

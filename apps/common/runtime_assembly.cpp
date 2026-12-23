@@ -198,6 +198,21 @@ model::ExecutionTopology resolve_launch_topology(distributed::DistributedDriverC
         driver.deployment->parallel = p;
         return distributed::build_deployment_topology(*driver.deployment);
     }
+    if (!driver.local_device_ids.empty() && p.rank_device_ids.empty() &&
+        driver.external_node_proxies.empty()) {
+        const std::uint64_t world =
+            static_cast<std::uint64_t>(p.dp_size) * p.pp_size * p.pcp_size * p.tp_size;
+        if (world > 1U && world <= 1024U) {
+            p.rank_device_ids.reserve(static_cast<std::size_t>(world));
+            for (std::uint32_t r = 0U; r < static_cast<std::uint32_t>(world); ++r) {
+                p.rank_device_ids.push_back(
+                    r < driver.local_device_ids.size() ? driver.local_device_ids[r] : r);
+            }
+            if (!cli_device) {
+                opt.device_id = static_cast<std::int32_t>(p.rank_device_ids.front());
+            }
+        }
+    }
     return model::build_topology(p);
 }
 

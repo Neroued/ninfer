@@ -138,3 +138,40 @@ def quantize_nvfp4_bank(
         QuantizedMatrix(codes.reshape(e, n, k // 2), scales.reshape(e, n, k // 16)),
         divisors,
     )
+
+
+def mxfp4_to_nvfp4_aligned(
+    codes_u8: torch.Tensor, scales_u8: torch.Tensor,
+) -> tuple[QuantizedMatrix, bytes]:
+    """Rebase UE8M0 G32 to E4M3FN G16 in constant work per scale, preserving codes."""
+    if (
+        codes_u8.ndim != 2
+        or codes_u8.dtype != torch.uint8
+        or scales_u8.dtype != torch.uint8
+        or scales_u8.device != codes_u8.device
+        or min(codes_u8.shape) <= 0
+        or codes_u8.shape[1] % 16
+        or scales_u8.shape != (len(codes_u8), codes_u8.shape[1] // 16)
+    ):
+        raise ValueError("MXFP4 requires uint8 codes [N,K/2] and UE8M0 scales [N,K/32]")
+    if bool((scales_u8 == 255).any()):
+        raise ValueError("invalid UE8M0 scale 255")
+    # UE8M0 word zero is 2**-127. Only the E2M1 magnitudes identify zero groups.
+    active = (codes_u8.reshape(*scales_u8.shape, 16) & 0x77).any(-1).bool()
+    if not bool(active.any()):
+        scales = torch.zeros_like(scales_u8).repeat_interleave(2, dim=-1)
+        return QuantizedMatrix(codes_u8, scales), struct.pack("<f", 1.0)
+    lo, hi = torch.aminmax(scales_u8[active])
+    maximum = int(hi) - 127
+    if maximum - (int(lo) - 127) > 17:
+        raise ValueError("MXFP4 scale span exceeds 17 octaves for lossless NVFP4")
+    if 8 - maximum > 127:
+        raise ValueError("aligned NVFP4 divisor exceeds finite FP32 range")
+    divisor = struct.pack("<f", 2.0 ** (8 - maximum))
+    exponent = scales_u8.short() - (127 + maximum) + 8
+    # 2**-9, 2**-8 and 2**-7 are E4M3FN subnormal words 1, 2 and 4.
+    words = torch.where(
+        exponent < -6, 1 << (exponent + 9).clamp(0, 2), (exponent + 7) << 3
+    )
+    words = torch.where(active, words, 0).byte().repeat_interleave(2, dim=-1)
+    return QuantizedMatrix(codes_u8, words), divisor

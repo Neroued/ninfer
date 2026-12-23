@@ -38,7 +38,7 @@ class Fp4G256MseTest(unittest.TestCase):
         baseline = reconstruct(quantize_fp4_g256_maxabs(x), x.shape)
         for h in (None, torch.rand(768, generator=gen) + 0.01):
             fitted = quantize_fp4_g256_mse(x, channel_weights=h)
-            with patch("tools.convert.quantization.fp4_g256._cpu_module", return_value=None):
+            with patch("tools.convert.quantization.lp_quant.get_backend", return_value=None):
                 portable = quantize_fp4_g256_mse(x, channel_weights=h)
             torch.testing.assert_close(fitted.codes, portable.codes)
             torch.testing.assert_close(fitted.scales, portable.scales, atol=0, rtol=1e-6)
@@ -60,7 +60,7 @@ class Fp4G256MseTest(unittest.TestCase):
         source = source.reshape(2, 16)
         for h in (None, torch.linspace(0.1, 1.0, 512)):
             fitted = quantize_fp4_g256(x, source_scales=source, channel_weights=h)
-            with patch("tools.convert.quantization.fp4_g256._cpu_module", return_value=None):
+            with patch("tools.convert.quantization.lp_quant.get_backend", return_value=None):
                 portable = quantize_fp4_g256(x, source, channel_weights=h)
             torch.testing.assert_close(fitted.codes, portable.codes)
             torch.testing.assert_close(fitted.scales, gains)
@@ -70,7 +70,7 @@ class Fp4G256MseTest(unittest.TestCase):
         tie[0, 0] = 0.25
         for force_portable in (False, True):
             if force_portable:
-                with patch("tools.convert.quantization.fp4_g256._cpu_module", return_value=None):
+                with patch("tools.convert.quantization.lp_quant.get_backend", return_value=None):
                     rounded = quantize_fp4_g256(tie)
             else:
                 rounded = quantize_fp4_g256(tie)

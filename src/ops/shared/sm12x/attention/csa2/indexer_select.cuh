@@ -71,7 +71,7 @@ __device__ inline void sort_keys(Key* keys, int capacity) {
 
 // With no returned scores the second ordering needs only a 31-bit ID.
 // Recycle the key array after all lanes have loaded their own items.
-template <int Items, bool CheckDuplicates = false>
+template <int Items, bool CheckDuplicates = false, bool Narrow = true>
 __device__ bool publish_ids(Key* keys, Selection out) {
     using Radix = cub::BlockRadixSort<unsigned, threads, Items>;
     static_assert(sizeof(typename Radix::TempStorage) <= max_k * sizeof(Key));
@@ -82,10 +82,15 @@ __device__ bool publish_ids(Key* keys, Selection out) {
     for (int j = 0; j < Items; j++) {
         int i  = j * threads + threadIdx.x;
         ids[j] = i < out.k && keys[i] ? ~unsigned(keys[i]) : 0x7fffffff;
-        wide |= ids[j] != 0x7fffffff && ids[j] >= 0xffff;
+        if constexpr (Narrow) wide |= ids[j] != 0x7fffffff && ids[j] >= 0xffff;
     }
-    int bits = __syncthreads_or(wide) ? 31 : 16;
-    Radix(scratch).SortBlockedToStriped(ids, 0, bits);
+    if constexpr (Narrow) {
+        int bits = __syncthreads_or(wide) ? 31 : 16;
+        Radix(scratch).SortBlockedToStriped(ids, 0, bits);
+    } else {
+        __syncthreads();
+        Radix(scratch).SortBlockedToStriped(ids, 0, 31);
+    }
     __syncthreads();
     auto* sorted = reinterpret_cast<unsigned*>(keys);
 #pragma unroll
@@ -115,6 +120,9 @@ __device__ bool publish_ids(Key* keys, Selection out) {
 }
 
 // Score-sorted keys and position-sorted IDs are distinct output contracts.
+// Keep the radix width static inside fused score CTAs. A variable
+// width changes instruction scheduling in their long scoring loops.
+template <bool Narrow = true>
 __device__ inline void publish_selection(Key* keys, Selection out, unsigned page = 1,
                                          unsigned rank = 0, unsigned cp = 1, bool sorted = false) {
     if (cp > 1) {
@@ -128,8 +136,8 @@ __device__ inline void publish_selection(Key* keys, Selection out, unsigned page
         __syncthreads();
     }
     if (out.k <= 512)
-        publish_ids<2>(keys, out);
+        publish_ids<2, false, Narrow>(keys, out);
     else
-        publish_ids<8>(keys, out);
+        publish_ids<8, false, Narrow>(keys, out);
 }
 } // namespace ninfer::ops::sm12x_attn::csa

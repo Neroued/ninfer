@@ -395,7 +395,7 @@ TEST_CASE("mHC interleaved gates, BF16 collapse and optional pre-norm output") {
             run_case(dev, {{h, 4}, m, 20, m % 2 == 0, m % 2 != 0, m == 613, Mode::Interleaved});
         }
     }
-    for (int m : {2, 8, 16, 24, 32, 64, 128, 256, 1024, 2048, 4096})
+    for (int m : {2, 8, 16, 24, 32, 41, 64, 112, 113, 128, 256, 513, 1024, 2048, 4096})
         run_case(dev, {{5120, 4}, m, 20, false, false, false, Mode::Interleaved});
     run_case(dev, {{5120, 4}, 17, 20, true, false, false, Mode::Interleaved, Data::ExtremeLogits});
 }

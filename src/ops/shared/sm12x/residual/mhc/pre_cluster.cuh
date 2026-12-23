@@ -33,7 +33,7 @@ __global__ __launch_bounds__(512, 2) void __cluster_dims__(Cluster, 1, 1)
     constexpr int Groups = (H + 32 * V - 1) / (32 * V);
     static_assert(Tokens <= Cluster && Cluster == 8);
     static_assert(H % BK == 0 && Stages <= 4 * H / BK);
-    static_assert(F == Form::Pre || F == Form::PostPre || (Expand && Stages == 0));
+    static_assert(F == Form::Pre || F == Form::PostPre || Expand);
 
     static_assert(Stages == 0 || Stages * kRows * BK * 2 >= KParts * Tokens * 32 * sizeof(float));
     extern __shared__ __align__(16) __nv_bfloat16 cluster_memory[];
@@ -161,7 +161,7 @@ __global__ __launch_bounds__(512, 2) void __cluster_dims__(Cluster, 1, 1)
                     auto* destination  = a[slot] + r * BK + projection_shared_column(r, c);
                     const auto* source = static_cast<const __nv_bfloat16*>(o.projection) +
                                          r * (4 * D) + stream * D + rank * H + h + c;
-                    if constexpr (F == Form::Pre)
+                    if constexpr (F == Form::Pre || Expand)
                         common::cp_async_cache_hint<Cache::ca>(destination, source, 16,
                                                                common::l2_retained_policy());
                     else
@@ -187,12 +187,15 @@ __global__ __launch_bounds__(512, 2) void __cluster_dims__(Cluster, 1, 1)
                             ac = k * 16 + (lane >> 4) * 8;
                         int bt = (lane & 7) % Tokens, bc = h + k * 16 + (((lane >> 3) & 1) * 8),
                             xt = (ar - 24) % Tokens;
+                        // Expand has only one shared embedding. Both the diagonal
+                        // rows and the RHS must reuse it for all four F slices.
+                        const auto* xs = x + (Expand ? 0 : s * Tokens * H);
                         const auto* ap =
                             ar < 24
                                 ? a[slot] + ar * BK + projection_shared_column(ar, ac)
-                                : x + (s * Tokens + xt) * H + projection_shared_column(xt, h + ac);
+                                : xs + xt * H + projection_shared_column(xt, h + ac);
                         const auto* bp =
-                            x + (s * Tokens + bt) * H + projection_shared_column(bt, bc);
+                            xs + bt * H + projection_shared_column(bt, bc);
                         unsigned af[4], bf[2];
                         common::ldmatrix_x4(af[0], af[1], af[2], af[3], common::smem_addr(ap));
                         common::ldmatrix_x2(bf[0], bf[1], common::smem_addr(bp));

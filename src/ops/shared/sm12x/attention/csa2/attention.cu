@@ -218,6 +218,16 @@ void submit_mma(const Csa2AttnArgs& a, int dev, cudaStream_t stream) {
     kernel<<<grid, 32 * Parts * HeadGroups, shared, stream>>>(a);
 }
 
+template <bool IsFp8G128, int HeadGroups, int MinBlocks>
+void submit_hybrid_p4(const Csa2AttnArgs& a, int dev, cudaStream_t stream) {
+    constexpr int kSmem  = static_cast<int>(csa2_hybrid_p4_shared_bytes<IsFp8G128, HeadGroups>());
+    constexpr auto kfunc = csa2_attention_hybrid_p4_d512_kernel<IsFp8G128, HeadGroups, MinBlocks>;
+    const int shared     = common::prepare_shared<kSmem, kfunc, true>(dev);
+    const int head_ctas  = a.query_heads / (16 * HeadGroups);
+    const dim3 grid(static_cast<unsigned>(a.total_q * head_ctas), static_cast<unsigned>(a.splits));
+    kfunc<<<grid, 128 * HeadGroups, shared, stream>>>(a);
+}
+
 void alloc_split_partials(Csa2AttnArgs& a, WorkspaceArena& workspace, int splits) {
     const std::size_t o_cnt   = static_cast<std::size_t>(a.total_q) * splits * a.query_heads * 512ULL;
     const std::size_t o_bytes = (o_cnt * sizeof(__nv_bfloat16) + 255ULL) & ~255ULL;
@@ -233,14 +243,22 @@ void alloc_split_partials(Csa2AttnArgs& a, WorkspaceArena& workspace, int splits
 void submit_split_merge(const Csa2AttnArgs& a, cudaStream_t stream) {
     const std::int64_t total_rows =
         static_cast<std::int64_t>(a.total_q) * static_cast<std::int64_t>(a.query_heads);
+    cudaLaunchAttribute attr{};
+    attr.id                                          = cudaLaunchAttributeProgrammaticStreamSerialization;
+    attr.val.programmaticStreamSerializationAllowed  = 1;
+    cudaLaunchConfig_t cfg{};
+    cfg.stream   = stream;
+    cfg.attrs    = &attr;
+    cfg.numAttrs = 1;
     if (a.total_q <= 1) {
-        const unsigned merge_blocks = static_cast<unsigned>((total_rows + 1) / 2);
-        csa2_split_merge_d512_kernel<2><<<merge_blocks, 64, 0, stream>>>(a);
+        cfg.gridDim  = dim3(static_cast<unsigned>((total_rows + 1) / 2));
+        cfg.blockDim = dim3(64);
+        CUDA_CHECK(cudaLaunchKernelEx(&cfg, csa2_split_merge_d512_kernel<2>, a));
     } else {
-        const unsigned merge_blocks = static_cast<unsigned>((total_rows + 3) / 4);
-        csa2_split_merge_d512_kernel<4><<<merge_blocks, 128, 0, stream>>>(a);
+        cfg.gridDim  = dim3(static_cast<unsigned>((total_rows + 3) / 4));
+        cfg.blockDim = dim3(128);
+        CUDA_CHECK(cudaLaunchKernelEx(&cfg, csa2_split_merge_d512_kernel<4>, a));
     }
-    CUDA_CHECK(cudaGetLastError());
 }
 
 template <context::KvQuantFormat SwaQ, context::KvQuantFormat CompQ>
@@ -250,17 +268,33 @@ void dispatch_mma_config(Csa2AttnArgs& a, WorkspaceArena& workspace, int dev, in
     const int Hq  = a.query_heads;
     const int sms = std::max(sm_count, 1);
 
-    // Dual-rate FP8-QK (245T) + BF16-PV (123T) 64-token kernel for unified Fp8G128 when Hq % 64 == 0
-    // and Q >= sms (Prefill T=512..4096 & Verify B=8, T=6!)
+    // Full-rate Dual-FP8 (245.4T QK + 245.4T PV) Parts=4, HG=2 (2 CTAs/SM) for unified Fp8G128 at Q >= sms:
     if constexpr (SwaQ == context::KvQuantFormat::Fp8Group128Ue8m0 &&
                   CompQ == context::KvQuantFormat::Fp8Group128Ue8m0) {
         if ((Hq % 64) == 0 && a.has_compressed && Q >= sms) {
             a.splits             = 1;
-            constexpr int kSmem  = sizeof(Csa2Fp8PrefillStorage);
-            constexpr auto kfunc = csa2_attention_fp8_g128_prefill_d512_kernel;
+            constexpr int kHG    = 2;
+            constexpr int kSmem  = static_cast<int>(csa2_fp8_p4_shared_bytes<kHG, 2>());
+            constexpr auto kfunc = csa2_attention_fp8_g128_p4_d512_kernel<kHG, 2, 2>;
             const int shared     = common::prepare_shared<kSmem, kfunc, true>(dev);
-            const dim3 grid(static_cast<unsigned>(Q * (Hq / 64)), 1U);
-            kfunc<<<grid, 256, shared, stream>>>(a);
+            const dim3 grid(static_cast<unsigned>(Q * (Hq / (16 * kHG))), 1U);
+            kfunc<<<grid, 128 * kHG, shared, stream>>>(a);
+            return;
+        }
+    }
+
+    // High-Occupancy Parts=4 Hybrid FP8-QK (245.4T) + Exact-P BF16-PV (122.9T) for native NVFP4 (Q >= sms):
+    //   - Q >= 2*sms (prefill): HG=2, MinBlocks=2 (2 CTAs/SM hides barriers & latency!)
+    //   - sms <= Q < 2*sms (verify B=8, T=6): HG=4, MinBlocks=1 (1x KV load & 1x NVFP4 unpack!)
+    if constexpr (SwaQ == context::KvQuantFormat::Fp8Group32Ue8m0 &&
+                  CompQ == context::KvQuantFormat::Nvfp4Group16Ue4m3) {
+        if ((Hq % 64) == 0 && a.has_compressed && a.top_k <= kMaxPreResolvedComp && Q >= sms) {
+            a.splits = 1;
+            if (Q >= sms * 2) {
+                submit_hybrid_p4<false, 2, 2>(a, dev, stream);
+            } else {
+                submit_hybrid_p4<false, 4, 1>(a, dev, stream);
+            }
             return;
         }
     }
@@ -273,45 +307,73 @@ void dispatch_mma_config(Csa2AttnArgs& a, WorkspaceArena& workspace, int dev, in
             return;
         }
 
-        // Ultra-small batch (Q <= 2, e.g. B=1,2 T=1 Decode):
-        // HG = 2 (2 CTAs/query, 128 threads -> 2 blocks/SM capable, HALF Q staging per CTA, 2x SMs active!)
-        if (Q <= 2) {
-            const int head_ctas = Hq / 32; // 2
-            const int ws_cap    = std::clamp((sms * 2) / Q, 1, 16);
-            const int work_cap  = a.has_compressed ? (a.cp_size > 1U ? 10 : 12) : 4;
-            const int target    = std::max(1, (sms + Q * head_ctas - 1) / (Q * head_ctas));
-            const int splits    = std::clamp(target, 1, std::min(ws_cap, work_cap));
+        // Small-to-medium exact-BF16 Joint/SWA decode (Q < sms):
+        //   - Q >= 24 (B=4 T=6): HG=2, Parts=4, BlockN=32, splits=1 (48 CTAs, ZERO merge kernel!)
+        //   - Q = 12..23 (B=2 T=6): HG=2, Parts=4, BlockN=32 (CP=1) / BlockN=16 (CP>1), splits=2 + PDL (48 CTAs!)
+        //   - Q = 3..11 (B=4..8 T=1, B=1 T=6): HG=2, Parts=4 + Split-KV saturating 48 SMs + PDL!
+        //     (BlockN=32 on CP=1 cuts tile barriers in half; BlockN=16 on CP>1 balances short KV splits)
+        //   - Q <= 2 (B=1..2 T=1): HG=1, Parts=4, BlockN=16 (4 head CTAs/Q, 2 CTAs/SM!) + Split-KV + PDL!
+        if (Q >= 24) {
+            a.splits = 1;
+            submit_mma<SwaQ, CompQ, 32, 2, 4, 1>(a, dev, stream);
+            return;
+        }
+        if (Q >= 12) {
+            const int ws_cap = std::clamp((sms * 2) / Q, 1, 16);
+            const int target = a.has_compressed ? 2 : 1;
+            const int splits = std::clamp(target, 1, ws_cap);
             if (splits > 1) {
                 auto scope = workspace.scope();
                 alloc_split_partials(a, workspace, splits);
-                submit_mma<SwaQ, CompQ, 16, 2, 2, 2>(a, dev, stream);
+                if (a.cp_size == 1U) {
+                    submit_mma<SwaQ, CompQ, 32, 2, 4, 1>(a, dev, stream);
+                } else {
+                    submit_mma<SwaQ, CompQ, 16, 2, 4, 1>(a, dev, stream);
+                }
                 submit_split_merge(a, stream);
             } else {
                 a.splits = 1;
-                submit_mma<SwaQ, CompQ, 16, 2, 2, 2>(a, dev, stream);
+                submit_mma<SwaQ, CompQ, 32, 2, 4, 1>(a, dev, stream);
+            }
+            return;
+        }
+        if (Q >= 3) {
+            const int head_ctas = Hq / 32; // 2 (HG=2)
+            const int ws_cap    = std::clamp((sms * 2) / Q, 1, 16);
+            const int work_cap  = a.has_compressed ? (a.cp_size > 1U ? 6 : 8) : 2;
+            const int target    = std::max(1, (sms + Q * head_ctas - 1) / (Q * head_ctas));
+            const int splits    = std::clamp(target, 1, std::min(ws_cap, work_cap));
+            const bool use_b32  = a.has_compressed && (a.cp_size == 1U) && (splits <= 3);
+            if (splits > 1) {
+                auto scope = workspace.scope();
+                alloc_split_partials(a, workspace, splits);
+                if (use_b32) {
+                    submit_mma<SwaQ, CompQ, 32, 2, 4, 1>(a, dev, stream);
+                } else {
+                    submit_mma<SwaQ, CompQ, 16, 2, 4, 1>(a, dev, stream);
+                }
+                submit_split_merge(a, stream);
+            } else {
+                a.splits = 1;
+                submit_mma<SwaQ, CompQ, 16, 2, 4, 1>(a, dev, stream);
             }
             return;
         }
 
-        // Small-to-medium batch (3 <= Q < sms): HG = 4 (1x KV load!) + Split-KV saturating all SMs.
-        const int ws_cap   = std::clamp((sms * 2) / Q, 1, 16);
-        const int work_cap = a.has_compressed ? (a.cp_size > 1U ? 10 : 12) : 4;
-        const int target   = std::max(1, sms / Q);
-        const int splits   = std::clamp(target, 1, std::min(ws_cap, work_cap));
-        const bool use_b32 = (splits <= 2);
-
+        // Ultra-small batch (Q <= 2, e.g. B=1..2 T=1): HG=1, Parts=4 (4 head CTAs/Q, 2 CTAs/SM) + Split-KV + PDL!
+        const int head_ctas = Hq / 16; // 4 (HG=1)
+        const int ws_cap    = std::clamp((sms * 2) / Q, 1, 16);
+        const int work_cap  = a.has_compressed ? (a.cp_size > 1U ? 10 : 12) : 4;
+        const int target    = std::max(1, (sms + Q * head_ctas - 1) / (Q * head_ctas));
+        const int splits    = std::clamp(target, 1, std::min(ws_cap, work_cap));
         if (splits > 1) {
             auto scope = workspace.scope();
             alloc_split_partials(a, workspace, splits);
-            if (use_b32) {
-                submit_mma<SwaQ, CompQ, 32, 4, 2, 1>(a, dev, stream);
-            } else {
-                submit_mma<SwaQ, CompQ, 16, 4, 2, 1>(a, dev, stream);
-            }
+            submit_mma<SwaQ, CompQ, 16, 1, 4, 2>(a, dev, stream);
             submit_split_merge(a, stream);
         } else {
             a.splits = 1;
-            submit_mma<SwaQ, CompQ, 32, 4, 2, 1>(a, dev, stream);
+            submit_mma<SwaQ, CompQ, 16, 1, 4, 2>(a, dev, stream);
         }
         return;
     }

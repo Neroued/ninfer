@@ -77,13 +77,15 @@ __device__ bool publish_ids(Key* keys, Selection out) {
     static_assert(sizeof(typename Radix::TempStorage) <= max_k * sizeof(Key));
     auto& scratch = *reinterpret_cast<typename Radix::TempStorage*>(keys);
     unsigned ids[Items];
+    bool wide = false;
 #pragma unroll
     for (int j = 0; j < Items; j++) {
         int i  = j * threads + threadIdx.x;
         ids[j] = i < out.k && keys[i] ? ~unsigned(keys[i]) : 0x7fffffff;
+        wide |= ids[j] != 0x7fffffff && ids[j] >= 0xffff;
     }
-    __syncthreads();
-    Radix(scratch).SortBlockedToStriped(ids, 0, 31);
+    int bits = __syncthreads_or(wide) ? 31 : 16;
+    Radix(scratch).SortBlockedToStriped(ids, 0, bits);
     __syncthreads();
     auto* sorted = reinterpret_cast<unsigned*>(keys);
 #pragma unroll

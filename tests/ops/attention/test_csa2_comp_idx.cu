@@ -1,5 +1,6 @@
 #include "../common/test_support.h"
 #include "common/testing/attention/csa_reference.h"
+#include "common/testing/linear/reference.h"
 #include "ninfer/core/execution_arena.h"
 #include <cstring>
 #include <numeric>
@@ -326,13 +327,13 @@ TEST_CASE("CSA2 source pin, filtered consumer, sharded selection and exact merge
 } // namespace
 
 namespace {
-RopeSpec rope_spec(int dim, const Tensor& freq) {
+RopeSpec rope_spec(int dim, const Tensor* freq = nullptr) {
     RopeSpec spec{};
     spec.layout        = RopeLayout::Interleaved;
     spec.rotary_dim    = 64;
     spec.rotary_offset = dim - 64;
     spec.theta         = 160000;
-    spec.inv_freq      = &freq;
+    spec.inv_freq      = freq;
     return spec;
 }
 
@@ -429,12 +430,12 @@ void prepare_test(const ExecutionView& e, Csa2KvFormat f, int ratio, int cp, int
         auto index_raw = mem.bf({128, n}, keys);
         auto run       = [&] {
             if (ragged)
-                csa2_compress_prepare(input, rope_spec(512, inv), rv, state, state, tr.binding, f,
+                csa2_compress_prepare(input, rope_spec(512, &inv), rv, state, state, tr.binding, f,
                                             out, e);
             else
-                csa2_compress_prepare(input, rope_spec(512, inv), p, valid, table, state, state,
+                csa2_compress_prepare(input, rope_spec(512, &inv), p, valid, table, state, state,
                                             tr.binding, f, out, e);
-            csa2_index_key_prepare(index_raw, kn, 1e-20f, rope_spec(128, inv), out.group_positions,
+            csa2_index_key_prepare(index_raw, kn, 1e-20f, rope_spec(128, &inv), out.group_positions,
                                          out.group_table_rows, out.group_count, ratio, readonly,
                                          tr.binding, f, e);
         };
@@ -492,8 +493,40 @@ void prepare_test(const ExecutionView& e, Csa2KvFormat f, int ratio, int cp, int
     }
 }
 
+// An all-ones row has unit RMS. The gain fixes the exact BF16 inputs to
+// every E2M1 midpoint for each finite positive E4M3 scale.
+void midpoint_test(const ExecutionView& e) {
+    Pool mem;
+    auto f = formats[0];
+    Track tr(mem, f, 1, 32, 1, 0);
+    Csa2CompressPrepareInput in{};
+    in.compress_ratio = 1;
+    in.wkv_raw        = mem.bf({512, 1}, std::vector<double>(512, 1));
+    Csa2CompressPrepareOutput out{};
+    auto origin = mem.ints({0});
+    auto spec   = rope_spec(512);
+    constexpr double points[]{.25, .75, 1.25, 1.75, 2.5, 3.5, 5, 6};
+    for (int first = 1; first <= 126; first += 32) {
+        CAPTURE(first);
+        std::vector<double> values(512);
+        for (int i = 0; i < 512; i++) {
+            double scale = fp8_e4m3fn_to_float(std::min(126, first + i / 16));
+            values[i]    = scale * points[i % 8] * (i % 16 < 8 ? 1 : -1);
+        }
+        in.latent_norm = mem.bf({512}, values);
+        csa2_compress_prepare(in, spec, origin, {}, origin, {}, {}, tr.binding, f, out, e);
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(e)));
+        tr.put(0, 0, values);
+        std::vector<Byte> bytes(tr.host.size());
+        CUDA_CHECK(cudaMemcpy(bytes.data(), tr.binding.track.arena_base.data, bytes.size(),
+                              cudaMemcpyDeviceToHost));
+        REQUIRE(bytes == tr.host);
+    }
+}
+
 TEST_CASE("CSA2 chronological carry, RMSNorm and rotated KV and index planes") {
     DeviceContext dev(0);
+    midpoint_test(dev.execution_view());
     for (auto f : formats)
         for (int r : {1, 2})
             for (int cp : {1, 2})
@@ -622,11 +655,14 @@ TEST_CASE("CSA2 streamed top-k across repeated pruning and inert columns") {
         tr.upload();
         Csa2IndexerGeometry g{};
         g.compress_ratio = 1;
-        for (int n : {8 * dev.multiprocessor_count(), 16 * dev.multiprocessor_count()}) {
-            auto q   = m.bf({128, 32, n}, std::vector<double>(4096 * n, 1));
-            auto w   = m.bf({32, n}, std::vector<double>(32 * n, -1));
-            auto pos = m.ints(std::vector<int>(n, len - 1)), valid = m.ints({1}),
-                 rows = m.ints({0});
+        for (auto [batch, t] : {std::pair{8, 1}, std::pair{1, 8 * dev.multiprocessor_count()},
+                                std::pair{1, 16 * dev.multiprocessor_count()}}) {
+            int n      = batch * t;
+            auto q     = m.bf({128, 32, n}, std::vector<double>(4096 * n, 1));
+            auto w     = m.bf({32, n}, std::vector<double>(32 * n, -1));
+            auto pos   = m.ints(std::vector<int>(n, len - 1)),
+                 valid = m.ints(std::vector<int>(batch, 1)),
+                 rows  = m.ints(std::vector<int>(batch, 0));
             Csa2CandidateBlockSelection cand{
                 m.make(DType::I32, {2048, n}), m.make(DType::I32, {n}), {}};
             Csa2IndexerSelection out{
@@ -636,14 +672,18 @@ TEST_CASE("CSA2 streamed top-k across repeated pruning and inert columns") {
             replay(e,
                    [&] { csa2_sparse_indexer(q, w, tr.binding, pos, valid, rows, g, ws, out, e); });
             std::vector<int> slots(512 * n, -1), blocks(2048 * n, -1), counts(n);
-            for (int i = 0; i < 512; i++) slots[i] = 1 + i + i / 2;
-            std::iota(blocks.begin(), blocks.begin() + 2047, 0);
-            blocks[2047] = 8192;
-            counts[0]    = 512;
+            for (int b = 0; b < batch; b++) {
+                int q = b * t;
+                for (int i = 0; i < 512; i++) slots[q * 512 + i] = 1 + i + i / 2;
+                auto begin = blocks.begin() + q * 2048;
+                std::iota(begin, begin + 2047, 0);
+                begin[2047] = 8192;
+                counts[q]   = 512;
+            }
             check_ids(out.slot_ids, slots);
             check_ids(out.slot_counts, counts);
             check_ids(cand.block_ids, blocks);
-            counts[0] = 2048;
+            for (int b = 0; b < batch; b++) counts[b * t] = 2048;
             check_ids(cand.block_counts, counts);
         }
     }
@@ -670,7 +710,7 @@ TEST_CASE("CSA2 long-context phase reduction uses the full position product") {
          gain = m.bf({128}, std::vector<double>(128, 1));
     auto p = m.ints({pos}), row = m.ints({0});
     replay(e, [&] {
-        csa2_index_key_prepare(raw, gain, 1e-20f, rope_spec(128, inv), p, row, {}, 1, false,
+        csa2_index_key_prepare(raw, gain, 1e-20f, rope_spec(128, &inv), p, row, {}, 1, false,
                                tr.binding, format, e);
     });
     auto view = tr.plane(2, 31);

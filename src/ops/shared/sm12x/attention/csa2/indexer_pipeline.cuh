@@ -136,8 +136,15 @@ struct Stage {
                         common::cp_async_cache_hint<Cache::cg>(
                             &scales[buf][r * 4 + k * 16], a.p.scales + page + slot * 4 + k * 16,
                             valid ? min(16, max(0, 4 * (vis - j) - k * 16)) : 0, policy);
+                } else if (Width == 1 && !a.filter && a.p.shift >= 4) {
+                    // Dense tiles begin at an even local block. A pair
+                    // shares a page whenever it holds at least 16 slots.
+                    if (!(r % 16))
+                        common::cp_async_cache_hint<Cache::cg>(
+                            &scales[buf][r], a.p.scales + page + slot, valid ? min(16, vis - j) : 0,
+                            policy);
                 } else {
-// Two adjacent blocks are not necessarily in the same page.
+// Filtered blocks can be in unrelated pages.
 #pragma unroll
                     for (int k = 0; k < 2; k++)
                         common::cp_async_zfill<4>(&scales[buf][r + k * 4],
@@ -224,8 +231,9 @@ struct Partition {
         if (each > leaf_chunks / 2 && each < leaf_chunks) each = leaf_chunks;
         width = each * 4;
         fan   = (chunks + each - 1) / each;
-        // A single leaf can defer the exact boundary to the parent CTA.
-        sw = min(width * 8, a.splits == 1 ? leaf_slots : 512);
+        // Keep the slot frontier intact. The parent performs the final
+        // exact cut, saving a full warp radix pass on each long leaf.
+        sw = min(width * 8, leaf_slots);
         bw = min(width, a.splits == 1 ? block_queue : 2048);
     }
 
@@ -237,10 +245,11 @@ struct Partition {
 };
 
 template <Format F, int Width>
-__global__ void pipeline_kernel(Index a) {
+__global__ __maxnreg__(F == fp8 ? (Width == 1 ? 96 : 114) : 88) void pipeline_kernel(Index a) {
     constexpr int warps = Width == 4 ? 4 : 2;
     __shared__ Stage<F, Width> stage[warps / Width];
     __shared__ WarpFrontier frontier[warps];
+    if (!threadIdx.x) pdl::trigger_dependents();
     int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     int seq, first, split;
     if constexpr (Width == 4) {
@@ -304,7 +313,6 @@ __global__ void pipeline_kernel(Index a) {
             __syncwarp();
     }
     if (!valid || !vis) return;
-    if (ns > part.sw) queue.compact(queue.keys, ns, 512);
     __syncwarp();
     for (int i = lane; i < part.sw; i += 32) leaf[split * part.sw + i] = i < ns ? queue.keys[i] : 0;
     if (source) {
@@ -314,11 +322,12 @@ __global__ void pipeline_kernel(Index a) {
     }
 }
 
-// First level reduces eight slot leaves (or two candidate leaves) in
-// parallel. Parent histograms collapse the common case to one final scan.
+// Each parent selects from up to 4096 keys. If one parent covers
+// the whole row it publishes the selection directly.
 __global__ void parent_kernel(Index a, int slot_parents, int all_parents) {
     __shared__ Histogram hist;
-    __shared__ Buffer<4096> top;
+    __shared__ Buffer<4096, true> top;
+    if (!threadIdx.x) pdl::trigger_dependents();
     int q = blockIdx.x / all_parents, parent = blockIdx.x % all_parents;
     bool blocks = parent >= slot_parents;
     if (blocks) parent -= slot_parents;
@@ -339,17 +348,22 @@ __global__ void parent_kernel(Index a, int slot_parents, int all_parents) {
         a.partial + size_t(q) * a.splits * leaf_stride + (blocks ? part.total(false) : 0);
     bool padded = blocks && part.bw < part.block_stride();
     src += padded ? parent * 2 * block_queue : parent * parent_keys;
-    top.init();
-    __syncthreads();
-    for (int base = 0; base < n; base += threads * 4) {
-        Key values[4];
-#pragma unroll
-        for (int z = 0; z < 4; z++) {
-            int i     = base + threadIdx.x + z * threads;
-            values[z] = i < n ? src[padded && i >= 2048 ? i + block_queue - 2048 : i] : 0;
+    pdl::wait_for_dependencies();
+    // A single parent may contain more than K physical entries solely
+    // because of the padded last leaf. Compact those rows before deciding
+    // whether they need an exact cut or a full-width score sort.
+    if (fan == 1 && n <= 2 * k) {
+        top.init();
+        __syncthreads();
+        // All lanes participate in the append ballot, including padding.
+        for (int base = 0; base < n; base += threads) {
+            int i = base + threadIdx.x;
+            top.insert(i < n ? src[padded && i >= 2048 ? i + block_queue - 2048 : i] : 0);
         }
-#pragma unroll
-        for (auto x : values) top.insert(x);
+    } else {
+        if (!threadIdx.x) top.size = n;
+        for (int i = threadIdx.x; i < n; i += threads)
+            top.keys[i] = src[padded && i >= 2048 ? i + block_queue - 2048 : i];
     }
     __syncthreads();
     auto out  = (blocks ? a.blocks : a.slots).row(q);

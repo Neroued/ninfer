@@ -79,6 +79,16 @@ void launch_cluster(Operands o, const ExecutionView& e) {
         launch_cluster_tiles<ExpandClusterTile<D, 512, 128>,
                              expand_cluster_kernel<D, Gamma, 512, 128>>(o, e);
     } else {
+        if constexpr (D == 5120 && F == Form::ExpandPre) {
+            // The single embedding takes 10 KiB, leaving room for four
+            // 6 KiB projection stages while retaining two CTAs per SM.
+            if (e.multiprocessor_count() == 48) {
+                launch_cluster_tiles<ClusterPreTile<D, 8, 8, 128, 4, true>,
+                                     pre_cluster_kernel<D, Gamma, F, 8, 8, 128, 4, Tap, Extended>>(
+                    o, e);
+                return;
+            }
+        }
         // Retain two CTAs per SM. At D=5120, eight columns of X cost 40 KiB.
         // Pre loads F directly into registers, and post-pre uses six columns
         // to fit its mixed vectors in one pass and leave space for four stages.
@@ -114,11 +124,27 @@ void launch_pre(Operands o, Plan p, float* scratch, const ExecutionView& e) {
         }
         return;
     }
+    if constexpr (D == 5120 && F == Form::ExpandPre && Extended) {
+        // The first seven 16-column tiles use the same 20 partials per
+        // column as the 32-column path. A full-width finish can preload X.
+        if (p.hidden_tile == 256 && o.columns <= 112 && e.multiprocessor_count() == 48) {
+            constexpr int Parts = D / 256, Threads = D / 8 + 32;
+            launch_projection<D, F, 256, 16>(o, scratch, e);
+            launch_dependent_finish<Threads, pre_finish_kernel<D, Gamma, true, true, Threads, 8,
+                                                               Parts, true, true>>(
+                o.columns, e, o, scratch, Parts);
+            return;
+        }
+    }
     if (p.hidden_tile == 64) {
         // At 80 hidden partitions the eight-column tile needs a third wave
         // beyond 48 columns. Reuse each weight tile across two warp pairs.
         if constexpr (D == 5120 && F == Form::Pre) {
-            if (o.columns > 48)
+            // With interleaved gates, switch at the sixth group of eight.
+            // One vector per worker shortens the dependent collapse.
+            const bool wide = Extended && o.columns > 40 && e.multiprocessor_count() == 48;
+            if (wide) p.output_threads = D / 8 + 32;
+            if (wide || o.columns > 48)
                 launch_projection<D, F, 64, 16>(o, scratch, e);
             else
                 launch_projection<D, F, 64, 8>(o, scratch, e);

@@ -186,7 +186,7 @@ TEST_CASE("GPU MoE route_tokens matches FP64 reference across policies, shapes, 
     // Check each decode tile and the transition to TMA, including token tails.
     MoeRoutingSpec sqrt_spec{5120, 384, 6, MoeRoutingKind::TopKSqrtSoftplus,
                              false, true, 1.5F, 1e-20F, 1, 1, 0.625F};
-    for (int T : {1, 6, 16, 23, 48, 49, 128}) {
+    for (int T : {1, 6, 16, 23, 48, 49, 128, 129}) {
         check_routing_case(ctx, sqrt_spec, T, 4000 + T, T == 48, true, T != 1);
     }
     sqrt_spec.hidden = 256;
@@ -196,7 +196,7 @@ TEST_CASE("GPU MoE route_tokens matches FP64 reference across policies, shapes, 
     sqrt_spec.hidden = 5120;
     sqrt_spec.experts = 128;
     sqrt_spec.top_k = 3;
-    for (int T : {1, 8, 48, 65}) {
+    for (int T : {1, 8, 16, 17, 31, 32, 33, 48, 49, 64, 65, 129, 256}) {
         check_routing_case(ctx, sqrt_spec, T, 4100 + T, T == 8, true, T != 48);
     }
     sqrt_spec.hidden = 128;
@@ -230,6 +230,9 @@ TEST_CASE("MoE poisoned router rejects non-finite logits and writes every inacti
           Case{1, 384, 6, 5120, MoeRoutingKind::TopKSqrtSoftplus, true},
           Case{6, 384, 6, 5120, MoeRoutingKind::TopKSqrtSoftplus, true},
           Case{48, 128, 3, 128, MoeRoutingKind::TopKSqrtSoftplus, true},
+          Case{32, 128, 3, 5120, MoeRoutingKind::TopKSqrtSoftplus, true},
+          Case{48, 128, 3, 5120, MoeRoutingKind::TopKSqrtSoftplus, true},
+          Case{64, 128, 3, 5120, MoeRoutingKind::TopKSqrtSoftplus, true},
           Case{68, 384, 6, 128, MoeRoutingKind::TopKSqrtSoftplus, true},
           Case{4, 128, 65, 128, softmax, true}}) {
         const bool gate = kind == softmax;
@@ -308,7 +311,7 @@ TEST_CASE("MoE poisoned router rejects non-finite logits and writes every inacti
 TEST_CASE("Sqrt-softplus keeps FP32 logits, breaks ties across tiles and scales unbiased scores") {
     DeviceContext ctx(0);
     const auto exec = ctx.compute_view();
-    constexpr int H = 256, E = 384, K = 6;
+    constexpr int H = 5120, E = 384, K = 6;
     auto ctrl =
         DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, 1, E, H, 602);
     std::vector<std::uint16_t> w(H * E, 0);
@@ -317,7 +320,7 @@ TEST_CASE("Sqrt-softplus keeps FP32 logits, breaks ties across tiles and scales 
     const int order[] = {15, 16, 31, 32, 383, 255};
     for (int e : order) { w[e * H] = float_to_bf16_bits_rn(32.F); }
     w[0]           = float_to_bf16_bits_rn(32.F);
-    w[255 * H + 1] = float_to_bf16_bits_rn(0.03125F);
+    w[256 * H - 1] = float_to_bf16_bits_rn(0.03125F);
     std::vector<float> b(E, 0.F), vl(E, 0.F);
     for (int j = 0; j < K - 1; ++j) { b[order[j]] = 1.F; }
     vl[0] = 20.F;
@@ -325,7 +328,7 @@ TEST_CASE("Sqrt-softplus keeps FP32 logits, breaks ties across tiles and scales 
     DeviceBuffer text(0, E * 4), image(0, E * 4);
     text.copy_from_host(b.data(), E * 4);
     image.copy_from_host(vl.data(), E * 4);
-    for (int T : {1, 6, 48, 128}) {
+    for (int T : {1, 6, 48, 128, 256, 512, 2049}) {
         const MoeRoutingSpec spec{
             H, E, K, MoeRoutingKind::TopKSqrtSoftplus, false, false, 1.5F, 1e-20F, 1, 1, 0.5F};
         std::vector<std::uint16_t> x(T * H, float_to_bf16_bits_rn(1.F));

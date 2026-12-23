@@ -33,50 +33,100 @@ __device__ __forceinline__ float weight_multiplier(float sum, float scale, float
     return normalize ? (sum > 0.F ? scale / (sum + epsilon) : 0.F) : scale;
 }
 
+inline constexpr int kSlabHidden = 5120;
+
+// With 32-byte alignment four lanes fetch one complete 128-byte K segment.
+// Keep the lane-local permutation identical in X and control for both MMAs.
+struct RouteSegment {
+    uint4 lo, hi;
+};
+
+__device__ __forceinline__ RouteSegment load_segment(const __nv_bfloat16* ptr) {
+#if __CUDACC_VER_MAJOR__ >= 13
+    RouteSegment v;
+    asm("ld.global.cg.v8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+        : "=r"(v.lo.x), "=r"(v.lo.y), "=r"(v.lo.z), "=r"(v.lo.w), "=r"(v.hi.x), "=r"(v.hi.y),
+          "=r"(v.hi.z), "=r"(v.hi.w)
+        : "l"(ptr));
+    return v;
+#else
+    const auto* p = reinterpret_cast<const uint4*>(ptr);
+    return {__ldcg(p), __ldcg(p + 1)};
+#endif
+}
+
 // Partition H across CTAs in the existing decode workspace. Matching K
 // permutations in the two operands let a pair of 128-bit loads feed two
 // BF16 MMA instructions. Every row traverses K in the same order.
-template <int M, int N, int W>
-__global__ __launch_bounds__(W * 32,
-                             2) void route_decode_tiles(const __nv_bfloat16* __restrict__ x,
-                                                        const __nv_bfloat16* __restrict__ control,
-                                                        float* __restrict__ logits, int hidden,
-                                                        int tokens, int experts) {
+// Full-width streams for 16 tokens need registers for three 256-bit loads
+// per step. At 20 warps, targeting two resident CTAs spills the reduction.
+template <int M, int N, int W, int Slab = 0>
+__global__
+__launch_bounds__(W * 32,
+                  Slab == kSlabHidden && N == 16 && W == 20
+                      ? 1
+                      : 2) void route_decode_tiles(const __nv_bfloat16* __restrict__ x,
+                                                   const __nv_bfloat16* __restrict__ control,
+                                                   float* __restrict__ logits, int hidden,
+                                                   int tokens, int experts) {
     if (!threadIdx.x) { pdl::trigger_dependents(); }
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int e0 = blockIdx.y * M, r = lane >> 2;
-    const auto* w = control + std::int64_t(e0 + r) * hidden;
+    const int stride = Slab ? kSlabHidden : hidden;
+    const auto* w    = control + std::int64_t(e0 + r) * stride;
     // With eight experts the MMA token axis is the 16-row operand.
     // Exchange operands for the wider expert tile to reuse it across all N tokens.
-    static_assert((M == 8 && N == 16) || (M == 16 && (N == 8 || N == 16)));
+    static_assert((M == 8 || M == 16) && (N == 8 || N == 16));
     const int start = (blockIdx.x * W + warp) * 32 + (lane & 3) * 8;
     const int step  = W * 32 * gridDim.x;
     if constexpr (M == 8) {
+        const int t0    = Slab == kSlabHidden ? blockIdx.z * N : 0;
+        const int count = Slab == kSlabHidden ? min(N, tokens - t0) : tokens;
+        const auto* lo  = x + std::int64_t(t0 + min(r, count - 1)) * stride;
+        const auto* hi  = x + std::int64_t(t0 + min(r + 8, count - 1)) * stride;
         float f[4]{};
-#pragma unroll 4
-        for (int i = start; i < hidden; i += step) {
-            const uint4 b = __ldcg(reinterpret_cast<const uint4*>(w + i));
-            const uint4 a =
-                common::load_vec<uint4>(x + std::int64_t(min(r, tokens - 1)) * hidden + i);
-            const uint4 h =
-                common::load_vec<uint4>(x + std::int64_t(min(r + 8, tokens - 1)) * hidden + i);
+        auto dot = [&](uint4 a, uint4 h, uint4 b) {
             common::mma_bf16(f[0], f[1], f[2], f[3], a.x, h.x, a.y, h.y, b.x, b.y);
             common::mma_bf16(f[0], f[1], f[2], f[3], a.z, h.z, a.w, h.w, b.z, b.w);
+        };
+        if constexpr (Slab == kSlabHidden) {
+            // Partition tokens so each score needs just one workspace slot.
+            // Each warp streams a different 128-byte segment of all eight rows.
+#pragma unroll
+            for (int i = 0; i < Slab; i += W * 64) {
+                const int k  = i + warp * 64 + (lane & 3) * 16;
+                const auto b = load_segment(w + k);
+                const auto a = load_segment(lo + k);
+                const auto h = N == 16 ? load_segment(hi + k) : a;
+                dot(a.lo, h.lo, b.lo);
+                dot(a.hi, h.hi, b.hi);
+            }
+        } else {
+            // At fixed K, the CTAs for one token tile own disjoint contiguous slabs.
+            const int first   = Slab ? blockIdx.x * Slab + warp * 32 + (lane & 3) * 8 : start;
+            const int length  = Slab ? Slab : hidden - first;
+            const int advance = Slab ? W * 32 : step;
+#pragma unroll 4
+            for (int i = 0; i < length; i += advance) {
+                const int k = first + i;
+                dot(common::load_vec<uint4>(lo + k), common::load_vec<uint4>(hi + k),
+                    __ldcg(reinterpret_cast<const uint4*>(w + k)));
+            }
         }
-        __shared__ float2 part[W][64];
-        part[warp][lane]      = make_float2(f[0], f[1]);
-        part[warp][lane + 32] = make_float2(f[2], f[3]);
+        __shared__ float2 part[W][N * 4];
+        part[warp][lane] = make_float2(f[0], f[1]);
+        if constexpr (N == 16) { part[warp][lane + 32] = make_float2(f[2], f[3]); }
         __syncthreads();
         const int j = threadIdx.x;
-        if (j < tokens * 4) {
+        if (j < count * 4) {
             float2 z{};
 #pragma unroll
             for (int i = 0; i < W; ++i) {
                 z.x += part[i][j].x;
                 z.y += part[i][j].y;
             }
-            common::store_vec(logits + (blockIdx.x * tokens + j / 4) * experts + e0 + 2 * (j % 4),
-                              z);
+            common::store_vec(
+                logits + (blockIdx.x * tokens + t0 + j / 4) * experts + e0 + 2 * (j % 4), z);
         }
     } else {
         float acc[N / 8][4]{};
@@ -113,6 +163,32 @@ __global__ __launch_bounds__(W * 32,
     }
 }
 
+// A compact device benefits from narrower expert tiles. Keep the four-way
+// workspace split through 16 tokens, then give each CTA a full dot product.
+void launch_slab(const __nv_bfloat16* x, const __nv_bfloat16* control, float* scratch, int tokens,
+                 const MoeRoutingSpec& spec, cudaStream_t stream) {
+    auto project = [&]<int N, int W, int Parts>() {
+        constexpr int slab = kSlabHidden / Parts;
+        static_assert(slab % (W * (Parts == 1 ? 64 : 32)) == 0);
+        const dim3 grid(Parts, spec.experts / 8, common::div_up(tokens, N));
+        route_decode_tiles<8, N, W, slab>
+            <<<grid, W * 32, 0, stream>>>(x, control, scratch, spec.hidden, tokens, spec.experts);
+    };
+    if (tokens <= 16) {
+        if (spec.experts < 256) {
+            project.template operator()<16, 10, kDecodePartitions>();
+        } else {
+            project.template operator()<16, 20, kDecodePartitions>();
+        }
+    } else if (tokens <= 32) {
+        project.template operator()<8, 20, 1>();
+    } else if (tokens <= 48) {
+        project.template operator()<16, 20, 1>();
+    } else {
+        project.template operator()<16, 10, 1>();
+    }
+}
+
 void launch_decode(const __nv_bfloat16* x, const __nv_bfloat16* control, float* scratch, int tokens,
                    const MoeRoutingSpec& spec, cudaStream_t stream) {
     auto project = [&]<int M, int N, int W>() {
@@ -134,7 +210,7 @@ void launch_decode(const __nv_bfloat16* x, const __nv_bfloat16* control, float* 
 // The linear projection epilogue normally rounds to BF16, so write the FP32
 // fragments directly here for ranking. The descriptor pair is transposed:
 // A is X, B is control, so adjacent accumulator columns are adjacent experts.
-template <GemmKernelSpec S>
+template <GemmKernelSpec S, bool QuarterK = false>
 __global__ __launch_bounds__(S.threads(), S.pipe.min_blocks) void route_tma_pipeline(
     const __grid_constant__ bf16::Bf16TmaDescriptors desc, RouterScores dst, int tokens,
     int steps) {
@@ -161,7 +237,9 @@ __global__ __launch_bounds__(S.threads(), S.pipe.min_blocks) void route_tma_pipe
         if (!threadIdx.x) {
             // Stagger token tiles over K, keeping the traversal identical
             // for every expert of a token. This spreads concurrent reads of W.
-            const int phase = M >= 128 ? (blockIdx.y * 3) % steps : 0;
+            const int phase = QuarterK   ? (blockIdx.y & 3) * (steps / 4)
+                              : M >= 128 ? (blockIdx.y * 3) % steps
+                                         : 0;
             for (int i = 0; i < steps; ++i) {
                 const int tile  = i + phase < steps ? i + phase : i + phase - steps;
                 const int stage = i % Stages, sector = tile * (K / 64);
@@ -208,11 +286,12 @@ __global__ __launch_bounds__(S.threads(), S.pipe.min_blocks) void route_tma_pipe
 }
 
 void project_sqrt_scores(const __nv_bfloat16* x, const __nv_bfloat16* control, RouterScores dst,
-                         int tokens, int hidden, int sms, int dev, cudaStream_t stream) {
-    auto project = [&]<GemmKernelSpec S>() {
+                         int tokens, int hidden, int sms, bool compact, int dev,
+                         cudaStream_t stream) {
+    auto project = [&]<GemmKernelSpec S, bool QuarterK = false>() {
         constexpr int M = S.tile.m, N = S.tile.n, K = S.tile.k;
         constexpr int bytes = bf16::bf16_tma_tensor_bytes<S>() + bf16::bf16_tma_barrier_bytes<S>();
-        constexpr auto kernel = route_tma_pipeline<S>;
+        constexpr auto kernel = route_tma_pipeline<S, QuarterK>;
         const bf16::Bf16TmaDescriptors desc{
             bf16::make_bf16_tma_map<K, false>(x, tokens, hidden, M),
             bf16::make_bf16_tma_map<K, false>(control, dst.stride, hidden, N)};
@@ -233,7 +312,29 @@ void project_sqrt_scores(const __nv_bfloat16* x, const __nv_bfloat16* control, R
     };
     const auto tiles = common::div_up(dst.stride, 64) * common::div_up(tokens, 64);
     const bool small = dst.stride < 256;
-    if (!small && tiles >= sms * 4) {
+    if (compact && tokens <= 128) {
+        if (small || tokens <= 32) {
+            narrow.template operator()<16, 16, 6>();
+        } else if (tokens <= 64) {
+            narrow.template operator()<32, 16, 6>();
+        } else {
+            narrow.template operator()<32, 32, 5>();
+        }
+    } else if (compact && tokens <= 256 && small) {
+        narrow.template operator()<32, 16, 4>();
+    } else if (compact && !small && tiles >= sms * 4) {
+        // Four distinct K starting points across token tiles, common to
+        // every expert for the same token to preserve ties.
+        project.template operator()<bf16::kSpecTma_128x128_K64, true>();
+    } else if (compact && !small && tiles == sms) {
+        constexpr GemmKernelSpec s{
+            .tile = {64, 64, 64}, .warp = {32, 32, 1}, .pipe = {.stages = 5}};
+        project.template operator()<s>();
+    } else if (compact && tiles < sms && tokens <= 512) {
+        constexpr GemmKernelSpec s{
+            .tile = {64, 32, 128}, .warp = {32, 16, 1}, .pipe = {.stages = 4}};
+        project.template operator()<s>();
+    } else if (!small && tiles >= sms * 4) {
         project.template operator()<bf16::kSpecTma_128x128_K64>();
     } else if (hidden % 128 != 0) {
         project.template operator()<bf16::kSpecTma_64x64_K64>();

@@ -103,7 +103,8 @@ MhcReferencePost reference_mhc_post_f64(MhcGeometry g, std::span<const std::uint
                                         std::span<const float> q, std::span<const float> c,
                                         const Tensor& gamma, float eps, const Tensor* tap,
                                         std::span<const float> collapse_pre_mix,
-                                        bool round_collapse_to_bf16) {
+                                        bool round_collapse_to_bf16,
+                                        std::span<const std::uint16_t> aux) {
     const int s = g.streams, h = g.hidden;
     const bool use_collapse = !collapse_pre_mix.empty();
     MhcReferencePost r;
@@ -113,10 +114,13 @@ MhcReferencePost reference_mhc_post_f64(MhcGeometry g, std::span<const std::uint
     std::vector<double> collapsed(h);
     for (std::size_t m = 0; m < block.size() / h; ++m) {
         for (int d = 0; d < h; ++d) {
+            float y = bf16_bits_to_float(block[m * h + d]);
+            if (!aux.empty()) y += bf16_bits_to_float(aux[m * h + d]);
             double mean_sum     = 0;
             double weighted_sum = 0;
+            float collapse_f32  = 0;
             for (int j = 0; j < s; ++j) {
-                double v = double(q[m * s + j]) * bf16_bits_to_float(block[m * h + d]);
+                double v = double(q[m * s + j]) * y;
                 for (int i = 0; i < s; ++i)
                     v += double(c[(m * s + i) * s + j]) *
                          bf16_bits_to_float(residual[(m * s + i) * h + d]);
@@ -124,10 +128,16 @@ MhcReferencePost reference_mhc_post_f64(MhcGeometry g, std::span<const std::uint
                 r.residual[(m * s + j) * h + d] = word;
                 const double wf                 = bf16_bits_to_float(word);
                 mean_sum += wf;
-                if (use_collapse) { weighted_sum += double(collapse_pre_mix[m * s + j]) * wf; }
+                if (use_collapse) {
+                    const float weight = collapse_pre_mix[m * s + j];
+                    weighted_sum += double(weight) * wf;
+                    // The exported BF16 rounds the FP32 inner product. An FP64
+                    // sum can fall on the other side of an exact BF16 midpoint.
+                    collapse_f32 = std::fma(weight, static_cast<float>(wf), collapse_f32);
+                }
             }
             const double val = use_collapse ? weighted_sum : (mean_sum / s);
-            const auto bf_w  = float_to_bf16_bits_rn(static_cast<float>(val));
+            const auto bf_w = float_to_bf16_bits_rn(use_collapse ? collapse_f32 : static_cast<float>(val));
             r.collapsed_pre_norm[m * h + d] = bf_w;
             collapsed[d] =
                 round_collapse_to_bf16 ? static_cast<double>(bf16_bits_to_float(bf_w)) : val;

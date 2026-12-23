@@ -17,13 +17,14 @@ void bench_mhc_suite(const DeviceContext& dev, const BenchCfg& cfg, const L2Flus
                 warm_marker(mcfg.cache), timing_name(mcfg.timing), mcfg.calls_per_sample,
                 flush.bytes() >> 20, flush.l2_multiplier(), mcfg.warmup, mcfg.repeat,
                 hw.live_read_gbs, profile.hbm_bw_gbps, mixed);
-    constexpr int max_m = 4096;
+    constexpr int max_m = kMaxMhcColumns;
     for (auto [h, interleaved] : {std::pair{4096, false}, {5120, false}, {5120, true}}) {
         const DType bias_type = interleaved ? DType::FP32 : DType::BF16;
         const MhcGeometry g{h, 4};
         const auto projection = make_w(dev, QType::BF16, 24, 4 * h, 7100);
         auto x                = alloc_t(dev, DType::BF16, {h, 4, max_m}, 7101, -2, 2);
         auto y                = alloc_t(dev, DType::BF16, {h, max_m}, 7103, -1, 1);
+        auto aux              = alloc_t(dev, DType::BF16, {h, max_m}, 7105, -1, 1);
         auto b                = alloc_t(dev, bias_type, {24}, 7107);
         auto scale            = alloc_t(dev, bias_type, {3}, 7109, 0.5F, 1.5F);
         auto gamma            = alloc_t(dev, DType::BF16, {h}, 7111, -1, 1);
@@ -54,6 +55,7 @@ void bench_mhc_suite(const DeviceContext& dev, const BenchCfg& cfg, const L2Flus
         // Keep allocations identical on partial sweeps near the L2 transition.
         for (int m : cfg.mhc_columns) {
             Tensor tx(x.buf.span(), DType::BF16, {h, 4, m}), ty(y.buf.span(), DType::BF16, {h, m});
+            Tensor ta(aux.buf.span(), DType::BF16, {h, m});
             Tensor tr(updated.buf.span(), DType::BF16, {h, 4, m}),
                 tt(tap.buf.span(), DType::BF16, {h, m, 1});
             MhcCoefficients prev{Tensor(q.buf.span(), DType::FP32, {4, m}),
@@ -108,15 +110,22 @@ void bench_mhc_suite(const DeviceContext& dev, const BenchCfg& cfg, const L2Flus
                         res + (capture ? 2 : 1) * block + coeff + pre,
                         post_ops + pre_ops + (capture ? 4 * features : 0), [&] {
                             mhc_post_pre(tx, ty, prev, w, params, tr, out, arena, exec,
-                                         capture ? &tt : nullptr, gates);
+                                         {.mean_tap = capture ? &tt : nullptr, .external_pre_mix = gates});
                         });
             }
+            measure("mhc_post_pre_aux", weights + res + 2 * block + coeff + pre,
+                    res + block + coeff + pre, post_ops + pre_ops + features, [&] {
+                        mhc_post_pre(tx, ty, prev, w, params, tr, out, arena, exec,
+                                     {.aux_block_output = &ta, .external_pre_mix = gates});
+                    });
             measure("mhc_post_mean_norm", res + block + coeff + gamma.t.bytes() + pre,
                     interleaved ? 2 * block : block, post_ops + (interleaved ? 12 : 8) * features,
                     [&] {
                         mhc_post_mean_norm(tx, ty, prev, gamma.t, params.branch_epsilon,
-                                           out.block_input, arena, exec, gates, interleaved,
-                                           interleaved ? &tt : nullptr);
+                                           out.block_input, arena, exec,
+                                           {.collapse_pre_mix = gates,
+                                            .round_collapse_to_bf16 = interleaved,
+                                            .collapsed_pre_norm_out = interleaved ? &tt : nullptr});
                     });
         }
     }

@@ -32,11 +32,13 @@ using namespace ninfer::ops::bench;
 
 namespace {
 
+constexpr int kMaxMhcColumns = 8192;
+
 struct BenchCfg {
     std::string suite = "all";
     std::vector<int> engram_tokens{1, 6, 8, 16, 48, 64, 256, 1024, 2048, 4096};
     std::vector<int> mhc_columns{1, 2, 3, 4, 6, 8, 12, 16, 24, 32, 48, 64,
-                                 96, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072, 4096};
+                                 96, 128, 192, 256, 320, 384, 512, 768, 1024, 1536, 2048, 3072, 4096, kMaxMhcColumns};
     bool use_graph    = true;
     bool cold_cache   = true;
     bool inplace      = false;
@@ -679,8 +681,8 @@ int main(int argc, char** argv) {
             while (std::getline(columns, item, ',')) {
                 std::size_t consumed = 0;
                 const int m = std::stoi(item, &consumed);
-                if (consumed != item.size() || m < 1 || m > 4096)
-                    throw std::invalid_argument("expected mHC columns in [1,4096]");
+                if (consumed != item.size() || m < 1 || m > kMaxMhcColumns)
+                    throw std::invalid_argument("expected mHC columns in [1,8192]");
                 cfg.mhc_columns.push_back(m);
             }
             if (cfg.mhc_columns.empty()) throw std::invalid_argument("missing mHC columns");

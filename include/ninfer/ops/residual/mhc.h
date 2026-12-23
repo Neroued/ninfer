@@ -2,6 +2,7 @@
 
 #include "ninfer/core/tensor.h"
 #include "ninfer/core/weight.h"
+#include "ninfer/ops/activation_packet.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -34,7 +35,9 @@ namespace ninfer::ops {
 //
 //   Post update:
 //     updated_residual[d,j,m] = RN_BF16(sum_i C[i,j,m] * residual[d,i,m]
-//                                     + q[j,m] * block_output[d,m])
+//                                     + q[j,m] * (block_output[d,m] + aux_block_output[d,m]))
+//   Optional aux_block_output is contiguous 16-byte aligned BF16 [H, M]. Add in FP32
+//   before applying q. A null pointer or empty tensor contributes zero.
 // ============================================================================
 
 struct MhcGeometry {
@@ -78,8 +81,26 @@ struct MhcCoefficients {
 };
 
 struct MhcPreOutputs {
-    Tensor block_input{}; // BF16 [H, M]
+    // BF16 [H, M]. May be empty only when a packet plan permits omitting BF16.
+    Tensor block_input{};
     MhcCoefficients coefficients{};
+    // Supply both or neither. Caller owns packet_bytes of disjoint opaque storage.
+    // Quantization consumes the RN_BF16 branch result, including for packet-only output.
+    ActivationPacket* packet                = nullptr;
+    const ActivationPacketPlan* packet_plan = nullptr;
+};
+
+struct MhcPostPreOptions {
+    const Tensor* mean_tap         = nullptr;
+    const Tensor* aux_block_output = nullptr;
+    const Tensor* external_pre_mix = nullptr;
+};
+
+struct MhcPostMeanNormOptions {
+    const Tensor* aux_block_output = nullptr;
+    const Tensor* collapse_pre_mix = nullptr;
+    bool round_collapse_to_bf16    = false;
+    Tensor* collapsed_pre_norm_out = nullptr;
 };
 
 // Workspace high-water capacity over inclusive [min_tokens, max_tokens].
@@ -114,7 +135,8 @@ void mhc_pre(const Tensor& residual, const MhcPreWeights& weights, const MhcPara
 
 // 2. mhc_post: apply post+mix update into updated_residual [H, S, M] (zero scratch, supports exact in-place alias).
 void mhc_post(const Tensor& residual, const Tensor& block_output, const MhcCoefficients& coeff,
-              Tensor& updated_residual, const ExecutionView& exec);
+              Tensor& updated_residual, const ExecutionView& exec,
+              const Tensor* aux_block_output = nullptr);
 
 // 3. mhc_expand_pre: copy BF16 embedding [H, M] bit-exactly to every stream of residual [H, S, M] and run mhc_pre.
 //    Supports optional external_pre_mix (Device FP32 [S, M]) with the same interleaved pre_mix semantics as mhc_pre.
@@ -132,8 +154,7 @@ void mhc_expand_pre(const Tensor& embedding, const MhcPreWeights& weights, const
 void mhc_post_pre(const Tensor& residual, const Tensor& block_output, const MhcCoefficients& coeff,
                   const MhcPreWeights& next_weights, const MhcParams& next_params,
                   Tensor& updated_residual, MhcPreOutputs& next_out, WorkspaceArena& workspace,
-                  const ExecutionView& exec, const Tensor* mean_tap = nullptr,
-                  const Tensor* external_pre_mix = nullptr);
+                  const ExecutionView& exec, const MhcPostPreOptions& options = {});
 
 // 5. mhc_post_mean_norm: on-chip mhc_post BF16 boundary -> stream collapse -> final RMSNorm -> BF16 hidden [H, M].
 //    - collapse_pre_mix == nullptr (or empty): equal-weight 1/S stream mean.
@@ -144,8 +165,6 @@ void mhc_post_pre(const Tensor& residual, const Tensor& block_output, const MhcC
 void mhc_post_mean_norm(const Tensor& residual, const Tensor& block_output,
                         const MhcCoefficients& coeff, const Tensor& gamma_final,
                         float final_epsilon, Tensor& hidden, WorkspaceArena& workspace,
-                        const ExecutionView& exec, const Tensor* collapse_pre_mix = nullptr,
-                        bool round_collapse_to_bf16 = false,
-                        Tensor* collapsed_pre_norm_out = nullptr);
+                        const ExecutionView& exec, const MhcPostMeanNormOptions& options = {});
 
 } // namespace ninfer::ops

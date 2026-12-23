@@ -6,14 +6,14 @@
 namespace ninfer::ops::sm12x::residual::mhc {
 // Small-column decomposition spreads the post and mean over SMs. Store the selected RMS
 // operand in FP32 scratch, including any requested BF16 rounding.
-template <int D, int Threads, int V, bool Extended>
+template <int D, int Threads, int V, bool Extended, bool HasAux>
 __global__ void post_mean_norm_partial_kernel(Operands o, float* work) {
     constexpr int H = Threads * V, Parts = D / H;
     auto m   = std::int64_t(blockIdx.x / Parts);
     int part = blockIdx.x % Parts, tid = threadIdx.x, d = part * H + tid * V;
     __shared__ float sums[Threads / 32];
     common::Bf16Vector<V> residual[4];
-    mixed_vectors<D>(o, m, d, o.post + m * 4, o.mix + m * 16, residual);
+    mixed_vectors<D, HasAux>(o, m, d, o.post + m * 4, o.mix + m * 16, residual);
     float values[V], ss = 0;
     collapse_post<Extended>(o, m, d, residual, values, ss);
 #pragma unroll

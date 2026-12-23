@@ -973,19 +973,19 @@ void Glm5NextTextExecutor::run(const Step& in, Tensor& hidden_out, WorkspaceAren
                     in.dflash_features_out.slice(0, static_cast<std::int32_t>(direct_slot) * h, h);
                 ops::mhc_post_pre(residual, block_out, coeffs[static_cast<std::size_t>(cur_c)],
                                   w_.layers[i + 1U].attention_hc.pre, mhc_params, residual,
-                                  next_out, ws, exec, &direct_tap);
+                                  next_out, ws, exec, {.mean_tap = &direct_tap});
             } else if (!part.active() && dflash_relay_.active && relay_buf.ne[1] == m &&
                        (rwin == nullptr || !rwin->clipped)) {
                 Tensor direct_tap = relay_buf.slice(2, relay_plane, 1).view({h, m});
                 ops::mhc_post_pre(residual, block_out, coeffs[static_cast<std::size_t>(cur_c)],
                                   w_.layers[i + 1U].attention_hc.pre, mhc_params, residual,
-                                  next_out, ws, exec, &direct_tap);
+                                  next_out, ws, exec, {.mean_tap = &direct_tap});
             } else {
                 auto tsc       = ws.scope();
                 Tensor tap_loc = ws.alloc_tensor(DType::BF16, {h, n_loc});
                 ops::mhc_post_pre(residual, block_out, coeffs[static_cast<std::size_t>(cur_c)],
                                   w_.layers[i + 1U].attention_hc.pre, mhc_params, residual,
-                                  next_out, ws, exec, &tap_loc);
+                                  next_out, ws, exec, {.mean_tap = &tap_loc});
                 Tensor tap_full = tap_loc;
                 if (part.active()) {
                     tap_full = ws.alloc_tensor(DType::BF16, {h, m});

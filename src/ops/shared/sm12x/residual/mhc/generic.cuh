@@ -12,7 +12,7 @@ constexpr int Threads = 256;
 
 // Cache all streams for a feature tile before writing any updated stream.
 // The tile shrinks with S so even exact alias needs no global post scratch.
-template <bool Extended>
+template <bool Extended, bool HasAux>
 __global__ void generic_post(Operands o, float* means, int features) {
     extern __shared__ Bf16 old[];
     const int h = o.geometry.hidden, s = o.geometry.streams, tid = threadIdx.x;
@@ -25,12 +25,14 @@ __global__ void generic_post(Operands o, float* means, int features) {
         __syncthreads();
         if (tid < n) {
             int d      = start + tid;
+            float block = float(y[d]);
+            if constexpr (HasAux) block += float(static_cast<const Bf16*>(o.aux)[m * h + d]);
             float mean = 0;
             for (int j = 0; j < s; ++j) {
                 float v = 0;
                 for (int i = 0; i < s; ++i)
                     v = fmaf(o.mix[(m * s + i) * s + j], float(old[i * n + tid]), v);
-                const auto word = __float2bfloat16_rn(fmaf(o.post[m * s + j], float(y[d]), v));
+                const auto word = __float2bfloat16_rn(fmaf(o.post[m * s + j], block, v));
                 if (o.updated) static_cast<Bf16*>(o.updated)[(m * s + j) * h + d] = word;
                 if constexpr (Extended) {
                     if (o.collapse_pre_mix) {
@@ -144,15 +146,15 @@ __global__ void generic_norm(Operands o, const float* work) {
             __float2bfloat16_rn(value(d) * inv * coefficient(o.gamma, o.gamma_type, d));
 }
 
-template <bool Extended>
+template <bool Extended, bool HasAux>
 void launch_generic(Form f, Operands o, float* work, const ExecutionView& e) {
     auto stream = cuda_stream_of(e);
     if (f == Form::Post || f == Form::PostPre || f == Form::PostMeanNorm) {
         // S*(S+2) fits an int32, so a single feature always fits in 96 KiB.
         int s        = o.geometry.streams;
         int features = std::max(1, std::min(Threads, 8192 / s));
-        if (s > 24576) common::prepare_shared<96 * 1024, generic_post<Extended>>(e.device_id());
-        generic_post<Extended><<<o.columns, Threads, 2 * s * features, stream>>>(
+        if (s > 24576) common::prepare_shared<96 * 1024, generic_post<Extended, HasAux>>(e.device_id());
+        generic_post<Extended, HasAux><<<o.columns, Threads, 2 * s * features, stream>>>(
             o, f == Form::PostMeanNorm ? work : nullptr, features);
         CUDA_CHECK(cudaGetLastError());
         o.residual = o.updated;

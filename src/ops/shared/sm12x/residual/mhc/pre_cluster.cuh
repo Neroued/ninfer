@@ -20,7 +20,7 @@ struct ClusterPreTile {
 // Each CTA retains its rounded residual words until collapse, so the complete
 // pre/post-pre needs neither a residual reread nor global projection/norm scratch.
 template <int D, class Gamma, Form F, int Tokens, int Cluster, int BK, int Stages, bool Tap,
-          bool Extended>
+          bool Extended, bool HasAux>
 __global__ __launch_bounds__(512, 2) void __cluster_dims__(Cluster, 1, 1)
     pre_cluster_kernel(Operands o, std::int64_t tile_offset) {
     constexpr bool EarlyGamma = F == Form::Pre && !std::is_same_v<Gamma, float>;
@@ -109,8 +109,8 @@ __global__ __launch_bounds__(512, 2) void __cluster_dims__(Cluster, 1, 1)
                 int t = i / H, d = i % H;
                 common::Bf16Vector<Width> values[4] = {};
                 if (m0 + t < o.columns) {
-                    mixed_vectors<D>(o, m0 + t, rank * H + d, data + t * 20, data + t * 20 + 4,
-                                     values);
+                    mixed_vectors<D, HasAux>(o, m0 + t, rank * H + d, data + t * 20,
+                                             data + t * 20 + 4, values);
                     if constexpr (Tap) store_mean_tap(o, m0 + t, rank * H + d, values);
 #pragma unroll
                     for (int s = 0; s < 4; ++s)

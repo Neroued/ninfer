@@ -8,7 +8,7 @@
 namespace ninfer::ops::sm12x::residual::mhc {
 // A CTA owns all streams and projection rows for its hidden/token tile. In-place
 // post-pre reads every old stream before publishing the BF16 words used by the MMA.
-template <int D, Form F, int Hidden, int Tokens, bool Tap = false>
+template <int D, Form F, int Hidden, int Tokens, bool Tap = false, bool HasAux = false>
 __launch_bounds__(ProjectionSchedule<Tokens>::kThreads) __global__
     void projection_mma_kernel(Operands o, float* partial, std::int64_t tile_offset) {
     using Schedule   = ProjectionSchedule<Tokens>;
@@ -49,8 +49,8 @@ __launch_bounds__(ProjectionSchedule<Tokens>::kThreads) __global__
             common::Bf16Vector<2> values[4] = {};
             if (m0 + token < o.columns) {
                 if constexpr (F == Form::PostPre) {
-                    mixed_vectors<D>(o, m0 + token, d, coefficients[token], coefficients[token] + 4,
-                                     values);
+                    mixed_vectors<D, HasAux>(o, m0 + token, d, coefficients[token],
+                                             coefficients[token] + 4, values);
                     if constexpr (Tap) store_mean_tap(o, m0 + token, d, values);
                 } else if constexpr (F == Form::ExpandPre) {
                     const auto value = common::Bf16Vector<2>::load(

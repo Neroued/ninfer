@@ -8,7 +8,7 @@
 namespace ninfer::ops::sm12x::residual::mhc {
 // A small group of CTAs shares one token's RMS reduction. All mixed streams
 // cross the BF16 boundary in registers, before collapse and RMS reduction.
-template <int D, class Gamma, int Cluster, int Threads, int Vector, bool Extended>
+template <int D, class Gamma, int Cluster, int Threads, int Vector, bool Extended, bool HasAux>
 __global__ void __cluster_dims__(Cluster, 1, 1) post_mean_norm_cluster_kernel(Operands o) {
     constexpr int Hidden = D / Cluster, Groups = Hidden / (Threads * Vector);
     static_assert(Groups > 0 && Hidden % (Threads * Vector) == 0);
@@ -23,7 +23,7 @@ __global__ void __cluster_dims__(Cluster, 1, 1) post_mean_norm_cluster_kernel(Op
 #pragma unroll
     for (int group = 0; group < Groups; ++group) {
         common::Bf16Vector<Vector> residual[4];
-        mixed_vectors<D>(o, m, rank * Hidden + (group * Threads + tid) * Vector, coefficients,
+        mixed_vectors<D, HasAux>(o, m, rank * Hidden + (group * Threads + tid) * Vector, coefficients,
                          coefficients + 4, residual);
         collapse_post<Extended>(o, m, rank * Hidden + (group * Threads + tid) * Vector, residual,
                                 values[group], square);

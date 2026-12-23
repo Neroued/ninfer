@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -91,10 +92,18 @@ struct NoopRestore {
 // Authoritative RAII L2 eviction & live-bandwidth calibration context shared across all bench/ops/.
 class L2FlushContext {
 public:
-    static constexpr std::size_t kMinUsableBytes = 1025ULL * sizeof(uint4);
+    static constexpr std::size_t kMinUsableBytes     = 1025ULL * sizeof(uint4);
+    static constexpr std::size_t kHostCacheEvictBytes = 128ULL << 20;
 
     explicit L2FlushContext(const DeviceContext& dev, std::size_t requested_bytes = 0)
         : device_id_(dev.device_id()), sm_count_(std::max(1, dev.multiprocessor_count())) {
+        int integrated = 0;
+        if (cudaDeviceGetAttribute(&integrated, cudaDevAttrIntegrated, device_id_) != cudaSuccess) {
+            (void)cudaGetLastError();
+            integrated = 0;
+        }
+        integrated_ = (integrated != 0);
+
         int attr_l2 = 0;
         if (cudaDeviceGetAttribute(&attr_l2, cudaDevAttrL2CacheSize, device_id_) != cudaSuccess) {
             (void)cudaGetLastError();
@@ -143,6 +152,24 @@ public:
 
     void validate_ready() const {
         validate_cold_flush_storage(buf_.data(), plan_.flush_bytes, kMinUsableBytes);
+    }
+
+    // On unified-memory integrated GPUs (e.g., GB10 / DGX Spark), freshly uploaded or initialized
+    // <=32 MiB buffers can stay warm in coherent CPU/system caches even after GPU L2 eviction.
+    // Sweep a 128 MiB host buffer once per shape before warmup/sampling (no-op on discrete GPUs).
+    void evict_host_cache_once() const {
+        if (!integrated_) { return; }
+        constexpr std::size_t kWords = kHostCacheEvictBytes / sizeof(std::uint64_t);
+        if (host_evict_.empty()) { host_evict_.resize(kWords, 0ULL); }
+        volatile std::uint64_t* vp = host_evict_.data();
+        std::uint64_t acc          = host_evict_sink_ + 1ULL;
+        for (std::size_t i = 0; i < kWords; i += 8) {
+            const std::uint64_t v = vp[i] + acc;
+            vp[i]                 = v;
+            acc ^= v;
+        }
+        host_evict_sink_ = acc;
+        std::atomic_signal_fence(std::memory_order_seq_cst);
     }
 
     // Evicts LLC (both persisting lines and regular lines). Never silently no-ops.
@@ -228,7 +255,10 @@ private:
 
     unsigned blocks_ = 0;
     mutable DeviceBuffer buf_, sink_;
-    double live_read_gbs_     = 0.0;
+    double live_read_gbs_                         = 0.0;
+    bool integrated_                              = false;
+    mutable std::vector<std::uint64_t> host_evict_;
+    mutable std::uint64_t host_evict_sink_        = 0;
 };
 
 [[nodiscard]] inline HardwareRoofline detect_roofline(const DeviceContext& dev,
@@ -342,7 +372,10 @@ public:
     template <class RestoreFn = NoopRestore>
     [[nodiscard]] TimingStats run_samples(const L2FlushContext& flush,
                                           RestoreFn&& restore = {}) const {
-        if (cfg_.cache == CacheProtocol::ColdPerCall) { flush.validate_ready(); }
+        if (cfg_.cache == CacheProtocol::ColdPerCall) {
+            flush.validate_ready();
+            flush.evict_host_cache_once();
+        }
         const int warm = std::max(cfg_.warmup, 3);
         for (int i = 0; i < warm; ++i) { (void)sample_once(flush, restore); }
         std::vector<double> samples;
@@ -412,6 +445,7 @@ template <class LaunchFn, class RestoreFn = NoopRestore>
     CUDA_CHECK(cudaEventCreate(&ev_start));
     CUDA_CHECK(cudaEventCreate(&ev_stop));
 
+    if (cfg.cache == CacheProtocol::ColdPerCall) { flush.evict_host_cache_once(); }
     const int warm = std::max(cfg.warmup, 3);
     for (int i = 0; i < warm; ++i) {
         restore();
@@ -450,6 +484,10 @@ measure_paired_interleaved(const CapturedGraphRunner& a, const CapturedGraphRunn
     std::vector<double> sa, sb;
     sa.reserve(static_cast<std::size_t>(repeat));
     sb.reserve(static_cast<std::size_t>(repeat));
+    if (a.config().cache == CacheProtocol::ColdPerCall ||
+        b.config().cache == CacheProtocol::ColdPerCall) {
+        flush.evict_host_cache_once();
+    }
     const int w = std::max(warmup, 3);
     for (int j = -w; j < repeat; ++j) {
         const bool b_first = ((j & 1) != 0);

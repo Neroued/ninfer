@@ -49,7 +49,7 @@ void replay(const ExecutionView& exec, F launch, DeviceBuffer& output) {
 }
 
 void check_markov(const DeviceContext& dev, int v, int begin, int rank, int batch, int cap,
-                  CandidateFormat fmt, bool fp32, bool overlay) {
+                  CandidateFormat fmt, bool fp32, bool overlay, std::size_t boosted = 8) {
     INFO("V=" << v << " begin=" << begin << " rank=" << rank << " B=" << batch << " K=" << cap
               << " fmt=" << int(fmt) << " fp32=" << fp32 << " overlay=" << overlay);
     const int domain = begin + v - (overlay ? 3 : 0), step = overlay ? 2 : 0,
@@ -68,7 +68,8 @@ void check_markov(const DeviceContext& dev, int v, int begin, int rank, int batc
     head.dev_buf.copy_from_host(weights.data(), weights.size_bytes());
     for (auto& x : emb) x = float_to_bf16_bits_rn(std::round(bf16_bits_to_float(x) * 32) / 32);
     for (std::size_t i = 0; i < base.size(); ++i) {
-        if (overlay && i % v < 8) base[i] = float_to_bf16_bits_rn(2.F);
+        // Concentrate winners in one list, including ranks beyond its leading entries.
+        if (overlay && i % v < boosted) base[i] = float_to_bf16_bits_rn(2.F);
         fbase[i]  = bf16_bits_to_float(base[i]) + (fp32 ? 0.0001220703125F : 0.F);
         logits[i] = fbase[i];
     }
@@ -175,6 +176,7 @@ TEST_CASE("DSpark Markov Top-K, shard LSE, draft overlays and graph replay") {
     }
     check_markov(dev, 127, 0, 13, 3, 20, KeysWithLse, true, true);
     check_markov(dev, 513, 0, 256, 2, 20, KeysWithLse, true, true);
+    check_markov(dev, 2049, 0, 256, 9, 20, KeysWithLse, false, true, 32);
     check_markov(dev, 513, 0, 256, 19, 20, KeysWithLogprobLse, false, true);
     check_markov(dev, 131329, 0, 256, 1, 20, KeysWithLse, false, false);
     check_markov(dev, 512, 0, 256, 1, 1, Keys, false, false);

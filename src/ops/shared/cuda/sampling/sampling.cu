@@ -2024,16 +2024,28 @@ __device__ float exact_proposal_mass(SparseProposalView proposal, int row, int c
                                      int token) {
     const int lane = threadIdx.x & 31;
     float mass     = 0.0F;
+    auto match     = [&](int id, float q, int j) {
+        const int other  = __shfl_sync(0xffffffffU, id, j);
+        const float prob = __shfl_sync(0xffffffffU, q, j);
+        if (token == other) { mass += prob; }
+    };
+#if defined(NINFER_TARGET_SPARK)
+    // The usual proposal fits in one warp. Keep the same order of additions
+    // as the chunked path, including repeated IDs.
+    if (width == kSamplerCandidateCap) {
+        const int id  = lane < width ? proposal.ids.at(row, col)[lane] : -1;
+        const float q = id >= 0 ? proposal.q.at(row, col)[lane] : 0.0F;
+#    pragma unroll
+        for (int j = 0; j < kSamplerCandidateCap; ++j) { match(id, q, j); }
+        return mass;
+    }
+#endif
     for (int start = 0; start < width; start += 32) {
         const int i   = start + lane;
         const int id  = i < width ? proposal.ids.at(row, col)[i] : -1;
         const float q = id >= 0 ? proposal.q.at(row, col)[i] : 0.0F;
 #pragma unroll 4
-        for (int j = 0; j < min(32, width - start); ++j) {
-            const int other  = __shfl_sync(0xffffffffU, id, j);
-            const float prob = __shfl_sync(0xffffffffU, q, j);
-            if (token == other) { mass += prob; }
-        }
+        for (int j = 0; j < min(32, width - start); ++j) { match(id, q, j); }
     }
     return mass;
 }
@@ -3575,6 +3587,14 @@ void increment_token_counts_batch(const Tensor& token_ids, const Tensor& valid_c
 
 namespace {
 
+#if defined(NINFER_TARGET_SPARK)
+constexpr bool kRegisterPrefix  = true;
+constexpr bool kNarrowMarkovMma = true;
+#else
+constexpr bool kRegisterPrefix  = false;
+constexpr bool kNarrowMarkovMma = false;
+#endif
+
 constexpr int kMarkovTile = 256;
 using KeyWord             = unsigned long long;
 using Bf                  = __nv_bfloat16;
@@ -3639,9 +3659,15 @@ __device__ __forceinline__ void markov_project(const MarkovArgs& a, int start, i
             const auto* p = reinterpret_cast<const uint4*>(a.head) +
                             static_cast<std::int64_t>(v) * 32 + slice + lane;
             auto& x = head[i];
-            asm("ld.global.L2::128B.v4.u32 {%0,%1,%2,%3}, [%4];"
-                : "=r"(x.x), "=r"(x.y), "=r"(x.z), "=r"(x.w)
-                : "l"(p));
+            // Eight-column tiles issue more requests for each head row.
+            // Stream through L1 while adjacent CTAs share the row via L2.
+            if constexpr (Columns == 8) {
+                x = __ldcs(p);
+            } else {
+                asm("ld.global.L2::128B.v4.u32 {%0,%1,%2,%3}, [%4];"
+                    : "=r"(x.x), "=r"(x.y), "=r"(x.z), "=r"(x.w)
+                    : "l"(p));
+            }
         }
 #pragma unroll
         for (int j = 0; j < Columns / 8; ++j) {
@@ -3773,7 +3799,9 @@ __device__ __forceinline__ void markov_select(const MarkovArgs& a, int b, int st
     if (lane < a.cap) { out[lane] = result; }
 }
 
-template <int Columns, bool Rank256>
+enum class MarkovProjection { Generic, Warp, Mma };
+
+template <int Columns, MarkovProjection Projection>
 __global__ void markov_partial(MarkovArgs a, int offset, int batch, int blocks, KeyWord* partial) {
     constexpr int stride = kMarkovTile + 4;
     __shared__ float scores[Columns][stride];
@@ -3781,7 +3809,7 @@ __global__ void markov_partial(MarkovArgs a, int offset, int batch, int blocks, 
     const int first = (blockIdx.x % blocks) * Columns;
     const int n     = min(Columns, batch - first);
     const int start = kMarkovTile * part;
-    if constexpr (Rank256 && Columns <= 8) {
+    if constexpr (Projection == MarkovProjection::Warp) {
         // A warp reads whole 512-byte weight rows. Keep its slice of each
         // embedding in registers and interleave rows from successive warps.
         const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
@@ -3804,7 +3832,7 @@ __global__ void markov_partial(MarkovArgs a, int offset, int batch, int blocks, 
                 if (!lane) scores[c][v] = val;
             }
         }
-    } else if constexpr (Rank256) {
+    } else if constexpr (Projection == MarkovProjection::Mma) {
         markov_project<Columns>(a, start, offset + first, n, scores[0]);
     } else {
         const int v = start + threadIdx.x;
@@ -3832,8 +3860,8 @@ __global__ void markov_partial(MarkovArgs a, int offset, int batch, int blocks, 
 
 // A lane owns a sorted list. Ties among lists always favor the lower
 // lane because consecutive lists cover increasing ranges of global IDs.
-template <int Cached>
-__device__ KeyWord markov_merge_warp(const KeyWord* prefix, const KeyWord* list, int count) {
+template <int Cached, bool Shift = false>
+__device__ KeyWord markov_merge_warp(KeyWord* prefix, const KeyWord* list, int count) {
     const int lane = threadIdx.x & 31;
     int cursor     = 0;
     KeyWord result = 0;
@@ -3844,13 +3872,21 @@ __device__ KeyWord markov_merge_warp(const KeyWord* prefix, const KeyWord* list,
             if constexpr (Cached == kSamplerCandidateCap)
                 k = prefix[cursor];
             else
-                k = cursor < Cached ? prefix[cursor] : list[cursor];
+                k = cursor < Cached ? prefix[Shift ? 0 : cursor] : list[cursor];
         }
         const auto score    = static_cast<unsigned>(k >> 32);
         const unsigned best = __reduce_max_sync(0xffffffffU, score);
         const auto winner   = __ffs(__ballot_sync(0xffffffffU, score == best)) - 1;
         const auto key      = __shfl_sync(0xffffffffU, k, winner);
         if (lane == j) { result = key; }
+        if constexpr (Shift) {
+            // Fixed indices keep the prefix in registers. Only the winning
+            // lane consumes an entry. Skewed lists fall back to global memory.
+            if (lane == winner) {
+#pragma unroll
+                for (int i = 1; i < Cached; ++i) { prefix[i - 1] = prefix[i]; }
+            }
+        }
         cursor += lane == winner;
     }
     return result;
@@ -3861,7 +3897,8 @@ __global__ void markov_merge(MarkovArgs a, const KeyWord* in, int parts, KeyWord
     constexpr int cached = 5;
     constexpr int warps  = Threads / 32;
     constexpr int cap    = kSamplerCandidateCap;
-    __shared__ KeyWord prefix[Threads][cached];
+    __shared__ KeyWord shared_prefix[Threads][cached];
+    KeyWord local_prefix[cached]{};
     __shared__ KeyWord winners[warps][cap];
     const int b    = offset + blockIdx.x;
     const int tid  = threadIdx.x;
@@ -3874,12 +3911,13 @@ __global__ void markov_merge(MarkovArgs a, const KeyWord* in, int parts, KeyWord
         return;
     }
     const auto* list = in + (static_cast<std::int64_t>(blockIdx.x) * parts + tid) * width;
+    auto* prefix     = kRegisterPrefix ? local_prefix : shared_prefix[tid];
     // Most lists contribute at most one key. Stage only the leading prefix,
     // following the original list on skewed distributions.
     SoftmaxMass mass;
     if (tid < parts) {
 #pragma unroll
-        for (int i = 0; i < cached; ++i) { prefix[tid][i] = list[i]; }
+        for (int i = 0; i < cached; ++i) { prefix[i] = list[i]; }
         if (lse) { mass = read_mass(list, cap); }
     }
     if (lse) {
@@ -3889,7 +3927,7 @@ __global__ void markov_merge(MarkovArgs a, const KeyWord* in, int parts, KeyWord
         mass            = block_softmax_mass<Threads>(mass, tau);
         if (!tid) { write_mass(mass.sum, result + cap, true); }
     }
-    const auto key = markov_merge_warp<cached>(prefix[tid], list, parts - warp * 32);
+    const auto key = markov_merge_warp<cached, kRegisterPrefix>(prefix, list, parts - warp * 32);
     if (lane < cap) { winners[warp][lane] = key; }
     __syncthreads();
     if (warp == 0) {
@@ -3996,23 +4034,28 @@ void dspark_markov_candidates(const Tensor& base, const Tensor& embed, const Wei
         auto* result =
             static_cast<KeyWord*>(out.data) + static_cast<std::int64_t>(offset) * out.ne[0];
         auto* partial = plan.partials == 1 ? result : first;
-        auto launch   = [&]<int Columns, bool Rank256>() {
+        auto launch   = [&]<int Columns, MarkovProjection Projection>() {
             const int blocks = div_up(n, Columns);
-            markov_partial<Columns, Rank256><<<plan.partials * blocks, kBlockThreads, 0, stream>>>(
-                args, offset, n, blocks, partial);
+            markov_partial<Columns, Projection>
+                <<<plan.partials * blocks, kBlockThreads, 0, stream>>>(args, offset, n, blocks,
+                                                                         partial);
         };
         if (rank != 256 || !is_aligned_ptr(head.qdata, 16) || !is_aligned_ptr(embed.data, 16)) {
-            launch.template operator()<1, false>();
+            launch.template operator()<1, MarkovProjection::Generic>();
         } else if (n == 1) {
-            launch.template operator()<1, true>();
+            launch.template operator()<1, MarkovProjection::Warp>();
         } else if (n == 2) {
-            launch.template operator()<2, true>();
+            launch.template operator()<2, MarkovProjection::Warp>();
         } else if (n <= 4) {
-            launch.template operator()<4, true>();
+            launch.template operator()<4, MarkovProjection::Warp>();
         } else if (n <= 8) {
-            launch.template operator()<8, true>();
+            launch.template operator()<8, MarkovProjection::Warp>();
+        } else if (kNarrowMarkovMma && !(plan.partials <= 256 && n > 16 && n <= 32)) {
+            launch.template operator()<8, MarkovProjection::Mma>();
         } else {
-            launch.template operator()<16, true>();
+            // Keep two 16-column tiles for the smaller shard. Four narrow
+            // tiles increased tail latency in this range on GB10.
+            launch.template operator()<16, MarkovProjection::Mma>();
         }
         if (plan.partials == 1) { continue; }
         if (cap > 1 && plan.partials <= 512) {

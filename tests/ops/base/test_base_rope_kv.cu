@@ -581,21 +581,23 @@ TEST_CASE("rope: rotary windows, inverse, fused single rounding and graph replay
     const auto exec   = dev.compute_view();
     const auto stream = cuda_stream_of(exec);
     const int id      = dev.device_id();
-    constexpr int t   = 5;
 
     struct Shape {
         int d, r, off, hq, hk, pad, axes;
         bool custom;
+        int tokens = 5;
     };
 
-    for (auto [d, r, off, hq, hk, pad, axes, custom] :
-         std::array{Shape{512, 64, 448, 32, 1, 8, 1, false}, Shape{512, 64, 448, 64, 0, 0, 1, true},
+    for (auto [d, r, off, hq, hk, pad, axes, custom, t] :
+         std::array{Shape{512, 64, 448, 32, 0, 8, 1, false, 65},
+                    Shape{512, 64, 448, 32, 1, 8, 1, false}, Shape{512, 64, 448, 64, 0, 0, 1, true},
                     Shape{512, 64, 448, 1, 0, 3, 1, true}, Shape{512, 64, 447, 3, 1, 0, 1, false},
                     Shape{512, 512, 0, 3, 1, 0, 1, false}, Shape{384, 128, 58, 4, 0, 2, 3, true},
                     Shape{256, 256, 0, 8, 1, 0, 1, false}, Shape{128, 64, 64, 32, 1, 0, 1, false},
                     Shape{128, 64, 0, 32, 1, 4, 1, true}, Shape{128, 64, 30, 7, 2, 2, 2, true},
                     Shape{128, 62, 3, 1, 0, 0, 1, true}, Shape{640, 320, 13, 5, 2, 1, 1, false}}) {
-        INFO("D=", d, " R=", r, " offset=", off, " H=", hq, "+", hk, " pad=", pad, " axes=", axes);
+        INFO("T=", t, " D=", d, " R=", r, " offset=", off, " H=", hq, "+", hk, " pad=", pad,
+             " axes=", axes);
         const auto freq = make_host_f32(r / 2, 717, 0.9F);
         DeviceBuffer dp(id, t * axes * 4), df(id, r * 2), dwq(id, d * 4), dwk(id, d * 4);
         h2d_sync(df.data(), freq.data(), df.size());

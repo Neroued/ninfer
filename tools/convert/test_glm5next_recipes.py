@@ -235,17 +235,22 @@ class Glm5NextRecipeTest(unittest.TestCase):
         codes = torch.stack([base.read_flat(n + ".weight").view(torch.uint8) for n in names])
         scales = torch.stack([base.read_flat(n + ".weight_scale_inv") for n in names])
         if perf:
+            self.assertEqual(bank["method"], "fp4_g256_lp")
             self.assertEqual(bank["layout"], "row_group_scale_v1")
             original = codes.view(torch.float8_e4m3fn).float().reshape(4, 4, 128, 2, 128)
             original *= scales.reshape(4, 4, 1, 2, 1)
             decoded = dequantize_fp4_g256(data, bank["shape"])
             self.check_statistics(bank, original, decoded)
+            for key in ("eta_p95", "top01_rel", "top01_mse_share", "peak_chop_p95", "status"):
+                self.assertIn(key, bank["quantization"])
             proposal = jobs["proposal/head"]
             self.assertEqual(proposal["format"], ROW)
             self.assertEqual(proposal["shape"], [512, 256])
             payload = artifact.read_object(proposal["object"])
             self.check_statistics(proposal, base.read_flat("lm_head.weight"),
                                   dequantize_fp8_row_scaled(payload, proposal["shape"]))
+            for key in ("eta_p95", "top01_rel", "top01_mse_share", "peak_chop_p95", "status"):
+                self.assertIn(key, proposal["quantization"])
         else:
             q, s = decode_fp8_block_scaled_words(data, bank["shape"], BLOCK)
             self.assertTrue(torch.equal(q.flatten(), codes.flatten()))

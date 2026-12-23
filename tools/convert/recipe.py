@@ -13,6 +13,7 @@ from tools.artifact.formats import (
     DirectFormat,
     Fp8BlockFormat,
     Fp8RowFormat,
+    IntRowFormat,
     Nvfp4Format,
     Nf4Format,
     get_format,
@@ -27,10 +28,16 @@ from .methods import (
     METHODS,
     cast_direct,
     grouped_mse,
+    fp4_g256_lp,
     fp4_g256_maxabs,
+    fp4_g256_mse,
     fp8_block_maxabs,
     fp8_row_maxabs,
     import_encoded,
+    int4_row_lp,
+    int4_row_maxabs,
+    int8_row_maxabs,
+    mxfp8_quant,
 )
 from .model import Model
 from .sources.logical import LogicalSource, select_rows
@@ -80,7 +87,7 @@ def default_layout(format: str) -> str:
     kind = get_format(format)
     if isinstance(kind, DirectFormat):
         return "contiguous_le_v1"
-    if isinstance(kind, Fp8RowFormat):
+    if isinstance(kind, (Fp8RowFormat, IntRowFormat)):
         return "row_scale_v1"
     if isinstance(kind, Fp8BlockFormat):
         return "block_scale_m128_k128_v1"
@@ -576,6 +583,12 @@ class Recipe:
             fp8_row_maxabs,
             fp8_block_maxabs,
             fp4_g256_maxabs,
+            fp4_g256_mse,
+            fp4_g256_lp,
+            int4_row_lp,
+            int4_row_maxabs,
+            int8_row_maxabs,
+            mxfp8_quant,
             import_encoded,
         )
         for names in self.model.packing_groups:

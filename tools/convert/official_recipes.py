@@ -6,6 +6,7 @@ from .deepseek_v41 import deepseek_v41_f4f8, deepseek_v41_spark_exl3
 from .methods import (
     AuxiliaryValue,
     cast_direct,
+    fp4_g256_mse,
     fp8_row_maxabs,
     fp8_block_maxabs,
     grouped_mse,
@@ -24,6 +25,7 @@ Q5 = "q5_g64_fp16"
 Q6 = "q6_g64_fp16"
 Q8 = "q8_g32_fp16"
 FP8 = "fp8_e4m3fn_row_bf16"
+FP8_BLOCK_FP32 = "fp8_e4m3fn_block128x128_fp32"
 
 
 def _assign(recipe, name, format, *, source=None):
@@ -759,6 +761,106 @@ def glm5next(model, recipe, sources):
             )
 
 
+def _glm_hf_experts(model, recipe, prefix, placement, *, perf):
+    """Interleave complete gate/up matrices by expert, with a separate down bank."""
+    cfg = model.config
+    h, i, e = (
+        cfg[k] for k in ("hidden_size", "moe_intermediate_size", "n_routed_experts")
+    )
+    matrices = {}
+    for role in ("gate", "up", "down"):
+        source = model.parameters[prefix + role].source
+        if source.encoding() != FP8_BLOCK_FP32 or len(source.matrix_sources) != e:
+            raise ValueError(f"{prefix}{role}: expected HF block FP8 expert matrices")
+        matrices[role] = source.matrix_sources
+    for roles, shape, order in (
+        (("gate", "up"), (e, 2 * i, h), 0),
+        (("down",), (e, h, i), 1),
+    ):
+        parts = []
+        for j in range(e):
+            for role in roles:
+                parts.append((prefix + role, j * i * h, (j + 1) * i * h, matrices[role][j]))
+        recipe.parent(
+            parts,
+            shape=shape,
+            format="fp4_e2m1_g256_fp32" if perf else FP8_BLOCK_FP32,
+            method=fp4_g256_mse if perf else import_encoded,
+            order=(*placement, order),
+        )
+    recipe.assign(prefix + "*", activation_policy="AllowA8")
+
+
+def _glm5next_recipe(model, recipe, *, perf):
+    cfg = model.config
+    if cfg["architectures"] != ["Glm5NextForCausalLM"]:
+        raise ValueError("expected GLM5Next mathematics")
+    recipe.provenance.update(
+        mapping="glm5next",
+        source_representation="hf_fp8",
+        default_proposal_format=FP8,
+        convolution_order="tap_then_qkv_channels",
+    )
+    recipe.place("text/*", (0,))
+    if "vision" in model.components:
+        recipe.place("vision/*", (1,))
+    _glm_dflash2(model, recipe)
+    layers = [
+        (f"text/layers/{i}/", attention, mlp, (3, i))
+        for i, (attention, mlp) in enumerate(
+            zip(cfg["layer_types"], cfg["mlp_layer_types"])
+        )
+    ]
+    if "mtp" in model.components:
+        recipe.place("mtp/*", (2, 0))
+        for role in ("token_embedding", "output_head"):
+            recipe.share("mtp/" + role, "text/" + role)
+        layers.append(("mtp/layers/0/", "deepseek_sparse_attention", "sparse", (2, 1)))
+    projections = []
+    for prefix, attention, mlp, placement in layers:
+        if attention == "deepseek_sparse_attention":
+            p = prefix + "attention/"
+            recipe.group((p + "latent", p + "query_a"))
+            recipe.group((p + "index_key", p + "pool_gate", p + "index_weight"))
+            recipe.separate((p + "query_b", p + "index_query"))
+            projections.extend(p + r for r in ("latent", "query_a", "query_b", "output"))
+        elif perf:
+            recipe.assign(
+                tuple(prefix + "kda/" + r for r in ("query", "key", "value", "output")),
+                format=FP8,
+                method=fp8_row_maxabs,
+                activation_policy="AllowA8",
+            )
+        if mlp == "sparse":
+            _glm_hf_experts(model, recipe, prefix + "moe/experts/", placement, perf=perf)
+        ffn = prefix + ("moe/shared/" if mlp == "sparse" else "mlp/")
+        projections.extend(ffn + r for r in ("gate", "up", "down"))
+
+    for name in projections:
+        if model.parameters[name].source.encoding() != FP8_BLOCK_FP32:
+            raise ValueError(f"{name}: expected HF block FP8 with FP32 multipliers")
+    recipe.assign(
+        projections,
+        format=FP8 if perf else FP8_BLOCK_FP32,
+        method=fp8_row_maxabs if perf else import_encoded,
+        activation_policy="AllowA8",
+    )
+
+    if perf and ("mtp" in model.components or "dflash2" in model.components):
+        add_official_proposal(recipe)
+        recipe.place("proposal/*", (2, 3))
+
+
+def glm5next_fp8_orig(model, recipe, sources):
+    """Preserve HF block FP8 codes, FP32 multipliers and unquantized weights."""
+    _glm5next_recipe(model, recipe, perf=False)
+
+
+def glm5next_f4f8_perf(model, recipe, sources):
+    """Fit routed experts to E2M1 G256 and use FP8 rows for large projections."""
+    _glm5next_recipe(model, recipe, perf=True)
+
+
 def glm5next_fp4_local(model, recipe, sources):
     """Preserve native FP4-Local encodings and their calibrated activation contracts."""
     if model.config["architectures"] != ["Glm5NextForCausalLM"]:
@@ -963,6 +1065,8 @@ RECIPES = {
     "deepseek_v41_spark_exl3": deepseek_v41_spark_exl3,
     "deepseek_v41_f4f8": deepseek_v41_f4f8,
     "glm5next": glm5next,
+    "glm5next_fp8_orig": glm5next_fp8_orig,
+    "glm5next_f4f8_perf": glm5next_f4f8_perf,
     "glm5next_fp4_local": glm5next_fp4_local,
     "inkling2": inkling2,
     "qwen3_6_27b": qwen3_6_27b,

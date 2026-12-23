@@ -128,6 +128,10 @@ def convert(
                         f"{label} [{job.method_name}/{job.spec.format}]: {error}"
                     ) from error
                 report["methods"][index]["seconds"] = time.perf_counter() - job_start
+                if job.prepared.statistics is not None:
+                    report["methods"][index]["quantization"] = (
+                        job.prepared.statistics.report()
+                    )
             report["artifact_id"] = writer.artifact_id.hex()
             report["files"] = [
                 {

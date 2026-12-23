@@ -11,7 +11,7 @@ import torch
 from .dflash import add_draft, draft_config
 from .model import Model, Parameter
 from .resources import TEXT_RESOURCES, load_resources
-from .sources.logical import LogicalSource, select_rows
+from .sources.logical import EncodedRows, LogicalSource, select_rows
 from .sources.modelopt_nvfp4 import ModelOptNvfp4
 from .sources.modelopt import ModelOptSource
 from .sources.safetensors import tensor_source
@@ -116,6 +116,62 @@ def text_config(source):
     return cfg
 
 
+_BLOCK_FP8 = "fp8_e4m3fn_block128x128_fp32"
+
+
+def _fp8_block_source(store, prefix, shape):
+    """HF FP8 uses FP32 block multipliers named weight_scale_inv."""
+    n, k = shape
+    if n % 128 or k % 128:
+        raise ValueError(f"{prefix}: FP8 requires complete 128x128 blocks")
+    weight = prefix + ".weight"
+    scales = prefix + ".weight_scale_inv"
+    for field, dims, dtype in (
+        (weight, shape, "F8_E4M3"),
+        (scales, (n // 128, k // 128), "F32"),
+    ):
+        info = store.describe(field)
+        if info.shape != dims or info.dtype != dtype:
+            raise ValueError(
+                f"{field}: expected {dtype} {dims}, got {info.dtype} {info.shape}"
+            )
+
+    def read_rows(first, last):
+        codes = store.read_flat(weight, first * k, last * k)
+        multipliers = store.read_flat(
+            scales, first // 128 * (k // 128), ((last + 127) // 128) * (k // 128)
+        )
+        return codes, multipliers.reshape(-1, k // 128)
+
+    def encoded(first, last):
+        if not 0 <= first < last <= n or first % 128 or last % 128:
+            raise ValueError(f"{prefix}: encoded reads require whole 128-row blocks")
+        codes, blocks = read_rows(first, last)
+        return EncodedRows(_BLOCK_FP8, codes.view(torch.uint8).reshape(-1, k), blocks)
+
+    def values(begin, end):
+        if begin == end:
+            return torch.empty(0, dtype=torch.float32)
+        # Read only requested rows, even for small chunks crossing block boundaries.
+        first, last = begin // k, (end + k - 1) // k
+        codes, blocks = read_rows(first, last)
+        decoded = codes.float()
+        if first % 128 == last % 128 == 0:
+            decoded.view(-1, 128, k // 128, 128).mul_(blocks[:, None, :, None])
+        else:
+            indices = torch.arange(first, last) // 128 - first // 128
+            decoded.view(-1, k // 128, 128).mul_(blocks[indices, :, None])
+        return decoded[begin - first * k : end - first * k]
+
+    return LogicalSource(
+        shape,
+        f"{store.path}:{prefix} (HF block FP8)",
+        values,
+        encoded,
+        encoded_format=_BLOCK_FP8,
+    )
+
+
 def _nvfp4_source(store, prefix, shape):
     n, k = shape
     for suffix, dims, dtype in (
@@ -172,10 +228,11 @@ class Builder:
     def __init__(self, model, base, cfg):
         self.model, self.base, self.cfg = model, base, cfg
         self.consumed = set()
-        self.native = (
-            base.config.get("quantization_config", {}).get("quant_algo")
-            == "MIXED_PRECISION"
-        )
+        quant = base.config.get("quantization_config", {})
+        self.native = quant.get("quant_algo") == "MIXED_PRECISION"
+        self.block_fp8 = not self.native and quant.get("quant_method") == "fp8"
+        if self.block_fp8 and quant.get("weight_block_size") != [128, 128]:
+            raise ValueError("GLM5Next HF FP8 requires weight_block_size [128, 128]")
 
     def add(
         self,
@@ -193,7 +250,7 @@ class Builder:
         shape = tuple(shape)
         original = tuple(source_shape or shape)
         info = self.base.describe(source)
-        encoded = self.native and info.dtype in ("U8", "F8_E4M3")
+        encoded = (self.native or self.block_fp8) and info.dtype in ("U8", "F8_E4M3")
         if encoded:
             if (
                 not source.endswith(".weight")
@@ -205,8 +262,12 @@ class Builder:
                     f"{name}: encoded source requires complete matrix rows"
                 )
             prefix = source.removesuffix(".weight")
-            direct = ModelOptSource(self.base).matrix(prefix, original).encoding()
-            self.consumed.update(ModelOptSource(self.base).names(prefix))
+            if self.block_fp8:
+                direct = _BLOCK_FP8
+                self.consumed.add(prefix + ".weight_scale_inv")
+            else:
+                direct = ModelOptSource(self.base).matrix(prefix, original).encoding()
+                self.consumed.update(ModelOptSource(self.base).names(prefix))
         else:
             direct = direct or {"BF16": "bf16", "F32": "fp32"}.get(info.dtype)
             if direct is None:
@@ -221,11 +282,14 @@ class Builder:
                 raise ValueError(
                     f"{source}: expected {dtype} {original}, got {info.dtype} {info.shape}"
                 )
-            ref = (
-                ModelOptSource(store).matrix(prefix, original)
-                if encoded
-                else tensor_source(store, source, original)
-            )
+            if encoded:
+                ref = (
+                    _fp8_block_source(store, prefix, original)
+                    if self.block_fp8
+                    else ModelOptSource(store).matrix(prefix, original)
+                )
+            else:
+                ref = tensor_source(store, source, original)
             if rows is not None:
                 ref = select_rows(ref, tuple(rows))
                 return ref.reshape(shape)
@@ -302,7 +366,7 @@ class Builder:
             )
 
     def encoded(self, name, prefix, shape, *, inputs):
-        if self.native:
+        if self.native or self.block_fp8:
             return self.add(name, prefix + ".weight", shape, inputs=inputs)
 
         def factory(store, format=None):
@@ -505,6 +569,15 @@ class Builder:
             (e,),
             direct="fp32",
         )
+        if self.block_fp8:
+            expected, fields = _BLOCK_FP8, ("weight", "weight_scale_inv")
+        elif self.native:
+            expected, fields = "nvfp4_mul", None
+        elif encoded:
+            expected = "nvfp4"
+            fields = ("weight", "weight_scale", "weight_scale_2", "input_scale")
+        else:
+            expected, fields = "bf16", ("weight",)
         for role in ("gate", "up", "down"):
             inp = p + ("moe/shared/product" if role == "down" else "moe_input")
             self.add(
@@ -517,29 +590,21 @@ class Builder:
             shape = (e, *matrix)
             prefixes = tuple(s + f"mlp.experts.{j}.{role}_proj" for j in range(e))
             for prefix in prefixes:
-                if self.native:
+                if fields is None:
                     self.consumed.update(ModelOptSource(self.base).names(prefix))
-                    continue
-                self.consumed.update(
-                    prefix + "." + field
-                    for field in (
-                        ("weight", "weight_scale", "weight_scale_2", "input_scale")
-                        if encoded
-                        else ("weight",)
-                    )
-                )
+                else:
+                    self.consumed.update(prefix + "." + field for field in fields)
 
             def factory(
                 store, format=None, *, prefixes=prefixes, matrix=matrix, shape=shape
             ):
-                expected = (
-                    "nvfp4_mul" if self.native else "nvfp4" if encoded else "bf16"
-                )
                 if format not in (None, expected):
                     raise ValueError(f"expert source representation is {expected}")
                 refs = []
                 for prefix in prefixes:
-                    if self.native:
+                    if self.block_fp8:
+                        refs.append(_fp8_block_source(store, prefix, matrix))
+                    elif self.native:
                         refs.append(ModelOptSource(store).matrix(prefix, matrix))
                     elif encoded:
                         refs.append(_nvfp4_source(store, prefix, matrix))
@@ -558,9 +623,7 @@ class Builder:
                     factory(self.base),
                     source_factory=factory,
                     inputs=(inp,),
-                    direct_format=(
-                        "nvfp4_mul" if self.native else "nvfp4" if encoded else "bf16"
-                    ),
+                    direct_format=expected,
                     residency=p.split("/")[0],
                 )
             )

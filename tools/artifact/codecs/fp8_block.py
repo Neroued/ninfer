@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Sequence
 
+import numpy as np
 import torch
 
 from ..layouts import fp8_block_geometry
@@ -18,18 +19,21 @@ from .direct import decode_direct, encode_direct
 
 
 def validate_fp8_block_words(codes: torch.Tensor, scales: torch.Tensor) -> None:
-    if bool(((codes & 0x7F) == 0x7F).any()):
+    c_np = codes.detach().cpu().numpy()
+    if ((c_np & 0x7F) == 0x7F).any():
         raise ValueError("block-scaled FP8 codes must be finite E4M3FN words")
     if scales.dtype not in (torch.bfloat16, torch.float32):
         raise TypeError("block-scaled FP8 scales must be BF16 or FP32")
-    if bool((torch.signbit(scales) | ~torch.isfinite(scales)).any()):
+    s_np = scales.detach().cpu().float().numpy()
+    if (np.signbit(s_np) | ~np.isfinite(s_np)).any():
         raise ValueError("block-scaled FP8 scales must be nonnegative finite words")
-    if bool((scales == 0).any()):
-        blocks = codes.reshape(
-            *codes.shape[:-2], scales.shape[-2], 128, scales.shape[-1], 128
+    zero_scale = s_np == 0
+    if zero_scale.any():
+        blocks = c_np.reshape(
+            *c_np.shape[:-2], s_np.shape[-2], 128, s_np.shape[-1], 128
         )
-        nonzero = ((blocks & 0x7F) != 0).any(dim=-1).any(dim=-2)
-        if bool(((scales == 0) & nonzero).any()):
+        nonzero = ((blocks & 0x7F) != 0).any(axis=(-1, -2))
+        if (zero_scale & nonzero).any():
             raise ValueError("a zero block scale requires only signed-zero FP8 codes")
 
 

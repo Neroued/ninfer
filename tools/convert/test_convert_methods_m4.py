@@ -464,6 +464,103 @@ class ConvertMethodsM4Test(unittest.TestCase):
                 {"type": "vector", "length": 256},
             )
 
+    def test_streaming_block_fp8_bank_bit_exact_and_errors(self):
+        """Verify 3D Block-FP8 GPU/CPU encoded streaming matches raw values bit-exact across chunks."""
+        from concurrent.futures import ThreadPoolExecutor
+        from tools.artifact.file_io import Writeback
+        from tools.convert.methods import _WriteQueue
+
+        gen = torch.Generator().manual_seed(2026)
+        e, n, k = 3, 256, 512
+        raw_codes = (
+            torch.randn(e, n, k, generator=gen).clamp(-400.0, 400.0).to(torch.float8_e4m3fn).view(torch.uint8)
+        )
+        raw_scales = (torch.rand(e, n // 128, k // 128, generator=gen) + 0.25) / 1024.0
+        decoded_ref = (
+            raw_codes.view(torch.float8_e4m3fn)
+            .float()
+            .reshape(e, n // 128, 128, k // 128, 128)
+            * raw_scales[:, :, None, :, None]
+        ).reshape(e, n, k)
+
+        def make_bank_encoded():
+            children = tuple(
+                _block_fp8_logical(raw_codes[i], raw_scales[i], f"blk_{i}")
+                for i in range(e)
+            )
+            return LogicalSource(
+                (e, n, k),
+                "blk_bank",
+                lambda a, b: decoded_ref.reshape(-1)[a:b],
+                encoded_format="fp8_e4m3fn_block128x128_fp32",
+                matrix_sources=children,
+            )
+
+        methods = [
+            ("fp4", "fp4_e2m1_g256_fp32", "fp4_g256_lp", {}),
+            ("i4", "int4_row_fp32", "int4_row_lp", {}),
+            ("i8", "int8_row_fp32", "int8_row_maxabs", {}),
+            ("f8r", "fp8_e4m3fn_row_bf16", "fp8_row_maxabs", {"phase_mode": "maxabs"}),
+            ("f8b", "fp8_e4m3fn_block128x128_bf16", "fp8_block_maxabs", {}),
+            ("mx8", "mxfp8", "mxfp8_quant", {}),
+        ]
+        devices = ["cpu"] + (["cuda"] if torch.cuda.is_available() else [])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Same-device bit-exact invariance: raw values small-chunk (128) vs encoded Block-FP8 multi-matrix chunk (384)
+            for dev in devices:
+                ref_model = _make_model(
+                    [Parameter(f"p/{name}", (e, n, k), array_source(decoded_ref, name)) for name, *_ in methods]
+                )
+                ref_recipe = Recipe(ref_model)
+                for name, fmt, meth, params in methods:
+                    ref_recipe.assign(f"p/{name}", format=fmt, method=meth, parameters=params)
+                    ref_recipe.group((f"p/{name}",), shape=(e, n, k))
+                ref_out = root / f"ref_{dev}.ninfer"
+                ref_rep = convert(ref_model, ref_recipe, ref_out, device=dev, rows_per_chunk=128)
+
+                enc_model = _make_model(
+                    [Parameter(f"p/{name}", (e, n, k), make_bank_encoded()) for name, *_ in methods]
+                )
+                enc_recipe = Recipe(enc_model)
+                for name, fmt, meth, params in methods:
+                    enc_recipe.assign(f"p/{name}", format=fmt, method=meth, parameters=params)
+                    enc_recipe.group((f"p/{name}",), shape=(e, n, k))
+                enc_out = root / f"enc_{dev}.ninfer"
+                enc_rep = convert(enc_model, enc_recipe, enc_out, device=dev, rows_per_chunk=384)
+                with Artifact(ref_out) as a_ref, Artifact(enc_out) as a_enc:
+                    for name, *_ in methods:
+                        oid_ref = a_ref.directory.bindings[f"p/{name}"]["object"]
+                        oid_enc = a_enc.directory.bindings[f"p/{name}"]["object"]
+                        self.assertEqual(
+                            a_ref.read_object(oid_ref),
+                            a_enc.read_object(oid_enc),
+                            f"byte mismatch on {name} ({dev})",
+                        )
+                for m_ref, m_enc in zip(ref_rep["methods"], enc_rep["methods"]):
+                    q_ref, q_enc = m_ref.get("quantization"), m_enc.get("quantization")
+                    if q_ref and q_enc:
+                        for key in ("sqnr_db", "eta_p95", "top01_rel", "top01_mse_share", "peak_chop_p95"):
+                            if key in q_ref and q_ref[key] is not None:
+                                self.assertAlmostEqual(q_ref[key], q_enc[key], places=5, msg=(m_ref["parameters"], dev, key))
+
+            # Verify _WriteQueue propagates exceptions cleanly without deadlock
+            def boom():
+                raise RuntimeError("injected writer failure")
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                with self.assertRaisesRegex(RuntimeError, "injected writer failure"):
+                    with _WriteQueue(pool, max_pending=2) as wq:
+                        wq.submit(boom)
+
+            # Verify Writeback async cycle + flush
+            wb_path = root / "wb.bin"
+            with wb_path.open("wb") as f:
+                wb = Writeback()
+                f.write(b"x" * 4096)
+                wb.written(f.fileno(), 4096)
+                wb.flush()
+
     def test_cpu_end_to_end(self):
         self._run_case("cpu")
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Sequence
 
+import numpy as np
 import torch
 
 from ..layouts import row_group_scale_geometry
@@ -16,9 +17,9 @@ from ._tensor_bytes import (
 
 
 def validate_mxfp8_words(codes: torch.Tensor, scales: torch.Tensor) -> None:
-    if bool(((codes & 0x7F) == 0x7F).any()):
+    if ((codes.detach().cpu().numpy() & 0x7F) == 0x7F).any():
         raise ValueError("MXFP8 codes must be finite E4M3FN words")
-    if bool((scales == 255).any()):
+    if (scales.detach().cpu().numpy() == 255).any():
         raise ValueError("MXFP8 scales must be finite UE8M0 words")
 
 

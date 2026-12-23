@@ -16,7 +16,13 @@ class RowScaledFp8Words:
 
 
 def _rows(
-    weight, phase_mode, src_block_scales, src_block_rows, return_diagnostics, top01_threshold
+    weight,
+    phase_mode,
+    src_block_scales,
+    src_block_rows,
+    return_diagnostics,
+    top01_threshold,
+    compute_percentiles,
 ):
     codes, scales, diag = quantize(
         "fp8_row",
@@ -26,6 +32,7 @@ def _rows(
         src_block_rows=src_block_rows,
         return_diagnostics=return_diagnostics,
         top01_threshold=top01_threshold,
+        compute_percentiles=compute_percentiles,
     )
     words = RowScaledFp8Words(codes, scales)
     return (words, diag) if return_diagnostics else words
@@ -39,11 +46,18 @@ def quantize_fp32_rows(
     src_block_rows: int = 128,
     return_diagnostics: bool = False,
     top01_threshold: float | None = None,
+    compute_percentiles: bool = True,
 ) -> RowScaledFp8Words | tuple[RowScaledFp8Words, QuantDiagnostics]:
     if weight.dtype != torch.float32 or weight.ndim != 2:
         raise TypeError("FP8 quantization source must be a rank-two FP32 tensor")
     return _rows(
-        weight, phase_mode, src_block_scales, src_block_rows, return_diagnostics, top01_threshold
+        weight,
+        phase_mode,
+        src_block_scales,
+        src_block_rows,
+        return_diagnostics,
+        top01_threshold,
+        compute_percentiles,
     )
 
 
@@ -55,9 +69,16 @@ def quantize_bf16_rows(
     src_block_rows: int = 128,
     return_diagnostics: bool = False,
     top01_threshold: float | None = None,
+    compute_percentiles: bool = True,
 ) -> RowScaledFp8Words | tuple[RowScaledFp8Words, QuantDiagnostics]:
     if weight.dtype != torch.bfloat16 or weight.ndim != 2:
         raise TypeError("FP8 quantization source must be a rank-two BF16 tensor")
     return _rows(
-        weight, phase_mode, src_block_scales, src_block_rows, return_diagnostics, top01_threshold
+        weight,
+        phase_mode,
+        src_block_scales,
+        src_block_rows,
+        return_diagnostics,
+        top01_threshold,
+        compute_percentiles,
     )

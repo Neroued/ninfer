@@ -22,7 +22,7 @@ inline constexpr std::array<LinearFormatSupport, 11> kSm12xLinearFormats = {{
     {QType::NVFP4_MUL, QuantLayout::BlockScaleK16M128x4},
 }};
 
-inline constexpr std::array<LinearFormatSupport, 14> kSm12xMoeFormats = {{
+inline constexpr std::array<LinearFormatSupport, 20> kSm12xMoeFormats = {{
     {QType::BF16, QuantLayout::Contiguous},
     {QType::Q4_G64_FP16, QuantLayout::RowSplit},
     {QType::Q5_G64_FP16, QuantLayout::RowSplit},
@@ -37,6 +37,12 @@ inline constexpr std::array<LinearFormatSupport, 14> kSm12xMoeFormats = {{
     {QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4},
     {QType::NVFP4_MUL, QuantLayout::BatchedBlockScaleK16M128x4},
     {QType::NVFP4_MUL, QuantLayout::Csf32},
+    {QType::EXL3_MUL1_B2, QuantLayout::Exl3TileNMajor},
+    {QType::EXL3_MUL1_B2, QuantLayout::Exl3TileKMajor},
+    {QType::EXL3_MUL1_B3, QuantLayout::Exl3TileNMajor},
+    {QType::EXL3_MUL1_B3, QuantLayout::Exl3TileKMajor},
+    {QType::EXL3_MUL1_B4, QuantLayout::Exl3TileNMajor},
+    {QType::EXL3_MUL1_B4, QuantLayout::Exl3TileKMajor},
 }};
 
 inline constexpr std::array<QType, 4> kSm12xEmbeddingQTypes = {{

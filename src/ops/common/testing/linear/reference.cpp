@@ -240,22 +240,6 @@ void decode_weight_row_f64(const HostWeightView& w, std::int32_t row, double* ds
         }
         return;
     }
-    case QType::INT4_G128_FP32:
-    case QType::INT4_G256_FP32: {
-        const std::int32_t gsz    = (w.qtype == QType::INT4_G128_FP32) ? 128 : 256;
-        const std::int32_t groups = k / gsz;
-        const auto* codes =
-            static_cast<const std::uint8_t*>(w.qdata) + static_cast<std::int64_t>(row) * (k / 2);
-        const auto* scales =
-            static_cast<const float*>(w.scales) + static_cast<std::int64_t>(row) * groups;
-        for (std::int32_t col = 0; col < k; ++col) {
-            const std::uint8_t byte = codes[col >> 1];
-            const std::uint32_t nib = (col & 1) ? (byte >> 4) : (byte & 0x0fU);
-            const int q             = (nib >= 8U) ? static_cast<int>(nib) - 16 : static_cast<int>(nib);
-            dst[col]                = static_cast<double>(q) * static_cast<double>(scales[col / gsz]);
-        }
-        return;
-    }
     default: throw std::invalid_argument("decode_weight_row_f64: unsupported QType");
     }
 }

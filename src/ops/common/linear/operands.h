@@ -95,8 +95,6 @@ void validate_linear_candidates_packet_operands(const ActivationPacket& x, const
     case QType::FP4_E2M1_G256_FP32: return 0.5 + 4.0 / 256.0;
     case QType::INT8_ROW_FP32: return 1.0;
     case QType::INT4_ROW_FP32: return 0.5;
-    case QType::INT4_G128_FP32: return 0.5 + 4.0 / 128.0;
-    case QType::INT4_G256_FP32: return 0.5 + 4.0 / 256.0;
     case QType::NVFP4:
     case QType::NVFP4_MUL: return 0.5 + 1.0 / 16.0;
     default: return 2.0;

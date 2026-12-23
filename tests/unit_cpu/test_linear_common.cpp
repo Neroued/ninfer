@@ -146,19 +146,6 @@ TEST_CASE("FP64 reference decodes FP4_E2M1_G256 and standard INT8/INT4 formats a
         CHECK(row[3] == doctest::Approx(-14.0));
     }
     {
-        std::vector<std::uint8_t> codes(128, 0x21U);
-        const std::array<float, 2> scales{1.0F, 0.25F};
-        HostWeightView wv{.qtype = QType::INT4_G128_FP32, .layout = QuantLayout::RowGroupScale,
-                          .n = 1, .k = 256, .padded_k = 256,
-                          .qdata = codes.data(), .scales = scales.data()};
-        std::vector<double> row(256, 0.0);
-        decode_weight_row_f64(wv, 0, row.data());
-        CHECK(row[0] == doctest::Approx(1.0));
-        CHECK(row[1] == doctest::Approx(2.0));
-        CHECK(row[128] == doctest::Approx(0.25));
-        CHECK(row[129] == doctest::Approx(0.50));
-    }
-    {
         std::vector<std::uint8_t> codes(128, 0xA2U);
         const std::array<float, 1> scales{3.0F};
         HostWeightView wv{.qtype = QType::FP4_E2M1_G256_FP32, .layout = QuantLayout::RowGroupScale,

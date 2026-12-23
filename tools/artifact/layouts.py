@@ -18,7 +18,6 @@ from .formats import (
     DirectFormat,
     EXL3_FORMATS,
     Exl3Format,
-    Int4G128Format,
     Fp8BlockFormat,
     Fp8RowFormat,
     Nvfp4Format,
@@ -181,7 +180,7 @@ ROW_INTERLEAVED_MXFP8_V1 = Layout("row_interleaved_mxfp8_v1", 256, frozenset(("m
 EXL3_TILE_NMAJOR_V1 = Layout("exl3_tile_nmajor_v1", 256, frozenset(EXL3_FORMATS))
 EXL3_TILE_KMAJOR_V1 = Layout("exl3_tile_kmajor_v1", 256, frozenset(EXL3_FORMATS))
 ROW_GROUP_SCALE_V1 = Layout(
-    "row_group_scale_v1", 256, frozenset(("mxfp8", "fp4_e2m1_g256_fp32", "int4_g128_fp32"))
+    "row_group_scale_v1", 256, frozenset(("mxfp8", "fp4_e2m1_g256_fp32"))
 )
 CSF_32X2_V1 = Layout("csf_32x2_v1", 256, frozenset(("nvfp4_mul",)))
 
@@ -450,11 +449,11 @@ def row_paged_geometry(
 
 
 def row_group_scale_geometry(
-    format: str | Mxfp8Format | Fp4G256Format | Int4G128Format, shape: Sequence[int]
+    format: str | Mxfp8Format | Fp4G256Format, shape: Sequence[int]
 ) -> RowGroupScaleGeometry:
     spec = _format(format)
-    if not isinstance(spec, (Mxfp8Format, Fp4G256Format, Int4G128Format)):
-        raise ValueError("row_group_scale_v1 requires MXFP8, INT4_G128_FP32 or FP4_E2M1_G256_FP32")
+    if not isinstance(spec, (Mxfp8Format, Fp4G256Format)):
+        raise ValueError("row_group_scale_v1 requires MXFP8 or FP4_E2M1_G256_FP32")
     dims = _shape(shape)
     if len(dims) not in (2, 3):
         raise ValueError(f"{spec.name} requires [N,K] or [E,N,K]")

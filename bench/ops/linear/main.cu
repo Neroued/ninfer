@@ -52,8 +52,6 @@ QType parse_qtype(const std::string& s) {
     if (s == "fp4_g256" || s == "FP4_G256") return QType::FP4_E2M1_G256_FP32;
     if (s == "int8_row" || s == "INT8_ROW") return QType::INT8_ROW_FP32;
     if (s == "int4_row" || s == "INT4_ROW") return QType::INT4_ROW_FP32;
-    if (s == "int4_g128" || s == "INT4_G128") return QType::INT4_G128_FP32;
-    if (s == "int4_g256" || s == "INT4_G256") return QType::INT4_G256_FP32;
     throw std::invalid_argument("unknown --qtype: " + s);
 }
 
@@ -73,8 +71,6 @@ const char* qtype_name(QType q) {
     case QType::FP4_E2M1_G256_FP32: return "FP4_G256";
     case QType::INT8_ROW_FP32: return "INT8_ROW";
     case QType::INT4_ROW_FP32: return "INT4_ROW";
-    case QType::INT4_G128_FP32: return "INT4_G128";
-    case QType::INT4_G256_FP32: return "INT4_G256";
     default: return "UNKNOWN";
     }
 }
@@ -97,8 +93,7 @@ double roofline_tc_tflops(const HardwareRoofline& rf, QType qtype, ActivationPol
         policy != ActivationPolicy::A16Only) {
         return rf.fp8_f32_tflops;
     }
-    if ((qtype == QType::INT8_ROW_FP32 || qtype == QType::INT4_ROW_FP32 ||
-         qtype == QType::INT4_G128_FP32 || qtype == QType::INT4_G256_FP32) &&
+    if ((qtype == QType::INT8_ROW_FP32 || qtype == QType::INT4_ROW_FP32) &&
         policy != ActivationPolicy::A16Only && rf.int8_tflops > 0.0) {
         return rf.int8_tflops;
     }

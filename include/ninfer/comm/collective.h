@@ -137,11 +137,18 @@ struct SymmetricWindowHandle {
     }
 };
 
+// Describes work on other streams, independently of the collective's own stream.
+enum class CommOverlapMode : std::uint8_t {
+    Exclusive         = 0,
+    ConcurrentCompute = 1,
+};
+
 struct CommExecutionHint {
     std::uint64_t epoch    = 0;
     bool graph_captured    = false;
     bool pdl_dependent     = true; // Allow SM12x PDL overlap with immediately preceding compute kernel
-    std::uint32_t max_ctas = 0;    // 0 = transport auto minimal-CU Pareto sizing; >0 = hard CTA/CU cap for overlap
+    std::uint32_t max_ctas = 0;    // Nonzero overrides automatic sizing within transport limits.
+    CommOverlapMode overlap = CommOverlapMode::Exclusive;
 };
 
 struct GroupRequirements {

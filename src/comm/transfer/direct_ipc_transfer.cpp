@@ -405,8 +405,9 @@ public:
             peers_.erase(old_it);
         }
 
-        const int local_dev = (stream_device_ >= 0) ? stream_device_ : 0;
-        const auto peer_res = resolve_peer_gpu_in_process(local_dev, remote_uuid, remote_pci);
+        const int local_dev   = (stream_device_ >= 0) ? stream_device_ : 0;
+        const bool same_proc  = (remote_pid == static_cast<std::uint64_t>(::getpid()));
+        const auto peer_res   = resolve_peer_gpu_in_process(local_dev, remote_uuid, remote_pci);
         check_cuda(cudaSetDevice(local_dev), "cudaSetDevice(connect)");
         if (!peer_res.same_physical_gpu) {
             if (peer_res.peer_local_dev < 0) {
@@ -418,11 +419,18 @@ public:
                     "direct_ipc::connect_peer: no bidirectional P2P access between local dev " +
                     std::to_string(local_dev) + " and remote GPU " + remote_uuid);
             }
-            const cudaError_t pe = cudaDeviceEnablePeerAccess(peer_res.peer_local_dev, 0);
-            if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) {
-                (void)cudaGetLastError();
-                throw std::runtime_error(std::string("direct_ipc cudaDeviceEnablePeerAccess: ") +
-                                         cudaGetErrorString(pe));
+            // Cross-process IPC uses cudaIpcOpenMemHandle(..., cudaIpcMemLazyEnablePeerAccess).
+            // Calling cudaDeviceEnablePeerAccess(peer_dev, 0) in a separate consumer process
+            // creates a spurious primary CUDA context on the producer GPU (which in intra-node PD
+            // is already filled near VRAM capacity by the prefill instance).
+            if (same_proc) {
+                const cudaError_t pe = cudaDeviceEnablePeerAccess(peer_res.peer_local_dev, 0);
+                if (pe != cudaSuccess && pe != cudaErrorPeerAccessAlreadyEnabled) {
+                    (void)cudaGetLastError();
+                    throw std::runtime_error(
+                        std::string("direct_ipc cudaDeviceEnablePeerAccess: ") +
+                        cudaGetErrorString(pe));
+                }
             }
         }
 
@@ -430,7 +438,7 @@ public:
         rp.remote_device = peer_res.peer_local_dev;
         rp.bytes         = static_cast<std::size_t>(remote_bytes);
         rp.kv_abi        = Hash128{abi_lo, abi_hi};
-        if (remote_pid == static_cast<std::uint64_t>(::getpid())) {
+        if (same_proc) {
             // Same-process fallback (cudaIpcOpenMemHandle disallows same-process open).
             rp.base_ptr   = reinterpret_cast<std::byte*>(raw_ptr);
             rp.opened_ipc = false;

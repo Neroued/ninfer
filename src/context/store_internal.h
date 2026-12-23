@@ -288,9 +288,10 @@ struct ContextStore::Impl {
 
     // Implemented in store_eviction.cpp:
     std::size_t drop_node_kv_tier(NodeId id, StorageTier tier, RetirementFence fence,
-                                  bool emit_delta);
-    std::size_t drop_node_state_tier(NodeId id, StorageTier tier, RetirementFence fence);
-    std::size_t drop_node_aux(NodeId id, RetirementFence fence);
+                                  bool emit_delta, bool use_node_fence = false);
+    std::size_t drop_node_state_tier(NodeId id, StorageTier tier, RetirementFence fence,
+                                     bool use_node_fence = false);
+    std::size_t drop_node_aux(NodeId id, RetirementFence fence, bool use_node_fence = false);
     std::size_t evict_impl(StorageTier tier, std::size_t target_bytes,
                            std::span<const NodeId> excluded_nodes, RetirementFence fence,
                            bool for_allocation = false, bool prefer_state_slot = false);

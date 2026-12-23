@@ -49,6 +49,14 @@ public:
                         const ExecutionView& pipeline_exec, const ExecutionView& compute_exec,
                         CommExecutionHint hint = {});
 
+    // A single-field frame can borrow the producer and consumer workspaces
+    // until the transport and compute streams, respectively, release the slot.
+    void begin_frame(std::uint32_t slot, const ExecutionView& compute_exec,
+                     const ExecutionView& pipeline_exec);
+    void end_frame(const ExecutionView& compute_exec);
+    void wait_send(std::uint32_t slot, const ExecutionView& compute_exec);
+    void release_receive(std::uint32_t slot, const ExecutionView& compute_exec);
+
     // Multi-field packed send/receive through the pre-registered symmetric slot buffer.
     void send_packed(std::uint32_t slot, std::span<const ConstMemorySpan> fields,
                      const ExecutionView& compute_exec, const ExecutionView& pipeline_exec,

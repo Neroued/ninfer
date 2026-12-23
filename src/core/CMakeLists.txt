@@ -42,7 +42,13 @@ if(NINFER_HAS_GPU)
   target_link_libraries(ninfer_gpu_internal INTERFACE ninfer_gpu_runtime)
   target_include_directories(ninfer_gpu_internal INTERFACE "${PROJECT_SOURCE_DIR}/src/core/device")
 
+  set(device_properties_source "targets/${NINFER_TARGET}/device_properties.cpp")
+  if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/${device_properties_source}")
+    set(device_properties_source "targets/default/device_properties.cpp")
+  endif()
+
   add_library(ninfer_device STATIC
+    ${device_properties_source}
     device/device.cu
     device/device_memory.cpp
     device/fabric_probe.cpp

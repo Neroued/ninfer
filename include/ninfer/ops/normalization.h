@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/core/tensor.h"
+#include "ninfer/core/weight.h"
 #include "ninfer/ops/activation_packet.h"
 #include "ninfer/types.h"
 
@@ -78,6 +79,15 @@ void paired_rmsnorm_concat(const Tensor& embedding, const Tensor& hidden,
                            const Tensor& embedding_weight, const Tensor& hidden_weight,
                            const Tensor& embedding_enabled, float epsilon, Tensor& out,
                            const ExecutionView& exec, bool unit_offset = false);
+
+// Gather from a replicated contiguous BF16 [D, V] table and apply the paired
+// normalization above without materializing [D, M]. ids and positions are I32 [M].
+// A zero position or an ID outside [0, V) zeros only the embedding half.
+void embedding_paired_rmsnorm_concat(const Tensor& ids, const Weight& token_embedding,
+                                     const Tensor& hidden, const Tensor& embedding_weight,
+                                     const Tensor& hidden_weight, const Tensor& positions,
+                                     float epsilon, Tensor& out, const ExecutionView& exec,
+                                     bool unit_offset = false);
 
 // RMSNorm directly over rank-major all-gather layout without intermediate concat:
 //   x[r * D_local + d, m] = gathered[d, m, r]

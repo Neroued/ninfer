@@ -33,6 +33,9 @@ struct PpStageLink::Impl {
     DeviceBuffer dev_recv_buf;
     std::vector<CompletionEvent> send_ready_events;
     std::vector<CompletionEvent> recv_done_events;
+    std::vector<CompletionEvent> send_done_events;
+    std::vector<CompletionEvent> consumer_done_events;
+    std::uint32_t frame = UINT32_MAX;
 #endif
     MemorySpan send_base{};
     MemorySpan recv_base{};
@@ -82,6 +85,8 @@ struct PpStageLink::Impl {
             for (std::uint32_t i = 0; i < slots; ++i) {
                 send_ready_events.emplace_back(*device);
                 recv_done_events.emplace_back(*device);
+                send_done_events.emplace_back(*device);
+                consumer_done_events.emplace_back(*device);
             }
         } else {
             cpu_send_buf     = HostBuffer(total);
@@ -164,10 +169,60 @@ void PpStageLink::receive_direct(std::uint32_t slot, MemorySpan payload,
 #endif
 }
 
+void PpStageLink::wait_send(std::uint32_t slot, const ExecutionView& compute_exec) {
+#if NINFER_HAS_GPU
+    impl_->send_done_events[slot].wait(compute_exec);
+#else
+    (void)slot;
+    (void)compute_exec;
+#endif
+}
+
+void PpStageLink::release_receive(std::uint32_t slot, const ExecutionView& compute_exec) {
+#if NINFER_HAS_GPU
+    impl_->consumer_done_events[slot].record(compute_exec);
+#else
+    (void)slot;
+    (void)compute_exec;
+#endif
+}
+
+void PpStageLink::begin_frame(std::uint32_t slot, const ExecutionView& compute_exec,
+                              const ExecutionView& pipeline_exec) {
+#if NINFER_HAS_GPU
+    impl_->frame = slot;
+    if (impl_->peer == 1U) {
+        wait_send(slot, compute_exec);
+    } else {
+        impl_->consumer_done_events[slot].wait(pipeline_exec);
+    }
+#else
+    (void)slot;
+    (void)compute_exec;
+    (void)pipeline_exec;
+#endif
+}
+
+void PpStageLink::end_frame(const ExecutionView& compute_exec) {
+#if NINFER_HAS_GPU
+    if (impl_->peer == 0U) release_receive(impl_->frame, compute_exec);
+    impl_->frame = UINT32_MAX;
+#else
+    (void)compute_exec;
+#endif
+}
+
 void PpStageLink::send_packed(std::uint32_t slot, std::span<const ConstMemorySpan> fields,
                               const ExecutionView& compute_exec, const ExecutionView& pipeline_exec,
                               CommExecutionHint hint) {
     if (slot >= impl_->slots) { throw std::out_of_range("PpStageLink::send_packed slot"); }
+#if NINFER_HAS_GPU
+    if (impl_->frame != UINT32_MAX) {
+        send_direct(impl_->frame, fields.front(), compute_exec, pipeline_exec, hint);
+        impl_->send_done_events[impl_->frame].record(pipeline_exec);
+        return;
+    }
+#endif
     std::size_t off = 0;
     auto dst_slot   = impl_->send_slot(slot);
     for (const auto& f : fields) {
@@ -196,6 +251,12 @@ void PpStageLink::receive_packed(std::uint32_t slot, std::span<const MemorySpan>
                                  const ExecutionView& pipeline_exec,
                                  const ExecutionView& compute_exec, CommExecutionHint hint) {
     if (slot >= impl_->slots) { throw std::out_of_range("PpStageLink::receive_packed slot"); }
+#if NINFER_HAS_GPU
+    if (impl_->frame != UINT32_MAX) {
+        receive_direct(impl_->frame, fields.front(), pipeline_exec, compute_exec, hint);
+        return;
+    }
+#endif
     std::size_t total = 0;
     for (const auto& f : fields) { total += f.bytes; }
     if (total > impl_->raw_slot_bytes) {

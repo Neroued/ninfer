@@ -1657,3 +1657,60 @@ TEST_CASE("ContextStore begin_pd_import_sequence loops eviction across warm mult
     store.release_sequence(alloc->seq_id);
     check_capacity_invariant(store.capacity().device);
 }
+
+TEST_CASE("ContextStore synchronously reclaims cold LRU slots under future caller fence and unrelated pending retirements") {
+    ContextSchema raw;
+    PagedTrackSpec main_t;
+    main_t.name         = "kv";
+    main_t.residency    = TrackResidency::DeviceResident;
+    main_t.block_tokens = 16;
+    main_t.planes.push_back(PlaneDesc{"kv", ninfer::DType::BF16, KvQuantFormat::None, 128, 1, 1, 1, 256,
+                                      64ULL * 1024ULL});
+    raw.paged_tracks.push_back(main_t);
+    StateImageSpec st;
+    st.name        = "state";
+    st.persistence = StatePersistence::Durable;
+    st.fields.push_back(StateFieldDesc{"kda", ninfer::DType::BF16, 1, 2ULL * kMiB, 256});
+    raw.state_image = st;
+
+    ContextStoreConfig cfg;
+    cfg.device_arena_bytes = 12ULL * kMiB;
+    cfg.max_active_seqs    = 16;
+    ContextStore store(compile_schema(raw, cfg.device_arena_bytes), cfg);
+
+    ContextStepPatch patch;
+    const std::array<std::uint32_t, 1> target1{1U};
+    for (int i = 0; i < 3; ++i) {
+        const auto sid  = store.create_sequence();
+        REQUIRE(store.prepare_step(sid, target1, StateStepAction::Normal, patch));
+        store.commit_step(sid);
+        const auto keys = store.compute_prefix_keys(1, make_tokens(32, 7000 + i * 100));
+        const auto pub  = store.publish_full_block(sid, 0, keys[0], RetirementFence{1, 0, 0}, &patch);
+        REQUIRE(store.publish_state_checkpoint(sid, pub.node_id, RetirementFence{1, 0, 0},
+                                               CheckpointTier::SparseStride));
+        store.release_sequence(sid, RetirementFence{1, 0, 0});
+    }
+    store.advance_completed_epochs(CompletedEpochs{1, 0, 0});
+    REQUIRE(store.capacity().device.state.evictable_slots >= 2U);
+
+    // Unrelated finished sequence retiring its private working state + tail at FUTURE epoch 10.
+    const auto fin = store.create_sequence();
+    REQUIRE(store.prepare_step(fin, target1, StateStepAction::Normal, patch));
+    store.commit_step(fin);
+    store.release_sequence(fin, RetirementFence{10, 0, 0});
+    REQUIRE(store.capacity().device.retiring_bytes > 0U);
+
+    // Evicting cold epoch-1 state under future caller fence 10 must succeed synchronously (Retry).
+    const auto st_slab = store.schema().state_image->slab_bytes;
+    const auto rc = store.reclaim_for_allocation(StorageTier::Device, st_slab, {},
+                                                 RetirementFence{10, 0, 0}, /*prefer_state_slot=*/true);
+    CHECK(rc == ReclaimResult::Retry);
+    CHECK(store.capacity().device.state.free_slots >= 1U);
+
+    // Same for KV track reclamation under future fence 10 + unrelated pending retirements.
+    const auto rc_kv = store.reclaim_for_allocation(StorageTier::Device, 64ULL * 1024, {},
+                                                    RetirementFence{10, 0, 0}, /*prefer_state_slot=*/false);
+    CHECK(rc_kv == ReclaimResult::Retry);
+    store.advance_completed_epochs(CompletedEpochs{10, 0, 0});
+    check_capacity_invariant(store.capacity().device);
+}

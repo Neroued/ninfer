@@ -159,6 +159,10 @@ void ContextStore::Impl::apply_node_ref_release(NodeId nid, DeferredRefKind kind
 void ContextStore::Impl::retire_node_ref(NodeId nid, DeferredRefKind kind, std::uint32_t index,
                                          RetirementFence fence) {
     if (nid == kInvalidId) return;
+    if (auto nit = nodes.find(nid); nit != nodes.end()) {
+        nit->second.last_compute_epoch =
+            std::max(nit->second.last_compute_epoch, fence.compute_epoch);
+    }
     if (completed_epochs.satisfies(fence)) {
         apply_node_ref_release(nid, kind, index);
     } else {
@@ -1362,6 +1366,7 @@ BlockPublishResult ContextStore::Impl::publish_block(SequenceRecord& seq, std::u
     }
 
     auto& node = nodes.at(res.node_id);
+    node.last_compute_epoch = std::max(node.last_compute_epoch, fence.compute_epoch);
     if (res.deduplicated) res.wants_checkpoint = node.wants_checkpoint;
     for (std::uint32_t t = 0; t < tc; ++t) {
         auto& tail       = seq.tail_blocks[t];
@@ -1496,8 +1501,9 @@ bool ContextStore::publish_frozen_checkpoint(SequenceId seq_id, std::uint64_t fr
     if (!found || !frozen.valid()) return false;
 
     PrefixNode& n = nit->second;
-    n.ckpt_tier   = max_ckpt_tier(n.ckpt_tier, tier);
-    n.wants_checkpoint = false;
+    n.ckpt_tier          = max_ckpt_tier(n.ckpt_tier, tier);
+    n.wants_checkpoint   = false;
+    n.last_compute_epoch = std::max(n.last_compute_epoch, replace_fence.compute_epoch);
 
     bool reused_existing = false;
     if (n.device_checkpoint.valid()) {

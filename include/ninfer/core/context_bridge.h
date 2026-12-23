@@ -174,6 +174,8 @@ public:
     }
     // On teardown or failure, stop further submissions and cancel outstanding host work for this slot.
     virtual void on_cancel_step(std::uint32_t /*flight_slot*/) noexcept {}
+    // Order whole-image patches after model work that may outlive token delivery.
+    virtual void sync_background_state_work(const ExecutionView& /*compute_stream*/) {}
     // True once all executor-owned readers have released the flight's resources.
     [[nodiscard]] virtual bool is_step_retired(std::uint32_t /*flight_slot*/) const noexcept {
         return true;

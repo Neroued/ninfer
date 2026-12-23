@@ -43,8 +43,6 @@ TEST_CASE("Fused rmsnorm_to_packet, gated_rmsnorm_to_packet, and silu_mul_to_pac
         {QType::NVFP4, QuantLayout::BlockScaleK16M128x4, ActivationPolicy::AllowA4, 0.11},
         {QType::FP4_E2M1_G256_FP32, QuantLayout::RowGroupScale, ActivationPolicy::AllowA8, 0.075},
         {QType::INT4_ROW_FP32, QuantLayout::RowScale, ActivationPolicy::AllowA8, 0.070},
-        {QType::INT4_G128_FP32, QuantLayout::RowGroupScale, ActivationPolicy::AllowA8, 0.070},
-        {QType::INT4_G256_FP32, QuantLayout::RowGroupScale, ActivationPolicy::AllowA8, 0.070},
     };
     const auto& caps = common::target_capabilities();
     int tested_cases = 0;

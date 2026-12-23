@@ -2360,7 +2360,7 @@ TEST_CASE("ActivationPacket requires_bf16=false executes cleanly with empty bf16
                     std::invalid_argument);
 }
 
-TEST_CASE("Fused linear_swiglu covers all 10 QTypes, odd fallback, Split-K, and workspace bounds") {
+TEST_CASE("Fused linear_swiglu covers multiple weight formats, odd fallback, Split-K, and workspace bounds") {
     auto& dev = gpu();
     auto exec = dev.compute_view();
 
@@ -2387,8 +2387,6 @@ TEST_CASE("Fused linear_swiglu covers all 10 QTypes, odd fallback, Split-K, and 
         {QType::FP4_E2M1_G256_FP32, ActivationPolicy::AllowA8, 256, 512, 0.085, false},
         {QType::INT8_ROW_FP32, ActivationPolicy::AllowA8, 256, 512, 0.065, false},
         {QType::INT4_ROW_FP32, ActivationPolicy::AllowA8, 256, 512, 0.080, false},
-        {QType::INT4_G128_FP32, ActivationPolicy::AllowA8, 256, 512, 0.080, false},
-        {QType::INT4_G256_FP32, ActivationPolicy::AllowA8, 256, 512, 0.080, false},
     };
     const auto& caps = common::target_capabilities();
     int tested_swiglu = 0;
@@ -2683,13 +2681,6 @@ TEST_CASE("linear_swiglu_to_packet covers NVFP4 cross-layout, MXFP8, BF16, 2-hop
         check_chain(QType::INT4_ROW_FP32, ActivationPolicy::AllowA8, 512, 1, false, false, 0.12, false);
         check_chain(QType::INT4_ROW_FP32, ActivationPolicy::AllowA8, 512, 137, true, true, 0.12, false);
     }
-    if (caps.supports_linear_qtype(QType::INT4_G128_FP32)) {
-        check_chain(QType::INT4_G128_FP32, ActivationPolicy::AllowA8, 512, 1, false, false, 0.12, false);
-        check_chain(QType::INT4_G128_FP32, ActivationPolicy::AllowA8, 512, 137, true, true, 0.12, true);
-    }
-    if (caps.supports_linear_qtype(QType::INT4_G256_FP32)) {
-        check_chain(QType::INT4_G256_FP32, ActivationPolicy::AllowA8, 512, 137, true, true, 0.12, false);
-    }
     if (caps.supports_linear_qtype(QType::FP4_E2M1_G256_FP32)) {
         check_chain(QType::FP4_E2M1_G256_FP32, ActivationPolicy::AllowA8, 512, 137, true, true, 0.14, false);
     }
@@ -2822,8 +2813,6 @@ TEST_CASE("Standard INT8/INT4 and FP4_E2M1_G256 linear engines: accuracy and pre
         {QType::FP4_E2M1_G256_FP32, ActivationPolicy::AllowA8, 0.090},
         {QType::INT8_ROW_FP32, ActivationPolicy::AllowA8, 0.065},
         {QType::INT4_ROW_FP32, ActivationPolicy::AllowA8, 0.085},
-        {QType::INT4_G128_FP32, ActivationPolicy::AllowA8, 0.085},
-        {QType::INT4_G256_FP32, ActivationPolicy::AllowA8, 0.085},
     };
     auto& dev = gpu();
     auto exec = dev.compute_view();
@@ -2888,8 +2877,6 @@ TEST_CASE("linear_swiglu_all_qtypes_workspace_sweep_no_overflow") {
         QType::FP4_E2M1_G256_FP32,
         QType::INT8_ROW_FP32,
         QType::INT4_ROW_FP32,
-        QType::INT4_G128_FP32,
-        QType::INT4_G256_FP32,
         QType::Q8_G32_FP16,
         QType::Q4_G64_FP16,
     };

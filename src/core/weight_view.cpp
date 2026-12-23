@@ -296,14 +296,7 @@ WeightStorageGeometry weight_storage_geometry(QType format, QuantLayout layout,
             out.scale_row_bytes    = k / 32;
             out.scale_word_bytes   = 1;
             out.code_bytes         = out.elements;
-        } else if (format == QType::INT4_G128_FP32) {
-            if (k % 128) throw std::invalid_argument("INT4_G128_FP32 requires K%128=0");
-            out.group_size         = 128;
-            out.code_bytes_per_row = k / 2;
-            out.scale_word_bytes   = 4;
-            out.scale_row_bytes    = mul(k / 128, 4);
-            out.code_bytes         = out.elements / 2;
-        } else if (format == QType::INT4_G256_FP32 || format == QType::FP4_E2M1_G256_FP32) {
+        } else if (format == QType::FP4_E2M1_G256_FP32) {
             if (k % 256) throw std::invalid_argument("G256 RowGroupScale requires K%256=0");
             out.group_size         = 256;
             out.code_bytes_per_row = k / 2;
@@ -312,7 +305,7 @@ WeightStorageGeometry weight_storage_geometry(QType format, QuantLayout layout,
             out.code_bytes         = out.elements / 2;
         } else {
             throw std::invalid_argument(
-                "RowGroupScale requires MXFP8, FP4_E2M1_G256_FP32, INT4_G128_FP32, or INT4_G256_FP32");
+                "RowGroupScale requires MXFP8 or FP4_E2M1_G256_FP32");
         }
         out.scale_offset = aligned(out.code_bytes, 256);
     } else if (fp8_block) {

@@ -21,7 +21,6 @@ from .codecs.q8_paged import q8_paged_rows
 from .codecs.row_split import encode_row_split, split_row_planes
 from .formats import (
     DirectFormat,
-    Int4G128Format,
     Fp4G256Format,
     Fp8BlockFormat,
     Fp8RowFormat,
@@ -96,7 +95,7 @@ class TensorOutput:
         elif isinstance(self.format, Fp8BlockFormat):
             g = fp8_block_geometry(self.format, obj.shape)
             gaps = ((g.code_plane_bytes, g.scale_plane_offset),)
-        elif isinstance(self.format, (Mxfp8Format, Fp4G256Format, Int4G128Format)):
+        elif isinstance(self.format, (Mxfp8Format, Fp4G256Format)):
             g = row_group_scale_geometry(self.format, obj.shape)
             gaps = ((g.code_plane_bytes, g.scale_plane_offset),)
         elif isinstance(self.format, Nvfp4Format):
@@ -233,7 +232,7 @@ class TensorOutput:
                 g.scale_plane_offset + parent_row * g.groups_per_row,
                 memoryview(s.numpy()).cast("B"),
             )
-        elif isinstance(self.format, (Fp4G256Format, Int4G128Format)):
+        elif isinstance(self.format, Fp4G256Format):
             g = row_group_scale_geometry(self.format, obj.shape)
             q = _exact_uint8_matrix(codes, (rows, k // 2), f"{obj.format} codes")
             if scales.dtype != torch.float32 or tuple(scales.shape) != (
@@ -244,10 +243,7 @@ class TensorOutput:
                     f"{obj.format} scales must be FP32 with shape (rows, groups_per_row)"
                 )
             s = scales.detach().contiguous().cpu()
-            if isinstance(self.format, Fp4G256Format):
-                validate_fp4_g256_words(q, s)
-            elif not bool(torch.isfinite(s).all()) or bool((s < 0).any()):
-                raise ValueError("INT4 G128 requires finite nonnegative scales")
+            validate_fp4_g256_words(q, s)
             self.write_bytes(parent_row * (k // 2), memoryview(q.numpy()).cast("B"))
             self.write_bytes(
                 g.scale_plane_offset + parent_row * g.groups_per_row * 4,

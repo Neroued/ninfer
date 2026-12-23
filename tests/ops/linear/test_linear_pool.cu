@@ -275,8 +275,6 @@ TEST_CASE("Quantized linear pool candidates match the FP64 reference") {
         covered += verify_pool(dev, QType::FP4_E2M1_G256_FP32, 256, 1024, t, a8, 2.5e-2, 8.0e-2) ? 1 : 0;
         covered += verify_pool(dev, QType::INT8_ROW_FP32, 256, 1024, t, a8, 2.0e-2, 8.0e-2) ? 1 : 0;
         covered += verify_pool(dev, QType::INT4_ROW_FP32, 256, 1024, t, a8, 3.0e-2, 8.0e-2) ? 1 : 0;
-        covered += verify_pool(dev, QType::INT4_G128_FP32, 256, 1024, t, a8, 3.0e-2, 8.0e-2) ? 1 : 0;
-        covered += verify_pool(dev, QType::INT4_G256_FP32, 256, 1024, t, a8, 3.0e-2, 8.0e-2) ? 1 : 0;
     }
     // RowSplit K=320 has a padded stride of 384. Every advertised plan
     // must honor that stride even when all output tiles are complete.
@@ -419,7 +417,7 @@ TEST_CASE("Quantized A16Only linear pools cover long prefill beyond 4096 tokens"
     const auto& caps = common::target_capabilities();
     constexpr QType formats[] = {
         QType::FP4_E2M1_G256_FP32, QType::INT8_ROW_FP32, QType::INT4_ROW_FP32,
-        QType::INT4_G128_FP32, QType::INT4_G256_FP32, QType::FP8_E4M3FN_ROW_BF16,
+        QType::FP8_E4M3FN_ROW_BF16,
         QType::FP8_E4M3FN_BLOCK128X128_BF16, QType::FP8_E4M3FN_BLOCK128X128_FP32,
     };
     for (auto qt : formats) {

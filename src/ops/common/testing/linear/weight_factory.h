@@ -548,56 +548,6 @@ inline TestWeightBundle make_test_weight(const DeviceContext& dev, QType qtype, 
         return b;
     }
 
-    if (qtype == QType::INT4_G128_FP32 || qtype == QType::INT4_G256_FP32) {
-        const std::int32_t gsz = (qtype == QType::INT4_G128_FP32) ? 128 : 256;
-        if (k % gsz != 0) {
-            throw std::invalid_argument("INT4 group test weight requires k % group_size == 0");
-        }
-        const std::size_t code_bytes  = static_cast<std::size_t>(n) * static_cast<std::size_t>(k / 2);
-        const std::size_t scale_off   = common::align_up<256>(code_bytes);
-        const std::size_t groups      = static_cast<std::size_t>(n) * static_cast<std::size_t>(k / gsz);
-        const std::size_t scale_bytes = groups * sizeof(float);
-        const std::size_t total_bytes = scale_off + scale_bytes;
-        b.host_bytes.assign(total_bytes, 0);
-        auto* codes  = b.host_bytes.data();
-        auto* scales = reinterpret_cast<float*>(b.host_bytes.data() + scale_off);
-        for (std::size_t i = 0; i < code_bytes; ++i) {
-            const int q0  = static_cast<int>(splitmix64((2 * i) ^ seed) % 15ULL) - 7;
-            const int q1  = static_cast<int>(splitmix64((2 * i + 1) ^ seed) % 15ULL) - 7;
-            const auto n0 = static_cast<std::uint8_t>(q0 & 0x0f);
-            const auto n1 = static_cast<std::uint8_t>(q1 & 0x0f);
-            codes[i]      = static_cast<std::uint8_t>(n0 | (n1 << 4));
-        }
-        for (std::size_t g = 0; g < groups; ++g) {
-            scales[g] = (extent / 7.0F) * uniform_f32(g, seed ^ 0x51ca1eULL, 0.5F, 1.5F);
-        }
-        b.dev_buf = DeviceBuffer(dev_id, total_bytes);
-        detail::upload_bytes_sync(dev, b.dev_buf, b.host_bytes);
-        auto* dp                 = reinterpret_cast<std::uint8_t*>(b.dev_buf.data());
-        b.weight.memory_kind     = MemoryKind::Device;
-        b.weight.device_id       = dev_id;
-        b.weight.payload         = dp;
-        b.weight.payload_bytes   = total_bytes;
-        b.weight.qtype           = qtype;
-        b.weight.group_size      = static_cast<std::uint32_t>(gsz);
-        b.weight.group           = gsz;
-        b.weight.layout          = QuantLayout::RowGroupScale;
-        b.weight.qdata           = dp;
-        b.weight.scales          = dp + scale_off;
-        b.weight.scale_dtype     = DType::FP32;
-        b.weight.n = b.weight.shape[0] = b.weight.padded_shape[0] = n;
-        b.weight.k = b.weight.shape[1] = b.weight.padded_shape[1] = k;
-        b.weight.ndim        = 2;
-        b.model_weight_bytes = code_bytes + scale_bytes;
-        if (host_mirror) {
-            b.host_view = {qtype, QuantLayout::RowGroupScale, n, k, k, codes, nullptr, scales, 1.0F};
-        } else {
-            b.host_bytes.clear();
-            b.host_bytes.shrink_to_fit();
-        }
-        return b;
-    }
-
     throw std::invalid_argument("make_test_weight: unsupported QType");
 }
 

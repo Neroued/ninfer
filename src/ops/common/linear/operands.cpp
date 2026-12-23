@@ -150,16 +150,6 @@ void validate_device_weight_2d(const Weight& w, const char* op_name) {
             throw std::invalid_argument(std::string(op_name) + ": INT4_ROW_FP32 weight requires RowScale layout, scales, and K%2==0");
         }
         break;
-    case QType::INT4_G128_FP32:
-        if (w.layout != QuantLayout::RowGroupScale || !w.scales || (w.k % 128) != 0) {
-            throw std::invalid_argument(std::string(op_name) + ": INT4_G128_FP32 weight requires RowGroupScale layout, scales, and K%128==0");
-        }
-        break;
-    case QType::INT4_G256_FP32:
-        if (w.layout != QuantLayout::RowGroupScale || !w.scales || (w.k % 256) != 0) {
-            throw std::invalid_argument(std::string(op_name) + ": INT4_G256_FP32 weight requires RowGroupScale layout, scales, and K%256==0");
-        }
-        break;
     case QType::NVFP4:
     case QType::NVFP4_MUL:
         if (w.layout != QuantLayout::BlockScaleK16M128x4 || !w.scales) {

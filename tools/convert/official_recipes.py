@@ -6,6 +6,7 @@ from .deepseek_v41 import deepseek_v41_f4f8, deepseek_v41_spark_exl3
 from .methods import (
     AuxiliaryValue,
     cast_direct,
+    fp4_g256_lp,
     fp4_g256_mse,
     fp8_row_maxabs,
     fp8_block_maxabs,
@@ -785,7 +786,7 @@ def _glm_hf_experts(model, recipe, prefix, placement, *, perf):
             parts,
             shape=shape,
             format="fp4_e2m1_g256_fp32" if perf else FP8_BLOCK_FP32,
-            method=fp4_g256_mse if perf else import_encoded,
+            method=fp4_g256_lp if perf else import_encoded,
             order=(*placement, order),
         )
     recipe.assign(prefix + "*", activation_policy="AllowA8")
@@ -801,6 +802,11 @@ def _glm5next_recipe(model, recipe, *, perf):
         default_proposal_format=FP8,
         convolution_order="tap_then_qkv_channels",
     )
+    if perf:
+        recipe.provenance.update(
+            fp4_g256="lp3.0",
+            fp8_row="src_block_zero_clip",
+        )
     recipe.place("text/*", (0,))
     if "vision" in model.components:
         recipe.place("vision/*", (1,))

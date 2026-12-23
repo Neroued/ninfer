@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import torch
 
 from .fp8_row import quantize_fp32_rows
+from .lp_quant import QuantDiagnostics, _eta, _p95, estimate_top01_threshold
 
 
 @dataclass(frozen=True, slots=True)
@@ -15,9 +16,40 @@ class BlockScaledFp8Words:
     scales: torch.Tensor
 
 
+def _fp32_block_diagnostics(
+    groups: torch.Tensor, words: torch.Tensor, scales: torch.Tensor
+) -> QuantDiagnostics:
+    threshold = estimate_top01_threshold(groups)
+    v = groups.double()
+    y = (words.view(torch.float8_e4m3fn).float() * scales[:, None]).double()
+    err = (v - y).square()
+    relative = torch.where(v != 0, ((v - y) / v).abs(), 0.0)
+    top = (v.abs() >= threshold) & (threshold >= 0)
+    eta = _eta(groups)
+    chop = relative.gather(1, groups.abs().argmax(1, keepdim=True)).flatten().float()
+    return QuantDiagnostics(
+        signal=v.square().sum().item(),
+        noise=err.sum().item(),
+        reconstructed=y.square().sum().item(),
+        dot=(v * y).sum().item(),
+        max_relative=relative.max().item() if relative.numel() else 0.0,
+        top01_ref_sq=v[top].square().sum().item(),
+        top01_err_sq=err[top].sum().item(),
+        top01_threshold=threshold,
+        unit_eta=eta,
+        unit_peak_chop=chop,
+        eta_p95=_p95(eta),
+        peak_chop_p95=_p95(chop),
+    )
+
+
 def quantize_blocks(
-    weight: torch.Tensor, *, scale_format: str = "bf16", phase_mode: str = "maxabs"
-) -> BlockScaledFp8Words:
+    weight: torch.Tensor,
+    *,
+    scale_format: str = "bf16",
+    phase_mode: str = "maxabs",
+    return_diagnostics: bool = False,
+) -> BlockScaledFp8Words | tuple[BlockScaledFp8Words, QuantDiagnostics]:
     """Encode BF16/FP32 ``[N,K]`` values; both axes contain complete 128 tiles."""
 
     if weight.dtype not in (torch.bfloat16, torch.float32) or weight.dim() != 2:
@@ -37,6 +69,7 @@ def quantize_blocks(
         raise ValueError("FP8 block scale_format must be bf16 or fp32")
     if phase_mode not in ("maxabs", "pow2", "pow2_zero_clip"):
         raise ValueError("FP8 block phase_mode must be maxabs or pow2")
+    diag = None
     if scale_format == "fp32" and phase_mode == "maxabs":
         peak = groups.abs().amax(1)
         if not bool(torch.isfinite(peak).all()):
@@ -45,9 +78,16 @@ def quantize_blocks(
         z = groups / torch.where(scales > 0, scales, 1.0)[:, None]
         words = z.clamp(-448, 448).to(torch.float8_e4m3fn).view(torch.uint8)
         words[peak == 0] = 0
+        if return_diagnostics:
+            diag = _fp32_block_diagnostics(groups, words, scales)
     else:
-        encoded = quantize_fp32_rows(groups, phase_mode=phase_mode)
+        encoded = quantize_fp32_rows(
+            groups, phase_mode=phase_mode, return_diagnostics=return_diagnostics
+        )
+        if return_diagnostics:
+            encoded, diag = encoded
         words = encoded.codes
         scales = encoded.scales.float() if scale_format == "fp32" else encoded.scales
     codes = words.reshape(rows, columns, 128, 128).permute(0, 2, 1, 3).reshape(n, k)
-    return BlockScaledFp8Words(codes, scales.reshape(rows, columns))
+    result = BlockScaledFp8Words(codes, scales.reshape(rows, columns))
+    return (result, diag) if return_diagnostics else result

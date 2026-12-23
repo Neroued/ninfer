@@ -347,7 +347,13 @@ class ConversionTest(unittest.TestCase):
             s = self.official["mtp.0.attn.wq_a.scale"].float()
             ref = x * s.repeat_interleave(32, 0).repeat_interleave(32, 1)
             recon = dequantize_fp8_row_scaled(data, obj.shape)
-            self.assertLess(float((recon - ref).norm() / ref.norm()), 0.05)
+            self.assertLess(float((recon - ref).norm() / ref.norm()), 1e-5)
+            report = json.loads((self.root / "f4f8.ninfer.conversion.json").read_text())
+            self.assertIn("quantization_diagnostics", report)
+            jobs = {p: j for j in report["methods"] for p in j["parameters"]}
+            for key in ("eta_p95", "top01_rel", "top01_mse_share", "peak_chop_p95", "status"):
+                self.assertIn(key, jobs["text/layers/0/ffn/experts/w2"]["quantization"])
+                self.assertIn(key, jobs["dspark/layers/0/attn/wq_a"]["quantization"])
             for parent in ("text", "dspark"):
                 obj, data = self.tensor(art, f"{parent}/layers/0/ffn/experts/w2")
                 self.assertEqual(obj.format, "fp4_e2m1_g256_fp32")
@@ -412,24 +418,31 @@ class ConversionTest(unittest.TestCase):
     def test_scale_search(self):
         data = torch.randn(3, 512, generator=torch.Generator().manual_seed(93))
         data[0, :256] = 0
-        for source in (None, torch.rand(3, 16, generator=torch.Generator().manual_seed(42))):
-            words = quantize_fp4_g256(data, source)
-            for i, group in enumerate(data.reshape(-1, 256).double()):
-                candidates = group.abs().max() / 6 * torch.arange(16, 33) / 32
-                extra = (
-                    group.view(8, 32).abs().amax(-1) / 6
-                    if source is None
-                    else source.reshape(-1, 8)[i]
+        for lp in (3.0, 2.0):
+            for source in (None, torch.rand(3, 16, generator=torch.Generator().manual_seed(42))):
+                words = (
+                    quantize_fp4_g256(data, source)
+                    if lp == 3.0
+                    else quantize_fp4_g256(data, source, lp=lp)
                 )
-                candidates = torch.cat([candidates, extra])
-                levels = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6]).double()
+                for i, group in enumerate(data.reshape(-1, 256).double()):
+                    candidates = group.abs().max() / 6 * torch.arange(16, 33) / 32
+                    extra = (
+                        group.view(8, 32).abs().amax(-1) / 6
+                        if source is None
+                        else source.reshape(-1, 8)[i]
+                    )
+                    candidates = torch.cat([candidates, extra])
+                    levels = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6]).double()
 
-                def error(scales):
-                    distances = group.abs() - scales[:, None, None] * levels[:, None]
-                    return distances.square().amin(1).sum(-1)
+                    def error(scales):
+                        distances = (group.abs() - scales[:, None, None] * levels[:, None]).abs()
+                        return distances.pow(lp).amin(1).sum(-1)
 
-                selected = words.scales.flatten()[i : i + 1]
-                self.assertLessEqual(error(selected).item(), error(candidates).min().item() + 1e-5)
+                    selected = words.scales.flatten()[i : i + 1]
+                    self.assertLessEqual(
+                        error(selected).item(), error(candidates).min().item() + 1e-5
+                    )
 
 
 @unittest.skipUnless(os.getenv("DSV41_REF_DIR"), "requires published DSV41_REF_DIR metadata")

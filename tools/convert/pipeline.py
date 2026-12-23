@@ -141,6 +141,36 @@ def convert(
                 for i, file in enumerate(writer.directory.files)
             ]
             report["payload_bytes"] = writer.directory.payload_bytes
+        diag_counts = Counter()
+        alerts, warnings = [], []
+        for entry in report["methods"]:
+            q = entry.get("quantization")
+            if isinstance(q, dict) and "status" in q:
+                status = q["status"]
+                diag_counts[status] += 1
+                summary_item = {
+                    "object": entry["object"],
+                    "parameters": list(entry["parameters"]),
+                    "format": entry["format"],
+                    "eta_p95": q["eta_p95"],
+                    "top01_rel": q["top01_rel"],
+                    "top01_mse_share": q["top01_mse_share"],
+                    "peak_chop_p95": q["peak_chop_p95"],
+                }
+                if status == "alert":
+                    alerts.append(summary_item)
+                elif status == "warn":
+                    warnings.append(summary_item)
+        if diag_counts:
+            report["quantization_diagnostics"] = {
+                "counts": {
+                    "ok": diag_counts["ok"],
+                    "warn": diag_counts["warn"],
+                    "alert": diag_counts["alert"],
+                },
+                "alerts": alerts,
+                "warnings": warnings,
+            }
         report["seconds"] = time.perf_counter() - start
         temporary = Path(str(report_path) + ".tmp")
         try:

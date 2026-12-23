@@ -17,7 +17,7 @@ from math import prod
 
 import torch
 
-from .methods import fp8_row_maxabs, import_encoded
+from .methods import QuantizationStats, fp8_row_maxabs, import_encoded
 from .model import Model, Parameter
 from .quantization.fp4_g256 import quantize_fp4_g256
 from .resources import TOKENIZER_RESOURCES, load_resources
@@ -357,6 +357,7 @@ def requantize_mxfp4(request):
     if source.encoding() != "mxfp4" or request.target.format != FP4:
         raise ValueError("expected MXFP4 to FP4 G256 conversion")
     chunk = request.chunk_rows(k * 4)
+    stats = QuantizationStats()
     levels = torch.tensor(
         [0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6],
         device=request.device,
@@ -377,10 +378,13 @@ def requantize_mxfp4(request):
                 scales = torch.exp2(words.scales.to(request.device).float() - 127)
                 values = levels[nibbles.long()].reshape(end - begin, -1, 32)
                 values = (values * scales.unsqueeze(-1)).reshape(end - begin, k)
-                result = quantize_fp4_g256(values, scales)
+                result, diag = quantize_fp4_g256(
+                    values, scales, return_diagnostics=True
+                )
+                stats.merge_diagnostics(diag)
                 output.write_codes(begin, result.codes.cpu(), result.scales.cpu(), matrix=matrix)
 
-    return request.job(produce=produce)
+    return request.job(produce=produce, statistics=stats)
 
 
 def _source_identity(store):
@@ -410,6 +414,8 @@ def _configure(model, recipe, sources, routed):
         if tokenizer and tokenizer != identities["base"].get("tokenizer.json"):
             raise ValueError("EXL3 tokenizer differs from base")
     recipe.provenance.update(mapping="deepseek_v41", accounting=summary, source_sha256=identities)
+    if routed == FP4:
+        recipe.provenance.update(fp4_g256="lp3.0", fp8_row="pow2_zero_clip")
     for field in fields:
         name = field.name
         if name in banks:

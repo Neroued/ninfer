@@ -46,7 +46,7 @@ ninfer_add_gpu_test(test_gpu_execution_e2e
 if(TARGET ninfer_ops_moe AND TARGET ninfer_ops_base)
   ninfer_add_gpu_test(test_moe_local_offload
     SOURCES test_moe_local_offload.cu
-    LIBS ninfer_device ninfer_comm ninfer_ops_moe ninfer_ops_base
+    LIBS ninfer_device ninfer_comm ninfer_ops_moe ninfer_ops_base ninfer_ops_weight_preparer
     TIMEOUT 180
   )
 endif()

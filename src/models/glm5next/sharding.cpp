@@ -598,7 +598,8 @@ void register_moe_block(const artifact::Reader& reader, const TextConfig& tc,
             "glm5next: MoE experts/intermediate/shared must be divisible by ep/etp");
     }
 
-    add_spec(dev_specs, prefix + "moe/router", {E, H}, stage_replicated(role, layer_idx));
+    add_spec(dev_specs, prefix + "moe/router", {E, H}, stage_replicated(role, layer_idx),
+             WeightUsage::LinearMatrix);
     add_spec(dev_specs, prefix + "moe/correction_bias", {E}, stage_replicated(role, layer_idx));
 
     // Shared expert sharded over ETP to fuse cleanly into the MoE backend's reduction domain.

@@ -67,6 +67,41 @@ void append_row_range_from_binding(const Reader& reader, const ParameterReferenc
     }
 }
 
+bool layout_supports_3d_bank_shape(const WeightGeometry& src, const Shape& local_shape) noexcept {
+    if (local_shape.size() != 3U) { return false; }
+    switch (src.layout) {
+    case QuantLayout::Contiguous:
+    case QuantLayout::RowScale:
+    case QuantLayout::RowGroupScale:
+        return true;
+    case QuantLayout::BlockScaleM128K128:
+        return src.format == QType::FP8_E4M3FN_BLOCK128X128_FP32 || (local_shape[1] % 128U) == 0U;
+    case QuantLayout::BlockScaleM64K64:
+        return (local_shape[1] % 64U) == 0U;
+    case QuantLayout::BlockScaleK16M128x4:
+    case QuantLayout::BatchedBlockScaleK16M128x4:
+    case QuantLayout::Exl3TileNMajor:
+    case QuantLayout::Exl3TileKMajor:
+        return (local_shape[1] % 128U) == 0U;
+    case QuantLayout::Csf32:
+        return (local_shape[1] % 32U) == 0U;
+    default:
+        return false;
+    }
+}
+
+Shape effective_slice_shape(const Reader& reader, const Shape& local_shape,
+                            std::span<const MatrixSlice> slices) {
+    Shape slice_shape = local_shape;
+    if (!slices.empty() && slice_shape.size() == 3U) {
+        const auto& src = reader.geometry(slices[0].object);
+        if (src.shape.size() == 2U && !layout_supports_3d_bank_shape(src, slice_shape)) {
+            slice_shape = {slice_shape[0] * slice_shape[1], slice_shape[2]};
+        }
+    }
+    return slice_shape;
+}
+
 } // namespace
 
 std::optional<EncodedTensor> compile_rank_assignment(const Reader& reader,
@@ -76,10 +111,23 @@ std::optional<EncodedTensor> compile_rank_assignment(const Reader& reader,
 
     if (assignment.ownership == model::WeightOwnership::Whole) {
         if (parameter.binding.whole_object) {
-            return whole_tensor(reader, parameter.binding.parts.at(0).object);
+            auto out = whole_tensor(reader, parameter.binding.parts.at(0).object);
+            if (assignment.local_shape.size() == 3U && out.geometry.shape.size() == 2U &&
+                layout_supports_3d_bank_shape(out.geometry, assignment.local_shape)) {
+                auto reshaped = weight_geometry(out.geometry.format, out.geometry.layout,
+                                                assignment.local_shape);
+                if (reshaped.bytes == out.geometry.bytes &&
+                    reshaped.code_bytes == out.geometry.code_bytes &&
+                    reshaped.scale_offset == out.geometry.scale_offset &&
+                    reshaped.scale_bytes == out.geometry.scale_bytes) {
+                    out.geometry = std::move(reshaped);
+                }
+            }
+            return out;
         }
-        return slice_tensor(reader, assignment.local_shape,
-                            slices_for_whole_binding(reader, parameter));
+        auto whole_slices = slices_for_whole_binding(reader, parameter);
+        const auto shape  = effective_slice_shape(reader, assignment.local_shape, whole_slices);
+        return slice_tensor(reader, shape, whole_slices);
     }
 
     const auto& global_shape = parameter.shape;
@@ -143,14 +191,7 @@ std::optional<EncodedTensor> compile_rank_assignment(const Reader& reader,
         } else {
             throw ArtifactError(parameter.name + ": unsupported slice_axis for tensor rank");
         }
-        // Physical quantized expert bank storage in v3 artifacts may be 2D [E*M, K];
-        // match the source object rank when constructing the sliced EncodedTensor while
-        // preserving 3D logical assignment.local_shape for ExpertBankDeviceView binding.
-        Shape slice_shape = assignment.local_shape;
-        if (!slices.empty() && slice_shape.size() == 3U &&
-            reader.geometry(slices[0].object).shape.size() == 2U) {
-            slice_shape = {slice_shape[0] * slice_shape[1], slice_shape[2]};
-        }
+        const auto slice_shape = effective_slice_shape(reader, assignment.local_shape, slices);
         return slice_tensor(reader, slice_shape, slices);
     }
 
@@ -201,11 +242,7 @@ std::optional<EncodedTensor> compile_rank_assignment(const Reader& reader,
                 }
             }
         }
-        Shape slice_shape = assignment.local_shape;
-        if (!slices.empty() && slice_shape.size() == 3U &&
-            reader.geometry(slices[0].object).shape.size() == 2U) {
-            slice_shape = {slice_shape[0] * slice_shape[1], slice_shape[2]};
-        }
+        const auto slice_shape = effective_slice_shape(reader, assignment.local_shape, slices);
         return slice_tensor(reader, slice_shape, slices);
     }
 

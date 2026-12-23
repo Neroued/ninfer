@@ -15,9 +15,36 @@
 
 namespace ninfer {
 
+struct ExpertMatrixPrepPlan {
+    std::uint64_t total_bytes   = 0;
+    std::uint64_t scratch_bytes = 0;
+    PreparedWeightMeta meta{};
+};
+
+struct ExpertMatrixPreparer {
+    virtual ~ExpertMatrixPreparer() = default;
+    [[nodiscard]] virtual ExpertMatrixPrepPlan
+    plan(const WeightGeometry& single_expert_geometry) const = 0;
+    virtual void prepare(const WeightParent& single_expert_parent, MemorySpan mutable_device_bytes,
+                         MemorySpan scratch, const ExecutionView& stream) const = 0;
+};
+
+struct ExpertMatrixPreparedLayout {
+    std::size_t base_offset      = 0;
+    std::size_t total_bytes      = 0;
+    std::size_t raw_scale_offset = 0;
+    std::size_t scratch_bytes    = 0;
+    PreparedWeightMeta meta{};
+
+    friend bool operator==(const ExpertMatrixPreparedLayout&,
+                           const ExpertMatrixPreparedLayout&) = default;
+};
+
 struct ExpertBankCacheLayout {
     ExpertMatrixEntryLayout gate_up;
     ExpertMatrixEntryLayout down;
+    ExpertMatrixPreparedLayout gate_up_prep;
+    ExpertMatrixPreparedLayout down_prep;
     std::size_t entry_bytes   = 0;
     std::size_t payload_bytes = 0;
     std::size_t first_entry   = 0;
@@ -45,9 +72,10 @@ struct ExpertCacheRequirements {
     ExpertCacheConfig config;
     std::vector<ExpertBankCacheLayout> banks;
     std::size_t entry_count   = 0;
-    std::size_t offset_bytes  = 0;
-    std::size_t divisor_bytes = 0;
-    std::size_t pinned_bytes  = 0;
+    std::size_t offset_bytes           = 0;
+    std::size_t divisor_bytes          = 0;
+    std::size_t pinned_bytes           = 0;
+    std::size_t max_prep_scratch_bytes = 0;
 
     friend bool operator==(const ExpertCacheRequirements&,
                            const ExpertCacheRequirements&) = default;
@@ -106,9 +134,11 @@ struct ExpertCacheUsage {
 };
 
 [[nodiscard]] ExpertCacheRequirements
-describe_expert_cache(std::span<const ExpertBankSource> sources, const ExpertCacheConfig& config);
+describe_expert_cache(std::span<const ExpertBankSource> sources, const ExpertCacheConfig& config,
+                      const ExpertMatrixPreparer* preparer = nullptr);
 [[nodiscard]] ExpertCacheRequirements
-describe_expert_cache(std::span<const ExpertBankCacheSpec> banks, const ExpertCacheConfig& config);
+describe_expert_cache(std::span<const ExpertBankCacheSpec> banks, const ExpertCacheConfig& config,
+                      const ExpertMatrixPreparer* preparer = nullptr);
 
 // Asynchronous PCIe expert cache for single-GPU host-offload models.
 // All handoffs require explicit streams outside CUDA Graph capture.
@@ -120,7 +150,8 @@ public:
     ExpertCache(std::span<const ExpertBankSource> sources,
                 const ExpertCacheRequirements& requirements, const DeviceContext& device,
                 ExecutionView upload, std::span<const ExpertPlacement> fixed = {},
-                std::function<void(bool)> busy_callback = {});
+                std::function<void(bool)> busy_callback         = {},
+                std::shared_ptr<ExpertMatrixPreparer> preparer = {});
     ~ExpertCache();
 
     ExpertCache(const ExpertCache&)            = delete;

@@ -1,7 +1,9 @@
 #include <doctest.h>
 
+#include "ninfer/ops/weight_preparer.h"
 #include "ninfer/comm/moe.h"
 #include "ninfer/core/buffer.h"
+#include "ninfer/core/transfer.h"
 #include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/expert_cache.h"
@@ -42,24 +44,7 @@ void fill_bf16_random(std::vector<std::uint16_t>& dst, std::mt19937& rng, float 
 }
 
 
-Weight make_bf16_weight(const DeviceBuffer& buf, std::uint32_t rows, std::uint32_t cols) {
-    Weight w{};
-    w.memory_kind   = MemoryKind::Device;
-    w.device_id     = buf.device_id();
-    w.payload       = buf.data();
-    w.payload_bytes = buf.size();
-    w.qtype         = QType::BF16;
-    w.layout        = QuantLayout::Contiguous;
-    w.ndim          = 2;
-    w.shape[0]      = static_cast<std::int32_t>(rows);
-    w.shape[1]      = static_cast<std::int32_t>(cols);
-    w.padded_shape[0] = static_cast<std::int32_t>(rows);
-    w.padded_shape[1] = static_cast<std::int32_t>(cols);
-    w.qdata         = buf.data();
-    w.n             = static_cast<std::int32_t>(rows);
-    w.k             = static_cast<std::int32_t>(cols);
-    return w;
-}
+
 
 } // namespace
 
@@ -133,13 +118,34 @@ TEST_CASE("LocalOffloadMoeBackend hybrid GPU+CPU, cold CPU, and pure GPU paging 
     bank_src.gate_up_upload = gu_reg.view();
     bank_src.down_upload    = dn_reg.view();
 
+    const auto preparer = ops::make_weight_preparer();
+    std::vector<DeviceBuffer> prep_storage;
+    const auto upload_prepared = [&](const WeightGeometry& g, const void* host_ptr,
+                                     WeightUsage usage) -> WeightParent {
+        const auto plan = preparer ? preparer->plan_device_weight(g, usage)
+                                   : artifact::WeightPrepPlan{g.bytes, 0U, {}};
+        const MemorySpan dst_span =
+            prep_storage
+                .emplace_back(0, std::max<std::size_t>(g.bytes, static_cast<std::size_t>(plan.total_bytes)))
+                .span();
+        copy_bytes(dst_span.subspan(0, g.bytes),
+                   {reinterpret_cast<const std::byte*>(host_ptr), g.bytes, MemoryKind::Cpu, -1}, exec);
+        WeightParent parent{g, MemoryKind::Device, 0, dst_span.data, {}};
+        if (preparer && plan.meta.storage_tag != 0U) {
+            MemorySpan scratch_span{};
+            if (plan.scratch_bytes > 0U) {
+                scratch_span =
+                    prep_storage.emplace_back(0, static_cast<std::size_t>(plan.scratch_bytes)).span();
+            }
+            preparer->prepare_device_weight(parent, usage, dst_span, scratch_span, exec);
+            parent.prepared = plan.meta;
+        }
+        return parent;
+    };
+
     // Device resident WeightParents for ground-truth LocalResidentMoeBackend
-    DeviceBuffer d_gu(0, gu_geom.bytes);
-    DeviceBuffer d_dn(0, dn_geom.bytes);
-    d_gu.copy_from_host(h_gu.data(), gu_geom.bytes);
-    d_dn.copy_from_host(h_dn.data(), dn_geom.bytes);
-    WeightParent gu_dev_parent{gu_geom, MemoryKind::Device, 0, d_gu.data(), {}};
-    WeightParent dn_dev_parent{dn_geom, MemoryKind::Device, 0, d_dn.data(), {}};
+    const WeightParent gu_dev_parent = upload_prepared(gu_geom, h_gu.data(), WeightUsage::ExpertBank);
+    const WeightParent dn_dev_parent = upload_prepared(dn_geom, h_dn.data(), WeightUsage::ExpertBank);
     const ExpertBankDeviceView resident_bank =
         device_expert_bank(bind_weight_bank(gu_dev_parent, gu_bank_layout),
                            bind_weight_bank(dn_dev_parent, dn_bank_layout));
@@ -151,16 +157,12 @@ TEST_CASE("LocalOffloadMoeBackend hybrid GPU+CPU, cold CPU, and pure GPU paging 
                                             std::array<std::uint64_t, 2>{2U * I_s, H});
     const auto sh_dn_geom = weight_geometry(QType::BF16, QuantLayout::Contiguous,
                                             std::array<std::uint64_t, 2>{H, I_s});
-    DeviceBuffer d_rt(0, rt_geom.bytes);
-    DeviceBuffer d_sh_gu(0, sh_gu_geom.bytes);
-    DeviceBuffer d_sh_dn(0, sh_dn_geom.bytes);
-    d_rt.copy_from_host(h_router.data(), rt_geom.bytes);
-    d_sh_gu.copy_from_host(h_sh_gu.data(), sh_gu_geom.bytes);
-    d_sh_dn.copy_from_host(h_sh_dn.data(), sh_dn_geom.bytes);
-
-    Weight w_rt    = make_bf16_weight(d_rt, E + 1U, H);
-    Weight w_sh_gu = make_bf16_weight(d_sh_gu, 2U * I_s, H);
-    Weight w_sh_dn = make_bf16_weight(d_sh_dn, H, I_s);
+    const WeightParent rt_parent    = upload_prepared(rt_geom, h_router.data(), WeightUsage::LinearMatrix);
+    const WeightParent sh_gu_parent = upload_prepared(sh_gu_geom, h_sh_gu.data(), WeightUsage::LinearMatrix);
+    const WeightParent sh_dn_parent = upload_prepared(sh_dn_geom, h_sh_dn.data(), WeightUsage::LinearMatrix);
+    const Weight w_rt    = native_weight({rt_geom.shape, {{&rt_parent, 0, rt_geom.elements}}});
+    const Weight w_sh_gu = native_weight({sh_gu_geom.shape, {{&sh_gu_parent, 0, sh_gu_geom.elements}}});
+    const Weight w_sh_dn = native_weight({sh_dn_geom.shape, {{&sh_dn_parent, 0, sh_dn_geom.elements}}});
 
     DeviceBuffer d_x(0, h_x.size() * sizeof(std::uint16_t));
     DeviceBuffer d_res(0, h_res.size() * sizeof(std::uint16_t));
@@ -180,12 +182,14 @@ TEST_CASE("LocalOffloadMoeBackend hybrid GPU+CPU, cold CPU, and pure GPU paging 
     cfg.capacity_bytes     = 8U * 1024U * 1024U;
     cfg.upload_slots       = 3;
     cfg.max_in_flight_uses = 4;
-    const auto cache_req   = describe_expert_cache(sources, cfg);
+    auto expert_preparer = ops::make_expert_matrix_preparer();
+    const auto cache_req = describe_expert_cache(sources, cfg, expert_preparer.get());
     const std::size_t entry_bytes = cache_req.banks[0].entry_bytes;
 
     std::vector<bool> busy_transitions;
     ExpertCache cache(sources, cache_req, ctx, ctx.transfer_view(), {},
-                      [&](bool busy) { busy_transitions.push_back(busy); });
+                      [&](bool busy) { busy_transitions.push_back(busy); },
+                      std::move(expert_preparer));
 
     // Reference: LocalResidentMoeBackend
     comm::MoeTopologySpec base_spec{};

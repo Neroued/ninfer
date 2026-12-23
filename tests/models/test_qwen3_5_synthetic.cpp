@@ -15,6 +15,8 @@
 #include "qwen3_5/program/internal.h"
 #include "qwen3_5/program/register.h"
 #include "qwen3_5/weights.h"
+#include "ninfer/ops/linear/linear.h"
+#include "ninfer/ops/weight_preparer.h"
 #include "ninfer/artifact/reader.h"
 #include "ninfer/artifact/schema.h"
 #include "ninfer/comm/moe.h"
@@ -1081,11 +1083,54 @@ TEST_CASE("Qwen3.5 pipeline stages share the tied vocabulary shard without repea
                            exec);
                 return values;
             };
-            const auto rows = read(w, 0);
-            CHECK(rows == read(stem.token_embedding, head.vocab_shard_begin));
-            CHECK(rows.front() != 0);
+            const auto expected = read(stem.token_embedding, head.vocab_shard_begin);
+            CHECK(expected.front() != 0);
+            if (w.prepared.storage_tag == 0U) {
+                const auto rows = read(w, 0);
+                CHECK(rows == expected);
+            } else {
+                constexpr int probe_cols = 4;
+                std::vector<std::uint16_t> x_host(static_cast<std::size_t>(w.k) * probe_cols);
+                for (int c = 0; c < probe_cols; ++c) {
+                    for (int k_i = 0; k_i < w.k; ++k_i) {
+                        const float v = ((k_i + 7 * c) % 13 == 0) ? 1.0F
+                                      : ((k_i + 3 * c) % 17 == 0) ? -0.5F
+                                                                  : 0.0F;
+                        x_host[static_cast<std::size_t>(c) * w.k + k_i] = f32_to_bf16(v);
+                    }
+                }
+                DeviceBuffer x_dev(0, x_host.size() * sizeof(std::uint16_t));
+                DeviceBuffer y_dev(0, static_cast<std::size_t>(w.n) * probe_cols * sizeof(std::uint16_t));
+                copy_bytes(x_dev.span(),
+                           {reinterpret_cast<const std::byte*>(x_host.data()), x_dev.size()}, exec);
+                Tensor x_t(x_dev.span(), DType::BF16, {w.k, probe_cols});
+                Tensor y_t(y_dev.span(), DType::BF16, {w.n, probe_cols});
+                DeviceBuffer ws_dev(0, 4U * 1024U * 1024U);
+                WorkspaceArena ws(ws_dev.span());
+                ops::linear(x_t, w, y_t, ops::ActivationPolicy::A16Only, ws, exec);
+                device.synchronize();
+                std::vector<std::uint16_t> y_host(static_cast<std::size_t>(w.n) * probe_cols);
+                copy_bytes({reinterpret_cast<std::byte*>(y_host.data()), y_dev.size(), MemoryKind::Cpu},
+                           ConstMemorySpan{y_dev.data(), y_dev.size(), MemoryKind::Device, 0}, exec);
+                auto bf16_f32 = [](std::uint16_t bits) -> float {
+                    return std::bit_cast<float>(static_cast<std::uint32_t>(bits) << 16);
+                };
+                float max_err = 0.0F;
+                for (int c = 0; c < probe_cols; ++c) {
+                    for (int r = 0; r < w.n; ++r) {
+                        float acc = 0.0F;
+                        for (int k_i = 0; k_i < w.k; ++k_i) {
+                            acc += bf16_f32(expected[static_cast<std::size_t>(r) * w.k + k_i]) *
+                                   bf16_f32(x_host[static_cast<std::size_t>(c) * w.k + k_i]);
+                        }
+                        const float got = bf16_f32(y_host[static_cast<std::size_t>(c) * w.n + r]);
+                        max_err = std::max(max_err, std::abs(got - acc));
+                    }
+                }
+                CHECK(max_err <= 1e-2F);
+            }
             if (draft) {
-                CHECK(rows == read(head.mtp_token_embedding, head.vocab_shard_begin));
+                CHECK(expected == read(head.mtp_token_embedding, head.vocab_shard_begin));
             }
         }
     }
@@ -1426,7 +1471,9 @@ TEST_CASE("Shared DFlash selects causal or symmetric drafts and resolves global 
         copy_bytes(span, {reinterpret_cast<const std::byte*>(data.data()), bytes}, exec);
         return span;
     };
-    const auto matrix = [&](int n, int k, const auto& init, QType type = QType::BF16) {
+    const auto preparer = ops::make_weight_preparer();
+    const auto matrix = [&](int n, int k, const auto& init, QType type = QType::BF16,
+                            WeightUsage usage = WeightUsage::LinearMatrix) {
         const auto layout = type == QType::BF16 ? QuantLayout::Contiguous : QuantLayout::RowSplit;
         auto g            = weight_geometry(type, layout,
                                             std::array<std::uint64_t, 2>{static_cast<std::uint64_t>(n),
@@ -1441,7 +1488,23 @@ TEST_CASE("Shared DFlash selects causal or symmetric drafts and resolves global 
             std::fill_n(reinterpret_cast<std::uint16_t*>(data.data() + g.scale_offset),
                         g.scale_bytes / 2, 0x3800);
         }
-        const WeightParent parent{g, MemoryKind::Device, 0, upload(data).data, {}};
+        const auto prep = preparer ? preparer->plan_device_weight(g, usage)
+                                   : artifact::WeightPrepPlan{g.bytes, 0U, {}};
+        auto dst = storage.emplace_back(
+            0, std::max<std::size_t>(g.bytes, static_cast<std::size_t>(prep.total_bytes))).span();
+        copy_bytes(dst.subspan(0, g.bytes), {data.data(), g.bytes}, exec);
+        WeightParent parent{g, MemoryKind::Device, 0, dst.data, {}};
+        if (preparer && prep.meta.storage_tag != 0U) {
+            DeviceBuffer scratch;
+            MemorySpan scratch_span{};
+            if (prep.scratch_bytes > 0U) {
+                scratch      = DeviceBuffer(0, static_cast<std::size_t>(prep.scratch_bytes));
+                scratch_span = scratch.span();
+            }
+            preparer->prepare_device_weight(parent, usage, dst, scratch_span, exec);
+            parent.prepared = prep.meta;
+            device.synchronize();
+        }
         return native_weight({g.shape, {{&parent, 0, g.elements}}});
     };
     const auto zero = [](int) { return 0; };
@@ -1461,7 +1524,8 @@ TEST_CASE("Shared DFlash selects causal or symmetric drafts and resolves global 
     // Anchor embedding +1, masks -1. The first residual channel becomes -1 - 4*mean(V).
     // For the first mask this is -1 with causal visibility and +1 with four visible tokens.
     // DFlash looks up global token IDs in the replicated embedding. Only the heads are sharded.
-    const auto embedding = matrix(vocab_size, H, [](int i) { return i / H == begin ? 1 : -1; });
+    const auto embedding = matrix(vocab_size, H, [](int i) { return i / H == begin ? 1 : -1; },
+                                  QType::BF16, WeightUsage::LookupTable);
     const ProjWeight output{matrix(rows, H, [](int i) { return i == 9 * H + 1 ? -4 : 0; })};
     ProposalHeadView proposal{};
     proposal.loaded = true;
@@ -1602,7 +1666,8 @@ TEST_CASE("Shared DFlash selects causal or symmetric drafts and resolves global 
         const auto codebook = [&](int token) {
             const int code = type == QType::BF16 ? 1 : 2;
             return matrix(
-                vocab_size, rank, [&](int i) { return i == token * rank ? code : 0; }, type);
+                vocab_size, rank, [&](int i) { return i == token * rank ? code : 0; }, type,
+                WeightUsage::LookupTable);
         };
         weights.selector_pred_codebook = codebook(begin + 7);
         weights.selector_succ_codebook = codebook(begin + 11);
@@ -2648,13 +2713,33 @@ struct SignedVision {
                        a.dev_ctx.compute_view());
             return dst;
         };
+        const auto preparer = ops::make_weight_preparer();
         const auto matrix = [&](unsigned rows, unsigned cols, bool subtract) {
             const auto g = weight_geometry(QType::BF16, QuantLayout::Contiguous,
                                            std::array<std::uint64_t, 2>{rows, cols});
             std::vector<std::uint16_t> host(rows * cols);
             host[0]                   = f32_to_bf16(1);
             host[subtract ? 1 : cols] = f32_to_bf16(-1);
-            const WeightParent parent{g, MemoryKind::Device, 0, upload(host).data, {}};
+            const auto prep = preparer ? preparer->plan_device_weight(g, WeightUsage::LinearMatrix)
+                                       : artifact::WeightPrepPlan{g.bytes, 0U, {}};
+            auto dst = buffers.emplace_back(
+                0, std::max<std::size_t>(g.bytes, static_cast<std::size_t>(prep.total_bytes))).span();
+            copy_bytes(dst.subspan(0, g.bytes),
+                       {reinterpret_cast<const std::byte*>(host.data()), g.bytes},
+                       a.dev_ctx.compute_view());
+            WeightParent parent{g, MemoryKind::Device, 0, dst.data, {}};
+            if (preparer && prep.meta.storage_tag != 0U) {
+                DeviceBuffer scratch;
+                MemorySpan scratch_span{};
+                if (prep.scratch_bytes > 0U) {
+                    scratch      = DeviceBuffer(0, static_cast<std::size_t>(prep.scratch_bytes));
+                    scratch_span = scratch.span();
+                }
+                preparer->prepare_device_weight(parent, WeightUsage::LinearMatrix, dst, scratch_span,
+                                                a.dev_ctx.compute_view());
+                parent.prepared = prep.meta;
+                a.dev_ctx.synchronize();
+            }
             return native_weight({g.shape, {{&parent, 0, g.elements}}});
         };
         const auto constant = [&](int n, float v = 0.F) {

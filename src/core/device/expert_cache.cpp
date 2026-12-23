@@ -32,8 +32,45 @@ void outside_capture(ExecutionView execution) {
 
 } // namespace
 
+WeightGeometry single_expert_geometry(const WeightBankLayout& matrix) {
+    const std::array<std::uint64_t, 2> shape{matrix.region.rows, matrix.columns};
+    return weight_geometry(matrix.format, matrix.layout, shape);
+}
+
+ExpertMatrixEntryLayout plan_expert_matrix_with_prep(LayoutBuilder& entry,
+                                                     const WeightBankLayout& matrix,
+                                                     const ExpertMatrixPreparer* preparer,
+                                                     ExpertMatrixPreparedLayout& prep_out) {
+    prep_out = {};
+    if (preparer != nullptr && matrix.layout != QuantLayout::Csf32) {
+        const auto single = single_expert_geometry(matrix);
+        const auto plan   = preparer->plan(single);
+        if (plan.meta.storage_tag != 0U) {
+            const auto bytes =
+                std::max<std::size_t>(static_cast<std::size_t>(single.bytes),
+                                      static_cast<std::size_t>(plan.total_bytes));
+            const auto region = entry.add(bytes, 256, "prepared expert matrix");
+            ExpertMatrixEntryLayout out{};
+            out.codes = {region.offset + static_cast<std::size_t>(plan.meta.code_offset),
+                         static_cast<std::size_t>(plan.meta.code_bytes), 256};
+            if (plan.meta.scale_bytes != 0U) {
+                out.scales = {region.offset + static_cast<std::size_t>(plan.meta.scale_offset),
+                              static_cast<std::size_t>(plan.meta.scale_bytes), 256};
+            }
+            prep_out.base_offset      = region.offset;
+            prep_out.total_bytes      = region.bytes;
+            prep_out.raw_scale_offset = region.offset + static_cast<std::size_t>(single.scale_offset);
+            prep_out.scratch_bytes    = static_cast<std::size_t>(plan.scratch_bytes);
+            prep_out.meta             = plan.meta;
+            return out;
+        }
+    }
+    return plan_expert_matrix(entry, matrix);
+}
+
 ExpertCacheRequirements describe_expert_cache(std::span<const ExpertBankCacheSpec> sources,
-                                              const ExpertCacheConfig& config) {
+                                              const ExpertCacheConfig& config,
+                                              const ExpertMatrixPreparer* preparer) {
     if (!config.max_batch_bytes || !config.max_batch_copies || !config.upload_slots ||
         !config.max_in_flight_uses || config.capacity_bytes % 256 || config.fixed_bytes % 256 ||
         config.fixed_bytes > config.capacity_bytes) {
@@ -52,9 +89,12 @@ ExpertCacheRequirements describe_expert_cache(std::span<const ExpertBankCacheSpe
         layout.count    = bank.gate_up.region.count;
         layout.resident = bank.resident;
         LayoutBuilder entry;
-        layout.gate_up     = plan_expert_matrix(entry, bank.gate_up);
-        layout.down        = plan_expert_matrix(entry, bank.down);
+        layout.gate_up = plan_expert_matrix_with_prep(entry, bank.gate_up, preparer, layout.gate_up_prep);
+        layout.down    = plan_expert_matrix_with_prep(entry, bank.down, preparer, layout.down_prep);
         layout.entry_bytes = entry.finish(256, "expert entry");
+        out.max_prep_scratch_bytes =
+            std::max({out.max_prep_scratch_bytes, layout.gate_up_prep.scratch_bytes,
+                      layout.down_prep.scratch_bytes});
         for (const auto* matrix : {&bank.gate_up, &bank.down}) {
             layout.payload_bytes += matrix->codes.expert_bytes + matrix->high.expert_bytes +
                                     matrix->scales.expert_bytes;
@@ -90,7 +130,8 @@ ExpertCacheRequirements describe_expert_cache(std::span<const ExpertBankCacheSpe
 }
 
 ExpertCacheRequirements describe_expert_cache(std::span<const ExpertBankSource> sources,
-                                              const ExpertCacheConfig& config) {
+                                              const ExpertCacheConfig& config,
+                                              const ExpertMatrixPreparer* preparer) {
     std::vector<ExpertBankCacheSpec> specs;
     specs.reserve(sources.size());
     for (const auto& bank : sources) {
@@ -125,7 +166,7 @@ ExpertCacheRequirements describe_expert_cache(std::span<const ExpertBankSource> 
         }
         specs.push_back({bank.gate_up.layout, bank.down.layout, kind == MemoryKind::Device});
     }
-    return describe_expert_cache(specs, config);
+    return describe_expert_cache(specs, config, preparer);
 }
 
 struct ExpertCache::Impl {
@@ -184,6 +225,8 @@ struct ExpertCache::Impl {
     DeviceBuffer pool;
     DeviceBuffer offsets;
     DeviceBuffer divisors;
+    DeviceBuffer prep_scratch;
+    std::shared_ptr<ExpertMatrixPreparer> preparer;
     std::vector<ExpertBankDeviceView> views;
     std::vector<Entry> entries;
     std::vector<std::unique_ptr<Slot>> slots;
@@ -205,12 +248,14 @@ struct ExpertCache::Impl {
 
     Impl(std::span<const ExpertBankSource> input, const ExpertCacheRequirements& req,
          const DeviceContext& ctx, ExecutionView upload, std::span<const ExpertPlacement> fixed,
-         std::function<void(bool)> busy_cb)
+         std::function<void(bool)> busy_cb, std::shared_ptr<ExpertMatrixPreparer> prep)
         : sources(input.begin(), input.end()),
-          requirements(describe_expert_cache(input, req.config)), transfer(upload),
+          requirements(describe_expert_cache(input, req.config, prep.get())), transfer(upload),
           pool(ctx.device_id(), requirements.config.capacity_bytes),
           offsets(ctx.device_id(), requirements.offset_bytes),
           divisors(ctx.device_id(), requirements.divisor_bytes),
+          prep_scratch(ctx.device_id(), requirements.max_prep_scratch_bytes),
+          preparer(std::move(prep)),
           busy_callback(std::move(busy_cb)) {
         if (req != requirements) {
             throw std::invalid_argument("expert cache requirements differ from sources");
@@ -233,6 +278,7 @@ struct ExpertCache::Impl {
             }
             const auto bind = [&](const WeightBankView& matrix,
                                   const ExpertMatrixEntryLayout& image,
+                                  const ExpertMatrixPreparedLayout& prep_layout,
                                   const LayoutRegion& divisor_region) {
                 if (layout.resident) {
                     if (matrix.parent->device_id != ctx.device_id()) {
@@ -249,6 +295,7 @@ struct ExpertCache::Impl {
                 view.codes           = plane(image.codes);
                 view.high            = plane(image.high);
                 view.scales          = plane(image.scales);
+                view.prepared        = prep_layout.meta;
                 view.indexed_storage = pool.span();
                 view.offsets =
                     reinterpret_cast<const std::uint64_t*>(layout.offsets.bind(offsets.span()).data);
@@ -266,8 +313,10 @@ struct ExpertCache::Impl {
                 return view;
             };
             ExpertBankDeviceView bank_view;
-            bank_view.gate_up     = bind(source.gate_up, layout.gate_up, layout.gate_up_divisors);
-            bank_view.down        = bind(source.down, layout.down, layout.down_divisors);
+            bank_view.gate_up =
+                bind(source.gate_up, layout.gate_up, layout.gate_up_prep, layout.gate_up_divisors);
+            bank_view.down =
+                bind(source.down, layout.down, layout.down_prep, layout.down_divisors);
             bank_view.count       = layout.count;
             bank_view.memory_kind = MemoryKind::Device;
             bank_view.device_id   = ctx.device_id();
@@ -495,19 +544,24 @@ struct ExpertCache::Impl {
         const auto& entry  = entries[i];
         const auto& source = sources[entry.key.bank.index];
         const auto& layout = requirements.banks[entry.key.bank.index];
-        const auto matrix  = [&](const WeightBankView& bank, MappedHostView upload,
-                                const ExpertMatrixEntryLayout& image) {
+        const auto matrix = [&](const WeightBankView& bank, MappedHostView upload,
+                                const ExpertMatrixEntryLayout& image,
+                                const ExpertMatrixPreparedLayout& prep_layout) {
             const std::array input{bank.layout.codes, bank.layout.high, bank.layout.scales};
-            const std::array output{image.codes, image.high, image.scales};
+            const std::array<std::size_t, 3> out_offsets{
+                prep_layout.meta.storage_tag != 0U ? prep_layout.base_offset : image.codes.offset,
+                image.high.offset,
+                prep_layout.meta.storage_tag != 0U ? prep_layout.raw_scale_offset
+                                                   : image.scales.offset};
             for (std::size_t p = 0; p < input.size(); ++p) {
                 if (!input[p].expert_bytes) { continue; }
                 const auto offset = input[p].offset + entry.key.expert * input[p].expert_stride;
                 visit(upload, offset, input[p].expert_bytes, input[p].expert_stride,
-                      output[p].offset);
+                      out_offsets[p]);
             }
         };
-        matrix(source.gate_up, source.gate_up_upload, layout.gate_up);
-        matrix(source.down, source.down_upload, layout.down);
+        matrix(source.gate_up, source.gate_up_upload, layout.gate_up, layout.gate_up_prep);
+        matrix(source.down, source.down_upload, layout.down, layout.down_prep);
     }
 
     void append_copy(Slot& slot, std::size_t i, std::size_t limit) {
@@ -591,7 +645,33 @@ struct ExpertCache::Impl {
         return entry.ready_generation != slot.generation || !slot.pending;
     }
 
+    void prepare_completed() {
+        if (!preparer) { return; }
+        for (const auto i : completed) {
+            const auto& entry  = entries[i];
+            const auto& source = sources[entry.key.bank.index];
+            const auto& layout = requirements.banks[entry.key.bank.index];
+            const auto run_one = [&](const WeightBankLayout& bank_layout,
+                                     const ExpertMatrixPreparedLayout& prep_layout) {
+                if (prep_layout.meta.storage_tag == 0U) { return; }
+                const auto single = single_expert_geometry(bank_layout);
+                const auto dst    = pool.span().subspan(entry.offset + prep_layout.base_offset,
+                                                        prep_layout.total_bytes);
+                const WeightParent parent{single, MemoryKind::Device, transfer.device_id(),
+                                          dst.data, {}};
+                const MemorySpan scratch =
+                    prep_layout.scratch_bytes > 0U
+                        ? prep_scratch.span().subspan(0U, prep_layout.scratch_bytes)
+                        : MemorySpan{};
+                preparer->prepare(parent, dst, scratch, transfer);
+            };
+            run_one(source.gate_up.layout, layout.gate_up_prep);
+            run_one(source.down.layout, layout.down_prep);
+        }
+    }
+
     void finish_upload(Slot& slot) {
+        prepare_completed();
         for (const auto i : completed) { mark_dirty(i); }
         publish(slot);
         slot.done.record(transfer);
@@ -694,9 +774,10 @@ struct ExpertCache::Impl {
 ExpertCache::ExpertCache(std::span<const ExpertBankSource> sources,
                          const ExpertCacheRequirements& requirements, const DeviceContext& device,
                          ExecutionView upload, std::span<const ExpertPlacement> fixed,
-                         std::function<void(bool)> busy_callback)
+                         std::function<void(bool)> busy_callback,
+                         std::shared_ptr<ExpertMatrixPreparer> preparer)
     : impl_(std::make_unique<Impl>(sources, requirements, device, upload, fixed,
-                                   std::move(busy_callback))) {}
+                                   std::move(busy_callback), std::move(preparer))) {}
 
 ExpertCache::~ExpertCache() = default;
 

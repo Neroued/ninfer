@@ -12,6 +12,7 @@ import torch
 from .codecs.direct import encode_direct
 from .codecs.fp8_block import validate_fp8_block_words
 from .codecs.fp8_row import encode_fp8_row_scaled
+from .codecs.int8_row import int_row_planes
 from .codecs.nvfp4 import matrix_scale_words, swizzle_nvfp4_scales
 from .codecs.fp4_g256 import validate_fp4_g256_words
 from .codecs.mxfp8 import validate_mxfp8_words
@@ -24,6 +25,7 @@ from .formats import (
     Fp4G256Format,
     Fp8BlockFormat,
     Fp8RowFormat,
+    IntRowFormat,
     Nvfp4Format,
     Mxfp8Format,
     Nf4Format,
@@ -89,7 +91,7 @@ class TensorOutput:
                 (g.base_bytes, g.high_offset),
                 (g.high_offset + g.high_bytes, g.scale_offset),
             )
-        elif isinstance(self.format, Fp8RowFormat):
+        elif isinstance(self.format, (Fp8RowFormat, IntRowFormat)):
             g = row_scale_geometry(self.format, obj.shape)
             gaps = ((g.code_plane_bytes, g.scale_plane_offset),)
         elif isinstance(self.format, Fp8BlockFormat):
@@ -189,13 +191,19 @@ class TensorOutput:
             self.write_bytes(
                 g.scale_offset + row_begin * g.scale_row_bytes, planes.scale
             )
-        elif isinstance(self.format, Fp8RowFormat):
+        elif isinstance(self.format, (Fp8RowFormat, IntRowFormat)):
             g = row_scale_geometry(self.format, obj.shape)
-            local = row_scale_geometry(self.format, (rows, k))
-            block = memoryview(encode_fp8_row_scaled(codes, scales, (rows, k)))
-            self.write_bytes(row_begin * k, block[: local.code_plane_bytes])
+            if isinstance(self.format, IntRowFormat):
+                q, s = int_row_planes(
+                    codes, scales, self.format, (rows, g.code_bytes_per_row)
+                )
+            else:
+                local = row_scale_geometry(self.format, (rows, k))
+                block = memoryview(encode_fp8_row_scaled(codes, scales, (rows, k)))
+                q, s = block[: local.code_plane_bytes], block[local.scale_plane_offset :]
+            self.write_bytes(parent_row * g.code_bytes_per_row, q)
             self.write_bytes(
-                g.scale_plane_offset + row_begin * 2, block[local.scale_plane_offset :]
+                g.scale_plane_offset + parent_row * g.scale_word_bytes, s
             )
         elif isinstance(self.format, Fp8BlockFormat):
             if row_begin % 128 or rows % 128:

@@ -332,6 +332,32 @@ class ConvertMethodsM4Test(unittest.TestCase):
         )
         self.assertEqual(reports[1]["status"], reports[16]["status"])
 
+        # 1b. Chunk-size invariance for multi-band src_block FP8 (exact recheck repro)
+        g1b = torch.Generator().manual_seed(25)
+        b_codes = (
+            (torch.randn(256, 256, generator=g1b) * 90.0)
+            .clamp(-448.0, 448.0)
+            .to(torch.float8_e4m3fn)
+            .view(torch.uint8)
+        )
+        b_scales = torch.tensor([[1.113, 1.181], [3.339, 3.543]], dtype=torch.float32) / 4096.0
+        b_src = _block_fp8_logical(b_codes, b_scales, "recheck_blk")
+        b_reports = {}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for chunk in (128, 256):
+                model = _make_model([Parameter("p/b", (256, 256), b_src)])
+                recipe = Recipe(model)
+                recipe.assign("p/b", format="fp8_e4m3fn_row_bf16", method="fp8_row_maxabs")
+                rep = convert(
+                    model, recipe, root / f"b{chunk}.ninfer", device="cpu", rows_per_chunk=chunk
+                )
+                b_reports[chunk] = rep["methods"][0]["quantization"]
+        self.assertAlmostEqual(
+            b_reports[128]["top01_mse_share"], b_reports[256]["top01_mse_share"], places=12
+        )
+        self.assertEqual(b_reports[128]["status"], b_reports[256]["status"])
+
         # 2. 3D [2, 128, 256] block FP8 bank via matrix_sources + explicit src_block
         g2 = torch.Generator().manual_seed(77)
         c0 = torch.randn(128, 256, generator=g2).to(torch.float8_e4m3fn).view(torch.uint8)

@@ -367,9 +367,9 @@ def requantize_mxfp4(request):
 
     def produce(output):
         total_rows = experts * n
+        sample_rows = min(total_rows, max(16, (16384 + k - 1) // k))
         top01_thr = None
-        if experts > 1 or n > chunk:
-            sample_rows = min(total_rows, max(16, (16384 + k - 1) // k))
+        if not (experts == 1 and n <= chunk and sample_rows == total_rows):
             parts = []
             for i in range(sample_rows):
                 r = i * total_rows // sample_rows

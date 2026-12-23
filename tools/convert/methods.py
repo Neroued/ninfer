@@ -535,13 +535,14 @@ def _estimate_request_top01_threshold(
     *,
     mode: str = "values",
 ) -> float | None:
-    """Compute one chunk-invariant top-0.1% magnitude threshold across a multi-chunk tensor."""
+    """Compute one chunk-invariant top-0.1% magnitude threshold across the full tensor."""
     total_rows = matrices * n
-    if matrices == 1 and n <= chunk:
-        return None
+    single_chunk = matrices == 1 and n <= chunk
     if mode == "src_block":
         total_blocks = total_rows // 128
-        sample_blocks = min(total_blocks, max(1, min(4, (16384 + 128 * k - 1) // (128 * k))))
+        sample_blocks = min(total_blocks, 4)
+        if sample_blocks == total_blocks and single_chunk:
+            return None
         if sample_blocks == total_blocks:
             words = _read_source_encoded_rows(request, 0, total_rows, _BLOCK_FP8_FORMATS)
             scales = words.scales.float()
@@ -561,6 +562,8 @@ def _estimate_request_top01_threshold(
             sample = torch.cat(parts)
         return estimate_top01_threshold(sample)
     sample_rows = min(total_rows, max(16, (16384 + k - 1) // k))
+    if sample_rows == total_rows and single_chunk:
+        return None
     if mode == "mxfp4":
         levels = torch.tensor(_E2M1_TABLE, dtype=torch.float32)
         if sample_rows == total_rows:

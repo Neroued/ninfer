@@ -2029,7 +2029,7 @@ TEST_CASE("VocabTP replicates the input table and partitions only output rows") 
     check_draft(models::qwen4::build_sharding_plan(reader, q4, pipe));
 }
 
-TEST_CASE("Qwen3.5 tied output borrows the exact local projection rows on the head stage") {
+TEST_CASE("Qwen3.5 tied output plans explicit LinearMatrix head and deduplicates when unprepared") {
     SyntheticGlm5NextArtifact art;
     artifact::Reader reader(art.entry);
     models::qwen3_5::Qwen35Config cfg{};
@@ -2046,27 +2046,37 @@ TEST_CASE("Qwen3.5 tied output borrows the exact local projection rows on the he
             pc.pp_size                    = pp;
             const auto topo               = model::build_topology(pc);
             const auto plan               = models::qwen3_5::build_sharding_plan(reader, cfg, topo);
-            REQUIRE(plan.device_specs.size() == 2U); // table and final norm
+            REQUIRE(plan.device_specs.size() == 3U); // table, final norm, and output_head
+            CHECK(plan.device_specs[0].usage == WeightUsage::LookupTable);
+            CHECK(plan.device_specs[2].name == "text/output_head");
+            CHECK(plan.device_specs[2].usage == WeightUsage::LinearMatrix);
             for (model::RankId r = 0; r < topo.world_size(); ++r) {
                 const auto rp     = model::plan_rank_weights(plan.device_specs, topo, r);
                 const auto& table = rp.assignments.front();
+                const auto& head  = rp.assignments.back();
                 REQUIRE(table.name == "text/token_embedding");
-                CHECK(table.ownership == model::WeightOwnership::Whole);
-                if (topo.rank(r).pp.rank + 1 != pp) { continue; }
-                const auto req =
-                    artifact::build_rank_tensor_requests(reader, rp, MemoryKind::Cpu, -1);
-                auto mp            = artifact::plan_materialization(reader, req.requests);
-                const auto id      = mp.requests.at(req.assignment_request_index.front().value());
+                REQUIRE(head.name == "text/output_head");
+                CHECK(table.ownership ==
+                      (topo.rank(r).pp.rank == 0U ? model::WeightOwnership::Whole
+                                                  : model::WeightOwnership::Omitted));
+                if (topo.rank(r).pp.rank + 1 != pp) {
+                    CHECK(head.ownership == model::WeightOwnership::Omitted);
+                    continue;
+                }
+                const auto req = artifact::build_rank_tensor_requests(
+                    reader, rp, MemoryKind::Cpu, -1, artifact::HostAccess::CpuOnly,
+                    &plan.device_composites);
+                auto mp        = artifact::plan_materialization(reader, req.requests);
+                const auto hid = mp.requests.at(req.assignment_request_index.back().value());
+                if (pp == 1U && degree == 1U) {
+                    // When unprepared on PP=1 VTP=1, tied embedding and output_head share storage.
+                    const auto tid = mp.requests.at(req.assignment_request_index.front().value());
+                    CHECK(tid == hid);
+                }
                 auto mat           = artifact::materialize(reader, std::move(mp));
-                const auto& parent = mat.parent(id, MemoryKind::Cpu, -1);
-                const auto head    = models::qwen3_5::bind_tied_output_head(parent, topo, r);
+                const auto& parent = mat.parent(hid, MemoryKind::Cpu, -1);
                 const auto rows    = v / degree;
-                const auto begin   = rows * topo.rank(r).vocab_tp.rank;
-                CHECK(head.begin == static_cast<int>(begin));
-                CHECK(head.weight.n == static_cast<int>(rows));
-                CHECK(head.weight.k == static_cast<int>(h));
-                CHECK(head.weight.payload == parent.data);
-                CHECK(head.weight.qdata == parent.data + begin * h * sizeof(std::uint16_t));
+                CHECK(parent.geometry.shape == std::vector<std::uint64_t>{rows, h});
             }
         }
     }

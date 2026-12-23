@@ -459,9 +459,14 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         for (const auto& placement : placements) {
             const auto& tensor  = plan.tensors.at(placement.storage.index);
             const auto& g       = tensor.geometry;
-            const auto expected = !on_device && tensor.whole_object
-                                      ? plan_host_tensor_region(layout, reader, *tensor.whole_object)
-                                      : layout.add(g.bytes, g.alignment, "weight placement");
+            const auto expected =
+                on_device
+                    ? layout.add(std::max<std::uint64_t>(g.bytes, placement.prep.total_bytes),
+                                 std::max<std::uint64_t>(g.alignment, placement.prep.alignment),
+                                 "weight placement")
+                    : (tensor.whole_object
+                           ? plan_host_tensor_region(layout, reader, *tensor.whole_object)
+                           : layout.add(g.bytes, g.alignment, "weight placement"));
             const auto& region = placement.region;
             if (region.offset != expected.offset || region.bytes != expected.bytes ||
                 region.alignment != expected.alignment) {
@@ -774,19 +779,47 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
 
 #if NINFER_HAS_GPU
     if (use_gpu && options.storage_preparer != nullptr) {
-        for (auto& object : out.tensors_) {
+        DeviceBuffer prep_scratch;
+        if (plan.max_prep_scratch_bytes > 0U) {
+            prep_scratch = DeviceBuffer(plan.device_id, plan.max_prep_scratch_bytes);
+        }
+        for (const auto& placement : plan.device_objects) {
+            auto& object = out.tensors_.at(placement.storage.index);
             if (!object.device) { continue; }
+            const auto expected_prep = options.storage_preparer->plan_device_weight(
+                object.device->geometry, placement.usage);
+            if (expected_prep.total_bytes > placement.region.bytes ||
+                expected_prep.scratch_bytes > prep_scratch.size() ||
+                expected_prep.meta != placement.prep.meta) {
+                throw ArtifactError(
+                    "materialize: storage_preparer plan differs from MaterializationPlan");
+            }
             const MemorySpan mutable_bytes{
                 const_cast<std::byte*>(object.device->data),
-                static_cast<std::size_t>(object.device->geometry.bytes),
+                static_cast<std::size_t>(placement.region.bytes),
                 object.device->memory_kind,
                 object.device->device_id,
             };
-            options.storage_preparer->prepare_device_weight(*object.device, mutable_bytes,
+            const MemorySpan scratch_span =
+                placement.prep.scratch_bytes > 0U
+                    ? prep_scratch.span().subspan(
+                          0U, static_cast<std::size_t>(placement.prep.scratch_bytes))
+                    : MemorySpan{};
+            options.storage_preparer->prepare_device_weight(*object.device, placement.usage,
+                                                            mutable_bytes, scratch_span,
                                                             *execution);
+            object.device->prepared = placement.prep.meta;
         }
+        completion.finish();
+    } else if (use_gpu) {
+        for (const auto& placement : plan.device_objects) {
+            if (placement.prep.meta.storage_tag != 0U) {
+                throw ArtifactError(
+                    "materialize: MaterializationPlan requires a matching storage_preparer");
+            }
+        }
+        completion.finish();
     }
-    if (use_gpu) { completion.finish(); }
 #endif
 
     if (copied != total) { throw ArtifactError("incomplete tensor materialization"); }

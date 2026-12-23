@@ -168,31 +168,6 @@ EncodedTensor slice_tensor(const Reader& reader, std::span<const std::uint64_t> 
         if (format == QType::FP4_E2M1_G256_FP32 && layout == QuantLayout::RowGroupScale &&
             (s.column % 256 || s.columns % 256 || s.destination_column % 256))
             throw ArtifactError("FP4_E2M1_G256_FP32 slice splits a 256-column K group");
-        if (layout == QuantLayout::Ix30KMajorPack32) {
-            if (s.column % 256 || s.columns % 256 || s.destination_column % 256) {
-                throw ArtifactError("Ix30KMajorPack32 encoded selection splits a K256 scale group");
-            }
-            const auto src_rows = g.shape[g.shape.size() - 2];
-            const auto dst_rows = d.shape[d.shape.size() - 2];
-            for (std::uint64_t row = 0; row < s.rows;) {
-                const auto sr    = s.row + row;
-                const auto dr    = s.destination_row + row;
-                const auto sm    = sr / src_rows;
-                const auto sl    = sr % src_rows;
-                const auto dm    = dr / dst_rows;
-                const auto dl    = dr % dst_rows;
-                const auto chunk = std::min({s.rows - row, src_rows - sl, dst_rows - dl});
-                copy((sm * (sk / 2) + s.column / 2) * src_rows + sl,
-                     (dm * (dk / 2) + s.destination_column / 2) * dst_rows + dl, chunk,
-                     s.columns / 2, src_rows, dst_rows);
-                copy(g.scale_offset + ((sm * (sk / 256) + s.column / 256) * src_rows + sl) * 4,
-                     d.scale_offset +
-                         ((dm * (dk / 256) + s.destination_column / 256) * dst_rows + dl) * 4,
-                     chunk * 4, s.columns / 256, src_rows * 4, dst_rows * 4);
-                row += chunk;
-            }
-            continue;
-        }
         if (layout == QuantLayout::RowScale) {
             const bool is_4bit = (g.format == QType::INT4_ROW_FP32);
             if (is_4bit && ((s.column % 2) != 0 || (s.columns % 2) != 0 ||

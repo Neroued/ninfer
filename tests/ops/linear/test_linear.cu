@@ -2001,16 +2001,7 @@ TEST_CASE("Linear handles odd dimensions and executes within its queried workspa
         CAPTURE(sc.k);
         CAPTURE(sc.tokens);
         auto wb = make_test_weight(dev, sc.qtype, sc.n, sc.k, 0x1221ULL);
-        if (sc.qtype == QType::BF16) {
-            const auto preparer = make_weight_preparer();
-            REQUIRE(preparer);
-            const std::uint64_t shape[]{static_cast<std::uint64_t>(sc.n),
-                                       static_cast<std::uint64_t>(sc.k)};
-            const auto bytes = wb.dev_buf.span();
-            const WeightParent parent{weight_geometry(sc.qtype, wb.weight.layout, shape),
-                                      bytes.kind, bytes.device_id, bytes.data, {}};
-            preparer->prepare_device_weight(parent, bytes, exec);
-        }
+        prepare_test_weight(wb, exec);
 
         const auto h_x = make_host_bf16(static_cast<std::size_t>(sc.k) * sc.tokens, 0x1222ULL);
         DeviceBuffer d_x(dev.device_id(), h_x.size() * sizeof(h_x[0]));

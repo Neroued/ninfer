@@ -167,18 +167,24 @@ ProjWeight bind_draft_head(artifact::Binder& binder, const common::ParallelWeigh
     return projection(loader, "text/output_head", resolve_use(binder, alias, input));
 }
 
-bool can_slice_rows(const WeightGeometry& g, std::uint64_t row_begin,
+bool can_slice_rows(const WeightParent& parent, std::uint64_t row_begin,
                     std::uint64_t row_count) noexcept {
+    const auto& g = parent.geometry;
     if (g.shape.empty() || row_count == 0U) { return false; }
     const std::uint64_t cols       = g.shape.size() >= 2U ? g.shape.back() : 1U;
     const std::uint64_t total_rows = g.elements / cols;
     if (row_begin + row_count > total_rows) { return false; }
     if (row_begin == 0U && row_count == total_rows) { return true; }
+    if (parent.prepared.storage_tag != 0U) {
+        const std::uint64_t p = parent.prepared.panel_rows;
+        if (p == 0U) { return false; }
+        return (row_begin % p == 0U) &&
+               ((row_count % p == 0U) || (row_begin + row_count == total_rows));
+    }
     if (g.layout == QuantLayout::Contiguous) { return true; }
     if (g.layout == QuantLayout::Csf32) {
         return (row_begin % 32U == 0U) && (row_count % 32U == 0U);
     }
-    if (g.layout == QuantLayout::Ix30KMajorPack32) { return false; }
     if (g.matrix_scale_count > 1U && g.shape.size() >= 2U) {
         const std::uint64_t rows_per_matrix = g.shape[g.shape.size() - 2U];
         if (row_begin / rows_per_matrix != (row_begin + row_count - 1U) / rows_per_matrix) {
@@ -280,7 +286,7 @@ MlaPrepareWeights bind_mla_prepare_mode(artifact::Binder& binder,
         }
         if (needed_indices.empty()) { continue; }
 
-        const auto& parent_geom = loader.parent(grp.param_name).geometry;
+        const auto& parent = loader.parent(grp.param_name);
 
         // Partition needed members into maximal contiguous runs inside this group.
         struct Run {
@@ -306,7 +312,7 @@ MlaPrepareWeights bind_mla_prepare_mode(artifact::Binder& binder,
 
         const bool all_runs_sliceable =
             std::ranges::all_of(runs, [&](const Run& r) {
-                return can_slice_rows(parent_geom, r.row_begin, r.rows);
+                return can_slice_rows(parent, r.row_begin, r.rows);
             });
 
         if (all_runs_sliceable) {

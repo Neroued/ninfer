@@ -96,10 +96,9 @@ WeightStorageGeometry weight_storage_geometry(QType format, QuantLayout layout,
         layout == QuantLayout::BlockScaleM128K128 || layout == QuantLayout::BlockScaleM64K64;
     const bool exl3 =
         layout == QuantLayout::Exl3TileNMajor || layout == QuantLayout::Exl3TileKMajor;
-    const bool matrix_bank = exl3 || fp8_block || layout == QuantLayout::Csf32 ||
-                             layout == QuantLayout::RowGroupScale ||
-                             layout == QuantLayout::RowScale ||
-                             layout == QuantLayout::Ix30KMajorPack32;
+    const bool matrix_bank =
+        exl3 || fp8_block || layout == QuantLayout::Csf32 || layout == QuantLayout::RowGroupScale ||
+        layout == QuantLayout::RowScale;
     if ((nvfp4_bank && shape.size() != 3) ||
         (matrix_bank && shape.size() != 2 && shape.size() != 3) ||
         (!nvfp4_bank && !matrix_bank && shape.size() != 2))
@@ -332,16 +331,6 @@ WeightStorageGeometry weight_storage_geometry(QType format, QuantLayout layout,
         out.scale_word_bytes   = 1;
         out.code_bytes         = out.elements / 2;
         out.scale_offset       = aligned(out.code_bytes, 256);
-    } else if (layout == QuantLayout::Ix30KMajorPack32) {
-        if (format != QType::FP4_E2M1_G256_FP32 || k % 256)
-            throw std::invalid_argument(
-                "Ix30KMajorPack32 requires fp4_e2m1_g256_fp32 with K%256=0");
-        out.group_size         = 256;
-        out.code_bytes_per_row = k / 2;
-        out.scale_word_bytes   = 4;
-        out.scale_row_bytes    = mul(k / 256, 4);
-        out.code_bytes         = out.elements / 2;
-        out.scale_offset       = aligned(out.code_bytes, 256);
     } else {
         throw std::invalid_argument("unknown quantized weight layout");
     }
@@ -482,13 +471,6 @@ std::uint64_t weight_scale_offset(const WeightGeometry& geometry, std::uint64_t 
         return row * geometry.row_bytes + geometry.scale_offset + group;
     if (geometry.layout == QuantLayout::Csf32)
         throw std::invalid_argument("compressed scales require CSF block addressing");
-    if (geometry.layout == QuantLayout::Ix30KMajorPack32) {
-        const auto rows      = geometry.shape[geometry.shape.size() - 2];
-        const auto groups    = geometry.shape.back() / 256;
-        const auto matrix    = row / rows;
-        const auto local_row = row % rows;
-        return geometry.scale_offset + ((matrix * groups + group) * rows + local_row) * 4;
-    }
     if (geometry.layout == QuantLayout::BlockScaleK16M128x4 ||
         geometry.layout == QuantLayout::BatchedBlockScaleK16M128x4) {
         const auto inner = row % 128;
@@ -513,8 +495,7 @@ WeightRowPlanes weight_row_planes(const WeightRegion& region) {
     const auto& g      = parent.geometry;
     if (g.layout == QuantLayout::RowPagedG16_4K || g.layout == QuantLayout::RowPagedG32_4K ||
         g.layout == QuantLayout::RowInterleavedMxfp8 || g.layout == QuantLayout::Exl3TileNMajor ||
-        g.layout == QuantLayout::Exl3TileKMajor || g.layout == QuantLayout::Csf32 ||
-        g.layout == QuantLayout::Ix30KMajorPack32)
+        g.layout == QuantLayout::Exl3TileKMajor || g.layout == QuantLayout::Csf32)
         throw std::invalid_argument("encoded weight layout requires its native addressing");
     if (!parent.data || g.shape.size() < 2 || region.begin % g.shape.back() ||
         region.end % g.shape.back())
@@ -548,8 +529,9 @@ WeightRowPlanes weight_row_planes(const WeightRegion& region) {
 Tensor weight_tensor(const WeightView& view, std::initializer_list<std::int32_t> internal_shape) {
     const auto region = contiguous_weight_region(view);
     const auto& g     = region.parent->geometry;
-    if (g.layout != QuantLayout::Contiguous || !region.parent->data)
-        throw std::invalid_argument("direct tensor requires a resident contiguous weight");
+    if (g.layout != QuantLayout::Contiguous || !region.parent->data ||
+        region.parent->prepared.storage_tag != 0U)
+        throw std::invalid_argument("direct tensor requires a resident unprepared contiguous weight");
     const auto offset = mul(region.begin, word_bytes(g.format));
     Tensor out(const_cast<std::byte*>(region.parent->data + offset), region.parent->memory_kind,
                region.parent->device_id, direct_dtype(g.format), internal_shape);
@@ -574,6 +556,80 @@ Weight native_weight(const WeightView& view, float input_scale) {
     out.ndim             = 2;
     out.n = out.shape[0] = out.padded_shape[0] = dimension(view.shape[0]);
     out.k = out.shape[1] = out.padded_shape[1] = dimension(view.shape[1]);
+    if (region.parent->prepared.storage_tag != 0U) {
+        if (g.shape.size() < 2 || view.shape[1] != g.shape.back())
+            throw std::invalid_argument("prepared native Weight requires unchanged parent K");
+        if (region.begin % g.shape.back() || region.end % g.shape.back())
+            throw std::invalid_argument("prepared native Weight requires complete encoded rows");
+        const auto row_begin       = region.begin / g.shape.back();
+        const auto row_count       = (region.end - region.begin) / g.shape.back();
+        const auto matrix_rows     = g.shape[g.shape.size() - 2];
+        const auto matrix          = row_begin / matrix_rows;
+        const auto local_row_begin = row_begin % matrix_rows;
+        if ((row_begin + row_count - 1) / matrix_rows != matrix)
+            throw std::invalid_argument("prepared native Weight cannot span multiple matrices");
+        const auto& pm = region.parent->prepared;
+        if (pm.panel_rows > 0U) {
+            const bool aligned_begin = (local_row_begin % pm.panel_rows) == 0U;
+            const bool aligned_end =
+                (row_count % pm.panel_rows) == 0U || (local_row_begin + row_count == matrix_rows);
+            if (!aligned_begin || !aligned_end)
+                throw std::invalid_argument(
+                    "prepared native Weight row slice is misaligned with panel_rows");
+        } else if (local_row_begin != 0U || row_count != matrix_rows) {
+            throw std::invalid_argument(
+                "prepared native Weight without panel_rows requires a complete matrix");
+        }
+        out.input_scale = input_scale;
+        if (g.matrix_scale_count) {
+            if (region.parent->matrix_scales.size() != g.matrix_scale_count)
+                throw std::invalid_argument("prepared native Weight has incomplete matrix scales");
+            out.weight_scale = region.parent->matrix_scales[matrix];
+            if (!std::isfinite(out.weight_scale) || out.weight_scale <= 0)
+                throw std::invalid_argument(
+                    "prepared native Weight requires a positive finite matrix scale");
+        }
+        const std::uint64_t panel_begin =
+            pm.panel_rows > 0U ? (local_row_begin / pm.panel_rows) : 0U;
+        const std::uint64_t slice_padded_rows =
+            pm.panel_rows > 0U ? aligned(row_count, pm.panel_rows)
+                               : (pm.padded_rows ? std::uint64_t{pm.padded_rows} : row_count);
+        const std::uint64_t slice_panels =
+            pm.panel_rows > 0U ? (slice_padded_rows / pm.panel_rows) : 1U;
+        out.payload_bytes   = std::max<std::uint64_t>(g.bytes, pm.total_bytes);
+        out.padded_shape[0] = dimension(slice_padded_rows);
+        out.padded_shape[1] = dimension(
+            pm.padded_cols ? std::uint64_t{pm.padded_cols}
+                           : (g.padded_columns ? g.padded_columns : g.shape.back()));
+        out.qdata = region.parent->data + pm.code_offset + matrix * pm.code_stride +
+                    panel_begin * pm.panel_code_bytes;
+        out.qhigh  = nullptr;
+        out.scales = pm.scale_bytes
+                         ? (region.parent->data + pm.scale_offset + matrix * pm.scale_stride +
+                            panel_begin * pm.panel_scale_bytes)
+                         : nullptr;
+        out.group_size = static_cast<std::uint32_t>(g.group_size);
+        out.group      = g.group_size ? dimension(g.group_size) : 0;
+        if (g.layout == QuantLayout::RowScale) {
+            out.scale_dtype = g.scale_word_bytes == 4 ? DType::FP32 : DType::BF16;
+        } else if (g.layout == QuantLayout::RowGroupScale) {
+            out.scale_dtype = g.scale_word_bytes == 4 ? DType::FP32 : DType::U8;
+        } else if (g.layout == QuantLayout::BlockScaleM128K128 ||
+                   g.layout == QuantLayout::BlockScaleM64K64) {
+            out.scale_dtype = g.scale_word_bytes == 4 ? DType::FP32 : DType::BF16;
+        }
+        out.prepared              = pm;
+        out.prepared.padded_rows  = static_cast<std::uint32_t>(slice_padded_rows);
+        out.prepared.code_offset  = 0U;
+        out.prepared.scale_offset = 0U;
+        if (pm.panel_rows > 0U && pm.panel_code_bytes > 0U) {
+            out.prepared.code_bytes = slice_panels * pm.panel_code_bytes;
+        }
+        if (pm.panel_rows > 0U && pm.panel_scale_bytes > 0U) {
+            out.prepared.scale_bytes = slice_panels * pm.panel_scale_bytes;
+        }
+        return out;
+    }
     if (g.layout == QuantLayout::Contiguous) {
         out.qdata = region.parent->data + mul(region.begin, word_bytes(g.format));
         return out;
@@ -630,25 +686,6 @@ Weight native_weight(const WeightView& view, float input_scale) {
         out.scale_dtype            = DType::FP8_E4M3FN;
         out.csf                    = csf32_scale_view(*region.parent, row_begin / rows);
         out.csf.row_begin          = row_begin % rows;
-        return out;
-    }
-    if (g.layout == QuantLayout::Ix30KMajorPack32) {
-        const auto rows = g.shape[g.shape.size() - 2];
-        if (row_begin % rows || row_count != rows)
-            throw std::invalid_argument(
-                "Ix30KMajorPack32 native weight view requires a complete matrix");
-        const auto matrix = row_begin / rows;
-        const auto groups = g.shape.back() / 256;
-        out.qdata         = region.parent->data + mul(matrix, mul(g.shape.back() / 2, rows));
-        out.scales =
-            region.parent->data + g.scale_offset + mul(matrix, mul(groups, mul(rows, 4)));
-        out.group_size = out.group = 256;
-        out.scale_dtype            = DType::FP32;
-        out.scale_ne[0]            = dimension(rows);
-        out.scale_ne[1]            = dimension(groups);
-        out.scale_nb[0]            = 4;
-        out.scale_nb[1]            = static_cast<std::int64_t>(rows) * 4;
-        out.scale_nb[2] = out.scale_nb[3] = out.scale_nb[1] * out.scale_ne[1];
         return out;
     }
     const auto planes        = weight_row_planes(region);

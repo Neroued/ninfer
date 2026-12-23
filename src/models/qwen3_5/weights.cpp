@@ -287,24 +287,20 @@ Qwen35Weights load_weights(const artifact::Reader& reader, const Qwen35Config& c
     if (out.device_loader.owns("text/final_norm")) {
         out.owns_lm_head = true;
         out.final_norm   = out.device_loader.bind_tensor("text/final_norm");
-        if (tc.tie_word_embeddings) {
-            const auto head = bind_tied_output_head(out.device_loader.parent("text/token_embedding"),
-                                                     topo, rank);
-            out.vocab_shard_begin  = head.begin;
-            out.vocab_shard_rows   = head.weight.n;
-            out.output_head.weight = head.weight;
-            out.output_head.policy = ops::ActivationPolicy::A16Only;
+        const bool has_head_use =
+            reader.directory().uses.contains({"text/output_head", "text/final_hidden"});
+        out.output_head =
+            has_head_use
+                ? bind_proj(binder, out.device_loader, "text/output_head", "text/final_hidden")
+                : ProjWeight{out.device_loader.bind_weight("text/output_head"),
+                             ops::ActivationPolicy::A16Only};
+        const auto& a = out.device_loader.assignment("text/output_head");
+        if (!a.axis_slices.empty()) {
+            out.vocab_shard_begin = static_cast<std::int32_t>(a.axis_slices[0].begin);
+            out.vocab_shard_rows  = static_cast<std::int32_t>(a.axis_slices[0].size());
         } else {
-            out.output_head =
-                bind_proj(binder, out.device_loader, "text/output_head", "text/final_hidden");
-            const auto& a   = out.device_loader.assignment("text/output_head");
-            if (!a.axis_slices.empty()) {
-                out.vocab_shard_begin = static_cast<std::int32_t>(a.axis_slices[0].begin);
-                out.vocab_shard_rows  = static_cast<std::int32_t>(a.axis_slices[0].size());
-            } else {
-                out.vocab_shard_begin = 0;
-                out.vocab_shard_rows  = static_cast<std::int32_t>(tc.vocab_size);
-            }
+            out.vocab_shard_begin = 0;
+            out.vocab_shard_rows  = static_cast<std::int32_t>(tc.vocab_size);
         }
     }
 
@@ -371,9 +367,10 @@ Qwen35Weights load_weights(const artifact::Reader& reader, const Qwen35Config& c
     }
 
     const auto draft_head = [&](const std::string& prefix) {
-        return tc.tie_word_embeddings ? out.output_head
-                                      : bind_proj(binder, out.device_loader, "text/output_head",
-                                                  prefix + "/final_hidden");
+        const auto input = prefix + "/final_hidden";
+        return reader.directory().uses.contains({"text/output_head", input})
+                   ? bind_proj(binder, out.device_loader, "text/output_head", input)
+                   : out.output_head;
     };
     // A shared physical head has independent Uses for each input domain.
     const auto proposal = [&](const std::string& prefix) {

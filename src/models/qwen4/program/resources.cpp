@@ -5,6 +5,7 @@
 #include "ninfer/artifact/reader.h"
 #include "ninfer/core/log.h"
 #include "ninfer/core/transfer.h"
+#include "ninfer/ops/weight_preparer.h"
 #include "qwen4/expert_priority.h"
 #include "qwen4/weights.h"
 
@@ -78,6 +79,7 @@ estimate_non_ple_weight_bytes(const artifact::Reader& reader, const Qwen4Config&
     Qwen4LoadOptions probe = base_opts;
     probe.load_device_ple  = false;
     const auto plan        = build_sharding_plan(reader, cfg, topo, probe);
+    const auto dev_preparer = ops::make_weight_preparer();
     auto plan_bytes        = [&](const std::vector<model::WeightParamSpec>& specs,
                                  const artifact::CompositeBindingMap& comps, MemoryKind mk,
                                  std::int32_t dev) -> std::size_t {
@@ -88,7 +90,8 @@ estimate_non_ple_weight_bytes(const artifact::Reader& reader, const Qwen4Config&
             mk == MemoryKind::Device ? artifact::HostAccess::CpuOnly
                                      : artifact::HostAccess::DeviceTransfer,
             &comps);
-        const auto mp = artifact::plan_materialization(reader, rt.requests);
+        const auto mp = artifact::plan_materialization(
+            reader, rt.requests, {}, mk == MemoryKind::Device ? dev_preparer.get() : nullptr);
         return mk == MemoryKind::Device ? mp.device_capacity_bytes : mp.host_capacity_bytes;
     };
     const std::size_t dev_bytes =

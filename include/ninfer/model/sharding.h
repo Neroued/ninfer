@@ -73,6 +73,7 @@ struct RankWeightAssignment {
     std::optional<QType> qtype{};
     std::uint32_t quant_group_size = 0;
     std::vector<SliceRange> scale_slices;
+    WeightUsage usage = WeightUsage::DirectTensor;
 
     friend bool operator==(const RankWeightAssignment&, const RankWeightAssignment&) = default;
 };
@@ -117,6 +118,7 @@ struct WeightParamSpec {
     std::string name;
     std::vector<std::uint64_t> global_shape;
     ShardingRule rule;
+    WeightUsage usage = WeightUsage::DirectTensor;
 };
 
 struct RankWeightPlan {

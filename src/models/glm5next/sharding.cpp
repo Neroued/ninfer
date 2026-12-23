@@ -81,12 +81,14 @@ model::ShardingRule stage_mixed_segments(model::StageRole role,
 }
 
 void add_spec(std::vector<model::WeightParamSpec>& list, std::string name,
-              std::vector<std::uint64_t> shape, model::ShardingRule rule) {
+              std::vector<std::uint64_t> shape, model::ShardingRule rule,
+              WeightUsage usage = WeightUsage::DirectTensor) {
     model::WeightParamSpec s{};
     s.param_id     = static_cast<std::uint32_t>(list.size());
     s.name         = std::move(name);
     s.global_shape = std::move(shape);
     s.rule         = std::move(rule);
+    s.usage        = usage;
     list.push_back(std::move(s));
 }
 
@@ -190,7 +192,8 @@ void register_kda_block(const artifact::Reader& reader, const TextConfig& tc,
     dev_comp.emplace(qkv_s, artifact::concat_bindings(reader, qkv_parts));
     add_spec(dev_specs, qkv_s, {3U * W, H},
              shard_tp ? stage_fused_row_sharded(role, model::ParallelAxis::Tp, {W, W, W}, layer_idx)
-                      : stage_replicated(role, layer_idx));
+                      : stage_replicated(role, layer_idx),
+             WeightUsage::LinearMatrix);
 
     // Control {beta, forget_a, gate_a}: detect shared physical contiguous object + format
     struct CtrlEntry {
@@ -246,23 +249,29 @@ void register_kda_block(const artifact::Reader& reader, const TextConfig& tc,
         }
         add_spec(dev_specs, ctrl_s, {Hk + 2U * R, H},
                  shard_tp ? stage_mixed_segments(role, std::move(segs), layer_idx)
-                          : stage_replicated(role, layer_idx));
+                          : stage_replicated(role, layer_idx),
+                 WeightUsage::LinearMatrix);
     } else {
         layout.kda_control_order = {KdaControlSlot::Beta, KdaControlSlot::ForgetA,
                                     KdaControlSlot::GateA};
         add_spec(dev_specs, beta_s, {Hk, H},
                  shard_tp ? stage_row_sharded(role, model::ParallelAxis::Tp, layer_idx)
-                          : stage_replicated(role, layer_idx));
-        add_spec(dev_specs, fa_s, {R, H}, stage_replicated(role, layer_idx));
-        add_spec(dev_specs, ga_s, {R, H}, stage_replicated(role, layer_idx));
+                          : stage_replicated(role, layer_idx),
+                 WeightUsage::LinearMatrix);
+        add_spec(dev_specs, fa_s, {R, H}, stage_replicated(role, layer_idx),
+                 WeightUsage::LinearMatrix);
+        add_spec(dev_specs, ga_s, {R, H}, stage_replicated(role, layer_idx),
+                 WeightUsage::LinearMatrix);
     }
 
     add_spec(dev_specs, k + "forget_b", {W, R},
              shard_tp ? stage_row_sharded(role, model::ParallelAxis::Tp, layer_idx)
-                      : stage_replicated(role, layer_idx));
+                      : stage_replicated(role, layer_idx),
+             WeightUsage::LinearMatrix);
     add_spec(dev_specs, k + "gate_b", {W, R},
              shard_tp ? stage_row_sharded(role, model::ParallelAxis::Tp, layer_idx)
-                      : stage_replicated(role, layer_idx));
+                      : stage_replicated(role, layer_idx),
+             WeightUsage::LinearMatrix);
     add_spec(dev_specs, k + "a_log", {Hk},
              shard_tp ? stage_row_sharded(role, model::ParallelAxis::Tp, layer_idx)
                       : stage_replicated(role, layer_idx));
@@ -316,7 +325,8 @@ void register_kda_block(const artifact::Reader& reader, const TextConfig& tc,
     add_spec(dev_specs, k + "norm", {D}, stage_replicated(role, layer_idx));
     add_spec(dev_specs, k + "output", {H, W},
              shard_tp ? stage_col_sharded(role, model::ParallelAxis::Tp, layer_idx)
-                      : stage_replicated(role, layer_idx));
+                      : stage_replicated(role, layer_idx),
+             WeightUsage::LinearMatrix);
 }
 
 void register_mla_block(const artifact::Reader& reader, const TextConfig& tc,
@@ -442,7 +452,7 @@ void register_mla_block(const artifact::Reader& reader, const TextConfig& tc,
         }
 
         add_spec(dev_specs, grp.param_name, {grp.total_rows, H},
-                 stage_replicated(role, layer_idx));
+                 stage_replicated(role, layer_idx), WeightUsage::LinearMatrix);
         packing.prepare_groups.push_back(std::move(grp));
         idx = end;
     }
@@ -489,12 +499,15 @@ void register_mla_block(const artifact::Reader& reader, const TextConfig& tc,
                          : std::vector<model::SegmentSpec>{iq_seg, qb_seg};
         add_spec(dev_specs, qi_s, {HqD + HiDi, Rq},
                  shard_tp ? stage_mixed_segments(role, std::move(segs), layer_idx)
-                          : stage_replicated(role, layer_idx));
+                          : stage_replicated(role, layer_idx),
+                 WeightUsage::LinearMatrix);
     } else {
         add_spec(dev_specs, qb_s, {HqD, Rq},
                  shard_tp ? stage_row_sharded(role, model::ParallelAxis::Tp, layer_idx)
-                          : stage_replicated(role, layer_idx));
-        add_spec(dev_specs, iq_s, {HiDi, Rq}, stage_replicated(role, layer_idx));
+                          : stage_replicated(role, layer_idx),
+                 WeightUsage::LinearMatrix);
+        add_spec(dev_specs, iq_s, {HiDi, Rq}, stage_replicated(role, layer_idx),
+                 WeightUsage::LinearMatrix);
     }
 
     // 3. key_up / value_up: sharded over mla_head_tp = tp / dcp (replicated within each DCP group).
@@ -531,7 +544,8 @@ void register_mla_block(const artifact::Reader& reader, const TextConfig& tc,
     // 4. Output projection & norms / pool_ape
     add_spec(dev_specs, a + "output", {H, HqDv},
              shard_tp ? stage_col_sharded(role, model::ParallelAxis::Tp, layer_idx)
-                      : stage_replicated(role, layer_idx));
+                      : stage_replicated(role, layer_idx),
+             WeightUsage::LinearMatrix);
     add_spec(dev_specs, a + "query_norm", {Rq}, stage_replicated(role, layer_idx));
     add_spec(dev_specs, a + "latent_norm", {Dc}, stage_replicated(role, layer_idx));
     add_spec(dev_specs, a + "index_norm", {Di}, stage_replicated(role, layer_idx));
@@ -558,10 +572,12 @@ void register_dense_mlp_block(const artifact::Reader& reader, const TextConfig& 
     dev_comp.emplace(gu_s, artifact::concat_bindings(reader, parts));
     add_spec(dev_specs, gu_s, {2U * Id, H},
              shard_tp ? stage_fused_row_sharded(role, model::ParallelAxis::Tp, {Id, Id}, layer_idx)
-                      : stage_replicated(role, layer_idx));
+                      : stage_replicated(role, layer_idx),
+             WeightUsage::LinearMatrix);
     add_spec(dev_specs, prefix + "mlp/down", {H, Id},
              shard_tp ? stage_col_sharded(role, model::ParallelAxis::Tp, layer_idx)
-                      : stage_replicated(role, layer_idx));
+                      : stage_replicated(role, layer_idx),
+             WeightUsage::LinearMatrix);
 }
 
 void register_moe_block(const artifact::Reader& reader, const TextConfig& tc,
@@ -593,9 +609,10 @@ void register_moe_block(const artifact::Reader& reader, const TextConfig& tc,
     const std::array<std::string_view, 2> sgu_parts{sg_name, su_name};
     dev_comp.emplace(sgu_name, artifact::concat_bindings(reader, sgu_parts));
     add_spec(dev_specs, sgu_name, {2U * Is, H},
-             stage_fused_row_sharded(role, shared_axis, {Is, Is}, layer_idx));
+             stage_fused_row_sharded(role, shared_axis, {Is, Is}, layer_idx),
+             WeightUsage::LinearMatrix);
     add_spec(dev_specs, prefix + "moe/shared/down", {H, Is},
-             stage_col_sharded(role, shared_axis, layer_idx));
+             stage_col_sharded(role, shared_axis, layer_idx), WeightUsage::LinearMatrix);
 
     // Routed experts: bank-level interleaved [E, 2*Ir, H] and [E, H, Ir]
     const std::string egu_name = prefix + "moe/experts/gate_up";
@@ -639,8 +656,8 @@ void register_moe_block(const artifact::Reader& reader, const TextConfig& tc,
         dn_rule.inner_kind = model::ShardingKind::Replicated;
     }
 
-    add_spec(dev_specs, egu_name, {E, 2U * Ir, H}, std::move(gu_rule));
-    add_spec(dev_specs, edn_name, {E, H, Ir}, std::move(dn_rule));
+    add_spec(dev_specs, egu_name, {E, 2U * Ir, H}, std::move(gu_rule), WeightUsage::ExpertBank);
+    add_spec(dev_specs, edn_name, {E, H, Ir}, std::move(dn_rule), WeightUsage::ExpertBank);
 }
 
 void register_dflash_block(const artifact::Reader& reader, const TextConfig& tc,
@@ -668,7 +685,8 @@ void register_dflash_block(const artifact::Reader& reader, const TextConfig& tc,
     const bool shard_fp =
         common::dflash::can_tp_row_shard_feature_projection(reader, fp_name, H, tp);
     add_spec(dev_specs, fp_name, {H, Ft},
-             shard_fp ? stage_row_sharded(role, tp_axis) : stage_replicated(role));
+             shard_fp ? stage_row_sharded(role, tp_axis) : stage_replicated(role),
+             WeightUsage::LinearMatrix);
     add_spec(dev_specs, pref + "/context_norm", {H}, stage_replicated(role));
     add_spec(dev_specs, pref + "/final_norm", {H}, stage_replicated(role));
 
@@ -686,11 +704,13 @@ void register_dflash_block(const artifact::Reader& reader, const TextConfig& tc,
         dev_comp.emplace(qkv, artifact::concat_bindings(reader, qkv_parts));
         add_spec(dev_specs, qkv, {HqD + 2U * HkD, H},
                  shard_tp ? stage_fused_row_sharded(role, tp_axis, {HqD, HkD, HkD})
-                          : stage_replicated(role));
+                          : stage_replicated(role),
+                 WeightUsage::LinearMatrix);
         add_spec(dev_specs, lp + "attention/query_norm", {D}, stage_replicated(role));
         add_spec(dev_specs, lp + "attention/key_norm", {D}, stage_replicated(role));
         add_spec(dev_specs, lp + "attention/output", {H, HqD},
-                 shard_tp ? stage_col_sharded(role, tp_axis) : stage_replicated(role));
+                 shard_tp ? stage_col_sharded(role, tp_axis) : stage_replicated(role),
+                 WeightUsage::LinearMatrix);
 
         const std::string g_s  = lp + "mlp/gate";
         const std::string u_s  = lp + "mlp/up";
@@ -698,27 +718,29 @@ void register_dflash_block(const artifact::Reader& reader, const TextConfig& tc,
         const std::array<std::string_view, 2> gu_parts{g_s, u_s};
         dev_comp.emplace(gu_s, artifact::concat_bindings(reader, gu_parts));
         add_spec(dev_specs, gu_s, {2U * I, H},
-                 shard_tp ? stage_fused_row_sharded(role, tp_axis, {I, I}) : stage_replicated(role));
+                 shard_tp ? stage_fused_row_sharded(role, tp_axis, {I, I}) : stage_replicated(role),
+                 WeightUsage::LinearMatrix);
         add_spec(dev_specs, lp + "mlp/down", {H, I},
-                 shard_tp ? stage_col_sharded(role, tp_axis) : stage_replicated(role));
+                 shard_tp ? stage_col_sharded(role, tp_axis) : stage_replicated(role),
+                 WeightUsage::LinearMatrix);
 
         const std::uint64_t Kconv  = df.conv_kernel_size;
         const std::uint64_t Groups = H / df.conv_group_size;
         add_spec(dev_specs, lp + "attention_conv/base_kernel", {2U, Kconv, H},
                  stage_replicated(role));
         add_spec(dev_specs, lp + "attention_conv/kernel_projection", {2U * Kconv * Groups, H},
-                 stage_replicated(role));
+                 stage_replicated(role), WeightUsage::LinearMatrix);
         add_spec(dev_specs, lp + "mlp_conv/base_kernel", {2U, Kconv, H}, stage_replicated(role));
         add_spec(dev_specs, lp + "mlp_conv/kernel_projection", {2U * Kconv * Groups, H},
-                 stage_replicated(role));
+                 stage_replicated(role), WeightUsage::LinearMatrix);
     }
 
     add_spec(dev_specs, pref + "/candidate_selector/hidden_projection", {df.selector_rank, H},
-             stage_replicated(role));
+             stage_replicated(role), WeightUsage::LinearMatrix);
     add_spec(dev_specs, pref + "/candidate_selector/predecessor_codebook", {V, df.selector_rank},
-             stage_replicated(role));
+             stage_replicated(role), WeightUsage::LookupTable);
     add_spec(dev_specs, pref + "/candidate_selector/successor_codebook", {V, df.selector_rank},
-             stage_replicated(role));
+             stage_replicated(role), WeightUsage::LookupTable);
 }
 
 void register_vision_block(const artifact::Reader& reader, const VisionConfig& vc,
@@ -733,7 +755,8 @@ void register_vision_block(const artifact::Reader& reader, const VisionConfig& v
     const std::uint64_t OH = vc.output_hidden;
     const std::uint64_t MI = vc.merger_intermediate;
 
-    add_spec(dev_specs, "vision/patch_embedding", {H, PW}, stage_replicated(role));
+    add_spec(dev_specs, "vision/patch_embedding", {H, PW}, stage_replicated(role),
+             WeightUsage::LinearMatrix);
     add_spec(dev_specs, "vision/patch_embedding_bias", {H}, stage_replicated(role));
     add_spec(dev_specs, "vision/post_norm", {H}, stage_replicated(role));
 
@@ -756,7 +779,7 @@ void register_vision_block(const artifact::Reader& reader, const VisionConfig& v
         auto qkvb_binding = artifact::concat_bindings(reader, qkvb_parts);
         const bool qkvb_whole = qkvb_binding.whole_object;
         dev_comp.emplace(qkvb, std::move(qkvb_binding));
-        add_spec(dev_specs, qkv, {3U * H, H}, stage_replicated(role));
+        add_spec(dev_specs, qkv, {3U * H, H}, stage_replicated(role), WeightUsage::LinearMatrix);
         add_spec(dev_specs, qkvb,
                  qkvb_whole ? std::vector<std::uint64_t>{3U * H}
                             : std::vector<std::uint64_t>{3U, H},
@@ -764,7 +787,8 @@ void register_vision_block(const artifact::Reader& reader, const VisionConfig& v
 
         add_spec(dev_specs, p + "attention/query_norm", {D}, stage_replicated(role));
         add_spec(dev_specs, p + "attention/key_norm", {D}, stage_replicated(role));
-        add_spec(dev_specs, p + "attention/output", {H, H}, stage_replicated(role));
+        add_spec(dev_specs, p + "attention/output", {H, H}, stage_replicated(role),
+                 WeightUsage::LinearMatrix);
         add_spec(dev_specs, p + "attention/output_bias", {H}, stage_replicated(role));
 
         const std::string g_s   = p + "mlp/gate";
@@ -779,25 +803,30 @@ void register_vision_block(const artifact::Reader& reader, const VisionConfig& v
         auto gub_binding = artifact::concat_bindings(reader, gub_parts);
         const bool gub_whole = gub_binding.whole_object;
         dev_comp.emplace(gub_s, std::move(gub_binding));
-        add_spec(dev_specs, gu_s, {2U * I, H}, stage_replicated(role));
+        add_spec(dev_specs, gu_s, {2U * I, H}, stage_replicated(role), WeightUsage::LinearMatrix);
         add_spec(dev_specs, gub_s,
                  gub_whole ? std::vector<std::uint64_t>{2U * I}
                            : std::vector<std::uint64_t>{2U, I},
                  stage_replicated(role));
-        add_spec(dev_specs, p + "mlp/down", {H, I}, stage_replicated(role));
+        add_spec(dev_specs, p + "mlp/down", {H, I}, stage_replicated(role),
+                 WeightUsage::LinearMatrix);
         add_spec(dev_specs, p + "mlp/down_bias", {H}, stage_replicated(role));
     }
 
-    add_spec(dev_specs, "vision/downsample", {OH, MW}, stage_replicated(role));
+    add_spec(dev_specs, "vision/downsample", {OH, MW}, stage_replicated(role),
+             WeightUsage::LinearMatrix);
     add_spec(dev_specs, "vision/downsample_bias", {OH}, stage_replicated(role));
-    add_spec(dev_specs, "vision/merger/projection", {OH, OH}, stage_replicated(role));
+    add_spec(dev_specs, "vision/merger/projection", {OH, OH}, stage_replicated(role),
+             WeightUsage::LinearMatrix);
     add_spec(dev_specs, "vision/merger/norm_weight", {OH}, stage_replicated(role));
     add_spec(dev_specs, "vision/merger/norm_bias", {OH}, stage_replicated(role));
 
     const std::array<std::string_view, 2> mg_parts{"vision/merger/gate", "vision/merger/up"};
     dev_comp.emplace("vision/merger/gate_up", artifact::concat_bindings(reader, mg_parts));
-    add_spec(dev_specs, "vision/merger/gate_up", {2U * MI, OH}, stage_replicated(role));
-    add_spec(dev_specs, "vision/merger/down", {OH, MI}, stage_replicated(role));
+    add_spec(dev_specs, "vision/merger/gate_up", {2U * MI, OH}, stage_replicated(role),
+             WeightUsage::LinearMatrix);
+    add_spec(dev_specs, "vision/merger/down", {OH, MI}, stage_replicated(role),
+             WeightUsage::LinearMatrix);
 }
 
 } // namespace
@@ -818,7 +847,7 @@ Glm5NextShardingPlan build_sharding_plan(const artifact::Reader& reader, const G
 
     // 1. Embeddings, Final Norm, Output Head, Proposal Head
     add_spec(plan.device_specs, "text/token_embedding", {V, H},
-             stage_replicated(model::StageRole::Embedding));
+             stage_replicated(model::StageRole::Embedding), WeightUsage::LookupTable);
 
     const bool want_mtp    = opts.load_mtp && cfg.mtp.present;
     const bool want_dflash = opts.load_dflash && cfg.dflash.present;
@@ -833,7 +862,7 @@ Glm5NextShardingPlan build_sharding_plan(const artifact::Reader& reader, const G
         plan.device_composites.emplace("draft/token_embedding",
                                        artifact::concat_bindings(reader, emb_ref));
         add_spec(plan.device_specs, "draft/token_embedding", {V, H},
-                 stage_replicated(model::StageRole::LmHead));
+                 stage_replicated(model::StageRole::LmHead), WeightUsage::LookupTable);
         plan.has_draft_token_embedding = true;
     }
 
@@ -841,12 +870,14 @@ Glm5NextShardingPlan build_sharding_plan(const artifact::Reader& reader, const G
              stage_replicated(model::StageRole::LmHead));
     add_spec(plan.device_specs, "text/output_head", {V, H},
              shard_vtp ? stage_row_sharded(model::StageRole::LmHead, vtp_axis)
-                       : stage_replicated(model::StageRole::LmHead));
+                       : stage_replicated(model::StageRole::LmHead),
+             WeightUsage::LinearMatrix);
 
     if (opts.load_proposal && tc.has_proposal_head && has_binding(reader, "proposal/head")) {
         add_spec(plan.device_specs, "proposal/head", {V, H},
                  shard_vtp ? stage_row_sharded(model::StageRole::LmHead, vtp_axis)
-                           : stage_replicated(model::StageRole::LmHead));
+                           : stage_replicated(model::StageRole::LmHead),
+                 WeightUsage::LinearMatrix);
     }
 
     // 2. Text Backbone Layers
@@ -890,7 +921,8 @@ Glm5NextShardingPlan build_sharding_plan(const artifact::Reader& reader, const G
         const auto mrole = model::StageRole::Draft;
         add_spec(plan.device_specs, "mtp/pre_fc_embedding_norm", {H}, stage_replicated(mrole));
         add_spec(plan.device_specs, "mtp/pre_fc_hidden_norm", {H}, stage_replicated(mrole));
-        add_spec(plan.device_specs, "mtp/fc", {H, 2U * H}, stage_replicated(mrole));
+        add_spec(plan.device_specs, "mtp/fc", {H, 2U * H}, stage_replicated(mrole),
+                 WeightUsage::LinearMatrix);
         add_spec(plan.device_specs, "mtp/final_norm", {H}, stage_replicated(mrole));
 
         const std::string mp = "mtp/layers/0/";

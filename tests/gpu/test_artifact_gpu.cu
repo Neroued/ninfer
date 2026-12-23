@@ -41,8 +41,8 @@ struct TestStoragePreparer final : ninfer::artifact::WeightStoragePreparer {
     mutable std::atomic<int> call_count{0};
     mutable std::vector<std::uint64_t> seen_bytes;
 
-    void prepare_device_weight(const ninfer::WeightParent& parent,
-                               ninfer::MemorySpan mutable_device_bytes,
+    void prepare_device_weight(const ninfer::WeightParent& parent, ninfer::WeightUsage,
+                               ninfer::MemorySpan mutable_device_bytes, ninfer::MemorySpan,
                                const ninfer::ExecutionView& upload_stream) const override {
         CHECK(parent.memory_kind == ninfer::MemoryKind::Device);
         CHECK(mutable_device_bytes.data == const_cast<std::byte*>(parent.data));
@@ -54,6 +54,45 @@ struct TestStoragePreparer final : ninfer::artifact::WeightStoragePreparer {
             stamp_first_byte_kernel<<<1, 1, 0, cuda_stream_of(upload_stream)>>>(mutable_device_bytes.data);
             CUDA_CHECK(cudaGetLastError());
         }
+    }
+};
+
+struct PaddedPanelPreparer final : ninfer::artifact::WeightStoragePreparer {
+    mutable std::atomic<int> linear_calls{0};
+
+    ninfer::artifact::WeightPrepPlan
+    plan_device_weight(const ninfer::WeightGeometry& g,
+                       ninfer::WeightUsage usage) const override {
+        if (usage != ninfer::WeightUsage::LinearMatrix || g.shape.size() != 2U) {
+            return {g.bytes, g.alignment, 0U, {}};
+        }
+        const std::uint64_t panel_rows  = 128U;
+        const std::uint64_t padded_rows = ((g.shape[0] + panel_rows - 1U) / panel_rows) * panel_rows;
+        const std::uint64_t code_bytes  = padded_rows * g.shape[1] * 2U;
+        const std::uint64_t total_bytes = code_bytes + 512U;
+        ninfer::PreparedWeightMeta meta{};
+        meta.storage_tag      = 1U;
+        meta.panel_rows       = static_cast<std::uint32_t>(panel_rows);
+        meta.padded_rows      = static_cast<std::uint32_t>(padded_rows);
+        meta.padded_cols      = static_cast<std::uint32_t>(g.shape[1]);
+        meta.total_bytes      = total_bytes;
+        meta.code_offset      = 0U;
+        meta.code_bytes       = code_bytes;
+        meta.panel_code_bytes = panel_rows * g.shape[1] * 2U;
+        return {total_bytes, 256U, 4096U, meta};
+    }
+
+    void prepare_device_weight(const ninfer::WeightParent& parent, ninfer::WeightUsage usage,
+                               ninfer::MemorySpan mutable_device_bytes, ninfer::MemorySpan scratch,
+                               const ninfer::ExecutionView& upload_stream) const override {
+        if (usage != ninfer::WeightUsage::LinearMatrix) { return; }
+        CHECK(mutable_device_bytes.bytes >= parent.geometry.bytes + 512U);
+        CHECK(scratch.bytes == 4096U);
+        CHECK(scratch.data != nullptr);
+        linear_calls.fetch_add(1, std::memory_order_relaxed);
+        stamp_first_byte_kernel<<<1, 1, 0, cuda_stream_of(upload_stream)>>>(
+            mutable_device_bytes.data);
+        CUDA_CHECK(cudaGetLastError());
     }
 };
 
@@ -381,4 +420,39 @@ TEST_CASE("Artifact v3 GPU materialization: 3D NVFP4 ExpertSharded + FP8 RowShar
     CHECK(std::memcmp(rb_fp8.data() + fp8_p_b.geometry.scale_offset,
                       raw_fp8.data() + fp8_geom.scale_offset + half_rows * 2,
                       static_cast<std::size_t>(half_rows * 2)) == 0);
+
+    // Verify 2-phase padded WeightStoragePreparer: same object splits by storage_tag (LookupTable vs LinearMatrix),
+    // allocates padded capacity + transient scratch, and enforces panel_rows alignment on native_weight slices.
+    PaddedPanelPreparer panel_prep;
+    const auto h_fp8_tensor = ninfer::artifact::whole_tensor(reader, fp8_obj);
+    const std::vector<ninfer::artifact::TensorRequest> split_reqs = {
+        {h_fp8_tensor, ninfer::MemoryKind::Device, 0, ninfer::artifact::HostAccess::CpuOnly, 0U,
+         ninfer::WeightUsage::LookupTable},
+        {h_fp8_tensor, ninfer::MemoryKind::Device, 0, ninfer::artifact::HostAccess::CpuOnly, 0U,
+         ninfer::WeightUsage::LinearMatrix},
+    };
+    auto split_plan = ninfer::artifact::plan_materialization(reader, split_reqs, {}, &panel_prep);
+    CHECK(split_plan.requests[0] != split_plan.requests[1]);
+    CHECK(split_plan.max_prep_scratch_bytes == 4096U);
+    const auto sid_lut = split_plan.requests[0];
+    const auto sid_lin = split_plan.requests[1];
+    ninfer::artifact::MaterializeOptions opts_panel;
+    opts_panel.read_mode_override = ninfer::io::ReadMode::Buffered;
+    opts_panel.storage_preparer   = &panel_prep;
+    auto mat_panel =
+        ninfer::artifact::materialize(reader, std::move(split_plan), &exec_view, opts_panel);
+    CHECK(panel_prep.linear_calls.load() == 1);
+    const auto& p_lut = mat_panel.parent(sid_lut, ninfer::MemoryKind::Device, 0);
+    const auto& p_lin = mat_panel.parent(sid_lin, ninfer::MemoryKind::Device, 0);
+    CHECK(p_lut.prepared.storage_tag == 0U);
+    CHECK(p_lin.prepared.storage_tag == 1U);
+    CHECK(p_lin.prepared.panel_rows == 128U);
+    CHECK(p_lut.data != p_lin.data);
+    // Aligned row slice [128, 256) advances qdata by 1 panel; unaligned slice [64, 192) throws.
+    ninfer::WeightView ok_slice{{128U, 256U}, {{&p_lin, 128U * 256U, 256U * 256U}}};
+    const auto w_ok = ninfer::native_weight(ok_slice);
+    CHECK(w_ok.qdata == p_lin.data + p_lin.prepared.panel_code_bytes);
+    CHECK(w_ok.prepared.storage_tag == 1U);
+    ninfer::WeightView bad_slice{{128U, 256U}, {{&p_lin, 64U * 256U, 192U * 256U}}};
+    CHECK_THROWS_AS((void)ninfer::native_weight(bad_slice), std::invalid_argument);
 }

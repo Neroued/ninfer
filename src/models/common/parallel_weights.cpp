@@ -42,14 +42,15 @@ void ParallelWeightLoader::load(const artifact::Reader& reader,
         &logical_shapes);
     omitted_count_ = tensor_plan.omitted_count;
 
-    auto mat_plan = artifact::plan_materialization(reader, tensor_plan.requests);
-
     std::unique_ptr<artifact::WeightStoragePreparer> default_preparer;
     artifact::MaterializeOptions resolved = options;
     if (resolved.storage_preparer == nullptr && is_device_memory(target_memory)) {
         default_preparer          = ops::make_weight_preparer();
         resolved.storage_preparer = default_preparer.get();
     }
+
+    auto mat_plan = artifact::plan_materialization(reader, tensor_plan.requests, {},
+                                                   resolved.storage_preparer);
 
     // Record physical object_id grouping from artifact directory bindings.
     const auto& dir = reader.directory();

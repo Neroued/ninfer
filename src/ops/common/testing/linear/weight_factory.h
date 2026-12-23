@@ -83,14 +83,44 @@ struct TestWeightBundle {
     std::uint64_t model_weight_bytes = 0;
 };
 
-inline void prepare_test_weight(TestWeightBundle& bundle, const ExecutionView& exec) {
+inline void prepare_test_weight(TestWeightBundle& bundle, const ExecutionView& exec,
+                                WeightUsage usage = WeightUsage::LinearMatrix) {
+    if (bundle.weight.prepared.storage_tag != 0U) { return; }
     const auto preparer = make_weight_preparer();
+    if (!preparer) { return; }
     const std::uint64_t shape[]{static_cast<std::uint64_t>(bundle.weight.n),
                                 static_cast<std::uint64_t>(bundle.weight.k)};
+    const auto geom = weight_geometry(bundle.weight.qtype, bundle.weight.layout, shape);
+    const auto plan = preparer->plan_device_weight(geom, usage);
+    if (plan.meta.storage_tag == 0U && plan.scratch_bytes == 0U && plan.total_bytes <= geom.bytes) {
+        const auto bytes = bundle.dev_buf.span();
+        WeightParent parent{geom, bytes.kind, bytes.device_id, bytes.data, {}, {}};
+        preparer->prepare_device_weight(parent, usage, bytes, MemorySpan{}, exec);
+        return;
+    }
+    const std::size_t need_bytes =
+        std::max<std::size_t>(bundle.dev_buf.size(), static_cast<std::size_t>(plan.total_bytes));
+    if (need_bytes > bundle.dev_buf.size()) {
+        DeviceBuffer resized(bundle.weight.device_id, need_bytes);
+        ninfer::copy_bytes(resized.span().subspan(0, bundle.dev_buf.size()), bundle.dev_buf.span(),
+                           exec);
+        bundle.dev_buf = std::move(resized);
+    }
+    DeviceBuffer scratch;
+    if (plan.scratch_bytes > 0U) {
+        scratch = DeviceBuffer(bundle.weight.device_id, static_cast<std::size_t>(plan.scratch_bytes));
+    }
     const auto bytes = bundle.dev_buf.span();
-    const WeightParent parent{weight_geometry(bundle.weight.qtype, bundle.weight.layout, shape),
-                              bytes.kind, bytes.device_id, bytes.data, {}};
-    preparer->prepare_device_weight(parent, bytes, exec);
+    WeightParent parent{geom, bytes.kind, bytes.device_id, bytes.data, {}, {}};
+    if (geom.matrix_scale_count == 1U) { parent.matrix_scales = {&bundle.weight.weight_scale, 1U}; }
+    preparer->prepare_device_weight(parent, usage, bytes,
+                                    plan.scratch_bytes > 0U ? scratch.span() : MemorySpan{}, exec);
+    parent.prepared = plan.meta;
+    WeightView view{};
+    view.shape = {shape[0], shape[1]};
+    view.parts.push_back(WeightRegion{&parent, 0U, geom.elements});
+    bundle.weight = native_weight(view, bundle.weight.input_scale);
+    if (plan.scratch_bytes > 0U) { ninfer::device_synchronize(bundle.weight.device_id); }
 }
 
 inline TestWeightBundle make_test_weight(const DeviceContext& dev, QType qtype, std::int32_t n,

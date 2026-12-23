@@ -73,15 +73,6 @@ WeightBankLayout describe_weight_bank(const WeightGeometry& g, const WeightBankR
                    fixed(c.page_bases_offset, c.pages_per_matrix * 4),
                    c.exceptions_offset,
                    c.exception_count};
-    } else if (g.layout == QuantLayout::Ix30KMajorPack32) {
-        const auto rows = g.shape[g.shape.size() - 2];
-        if (r.rows != rows || r.row_begin % rows || r.row_stride % rows)
-            throw std::invalid_argument(
-                "Ix30KMajorPack32 bank entries must preserve complete matrix domains");
-        const auto first         = r.row_begin / rows;
-        const auto stride        = r.row_stride / rows;
-        const auto scale_per_mat = (g.shape.back() / 256) * rows * 4;
-        out.scales = {g.scale_offset + first * scale_per_mat, scale_per_mat, stride * scale_per_mat};
     } else if (g.scale_bytes) {
         out.scales = plane(g.scale_offset, g.scale_row_bytes, g.scale_block_rows);
     }
@@ -144,15 +135,38 @@ ExpertMatrixDeviceView device_weight_bank(const WeightBankView& bank) {
         throw std::invalid_argument("device weight bank requires device memory backing");
     const auto& layout = bank.layout;
     ExpertMatrixDeviceView out;
-    out.codes          = bank.plane(layout.codes, 0).data;
-    out.high           = bank.plane(layout.high, 0).data;
-    out.scales         = bank.plane(layout.scales, 0).data;
-    out.code_stride    = layout.codes.expert_stride;
-    out.high_stride    = layout.high.expert_stride;
-    out.scale_stride   = layout.scales.expert_stride;
     out.format         = layout.format;
     out.layout         = layout.layout;
     out.physical_count = layout.region.count;
+    if (bank.parent->prepared.storage_tag != 0U) {
+        const auto& g  = bank.parent->geometry;
+        const auto& pm = bank.parent->prepared;
+        const auto& r  = layout.region;
+        const auto matrix_rows = g.shape[g.shape.size() - 2];
+        if (r.rows != matrix_rows || (r.row_begin % matrix_rows) != 0U ||
+            (r.row_stride % matrix_rows) != 0U) {
+            throw std::invalid_argument(
+                "prepared device weight bank requires complete matrix entries");
+        }
+        const auto first_expert = r.row_begin / matrix_rows;
+        const auto expert_step  = r.row_stride / matrix_rows;
+        out.codes        = bank.parent->data + pm.code_offset + first_expert * pm.code_stride;
+        out.high         = nullptr;
+        out.scales       = pm.scale_bytes
+                               ? (bank.parent->data + pm.scale_offset + first_expert * pm.scale_stride)
+                               : nullptr;
+        out.code_stride  = expert_step * pm.code_stride;
+        out.high_stride  = 0U;
+        out.scale_stride = expert_step * pm.scale_stride;
+        out.prepared     = pm;
+    } else {
+        out.codes        = bank.plane(layout.codes, 0).data;
+        out.high         = bank.plane(layout.high, 0).data;
+        out.scales       = bank.plane(layout.scales, 0).data;
+        out.code_stride  = layout.codes.expert_stride;
+        out.high_stride  = layout.high.expert_stride;
+        out.scale_stride = layout.scales.expert_stride;
+    }
     if (layout.has_matrix_scales) {
         const auto& g = bank.parent->geometry;
         if (g.matrix_scale_offset > g.bytes ||

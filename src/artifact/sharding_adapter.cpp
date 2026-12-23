@@ -291,8 +291,8 @@ RankTensorPlan build_rank_tensor_requests(
             continue;
         }
         out.assignment_request_index[i] = out.requests.size();
-        out.requests.push_back(
-            {std::move(*encoded), target_memory_kind, device_id, host_access, 0});
+        out.requests.push_back({std::move(*encoded), target_memory_kind, device_id, host_access, 0,
+                                assignment.usage});
     }
     return out;
 }

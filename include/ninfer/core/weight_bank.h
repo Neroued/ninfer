@@ -108,6 +108,7 @@ struct ExpertMatrixDeviceView {
     const std::uint32_t* expert_indices = nullptr;
     std::uint32_t physical_count        = 0;
     Csf32BankDeviceView csf;
+    PreparedWeightMeta prepared{};
 };
 
 struct ExpertBankDeviceView {

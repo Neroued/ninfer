@@ -49,16 +49,18 @@ void register_vision_weight_specs(const artifact::Reader& reader, const VisionCo
     const auto OH = static_cast<std::uint64_t>(cfg.output_hidden_size);
     const auto NPE = static_cast<std::uint64_t>(cfg.num_position_embeddings);
 
-    auto add = [&](std::string name, std::vector<std::uint64_t> shape) {
+    auto add = [&](std::string name, std::vector<std::uint64_t> shape,
+                   WeightUsage usage = WeightUsage::DirectTensor) {
         model::WeightParamSpec spec{};
         spec.param_id     = static_cast<std::uint32_t>(out_specs.size());
         spec.name         = std::move(name);
         spec.global_shape = std::move(shape);
         spec.rule = model::ShardingRule{.kind = model::ShardingKind::StageOwned, .inner_kind = model::ShardingKind::Replicated, .stage_role = model::StageRole::Vision};
+        spec.usage = usage;
         out_specs.push_back(std::move(spec));
     };
 
-    add("vision/patch_embedding", {H, PW});
+    add("vision/patch_embedding", {H, PW}, WeightUsage::LinearMatrix);
     add("vision/patch_embedding_bias", {H});
     add("vision/position_embedding", {NPE, H});
 
@@ -79,22 +81,22 @@ void register_vision_weight_specs(const artifact::Reader& reader, const VisionCo
         const std::array<std::string_view, 3> qkvb_parts{qb_s, kb_s, vb_s};
         out_composites.emplace(qkv_name, artifact::concat_bindings(reader, qkv_parts));
         out_composites.emplace(qkv_bias_name, artifact::concat_bindings(reader, qkvb_parts));
-        add(qkv_name, {3 * H, H});
+        add(qkv_name, {3 * H, H}, WeightUsage::LinearMatrix);
         add(qkv_bias_name, {3 * H});
 
-        add(p + "attention/output", {H, H});
+        add(p + "attention/output", {H, H}, WeightUsage::LinearMatrix);
         add(p + "attention/output_bias", {H});
-        add(p + "mlp/fc1", {I, H});
+        add(p + "mlp/fc1", {I, H}, WeightUsage::LinearMatrix);
         add(p + "mlp/fc1_bias", {I});
-        add(p + "mlp/fc2", {H, I});
+        add(p + "mlp/fc2", {H, I}, WeightUsage::LinearMatrix);
         add(p + "mlp/fc2_bias", {H});
     }
 
     add("vision/merger/norm_weight", {H});
     add("vision/merger/norm_bias", {H});
-    add("vision/merger/fc1", {MW, MW});
+    add("vision/merger/fc1", {MW, MW}, WeightUsage::LinearMatrix);
     add("vision/merger/fc1_bias", {MW});
-    add("vision/merger/fc2", {OH, MW});
+    add("vision/merger/fc2", {OH, MW}, WeightUsage::LinearMatrix);
     add("vision/merger/fc2_bias", {OH});
 }
 

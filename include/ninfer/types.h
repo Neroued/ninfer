@@ -107,7 +107,6 @@ enum class QuantLayout : std::uint16_t {
     BlockScaleM64K64           = 7,
     Csf32                      = 8,
     RowGroupScale              = 9,
-    Ix30KMajorPack32           = 10,
     RowPagedG32_4K             = 11,
     Exl3TileNMajor             = 12,
     Exl3TileKMajor             = 13,
@@ -115,6 +114,16 @@ enum class QuantLayout : std::uint16_t {
 };
 
 enum class MatrixScaleOperation : std::uint8_t { None, Divide, Multiply };
+
+// Semantic consumer role of a materialized weight tensor.
+// Targets use this role during device-weight planning to decide whether a tensor
+// may be transformed into a target-private matrix/bank layout or must stay raw.
+enum class WeightUsage : std::uint8_t {
+    DirectTensor = 0,
+    LookupTable  = 1,
+    LinearMatrix = 2,
+    ExpertBank   = 3,
+};
 
 [[nodiscard]] constexpr MatrixScaleOperation matrix_scale_operation(QType format) noexcept {
     switch (format) {

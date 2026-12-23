@@ -40,6 +40,7 @@ inline void bench_dgc(const DeviceContext& dev, const MeasureConfig& cfg,
         WorkspaceArena ws(scratch.span());
         const std::size_t weight_bytes = 2ULL * cols * rows;
         auto wb = test_util::make_test_weight(dev, QType::BF16, rows, cols, 117, 0.05F, false);
+        test_util::prepare_test_weight(wb, exec);
         CUDA_CHECK(cudaDeviceSynchronize());
         for (int w = 2; w <= 16; ++w) {
             for (int b = 1; b <= 8; ++b) {

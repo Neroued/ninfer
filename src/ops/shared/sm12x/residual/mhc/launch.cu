@@ -9,6 +9,8 @@
 #include "post_mean_norm_split.cuh"
 #include "pre_cluster.cuh"
 #include "expand_cluster.cuh"
+#include "common/numeric/math.h"
+#include "common/target_hardware.h"
 #include "shared/cuda/primitives/launch.h"
 #include "generic.cuh"
 #include <algorithm>
@@ -16,6 +18,7 @@
 namespace ninfer::ops::sm12x::residual::mhc {
 namespace {
 constexpr std::int64_t GridLimit = 2147483647;
+constexpr int SharedPerSm = 100 * 1024, ReservedPerCta = 1024;
 
 template <int Threads, auto Kernel, class... Args>
 void launch_dependent_finish(int columns, const ExecutionView& e, Args... args) {
@@ -58,7 +61,7 @@ void launch_cluster_tiles(Operands o, const ExecutionView& e) {
     const auto tiles = (std::int64_t(o.columns) + Tokens - 1) / Tokens;
     if constexpr (Persistent) {
         // One persistent wave, bounded by the SM12x shared-memory budget.
-        constexpr int blocks_per_sm = (100 * 1024) / (Shared + 1024);
+        constexpr int blocks_per_sm = SharedPerSm / (Shared + ReservedPerCta);
         const int resident = std::max(1, e.multiprocessor_count() * blocks_per_sm / Cluster);
         const auto count   = static_cast<unsigned>(std::min<std::int64_t>(resident, tiles));
         Kernel<<<count * Cluster, Tile::kThreads, Shared, cuda_stream_of(e)>>>(o, 0);
@@ -79,24 +82,16 @@ void launch_cluster(Operands o, const ExecutionView& e) {
         launch_cluster_tiles<ExpandClusterTile<D, 512, 128>,
                              expand_cluster_kernel<D, Gamma, 512, 128>>(o, e);
     } else {
-        if constexpr (D == 5120 && F == Form::ExpandPre) {
-            // The single embedding takes 10 KiB, leaving room for four
-            // 6 KiB projection stages while retaining two CTAs per SM.
-            if (e.multiprocessor_count() == 48) {
-                launch_cluster_tiles<ClusterPreTile<D, 8, 8, 128, 4, true>,
-                                     pre_cluster_kernel<D, Gamma, F, 8, 8, 128, 4, Tap, Extended>>(
-                    o, e);
-                return;
-            }
-        }
-        // Retain two CTAs per SM. At D=5120, eight columns of X cost 40 KiB.
-        // Pre loads F directly into registers, and post-pre uses six columns
-        // to fit its mixed vectors in one pass and leave space for four stages.
-        // At D=4096 post-pre also benefits from bypassing the stage barriers.
-        constexpr bool WidePost = D == 5120 && F == Form::PostPre;
+        // At D=5120 eight columns of X cost 40 KiB. Pre loads weights directly
+        // into registers. PostPre uses six columns to leave room for four stages.
+        // Interleaved ExpandPre needs only one 10 KiB embedding plus four 6 KiB stages.
+        constexpr bool WidePost   = D == 5120 && F == Form::PostPre;
+        constexpr bool WideExpand = D == 5120 && F == Form::ExpandPre;
         constexpr int Tokens = WidePost ? 6 : 8, BK = WidePost ? 64 : 128;
-        constexpr int Stages = WidePost ? 4 : (D == 4096 && F == Form::Pre ? 2 : 0);
-        launch_cluster_tiles<ClusterPreTile<D, Tokens, 8, BK, Stages, F == Form::ExpandPre>,
+        constexpr int Stages = (WidePost || WideExpand) ? 4 : (D == 4096 && F == Form::Pre ? 2 : 0);
+        using Tile           = ClusterPreTile<D, Tokens, 8, BK, Stages, F == Form::ExpandPre>;
+        static_assert(2 * (Tile::kSharedBytes + ReservedPerCta) <= SharedPerSm);
+        launch_cluster_tiles<Tile,
                              pre_cluster_kernel<D, Gamma, F, Tokens, 8, BK, Stages, Tap, Extended>,
                              F == Form::Pre>(o, e);
     }
@@ -124,11 +119,12 @@ void launch_pre(Operands o, Plan p, float* scratch, const ExecutionView& e) {
         }
         return;
     }
+    const int sms = std::max(1, e.multiprocessor_count());
     if constexpr (D == 5120 && F == Form::ExpandPre && Extended) {
-        // The first seven 16-column tiles use the same 20 partials per
-        // column as the 32-column path. A full-width finish can preload X.
-        if (p.hidden_tile == 256 && o.columns <= 112 && e.multiprocessor_count() == 48) {
-            constexpr int Parts = D / 256, Threads = D / 8 + 32;
+        // Keep the full-width finish while the narrower projection needs
+        // at most three CTAs per SM. Both tiles emit the same partials.
+        constexpr int Parts = D / 256, Threads = D / 8 + 32;
+        if (p.hidden_tile == 256 && common::div_up(o.columns, 16) * Parts <= 3 * sms) {
             launch_projection<D, F, 256, 16>(o, scratch, e);
             launch_dependent_finish<Threads, pre_finish_kernel<D, Gamma, true, true, Threads, 8,
                                                                Parts, true, true>>(
@@ -137,14 +133,17 @@ void launch_pre(Operands o, Plan p, float* scratch, const ExecutionView& e) {
         }
     }
     if (p.hidden_tile == 64) {
-        // At 80 hidden partitions the eight-column tile needs a third wave
-        // beyond 48 columns. Reuse each weight tile across two warp pairs.
         if constexpr (D == 5120 && F == Form::Pre) {
-            // With interleaved gates, switch at the sixth group of eight.
-            // One vector per worker shortens the dependent collapse.
-            const bool wide = Extended && o.columns > 40 && e.multiprocessor_count() == 48;
-            if (wide) p.output_threads = D / 8 + 32;
-            if (wide || o.columns > 48)
+            // A partition stages 24 weight rows and eight residual columns
+            // across four streams. Reuse weights before a third wave, or
+            // at two full waves to make room for the wider interleaved finish.
+            constexpr int Shared   = (kRows + 8) * 4 * 64 * sizeof(__nv_bfloat16);
+            constexpr int Resident = SharedPerSm / (Shared + ReservedPerCta);
+            const int blocks       = common::div_up(o.columns, 8) * (D / 64);
+            const int limit        = 2 * Resident * sms;
+            const bool wide        = Extended ? blocks >= limit : blocks > limit;
+            if (Extended && wide) p.output_threads = D / 8 + 32;
+            if (wide)
                 launch_projection<D, F, 64, 16>(o, scratch, e);
             else
                 launch_projection<D, F, 64, 8>(o, scratch, e);
@@ -200,20 +199,35 @@ void launch_pre(Operands o, Plan p, float* scratch, const ExecutionView& e) {
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <int D>
+bool spills_residual(Form form, const Operands& o, std::size_t l2_bytes) {
+    // Reserve 15% for weights, partials and other traffic. Estimate the live
+    // working set in complete projection tiles.
+    constexpr std::size_t Block = D * sizeof(__nv_bfloat16), Residual = 4 * Block;
+    const auto budget = l2_bytes * 85 / 100;
+    if (form == Form::Pre) {
+        // With immutable X and streaming output, finish the current
+        // eight-column tile before charging another tile to the cache.
+        return ((o.columns - 1) / 8) * (8 * Residual) > budget;
+    }
+    // PostPre replaces its input with the updated residual. Average the
+    // read and write footprints across the handoff: each has a residual
+    // and a block vector, only the write side has the optional tap. Switch
+    // as soon as a full 16-column tile puts dirty data over budget.
+    const auto reads  = Residual + Block;
+    const auto writes = Residual + Block + (o.mean_tap ? Block : 0);
+    return (o.columns / 16) * (16 * (reads + writes) / 2) > budget;
+}
+
 template <int D, class Gamma, bool Extended>
 void launch_typed(Form form, Operands o, Plan p, void* scratch, const ExecutionView& e) {
     auto* partial = static_cast<float*>(scratch);
-    // Only the launch layer has the actual SM count. The common plan still
-    // reserves the full scratch budget, so these scratch-free overrides are
-    // safe for every requested capacity interval.
-    if (D == 5120 && e.multiprocessor_count() == 48) {
-        // Avoid rereading the updated residual after it starts spilling out
-        // of the 24 MiB L2. A live tap moves the crossover earlier.
-        if ((form == Form::Pre && o.columns > 528) ||
-            (form == Form::PostPre && o.columns >= (o.mean_tap ? 384 : 432)))
-            p.method = Method::ClusterProjection;
-        if (p.method == Method::SplitMean && o.columns > 6) p.method = Method::ClusterMean;
-    }
+    // Both overrides are scratch-free and fit the common capacity plan.
+    if (p.method == Method::Projection && (form == Form::Pre || form == Form::PostPre) &&
+        spills_residual<D>(form, o, common::target_chip_profile(e.device_id()).l2_bytes))
+        p.method = Method::ClusterProjection;
+    if (p.method == Method::SplitMean && o.columns * 8 > std::max(1, e.multiprocessor_count()))
+        p.method = Method::ClusterMean;
     switch (form) {
     case Form::Pre:
         if (p.method == Method::ClusterProjection)

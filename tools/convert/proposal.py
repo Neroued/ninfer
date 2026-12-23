@@ -89,11 +89,12 @@ def add_proposal(
         )
     )
     recipe.add_parameter("proposal/head")
+    row_fp8 = format == "fp8_e4m3fn_row_bf16"
     recipe.assign(
         "proposal/head",
         format=format,
-        method="grouped_mse",
-        activation_policy="A16Only",
+        method="fp8_row_maxabs" if row_fp8 else "grouped_mse",
+        activation_policy="AllowA8" if row_fp8 else "A16Only",
     )
     if ids is not None:
         model.add(
@@ -123,4 +124,5 @@ def add_official_proposal(
         ranking=ranking,
         rows=rows,
         source=recipe.model.parameters["text/output_head"].source,
+        format=recipe.provenance.get("default_proposal_format", "q4_g64_fp16"),
     )

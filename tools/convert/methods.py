@@ -10,7 +10,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from concurrent.futures import Executor
 from dataclasses import dataclass, field
-from math import isfinite, prod
+from math import isfinite, log10, prod, sqrt
 import struct
 from typing import Callable, Mapping
 
@@ -25,7 +25,7 @@ from tools.artifact.formats import (
 from tools.artifact.schema import TensorSpec
 from tools.artifact.tensor_output import TensorOutput
 
-from .quantization.fp4_g256 import quantize_fp4_g256
+from .quantization.fp4_g256 import quantize_fp4_g256_maxabs, quantize_fp4_g256_mse
 from .quantization.fp8_block import quantize_blocks
 from .quantization.fp8_row import quantize_bf16_rows
 from .quantization.groupwise import quantize_matrix
@@ -59,10 +59,54 @@ class AuxiliaryValue:
         return cls("fp32", (), raw)
 
 
+@dataclass(slots=True)
+class QuantizationStats:
+    """Compare one stored tensor with its logical source across all chunks and matrices."""
+
+    signal: float = 0.0
+    noise: float = 0.0
+    reconstructed: float = 0.0
+    dot: float = 0.0
+    max_relative_error: float = 0.0
+
+    def update(self, source: torch.Tensor, decoded: torch.Tensor) -> None:
+        x, y = source.double(), decoded.double()
+        delta = (x - y).abs_()
+        # Both encodings map exact zero to zero, with zero relative error.
+        relative = delta / x.abs().clamp_min_(torch.finfo(torch.float64).tiny)
+        moments = (
+            x.square().sum(),
+            delta.square().sum(),
+            y.square().sum(),
+            (x * y).sum(),
+            relative.amax(),
+        )
+        self.merge(*torch.stack(moments).tolist())
+
+    def merge(self, signal, noise, power, dot, maximum) -> None:
+        self.signal += signal
+        self.noise += noise
+        self.reconstructed += power
+        self.dot += dot
+        self.max_relative_error = max(self.max_relative_error, maximum)
+
+    def report(self) -> dict:
+        # JSON null denotes an undefined ratio or infinite (lossless) SQNR.
+        norm = sqrt(self.signal * self.reconstructed)
+        return {
+            "sqnr_db": (
+                10 * log10(self.signal / self.noise) if self.signal and self.noise else None
+            ),
+            "max_relative_error": self.max_relative_error,
+            "cosine_similarity": self.dot / norm if norm else None,
+        }
+
+
 @dataclass(frozen=True, slots=True)
 class PreparedMethod:
     produce: Callable[[TensorOutput], None]
     auxiliaries: Mapping[AuxiliaryKey, AuxiliaryValue] = field(default_factory=dict)
+    statistics: QuantizationStats | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,8 +136,10 @@ class PrepareRequest:
             raise ValueError("this method has multiple inputs; use request.inputs")
         return self.inputs[0].source
 
-    def job(self, *, produce, auxiliaries=None) -> PreparedMethod:
-        return PreparedMethod(produce, {} if auxiliaries is None else dict(auxiliaries))
+    def job(self, *, produce, auxiliaries=None, statistics=None) -> PreparedMethod:
+        return PreparedMethod(
+            produce, {} if auxiliaries is None else dict(auxiliaries), statistics
+        )
 
     def chunk_rows(self, row_bytes: int, *, alignment: int = 1) -> int:
         rows = self.rows_per_chunk or max(1, CHUNK_BYTES // row_bytes)
@@ -267,18 +313,17 @@ def fp8_row_maxabs(request: PrepareRequest) -> PreparedMethod:
     _preflight(request)
     n, k = request.target.shape
     chunk = request.chunk_rows(k * 4)
+    stats = QuantizationStats()
 
     def produce(output):
         for begin, end, values in request.read_chunks(request.values, n * k, chunk * k):
-            values = (
-                values.reshape((end - begin) // k, k)
-                .to(device=request.device)
-                .to(torch.bfloat16)
-            )
-            encoded = quantize_bf16_rows(values)
+            source = values.reshape((end - begin) // k, k).to(device=request.device)
+            encoded = quantize_bf16_rows(source.bfloat16())
+            decoded = encoded.codes.view(torch.float8_e4m3fn).float()
+            stats.update(source, decoded.mul_(encoded.scales.float()[:, None]))
             output.write_codes(begin // k, encoded.codes, encoded.scales)
 
-    return request.job(produce=produce)
+    return request.job(produce=produce, statistics=stats)
 
 
 def fp8_block_maxabs(request: PrepareRequest) -> PreparedMethod:
@@ -321,11 +366,20 @@ def fp8_block_maxabs(request: PrepareRequest) -> PreparedMethod:
 
 
 def fp4_g256_maxabs(request: PrepareRequest) -> PreparedMethod:
+    return _fp4_g256(request, quantize_fp4_g256_maxabs)
+
+
+def fp4_g256_mse(request: PrepareRequest) -> PreparedMethod:
+    """Fit each E2M1 K256 group independently to the decoded source values."""
+    return _fp4_g256(request, quantize_fp4_g256_mse)
+
+
+def _fp4_g256(request, quantize):
     """Encode packed E2M1 codes with one FP32 multiplier per 256-element K group."""
     if request.target.format != "fp4_e2m1_g256_fp32" or len(
         request.target.shape
     ) not in (2, 3):
-        raise ValueError("fp4_g256_maxabs requires an FP4 G256 matrix or bank")
+        raise ValueError("FP4 G256 requires a matrix or bank target")
     _preflight(request)
     n, k = request.target.shape[-2:]
     matrices = request.target.shape[0] if len(request.target.shape) == 3 else 1
@@ -336,20 +390,28 @@ def fp4_g256_maxabs(request: PrepareRequest) -> PreparedMethod:
         if len(shape) not in (2, 3) or shape[-1] != k or any(extent <= 0 for extent in shape):
             raise ValueError(f"{item.parameter}: FP4 G256 sources require matching K")
     chunk = request.chunk_rows(k * 4)
+    stats = QuantizationStats()
 
     def produce(output):
+        levels = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], dtype=torch.float32)
+        table = torch.cat((levels, -levels))
         for matrix in range(matrices):
             offset = matrix * n * k
             read = lambda begin, end: request.values(offset + begin, offset + end)
             for begin, end, values in request.read_chunks(read, n * k, chunk * k):
-                encoded = quantize_fp4_g256(
-                    values.reshape((end - begin) // k, k).to(device=request.device)
-                )
-                output.write_codes(
-                    begin // k, encoded.codes, encoded.scales, matrix=matrix
-                )
+                source = values.reshape((end - begin) // k, k)
+                encoded = quantize(source.to(device=request.device))
+                codes = encoded.codes
+                if encoded.moments is not None:
+                    stats.merge(*encoded.moments)
+                else:
+                    indices = torch.stack((codes & 15, codes >> 4), dim=-1)
+                    decoded = table[indices.long()].reshape(-1, 256)
+                    decoded.mul_(encoded.scales.reshape(-1, 1))
+                    stats.update(source.cpu(), decoded.view_as(source))
+                output.write_codes(begin // k, codes, encoded.scales, matrix=matrix)
 
-    return request.job(produce=produce)
+    return request.job(produce=produce, statistics=stats)
 
 
 def import_encoded(request: PrepareRequest) -> PreparedMethod:
@@ -544,6 +606,7 @@ METHODS: dict[str, Method] = {
     "fp8_row_maxabs": fp8_row_maxabs,
     "fp8_block_maxabs": fp8_block_maxabs,
     "fp4_g256_maxabs": fp4_g256_maxabs,
+    "fp4_g256_mse": fp4_g256_mse,
     "import_encoded": import_encoded,
     "stored_scale_mse": stored_scale_mse,
 }

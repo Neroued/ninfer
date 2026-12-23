@@ -93,6 +93,7 @@ ninfer_add_unit_test(test_linear_common SOURCES test_linear_common.cpp LIBS ninf
 
 ninfer_add_unit_test(test_base_common
   SOURCES test_base_common.cpp
+          "${PROJECT_SOURCE_DIR}/src/ops/targets/cpu-only/normalization/normalization.cpp"
   LIBS ninfer_ops_test_support
   PRIVATE_INCLUDES "${PROJECT_SOURCE_DIR}/bench/ops/common"
 )

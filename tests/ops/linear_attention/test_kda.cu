@@ -363,7 +363,7 @@ TEST_CASE("KDA ReplaySSM: multi-layer record + device/host fold, conv tail3, com
         int batch  = 4;
     };
 
-    const std::vector<ReplayCfg> cfgs = {
+    std::vector<ReplayCfg> cfgs = {
         {DType::FP32, 6, 256, true, false},
         {DType::BF16, 6, 256, true, true},
         {DType::FP32, 6, 0, false, false},
@@ -379,15 +379,32 @@ TEST_CASE("KDA ReplaySSM: multi-layer record + device/host fold, conv tail3, com
         {DType::BF16, 4, 256, true, false, 32, 1, 16},
     };
 
+    // Exercise short replay at every width with the production channel geometry.
+    for (auto dt : {DType::BF16, DType::FP32}) {
+        for (int heads : {32, 64}) {
+            for (int width = 1; width <= 8; ++width) {
+                cfgs.push_back({dt, width, 3 * heads * 128, true, false, heads, 1, 8});
+            }
+            for (int batch : {1, 4, 16, 32}) {
+                cfgs.push_back({dt, 6, 3 * heads * 128, true, false, heads, 1, batch});
+            }
+        }
+    }
     for (std::size_t ci = 0; ci < cfgs.size(); ++ci) {
         const auto& cfg        = cfgs[ci];
         const std::int32_t L = cfg.layers, B = cfg.batch, cap = B + 2, row_begin = 1;
         const LinearAttentionGeometry g{128, 128, cfg.heads, cfg.heads};
-        std::vector<std::int32_t> valid = {cfg.W, cfg.W - 1, cfg.W, cfg.W};
+        std::vector<std::int32_t> valid = {cfg.W, std::max(1, cfg.W - 1), cfg.W, cfg.W};
         std::vector<std::int32_t> commit = {
-            0, 1, cfg.W >= 20 ? 19 : (cfg.W - 1), cfg.W >= 20 ? 17 : 3};
+            0, 1, cfg.W >= 20 ? 19 : std::max(1, cfg.W - 1), cfg.W >= 20 ? 17 : std::min(3, cfg.W)};
         std::vector<std::int32_t> src_s = {0, 1, -1, 3};
         std::vector<std::int32_t> dst_s = {4, 1, 5, 6};
+        if (B == 1) {
+            valid  = {cfg.W};
+            commit = {cfg.W};
+            src_s  = {0};
+            dst_s  = {4};
+        }
         for (int b = 4; b < B; ++b) {
             valid.push_back(cfg.W);
             commit.push_back(cfg.W);
@@ -430,7 +447,7 @@ TEST_CASE("KDA ReplaySSM: multi-layer record + device/host fold, conv tail3, com
 
         for (int l = 0; l < L; ++l) {
             for (int s : src_s) {
-                if (s < 0) { continue; }
+                if (s < 0 || !init_rec[l][s].empty()) { continue; }
                 if (cfg.st_dt == DType::FP32) {
                     auto hs = make_host_f32(st_n, 20200 + ci * 100 + l * 10 + s, 0.25F);
                     init_rec[l][s] = f32_to_f64_vec(hs);
@@ -508,10 +525,12 @@ TEST_CASE("KDA ReplaySSM: multi-layer record + device/host fold, conv tail3, com
         }
         CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
-        const auto inactive = download_vec<std::uint8_t>(
-            arena.arena.span().data + dst_s[0] * arena.image_bytes, arena.image_bytes);
-        CHECK(std::all_of(inactive.begin(), inactive.end(),
-                          [](auto v) { return v == test_poison::kU8AllOnes; }));
+        if (commit[0] == 0) {
+            const auto inactive = download_vec<std::uint8_t>(
+                arena.arena.span().data + dst_s[0] * arena.image_bytes, arena.image_bytes);
+            CHECK(std::all_of(inactive.begin(), inactive.end(),
+                              [](auto v) { return v == test_poison::kU8AllOnes; }));
+        }
         const float scale = 1.0F / std::sqrt(128.0F);
         for (int l = 0; l < L; ++l) {
             for (int b = 0; b < B; ++b) {

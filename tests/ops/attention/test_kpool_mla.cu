@@ -92,7 +92,7 @@ struct TrackFixture {
         return t;
     }
 
-    void fill() {
+    void fill(int span = 2) {
         for (std::size_t off = 0; off < arena.host.size(); off += bytes) {
             U* data = arena.host.data() + off + 256;
             for (int j = 0; j < 64 * d / pool; j++) {
@@ -104,7 +104,7 @@ struct TrackFixture {
             }
             if (fp)
                 for (int j = 0; j < 64 * d / pool / 128; j++)
-                    data[64 * d / pool + j] = 118 + (j % 3);
+                    data[64 * d / pool + j] = 120 - span + (j % (span + 1));
         }
         arena.upload();
     }
@@ -401,9 +401,10 @@ __global__ void next_selection(int* position, int* count, int* ids) {
 }
 
 void sparse_case(const DeviceContext& dev, Factor& key, Factor& val, int b, int t, int pool,
-                 bool fp, bool ragged, bool frozen, bool replay, int context_end = 65536) {
+                 bool fp, bool ragged, bool frozen, bool replay, int context_end = 65536,
+                 int span = 2) {
     INFO("B=", b, ", T=", t, ", pool=", pool, ", FP8=", fp, ", MX=", key.mx, ", ragged=", ragged,
-         ", reuse=", frozen);
+         ", reuse=", frozen, ", exponent span=", span);
     Batch a(b, t, ragged);
     const int n = a.n, w = a.width, h = a.height;
     KpoolMlaGeometry g{};
@@ -411,7 +412,7 @@ void sparse_case(const DeviceContext& dev, Factor& key, Factor& val, int b, int 
     KpoolMlaKvFormat fmt{};
     fmt.latent_quant = fp ? Q::Fp8Group128Ue8m0 : Q::None;
     TrackFixture track(b, replay ? 4096 : (context_end + 63) / 64, 512, 1, fp, 73);
-    track.fill();
+    track.fill(span);
     Buffer<int> counts(n), ids(n * 512), ends(n), rows(n);
     Buffer<W> query(make_host_bf16(std::size_t(n) * 16384, 337, 0.25f)), out(query.host.size());
     Buffer<float> lse(n * 64);
@@ -554,6 +555,19 @@ TEST_CASE("KPool sparse replay and DSA") {
     DeviceContext dev(0);
     for (bool mx : {false, true}) {
         Factor key(mx, 1), val(mx, 2);
+        if (!mx) {
+            // A single sequence keeps the final query live in both direct and
+            // split waves. Exercise short rows, partial tiles and full Top-K.
+            for (int width : {12, 24, 48, 96, 144, 192})
+                for (int span : {2, 4, 8})
+                    for (int length : {48, 2051, 112640})
+                        sparse_case(dev, key, val, 1, width, 4, true, false, true, false, length,
+                                    span);
+            // Check both sides of the fused reduction and the first full
+            // wave, including the smallest possible tail on each SKU.
+            for (int width : {7, 9, 15, 16, 17, 71, 72, 73, 79, 80, 81})
+                sparse_case(dev, key, val, 1, width, 4, true, false, true, false, 2051);
+        }
         for (bool fp : {false, true}) {
             for (int b : {1, 2, 4, 8, 16})
                 for (int t : {1, 4, 8, 16, 64}) {

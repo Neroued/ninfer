@@ -945,6 +945,7 @@ void run_suite6_aux(const DeviceContext& dev, const BenchCfg& cfg, const Hardwar
         {"GDN27B-FP4_G256", QType::FP4_E2M1_G256_FP32, 5120, 10240, 2048, 2048, 6144},
         {"GDN35B-FP8", QType::FP8_E4M3FN_ROW_BF16, 2048, 8192, 2048, 2048, 4096},
         {"GDN35B-INT4_G128", QType::INT4_G128_FP32, 2048, 8192, 2048, 2048, 4096},
+        {"GDN35B-INT4_ROW", QType::INT4_ROW_FP32, 2048, 8192, 2048, 2048, 4096},
         {"KDA64-Q8", QType::Q8_G32_FP16, 4096, 24576, 8192, 8192, 8192},
         {"KDA64-MXFP8", QType::MXFP8, 4096, 24576, 8192, 8192, 8192},
         {"KDA32-Q8", QType::Q8_G32_FP16, 4096, 12288, 4096, 4096, 4096},

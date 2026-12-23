@@ -1213,3 +1213,81 @@ TEST_CASE("FP8 block shared expert DeviceValidity, residual preservation, and sc
     run_validity_suite(4096, 1024, QType::FP8_E4M3FN_BLOCK128X128_BF16, {2, 8, 16, 32, 64, 256},
                        9700);
 }
+
+TEST_CASE("Shared-only Write consumes FP8 row packets and masks inactive rows on replay") {
+    DeviceContext ctx(0);
+    const auto exec       = ctx.compute_view();
+    const auto stream     = cuda_stream_of(exec);
+    constexpr auto qt     = QType::FP8_E4M3FN_ROW_BF16;
+    constexpr auto layout = QuantLayout::RowScale;
+    constexpr auto policy = ActivationPolicy::AllowA8;
+    constexpr int H = 512, I = 256, T = 24, W = 6;
+    auto gu = DeviceSyntheticBank::create(ctx, qt, layout, 1, 2 * I, H, 833);
+    auto dn = DeviceSyntheticBank::create(ctx, qt, layout, 1, H, I, 834);
+    const RoutedMoeSpec spec{{H, I, qt, qt, layout, layout, policy, policy}, 1, 1};
+    const SharedExpertTerm term{SharedExpertKind::Unscaled,
+                                {gu.dev_single_weight, dn.dev_single_weight},
+                                {},
+                                policy,
+                                policy};
+    const ExpertSubset subset{ExpertSubsetKind::None, {}};
+    const auto bytes = routed_moe_workspace_capacity_bytes(spec, {term.kind, spec.ffn}, subset.kind,
+                                                           DType::BF16, MoeEpilogue::Write, T, T);
+    const ActivationConsumerDesc consumer{qt, layout, policy, H, 1.0F, 2 * I};
+    const auto plan = plan_activation_packet({&consumer, 1}, T, T);
+    REQUIRE(plan.packet_bytes > 0);
+    DeviceBuffer storage(0, plan.packet_bytes),
+        scratch(0, std::max(bytes, plan.prepare_scratch_bytes));
+    DeviceBuffer dx(0, H * T * 2), dy(0, H * T * 2), valid(0, T / W * 4), limit(0, 4);
+    WorkspaceArena arena(scratch.span());
+    std::vector<std::uint16_t> hx(T * H), got(T * H);
+    for (std::size_t i = 0; i < hx.size(); ++i) {
+        hx[i] = float_to_bf16_bits_rn(test_util::uniform_f32(i, 835, -0.8F, 0.8F));
+    }
+    dx.copy_from_host(hx.data(), dx.size());
+    auto x = make_dev_tensor(dx, DType::BF16, {H, T});
+    auto y = make_dev_tensor(dy, DType::BF16, {H, T});
+    ActivationPacket packet{};
+    packet.opaque_storage = storage.span();
+    prepare_activation_packet(x, plan, packet, arena, exec);
+    routed_moe(x, spec, {}, {}, subset, term, MoeEpilogue::Write, y, arena, exec);
+    ctx.synchronize();
+    dy.copy_to_host(got.data(), dy.size());
+    std::vector<double> ref;
+    for (auto v : got) { ref.push_back(bf16_bits_to_float(v)); }
+    REQUIRE(std::any_of(ref.begin(), ref.end(), [](double v) { return std::abs(v) > 0.001; }));
+
+    const std::array<int, T / W> counts{6, 2, 0, 5};
+    valid.copy_from_host(counts.data(), valid.size());
+    MoeExecOptions opts{};
+    opts.validity = {make_dev_tensor(valid, DType::I32, {T / W}), W,
+                     make_dev_tensor(limit, DType::I32, {1}), 1};
+    cudaGraph_t graph{};
+    cudaGraphExec_t replay{};
+    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
+    routed_moe(packet, spec, {}, {}, subset, term, MoeEpilogue::Write, y, arena, exec, opts);
+    CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+    CUDA_CHECK(cudaGraphInstantiate(&replay, graph, nullptr, nullptr, 0));
+    for (int end : {T + 1, 4, 0, T}) {
+        limit.copy_from_host(&end, sizeof(end));
+        test_poison::poison_bf16_qnan(dy, stream);
+        CUDA_CHECK(cudaGraphLaunch(replay, stream));
+        ctx.synchronize();
+        dy.copy_to_host(got.data(), dy.size());
+        auto expected      = ref;
+        bool inactive_zero = true;
+        for (int i = 0; i < T * H; ++i) {
+            const int t = i / H;
+            if (t + 1 >= end || t % W >= counts[t / W]) {
+                inactive_zero &= got[i] == 0;
+                expected[i] = 0.0;
+            }
+        }
+        const auto metrics = compare_f64_vs_bf16(expected, got);
+        CHECK(inactive_zero);
+        CHECK(metrics.nonfinite == 0);
+        CHECK(metrics.rel_l2 < 0.01);
+    }
+    CUDA_CHECK(cudaGraphExecDestroy(replay));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+}

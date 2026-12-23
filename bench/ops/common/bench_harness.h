@@ -289,13 +289,12 @@ public:
     CapturedGraphRunner& operator=(const CapturedGraphRunner&) = delete;
 
     CapturedGraphRunner(CapturedGraphRunner&& other) noexcept
-        : stream_(other.stream_),
-          cfg_(other.cfg_),
+        : stream_(other.stream_), cfg_(other.cfg_),
           ev_start_(std::exchange(other.ev_start_, nullptr)),
           ev_stop_(std::exchange(other.ev_stop_, nullptr)),
           graph_(std::exchange(other.graph_, nullptr)),
           graph_exec_(std::exchange(other.graph_exec_, nullptr)),
-          kernel_nodes_(other.kernel_nodes_) {}
+          kernel_nodes_(other.kernel_nodes_), replicas_(std::move(other.replicas_)) {}
 
     CapturedGraphRunner& operator=(CapturedGraphRunner&& other) noexcept {
         if (this != &other) {
@@ -307,15 +306,32 @@ public:
             graph_        = std::exchange(other.graph_, nullptr);
             graph_exec_   = std::exchange(other.graph_exec_, nullptr);
             kernel_nodes_ = other.kernel_nodes_;
+            replicas_     = std::move(other.replicas_);
         }
         return *this;
     }
 
     ~CapturedGraphRunner() { destroy(); }
 
+    // Reuse the primed buffers across independent captures. Each instance
+    // owns its own timing events and executable graph.
+    template <class LaunchFn>
+    [[nodiscard]] static CapturedGraphRunner capture_replicas(const DeviceContext& dev,
+                                                              const MeasureConfig& cfg,
+                                                              LaunchFn&& launch, int count) {
+        auto first = capture(dev, cfg, launch);
+        for (int i = 1; i < count; ++i) first.replicas_.push_back(capture(dev, cfg, launch, false));
+        return first;
+    }
+
+    [[nodiscard]] const CapturedGraphRunner& replica(int i) const {
+        return i == 0 ? *this : replicas_[i - 1];
+    }
+
     template <class LaunchFn>
     [[nodiscard]] static CapturedGraphRunner capture(const DeviceContext& dev,
-                                                     const MeasureConfig& cfg, LaunchFn&& launch) {
+                                                     const MeasureConfig& cfg, LaunchFn&& launch,
+                                                     bool prime = true) {
         validate_unindexed_measure_config(cfg);
         if (cfg.timing == TimingMode::Eager) {
             throw std::invalid_argument(
@@ -328,8 +344,10 @@ public:
         CUDA_CHECK(cudaEventCreate(&r.ev_stop_));
 
         // Uncaptured prime run so lazy plan/driver init finishes prior to capture.
-        launch();
-        CUDA_CHECK(cudaStreamSynchronize(r.stream_));
+        if (prime) {
+            launch();
+            CUDA_CHECK(cudaStreamSynchronize(r.stream_));
+        }
 
         CUDA_CHECK(cudaStreamBeginCapture(r.stream_, cudaStreamCaptureModeThreadLocal));
         if (cfg.timing == TimingMode::GraphBody) {
@@ -426,6 +444,7 @@ private:
     cudaGraph_t graph_         = nullptr;
     cudaGraphExec_t graph_exec_ = nullptr;
     std::size_t kernel_nodes_  = 0;
+    std::vector<CapturedGraphRunner> replicas_;
 };
 
 template <class LaunchFn, class RestoreFn = NoopRestore>

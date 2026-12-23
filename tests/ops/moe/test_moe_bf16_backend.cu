@@ -489,6 +489,9 @@ struct TwoRankEpGroup final : comm::CollectiveGroup {
     std::shared_ptr<std::mutex> mu_;
     std::shared_ptr<std::unordered_map<std::uint64_t, std::shared_ptr<TwoRankEpExchange>>> rounds_;
     std::uint64_t seq_ = 0;
+    std::vector<comm::CommExecutionHint> gather_hints;
+    comm::CommExecutionHint reduce_hint{};
+    void* reduce_dst = nullptr;
 
     TwoRankEpGroup(
         model::GroupId id, std::uint32_t rank, std::shared_ptr<std::mutex> mu,
@@ -515,7 +518,13 @@ struct TwoRankEpGroup final : comm::CollectiveGroup {
     }
 
     void enqueue(const comm::CollectiveCall& c, ConstMemorySpan src, MemorySpan dst,
-                 const ExecutionView* exec, comm::CommExecutionHint) override {
+                 const ExecutionView* exec, comm::CommExecutionHint hint) override {
+        if (c.operation == comm::Collective::AllGather) {
+            gather_hints.push_back(hint);
+        } else {
+            reduce_hint = hint;
+            reduce_dst = dst.data;
+        }
         const auto stream = cuda_stream_of(*exec);
         CUDA_CHECK(cudaStreamSynchronize(stream));
         std::vector<std::byte> local(src.bytes);
@@ -640,11 +649,16 @@ TEST_CASE("EpDenseAgRs preserves non-unit uniform and per-expert NVFP4 calibrati
     auto plugin = comm::MoeBackendRegistry::instance().find("ep_dense_agrs");
     REQUIRE(plugin != nullptr);
 
-    enum class CalMode { PerExpert512_256, UniformScalar512, SingleElemTable512, UnitScalar1 };
+    DeviceBuffer d_unit(ctx.device_id(), E * sizeof(float));
+    const std::array<float, E> unit{1.F, 1.F};
+    d_unit.copy_from_host(unit.data(), sizeof(unit));
+
+    enum class CalMode { PerExpert512_256, UniformScalar512, SingleElemTable512, UnitScalar1, UnitPerExpert };
     for (bool replicated : {false, true}) {
         CAPTURE(replicated);
         for (auto mode : {CalMode::PerExpert512_256, CalMode::UniformScalar512,
-                          CalMode::SingleElemTable512, CalMode::UnitScalar1}) {
+                          CalMode::SingleElemTable512, CalMode::UnitScalar1,
+                          CalMode::UnitPerExpert}) {
             CAPTURE(static_cast<int>(mode));
             auto mu     = std::make_shared<std::mutex>();
             auto rounds = std::make_shared<
@@ -705,6 +719,9 @@ TEST_CASE("EpDenseAgRs preserves non-unit uniform and per-expert NVFP4 calibrati
             } else if (mode == CalMode::SingleElemTable512) {
                 din.calibration.gate_up_scales = reinterpret_cast<const float*>(d_cal_one.data());
                 din.calibration.gate_up_count  = 1U;
+            } else if (mode == CalMode::UnitPerExpert) {
+                din.calibration.gate_up_scales = reinterpret_cast<const float*>(d_unit.data());
+                din.calibration.gate_up_count  = E;
             } else {
                 din.calibration.gate_up_scalar = 1.0F;
             }
@@ -723,16 +740,35 @@ TEST_CASE("EpDenseAgRs preserves non-unit uniform and per-expert NVFP4 calibrati
             run_rank(*b0, ws0, out0, ctx.compute_view());
             f1.get();
 
+            // Replication bypasses activation packing. AllowA4 also permits
+            // BF16 decode, so compare a replicated scalar request with the
+            // same local MoE. The unit table exercises per-expert quantization.
+            double expected = mode == CalMode::UnitScalar1 || mode == CalMode::UnitPerExpert
+                                  ? 0.0
+                                  : expected_y;
+            if (replicated && mode == CalMode::UnitScalar1) {
+                const MoeFfnSpec ffn{H, I, QType::NVFP4, QType::NVFP4, layout, layout,
+                                     ActivationPolicy::AllowA4, ActivationPolicy::AllowA4};
+                const FusedMoeSpec spec{t0.routing, {ffn, E, K}, {}};
+                DeviceBuffer tmp(ctx.device_id(), fused_moe_workspace_capacity_bytes(
+                    spec, ExpertSubsetKind::All, DType::BF16, MoeEpilogue::Write, T, T));
+                WorkspaceArena arena(tmp.span());
+                DeviceBuffer local(ctx.device_id(), out0.size());
+                Tensor y = make_dev_tensor(local, DType::BF16, {H, T});
+                fused_moe(din.hidden, spec, {*din.routing_weights, {bank, din.calibration}, {}},
+                          {}, MoeEpilogue::Write, y, arena, ctx.compute_view());
+                ctx.synchronize();
+                std::uint16_t word{};
+                CUDA_CHECK(cudaMemcpy(&word, y.data, sizeof(word), cudaMemcpyDeviceToHost));
+                expected = bf16_bits_to_float(word);
+                CHECK((expected == 0.0 || std::abs(expected - expected_y) < 0.05 * expected_y));
+            }
             for (auto* ob : {&out0, &out1}) {
                 std::vector<std::uint16_t> got(static_cast<std::size_t>(H) * T);
                 CUDA_CHECK(cudaMemcpy(got.data(), ob->data(), ob->size(), cudaMemcpyDeviceToHost));
                 for (std::uint16_t bits : got) {
                     const float val = bf16_bits_to_float(bits);
-                    if (mode == CalMode::UnitScalar1) {
-                        CHECK(val == 0.0F);
-                    } else {
-                        CHECK(val == doctest::Approx(expected_y).epsilon(0.05));
-                    }
+                    CHECK(val == doctest::Approx(expected).epsilon(0.05));
                 }
             }
         }
@@ -769,4 +805,104 @@ TEST_CASE("MoE poisoned validity and route domain - bf16_backend") {
     DeviceContext ctx(0);
     const MoeFfnSpec ffn{128, 128};
     for (int t : {4, 28, 128}) { check_poisoned_routes(ctx, ffn, ffn, t, t - 1); }
+}
+
+TEST_CASE("Split shared output requires an unscaled EP Write backend") {
+    DeviceContext ctx(0);
+    auto& registry = comm::MoeBackendRegistry::instance();
+    Tensor second{};
+    comm::MoeDispatchInput in{};
+    in.split_shared_output = &second;
+    for (const auto* name : {"local_resident", "local_offload", "ep_varlen_a2a"}) {
+        INFO(name);
+        auto backend = registry.find(name)->create({});
+        for (bool graph : {false, true}) {
+            in.graph_capture_mode = graph;
+            CHECK_THROWS_AS(backend->dispatch_and_compute(in, {}, {}, {}, ctx.compute_view()),
+                            std::invalid_argument);
+        }
+    }
+}
+
+TEST_CASE("EpDenseAgRs split shared contributions survive short slots and ZeroSource") {
+    DeviceContext ctx(0), peer(0);
+    constexpr int H = 128, I = 128, E = 2, T = 4;
+    auto make = [&](int count, int n, int k, int seed) {
+        return DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, count, n, k,
+                                           seed, 0.1F);
+    };
+    auto gate   = make(E, 2 * I, H, 150);
+    auto down   = make(E, H, I, 151);
+    auto sg     = make(1, 2 * I, H, 152);
+    auto sd     = make(1, H, I, 153);
+    auto router = make(1, E, H, 154);
+    ExpertBankDeviceView bank{gate.dev_matrix_view, down.dev_matrix_view, E, MemoryKind::Device, 0};
+    DeviceBuffer x(0, T * H * 2);
+    std::vector<std::uint16_t> hx(T * H);
+    for (std::size_t i = 0; i < hx.size(); ++i) {
+        hx[i] = float_to_bf16_bits_rn(test_util::uniform_f32(i, 155, -0.5F, 0.5F));
+    }
+    x.copy_from_host(hx.data(), x.size());
+    const auto plugin = comm::MoeBackendRegistry::instance().find("ep_dense_agrs");
+    for (int local : {T, T - 1, 0}) {
+        CAPTURE(local);
+        auto mu     = std::make_shared<std::mutex>();
+        auto rounds = std::make_shared<
+            std::unordered_map<std::uint64_t, std::shared_ptr<TwoRankEpExchange>>>();
+        auto run = [&](DeviceContext& device, unsigned rank, int n) {
+            TwoRankEpGroup group(model::GroupId{8}, rank, mu, rounds);
+            comm::MoeTopologySpec spec{};
+            spec.ep_size             = 2;
+            spec.ep_rank             = rank;
+            spec.num_global_experts  = E;
+            spec.hidden_size         = H;
+            spec.intermediate_size   = I;
+            spec.max_tokens_per_step = T;
+            spec.shared              = {SharedExpertKind::Unscaled, {H, I}};
+            spec.ep_group            = &group;
+            spec.device_context      = &device;
+            auto backend             = plugin->create(spec);
+            backend->prepare(spec);
+            DeviceBuffer ws(0, backend->workspace_bytes(spec));
+            DeviceBuffer y(0, x.size()), z(0, x.size()), ref(0, x.size());
+            auto view = [&](DeviceBuffer& buf) {
+                return n ? make_dev_tensor(buf, DType::BF16, {H, n}) : Tensor{};
+            };
+            comm::MoeDispatchInput in{};
+            in.hidden          = view(x);
+            in.owned_count     = n;
+            in.slot_tokens     = T;
+            in.routing_weights = MoeRoutingInputs{router.dev_single_weight, {}};
+            if (n) {
+                in.shared_weights = SharedExpertWeights{sg.dev_single_weight, sd.dev_single_weight};
+            }
+            auto exec = device.compute_view();
+            backend->dispatch_and_compute(in, bank, view(ref), ws.span(), exec);
+            auto shared            = view(z);
+            in.split_shared_output = &shared;
+            in.graph_capture_mode  = true;
+            backend->dispatch_and_compute(in, bank, view(y), ws.span(), exec);
+            device.synchronize();
+            REQUIRE(group.gather_hints.size() == 2);
+            CHECK(group.gather_hints.back().graph_captured);
+            CHECK(group.gather_hints.back().overlap == comm::CommOverlapMode::ConcurrentCompute);
+            CHECK(group.reduce_hint.overlap == comm::CommOverlapMode::Exclusive);
+            if (n == T) { CHECK(group.reduce_dst == y.data()); }
+            if (!n) { return; }
+            std::vector<std::uint16_t> a(n * H), b(n * H), c(n * H);
+            y.copy_to_host(a.data(), a.size() * 2);
+            z.copy_to_host(b.data(), b.size() * 2);
+            ref.copy_to_host(c.data(), c.size() * 2);
+            std::vector<double> sum;
+            for (int i = 0; i < n * H; ++i) {
+                sum.push_back(bf16_bits_to_float(a[i]) + bf16_bits_to_float(b[i]));
+            }
+            const auto metrics = compare_f64_vs_bf16(sum, c);
+            CHECK(metrics.nonfinite == 0);
+            CHECK(metrics.rel_l2 < 0.01);
+        };
+        auto other = std::async(std::launch::async, [&] { run(peer, 1, T); });
+        run(ctx, 0, local);
+        other.get();
+    }
 }

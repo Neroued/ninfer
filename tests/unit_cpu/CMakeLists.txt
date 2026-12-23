@@ -142,6 +142,16 @@ ninfer_add_unit_test(test_glm5next_foundation
   PRIVATE_INCLUDES "${PROJECT_SOURCE_DIR}/src/models"
 )
 
+# The Qwen sharding plans share the vision weight registrar with the GPU encoder.
+# Link only the CPU planning functions from that translation unit.
+target_sources(test_glm5next_foundation PRIVATE
+  "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/sharding.cpp"
+  "${PROJECT_SOURCE_DIR}/src/models/qwen4/sharding.cpp"
+  "${PROJECT_SOURCE_DIR}/src/models/common/qwen/vision/encoder.cpp")
+set_source_files_properties("${PROJECT_SOURCE_DIR}/src/models/common/qwen/vision/encoder.cpp"
+  PROPERTIES COMPILE_OPTIONS "-ffunction-sections")
+target_link_options(test_glm5next_foundation PRIVATE "-Wl,--gc-sections")
+
 ninfer_add_unit_test(test_deepseek_frontend
   SOURCES test_deepseek_frontend.cpp
   LIBS ninfer_frontend_grammar

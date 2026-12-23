@@ -65,6 +65,7 @@ struct BatchedStepBinding {
     bool any_spec_grammar               = false;
     bool split_head_decision            = false;
     bool use_graph                      = false;
+    bool inline_decision                = false;
     std::int32_t B_act                  = 0;
     std::int32_t B                      = 1;
     std::int32_t B_slot                 = 1;
@@ -74,6 +75,7 @@ struct BatchedStepBinding {
     std::int32_t collective_slot_tokens = 0;
     comm::MoeRegime moe_regime          = comm::MoeRegime::Decode;
     common::SamplingPathKind spath      = common::SamplingPathKind::FastGreedy;
+    common::SamplingConfigScope config_scope = common::SamplingConfigScope::Portable;
 
     Glm5NextStepView view{};
     Glm5NextContextViews ctx_views{};
@@ -129,7 +131,27 @@ struct Glm5NextStepExecutor final : public GpuStepExecutor {
     std::vector<CompletionEvent> proposal_ready_events;
     bool warmup_capture_extra_heads = false;
 
+    // The next target joins the shared replay arena. Fold inputs belong to their flight.
+    // A stream wait consumes the dependency without retiring the older flight.
+    struct FoldFlight {
+        CompletionEvent done;
+        MemorySpan metadata;
+        mutable bool outstanding = false;
+    };
+    std::optional<DeviceStream> kda_fold_stream_;
+    std::int32_t fold_rows_per_launch_ = 0;
+    CompletionEvent kda_fold_ready_event_;
+    std::vector<FoldFlight> fold_flights_;
+    FoldFlight* pending_fold_ = nullptr;
+    DeviceBuffer fold_metadata_;
+    mutable GpuStepFailure fold_failure_{};
+    static constexpr std::size_t fold_row_bytes =
+        2 * sizeof(std::int64_t) + sizeof(std::int32_t);
+
     explicit Glm5NextStepExecutor(Glm5NextInstanceState& state);
+    ~Glm5NextStepExecutor() override;
+    void sync_background_state_work(const ExecutionView& compute_stream) override;
+    [[nodiscard]] bool is_step_retired(std::uint32_t flight_slot) const noexcept override;
 
     [[nodiscard]] static std::size_t
     required_graph_scratch_bytes(const Glm5NextConfig& cfg, std::int32_t max_graph_b,
@@ -174,7 +196,8 @@ struct Glm5NextStepExecutor final : public GpuStepExecutor {
     void run_spec_target_stage(const model::StepCommand& cmd, const BatchedStepBinding& b,
                                WorkspaceArena& ws, const ExecutionView& exec);
     void run_spec_decision_stage(const BatchedStepBinding& b, WorkspaceArena& ws,
-                                 const ExecutionView& exec, bool capture_verify_head_only = false);
+                                 const ExecutionView& exec, std::uint32_t flight_slot,
+                                 bool capture_verify_head_only = false);
     StepSubmitStatus finish_spec_after_target(const GpuStepContext& ctx, const EnvelopeSyncInfo& si,
                                               const BatchedStepBinding& b);
 
@@ -188,7 +211,6 @@ struct Glm5NextStepExecutor final : public GpuStepExecutor {
     StepSubmitStatus on_decision_batch(const GpuDecisionContext& ctx) override;
     std::vector<model::SequenceStepOutput> decode_outputs(const model::StepCommand& cmd,
                                                           ConstMemorySpan staging) override;
-    void on_release_sequence(std::uint32_t replica_id, context::SequenceId seq_id) override;
 };
 
 struct Glm5NextInstanceState {
@@ -231,11 +253,18 @@ struct Glm5NextInstanceState {
     std::unique_ptr<Glm5NextVisionRunner> vision_runner;
     std::vector<PinnedHostBuffer> slot_vision_cols_pinned;
     common::DecodeGraphSuite graph_suite;
+    common::GraphCapturePlan graph_capture_plan;
 
     std::uint32_t max_flight_slots = 4U;
     DeviceBuffer aux_dev;
     FixedAuxPool aux_pool;
     DeviceBuffer ws_dev;
+    DeviceBuffer pp_alternate_ws;
+    WorkspaceArena pp_alternate_arena;
+    WorkspaceArena pp_seed_arena;
+    bool direct_prefill = false;
+    std::uint32_t next_pp_slot = 0;
+    bool shared_ws_used = false;
     WorkspaceArena ws_arena;
     Glm5NextReplayRecordLayout replay_layout{};
     DeviceBuffer replay_backing;
@@ -260,14 +289,10 @@ struct Glm5NextInstanceState {
     std::shared_ptr<model::MultimodalPreprocessor> mm_preprocessor;
     model::ModelRuntimeDescriptor runtime_desc{};
 
-    [[nodiscard]] static constexpr common::GraphCapturePolicy graph_policy() noexcept {
-        return common::GraphCapturePolicy{
-            .segmented_offload        = false,
-            .zero_source_vocab_verify = false,
-            .zero_source_ep_mtp_head  = false,
-            .ngram_placement          = model::NgramPlacement::Device,
-            .has_ngram_table          = false,
-        };
+    [[nodiscard]] bool inline_spec_decision() const noexcept {
+        return dev_ctx.properties().prefer_eager_light_heads &&
+               config.speculative != model::SpeculativeKind::None &&
+               topo.rank(config.rank).pp.size == 1U;
     }
 
     explicit Glm5NextInstanceState(model::ModelLoadOptions opt);

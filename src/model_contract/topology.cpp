@@ -575,6 +575,9 @@ ExecutionTopology build_topology(const ParallelConfig& raw_cfg, StandardGroupOpt
         }
     }
 
+    // Vocab groups serve output projection and sampling. Keep the coordinate and
+    // group available to the uniform per-stage executor binding, including PP
+    // stages without a head. Embedding lookups never participate in this group.
     if (group_opts.include_vocab_tp && vocab_tp_size > 1) {
         const std::uint32_t v_groups_per_dom_stage = domain_stage_ranks / vocab_tp_size;
         for (std::uint32_t d = 0; d < num_domains; ++d) {
@@ -669,6 +672,25 @@ void validate_stage_layers(std::span<const StageLayerRange> stage_layers,
             "explicit stage_layers covers [0," + std::to_string(cursor) +
             "), expected [0," + std::to_string(num_hidden_layers) + ")");
     }
+}
+
+std::vector<StageLayerRange>
+plan_compute_balanced_stage_layers(std::span<const std::uint8_t> is_dense_layer,
+                                   double dense_intermediate, double active_moe_intermediate,
+                                   std::uint32_t pp_size, double embed_cost, double head_cost) {
+    if (pp_size <= 1U) { return {{0U, static_cast<std::uint32_t>(is_dense_layer.size())}}; }
+
+    // Weight shared work at 45% and the active FFN at 55%. Missing widths use
+    // the same FFN estimate as equal dense and active MoE widths.
+    const double ffn_ratio =
+        (dense_intermediate > 0.0 && active_moe_intermediate > 0.0)
+            ? std::clamp(0.85 * (dense_intermediate / active_moe_intermediate), 0.10, 1.00)
+            : 0.85;
+    const double dense_cost = 0.45 + 0.55 * ffn_ratio;
+    std::vector<double> layer_costs;
+    layer_costs.reserve(is_dense_layer.size());
+    for (const auto dense : is_dense_layer) { layer_costs.push_back(dense ? dense_cost : 1.0); }
+    return plan_balanced_stage_layers(layer_costs, embed_cost, head_cost, pp_size);
 }
 
 std::vector<StageLayerRange>

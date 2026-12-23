@@ -164,13 +164,19 @@ std::size_t moe_ffn_workspace_bytes(std::size_t backend_bytes) {
 }
 
 void run_dense_ffn(const TextConfig& cfg, const DenseMlpWeights& w, const Tensor& input,
-                   Tensor& output, WorkspaceArena& ws, const ExecutionView& exec) {
+                   Tensor& output, WorkspaceArena& ws, const ExecutionView& exec,
+                   const ops::ActivationPacket* input_packet) {
     auto scope = ws.scope();
-    Tensor mid = ws.alloc_tensor(DType::BF16, {w.down.weight.k, input.ne[1]});
+    Tensor mid = ws.alloc_tensor(DType::BF16, {w.down.weight.k, output.ne[1]});
     {
         auto inner = ws.scope();
-        ops::linear_swiglu(input, w.gate_up.weight, mid, w.gate_up.policy, ws, exec, nullptr,
-                           cfg.swiglu_limit);
+        if (input_packet) {
+            ops::linear_swiglu(*input_packet, w.gate_up.weight, mid, w.gate_up.policy, ws, exec,
+                               nullptr, cfg.swiglu_limit);
+        } else {
+            ops::linear_swiglu(input, w.gate_up.weight, mid, w.gate_up.policy, ws, exec, nullptr,
+                               cfg.swiglu_limit);
+        }
     }
     ops::linear(mid, w.down.weight, output, w.down.policy, ws, exec);
 }
@@ -210,6 +216,8 @@ void run_moe_ffn(const TextConfig& cfg, const MoeFfnWeights& mw, const MoeDispat
         (dispatch.zero_source || input.data == nullptr) ? 0 : input.ne[1];
     comm::MoeDispatchInput din{};
     din.hidden                = input;
+    din.hidden_packet         = dispatch.hidden_packet;
+    din.split_shared_output   = dispatch.split_shared_output;
     din.routing_weights       = routing;
     din.shared_weights        = shared;
     din.calibration           = mw.calibration;

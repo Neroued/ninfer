@@ -37,10 +37,6 @@ void Qwen4StepExecutor::execute_zero_source_non_spec(const GpuStepContext& ctx,
     Tensor dummy_h{};
     st.text_exec->forward_ragged(rin, dummy_h, ws, exec);
 
-    if (st.weights.owns_lm_head && st.mtp_exec != nullptr && si.coupled && si.max_mtp_pairs > 0) {
-        st.mtp_exec->materialize_history_zero_source(si.max_mtp_pairs, ws, exec);
-    }
-
     if (st.weights.owns_lm_head && vtp_replicas > 1U && si.max_samp > 0) {
         auto sc       = ws.scope();
         Tensor zh     = ws.alloc_tensor(DType::BF16, {H, si.max_samp});
@@ -378,7 +374,6 @@ StepSubmitStatus Qwen4StepExecutor::finish_ragged_after_trunk(
         MtpHistoryInput min{};
         min.conditioning = mtp_cond;
         min.vision       = vis_hist;
-        min.slot_tokens  = si.coupled ? std::max(view.pairs, si.max_mtp_pairs) : view.pairs;
         st.mtp_exec->materialize_history_ragged(view, ctx_views, min, ws, exec);
     }
 

@@ -179,8 +179,5 @@ struct TextBatch {
 };
 
 void group_all_reduce_sum(comm::CollectiveGroup*, Tensor&, const ExecutionView&);
-void vtp_embed_tokens(const Tensor& ids, const Weight&, int vocab_begin, Tensor& out,
-                      std::uint32_t vtp_size, bool distinct, comm::CollectiveGroup*,
-                      WorkspaceArena&, const ExecutionView&);
 
 } // namespace ninfer::models::qwen4

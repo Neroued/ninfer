@@ -33,32 +33,6 @@ ops::QsaTailStateView qsa_tail(const Qwen4ContextLayout& ctx, const ops::StateIm
             ctx.state_field(ctx.main_qsa_first_rope_field_idx), layer};
 }
 
-bool distinct_vocab(const model::RankIdentity& r) {
-    return r.vocab_tp.size > 1 && r.vocab_tp.size > r.tp.size * r.pcp.size;
-}
-
-void embed(const Qwen4Weights& w, const model::RankIdentity& r, const ParallelCommBindings& comm,
-           Tensor ids, int slot, Tensor x, WorkspaceArena& ws, const ExecutionView& exec) {
-    auto scope          = ws.scope();
-    const bool distinct = distinct_vocab(r);
-    if (!ids.data && !distinct) return;
-    const int m = x.ne[1];
-    Tensor out  = x;
-    if (!ids.data || (distinct && slot > m)) {
-        auto padded = ws.alloc_tensor(DType::I32, {slot});
-        zero_device_bytes_kernel_async(padded.memory_span(), exec);
-        if (ids.data)
-            copy_bytes_async(padded.memory_span().subspan(0, ids.bytes()), ids.const_memory_span(),
-                             exec);
-        ids = padded;
-        out = ws.alloc_tensor(DType::BF16, {x.ne[0], slot});
-    }
-    vtp_embed_tokens(ids.view({out.ne[1]}), w.token_embedding, w.vocab_shard_begin, out,
-                     r.vocab_tp.size, distinct, comm.vtp_group, ws, exec);
-    if (out.data != x.data)
-        copy_bytes_async(x.memory_span(), out.const_memory_span().subspan(0, x.bytes()), exec);
-}
-
 void capture(Tensor features, std::uint32_t slot, const Tensor& x, const ExecutionView& exec) {
     if (!features.data || slot == UINT32_MAX) return;
     const std::size_t width = std::size_t(x.ne[0]) * sizeof(std::uint16_t);
@@ -230,26 +204,6 @@ void group_all_reduce_sum(comm::CollectiveGroup* group, Tensor& tensor, const Ex
                    tensor.const_memory_span(), tensor.memory_span(), &exec);
 }
 
-void vtp_embed_tokens(const Tensor& ids, const Weight& w, int vocab_begin, Tensor& out,
-                      std::uint32_t size, bool distinct, comm::CollectiveGroup* group,
-                      WorkspaceArena& ws, const ExecutionView& exec) {
-    if (size > 1 && !group) throw std::invalid_argument("Qwen4 requires VocabTP group");
-    if (size == 1 || !distinct) {
-        ops::embedding(ids, w, out, exec, {.vocab_begin = vocab_begin});
-        group_all_reduce_sum(group, out, exec);
-        return;
-    }
-    auto scope   = ws.scope();
-    const int m  = ids.ne[0] * int(size);
-    auto all_ids = ws.alloc_tensor(DType::I32, {m});
-    group->enqueue(
-        {comm::Collective::AllGather, DType::I32, std::size_t(ids.ne[0]), comm::Reduction::Sum, 0},
-        ids.const_memory_span(), all_ids.memory_span(), &exec);
-    auto all = ws.alloc_tensor(DType::BF16, {out.ne[0], m});
-    ops::embedding(all_ids, w, all, exec, {.vocab_begin = vocab_begin});
-    common::TokenPartition::reduce_scatter_uniform(all, out, *group, exec);
-}
-
 Qwen4TextExecutor::Qwen4TextExecutor(const Qwen4Config& cfg, const Qwen4ContextLayout& ctx,
                                      const Qwen4Weights& w, const model::ExecutionTopology& topo,
                                      model::RankId rank, ParallelCommBindings comm, int max_tokens,
@@ -278,7 +232,6 @@ Qwen4TextExecutor::Qwen4TextExecutor(const Qwen4Config& cfg, const Qwen4ContextL
         if (w.ple.device_shards.size() != assignment.local_shard_count())
             throw std::invalid_argument("Qwen4 device PLE shard count does not match assignment");
     }
-    if (w.owns_embedding) require_group(rank_.vocab_tp, comm_.vtp_group, "VocabTP");
     if (!cfg.text.is_moe) require_group(rank_.tp, comm_.tp_group, "TP");
     for (std::size_t i = 0; i < cfg.dflash.target_layer_ids.size(); ++i) {
         const auto layer = cfg.dflash.target_layer_ids[i] + 1;
@@ -312,13 +265,6 @@ std::size_t Qwen4TextExecutor::workspace_bytes(int m, int batch) const {
     (void)allocate_frame(a, h, m);
     (void)a.alloc_tensor(DType::BF16, {h, m});
     (void)a.alloc_tensor(DType::FP32, {ops::kHcStreams, m});
-    if (w_.owns_embedding && distinct_vocab(rank_)) {
-        auto scope = a.scope();
-        (void)a.alloc_tensor(DType::I32, {m});
-        (void)a.alloc_tensor(DType::BF16, {h, m});
-        (void)a.alloc_tensor(DType::I32, {m * int(rank_.vocab_tp.size)});
-        (void)a.alloc_tensor(DType::BF16, {h, m * int(rank_.vocab_tp.size)});
-    }
     std::size_t peak = 0, hc = 0;
     if (w_.owns_ple_layer) peak = ple_workspace_bytes(c, w_.ple, m, batch);
     for (std::size_t i = 0; i < w_.layers.size(); ++i) {
@@ -392,8 +338,6 @@ void Qwen4TextExecutor::run(const Step& in, Range range, ResidualContinuation* s
         auto zero      = ws.alloc_tensor(DType::BF16, {h, slot});
         auto out       = ws.alloc_tensor(DType::BF16, {h, slot});
         zero_device_bytes_kernel_async(zero.memory_span(), exec);
-        if (range != Range::Suffix && w_.owns_embedding)
-            embed(w_, rank_, comm_, {}, slot, zero, ws, exec);
         for (auto i = first; i < end; ++i) ffn(i, zero, out, {});
         return;
     }
@@ -427,12 +371,12 @@ void Qwen4TextExecutor::run(const Step& in, Range range, ResidualContinuation* s
                     copy_bytes_async(x.memory_span(), in.external_embed_in.const_memory_span(),
                                      exec);
                 } else {
-                    embed(w_, rank_, comm_, in.token_ids, std::max(in.slot_tokens, m), x, ws, exec);
+                    ops::embedding(in.token_ids.view({m}), w_.token_embedding, x, exec);
                     if (in.vision_features.data)
                         ops::scatter(in.vision_features, in.vision_dst_cols, x, exec);
                 }
             } else {
-                embed(w_, rank_, comm_, in.token_ids, std::max(in.slot_tokens, m), x, ws, exec);
+                ops::embedding(in.token_ids.view({m}), w_.token_embedding, x, exec);
             }
             ops::hc_expand_norm(x, norm, c.rms_norm_eps, frame.residual, frame.next_norm_in, exec);
         } else {

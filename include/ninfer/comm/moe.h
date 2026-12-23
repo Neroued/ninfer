@@ -116,6 +116,12 @@ struct MoeDispatchInput {
     // True when the caller immediately follows EP=1, ETP>1 MoE with a ReduceScatter across the
     // same group (e.g. Sequence Parallelism), replacing AllReduce+slice with direct ReduceScatter.
     bool skip_etp_all_reduce               = false;
+    // Optional pre-quantized view of hidden for the unscaled shared projection.
+    const ops::ActivationPacket* hidden_packet = nullptr;
+    // Request separate routed (output) and shared contributions for a fused consumer.
+    // Both destinations are disjoint BF16 [H, local_tokens]. Only live columns are defined.
+    // ZeroSource participates in collectives but writes neither output.
+    Tensor* split_shared_output = nullptr;
 };
 
 // Dynamic EPLB placement update table (no fixed peer/expert upper bound).
@@ -128,6 +134,12 @@ struct MoeEplbTable {
     // Per local physical expert slot: corresponding logical expert id.
     std::vector<std::uint32_t> physical_to_logical;
     context::RetirementFence retirement_fence{};
+};
+
+// An additive consumer accepts either a single result or a pair of BF16 terms.
+// At binding time the backend sizes the extra destination, if any, per token.
+struct MoeAdditiveOutputPlan {
+    std::uint32_t shared_width = 0;
 };
 
 // Unified semantic MoE execution backend consumed by all model layers (Qwen3.5/Qwen4/Inkling2/GLM).
@@ -144,6 +156,8 @@ public:
     [[nodiscard]] virtual std::size_t workspace_bytes(const MoeTopologySpec& spec) const = 0;
 
     virtual void prepare(const MoeTopologySpec& spec) = 0;
+
+    [[nodiscard]] virtual MoeAdditiveOutputPlan plan_additive_output() const noexcept { return {}; }
 
     virtual MoeOverflowResult dispatch_and_compute(const MoeDispatchInput& input,
                                                    const ExpertBankDeviceView& layer_experts,

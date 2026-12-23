@@ -121,6 +121,9 @@ public:
 
     OffloadStageState enqueue_route_and_stage(const MoeDispatchInput& input, MemorySpan workspace,
                                               const ExecutionView& exec) override {
+        if (input.split_shared_output != nullptr) {
+            throw std::invalid_argument("local_offload does not support split_shared_output");
+        }
 #if NINFER_HAS_GPU
         if (!prepared_) {
             throw std::logic_error("LocalOffloadMoeBackend::enqueue_route_and_stage before prepare()");
@@ -202,6 +205,9 @@ public:
                                                 const OffloadStageState& stage, Tensor output,
                                                 MemorySpan workspace,
                                                 const ExecutionView& exec) override {
+        if (input.split_shared_output != nullptr) {
+            throw std::invalid_argument("local_offload does not support split_shared_output");
+        }
 #if NINFER_HAS_GPU
         if (!prepared_) {
             throw std::logic_error("LocalOffloadMoeBackend::execute_routed_after_sync before prepare()");
@@ -393,7 +399,7 @@ public:
                                            Tensor output, MemorySpan workspace,
                                            const ExecutionView& exec) override {
         if (input.graph_capture_mode) {
-            throw std::logic_error(
+            throw std::invalid_argument(
                 "LocalOffloadMoeBackend::dispatch_and_compute cannot run inside a single monolithic "
                 "CUDA Graph; use segmented enqueue_route_and_stage + execute_routed_after_sync");
         }

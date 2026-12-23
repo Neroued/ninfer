@@ -436,10 +436,8 @@ void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wor
                                              b.view.sampling_configs, drafts_kb, b.view.extents,
                                              b.view.base_positions, b.view.valid_columns,
                                              b.view.live_rows, lic_tok, lic_cnt, ws, exec, nullptr,
-                                             nullptr, fast_g, lp.enabled() ? &lp : nullptr);
-            if (st.mtp_exec != nullptr) {
-                st.mtp_exec->materialize_history_zero_source(T, ws, exec);
-            }
+                                             nullptr, fast_g, lp.enabled() ? &lp : nullptr,
+                                             b.config_scope);
         }
         return;
     }
@@ -520,7 +518,7 @@ void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wor
             b.view.extents, b.view.base_positions, b.view.valid_columns, b.view.live_rows, lic_tok,
             lic_cnt, ws, exec, (df2_cids_v.data != nullptr) ? &df2_cids_v : nullptr,
             (df2_pq_v.data != nullptr) ? &df2_pq_v : nullptr, fast_g,
-            lp.enabled() ? &lp : nullptr);
+            lp.enabled() ? &lp : nullptr, b.config_scope);
     };
 
     auto run_fold_commit_align = [&]() {
@@ -550,7 +548,6 @@ void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wor
             min.conditioning     = mtp_c;
             min.accepted_columns = lic_cnt;
             min.commit_columns   = commit_col;
-            min.slot_tokens      = T;
             st.mtp_exec->materialize_history_batched(v_mtp, b.ctx_views, min, ws, exec);
         }
         if (st.dflash_exec != nullptr && dfc_wb.data != nullptr) {
@@ -561,7 +558,8 @@ void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wor
     };
 
     const bool use_dec_graph =
-        b.use_graph && !st.offload_moe && b.view.captures.empty();
+        b.use_graph && !st.offload_moe && b.view.captures.empty() &&
+        b.config_scope == common::SamplingConfigScope::Portable;
 
     if (rid.pp.size == 1U) {
         if (use_dec_graph) {

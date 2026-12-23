@@ -12,7 +12,6 @@
 #include "ninfer/core/tensor.h"
 #include "ninfer/core/transfer.h"
 #include "ninfer/model/topology.h"
-#include "ninfer/ops/embedding.h"
 #include "ninfer/ops/linear_attention/types.h"
 #include "ninfer/ops/views.h"
 
@@ -45,14 +44,6 @@ inline void group_all_gather(comm::CollectiveGroup* group, const Tensor& src, Te
                    src.const_memory_span(), dst.memory_span(), &exec);
 }
 
-inline void group_reduce_scatter_sum(comm::CollectiveGroup* group, const Tensor& src, Tensor& dst,
-                                     const ExecutionView& exec) {
-    if (group == nullptr || dst.numel() <= 0) { return; }
-    group->enqueue({comm::Collective::ReduceScatter, dst.dtype,
-                    static_cast<std::size_t>(dst.numel()), comm::Reduction::Sum, 0},
-                   src.const_memory_span(), dst.memory_span(), &exec);
-}
-
 inline void group_all_to_all(comm::CollectiveGroup* group, const Tensor& src, Tensor& dst,
                              std::size_t elems_per_peer, const ExecutionView& exec) {
     if (group == nullptr || elems_per_peer == 0U) { return; }
@@ -66,38 +57,6 @@ inline void group_broadcast(comm::CollectiveGroup* group, Tensor& tensor, std::u
     group->enqueue({comm::Collective::Broadcast, tensor.dtype,
                     static_cast<std::size_t>(tensor.numel()), comm::Reduction::Sum, root},
                    tensor.const_memory_span(), tensor.memory_span(), &exec);
-}
-
-// Unified VTP-aware token embedding supporting:
-// - single-rank (vtp_size == 1): direct ops::embedding
-// - replicated tokens across VTP (vtp_size > 1 && !distinct_across_vtp): local embed + AllReduce
-// - distinct tokens across VTP (DP2 x VTP2): AllGather(ids) + embed + ReduceScatter
-inline void vtp_embed_tokens(const Tensor& tok_ids_1d, const Weight& emb_weight,
-                             std::int32_t vocab_shard_begin, Tensor& out_h_t,
-                             std::uint32_t vtp_size, bool distinct_across_vtp,
-                             comm::CollectiveGroup* vtp_group, WorkspaceArena& ws,
-                             const ExecutionView& exec) {
-    if (vtp_size <= 1U || vtp_group == nullptr) {
-        ops::embedding(tok_ids_1d, emb_weight, out_h_t, exec,
-                       ops::EmbeddingOptions{.vocab_begin = vocab_shard_begin});
-        return;
-    }
-    if (!distinct_across_vtp) {
-        ops::embedding(tok_ids_1d, emb_weight, out_h_t, exec,
-                       ops::EmbeddingOptions{.vocab_begin = vocab_shard_begin});
-        group_all_reduce_sum(vtp_group, out_h_t, exec);
-        return;
-    }
-    auto sc                = ws.scope();
-    const std::int32_t T   = tok_ids_1d.ne[0];
-    const std::int32_t H   = out_h_t.ne[0];
-    const std::int32_t G   = static_cast<std::int32_t>(vtp_size);
-    Tensor all_ids         = ws.alloc_tensor(DType::I32, {T * G});
-    group_all_gather(vtp_group, tok_ids_1d, all_ids, exec);
-    Tensor all_emb = ws.alloc_tensor(DType::BF16, {H, T * G});
-    ops::embedding(all_ids, emb_weight, all_emb, exec,
-                   ops::EmbeddingOptions{.vocab_begin = vocab_shard_begin});
-    group_reduce_scatter_sum(vtp_group, all_emb, out_h_t, exec);
 }
 
 struct ParallelCommBindings {
@@ -215,7 +174,7 @@ std::size_t attention_projection_workspace_bytes(const FullAttnLayerWeights& att
                                                  int kv_width, int max_tokens, bool add_residual);
 
 struct RaggedTextStepInput {
-    Tensor token_ids;       // Device I32 [N] (or [embed_pad_tokens] when padded for DP2 VTP)
+    Tensor token_ids;       // Device I32 [N]
     Tensor positions;       // Device I32 [N] or 3D M-RoPE [N, 3]
     Tensor previous_rope;   // Device I32 [3, S] for the continuation at the final PP stage
     ops::RaggedBatchView batch{};
@@ -349,8 +308,6 @@ private:
     ParallelCommBindings comm_{};
 
     std::uint32_t tp_size_      = 1;
-    std::uint32_t vtp_size_     = 1;
-    std::uint32_t vtp_replicas_ = 1;
     std::uint32_t pcp_size_     = 1;
     std::uint32_t pcp_rank_     = 0;
     std::uint32_t dcp_size_     = 1;

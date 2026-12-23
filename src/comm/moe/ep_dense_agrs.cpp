@@ -5,6 +5,8 @@
 #include "ninfer/core/device.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/transfer.h"
+#include "ninfer/ops/linear/linear.h"
+#include "ninfer/ops/linear/linear_swiglu.h"
 #include "ninfer/ops/moe/ep_wire.h"
 #include "ninfer/ops/moe/moe.h"
 #include "ninfer/ops/moe/routing.h"
@@ -44,6 +46,35 @@ constexpr std::uint32_t kDefaultAgRsChunkCap = 1024U;
     }
     return ops::plan_moe_token_packet(routing, consumer, min_tokens, max_tokens);
 }
+
+// Keep mixed activation policies on routed_moe's joint policy resolution path.
+bool use_shared_swiglu(const MoeTopologySpec& spec) noexcept {
+    const auto& ffn = spec.shared.ffn;
+    return spec.shared.kind == ops::SharedExpertKind::Unscaled &&
+           ffn.gate_up_policy == ffn.down_policy &&
+           (spec.activation.kind == ops::MoeActivationKind::SwiGlu ||
+            spec.activation.kind == ops::MoeActivationKind::ClampedSwiGlu);
+}
+
+std::size_t shared_workspace_bytes(const MoeTopologySpec& spec, std::int32_t min_t,
+                                   std::int32_t max_t) {
+    if (spec.shared.kind == ops::SharedExpertKind::None) { return 0; }
+    if (!use_shared_swiglu(spec)) {
+        return align_up(ops::routed_moe_workspace_capacity_bytes(
+                            make_routed_spec(spec), spec.shared, ops::ExpertSubsetKind::None,
+                            DType::BF16, ops::MoeEpilogue::Write, min_t, max_t),
+                        256U);
+    }
+    const auto& ffn = spec.shared.ffn;
+    const auto gate = ops::linear_swiglu_workspace_capacity_bytes(
+        ffn.gate_up_qtype, ffn.gate_up_layout, 2 * ffn.intermediate, ffn.hidden, ffn.gate_up_policy,
+        min_t, max_t);
+    const auto down =
+        ops::linear_workspace_capacity_bytes(ffn.down_qtype, ffn.down_layout, ffn.hidden,
+                                             ffn.intermediate, ffn.down_policy, min_t, max_t);
+    const auto mid = static_cast<std::size_t>(ffn.intermediate) * max_t * sizeof(std::uint16_t);
+    return align_up(mid, 256U) + align_up(std::max(gate, down), 256U);
+}
 #endif
 
 class EpDenseAgRsMoeBackend final : public MoeBackend {
@@ -51,6 +82,13 @@ public:
     explicit EpDenseAgRsMoeBackend(const MoeTopologySpec& spec) : spec_(spec) {}
 
     [[nodiscard]] std::string_view name() const noexcept override { return "ep_dense_agrs"; }
+
+    [[nodiscard]] MoeAdditiveOutputPlan plan_additive_output() const noexcept override {
+        const bool split = spec_.ep_size > 1U && spec_.etp_size == 1U &&
+               spec_.shared.kind == ops::SharedExpertKind::Unscaled &&
+               spec_.epilogue == ops::MoeEpilogue::Write;
+        return {split ? spec_.hidden_size : 0U};
+    }
 
     [[nodiscard]] std::size_t workspace_bytes(const MoeTopologySpec& spec) const override {
 #if NINFER_HAS_GPU
@@ -87,12 +125,7 @@ public:
         total += align_up(t_c * h_sz * sizeof(std::uint16_t), 256U);
         total += align_up(t_c * h_sz * sizeof(std::uint16_t), 256U);
         total += align_up(t_c * sizeof(float), 256U);
-        if (spec.shared.kind != ops::SharedExpertKind::None) {
-            const std::size_t sh_ws = ops::routed_moe_workspace_capacity_bytes(
-                rspec, spec.shared, ops::ExpertSubsetKind::None, DType::BF16,
-                ops::MoeEpilogue::Write, min_t, max_c);
-            total += align_up(sh_ws + 4096U, 256U);
-        }
+        total += shared_workspace_bytes(spec, min_t, max_c);
 
         const std::size_t routed_ws = ops::routed_moe_workspace_capacity_bytes(
             rspec, ops::SharedExpertSpec{}, ops::ExpertSubsetKind::BucketMask32, DType::BF16,
@@ -183,21 +216,13 @@ public:
         d_count_table_ = DeviceBuffer(dev_id, align_up(counts.size() * sizeof(std::int32_t), 256U));
         d_count_table_.copy_from_host(counts.data(), counts.size() * sizeof(std::int32_t));
 
-        shared_ws_bytes_ = 0U;
-        if (spec_.shared.kind != ops::SharedExpertKind::None) {
-            shared_ws_bytes_ = align_up(
-                ops::routed_moe_workspace_capacity_bytes(
-                    rspec, spec_.shared, ops::ExpertSubsetKind::None, DType::BF16,
-                    ops::MoeEpilogue::Write, min_t, max_c) +
-                    4096U,
-                256U);
-            if (spec_.device_context != nullptr) {
-                shared_stream_.emplace(*spec_.device_context);
-                shared_view_.emplace(spec_.device_context->borrowed_view(
-                    *shared_stream_, StreamDomain::Compute));
-                shared_fork_ev_ = CompletionEvent(*spec_.device_context);
-                shared_join_ev_ = CompletionEvent(*spec_.device_context);
-            }
+        shared_ws_bytes_ = shared_workspace_bytes(spec_, min_t, max_c);
+        if (spec_.shared.kind != ops::SharedExpertKind::None && spec_.device_context != nullptr) {
+            shared_stream_.emplace(*spec_.device_context);
+            shared_view_.emplace(spec_.device_context->borrowed_view(
+                *shared_stream_, StreamDomain::Compute));
+            shared_fork_ev_ = CompletionEvent(*spec_.device_context);
+            shared_join_ev_ = CompletionEvent(*spec_.device_context);
         }
 
         prepared_ = true;
@@ -226,6 +251,26 @@ public:
         const std::uint32_t raw_local =
             input.hidden.data != nullptr ? static_cast<std::uint32_t>(input.hidden.ne[1]) : 0U;
         const std::uint32_t local_tokens = input.owned_count == 0U ? 0U : raw_local;
+        if (const auto* split = input.split_shared_output) {
+            if (!plan_additive_output().shared_width || input.epilogue != ops::MoeEpilogue::Write ||
+                input.shared_coefficients || input.exec_options.aux_residual != nullptr ||
+                (local_tokens && !input.shared_weights)) {
+                throw std::invalid_argument("EpDenseAgRs: split requires unscaled shared Write");
+            }
+            if (local_tokens &&
+                (split->dtype != DType::BF16 || split->ne[0] != input.hidden.ne[0] ||
+                 split->ne[1] != input.hidden.ne[1] || !split->is_contiguous() ||
+                 !is_device_memory(split->memory_kind) || split->device_id != exec.device_id() ||
+                 split->data == output.data || split->data == input.hidden.data ||
+                 output.dtype != DType::BF16 || output.data == input.hidden.data)) {
+                throw std::invalid_argument("EpDenseAgRs: expected disjoint BF16 split outputs");
+            }
+        }
+        if (local_tokens && input.hidden_packet &&
+            (input.hidden_packet->tokens != input.hidden.ne[1] ||
+             input.hidden_packet->k != input.hidden.ne[0])) {
+            throw std::invalid_argument("EpDenseAgRs: hidden_packet must describe hidden");
+        }
         const std::uint32_t slot_total =
             std::max<std::uint32_t>({1U, local_tokens, input.slot_tokens});
         if (slot_total > max_tokens_) {
@@ -461,34 +506,56 @@ private:
                 DType::FP32, {static_cast<std::int32_t>(take_local)});
         }
 
-        // Pre-reserve disjoint SharedExpert output & workspace BEFORE main-stream collective scopes.
+        // Choose the collective protocol uniformly, even on ZeroSource ranks.
+        const CommExecutionHint ag_hint{.graph_captured = input.graph_capture_mode,
+                                        .overlap = shared_view_ ? CommOverlapMode::ConcurrentCompute
+                                                                : CommOverlapMode::Exclusive};
+        const bool split = input.split_shared_output != nullptr;
         Tensor shared_out{};
         MemorySpan sh_ws_span{};
         if (need_shared) {
-            shared_out = alloc_2d(arena, DType::BF16, spec_.hidden_size, take_local);
+            shared_out = split ? input.split_shared_output->slice(1, off, take_local)
+                               : alloc_2d(arena, DType::BF16, spec_.hidden_size, take_local);
             sh_ws_span = arena.alloc_bytes(shared_ws_bytes_);
         }
 
+        // The packet storage is opaque and only reusable as a whole. Chunked
+        // prefill keeps using the corresponding slice of the BF16 hidden state.
+        const bool direct_shared = need_shared && use_shared_swiglu(spec_);
+        const bool reuse_packet = direct_shared && input.hidden_packet &&
+                                  input.hidden_packet->tokens == x_live.ne[1] &&
+                                  spec_.shared.ffn.gate_up_policy != ops::ActivationPolicy::A16Only;
         SharedExpertJoin shared_join(exec, shared_join_ev_);
         auto launch_shared_expert = [&]() {
             if (!need_shared) { return; }
-            const ops::SharedExpertTerm sh =
-                make_shared_expert_term(spec_, input, shared_coeff_live);
-            ops::MoeExecOptions sh_opts{};
-            sh_opts.validity = live_val;
+            const auto& view = shared_view_ ? *shared_view_ : exec;
+            if (shared_view_) { shared_join.fork(shared_fork_ev_, view); }
             WorkspaceArena sh_arena(sh_ws_span);
-            if (shared_view_.has_value()) {
-                const ExecutionView& sh_view = *shared_view_;
-                shared_join.fork(shared_fork_ev_, sh_view);
-                ops::routed_moe(x_live, rspec, exp_view, ops::ExpertRoutes{},
-                                ops::ExpertSubset{ops::ExpertSubsetKind::None, {}}, sh,
-                                ops::MoeEpilogue::Write, shared_out, sh_arena, sh_view, sh_opts);
-                shared_join.record();
+            if (direct_shared) {
+                // Projection is column-local. The final consumer owns validity masking,
+                // including for split output consumed by a fused residual epilogue.
+                const auto& w     = *input.shared_weights;
+                const auto& ffn   = spec_.shared.ffn;
+                auto mid          = alloc_2d(sh_arena, DType::BF16, ffn.intermediate, take_local);
+                const float clamp = spec_.activation.kind == ops::MoeActivationKind::ClampedSwiGlu
+                                        ? spec_.activation.clamp_limit
+                                        : 0.0F;
+                if (reuse_packet) {
+                    ops::linear_swiglu(*input.hidden_packet, w.gate_up, mid, ffn.gate_up_policy,
+                                       sh_arena, view, nullptr, clamp);
+                } else {
+                    ops::linear_swiglu(x_live, w.gate_up, mid, ffn.gate_up_policy, sh_arena, view,
+                                       nullptr, clamp);
+                }
+                ops::linear(mid, w.down, shared_out, ffn.down_policy, sh_arena, view);
             } else {
+                const auto sh = make_shared_expert_term(spec_, input, shared_coeff_live);
                 ops::routed_moe(x_live, rspec, exp_view, ops::ExpertRoutes{},
                                 ops::ExpertSubset{ops::ExpertSubsetKind::None, {}}, sh,
-                                ops::MoeEpilogue::Write, shared_out, sh_arena, exec, sh_opts);
+                                ops::MoeEpilogue::Write, shared_out, sh_arena, view,
+                                {.validity = live_val});
             }
+            shared_join.record();
         };
 
         // Helper to build slot-padded precomputed routes when routing_weights is absent.
@@ -536,7 +603,11 @@ private:
             return ops::ExpertRoutes{ids_pad, wts_pad};
         };
 
-        Tensor local_routed = alloc_2d(arena, DType::BF16, spec_.hidden_size, chunk_slot);
+        // RS consumes a uniform slot on every rank. A short local output cannot hold
+        // the padded suffix, so stage that slot and copy just the live prefix below.
+        const bool direct_routed = split && take_local == chunk_slot;
+        Tensor local_routed =
+            direct_routed ? out_live : alloc_2d(arena, DType::BF16, spec_.hidden_size, chunk_slot);
 
         if (input.ep_input_replicated) {
             // Replicated input (single-replica TP x EP without SP): 0 AllGather, 1 AllReduce!
@@ -573,7 +644,7 @@ private:
                 {Collective::AllReduce, DType::BF16, elems, Reduction::Sum, 0}, rspan, rspan,
                 &exec);
         } else {
-            // Partitioned tokens: Route -> (SharedExpert || AllGather -> RoutedMoE -> ReduceScatter).
+            // Partitioned tokens: route, gather, compute and reduce-scatter on the main stream.
             const std::uint32_t global_tokens = chunk_slot * spec_.ep_size;
             Tensor global_partial =
                 alloc_2d(arena, DType::BF16, spec_.hidden_size, global_tokens);
@@ -596,10 +667,13 @@ private:
                 local_pkt.tokens              = static_cast<std::int32_t>(chunk_slot);
 
                 Tensor* sh_ptr = need_router_sh_coeff ? &shared_coeff_slot : nullptr;
+                // Start the packet GEMM alongside routing. For BF16, overlap the
+                // input quantization with the gather instead of the router.
+                const bool early_shared = reuse_packet && !need_router_sh_coeff && shared_view_;
+                if (early_shared) { launch_shared_expert(); }
                 ops::route_and_pack_tokens(x_slot, rtspec, *input.routing_weights, packet_plan,
                                            local_pkt, sh_ptr, arena, exec, route_opts);
-                // Fork SharedExpert on aux stream right after routing produces shared_coeff!
-                launch_shared_expert();
+                if (!early_shared) { launch_shared_expert(); }
 
                 ops::MoeTokenPacket global_pkt{};
                 global_pkt.opaque_storage      = arena.alloc_bytes(global_pkt_bytes);
@@ -611,7 +685,7 @@ private:
 
                 spec_.ep_group->enqueue(
                     {Collective::AllGather, DType::U8, local_pkt_bytes, Reduction::Sum, 0},
-                    local_pkt.opaque_storage, global_pkt.opaque_storage, &exec);
+                    local_pkt.opaque_storage, global_pkt.opaque_storage, &exec, ag_hint);
 
                 ops::routed_moe(global_pkt, rspec, exp_view, local_subset, ops::SharedExpertTerm{},
                                 ops::MoeEpilogue::Write, global_partial, arena, exec, global_opts);
@@ -629,13 +703,13 @@ private:
 
                 spec_.ep_group->enqueue(
                     {Collective::AllGather, DType::BF16, lx_elems, Reduction::Sum, 0},
-                    x_slot.const_memory_span(), global_x.memory_span(), &exec);
+                    x_slot.const_memory_span(), global_x.memory_span(), &exec, ag_hint);
                 spec_.ep_group->enqueue(
                     {Collective::AllGather, DType::I32, lr_elems, Reduction::Sum, 0},
-                    pre_routes.ids.const_memory_span(), global_ids.memory_span(), &exec);
+                    pre_routes.ids.const_memory_span(), global_ids.memory_span(), &exec, ag_hint);
                 spec_.ep_group->enqueue(
                     {Collective::AllGather, DType::FP32, lr_elems, Reduction::Sum, 0},
-                    pre_routes.coefficients.const_memory_span(), global_wts.memory_span(), &exec);
+                    pre_routes.coefficients.const_memory_span(), global_wts.memory_span(), &exec, ag_hint);
 
                 ops::routed_moe(global_x, rspec, exp_view,
                                 ops::ExpertRoutes{global_ids, global_wts}, local_subset,
@@ -694,6 +768,13 @@ private:
             spec_.shared_tp_group->enqueue(
                 {Collective::AllReduce, DType::BF16, sh_elems, Reduction::Sum, 0}, sh_span,
                 sh_span, &exec);
+        }
+        if (split) {
+            if (!direct_routed) {
+                copy_bytes_async(out_live.memory_span(),
+                                 local_routed.const_memory_span().subspan(0, out_live.bytes()), exec);
+            }
+            return;
         }
         ops::ep_add_shared_and_epilogue(local_routed.data, need_shared ? shared_out.data : nullptr,
                                         out_live.data, spec_.hidden_size, take_local,

@@ -549,18 +549,18 @@ Qwen4ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwen
 
     // 1. Text Stem & Terminal HC + Output Head (no text/final_norm in Qwen4)
     add_spec(plan.device_specs, "text/token_embedding", {V, H},
-             shard_vtp ? stage_row_sharded(model::StageRole::Embedding, vtp_axis)
-                       : stage_replicated(model::StageRole::Embedding));
-    if (topo.config.pp_size > 1U && (opts.load_mtp || opts.load_dflash)) {
+             stage_replicated(model::StageRole::Embedding));
+    const bool want_mtp    = opts.load_mtp && cfg.mtp.present;
+    const bool want_dflash = opts.load_dflash && cfg.dflash.present;
+    if (topo.config.pp_size > 1U && (want_mtp || want_dflash)) {
         const std::string emb_src =
-            has_binding(reader, "mtp/token_embedding") ? "mtp/token_embedding"
-                                                       : "text/token_embedding";
+            want_mtp && has_binding(reader, "mtp/token_embedding") ? "mtp/token_embedding"
+                                                                   : "text/token_embedding";
         const std::array<std::string_view, 1> emb_ref{emb_src};
         plan.device_composites.emplace("draft/token_embedding",
                                        artifact::concat_bindings(reader, emb_ref));
         add_spec(plan.device_specs, "draft/token_embedding", {V, H},
-                 shard_vtp ? stage_row_sharded(model::StageRole::LmHead, vtp_axis)
-                           : stage_replicated(model::StageRole::LmHead));
+                 stage_replicated(model::StageRole::LmHead));
     }
 
     bool dummy_final_fused = false;
@@ -755,7 +755,7 @@ Qwen4ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwen
     }
 
     // 5. Optional MTP (4H conditioning + 1L QSA + Dense/MoE + final_hc)
-    if (opts.load_mtp && cfg.mtp.present) {
+    if (want_mtp) {
         const auto mrole      = model::StageRole::Draft;
         const std::uint64_t W = tc.residual_width();
         add_spec(plan.device_specs, "mtp/pre_fc_embedding_norm", {H}, stage_replicated(mrole));
@@ -786,7 +786,7 @@ Qwen4ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwen
     }
 
     // 6. Optional Causal DFlash2
-    if (opts.load_dflash && cfg.dflash.present) {
+    if (want_dflash) {
         register_dflash_block(reader, tc, cfg.dflash, topo, plan.device_specs,
                               plan.device_composites);
     }

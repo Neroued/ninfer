@@ -387,6 +387,7 @@ std::size_t DFlashExecutor::workspace_bytes(std::int32_t max_tokens, std::int32_
     (void)s.alloc_tensor(DType::I32, {tokens});     // ids
     (void)s.alloc_tensor(DType::I32, {tokens});     // positions
     (void)s.alloc_tensor(DType::BF16, {H, tokens}); // residual
+    const auto ranks = static_cast<std::int32_t>(vtp_size_);
     const bool fuse_residual = !df.is_v2 && tp_size_ == 1U;
     std::size_t mlp          = 0;
     for (const auto& l : w_.layers) {
@@ -426,28 +427,33 @@ std::size_t DFlashExecutor::workspace_bytes(std::int32_t max_tokens, std::int32_
         (void)s.alloc_bytes(mlp);
     }
 
+    const auto head_cols    = cross_replica() ? tail * ranks : tail;
     const auto head_scratch = [&](bool use_prop) {
         const auto& p = use_prop ? proposal_.head : output_head_;
         const auto& w = p.weight;
         return ops::linear_candidates_workspace_capacity_bytes(
             w.qtype, w.layout, w.n, w.k, candidate_spec(df, geom_, proposal_, use_prop), p.policy,
-            1, tail);
+            1, head_cols);
     };
     const auto K = df.is_v2 ? static_cast<std::int32_t>(df.selector_top_k) : 1;
     (void)s.alloc_tensor(DType::BF16, {H, tail});
-    (void)s.alloc_tensor(DType::I64, {K, tail});
-    auto scratch = head_scratch(proposal_mode_ == model::ProposalHeadMode::Dedicated);
-    if (!proposal_mode_ && proposal_.loaded) { scratch = std::max(scratch, head_scratch(true)); }
-    if (vtp_size_ > 1U) {
-        (void)s.alloc_tensor(DType::I64, {K, tail, static_cast<std::int32_t>(vtp_size_)});
+    (void)s.alloc_tensor(DType::I64, {K, tail, ranks});
+    {
+        auto head = s.scope();
+        if (cross_replica()) { (void)s.alloc_tensor(DType::BF16, {H, head_cols}); }
+        if (vtp_size_ > 1U) { (void)s.alloc_tensor(DType::I64, {K, head_cols}); }
+        auto scratch = head_scratch(proposal_mode_ == model::ProposalHeadMode::Dedicated);
+        if (!proposal_mode_ && proposal_.loaded) {
+            scratch = std::max(scratch, head_scratch(true));
+        }
+        (void)s.alloc_bytes(scratch);
     }
     if (df.is_v2) {
         (void)s.alloc_tensor(DType::BF16, {static_cast<std::int32_t>(df.selector_rank), tail});
-        scratch = std::max(
-            {scratch, selector,
-             linear_scratch(w_.selector_hidden_proj.weight, w_.selector_hidden_proj.policy, tail)});
+        (void)s.alloc_bytes(
+            std::max(selector, linear_scratch(w_.selector_hidden_proj.weight,
+                                              w_.selector_hidden_proj.policy, tail)));
     }
-    (void)s.alloc_bytes(scratch);
     return s.peak_bytes();
 }
 
@@ -617,6 +623,42 @@ void DFlashExecutor::materialize(const Tensor& captured_features, const Tensor& 
     }
 }
 
+Tensor DFlashExecutor::head_keys(const Tensor& tail, bool dedicated, WorkspaceArena& workspace,
+                                 const ExecutionView& exec) const {
+    const auto& head = dedicated ? proposal_.head : output_head_;
+    const auto spec  = candidate_spec(cfg_, geom_, proposal_, dedicated);
+    const auto ranks = static_cast<std::int32_t>(vtp_size_);
+    const auto cols  = tail.ne[1];
+    Tensor keys      = workspace.alloc_tensor(DType::I64, {spec.k, cols, ranks});
+    auto scope       = workspace.scope();
+    Tensor input     = tail;
+    if (cross_replica()) {
+        input = workspace.alloc_tensor(DType::BF16, {tail.ne[0], cols * ranks});
+        all_gather(vtp_group_, tail, input, exec);
+    }
+    Tensor local = ranks == 1 ? keys.view({spec.k, cols})
+                              : workspace.alloc_tensor(DType::I64, {spec.k, input.ne[1]});
+    ops::linear_candidates(input, head.weight, local, spec, head.policy, workspace, exec);
+    if (ranks > 1) {
+        const auto op = cross_replica() ? comm::Collective::AllToAll : comm::Collective::AllGather;
+        vtp_group_->enqueue({op, DType::I64,
+                             static_cast<std::size_t>(spec.k) * static_cast<std::size_t>(cols),
+                             comm::Reduction::Sum, 0},
+                            local.const_memory_span(), keys.memory_span(), &exec);
+    }
+    return keys;
+}
+
+void DFlashExecutor::propose_zero_source(std::int32_t batch, std::int32_t width,
+                                         model::ProposalHeadMode mode, WorkspaceArena& workspace,
+                                         const ExecutionView& exec) const {
+    const auto H = static_cast<std::int32_t>(geom_.hidden_size);
+    auto scope  = workspace.scope();
+    Tensor tail = workspace.alloc_tensor(DType::BF16, {H, batch * (width - 1)});
+    zero_device_bytes_kernel_async(tail.memory_span(), exec);
+    (void)head_keys(tail, mode == model::ProposalHeadMode::Dedicated, workspace, exec);
+}
+
 void DFlashExecutor::propose_block(const DFlashProposeInput& in,
                                    const common::CoupledVocabExecutor& vocab,
                                    DFlashProposeOutputs& out, WorkspaceArena& workspace,
@@ -642,9 +684,7 @@ void DFlashExecutor::propose_block(const DFlashProposeInput& in,
 
     ops::prepare_masked_block(in.anchors, in.frontiers, in.valid_columns, df.mask_token_id, ids,
                               pos, exec);
-    ops::embedding(ids.view({T}), token_embedding_, residual, exec,
-                   ops::EmbeddingOptions{.vocab_begin = geom_.vocab_shard_begin});
-    if (vtp_size_ > 1U) { all_reduce(vtp_group_, residual, exec); }
+    ops::embedding(ids.view({T}), token_embedding_, residual, exec);
 
     const ops::AttentionHeadGeometry geom{D, local_hq_, local_hk_};
     const ops::RopeSpec rspec{
@@ -770,20 +810,9 @@ void DFlashExecutor::propose_block(const DFlashProposeInput& in,
         return;
     }
 
-    const auto& head_p = use_prop ? proposal_.head : output_head_;
-    const auto cspec   = candidate_spec(df, geom_, proposal_, use_prop);
-    const auto K       = cspec.k;
-    const auto ranks   = static_cast<std::int32_t>(vtp_size_);
-    Tensor local_keys  = workspace.alloc_tensor(DType::I64, {K, g_tok * B});
-    ops::linear_candidates(tail_h, head_p.weight, local_keys, cspec, head_p.policy, workspace,
-                           exec);
-    Tensor all_keys = local_keys;
-    if (vtp_size_ > 1U) {
-        all_keys = workspace.alloc_tensor(DType::I64, {K, g_tok * B, ranks});
-        vtp_group_->enqueue({comm::Collective::AllGather, DType::I64,
-                             static_cast<std::size_t>(local_keys.numel()), comm::Reduction::Sum, 0},
-                            local_keys.const_memory_span(), all_keys.memory_span(), &exec);
-    }
+    const auto ranks      = static_cast<std::int32_t>(vtp_size_);
+    const Tensor all_keys = head_keys(tail_h, use_prop, workspace, exec);
+    const auto K          = all_keys.ne[0];
     if (!df.is_v2) {
         Tensor out_flat = out.drafts.view({g_tok * B});
         ops::sample_vocabulary_candidates(all_keys.view({1, 1, g_tok * B, ranks}), nullptr, {},
@@ -797,9 +826,9 @@ void DFlashExecutor::propose_block(const DFlashProposeInput& in,
                 workspace, exec);
     ops::candidate_selector_path(all_keys.view({K, g_tok, B, ranks}), proj_h.view({R, g_tok, B}),
                                  in.anchors, w_.selector_pred_codebook, w_.selector_succ_codebook,
-                                 cspec.token_domain, in.frontiers, in.sampling_configs,
-                                 out.candidate_ids, out.drafts, out.proposal_q, out.confidence,
-                                 in.live_rows, workspace, exec);
+                                 static_cast<std::int32_t>(geom_.vocab_size), in.frontiers,
+                                 in.sampling_configs, out.candidate_ids, out.drafts, out.proposal_q,
+                                 out.confidence, in.live_rows, workspace, exec);
 }
 
 DFlashRaggedRelayDeviceWindow

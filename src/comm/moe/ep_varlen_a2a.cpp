@@ -21,6 +21,19 @@ namespace {
 
 using namespace moe_detail;
 
+#if NINFER_HAS_GPU
+// One peer can own every route of every local token. Dispatch sends a
+// deduplicated token plus up to top_k routes, combine returns a BF16 row.
+std::size_t ep_peer_stride(const MoeTopologySpec& spec) noexcept {
+    const auto tokens   = static_cast<std::size_t>(token_range(spec).second);
+    const auto wire     = ops::ep_wire_token_bytes(spec.hidden_size, spec.ep_wire_format);
+    const auto dispatch = sizeof(ops::EpWireHeader) + ops::ep_align16(tokens * wire) +
+                          ops::ep_align16(tokens * spec.top_k * sizeof(ops::EpWireRoute));
+    const auto combine  = tokens * spec.hidden_size * sizeof(std::uint16_t);
+    return align_up(std::max(dispatch, combine), 256U);
+}
+#endif
+
 class EpVarlenA2aMoeBackend final : public MoeBackend {
 public:
     explicit EpVarlenA2aMoeBackend(const MoeTopologySpec& spec) : spec_(spec) {}
@@ -60,7 +73,7 @@ public:
         total += align_up(static_cast<std::size_t>(rcap) * h_sz * sizeof(std::uint16_t), 256U);
         total += align_up(static_cast<std::size_t>(rcap) * k_sz * sizeof(std::int32_t), 256U);
         total += align_up(static_cast<std::size_t>(rcap) * k_sz * sizeof(float), 256U);
-        // local_partial resides in combine_send_win_ (zero extra workspace).
+        // local_partial resides in send_win_ (zero extra workspace).
         // Optional replicated-input / ETP staging buffer.
         total += align_up(static_cast<std::size_t>(max_u) * h_sz * sizeof(std::uint16_t), 256U);
 
@@ -99,16 +112,7 @@ public:
                                                                   : (max_tokens_ * spec_.ep_size);
         meta_layout_              = ops::plan_ep_dispatch_meta(spec_.ep_size);
 
-        const std::size_t tok_wire  = ops::ep_wire_token_bytes(spec_.hidden_size, spec_.ep_wire_format);
-        const std::size_t disp_peer =
-            sizeof(ops::EpWireHeader) +
-            ops::ep_align16(static_cast<std::size_t>(max_tokens_) * tok_wire) +
-            ops::ep_align16(static_cast<std::size_t>(max_tokens_) * spec_.top_k *
-                            sizeof(ops::EpWireRoute));
-        const std::size_t comb_peer =
-            static_cast<std::size_t>(max_tokens_) * spec_.hidden_size * sizeof(std::uint16_t);
-        peer_stride_ = align_up(std::max<std::size_t>({disp_peer, comb_peer, 256U}), 256U);
-
+        peer_stride_ = ep_peer_stride(spec_);
         const std::int32_t dev_id =
             spec_.device_context != nullptr ? spec_.device_context->device_id() : 0;
         const std::size_t total_wire = static_cast<std::size_t>(spec_.ep_size) * peer_stride_;
@@ -116,10 +120,12 @@ public:
         const std::size_t combine_send_bytes =
             align_up(static_cast<std::size_t>(recv_cap_) * spec_.hidden_size * sizeof(std::uint16_t),
                      256U);
-        dispatch_send_win_ = OwnedSymmetricWindow(*spec_.ep_group, total_wire, dev_id);
-        dispatch_recv_win_ = OwnedSymmetricWindow(*spec_.ep_group, total_wire, dev_id);
-        combine_send_win_  = OwnedSymmetricWindow(*spec_.ep_group, combine_send_bytes, dev_id);
-        combine_recv_win_  = OwnedSymmetricWindow(*spec_.ep_group, total_wire, dev_id);
+        // Dispatch retires all remote reads before returning on the stream.
+        // Its receive buffer is dead after unpack. Reuse both registrations
+        // for combine, including a possibly larger local partial tensor.
+        send_win_ =
+            OwnedSymmetricWindow(*spec_.ep_group, std::max(total_wire, combine_send_bytes), dev_id);
+        recv_win_ = OwnedSymmetricWindow(*spec_.ep_group, total_wire, dev_id);
 
         meta_buf_ = DeviceBuffer(dev_id, meta_layout_.total_bytes);
         meta_buf_.fill(0);
@@ -173,6 +179,9 @@ public:
                                            const ExpertBankDeviceView& layer_experts, Tensor output,
                                            MemorySpan workspace,
                                            const ExecutionView& exec) override {
+        if (input.split_shared_output != nullptr) {
+            throw std::invalid_argument("ep_varlen_a2a does not support split_shared_output");
+        }
 #if NINFER_HAS_GPU
         if (!prepared_) {
             throw std::logic_error("EpVarlenA2aMoeBackend::dispatch_and_compute before prepare()");
@@ -289,14 +298,14 @@ public:
             owned_count > 0U ? input.hidden.data : nullptr,
             owned_count > 0U ? static_cast<const std::int32_t*>(routes.ids.data) : nullptr,
             owned_count > 0U ? static_cast<const float*>(routes.coefficients.data) : nullptr,
-            owner_map, peer_token_idx, unique_to_tok, dispatch_send_win_.data(),
-            dispatch_recv_win_.data(), peer_stride_, meta_view_, spec_.hidden_size, owned_begin,
-            owned_count, spec_.top_k, spec_.ep_rank, exec, spec_.ep_wire_format);
+            owner_map, peer_token_idx, unique_to_tok, send_win_.data(), recv_win_.data(),
+            peer_stride_, meta_view_, spec_.hidden_size, owned_begin, owned_count, spec_.top_k,
+            spec_.ep_rank, exec, spec_.ep_wire_format);
 
         // 4. Dispatch Variable All-to-All across ep_group.
         DeviceVarlenAllToAll dispatch_desc{};
-        dispatch_desc.send_base              = dispatch_send_win_.data();
-        dispatch_desc.recv_base              = dispatch_recv_win_.data();
+        dispatch_desc.send_base              = send_win_.data();
+        dispatch_desc.recv_base              = recv_win_.data();
         dispatch_desc.send_bytes_dev         = meta_view_.dispatch_send_bytes;
         dispatch_desc.recv_bytes_dev         = meta_view_.dispatch_recv_bytes;
         dispatch_desc.send_peer_stride       = peer_stride_;
@@ -312,15 +321,14 @@ public:
         Tensor recv_ids = alloc_2d(arena, DType::I32, spec_.top_k, recv_cap_);
         Tensor recv_wts = alloc_2d(arena, DType::FP32, spec_.top_k, recv_cap_);
 
-        ops::ep_unpack_recv(dispatch_recv_win_.data(), peer_stride_, meta_view_, spec_.hidden_size,
+        ops::ep_unpack_recv(recv_win_.data(), peer_stride_, meta_view_, spec_.hidden_size,
                             spec_.top_k, recv_cap_, tok_route_cursor, x_recv.data,
                             static_cast<std::int32_t*>(recv_ids.data),
                             static_cast<float*>(recv_wts.data), exec, spec_.ep_wire_format);
 
-        // 6. Execute locally owned routed experts directly into combine_send_win_ (zero repack copy!).
-        Tensor local_partial = make_2d_tensor(combine_send_win_.data(), DType::BF16,
-                                              spec_.hidden_size, recv_cap_, MemoryKind::Device,
-                                              exec.device_id());
+        // 6. Execute locally owned routed experts directly into send_win_ (zero repack copy!).
+        Tensor local_partial = make_2d_tensor(send_win_.data(), DType::BF16, spec_.hidden_size,
+                                              recv_cap_, MemoryKind::Device, exec.device_id());
         ops::MoeExecOptions routed_opts{};
         routed_opts.validity.active_limit = meta_view_.live_recv_tokens_tensor(exec.device_id());
         routed_opts.global_token_offset   = input.exec_options.global_token_offset;
@@ -330,10 +338,10 @@ public:
                         ops::ExpertSubset{ops::ExpertSubsetKind::All, {}}, ops::SharedExpertTerm{},
                         ops::MoeEpilogue::Write, local_partial, arena, exec, routed_opts);
 
-        // 7. Combine Variable All-to-All directly from combine_send_win_ (symmetric window!).
+        // 7. Combine Variable All-to-All directly from send_win_ (symmetric window!).
         DeviceVarlenAllToAll combine_desc{};
-        combine_desc.send_base              = combine_send_win_.data();
-        combine_desc.recv_base              = combine_recv_win_.data();
+        combine_desc.send_base              = send_win_.data();
+        combine_desc.recv_base              = recv_win_.data();
         combine_desc.send_offsets_dev       = meta_view_.combine_send_offsets;
         combine_desc.send_bytes_dev         = meta_view_.combine_send_bytes;
         combine_desc.recv_bytes_dev         = meta_view_.combine_recv_bytes;
@@ -371,12 +379,11 @@ public:
                     alloc_2d(arena, DType::BF16, spec_.hidden_size, local_tokens);
                 const void* inline_sh =
                     (!input.ep_input_replicated && fuse_shared_into_etp) ? shared_out.data : nullptr;
-                ops::ep_combine_outputs(inline_sh, local_partial.data, meta_view_,
-                                        combine_recv_win_.data(), peer_stride_, peer_token_idx,
-                                        routed_full.data, spec_.hidden_size, local_tokens,
-                                        owned_begin, owned_count, spec_.ep_rank,
-                                        ops::MoeEpilogue::Write, exec, input.exec_options.validity,
-                                        nullptr);
+                ops::ep_combine_outputs(inline_sh, local_partial.data, meta_view_, recv_win_.data(),
+                                        peer_stride_, peer_token_idx, routed_full.data,
+                                        spec_.hidden_size, local_tokens, owned_begin, owned_count,
+                                        spec_.ep_rank, ops::MoeEpilogue::Write, exec,
+                                        input.exec_options.validity, nullptr);
                 const std::size_t elems =
                     static_cast<std::size_t>(spec_.hidden_size) * local_tokens;
                 MemorySpan rspan{static_cast<std::byte*>(routed_full.data),
@@ -404,11 +411,10 @@ public:
                     routed_full.data, final_sh, output.data, spec_.hidden_size, local_tokens,
                     input.epilogue, exec, input.exec_options.validity, aux_ptr);
             } else {
-                ops::ep_combine_outputs(need_shared ? shared_out.data : nullptr,
-                                        local_partial.data, meta_view_, combine_recv_win_.data(),
-                                        peer_stride_, peer_token_idx, output.data,
-                                        spec_.hidden_size, local_tokens, owned_begin, owned_count,
-                                        spec_.ep_rank, input.epilogue, exec,
+                ops::ep_combine_outputs(need_shared ? shared_out.data : nullptr, local_partial.data,
+                                        meta_view_, recv_win_.data(), peer_stride_, peer_token_idx,
+                                        output.data, spec_.hidden_size, local_tokens, owned_begin,
+                                        owned_count, spec_.ep_rank, input.epilogue, exec,
                                         input.exec_options.validity, aux_ptr);
             }
         }
@@ -522,10 +528,8 @@ private:
 #if NINFER_HAS_GPU
     ops::EpDispatchMetaLayout meta_layout_{};
     ops::EpDispatchMetaView meta_view_{};
-    OwnedSymmetricWindow dispatch_send_win_;
-    OwnedSymmetricWindow dispatch_recv_win_;
-    OwnedSymmetricWindow combine_send_win_;
-    OwnedSymmetricWindow combine_recv_win_;
+    OwnedSymmetricWindow send_win_;
+    OwnedSymmetricWindow recv_win_;
     DeviceBuffer meta_buf_;
     DeviceBuffer d_primary_owner_;
     DeviceBuffer d_replica_offsets_;
@@ -553,8 +557,9 @@ public:
 #if NINFER_HAS_GPU
         if (spec.ep_size > 1U && spec.ep_group != nullptr && spec.num_global_experts > 0U) {
             GroupRequirements req{};
+            const auto stride       = ep_peer_stride(spec);
             req.group               = spec.ep_group->group_id();
-            req.variable_all_to_all = VariableAllToAllRequirement{1U, 1U};
+            req.variable_all_to_all = VariableAllToAllRequirement{stride, stride};
             if (!spec.ep_group->accepts_requirement(req)) { return -1; }
             return default_priority_;
         }

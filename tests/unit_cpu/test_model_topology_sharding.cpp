@@ -174,8 +174,7 @@ TEST_CASE("ShardingRule plans all 7 rules with exact-once coverage and Omitted s
                       "embed.weight",
                       {1024, 2048},
                       {.kind       = ShardingKind::StageOwned,
-                       .axis       = ParallelAxis::VocabTp,
-                       .inner_kind = ShardingKind::RowSharded,
+                       .inner_kind = ShardingKind::Replicated,
                        .stage_role = StageRole::Embedding}});
     params.push_back({1,
                       "layer0.norm",
@@ -233,8 +232,8 @@ TEST_CASE("ShardingRule plans all 7 rules with exact-once coverage and Omitted s
     // Rank 0 = (pp=0, tp=0, ep=0): owns embed + layer0 + custom; omits layer2.experts & lm_head.
     const auto plan0 = plan_rank_weights(params, topo, 0);
     CHECK(plan0.assignments.size() == 7);
-    CHECK(plan0.assignments[0].ownership == WeightOwnership::Sliced);
-    CHECK(plan0.assignments[0].local_shape == std::vector<std::uint64_t>{512, 2048});
+    CHECK(plan0.assignments[0].ownership == WeightOwnership::Whole);
+    CHECK(plan0.assignments[0].local_shape == std::vector<std::uint64_t>{1024, 2048});
     CHECK(plan0.assignments[1].ownership == WeightOwnership::Whole);
     CHECK(plan0.assignments[2].ownership == WeightOwnership::Sliced);
     CHECK(plan0.assignments[2].axis_slices ==
@@ -372,6 +371,7 @@ TEST_CASE("ShardingRule supports EPLB 1-to-many replicas, 2D EPxTP, GQA replicat
     cfg.dp_size      = 2;
     cfg.tp_size      = 4;
     cfg.ep_size      = 8; // coupled across 2 replicas x 4 TP
+    cfg.vocab_tp_size = 4;
     cfg.stage_layers = {{0, 2}, {2, 4}};
     const auto topo  = build_topology(cfg);
 
@@ -379,11 +379,8 @@ TEST_CASE("ShardingRule supports EPLB 1-to-many replicas, 2D EPxTP, GQA replicat
     // 0: Tied Embedding + LmHead owned by both PP0 and PP1
     params.push_back({0, "tied.embed_lm", {4096, 1024},
                       {.kind = ShardingKind::StageOwned,
-                       .axis = ParallelAxis::Tp,
-                       .inner_kind = ShardingKind::RowSharded,
-                       .stage_role = StageRole::TiedEmbeddingLmHead,
-                       .qtype = ninfer::QType::FP8_E4M3FN_BLOCK64X64_BF16,
-                       .quant_group_size = 64}});
+                       .inner_kind = ShardingKind::Replicated,
+                       .stage_role = StageRole::TiedEmbeddingLmHead}});
     // 1: GQA head replication (tp=4 > global_kv_heads=2)
     params.push_back({1, "layer0.k_proj", {256, 1024},
                       {.kind = ShardingKind::StageOwned,
@@ -421,16 +418,19 @@ TEST_CASE("ShardingRule supports EPLB 1-to-many replicas, 2D EPxTP, GQA replicat
                       {.kind = ShardingKind::StageOwned,
                        .inner_kind = ShardingKind::Replicated,
                        .stage_role = StageRole::Vision}});
-    params.push_back({5, "mtp.head", {512, 512},
+    params.push_back({5, "mtp.head", {4096, 1024},
                       {.kind = ShardingKind::StageOwned,
-                       .inner_kind = ShardingKind::Replicated,
-                       .stage_role = StageRole::Draft}});
+                       .axis = ParallelAxis::VocabTp,
+                       .inner_kind = ShardingKind::RowSharded,
+                       .stage_role = StageRole::LmHead,
+                       .qtype = ninfer::QType::FP8_E4M3FN_BLOCK64X64_BF16,
+                       .quant_group_size = 64}});
 
     // Rank 0 (pp=0, tp=0, ep=0) vs Rank 1 (pp=0, tp=1, ep=1)
     const auto p0 = plan_rank_weights(params, topo, 0);
     const auto p1 = plan_rank_weights(params, topo, 1);
-    CHECK(p0.assignments[0].ownership == WeightOwnership::Sliced);
-    CHECK(p0.assignments[0].scale_slices == std::vector<SliceRange>{{0, 16}});
+    CHECK(p0.assignments[0].ownership == WeightOwnership::Whole);
+    CHECK(p0.assignments[0].axis_slices.empty());
     // GQA head replication: tp=0 and tp=1 BOTH hold head 0 [0, 128)!
     CHECK(p0.assignments[1].axis_slices == std::vector<SliceRange>{{0, 128}});
     CHECK(p1.assignments[1].axis_slices == std::vector<SliceRange>{{0, 128}});
@@ -454,7 +454,7 @@ TEST_CASE("ShardingRule supports EPLB 1-to-many replicas, 2D EPxTP, GQA replicat
 
     // PP1 rank 8 (pp=1, dp=0, tp=0, ep=0) owns tied embed_lm, hot expert 0 with 2D TP slice, and MTP!
     const auto p8 = plan_rank_weights(params, topo, 8);
-    CHECK(p8.assignments[0].ownership == WeightOwnership::Sliced); // TiedEmbeddingLmHead on PP1 too!
+    CHECK(p8.assignments[0].ownership == WeightOwnership::Whole); // TiedEmbeddingLmHead on PP1 too!
     CHECK(p8.assignments[3].ownership == WeightOwnership::Expert);
     CHECK(p8.assignments[3].expert_ids == std::vector<std::uint32_t>{0});
     CHECK(p8.assignments[3].local_shape == std::vector<std::uint64_t>{1, 512, 1024});
@@ -464,7 +464,8 @@ TEST_CASE("ShardingRule supports EPLB 1-to-many replicas, 2D EPxTP, GQA replicat
           std::vector<SliceRange>{{0, 256}, {1024, 1280}});
     CHECK(p8.assignments[3].scale_slices == std::vector<SliceRange>{{0, 1}, {4, 5}});
     CHECK(p8.assignments[4].ownership == WeightOwnership::Omitted);
-    CHECK(p8.assignments[5].ownership == WeightOwnership::Whole);
+    CHECK(p8.assignments[5].ownership == WeightOwnership::Sliced);
+    CHECK(p8.assignments[5].scale_slices == std::vector<SliceRange>{{0, 16}});
 
     // Only the routed bank repeats across PP. Its EP/TP slices are still local to each rank.
     auto draft            = params[3];
@@ -479,7 +480,7 @@ TEST_CASE("ShardingRule supports EPLB 1-to-many replicas, 2D EPxTP, GQA replicat
     for (auto r : {0U, 8U}) {
         const auto plan = plan_rank_weights(params, domain, r);
         CHECK(plan.assignments[5].ownership ==
-              (r ? WeightOwnership::Whole : WeightOwnership::Omitted));
+              (r ? WeightOwnership::Sliced : WeightOwnership::Omitted));
         CHECK(plan.assignments[6].ownership == WeightOwnership::Expert);
         CHECK(plan.assignments[6].expert_ids == std::vector<std::uint32_t>{0});
         CHECK(plan.assignments[6].inner_axis_slices == p8.assignments[3].inner_axis_slices);
@@ -536,6 +537,43 @@ TEST_CASE("ShardingRule rejects incomplete 2D EPLB TP-groups, empty PP stage_lay
     CHECK(loc_topo.rank(2).local_rank == 1);
     CHECK(loc_topo.rank(1).local_rank == 0);
     CHECK(loc_topo.rank(3).local_rank == 1);
+}
+
+TEST_CASE("Compute-balanced stages use active widths at each dense layer position") {
+    using Ranges = std::vector<StageLayerRange>;
+    const std::vector<std::uint8_t> all_moe(16, 0);
+    CHECK(plan_compute_balanced_stage_layers(all_moe, 1, 2, 0U) == Ranges{{0, 16}});
+    CHECK(plan_compute_balanced_stage_layers(all_moe, 1, 2, 1U) == Ranges{{0, 16}});
+    CHECK(plan_compute_balanced_stage_layers(all_moe, 1, 2, 2U, 3.0, 1.0) ==
+          Ranges{{0, 7}, {7, 16}});
+    CHECK(plan_compute_balanced_stage_layers(all_moe, 1, 2, 4U) ==
+          Ranges{{0, 4}, {4, 8}, {8, 12}, {12, 16}});
+
+    // Three half-width dense layers save 0.94875 MoE layers of work on the first stage.
+    auto leading = all_moe;
+    std::fill_n(leading.begin(), 3, 1);
+    CHECK(plan_compute_balanced_stage_layers(leading, 1, 2, 2U) == Ranges{{0, 9}, {9, 16}});
+    CHECK(plan_compute_balanced_stage_layers(leading, 1, 2, 4U) ==
+          Ranges{{0, 5}, {5, 9}, {9, 13}, {13, 16}});
+    CHECK(plan_compute_balanced_stage_layers(leading, 1, 2, 8U) ==
+          Ranges{{0, 3}, {3, 5}, {5, 7}, {7, 9}, {9, 11}, {11, 13}, {13, 15}, {15, 16}});
+    const std::vector<std::uint8_t> interleaved{0, 0, 0, 0, 0, 1, 1, 0, 1, 1};
+    CHECK(plan_compute_balanced_stage_layers(interleaved, 1, 2, 2U) == Ranges{{0, 4}, {4, 10}});
+
+    // At the lower clamp two dense layers cost just over one MoE layer. At the
+    // upper clamp the planning cost is identical for both layer types.
+    const std::vector<std::uint8_t> narrow{1, 1, 0, 0};
+    CHECK(plan_compute_balanced_stage_layers(narrow, 1, 16, 2U, 0.0, 0.0) ==
+          Ranges{{0, 2}, {2, 4}});
+    CHECK(plan_compute_balanced_stage_layers(leading, 4, 1, 2U) == Ranges{{0, 8}, {8, 16}});
+
+    // Eleven fallback-width dense layers save just enough work to shift the PP2 cut.
+    std::vector<std::uint8_t> half_dense(22, 0);
+    std::fill_n(half_dense.begin(), 11, 1);
+    for (const auto& [dense, active] : {std::pair{0, 1}, {1, 0}, {0, 0}}) {
+        CHECK(plan_compute_balanced_stage_layers(half_dense, dense, active, 2U) ==
+              Ranges{{0, 12}, {12, 22}});
+    }
 }
 
 TEST_CASE("plan_balanced_stage_layers balances mixed-precision and lm_head stage weights") {

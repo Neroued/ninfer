@@ -39,7 +39,7 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
     if (B <= 0) { B = 1; }
     if (is_spec && allow_graph && !si.domain_any_ragged) {
         W = static_cast<std::int32_t>(
-            common::select_graph_verify_width(W, B, st.config.draft_tokens));
+            common::select_graph_verify_width(W, B, st.config.draft_tokens, st.dev_ctx.properties()));
     }
     const std::int32_t H = static_cast<std::int32_t>(st.model_cfg.text.hidden_size);
     const std::int32_t T = W * B;
@@ -212,6 +212,10 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
                                                                  : comm::MoeRegime::Decode;
 
     BatchedStepBinding out{};
+    if (vtp_replicas > 1U && si.coupled) {
+        out.config_scope = common::CoupledVocabExecutor::resolve_scope(
+            *ctx.envelope, si.domain_any_ragged, si.domain_any_split_head, si.domain_any_ms);
+    }
     out.is_zero_src         = is_zero_src;
     out.is_spec             = is_spec;
     out.any_pen             = any_pen;
@@ -473,12 +477,14 @@ void Qwen35StepExecutor::run_decode_split_head(const EnvelopeSyncInfo& si,
                 st.vocab_exec->sample_step(z_norm, st.weights.output_head.weight,
                                            fast_g ? nullptr : b.d_scfg, z_pos, z_live, Tensor{},
                                            Tensor{}, fast_g, ops::kSamplePurposeDecode, z_out,
-                                           Tensor{}, ws, exec, lp.enabled() ? &lp : nullptr);
+                                           Tensor{}, ws, exec, lp.enabled() ? &lp : nullptr,
+                                           b.config_scope);
             } else {
                 st.vocab_exec->sample_step(z_norm, st.weights.output_head.weight,
                                            fast_g ? nullptr : b.d_scfg, b.d_pos, b.d_live, Tensor{},
                                            Tensor{}, fast_g, ops::kSamplePurposeDecode, z_out,
-                                           Tensor{}, ws, exec, lp.enabled() ? &lp : nullptr);
+                                           Tensor{}, ws, exec, lp.enabled() ? &lp : nullptr,
+                                           b.config_scope);
             }
             return;
         }
@@ -505,21 +511,24 @@ void Qwen35StepExecutor::run_decode_split_head(const EnvelopeSyncInfo& si,
             st.vocab_exec->sample_step(nh_pad, st.weights.output_head.weight,
                                        fast_g ? nullptr : b.d_scfg, pos_pad, liv_pad, Tensor{},
                                        Tensor{}, fast_g, ops::kSamplePurposeDecode, out_pad,
-                                       Tensor{}, ws, exec, lp_pad.enabled() ? &lp_pad : nullptr);
+                                       Tensor{}, ws, exec, lp_pad.enabled() ? &lp_pad : nullptr,
+                                       b.config_scope);
             copy_bytes_async(out_b.memory_span(),
                              out_pad.const_memory_span().subspan(0, out_b.bytes()), exec);
         } else {
             st.vocab_exec->sample_step(norm_b, st.weights.output_head.weight,
                                        fast_g ? nullptr : b.d_scfg, b.d_pos, b.d_live, Tensor{},
                                        Tensor{}, fast_g, ops::kSamplePurposeDecode, out_b,
-                                       Tensor{}, ws, exec, lp.enabled() ? &lp : nullptr);
+                                       Tensor{}, ws, exec, lp.enabled() ? &lp : nullptr,
+                                       b.config_scope);
         }
         Tensor ltok_mut = b.ltok_t;
         ops::commit_row_tokens(out_b, Tensor{}, b.d_rows, b.d_live, ltok_mut, b.tcnt_t, Tensor{},
                                Tensor{}, exec);
     };
 
-    if (b.use_graph) {
+    // Rank-local configs require different collectives from the cached portable head.
+    if (b.use_graph && b.config_scope == common::SamplingConfigScope::Portable) {
         (void)st.graph_suite.run_phase(head_key, exec, head_fn);
     } else {
         head_fn();

@@ -278,6 +278,22 @@ void register_full_attn_block(const artifact::Reader& reader, const TextConfig& 
 
 } // namespace
 
+TiedOutputHead bind_tied_output_head(const WeightParent& embedding,
+                                      const model::ExecutionTopology& topo, model::RankId rank) {
+    // Plan the logical projection with the same row rule as an untied head.
+    // Only the table is materialized, so this view owns no additional storage.
+    const auto& shape = embedding.geometry.shape;
+    const model::WeightParamSpec head{
+        0, "text/output_head", shape,
+        stage_row_sharded(model::StageRole::LmHead, model::ParallelAxis::VocabTp)};
+    const auto plan = model::plan_rank_weights({&head, 1}, topo, rank);
+    const auto& rows = plan.assignments.front().axis_slices.front();
+    WeightView view{};
+    view.shape = {rows.size(), shape.back()};
+    view.parts.push_back({&embedding, rows.begin * shape.back(), rows.end * shape.back()});
+    return {native_weight(view), static_cast<std::int32_t>(rows.begin)};
+}
+
 Qwen35ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwen35Config& cfg,
                                        const model::ExecutionTopology& topo,
                                        const Qwen35LoadOptions& opts) {
@@ -295,13 +311,12 @@ Qwen35ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwe
     const auto vtp_axis         = model::ParallelAxis::VocabTp;
 
     // 1. Text Stem & Head
-    // A tied head and a draft both consume the same physical embedding shard on the last stage.
+    // A tied head and a draft both consume the same replicated embedding table on the last stage.
     const auto role = (tc.tie_word_embeddings || (opts.load_mtp && cfg.mtp.present) ||
                        (opts.load_dflash && cfg.dflash.present))
                           ? model::StageRole::TiedEmbeddingLmHead
                           : model::StageRole::Embedding;
-    add_spec(plan.device_specs, "text/token_embedding", {V, H},
-             shard_vtp ? stage_row_sharded(role, vtp_axis) : stage_replicated(role));
+    add_spec(plan.device_specs, "text/token_embedding", {V, H}, stage_replicated(role));
     add_spec(plan.device_specs, "text/final_norm", {H},
              stage_replicated(model::StageRole::LmHead));
     if (!tc.tie_word_embeddings) {

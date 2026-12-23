@@ -205,10 +205,6 @@ std::size_t Qwen35MtpExecutor::workspace_bytes(std::int32_t max_tokens,
             (void)alloc_packed_cp_buffer(s, layout_1, cp);
         }
     }
-    if (vtp_size_ > 1U && vtp_replicas_ > 1U) {
-        (void)s.alloc_tensor(DType::BF16, {H, max_tokens * static_cast<std::int32_t>(vtp_size_)});
-        (void)s.alloc_tensor(DType::I32, {max_tokens * static_cast<std::int32_t>(vtp_size_)});
-    }
     const ops::AttentionHeadGeometry geom{D, HqD, Hk};
     std::size_t aux = std::max(
         ops::causal_paged_attention_workspace_capacity_bytes(geom, ctx_.mtp_kv_format, max_batch, 1,
@@ -294,17 +290,8 @@ void Qwen35MtpExecutor::run_mtp_core(const Tensor& token_ids_flat, const Tensor&
                      ws, exec);
     };
 
-    // ZeroSource under coupled DP2: participate in VTP embedding + EP MoE!
+    // ZeroSource under coupled DP2: participate in EP MoE during proposal.
     if (zero_source) {
-        const std::int32_t pad = std::max(1, T_slot);
-        if (vtp_size_ > 1U && vtp_replicas_ > 1U && comm_.vtp_group != nullptr) {
-            auto embedding = ws.scope();
-            Tensor z_ids = ws.alloc_tensor(DType::I32, {pad});
-            Tensor z_emb = ws.alloc_tensor(DType::BF16, {H, pad});
-            zero_device_bytes_kernel_async(z_ids.memory_span(), exec);
-            vtp_embed_tokens(z_ids, w_.mtp_token_embedding, w_.vocab_shard_begin, z_emb, vtp_size_,
-                             true, comm_.vtp_group, ws, exec);
-        }
         if (!kv_only && tc.is_moe) {
             run_moe({});
         }
@@ -319,26 +306,7 @@ void Qwen35MtpExecutor::run_mtp_core(const Tensor& token_ids_flat, const Tensor&
     {
         auto ssc   = ws.scope();
         Tensor emb = ws.alloc_tensor(DType::BF16, {H, T});
-        const bool distinct_vtp = (vtp_replicas_ > 1U);
-        if (distinct_vtp && vtp_size_ > 1U && comm_.vtp_group != nullptr && T_slot > T) {
-            Tensor pad_ids = ws.alloc_tensor(DType::I32, {T_slot});
-            copy_bytes_async(pad_ids.memory_span().subspan(0, static_cast<std::size_t>(T) * 4U),
-                             token_ids_flat.const_memory_span().subspan(0, static_cast<std::size_t>(T) * 4U),
-                             exec);
-            zero_device_bytes_kernel_async(
-                pad_ids.memory_span().subspan(static_cast<std::size_t>(T) * 4U,
-                                              static_cast<std::size_t>(T_slot - T) * 4U),
-                exec);
-            Tensor pad_emb = ws.alloc_tensor(DType::BF16, {H, T_slot});
-            vtp_embed_tokens(pad_ids, w_.mtp_token_embedding, w_.vocab_shard_begin, pad_emb,
-                             vtp_size_, true, comm_.vtp_group, ws, exec);
-            copy_bytes_async(emb.memory_span(),
-                             pad_emb.const_memory_span().subspan(0, static_cast<std::size_t>(H) * T * 2U),
-                             exec);
-        } else {
-            vtp_embed_tokens(token_ids_flat, w_.mtp_token_embedding, w_.vocab_shard_begin, emb,
-                             vtp_size_, distinct_vtp, comm_.vtp_group, ws, exec);
-        }
+        ops::embedding(token_ids_flat, w_.mtp_token_embedding, emb, exec);
 
         for (const auto& v : vision) { ops::scatter(v.features, v.columns, emb, exec); }
         Tensor packed = ws.alloc_tensor(DType::BF16, {2 * H, T});

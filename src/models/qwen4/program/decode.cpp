@@ -312,7 +312,7 @@ BatchedStepBinding Qwen4StepExecutor::pack_batched_step(const GpuStepContext& ct
     if (B <= 0) { B = 1; }
     if (is_spec && allow_graph && !si.domain_any_ragged) {
         W = static_cast<std::int32_t>(
-            common::select_graph_verify_width(W, B, st.config.draft_tokens));
+            common::select_graph_verify_width(W, B, st.config.draft_tokens, st.dev_ctx.properties()));
     }
     const std::int32_t H = static_cast<std::int32_t>(st.model_cfg.text.hidden_size);
     const std::int32_t T = W * B;
@@ -368,6 +368,10 @@ BatchedStepBinding Qwen4StepExecutor::pack_batched_step(const GpuStepContext& ct
                                                                  : comm::MoeRegime::Decode;
 
     BatchedStepBinding out{};
+    if (vtp_replicas > 1U && si.coupled) {
+        out.config_scope = common::CoupledVocabExecutor::resolve_scope(
+            *ctx.envelope, si.domain_any_ragged, si.domain_any_split_head, si.domain_any_ms);
+    }
     out.is_zero_src         = is_zero_src;
     out.is_spec             = is_spec;
     out.any_pen             = any_pen;
@@ -394,8 +398,7 @@ BatchedStepBinding Qwen4StepExecutor::pack_batched_step(const GpuStepContext& ct
     return out;
 }
 
-void Qwen4StepExecutor::run_decode_post_trunk_state(const EnvelopeSyncInfo& si,
-                                                    const BatchedStepBinding& b,
+void Qwen4StepExecutor::run_decode_post_trunk_state(const BatchedStepBinding& b,
                                                     const Tensor& tok_b, const Tensor& norm_b,
                                                     const Tensor& mtp_cond,
                                                     const Tensor& dflash_cap, WorkspaceArena& ws,
@@ -410,7 +413,6 @@ void Qwen4StepExecutor::run_decode_post_trunk_state(const EnvelopeSyncInfo& si,
         v_tok.token_ids     = tok_b.view({1, b.B});
         MtpHistoryInput min{};
         min.conditioning = mtp_cond;
-        min.slot_tokens  = si.coupled ? std::max(b.B, si.max_mtp_pairs) : b.B;
         st.mtp_exec->materialize_history_batched(v_tok, b.ctx_views, min, ws, exec);
     }
     if (st.dflash_exec != nullptr && dflash_cap.data != nullptr) {
@@ -454,13 +456,15 @@ void Qwen4StepExecutor::run_decode_split_head(const EnvelopeSyncInfo& si,
                 st.vocab_exec->sample_step(z_norm, st.weights.output_head.weight,
                                            fast_g ? nullptr : b.view.sampling_configs, z_pos, z_live,
                                            Tensor{}, Tensor{}, fast_g, ops::kSamplePurposeDecode,
-                                           z_out, Tensor{}, ws, exec, lp.enabled() ? &lp : nullptr);
+                                           z_out, Tensor{}, ws, exec, lp.enabled() ? &lp : nullptr,
+                                           b.config_scope);
             } else {
                 st.vocab_exec->sample_step(z_norm, st.weights.output_head.weight,
                                            fast_g ? nullptr : b.view.sampling_configs,
                                            b.view.base_positions, b.view.live_rows, Tensor{},
                                            Tensor{}, fast_g, ops::kSamplePurposeDecode, z_out,
-                                           Tensor{}, ws, exec, lp.enabled() ? &lp : nullptr);
+                                           Tensor{}, ws, exec, lp.enabled() ? &lp : nullptr,
+                                           b.config_scope);
             }
             return;
         }
@@ -488,7 +492,7 @@ void Qwen4StepExecutor::run_decode_split_head(const EnvelopeSyncInfo& si,
                                        fast_g ? nullptr : b.view.sampling_configs, pos_pad, liv_pad,
                                        Tensor{}, Tensor{}, fast_g, ops::kSamplePurposeDecode,
                                        out_pad, Tensor{}, ws, exec,
-                                       lp_pad.enabled() ? &lp_pad : nullptr);
+                                       lp_pad.enabled() ? &lp_pad : nullptr, b.config_scope);
             copy_bytes_async(out_b.memory_span(),
                              out_pad.const_memory_span().subspan(0, out_b.bytes()), exec);
         } else {
@@ -496,14 +500,15 @@ void Qwen4StepExecutor::run_decode_split_head(const EnvelopeSyncInfo& si,
                                        fast_g ? nullptr : b.view.sampling_configs,
                                        b.view.base_positions, b.view.live_rows, Tensor{}, Tensor{},
                                        fast_g, ops::kSamplePurposeDecode, out_b, Tensor{}, ws, exec,
-                                       lp.enabled() ? &lp : nullptr);
+                                       lp.enabled() ? &lp : nullptr, b.config_scope);
         }
         Tensor ltok_mut = b.ltok_t;
         ops::commit_row_tokens(out_b, Tensor{}, b.view.table_rows, b.view.live_rows, ltok_mut,
                                b.tcnt_t, Tensor{}, Tensor{}, exec);
     };
 
-    if (b.use_graph) {
+    // Rank-local configs require different collectives from the cached portable head.
+    if (b.use_graph && b.config_scope == common::SamplingConfigScope::Portable) {
         (void)st.graph_suite.run_phase(head_key, exec, head_fn);
     } else {
         head_fn();
@@ -641,10 +646,6 @@ StepSubmitStatus Qwen4StepExecutor::execute_batched_step(const GpuStepContext& c
                 auto bin = make_bin(use_trunk_graph);
                 Tensor dummy{};
                 st.text_exec->forward_batched(bin, dummy, ws, exec);
-                if (st.weights.owns_lm_head && st.mtp_exec != nullptr && si.coupled &&
-                    si.max_mtp_pairs > 0) {
-                    st.mtp_exec->materialize_history_zero_source(si.max_mtp_pairs, ws, exec);
-                }
             };
             if (use_trunk_graph) {
                 (void)st.graph_suite.run_phase(z_key, exec, z_fn);
@@ -724,7 +725,7 @@ StepSubmitStatus Qwen4StepExecutor::execute_batched_step(const GpuStepContext& c
                         st.text_exec->forward_batched_prefix(bin, cont, ws, exec);
                         st.text_exec->forward_batched_suffix(bin, cont, ple_v->embedding, norm_b,
                                                              ws, exec);
-                        run_decode_post_trunk_state(si, b, tok_b, norm_b, mtp_c, dfc_b, ws, exec);
+                        run_decode_post_trunk_state(b, tok_b, norm_b, mtp_c, dfc_b, ws, exec);
                     };
                     if (fuse_head) {
                         // Warm the common body on the same embedding before the masked pass.
@@ -743,7 +744,7 @@ StepSubmitStatus Qwen4StepExecutor::execute_batched_step(const GpuStepContext& c
                                                        b.view.base_positions, b.view.live_rows,
                                                        Tensor{}, Tensor{}, fast_g,
                                                        ops::kSamplePurposeDecode, out_b, Tensor{},
-                                                       ws, exec, nullptr);
+                                                       ws, exec, nullptr, b.config_scope);
                             Tensor ltok_mut = b.ltok_t;
                             ops::commit_row_tokens(out_b, Tensor{}, b.view.table_rows,
                                                    b.view.live_rows, ltok_mut, b.tcnt_t, Tensor{},
@@ -818,7 +819,7 @@ StepSubmitStatus Qwen4StepExecutor::execute_batched_step(const GpuStepContext& c
                                      b.view.use_gpu_prev, tok_b, exec);
             auto bin = make_bin(use_trunk_graph);
             st.text_exec->forward_batched(bin, norm_b, ws, exec);
-            run_decode_post_trunk_state(si, b, tok_b, norm_b, mtp_c, dfc_b, ws, exec);
+            run_decode_post_trunk_state(b, tok_b, norm_b, mtp_c, dfc_b, ws, exec);
         };
         if (use_trunk_graph) {
             (void)st.graph_suite.run_phase(body_key, exec, body_fn);
@@ -1236,7 +1237,7 @@ StepSubmitStatus Qwen4StepExecutor::poll_step_progress(const GpuStepContext& ctx
             bin.graph_capture_mode   = use_trunk_graph;
             bin.zero_source          = false;
             st.text_exec->forward_batched_suffix(bin, state.cont, embedding, norm_b, ws, exec);
-            run_decode_post_trunk_state(state.si, b, tok_b, norm_b, mtp_c, dfc_b, ws, exec);
+            run_decode_post_trunk_state(b, tok_b, norm_b, mtp_c, dfc_b, ws, exec);
         };
         if (use_trunk_graph) {
             (void)st.graph_suite.run_phase(suf_key, exec, suf_fn);

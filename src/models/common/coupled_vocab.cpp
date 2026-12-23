@@ -1,17 +1,27 @@
 #include "common/coupled_vocab.h"
 
+#include "ninfer/core/device.h"
 #include "ninfer/ops/linear/linear.h"
 #include "ninfer/ops/linear/linear_candidates.h"
 
 #include <algorithm>
 #include <stdexcept>
+#include <type_traits>
 
 namespace ninfer::models::common {
 namespace {
 
-constexpr std::size_t align_up(std::size_t n, std::size_t a) noexcept {
-    return (n + a - 1U) & ~(a - 1U);
+static_assert(std::is_trivially_copyable_v<ops::SamplingConfig>);
+
+void gather(comm::CollectiveGroup& group, const Tensor& src, Tensor& dst,
+            const ExecutionView& exec) {
+    group.enqueue({comm::Collective::AllGather, src.dtype, static_cast<std::size_t>(src.numel())},
+                  src.const_memory_span(), dst.memory_span(), &exec);
 }
+
+// The exceptional rank-local path needs both send and receive logits. Tile the batch
+// to bound the send/receive pair to one projection, rounded up to even rows.
+std::int32_t local_tile_rows(std::int32_t batch) { return std::max(1, (batch + 1) / 2); }
 
 } // namespace
 
@@ -31,30 +41,10 @@ std::size_t CoupledVocabExecutor::workspace_bytes(const CoupledVocabConfig& cfg)
     const std::int32_t max_b    = std::max<std::int32_t>(1, cfg.max_batch);
     const std::int32_t max_w    = std::max<std::int32_t>(1, cfg.max_width);
     const std::int32_t max_cols = max_b * max_w;
-    const std::size_t r_sz      = std::max<std::size_t>(1U, cfg.vtp_size);
-    const std::size_t rep_mult  = (cfg.vtp_replicas > 1U && cfg.vtp_size > 1U) ? r_sz : 1U;
-    const std::size_t k_stride  = static_cast<std::size_t>(ops::kSamplerCandidateCap + 1);
-    const std::int32_t eff_cols = max_cols * static_cast<std::int32_t>(rep_mult);
-
-    std::size_t total = 0;
-    if (rep_mult > 1U) {
-        // Gathered hidden [H, eff_cols] + AllToAll recv logits [V_local, eff_cols]
-        total += align_up(static_cast<std::size_t>(cfg.hidden_size) *
-                              static_cast<std::size_t>(eff_cols) * sizeof(std::uint16_t),
-                          256U);
-        total += align_up(static_cast<std::size_t>(cfg.shard_rows) *
-                              static_cast<std::size_t>(eff_cols) * sizeof(std::uint16_t),
-                          256U);
-    }
-    // Shard logits BF16 [V_local, eff_cols]
-    total += align_up(static_cast<std::size_t>(cfg.shard_rows) *
-                          static_cast<std::size_t>(eff_cols) * sizeof(std::uint16_t),
-                      256U);
-    // Local candidates I64 [K_stride, eff_cols] + gathered I64 [K_stride, W, B, R]
-    total += align_up(k_stride * static_cast<std::size_t>(eff_cols) * sizeof(std::int64_t), 256U);
-    total +=
-        align_up(k_stride * static_cast<std::size_t>(max_cols) * r_sz * sizeof(std::int64_t), 256U);
-
+    const auto ranks            = static_cast<std::int32_t>(cfg.vtp_size);
+    const auto peers            = cfg.vtp_replicas > 1U ? ranks : 1;
+    const auto eff_cols         = max_cols * peers;
+    constexpr auto k            = ops::kSamplerCandidateCap + 1;
     ops::CandidateSpec cspec{};
     cspec.kind         = ops::CandidateKind::Top1;
     cspec.k            = 1;
@@ -69,128 +59,162 @@ std::size_t CoupledVocabExecutor::workspace_bytes(const CoupledVocabConfig& cfg)
         eff_cols);
     const std::size_t vc_ws = std::max(
         ops::vocabulary_candidates_workspace_capacity_bytes(
-            cfg.shard_rows, max_cols, ops::kSamplerCandidateCap, ops::CandidateFormat::KeysWithLse),
+            cfg.shard_rows, eff_cols, ops::kSamplerCandidateCap, ops::CandidateFormat::KeysWithLse),
         ops::vocabulary_candidates_workspace_capacity_bytes(
-            cfg.shard_rows, max_cols, ops::kSamplerCandidateCap,
+            cfg.shard_rows, eff_cols, ops::kSamplerCandidateCap,
             ops::CandidateFormat::KeysWithLogprobLse));
-    total += align_up(std::max({lc_ws, lin_ws, vc_ws}), 256U);
-    return align_up(total + 4096U, 256U);
+    // The three paths have disjoint lifetimes. In particular, linear_candidates
+    // scratch never overlaps the stochastic projection or its logits.
+    SizingArena arena;
+    const auto reserve_keys = [&](int rows) {
+        (void)arena.alloc_tensor(DType::I64, {rows, max_cols, ranks});
+        if (peers > 1) { (void)arena.alloc_tensor(DType::BF16, {cfg.hidden_size, eff_cols}); }
+    };
+    {
+        auto greedy = arena.scope();
+        reserve_keys(1);
+        if (ranks > 1) { (void)arena.alloc_tensor(DType::I64, {1, eff_cols}); }
+        (void)arena.alloc_bytes(lc_ws);
+    }
+    {
+        auto portable = arena.scope();
+        reserve_keys(k);
+        if (peers > 1) {
+            (void)arena.alloc_bytes(sizeof(ops::SamplingConfig) * max_b * peers);
+            (void)arena.alloc_tensor(DType::I32, {max_b, peers});
+            (void)arena.alloc_tensor(DType::I32, {max_cols, peers});
+        }
+        if (ranks > 1) { (void)arena.alloc_tensor(DType::I64, {k, eff_cols}); }
+        (void)arena.alloc_tensor(DType::BF16, {cfg.shard_rows, eff_cols});
+        (void)arena.alloc_bytes(std::max(lin_ws, vc_ws));
+    }
+    if (peers > 1) {
+        const auto tile = local_tile_rows(max_b) * max_w * peers;
+        (void)arena.alloc_tensor(DType::I64, {k, max_cols, ranks});
+        (void)arena.alloc_tensor(DType::BF16, {cfg.hidden_size, tile});
+        (void)arena.alloc_tensor(DType::BF16, {cfg.shard_rows, tile});
+        {
+            auto projection = arena.scope();
+            (void)arena.alloc_bytes(lin_ws);
+        }
+        (void)arena.alloc_tensor(DType::BF16, {cfg.shard_rows, tile});
+        (void)arena.alloc_bytes(vc_ws);
+    }
+    return arena.peak_bytes();
 }
 
-void CoupledVocabExecutor::sample_step(const Tensor& hidden, const Weight& lm_head,
-                                       const ops::SamplingConfig* configs_dev,
-                                       const Tensor& logical_positions, const Tensor& live_rows,
-                                       const Tensor& valid_columns, const Tensor& drafts,
-                                       bool use_fast_greedy_path, std::int32_t purpose,
-                                       Tensor& out_tokens, Tensor top1_probabilities,
-                                       WorkspaceArena& workspace, const ExecutionView& exec,
-                                       const ops::LogprobOutputs* logprobs) const {
+Tensor CoupledVocabExecutor::collect(const Tensor& hidden, const Weight& head, std::int32_t width,
+                                     const ops::SamplingConfig* configs, const Tensor& valid,
+                                     const Tensor& drafts, ops::CandidateFormat format, bool greedy,
+                                     SamplingConfigScope scope, WorkspaceArena& workspace,
+                                     const ExecutionView& exec) const {
+    const auto batch = hidden.ne[1] / width;
+    const auto ranks = static_cast<std::int32_t>(cfg_.vtp_size);
+    const bool cross = cfg_.vtp_replicas > 1U && ranks > 1;
+    const auto k     = (greedy || !configs ? 1 : ops::kSamplerCandidateCap) +
+                       (format == ops::CandidateFormat::Keys ? 0 : 1);
+    Tensor result    = workspace.alloc_tensor(DType::I64, {k, width, batch, ranks});
+    auto scratch     = workspace.scope();
+
+    if (cross && !greedy && configs && scope == SamplingConfigScope::RankLocal) {
+        // Grammar bitsets and count rows live on the requesting device. Keep their pointers
+        // local and slice only the batch dimension, preserving the draft overlay for every row.
+        const auto tile = local_tile_rows(cfg_.max_batch);
+        for (int first = 0; first < batch; first += tile) {
+            auto chunk       = workspace.scope();
+            const auto count = std::min(tile, batch - first);
+            const auto cols  = width * count;
+            Tensor h         = workspace.alloc_tensor(DType::BF16, {hidden.ne[0], cols * ranks});
+            gather(*cfg_.vtp_group, hidden.slice(1, first * width, cols), h, exec);
+            Tensor send = workspace.alloc_tensor(DType::BF16, {cfg_.shard_rows, cols * ranks});
+            ops::linear(h, head, send, cfg_.policy, workspace, exec);
+            Tensor recv =
+                workspace.alloc_tensor(DType::BF16, {cfg_.shard_rows, width, count, ranks});
+            cfg_.vtp_group->enqueue({comm::Collective::AllToAll, DType::BF16,
+                                     static_cast<std::size_t>(cfg_.shard_rows) * cols},
+                                    send.const_memory_span(), recv.memory_span(), &exec);
+            for (int r = 0; r < ranks; ++r) {
+                auto out = result.slice(3, r, 1).slice(2, first, count);
+                ops::vocabulary_candidates(recv.slice(3, r, 1), r * cfg_.shard_rows,
+                                           cfg_.vocab_size, configs + first,
+                                           valid.data ? valid.slice(0, first, count) : Tensor{},
+                                           drafts.data ? drafts.slice(1, first, count) : Tensor{},
+                                           format, out, workspace, exec);
+            }
+        }
+        return result;
+    }
+
+    Tensor input      = hidden;
+    Tensor all_valid  = valid;
+    Tensor all_drafts = drafts;
+    if (cross) {
+        input = workspace.alloc_tensor(DType::BF16, {hidden.ne[0], hidden.ne[1] * ranks});
+        gather(*cfg_.vtp_group, hidden, input, exec);
+        if (!greedy) {
+            if (configs) {
+                const auto bytes = sizeof(*configs) * static_cast<std::size_t>(batch);
+                const auto all   = workspace.alloc_bytes(bytes * ranks);
+                cfg_.vtp_group->enqueue({comm::Collective::AllGather, DType::U8, bytes},
+                                        {reinterpret_cast<const std::byte*>(configs), bytes,
+                                         MemoryKind::Device, exec.device_id()},
+                                        all, &exec);
+                configs = reinterpret_cast<const ops::SamplingConfig*>(all.data);
+            }
+            if (valid.data) {
+                all_valid = workspace.alloc_tensor(DType::I32, {batch * ranks});
+                gather(*cfg_.vtp_group, valid, all_valid, exec);
+            }
+            if (drafts.data) {
+                all_drafts = workspace.alloc_tensor(DType::I32, {drafts.ne[0], batch * ranks});
+                gather(*cfg_.vtp_group, drafts, all_drafts, exec);
+            }
+        }
+    }
+    const auto cols = input.ne[1];
+    Tensor local    = ranks > 1 ? workspace.alloc_tensor(DType::I64, {k, width, cols / width})
+                                : result.view({k, width, batch});
+    if (greedy) {
+        const ops::CandidateSpec spec{.kind         = ops::CandidateKind::Top1,
+                                      .k            = 1,
+                                      .token_begin  = cfg_.shard_begin,
+                                      .token_domain = cfg_.vocab_size};
+        auto flat = local.view({1, cols});
+        ops::linear_candidates(input, head, flat, spec, cfg_.policy, workspace, exec);
+    } else {
+        Tensor logits = workspace.alloc_tensor(DType::BF16, {cfg_.shard_rows, cols});
+        ops::linear(input, head, logits, cfg_.policy, workspace, exec);
+        ops::vocabulary_candidates(logits.view({cfg_.shard_rows, width, cols / width}),
+                                   cfg_.shard_begin, cfg_.vocab_size, configs, all_valid,
+                                   all_drafts, format, local, workspace, exec);
+    }
+    if (ranks > 1) {
+        const auto op = cross ? comm::Collective::AllToAll : comm::Collective::AllGather;
+        cfg_.vtp_group->enqueue({op, DType::I64, static_cast<std::size_t>(k) * hidden.ne[1]},
+                                local.const_memory_span(), result.memory_span(), &exec);
+    }
+    return result;
+}
+
+void CoupledVocabExecutor::sample_step(
+    const Tensor& hidden, const Weight& lm_head, const ops::SamplingConfig* configs_dev,
+    const Tensor& logical_positions, const Tensor& live_rows, const Tensor& valid_columns,
+    const Tensor& drafts, bool use_fast_greedy_path, std::int32_t purpose, Tensor& out_tokens,
+    Tensor top1_probabilities, WorkspaceArena& workspace, const ExecutionView& exec,
+    const ops::LogprobOutputs* logprobs, SamplingConfigScope config_scope) const {
     const std::int32_t B = hidden.ne[1];
     if (B <= 0) { return; }
     auto scope = workspace.scope();
 
     const bool need_logprobs = (logprobs != nullptr && logprobs->enabled());
     const bool need_lse      = need_logprobs || (top1_probabilities.data != nullptr);
-    const bool cross_rep     = (cfg_.vtp_replicas > 1U && cfg_.vtp_size > 1U);
-    const std::int32_t G     = static_cast<std::int32_t>(cfg_.vtp_size);
-    const std::int32_t H     = hidden.ne[0];
-
-    if (use_fast_greedy_path && !need_lse) {
-        ops::CandidateSpec cspec{};
-        cspec.kind         = ops::CandidateKind::Top1;
-        cspec.k            = 1;
-        cspec.token_begin  = cfg_.shard_begin;
-        cspec.token_domain = cfg_.vocab_size;
-
-        Tensor gathered_4d{};
-        if (cross_rep) {
-            Tensor h_all = workspace.alloc_tensor(DType::BF16, {H, B * G});
-            cfg_.vtp_group->enqueue(
-                {comm::Collective::AllGather, DType::BF16,
-                 static_cast<std::size_t>(H) * static_cast<std::size_t>(B), comm::Reduction::Sum,
-                 0},
-                hidden.const_memory_span(), h_all.memory_span(), &exec);
-            Tensor local_keys = workspace.alloc_tensor(DType::I64, {1, B * G});
-            ops::linear_candidates(h_all, lm_head, local_keys, cspec, cfg_.policy, workspace, exec);
-            gathered_4d = workspace.alloc_tensor(DType::I64, {1, 1, B, G});
-            cfg_.vtp_group->enqueue(
-                {comm::Collective::AllToAll, DType::I64, static_cast<std::size_t>(B),
-                 comm::Reduction::Sum, 0},
-                local_keys.const_memory_span(), gathered_4d.memory_span(), &exec);
-        } else {
-            Tensor local_keys = workspace.alloc_tensor(DType::I64, {1, B});
-            ops::linear_candidates(hidden, lm_head, local_keys, cspec, cfg_.policy, workspace, exec);
-            if (cfg_.vtp_size > 1U) {
-                gathered_4d = workspace.alloc_tensor(DType::I64, {1, 1, B, G});
-                cfg_.vtp_group->enqueue(
-                    {comm::Collective::AllGather, DType::I64, static_cast<std::size_t>(B),
-                     comm::Reduction::Sum, 0},
-                    local_keys.const_memory_span(), gathered_4d.memory_span(), &exec);
-            } else {
-                gathered_4d = local_keys.reshape({1, 1, B, 1});
-            }
-        }
-
-        ops::sample_vocabulary_candidates(gathered_4d, configs_dev, logical_positions, purpose,
-                                          out_tokens, top1_probabilities, live_rows, exec);
-        return;
-    }
-
-    const ops::CandidateFormat fmt =
-        need_logprobs ? ops::CandidateFormat::KeysWithLogprobLse
-                      : (top1_probabilities.data != nullptr ? ops::CandidateFormat::KeysWithLse
-                                                            : ops::CandidateFormat::Keys);
-    const std::int32_t k_rows =
-        ops::kSamplerCandidateCap + (fmt != ops::CandidateFormat::Keys ? 1 : 0);
-
-    Tensor gathered_4d{};
-    if (cross_rep) {
-        Tensor h_all = workspace.alloc_tensor(DType::BF16, {H, B * G});
-        cfg_.vtp_group->enqueue(
-            {comm::Collective::AllGather, DType::BF16,
-             static_cast<std::size_t>(H) * static_cast<std::size_t>(B), comm::Reduction::Sum, 0},
-            hidden.const_memory_span(), h_all.memory_span(), &exec);
-        Tensor local_logits = workspace.alloc_tensor(DType::BF16, {cfg_.shard_rows, B * G});
-        ops::linear(h_all, lm_head, local_logits, cfg_.policy, workspace, exec);
-        Tensor recv_logits = workspace.alloc_tensor(DType::BF16, {cfg_.shard_rows, B, G});
-        const std::size_t chunk_elems =
-            static_cast<std::size_t>(cfg_.shard_rows) * static_cast<std::size_t>(B);
-        cfg_.vtp_group->enqueue(
-            {comm::Collective::AllToAll, DType::BF16, chunk_elems, comm::Reduction::Sum, 0},
-            local_logits.const_memory_span(), recv_logits.memory_span(), &exec);
-        gathered_4d = workspace.alloc_tensor(DType::I64, {k_rows, 1, B, G});
-        const std::size_t l_chunk_bytes = chunk_elems * sizeof(std::uint16_t);
-        const std::size_t c_chunk_bytes =
-            static_cast<std::size_t>(k_rows) * static_cast<std::size_t>(B) * sizeof(std::int64_t);
-        for (std::int32_t s = 0; s < G; ++s) {
-            const std::int32_t sb = s * cfg_.shard_rows;
-            Tensor sl(recv_logits.memory_span().subspan(static_cast<std::size_t>(s) * l_chunk_bytes,
-                                                        l_chunk_bytes),
-                      DType::BF16, {cfg_.shard_rows, 1, B});
-            Tensor sc(gathered_4d.memory_span().subspan(static_cast<std::size_t>(s) * c_chunk_bytes,
-                                                        c_chunk_bytes),
-                      DType::I64, {k_rows, 1, B});
-            ops::vocabulary_candidates(sl, sb, cfg_.vocab_size, configs_dev, valid_columns, drafts,
-                                       fmt, sc, workspace, exec);
-        }
-    } else {
-        Tensor local_logits_2d = workspace.alloc_tensor(DType::BF16, {cfg_.shard_rows, B});
-        ops::linear(hidden, lm_head, local_logits_2d, cfg_.policy, workspace, exec);
-        Tensor local_logits_3d = local_logits_2d.reshape({cfg_.shard_rows, 1, B});
-        Tensor local_cands     = workspace.alloc_tensor(DType::I64, {k_rows, 1, B});
-        ops::vocabulary_candidates(local_logits_3d, cfg_.shard_begin, cfg_.vocab_size, configs_dev,
-                                   valid_columns, drafts, fmt, local_cands, workspace, exec);
-        if (cfg_.vtp_size > 1U) {
-            gathered_4d = workspace.alloc_tensor(DType::I64, {k_rows, 1, B, G});
-            const std::size_t local_elems =
-                static_cast<std::size_t>(k_rows) * static_cast<std::size_t>(B);
-            cfg_.vtp_group->enqueue(
-                {comm::Collective::AllGather, DType::I64, local_elems, comm::Reduction::Sum, 0},
-                local_cands.const_memory_span(), gathered_4d.memory_span(), &exec);
-        } else {
-            gathered_4d = local_cands.reshape({k_rows, 1, B, 1});
-        }
-    }
+    const auto fmt           = need_logprobs ? ops::CandidateFormat::KeysWithLogprobLse
+                               : need_lse    ? ops::CandidateFormat::KeysWithLse
+                                             : ops::CandidateFormat::Keys;
+    const auto draft_rows    = drafts.data && drafts.ne[1] != B ? drafts.view({1, B}) : drafts;
+    const auto gathered_4d =
+        collect(hidden, lm_head, 1, configs_dev, valid_columns, draft_rows, fmt,
+                use_fast_greedy_path && !need_lse, config_scope, workspace, exec);
 
     if (need_logprobs) {
         ops::sample_vocabulary_candidates(gathered_4d, configs_dev, logical_positions, purpose,
@@ -214,115 +238,23 @@ void CoupledVocabExecutor::verify_and_accept(
     const Tensor& drafts, const Tensor& current_extents, const Tensor& base_positions,
     const Tensor& valid_columns, const Tensor& live_rows, Tensor& licensed_tokens,
     Tensor& licensed_counts, WorkspaceArena& workspace, const ExecutionView& exec,
-    const Tensor* candidate_ids_sparse, const Tensor* proposal_q_sparse,
-    bool use_fast_greedy_path, const ops::LogprobOutputs* logprobs) const {
+    const Tensor* candidate_ids_sparse, const Tensor* proposal_q_sparse, bool use_fast_greedy_path,
+    const ops::LogprobOutputs* logprobs, SamplingConfigScope config_scope) const {
     const std::int32_t B = current_extents.ne[0];
     const std::int32_t T = hidden.ne[1];
     if (B <= 0 || T <= 0 || (T % B) != 0) {
         throw std::invalid_argument("CoupledVocabExecutor::verify_and_accept: invalid [W*B] shape");
     }
     const std::int32_t W     = T / B;
-    const std::int32_t H     = hidden.ne[0];
-    const bool need_logprobs = (logprobs != nullptr && logprobs->enabled());
-    const bool cross_rep     = (cfg_.vtp_replicas > 1U && cfg_.vtp_size > 1U);
-    const std::int32_t G     = static_cast<std::int32_t>(cfg_.vtp_size);
+    const bool need_logprobs = logprobs && logprobs->enabled();
     auto scope               = workspace.scope();
-
-    if (use_fast_greedy_path && !need_logprobs) {
-        ops::CandidateSpec cspec{};
-        cspec.kind         = ops::CandidateKind::Top1;
-        cspec.k            = 1;
-        cspec.token_begin  = cfg_.shard_begin;
-        cspec.token_domain = cfg_.vocab_size;
-
-        Tensor gathered_4d{};
-        if (cross_rep) {
-            Tensor h_all = workspace.alloc_tensor(DType::BF16, {H, T * G});
-            cfg_.vtp_group->enqueue(
-                {comm::Collective::AllGather, DType::BF16,
-                 static_cast<std::size_t>(H) * static_cast<std::size_t>(T), comm::Reduction::Sum,
-                 0},
-                hidden.const_memory_span(), h_all.memory_span(), &exec);
-            Tensor local_keys = workspace.alloc_tensor(DType::I64, {1, T * G});
-            ops::linear_candidates(h_all, lm_head, local_keys, cspec, cfg_.policy, workspace, exec);
-            gathered_4d = workspace.alloc_tensor(DType::I64, {1, W, B, G});
-            cfg_.vtp_group->enqueue(
-                {comm::Collective::AllToAll, DType::I64, static_cast<std::size_t>(T),
-                 comm::Reduction::Sum, 0},
-                local_keys.const_memory_span(), gathered_4d.memory_span(), &exec);
-        } else {
-            Tensor local_keys = workspace.alloc_tensor(DType::I64, {1, T});
-            ops::linear_candidates(hidden, lm_head, local_keys, cspec, cfg_.policy, workspace, exec);
-            if (cfg_.vtp_size > 1U) {
-                gathered_4d = workspace.alloc_tensor(DType::I64, {1, W, B, G});
-                cfg_.vtp_group->enqueue(
-                    {comm::Collective::AllGather, DType::I64, static_cast<std::size_t>(T),
-                     comm::Reduction::Sum, 0},
-                    local_keys.const_memory_span(), gathered_4d.memory_span(), &exec);
-            } else {
-                gathered_4d = local_keys.reshape({1, W, B, 1});
-            }
-        }
-
-        ops::accept_vocabulary_candidates(gathered_4d, configs_dev, drafts, current_extents,
-                                          base_positions, licensed_tokens, licensed_counts,
-                                          live_rows, exec);
-        return;
-    }
-
-    const ops::CandidateFormat fmt =
+    const auto fmt =
         need_logprobs ? ops::CandidateFormat::KeysWithLogprobLse : ops::CandidateFormat::Keys;
-    const std::int32_t k_rows = ops::kSamplerCandidateCap + (need_logprobs ? 1 : 0);
-    Tensor gathered_4d{};
-    if (cross_rep) {
-        Tensor h_all = workspace.alloc_tensor(DType::BF16, {H, T * G});
-        cfg_.vtp_group->enqueue(
-            {comm::Collective::AllGather, DType::BF16,
-             static_cast<std::size_t>(H) * static_cast<std::size_t>(T), comm::Reduction::Sum, 0},
-            hidden.const_memory_span(), h_all.memory_span(), &exec);
-        Tensor local_logits = workspace.alloc_tensor(DType::BF16, {cfg_.shard_rows, T * G});
-        ops::linear(h_all, lm_head, local_logits, cfg_.policy, workspace, exec);
-        Tensor recv_logits = workspace.alloc_tensor(DType::BF16, {cfg_.shard_rows, T, G});
-        const std::size_t chunk_elems =
-            static_cast<std::size_t>(cfg_.shard_rows) * static_cast<std::size_t>(T);
-        cfg_.vtp_group->enqueue(
-            {comm::Collective::AllToAll, DType::BF16, chunk_elems, comm::Reduction::Sum, 0},
-            local_logits.const_memory_span(), recv_logits.memory_span(), &exec);
-        gathered_4d = workspace.alloc_tensor(DType::I64, {k_rows, W, B, G});
-        const std::size_t l_chunk_bytes = chunk_elems * sizeof(std::uint16_t);
-        const std::size_t c_chunk_bytes =
-            static_cast<std::size_t>(k_rows) * static_cast<std::size_t>(T) * sizeof(std::int64_t);
-        for (std::int32_t s = 0; s < G; ++s) {
-            const std::int32_t sb = s * cfg_.shard_rows;
-            Tensor sl(recv_logits.memory_span().subspan(static_cast<std::size_t>(s) * l_chunk_bytes,
-                                                        l_chunk_bytes),
-                      DType::BF16, {cfg_.shard_rows, W, B});
-            Tensor sc(gathered_4d.memory_span().subspan(static_cast<std::size_t>(s) * c_chunk_bytes,
-                                                        c_chunk_bytes),
-                      DType::I64, {k_rows, W, B});
-            ops::vocabulary_candidates(sl, sb, cfg_.vocab_size, configs_dev, valid_columns, drafts,
-                                       fmt, sc, workspace, exec);
-        }
-    } else {
-        Tensor local_logits_2d = workspace.alloc_tensor(DType::BF16, {cfg_.shard_rows, T});
-        ops::linear(hidden, lm_head, local_logits_2d, cfg_.policy, workspace, exec);
-        Tensor local_logits_3d = local_logits_2d.reshape({cfg_.shard_rows, W, B});
-        Tensor local_keys      = workspace.alloc_tensor(DType::I64, {k_rows, W, B});
-        ops::vocabulary_candidates(local_logits_3d, cfg_.shard_begin, cfg_.vocab_size, configs_dev,
-                                   valid_columns, drafts, fmt, local_keys, workspace, exec);
-        if (cfg_.vtp_size > 1U) {
-            gathered_4d = workspace.alloc_tensor(DType::I64, {k_rows, W, B, G});
-            const std::size_t local_elems =
-                static_cast<std::size_t>(k_rows) * static_cast<std::size_t>(T);
-            cfg_.vtp_group->enqueue(
-                {comm::Collective::AllGather, DType::I64, local_elems, comm::Reduction::Sum, 0},
-                local_keys.const_memory_span(), gathered_4d.memory_span(), &exec);
-        } else {
-            gathered_4d = local_keys.reshape({k_rows, W, B, 1});
-        }
-    }
+    const bool greedy      = use_fast_greedy_path && !need_logprobs;
+    const auto gathered_4d = collect(hidden, lm_head, W, configs_dev, valid_columns, drafts, fmt,
+                                     greedy, config_scope, workspace, exec);
 
-    if (candidate_ids_sparse != nullptr && proposal_q_sparse != nullptr) {
+    if (!greedy && candidate_ids_sparse != nullptr && proposal_q_sparse != nullptr) {
         if (need_logprobs) {
             ops::accept_vocabulary_candidates_sparse(
                 gathered_4d, configs_dev, drafts, *candidate_ids_sparse, *proposal_q_sparse,

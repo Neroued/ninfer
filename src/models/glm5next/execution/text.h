@@ -114,11 +114,12 @@ private:
     std::vector<std::uint32_t> feature_slot_for_layer_;
     common::dflash::DFlashPpRelayPlan dflash_relay_{};
     std::vector<std::size_t> moe_workspace_;
-    bool has_local_moe_ = false;
+    bool has_local_moe_    = false;
+    struct LayerOutputPlan {
+        comm::MoeAdditiveOutputPlan decode, prefill;
+    };
+    std::vector<LayerOutputPlan> moe_outputs_;
+    std::int32_t shared_width_ = 0;
 };
-
-void vtp_embed_tokens(const Tensor& ids, const Weight& weight, std::int32_t vocab_begin,
-                      Tensor& out, std::uint32_t vtp_size, bool distinct,
-                      comm::CollectiveGroup* group, WorkspaceArena& ws, const ExecutionView& exec);
 
 } // namespace ninfer::models::glm5next

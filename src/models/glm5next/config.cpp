@@ -406,60 +406,15 @@ Glm5NextConfig parse_config(const artifact::Reader& reader) {
 std::vector<model::StageLayerRange>
 plan_glm5next_stage_layers(const artifact::Reader& reader, const Glm5NextConfig& cfg,
                            std::uint32_t pp_size) {
-    const std::uint32_t L = cfg.text.num_hidden_layers();
-    if (pp_size <= 1U) { return {{0U, L}}; }
-
-    const auto& dir = reader.directory();
-    std::vector<std::vector<std::uint32_t>> layer_obj_ids(L);
-    std::vector<std::uint32_t> head_obj_ids;
-
-    constexpr std::string_view kLayerPrefix = "text/layers/";
-    auto add_binding_objects = [](const artifact::Binding& b, std::vector<std::uint32_t>& dst) {
-        for (const auto& part : b.parts) { dst.push_back(part.object.index); }
-    };
-
-    // Match qwen3_5/qwen4 PP stage balancing: weight only text/layers/* plus a light 0.25x
-    // output_head tie-breaker. Excluding optional vision/MTP/DFlash2 bytes prevents unloaded
-    // speculative components from pushing extra MoE layers onto Stage 0 while preserving exact
-    // MoE-layer balance across Dense (0..2) and MoE (3..44) layers.
-    for (const auto& [name, binding] : dir.bindings) {
-        if (name.starts_with(kLayerPrefix)) {
-            const std::size_t slash = name.find('/', kLayerPrefix.size());
-            if (slash != std::string::npos && slash > kLayerPrefix.size()) {
-                std::uint32_t lid = 0U;
-                bool ok           = true;
-                for (std::size_t i = kLayerPrefix.size(); i < slash; ++i) {
-                    const char ch = name[i];
-                    if (ch < '0' || ch > '9') {
-                        ok = false;
-                        break;
-                    }
-                    lid = lid * 10U + static_cast<std::uint32_t>(ch - '0');
-                }
-                if (ok && lid < L) { add_binding_objects(binding, layer_obj_ids[lid]); }
-            }
-        } else if (name == "text/output_head") {
-            add_binding_objects(binding, head_obj_ids);
-        }
-    }
-
-    const auto dedup_bytes = [&](std::vector<std::uint32_t>& ids) -> double {
-        std::sort(ids.begin(), ids.end());
-        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-        double total = 0.0;
-        for (std::uint32_t idx : ids) {
-            if (idx < dir.objects.size()) {
-                total += static_cast<double>(artifact::object_bytes(dir.objects[idx]));
-            }
-        }
-        return total;
-    };
-
-    std::vector<double> layer_costs(L, 0.0);
-    for (std::uint32_t l = 0U; l < L; ++l) { layer_costs[l] = dedup_bytes(layer_obj_ids[l]); }
-    const double head_bytes = dedup_bytes(head_obj_ids);
-
-    return model::plan_balanced_stage_layers(layer_costs, 0.0, head_bytes * 0.25, pp_size);
+    (void)reader;
+    const auto& text = cfg.text;
+    std::vector<std::uint8_t> is_dense_layer;
+    is_dense_layer.reserve(text.layers.size());
+    for (const auto& layer : text.layers) { is_dense_layer.push_back(layer.ffn == FfnKind::Dense); }
+    const double active_moe_intermediate =
+        static_cast<double>(text.moe.top_k + text.moe.shared_experts) * text.moe.intermediate;
+    return model::plan_compute_balanced_stage_layers(is_dense_layer, text.dense_intermediate,
+                                                     active_moe_intermediate, pp_size);
 }
 
 void normalize_glm5next_parallel_config(const std::string& artifact_path,

@@ -26,6 +26,7 @@ enum class GraphPhaseKind : std::uint8_t {
     SpecProposal = 2, // Light stage 1: MTP / DFlash draft proposal
     SpecTarget   = 3, // Heavy stage 2: Target layers + ReplayRecord, shared across sampling modes
     SpecDecision = 4, // Light stage 3+4: Verify/Accept + ReplayFold + Commit + Align
+    SpecTargetWithDecision = 5, // Target with portable verification and token commit
 };
 
 struct DecodeGraphKey {
@@ -96,7 +97,8 @@ public:
 
 private:
     static bool is_body_phase(GraphPhaseKind phase) noexcept {
-        return phase == GraphPhaseKind::SplitBody || phase == GraphPhaseKind::SpecTarget;
+        return phase == GraphPhaseKind::SplitBody || phase == GraphPhaseKind::SpecTarget ||
+               phase == GraphPhaseKind::SpecTargetWithDecision;
     }
 
     std::unordered_map<DecodeGraphKey, ExecutionGraph, DecodeGraphKeyHash> graphs_;

@@ -5,6 +5,7 @@
 #include "glm5next/execution/mla.h"
 #include "ninfer/core/context_bridge.h"
 #include "ninfer/core/transfer.h"
+#include "ninfer/ops/activation_packet.h"
 #include "ninfer/ops/attention/kpool_mla.h"
 #include "ninfer/ops/elementwise.h"
 #include "ninfer/ops/embedding.h"
@@ -16,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <climits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -58,10 +60,6 @@ model::EpInputSharing compute_ep_input_sharing_no_sp(const model::ExecutionTopol
     return out;
 }
 
-bool distinct_vocab(const model::RankIdentity& r) noexcept {
-    return r.vocab_tp.size > 1U && r.vocab_tp.size > r.tp.size * r.pcp.size;
-}
-
 ops::MhcGeometry make_mhc_geometry(const TextConfig& tc) noexcept {
     return ops::MhcGeometry{
         .hidden  = static_cast<std::int32_t>(tc.hidden_size),
@@ -79,6 +77,54 @@ ops::MhcParams make_mhc_params(const TextConfig& tc) noexcept {
         .sinkhorn_iters   = static_cast<std::int32_t>(tc.mhc.sinkhorn_iterations),
     };
 }
+
+ops::ActivationConsumerDesc consumer(const ProjWeight& proj) {
+    const auto& w = proj.weight;
+    return {w.qtype, w.layout, proj.policy, w.k, w.input_scale, w.n};
+}
+
+ops::ActivationPacketPlan attention_plan(const TextLayerWeights& layer, std::int32_t lo,
+                                         std::int32_t hi) {
+    if (layer.mixer_kind == MixerKind::Kda) {
+        // The control projections also read the normalized BF16 columns.
+        const std::array consumers{consumer(layer.kda.qkv)};
+        return ops::plan_activation_packet(consumers, lo, hi, {.require_bf16 = true});
+    }
+    const auto& full = layer.mla.prepare[static_cast<std::size_t>(MlaPrepareMode::Full)];
+    std::array<ops::ActivationConsumerDesc, kMlaPrepareSlotCount> consumers;
+    std::size_t count = 0;
+    for (const auto& sub : full.projs) { consumers[count++] = consumer(sub.proj); }
+    return ops::plan_activation_packet({consumers.data(), count}, lo, hi);
+}
+
+ops::ActivationPacketPlan ffn_plan(const TextLayerWeights& layer, std::int32_t lo,
+                                   std::int32_t hi) {
+    const bool moe = layer.ffn_kind == FfnKind::Moe;
+    const auto& gu = moe ? layer.moe.shared.gate_up : layer.dense.gate_up;
+    if (!gu.weight.qdata) { return {}; }
+    const std::array consumers{consumer(gu)};
+    return ops::plan_activation_packet(consumers, lo, hi, {.require_bf16 = moe});
+}
+
+// One packet is live from a pre operation through its matching sub-block. Bind at
+// the persistent frame boundary, outside any stem, tap or sub-block scratch scope.
+struct BlockActivation {
+    std::optional<WorkspaceArena::Scope> storage;
+    ops::ActivationPacketPlan plan{};
+    ops::ActivationPacket packet{};
+
+    ops::MhcPreOutputs bind(WorkspaceArena& ws, const Tensor& bf16,
+                            const ops::MhcCoefficients& coeffs, ops::ActivationPacketPlan next) {
+        storage.reset();
+        plan = next;
+        if (!plan.packet_bytes) { return {bf16, coeffs}; }
+        storage.emplace(ws.scope());
+        packet.opaque_storage = ws.alloc_bytes(plan.packet_bytes, 256U);
+        return {plan.requires_bf16 ? bf16 : Tensor{}, coeffs, &packet, &plan};
+    }
+
+    const ops::ActivationPacket* get() const { return storage ? &packet : nullptr; }
+};
 
 void zero_tail_cols(Tensor& mat, std::int32_t valid_cols, std::int32_t total_cols,
                     const ExecutionView& exec) {
@@ -107,32 +153,6 @@ void copy_local_slice_2d(const Tensor& full_2d, std::int32_t begin, std::int32_t
             exec);
     }
     zero_tail_cols(loc_2d, count, segment, exec);
-}
-
-void embed_tokens_padded(const Glm5NextWeights& w, const model::RankIdentity& r,
-                         const ParallelCommBindings& comm, Tensor ids, std::int32_t slot,
-                         Tensor& out, WorkspaceArena& ws, const ExecutionView& exec) {
-    auto scope          = ws.scope();
-    const bool distinct = distinct_vocab(r);
-    if (!ids.data && !distinct) { return; }
-    const std::int32_t m = out.ne[1];
-    Tensor dst           = out;
-    if (!ids.data || (distinct && slot > m)) {
-        const std::int32_t eff_slot = std::max(1, slot);
-        auto padded                 = ws.alloc_tensor(DType::I32, {eff_slot});
-        zero_device_bytes_kernel_async(padded.memory_span(), exec);
-        if (ids.data) {
-            copy_bytes_async(padded.memory_span().subspan(0, ids.bytes()), ids.const_memory_span(),
-                             exec);
-        }
-        ids = padded;
-        dst = ws.alloc_tensor(DType::BF16, {out.ne[0], eff_slot});
-    }
-    vtp_embed_tokens(ids.view({dst.ne[1]}), w.token_embedding, w.vocab_shard_begin, dst,
-                     r.vocab_tp.size, distinct, comm.vtp_group, ws, exec);
-    if (dst.data != out.data && out.numel() > 0) {
-        copy_bytes_async(out.memory_span(), dst.const_memory_span().subspan(0, out.bytes()), exec);
-    }
 }
 
 void capture_dflash_slot(Tensor features, std::uint32_t slot, const Tensor& x,
@@ -267,28 +287,6 @@ struct MhcPartition {
 
 } // namespace
 
-void vtp_embed_tokens(const Tensor& ids, const Weight& weight, std::int32_t vocab_begin,
-                      Tensor& out, std::uint32_t vtp_size, bool distinct,
-                      comm::CollectiveGroup* group, WorkspaceArena& ws, const ExecutionView& exec) {
-    if (vtp_size > 1U && group == nullptr) {
-        throw std::invalid_argument("glm5next: VocabTP requires vtp_group");
-    }
-    if (vtp_size <= 1U || !distinct) {
-        ops::embedding(ids, weight, out, exec, {.vocab_begin = vocab_begin});
-        group_all_reduce_sum(group, out, exec);
-        return;
-    }
-    auto scope            = ws.scope();
-    const std::int32_t m  = ids.ne[0] * static_cast<std::int32_t>(vtp_size);
-    Tensor all_ids        = ws.alloc_tensor(DType::I32, {m});
-    group->enqueue({comm::Collective::AllGather, DType::I32, static_cast<std::size_t>(ids.ne[0]),
-                    comm::Reduction::Sum, 0U},
-                   ids.const_memory_span(), all_ids.memory_span(), &exec);
-    Tensor all_emb = ws.alloc_tensor(DType::BF16, {out.ne[0], m});
-    ops::embedding(all_ids, weight, all_emb, exec, {.vocab_begin = vocab_begin});
-    common::TokenPartition::reduce_scatter_uniform(all_emb, out, *group, exec);
-}
-
 Glm5NextTextExecutor::Glm5NextTextExecutor(const Glm5NextConfig& cfg,
                                            const Glm5NextContextLayout& ctx,
                                            const Glm5NextWeights& weights,
@@ -300,7 +298,8 @@ Glm5NextTextExecutor::Glm5NextTextExecutor(const Glm5NextConfig& cfg,
       sharing_(model::compute_ep_input_sharing(topo, rank)),
       no_sp_sharing_(compute_ep_input_sharing_no_sp(topo, rank)), comm_(std::move(comm)),
       feature_slot_for_layer_(cfg.text.num_hidden_layers(), UINT32_MAX),
-      dflash_relay_(std::move(dflash_relay)), moe_workspace_(w_.layers.size(), 0U) {
+      dflash_relay_(std::move(dflash_relay)), moe_workspace_(w_.layers.size(), 0U),
+      moe_outputs_(w_.layers.size()) {
     if (max_tokens < 1 || max_batch < 1 || w_.layers.empty()) {
         throw std::invalid_argument("glm5next: invalid stage or capacity in Glm5NextTextExecutor");
     }
@@ -317,7 +316,6 @@ Glm5NextTextExecutor::Glm5NextTextExecutor(const Glm5NextConfig& cfg,
     require_group(rank_.dcp, comm_.dcp_group, "DCP");
     require_group(rank_.kv_cp, comm_.kv_cp_group, "KV_CP");
     require_group(rank_.sp, comm_.sp_group, "SP");
-    if (w_.owns_embedding) { require_group(rank_.vocab_tp, comm_.vtp_group, "VocabTP"); }
 
     for (std::size_t i = 0; i < cfg_.dflash.target_layer_ids.size(); ++i) {
         const std::uint32_t lid = cfg_.dflash.target_layer_ids[i];
@@ -348,6 +346,12 @@ Glm5NextTextExecutor::Glm5NextTextExecutor(const Glm5NextConfig& cfg,
             if (w_.layers[i].ffn_kind != FfnKind::Moe) { continue; }
             for (auto regime : {comm::MoeRegime::Decode, comm::MoeRegime::Prefill}) {
                 auto* backend = comm_.moe_backend_for_layer(i, regime);
+                if (backend) {
+                    auto& plan = regime == comm::MoeRegime::Decode ? moe_outputs_[i].decode
+                                                                   : moe_outputs_[i].prefill;
+                    plan = backend->plan_additive_output();
+                    shared_width_ = std::max(shared_width_, static_cast<int>(plan.shared_width));
+                }
                 moe_workspace_[i] = std::max(
                     moe_workspace_[i],
                     moe_backend_workspace_bytes(cfg_, w_.layers[i].moe, rank_, comm_, backend,
@@ -398,17 +402,19 @@ std::size_t Glm5NextTextExecutor::workspace_bytes(std::int32_t max_tokens,
         (void)a.alloc_tensor(DType::FP32, {s, s, m});
     }
 
-    // Stem embedding + VTP scratch.
+    if (shared_width_) { (void)a.alloc_tensor(DType::BF16, {shared_width_, m}); }
+    std::size_t packet_bytes = 0;
+    for (const auto& layer : w_.layers) {
+        packet_bytes = std::max({packet_bytes, attention_plan(layer, 1, m).packet_bytes,
+                                 ffn_plan(layer, 1, m).packet_bytes});
+    }
+    if (packet_bytes) { (void)a.alloc_bytes(packet_bytes, 256U); }
+
+    // Stem embedding and local SP/PCP slice.
     if (w_.owns_embedding) {
         auto esc = a.scope();
         (void)a.alloc_tensor(DType::BF16, {h, m});
-        if (distinct_vocab(rank_)) {
-            (void)a.alloc_tensor(DType::I32, {m});
-            (void)a.alloc_tensor(DType::BF16, {h, m});
-            (void)a.alloc_tensor(DType::I32, {m * static_cast<std::int32_t>(rank_.vocab_tp.size)});
-            (void)a.alloc_tensor(DType::BF16,
-                                 {h, m * static_cast<std::int32_t>(rank_.vocab_tp.size)});
-        }
+        if (part_max > 1U) { (void)a.alloc_tensor(DType::BF16, {h, m}); }
     } else if (part_max > 1U) {
         auto rsc = a.scope();
         (void)a.alloc_tensor(DType::BF16, {h * s, m});
@@ -526,11 +532,6 @@ void Glm5NextTextExecutor::run(const Step& in, Tensor& hidden_out, WorkspaceAren
     // -------------------------------------------------------------------------
     if (in.zero_source) {
         const std::int32_t raw_slot = std::max<std::int32_t>(1, in.slot_tokens);
-        if (w_.owns_embedding && distinct_vocab(rank_)) {
-            auto esc = ws.scope();
-            Tensor z = ws.alloc_tensor(DType::BF16, {h, raw_slot});
-            embed_tokens_padded(w_, rank_, comm_, Tensor{}, raw_slot, z, ws, exec);
-        }
         if (has_local_moe_ && rank_.ep.size > 1U) {
             std::int32_t z_slot = raw_slot;
             if (sharing_.partially_replicated && !full_sp(rank_)) {
@@ -607,6 +608,18 @@ void Glm5NextTextExecutor::run(const Step& in, Tensor& hidden_out, WorkspaceAren
         };
     }
     int cur_c = 0;
+    const bool distributed_moe = comm_.ep_group && comm_.ep_group->size() > 1U;
+    Tensor shared_out = shared_width_ ? ws.alloc_tensor(DType::BF16, {shared_width_, n_loc}) : Tensor{};
+    Tensor* aux       = nullptr;
+    BlockActivation activation;
+    // Opaque packets describe whole columns. A BF16 all-gather changes the
+    // projection input, whereas PCP MLA prepares directly on local columns.
+    auto bind_attention = [&](const TextLayerWeights& layer, int c) {
+        const bool gather = sp_active || (pcp_split_active && layer.mixer_kind == MixerKind::Kda);
+        return activation.bind(ws, block_in, coeffs[static_cast<std::size_t>(c)],
+                               gather ? ops::ActivationPacketPlan{}
+                                      : attention_plan(layer, n_loc, n_loc));
+    };
 
     const auto& pipe = (comm_.pipeline_exec != nullptr) ? *comm_.pipeline_exec : exec;
     Tensor relay_buf = in.dflash_relay_buf;
@@ -614,6 +627,7 @@ void Glm5NextTextExecutor::run(const Step& in, Tensor& hidden_out, WorkspaceAren
     // -------------------------------------------------------------------------
     // 4. Stem: Embedding (+ optional vision scatter) -> mhc_expand_pre, OR PP recv -> mhc_pre
     // -------------------------------------------------------------------------
+    auto pre_out = bind_attention(w_.layers.front(), cur_c);
     if (w_.owns_embedding) {
         auto esc        = ws.scope();
         Tensor emb_full = ws.alloc_tensor(DType::BF16, {h, m});
@@ -622,22 +636,19 @@ void Glm5NextTextExecutor::run(const Step& in, Tensor& hidden_out, WorkspaceAren
                 copy_bytes_async(emb_full.memory_span(), in.external_embed_in.const_memory_span(),
                                  exec);
             } else {
-                embed_tokens_padded(w_, rank_, comm_, in.token_ids, std::max(in.slot_tokens, m),
-                                    emb_full, ws, exec);
+                ops::embedding(in.token_ids.view({m}), w_.token_embedding, emb_full, exec);
                 if (in.vision_features.data != nullptr) {
                     ops::scatter(in.vision_features, in.vision_dst_cols, emb_full, exec);
                 }
             }
         } else {
-            embed_tokens_padded(w_, rank_, comm_, in.token_ids, std::max(in.slot_tokens, m),
-                                emb_full, ws, exec);
+            ops::embedding(in.token_ids.view({m}), w_.token_embedding, emb_full, exec);
         }
         Tensor emb_loc = emb_full;
         if (part.active()) {
             emb_loc = ws.alloc_tensor(DType::BF16, {h, n_loc});
             copy_local_slice_2d(emb_full, part.begin, part.count, n_loc, emb_loc, exec);
         }
-        ops::MhcPreOutputs pre_out{block_in, coeffs[static_cast<std::size_t>(cur_c)]};
         ops::mhc_expand_pre(emb_loc, w_.layers[0].attention_hc.pre, mhc_params, residual, pre_out,
                             ws, exec);
     } else {
@@ -669,19 +680,20 @@ void Glm5NextTextExecutor::run(const Step& in, Tensor& hidden_out, WorkspaceAren
             Tensor res_flat = residual.view({h * s, n_loc});
             copy_local_slice_2d(recv_res, part.begin, part.count, n_loc, res_flat, exec);
         }
-        ops::MhcPreOutputs pre_out{block_in, coeffs[static_cast<std::size_t>(cur_c)]};
         ops::mhc_pre(residual, w_.layers[0].attention_hc.pre, mhc_params, pre_out, ws, exec);
     }
 
     // Helper to dispatch MoE FFN across all EP / ETP / SP / PCP / partially_replicated regimes.
-    auto run_layer_moe = [&](std::size_t local_idx, Tensor& ffn_in_loc, Tensor& ffn_out_loc) {
+    const bool slice_moe  = sharing_.partially_replicated && !part.active();
+    const bool gather_moe = sp_active && gather_sp;
+    auto run_layer_moe = [&](std::size_t local_idx, comm::MoeBackend* backend, Tensor& ffn_in_loc,
+                             Tensor& ffn_out_loc) {
         auto fsc = ws.scope();
         const auto& mw = w_.layers[local_idx].moe;
-        auto* backend  = comm_.moe_backend_for_layer(local_idx, regime);
         const ops::TokenValidity full_validity{step.valid_columns, step.width};
         const std::int32_t domain_slot = std::max(1, in.slot_tokens > 0 ? in.slot_tokens : m);
 
-        if (sharing_.partially_replicated && !sp_active && !pcp_split_active) {
+        if (slice_moe) {
             const auto lanes = static_cast<std::int32_t>(sharing_.shared_lanes);
             const auto lane  = static_cast<std::int32_t>(sharing_.my_shared_lane);
             const std::int32_t slice_slot = std::max(1, (domain_slot + lanes - 1) / lanes);
@@ -690,6 +702,7 @@ void Glm5NextTextExecutor::run(const Step& in, Tensor& hidden_out, WorkspaceAren
                 (m > slice_begin) ? std::min(slice_slot, m - slice_begin) : 0;
             const std::size_t col_b = static_cast<std::size_t>(h) * sizeof(std::uint16_t);
             Tensor slice_out        = ws.alloc_tensor(DType::BF16, {h, slice_slot});
+            Tensor slice_aux = aux ? ws.alloc_tensor(DType::BF16, {h, slice_slot}) : Tensor{};
             if (slice_len > 0) {
                 Tensor in_slice(
                     ffn_in_loc.memory_span().subspan(static_cast<std::size_t>(slice_begin) * col_b,
@@ -698,6 +711,7 @@ void Glm5NextTextExecutor::run(const Step& in, Tensor& hidden_out, WorkspaceAren
                 Tensor out_live(
                     slice_out.memory_span().subspan(0U, static_cast<std::size_t>(slice_len) * col_b),
                     DType::BF16, {h, slice_len});
+                Tensor aux_live = aux ? prefix_cols_2d(slice_aux, h, slice_len) : Tensor{};
                 ops::TokenValidity slice_val{};
                 if (!full_validity.empty()) {
                     slice_val = ops::slice_token_validity(
@@ -715,6 +729,7 @@ void Glm5NextTextExecutor::run(const Step& in, Tensor& hidden_out, WorkspaceAren
                     .ep_input_replicated = false,
                     .graph_capture_mode  = in.graph_capture_mode,
                     .zero_source         = false,
+                    .split_shared_output = aux ? &aux_live : nullptr,
                 };
                 run_moe_ffn(tc, mw, dp, in_slice, slice_val, out_live, ws, exec);
             } else {
@@ -734,13 +749,17 @@ void Glm5NextTextExecutor::run(const Step& in, Tensor& hidden_out, WorkspaceAren
                 run_moe_ffn(tc, mw, dp, dummy_in, ops::TokenValidity{}, slice_out, ws, exec);
             }
             Tensor full_out = ws.alloc_tensor(DType::BF16, {h, slice_slot * lanes});
-            group_all_gather(comm_.tp_group, slice_out, full_out, exec);
-            copy_bytes_async(ffn_out_loc.memory_span(),
-                             prefix_cols_2d(full_out, h, m).const_memory_span(), exec);
+            auto gather     = [&](Tensor& slice, Tensor& dest) {
+                group_all_gather(comm_.tp_group, slice, full_out, exec);
+                copy_bytes_async(dest.memory_span(),
+                                 prefix_cols_2d(full_out, h, m).const_memory_span(), exec);
+            };
+            gather(slice_out, ffn_out_loc);
+            if (aux) { gather(slice_aux, *aux); }
             return;
         }
 
-        if (gather_sp && sp_active) {
+        if (gather_moe) {
             Tensor x_all = ws.alloc_tensor(DType::BF16, {h, part.padded});
             common::TokenPartition::all_gather_uniform(ffn_in_loc, x_all, *comm_.sp_group, exec);
             Tensor out_all     = ws.alloc_tensor(DType::BF16, {h, part.padded});
@@ -788,6 +807,7 @@ void Glm5NextTextExecutor::run(const Step& in, Tensor& hidden_out, WorkspaceAren
                 }
                 Tensor in_live  = prefix_cols_2d(ffn_in_loc, h, part.count);
                 Tensor out_live = prefix_cols_2d(ffn_out_loc, h, part.count);
+                Tensor aux_live = aux ? prefix_cols_2d(*aux, h, part.count) : Tensor{};
                 const MoeDispatchParams dp{
                     .rank                = rank_,
                     .comm                = comm_,
@@ -799,9 +819,12 @@ void Glm5NextTextExecutor::run(const Step& in, Tensor& hidden_out, WorkspaceAren
                     .ep_input_replicated = false,
                     .graph_capture_mode  = in.graph_capture_mode,
                     .zero_source         = false,
+                    .hidden_packet       = activation.get(),
+                    .split_shared_output = aux ? &aux_live : nullptr,
                 };
                 run_moe_ffn(tc, mw, dp, in_live, local_val, out_live, ws, exec);
                 zero_tail_cols(ffn_out_loc, part.count, n_loc, exec);
+                if (aux) { zero_tail_cols(*aux, part.count, n_loc, exec); }
             } else {
                 zero_device_bytes_kernel_async(ffn_out_loc.memory_span(), exec);
                 if (rank_.ep.size > 1U) {
@@ -834,10 +857,12 @@ void Glm5NextTextExecutor::run(const Step& in, Tensor& hidden_out, WorkspaceAren
             .slot_tokens         = slots,
             .owned_begin         = 0U,
             .owned_count         = UINT32_MAX,
-            .ep_input_replicated =
-                sharing_.fully_replicated || (!sp_active && !pcp_split_active && no_sp_sharing_.fully_replicated),
+            .ep_input_replicated = sharing_.fully_replicated || (!sp_active && !pcp_split_active &&
+                                                                 no_sp_sharing_.fully_replicated),
             .graph_capture_mode  = in.graph_capture_mode,
             .zero_source         = false,
+            .hidden_packet       = activation.get(),
+            .split_shared_output = aux,
         };
         run_moe_ffn(tc, mw, dp, ffn_in_loc, full_validity, ffn_out_loc, ws, exec);
     };
@@ -877,7 +902,8 @@ void Glm5NextTextExecutor::run(const Step& in, Tensor& hidden_out, WorkspaceAren
                 copy_local_slice_2d(out_full, part.begin, part.count, n_loc, block_out, exec);
             } else {
                 run_kda(tc, ctx_, lw.kda, block_in, step, in.state, ord,
-                        (replay != nullptr) ? &replay->kda : nullptr, block_out, ws, exec);
+                        (replay != nullptr) ? &replay->kda : nullptr, block_out, ws, exec,
+                        activation.get());
                 group_all_reduce_sum(comm_.tp_group, block_out, exec);
             }
         } else {
@@ -894,7 +920,7 @@ void Glm5NextTextExecutor::run(const Step& in, Tensor& hidden_out, WorkspaceAren
                 (replay != nullptr) ? replay->kpool_layer(ord) : ops::KpoolRawRecordWriteView{};
             if (pcp_split_active) {
                 run_mla(tc, lw.mla, ctx_.kv_format, rank_, comm_, block_in, step, cache, rec, true,
-                        MlaSelectionReuse{}, block_out, ws, exec);
+                        MlaSelectionReuse{}, block_out, ws, exec, activation.get());
             } else if (sp_active) {
                 Tensor x_pad = ws.alloc_tensor(DType::BF16, {h, part.padded});
                 common::TokenPartition::all_gather_uniform(block_in, x_pad, *comm_.sp_group, exec);
@@ -908,21 +934,36 @@ void Glm5NextTextExecutor::run(const Step& in, Tensor& hidden_out, WorkspaceAren
                                                                exec);
             } else {
                 run_mla(tc, lw.mla, ctx_.kv_format, rank_, comm_, block_in, step, cache, rec, false,
-                        MlaSelectionReuse{}, block_out, ws, exec);
+                        MlaSelectionReuse{}, block_out, ws, exec, activation.get());
                 group_all_reduce_sum(comm_.tp_group, block_out, exec);
             }
         }
 
         // 5b. Mixer mHC post + FFN mHC pre
+        const bool moe = lw.ffn_kind == FfnKind::Moe;
+        auto* backend  = moe ? comm_.moe_backend_for_layer(i, regime) : nullptr;
+        const auto& output_plan = regime == comm::MoeRegime::Decode ? moe_outputs_[i].decode
+                                                                    : moe_outputs_[i].prefill;
+        aux = output_plan.shared_width && !gather_moe && part.count
+                  ? &shared_out
+                  : nullptr;
         {
             const int next_c = cur_c ^ 1;
-            ops::MhcPreOutputs next_out{block_in, coeffs[static_cast<std::size_t>(next_c)]};
+            // An opaque packet cannot be sliced to remove padding or change token ownership.
+            // Distributed shared experts quantize on their own stream, overlapping the
+            // routed all-gather. Keep the packet off the critical path even for full shards.
+            const bool local = moe ? !distributed_moe && backend && !slice_moe && !gather_moe &&
+                                         part.count == n_loc
+                                   : !sp_active;
+            auto next_out =
+                activation.bind(ws, block_in, coeffs[static_cast<std::size_t>(next_c)],
+                                local ? ffn_plan(lw, n_loc, n_loc) : ops::ActivationPacketPlan{});
             ops::mhc_post_pre(residual, block_out, coeffs[static_cast<std::size_t>(cur_c)],
                               lw.mlp_hc.pre, mhc_params, residual, next_out, ws, exec);
             cur_c = next_c;
         }
 
-        // 5c. FFN (Dense layers 0..2 or MoE layers 3..44)
+        // 5c. Dense or MoE FFN
         if (lw.ffn_kind == FfnKind::Dense) {
             auto fsc = ws.scope();
             if (sp_active) {
@@ -936,11 +977,11 @@ void Glm5NextTextExecutor::run(const Step& in, Tensor& hidden_out, WorkspaceAren
                 common::TokenPartition::reduce_scatter_uniform(out_pad, block_out, *comm_.sp_group,
                                                                exec);
             } else {
-                run_dense_ffn(tc, lw.dense, block_in, block_out, ws, exec);
+                run_dense_ffn(tc, lw.dense, block_in, block_out, ws, exec, activation.get());
                 if (!pcp_split_active) { group_all_reduce_sum(comm_.tp_group, block_out, exec); }
             }
         } else {
-            run_layer_moe(i, block_in, block_out);
+            run_layer_moe(i, backend, block_in, block_out);
         }
 
         // 5d. Post-FFN transition + DFlash2 target layer mean_tap (offset 0 = layer glid directly!)
@@ -961,31 +1002,28 @@ void Glm5NextTextExecutor::run(const Step& in, Tensor& hidden_out, WorkspaceAren
 
         if (i + 1U < n_layers) {
             const int next_c = cur_c ^ 1;
-            ops::MhcPreOutputs next_out{block_in, coeffs[static_cast<std::size_t>(next_c)]};
-            if (!want_tap) {
+            auto next_out    = bind_attention(w_.layers[i + 1U], next_c);
+            auto post_pre    = [&](const Tensor* mean_tap) {
                 ops::mhc_post_pre(residual, block_out, coeffs[static_cast<std::size_t>(cur_c)],
                                   w_.layers[i + 1U].attention_hc.pre, mhc_params, residual,
-                                  next_out, ws, exec);
+                                  next_out, ws, exec, {.mean_tap = mean_tap, .aux_block_output = aux});
+            };
+            if (!want_tap) {
+                post_pre(nullptr);
             } else if (!part.active() && !dflash_relay_.active &&
                        in.dflash_features_out.ne[1] * in.dflash_features_out.ne[2] == m &&
                        in.dflash_features_out.ne[3] == 1) {
                 Tensor direct_tap =
                     in.dflash_features_out.slice(0, static_cast<std::int32_t>(direct_slot) * h, h);
-                ops::mhc_post_pre(residual, block_out, coeffs[static_cast<std::size_t>(cur_c)],
-                                  w_.layers[i + 1U].attention_hc.pre, mhc_params, residual,
-                                  next_out, ws, exec, {.mean_tap = &direct_tap});
+                post_pre(&direct_tap);
             } else if (!part.active() && dflash_relay_.active && relay_buf.ne[1] == m &&
                        (rwin == nullptr || !rwin->clipped)) {
                 Tensor direct_tap = relay_buf.slice(2, relay_plane, 1).view({h, m});
-                ops::mhc_post_pre(residual, block_out, coeffs[static_cast<std::size_t>(cur_c)],
-                                  w_.layers[i + 1U].attention_hc.pre, mhc_params, residual,
-                                  next_out, ws, exec, {.mean_tap = &direct_tap});
+                post_pre(&direct_tap);
             } else {
                 auto tsc       = ws.scope();
                 Tensor tap_loc = ws.alloc_tensor(DType::BF16, {h, n_loc});
-                ops::mhc_post_pre(residual, block_out, coeffs[static_cast<std::size_t>(cur_c)],
-                                  w_.layers[i + 1U].attention_hc.pre, mhc_params, residual,
-                                  next_out, ws, exec, {.mean_tap = &tap_loc});
+                post_pre(&tap_loc);
                 Tensor tap_full = tap_loc;
                 if (part.active()) {
                     tap_full = ws.alloc_tensor(DType::BF16, {h, m});
@@ -1002,7 +1040,7 @@ void Glm5NextTextExecutor::run(const Step& in, Tensor& hidden_out, WorkspaceAren
         } else if (!w_.owns_lm_head) {
             // Non-last PP stage: finalize mHC residual and hand off to next stage.
             ops::mhc_post(residual, block_out, coeffs[static_cast<std::size_t>(cur_c)], residual,
-                          exec);
+                          exec, aux);
             if (want_tap) {
                 auto tsc       = ws.scope();
                 Tensor tap_loc = ws.alloc_tensor(DType::BF16, {h, n_loc});
@@ -1068,11 +1106,11 @@ void Glm5NextTextExecutor::run(const Step& in, Tensor& hidden_out, WorkspaceAren
         auto gsc          = ws.scope();
         Tensor hidden_loc = ws.alloc_tensor(DType::BF16, {h, n_loc});
         ops::mhc_post_mean_norm(residual, block_out, coeffs[static_cast<std::size_t>(cur_c)],
-                                w_.final_norm, tc.norm_epsilon, hidden_loc, ws, exec);
+                                w_.final_norm, tc.norm_epsilon, hidden_loc, ws, exec, {.aux_block_output = aux});
         part.all_gather_to_full(hidden_loc, final_hidden, ws, exec);
     } else {
         ops::mhc_post_mean_norm(residual, block_out, coeffs[static_cast<std::size_t>(cur_c)],
-                                w_.final_norm, tc.norm_epsilon, final_hidden, ws, exec);
+                                w_.final_norm, tc.norm_epsilon, final_hidden, ws, exec, {.aux_block_output = aux});
     }
 
     if (in.mtp_conditioning_out.data != nullptr &&

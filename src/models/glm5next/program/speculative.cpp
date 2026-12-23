@@ -1,6 +1,9 @@
 #include "glm5next/program/internal.h"
 
+#include "ninfer/core/transfer.h"
+#include "ninfer/ops/attention/kpool_mla.h"
 #include "ninfer/ops/indexing.h"
+#include "ninfer/ops/linear_attention/kda.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/sequence.h"
 
@@ -17,8 +20,8 @@ void Glm5NextStepExecutor::run_spec_proposal_stage(const model::StepCommand& /*c
     const std::int32_t K = W - 1;
 
     if (b.is_zero_src) {
-        if (st.weights.owns_lm_head && st.config.speculative == model::SpeculativeKind::Mtp &&
-            st.mtp_exec != nullptr && K > 0) {
+        const bool dflash_vtp = st.dflash_exec != nullptr && vtp_replicas > 1U;
+        if (st.weights.owns_lm_head && (st.mtp_exec != nullptr || dflash_vtp) && K > 0) {
             const common::DecodeGraphKey z_prop_key{
                 static_cast<std::uint32_t>(B),
                 static_cast<std::uint32_t>(W),
@@ -29,8 +32,12 @@ void Glm5NextStepExecutor::run_spec_proposal_stage(const model::StepCommand& /*c
             };
             auto z_prop_fn = [&]() {
                 auto sc = ws.scope();
-                st.mtp_exec->propose_chain_zero_source(B, K, st.config.proposal_head, ws, exec,
-                                                       b.use_graph);
+                if (dflash_vtp) {
+                    st.dflash_exec->propose_zero_source(B, W, st.config.proposal_head, ws, exec);
+                } else {
+                    st.mtp_exec->propose_chain_zero_source(B, K, st.config.proposal_head, ws, exec,
+                                                           b.use_graph);
+                }
             };
             if (b.use_graph) {
                 (void)st.graph_suite.run_phase(z_prop_key, exec, z_prop_fn);
@@ -122,6 +129,9 @@ void Glm5NextStepExecutor::run_spec_target_stage(const model::StepCommand& cmd,
     const ExecutionView& p_exec =
         st.comm_bindings.pipeline_exec ? *st.comm_bindings.pipeline_exec : exec;
 
+    // Proposal consumes only draft state. Target now reuses the main KDA and
+    // KPool replay storage and reads the previous live state.
+    sync_background_state_work(exec);
     Tensor pp_in_wb  = has_pp ? Tensor(g_pp_in.memory_span(), DType::BF16, {D, T}) : Tensor{};
     Tensor pp_out_wb = has_pp ? Tensor(g_pp_out.memory_span(), DType::BF16, {D, T}) : Tensor{};
     Tensor relay_wb =
@@ -145,8 +155,9 @@ void Glm5NextStepExecutor::run_spec_target_stage(const model::StepCommand& cmd,
     const common::DecodeGraphKey target_key{
         static_cast<std::uint32_t>(B),
         static_cast<std::uint32_t>(W),
-        common::SamplingPathKind::FastGreedy,
-        common::GraphPhaseKind::SpecTarget,
+        b.inline_decision ? b.spath : common::SamplingPathKind::FastGreedy,
+        b.inline_decision ? common::GraphPhaseKind::SpecTargetWithDecision
+                          : common::GraphPhaseKind::SpecTarget,
         -1,
         b.is_zero_src,
     };
@@ -209,6 +220,7 @@ void Glm5NextStepExecutor::run_spec_target_stage(const model::StepCommand& cmd,
         bin.graph_capture_mode   = b.use_graph;
         bin.zero_source          = false;
         st.text_exec->forward_batched(bin, norm_wb, ws, exec);
+        if (b.inline_decision) run_spec_decision_stage(b, ws, exec, cmd.flight_slot, true);
     };
 
     if (b.use_graph) {
@@ -233,6 +245,7 @@ void Glm5NextStepExecutor::run_spec_target_stage(const model::StepCommand& cmd,
 
 void Glm5NextStepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, WorkspaceArena& ws,
                                                    const ExecutionView& exec,
+                                                   std::uint32_t flight_slot,
                                                    bool capture_verify_head_only) {
     const auto& rid      = st.topo.rank(st.config.rank);
     const std::int32_t B = b.B;
@@ -254,21 +267,10 @@ void Glm5NextStepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, 
     Tensor lic_cnt(g_licensed_counts.memory_span(), DType::I32, {B});
 
     if (b.is_zero_src) {
-        if (st.weights.owns_lm_head && vtp_replicas > 1U) {
-            auto sc     = ws.scope();
-            Tensor z_wb = ws.alloc_tensor(DType::BF16, {H, T});
-            zero_device_bytes_kernel_async(z_wb.memory_span(), exec);
-            const auto lp = make_batched_logprob_outputs(B, W, b.any_lp);
-            st.vocab_exec->verify_and_accept(z_wb, st.weights.output_head.weight,
-                                             b.view.sampling_configs, drafts_kb, b.view.extents,
-                                             b.view.base_positions, b.view.valid_columns,
-                                             b.view.live_rows, lic_tok, lic_cnt, ws, exec, nullptr,
-                                             nullptr, fast_g, lp.enabled() ? &lp : nullptr);
-            if (st.mtp_exec != nullptr) {
-                st.mtp_exec->materialize_history_zero_source(T, ws, exec);
-            }
-        }
-        return;
+        if (!st.weights.owns_lm_head || vtp_replicas == 1U) return;
+        // A zero-source peer has exactly the padded-row contract. It must
+        // replay the same collective phase as every active vocabulary shard.
+        zero_device_bytes_kernel_async(norm_wb.memory_span(), exec);
     }
 
     Tensor dfc_wb{};
@@ -288,10 +290,47 @@ void Glm5NextStepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, 
 
     const auto replay = st.replay_layout.bind(st.replay_backing.span(), W, B);
 
+    auto run_verify_head = [&]() {
+        if (!st.weights.owns_lm_head) { return; }
+        const auto lp = make_batched_logprob_outputs(B, W, b.any_lp);
+        st.vocab_exec->verify_and_accept(
+            norm_wb, st.weights.output_head.weight, b.view.sampling_configs, drafts_kb,
+            b.view.extents, b.view.base_positions, b.view.valid_columns, b.view.live_rows, lic_tok,
+            lic_cnt, ws, exec, (df2_cids_v.data != nullptr) ? &df2_cids_v : nullptr,
+            (df2_pq_v.data != nullptr) ? &df2_pq_v : nullptr, fast_g, lp.enabled() ? &lp : nullptr,
+            b.config_scope);
+    };
+
+    Tensor commit_col(g_commit_col.memory_span(), DType::I32, {B});
+    auto commit_rows = [&]() {
+        Tensor accept_cnt(g_accept_cnt.memory_span(), DType::I32, {B});
+        Tensor ltok_mut = b.ltok_t;
+        const Tensor fold_counts =
+            rid.pp.size > 1U
+                ? Tensor(st.token_counts_dev.span(), DType::I32,
+                         {static_cast<std::int32_t>(st.model_cfg.text.vocab_size), max_active_seqs})
+                : b.tcnt_t;
+        ops::commit_row_tokens(lic_tok, lic_cnt, b.view.table_rows, b.view.live_rows, ltok_mut,
+                               fold_counts, commit_col, accept_cnt, exec,
+                               rid.pp.size > 1U ? b.view.sampling_configs : nullptr);
+    };
+
+    if (capture_verify_head_only && b.inline_decision) {
+        run_verify_head();
+        commit_rows();
+        return;
+    }
+    if (b.is_zero_src) {
+        run_verify_head();
+        if (st.mtp_exec) st.mtp_exec->materialize_history_zero_source(T, ws, exec);
+        return;
+    }
+
     // 1. Atomic 64-token boundary checkpoint folding BEFORE live state mutation overwrites
     // src_state_offset! (MTP checkpoint KPool tail + mtp_conditioning are likewise extracted
     // from untouched src_state_offsets inside materialize_history_batched before live MTP update.)
     if (!capture_verify_head_only && !b.view.captures.empty()) {
+        sync_background_state_work(exec);
         for (const auto& cap : b.view.captures) {
             st.text_exec->fold_speculative_checkpoint_row(
                 replay, b.ctx_views.state_base, b.ctx_views.state_image_bytes, cap.row,
@@ -339,31 +378,49 @@ void Glm5NextStepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, 
         }
     }
 
-    auto run_verify_head = [&]() {
-        if (!st.weights.owns_lm_head) { return; }
-        const auto lp = make_batched_logprob_outputs(B, W, b.any_lp);
-        st.vocab_exec->verify_and_accept(
-            norm_wb, st.weights.output_head.weight, b.view.sampling_configs, drafts_kb,
-            b.view.extents, b.view.base_positions, b.view.valid_columns, b.view.live_rows, lic_tok,
-            lic_cnt, ws, exec, (df2_cids_v.data != nullptr) ? &df2_cids_v : nullptr,
-            (df2_pq_v.data != nullptr) ? &df2_pq_v : nullptr, fast_g,
-            lp.enabled() ? &lp : nullptr);
-    };
-
     auto run_fold_commit_align = [&]() {
-        st.text_exec->fold_speculative_state(replay, b.view.state(b.ctx_views), lic_cnt, exec);
+        // Small folds contend with MTP collectives. Gate on live local rows, not padding.
+        if (kda_fold_stream_ && b.B_act >= 4) {
+            auto& flight = fold_flights_[flight_slot];
+            const auto& metadata = flight.metadata;
+            // The next step may stage new offsets before its proposal. Keep all three
+            // vectors alive until the next target joins this fold. Main KPool and KDA
+            // share the replay lifetime, disjoint from draft history and sample_hidden.
+            const auto bytes = static_cast<std::size_t>(B) * sizeof(std::int64_t);
+            Tensor src(metadata.subspan(0, bytes), DType::I64, {B});
+            Tensor dst(metadata.subspan(bytes, bytes), DType::I64, {B});
+            Tensor counts(metadata.subspan(2 * bytes, lic_cnt.bytes()), DType::I32, {B});
+            copy_bytes_async(src.memory_span(), b.view.src_state_offsets.const_memory_span(), exec);
+            copy_bytes_async(dst.memory_span(), b.view.dst_state_offsets.const_memory_span(), exec);
+            copy_bytes_async(counts.memory_span(), lic_cnt.const_memory_span(), exec);
+            const auto fold_exec = kda_fold_stream_->view();
+            kda_fold_ready_event_.record(exec);
+            kda_fold_ready_event_.wait(fold_exec);
+            // A row owns a disjoint state image. Bound each non-preemptible launch
+            // so the next proposal can enter the device between rows.
+            for (int first = 0; first < b.B_act; first += fold_rows_per_launch_) {
+                const auto n = std::min(fold_rows_per_launch_, b.B_act - first);
+                const auto state = b.ctx_views.state(src.slice(0, first, n), dst.slice(0, first, n));
+                ops::kimi_delta_attention_replay_fold(
+                    replay.kda, {state, b.ctx_views.kda_conv, b.ctx_views.kda_recurrent},
+                    counts.slice(0, first, n), fold_exec, first);
+            }
+            if (st.ctx_layout.local_mla_layers > 0U) {
+                auto keys = b.ctx_views.main_kpool_raw_keys;
+                auto gates = b.ctx_views.main_kpool_raw_gates;
+                keys.layers = gates.layers = st.ctx_layout.local_mla_layers;
+                const ops::KpoolTailStateView tail{b.ctx_views.state(src, dst), keys, gates, 0U};
+                ops::kpool_tail_extract(tail, replay.kpool_read_view(), counts, tail, Tensor{},
+                                        fold_exec);
+            }
+            flight.done.record(fold_exec);
+            flight.outstanding = true;
+            pending_fold_      = &flight;
+        } else {
+            st.text_exec->fold_speculative_state(replay, b.view.state(b.ctx_views), lic_cnt, exec);
+        }
         if (!st.weights.owns_lm_head) { return; }
-        Tensor commit_col(g_commit_col.memory_span(), DType::I32, {B});
-        Tensor accept_cnt(g_accept_cnt.memory_span(), DType::I32, {B});
-        Tensor ltok_mut = b.ltok_t;
-        const Tensor fold_counts =
-            rid.pp.size > 1U
-                ? Tensor(st.token_counts_dev.span(), DType::I32,
-                         {static_cast<std::int32_t>(st.model_cfg.text.vocab_size), max_active_seqs})
-                : b.tcnt_t;
-        ops::commit_row_tokens(lic_tok, lic_cnt, b.view.table_rows, b.view.live_rows, ltok_mut,
-                               fold_counts, commit_col, accept_cnt, exec,
-                               rid.pp.size > 1U ? b.view.sampling_configs : nullptr);
+        if (!b.inline_decision) { commit_rows(); }
         if (b.ctx_views.sample_hidden.layers > 0U && norm_wb.data != nullptr) {
             ops::scatter_state_batch_columns(norm_wb.view({H, W, B}), commit_col,
                                              b.view.state(b.ctx_views), b.ctx_views.sample_hidden,
@@ -387,7 +444,14 @@ void Glm5NextStepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, 
         }
     };
 
-    const bool use_dec_graph = b.use_graph && b.view.captures.empty();
+    if (b.inline_decision) {
+        run_fold_commit_align();
+        return;
+    }
+    // Never leave a fork open across end-capture.
+    const bool use_dec_graph =
+        !kda_fold_stream_ && b.use_graph && b.view.captures.empty() &&
+        b.config_scope == common::SamplingConfigScope::Portable;
 
     if (rid.pp.size == 1U) {
         if (use_dec_graph) {
@@ -470,7 +534,12 @@ StepSubmitStatus Glm5NextStepExecutor::finish_spec_after_target(const GpuStepCon
         return StepSubmitStatus::AwaitingDecision;
     }
 
-    run_spec_decision_stage(b, ws, exec, false);
+    const bool early = b.inline_decision && ctx.tokens_event;
+    if (early) {
+        enqueue_batched_output_d2h(cmd.flight_slot, b, ctx.output_staging, exec);
+        ctx.tokens_event->record(exec);
+    }
+    run_spec_decision_stage(b, ws, exec, cmd.flight_slot);
     if (warmup_capture_extra_heads && b.use_graph && st.weights.owns_lm_head && !b.is_zero_src &&
         b.B_act > 0) {
         BatchedStepBinding extra = b;
@@ -480,9 +549,10 @@ StepSubmitStatus Glm5NextStepExecutor::finish_spec_after_target(const GpuStepCon
         extra.any_ms             = true;
         extra.any_lp             = false;
         extra.spath              = common::SamplingPathKind::CandidateMasked;
-        run_spec_decision_stage(extra, ws, exec, true);
+        run_spec_decision_stage(extra, ws, exec, cmd.flight_slot, true);
     }
     slot_had_output[cmd.flight_slot] = (st.weights.owns_lm_head && b.B_act > 0);
+    if (early) return StepSubmitStatus::TokensRecordedEarly;
     enqueue_batched_output_d2h(cmd.flight_slot, b, ctx.output_staging, exec);
     return StepSubmitStatus::Completed;
 }

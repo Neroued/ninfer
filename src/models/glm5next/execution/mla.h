@@ -6,6 +6,7 @@
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/tensor.h"
 #include "ninfer/model/topology.h"
+#include "ninfer/ops/activation_packet.h"
 #include "ninfer/ops/attention/indexer.h"
 #include "ninfer/ops/attention/kpool_mla.h"
 
@@ -58,7 +59,7 @@ void run_mla(const TextConfig& cfg, const MlaLayerWeights& w,
              const ParallelCommBindings& comm, const Tensor& input, const TextBatch& step,
              const MlaCache& cache, ops::KpoolRawRecordWriteView records, bool pcp_split,
              MlaSelectionReuse reuse_sel, Tensor output, WorkspaceArena& ws,
-             const ExecutionView& exec);
+             const ExecutionView& exec, const ops::ActivationPacket* input_packet = nullptr);
 
 // History-only KPool MLA prepare (MlaPrepareMode::History) for MTP KV/tail materialization.
 void run_mla_history(const TextConfig& cfg, const MlaLayerWeights& w,

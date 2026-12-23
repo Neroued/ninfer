@@ -182,17 +182,23 @@ PrepareBuffers alloc_prepare_buffers(Arena& arena, const MlaConfig& m, std::int3
 }
 
 void run_prepare_projs(const MlaPrepareWeights& prep, const Tensor& input, PrepareBuffers& dsts,
-                       WorkspaceArena& ws, const ExecutionView& exec) {
-    const std::int32_t cols = input.ne[1];
+                       WorkspaceArena& ws, const ExecutionView& exec,
+                       const ops::ActivationPacket* input_packet = nullptr) {
+    const std::int32_t cols = input_packet ? input_packet->tokens : input.ne[1];
     for (const auto& sub : prep.projs) {
         if (sub.slices.empty()) { continue; }
         auto sc = ws.scope();
+        const bool use_packet = input_packet && sub.proj.policy != ops::ActivationPolicy::A16Only;
         if (sub.slices.size() == 1U) {
             const auto& s = sub.slices[0];
             Tensor dst    = s.used ? dsts.slot(s.slot)
                                    : ws.alloc_tensor(DType::BF16,
                                                      {static_cast<std::int32_t>(s.rows), cols});
-            ops::linear(input, sub.proj.weight, dst, sub.proj.policy, ws, exec);
+            if (use_packet) {
+                ops::linear(*input_packet, sub.proj.weight, dst, sub.proj.policy, ws, exec);
+            } else {
+                ops::linear(input, sub.proj.weight, dst, sub.proj.policy, ws, exec);
+            }
         } else {
             std::array<ops::SplitOutputSlice, kMlaPrepareSlotCount> slices{};
             std::size_t n = 0;
@@ -202,8 +208,13 @@ void run_prepare_projs(const MlaPrepareWeights& prep, const Tensor& input, Prepa
                                                       {static_cast<std::int32_t>(s.rows), cols});
                 slices[n++] = ops::SplitOutputSlice{dst, 0, 0};
             }
-            ops::linear_split(input, sub.proj.weight, {slices.data(), n}, sub.proj.policy, ws,
-                              exec);
+            if (use_packet) {
+                ops::linear_split(*input_packet, sub.proj.weight, {slices.data(), n},
+                                  sub.proj.policy, ws, exec);
+            } else {
+                ops::linear_split(input, sub.proj.weight, {slices.data(), n}, sub.proj.policy, ws,
+                                  exec);
+            }
         }
     }
 }
@@ -402,10 +413,10 @@ std::size_t sparse_and_indexer_peak(ops::KpoolMlaGeometry geom,
 
 void run_mla_pcp_split(const TextConfig& cfg, const MlaLayerWeights& w,
                        const ops::KpoolMlaKvFormat& kv_format, const model::RankIdentity& rank,
-                       const ParallelCommBindings& comm, const Tensor& input,
-                       const TextBatch& step, const MlaCache& cache,
-                       ops::KpoolRawRecordWriteView records, MlaSelectionReuse reuse_sel,
-                       Tensor output, WorkspaceArena& ws, const ExecutionView& exec) {
+                       const ParallelCommBindings& comm, const Tensor& input, const TextBatch& step,
+                       const MlaCache& cache, ops::KpoolRawRecordWriteView records,
+                       MlaSelectionReuse reuse_sel, Tensor output, WorkspaceArena& ws,
+                       const ExecutionView& exec, const ops::ActivationPacket* input_packet) {
     if (step.ragged == nullptr || comm.pcp_group == nullptr || rank.pcp.size <= 1U) {
         throw std::invalid_argument(
             "glm5next mla: pcp_split requires ragged batch, pcp_size > 1, and pcp_group");
@@ -415,7 +426,7 @@ void run_mla_pcp_split(const TextConfig& cfg, const MlaLayerWeights& w,
     const std::uint32_t pcp    = rank.pcp.size;
     const std::uint32_t dcp    = std::max<std::uint32_t>(1U, rank.dcp.size);
     const std::int32_t N       = step.ragged->total_tokens;
-    const std::int32_t n_loc   = input.ne[1];
+    const std::int32_t n_loc   = input_packet ? input_packet->tokens : input.ne[1];
     const std::int32_t n_pad   = n_loc * static_cast<std::int32_t>(pcp);
     const std::int32_t dc      = static_cast<std::int32_t>(m.latent_dim);
     const std::int32_t di      = static_cast<std::int32_t>(m.index_dim);
@@ -438,7 +449,8 @@ void run_mla_pcp_split(const TextConfig& cfg, const MlaLayerWeights& w,
     {
         auto psc  = ws.scope();
         auto prep = alloc_prepare_buffers(ws, m, n_loc, mode);
-        run_prepare_projs(w.prepare[static_cast<std::size_t>(mode)], input, prep, ws, exec);
+        run_prepare_projs(w.prepare[static_cast<std::size_t>(mode)], input, prep, ws, exec,
+                          input_packet);
 
         // Pack KV prepare inputs (+ BF16 head_coeff_raw when !reuse) into a single PCP AllGather.
         {
@@ -807,10 +819,10 @@ void run_mla(const TextConfig& cfg, const MlaLayerWeights& w,
              const ParallelCommBindings& comm, const Tensor& input, const TextBatch& step,
              const MlaCache& cache, ops::KpoolRawRecordWriteView records, bool pcp_split,
              MlaSelectionReuse reuse_sel, Tensor output, WorkspaceArena& ws,
-             const ExecutionView& exec) {
+             const ExecutionView& exec, const ops::ActivationPacket* input_packet) {
     if (pcp_split) {
         run_mla_pcp_split(cfg, w, kv_format, rank, comm, input, step, cache, records, reuse_sel,
-                          output, ws, exec);
+                          output, ws, exec, input_packet);
         return;
     }
 
@@ -848,7 +860,8 @@ void run_mla(const TextConfig& cfg, const MlaLayerWeights& w,
     {
         auto psc  = ws.scope();
         auto prep = alloc_prepare_buffers(ws, m, tokens, mode);
-        run_prepare_projs(w.prepare[static_cast<std::size_t>(mode)], input, prep, ws, exec);
+        run_prepare_projs(w.prepare[static_cast<std::size_t>(mode)], input, prep, ws, exec,
+                          input_packet);
 
         ops::KpoolMlaPrepareInput pin{};
         pin.latent_raw     = shape_d(prep.latent, dc);

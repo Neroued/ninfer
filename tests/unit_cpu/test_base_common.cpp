@@ -1,3 +1,4 @@
+#include "ninfer/core/device.h"
 #include "ninfer/ops/kv_cache.h"
 #include "ninfer/ops/normalization.h"
 #include "ninfer/ops/rope.h"
@@ -163,4 +164,50 @@ TEST_CASE("Benchmark harness protocol invariants, flush planning, and live-BW ad
         spark, TimingStats{.median_us = 0.5, .min_us = 0.48, .p95_us = 0.55},
         WorkloadModel::total_io(200e3), CacheProtocol::ColdPerCall);
     CHECK_FALSE(tiny_op.flag_over_live_bw);
+}
+
+TEST_CASE("Embedding and paired RMSNorm concatenate local lookup and hidden columns") {
+    constexpr int d = 5, v = 3, m = 6;
+    std::int32_t ids[m] = {2, 1, -1, v, 0, 2}, pos[m] = {7, 0, 1, 2, 3, 1};
+    std::vector<std::uint16_t> table(d * v), hidden(d * m), ew(d), dst(2 * d * m);
+    std::vector<float> hw(d);
+    std::vector<double> we(d), wh(d);
+    for (int i = 0; i < d * v; ++i) table[i] = float_to_bf16_bits_rn((i - 4) * 0.25F);
+    for (int i = 0; i < d * m; ++i) hidden[i] = float_to_bf16_bits_rn((i - 7) * 0.125F);
+    for (int i = 0; i < d; ++i) {
+        ew[i] = float_to_bf16_bits_rn((i - 1) * 0.375F);
+        we[i] = bf16_bits_to_float(ew[i]);
+        wh[i] = hw[i] = i * 0.375F - 0.75F;
+    }
+    Weight w{};
+    w.qtype  = QType::BF16;
+    w.layout = QuantLayout::Contiguous;
+    w.qdata  = table.data();
+    w.k      = d;
+    w.n      = v;
+    Tensor out(dst.data(), MemoryKind::Cpu, -1, DType::BF16, {2 * d, m});
+    for (bool offset : {false, true}) {
+        embedding_paired_rmsnorm_concat({ids, MemoryKind::Cpu, -1, DType::I32, {m}}, w,
+                                        {hidden.data(), MemoryKind::Cpu, -1, DType::BF16, {d, m}},
+                                        {ew.data(), MemoryKind::Cpu, -1, DType::BF16, {d}},
+                                        {hw.data(), MemoryKind::Cpu, -1, DType::FP32, {d}},
+                                        {pos, MemoryKind::Cpu, -1, DType::I32, {m}}, 1e-6F, out, {},
+                                        offset);
+        std::vector<double> emb_ref, hid_ref, expected;
+        reference_rmsnorm_f64(table, we, d, v, 1e-6F, offset, {}, {}, false, NormGateKind::SiLU,
+                              emb_ref);
+        reference_rmsnorm_f64(hidden, wh, d, m, 1e-6F, offset, {}, {}, false, NormGateKind::SiLU,
+                              hid_ref);
+        for (int col = 0; col < m; ++col) {
+            for (int i = 0; i < d; ++i) {
+                const int row = ids[col];
+                expected.push_back(pos[col] && row >= 0 && row < v ? emb_ref[row * d + i] : 0.0);
+            }
+            expected.insert(expected.end(), hid_ref.begin() + col * d,
+                            hid_ref.begin() + (col + 1) * d);
+        }
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            CHECK(bf16_bits_to_float(dst[i]) == doctest::Approx(expected[i]).epsilon(0.004));
+        }
+    }
 }

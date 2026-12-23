@@ -21,7 +21,7 @@ int check(const NinferCostHardware* h, const NinferCostProblem* p) {
 
 bool valid(const NinferCostKernel& k) {
     return k.bm > 0 && k.bn > 0 && k.bk > 0 && k.align_m > 0 && k.align_k > 0 &&
-           k.split_row_granularity > 0 && k.real_occ > 0;
+           k.split_row_granularity > 0 && k.real_occ > 0 && k.pipeline_stages >= 0;
 }
 
 ChipHardwareProfile convert(const NinferCostHardware& x) {
@@ -70,39 +70,42 @@ LinearProblemDesc convert(const NinferCostProblem& x) {
 }
 
 KernelMeta convert(const NinferCostKernel& x, const NinferCostProblem& p) {
-    return {x.id,
-            CostPrototype(x.prototype),
-            ActivationPath(x.act_path),
-            ScaleLayout(x.scale_layout),
-            x.bm,
-            x.bn,
-            x.bk,
-            x.split_row_granularity,
-            x.k_warps,
-            x.warps_per_cta,
-            x.align_m,
-            x.align_k,
-            x.min_k,
-            x.max_k,
-            x.min_tokens,
-            x.max_tokens,
-            SplitKCapability(x.split_k_cap),
-            EpilogueMask(x.epilogue_mask),
-            bool(x.supports_dynamic_raster),
-            bool(x.is_short_k_unpipelined),
-            bool(x.fused_quantize),
-            bool(x.uses_group_w_ratios),
-            x.dynamic_smem_bytes,
-            x.static_smem_bytes,
-            x.real_occ,
-            x.fixed_split_k,
-            x.internal_partial_bytes,
-            static_cast<uint8_t>(sm12x::fp8_native::fixed_row_group(
+    return {.id                      = x.id,
+            .prototype               = CostPrototype(x.prototype),
+            .act_path                = ActivationPath(x.act_path),
+            .scale_layout            = ScaleLayout(x.scale_layout),
+            .bm                      = x.bm,
+            .bn                      = x.bn,
+            .bk                      = x.bk,
+            .split_row_granularity   = x.split_row_granularity,
+            .k_warps                 = x.k_warps,
+            .warps_per_cta           = x.warps_per_cta,
+            .align_m                 = x.align_m,
+            .align_k                 = x.align_k,
+            .min_k                   = x.min_k,
+            .max_k                   = x.max_k,
+            .min_tokens              = x.min_tokens,
+            .max_tokens              = x.max_tokens,
+            .split_k_cap             = SplitKCapability(x.split_k_cap),
+            .epilogue_mask           = EpilogueMask(x.epilogue_mask),
+            .supports_dynamic_raster = bool(x.supports_dynamic_raster),
+            .is_short_k_unpipelined  = bool(x.is_short_k_unpipelined),
+            .fused_quantize          = bool(x.fused_quantize),
+            .uses_group_w_ratios     = bool(x.uses_group_w_ratios),
+            .strided_splitk_store    = bool(x.strided_splitk_store),
+            .single_wave_only        = bool(x.single_wave_only),
+            .dynamic_smem_bytes      = x.dynamic_smem_bytes,
+            .static_smem_bytes       = x.static_smem_bytes,
+            .real_occ                = x.real_occ,
+            .fixed_split_k           = x.fixed_split_k,
+            .internal_partial_bytes  = x.internal_partial_bytes,
+            .fixed_group_rows        = static_cast<uint8_t>(sm12x::fp8_native::fixed_row_group(
                 QType(p.qtype), CostPrototype(x.prototype), ActivationPath(x.act_path), x.bm, x.bn,
                 ProjectionKind(p.kind) == ProjectionKind::SwiGlu, x.id)),
-            sm12x::fp8_native::fixed_raster_order(
+            .fixed_raster            = sm12x::fp8_native::fixed_raster_order(
                 QType(p.qtype), CostPrototype(x.prototype), ActivationPath(x.act_path), x.bm, x.bn,
-                ProjectionKind(p.kind) == ProjectionKind::SwiGlu, x.id)};
+                ProjectionKind(p.kind) == ProjectionKind::SwiGlu, x.id),
+            .pipeline_stages = x.pipeline_stages};
 }
 
 KernelCalib convert(const NinferCostCalib& x) {
@@ -154,9 +157,20 @@ int visit(const NinferCostHardware* hw, const NinferCostProblem* p, const Ninfer
 }
 } // namespace
 
+int ninfer_cost_choose_raster(const NinferCostHardware* hw, const NinferCostProblem* problem,
+                              const NinferCostKernel* kernel, NinferCostPlan* plan) {
+    if (int r = check(hw, problem)) return r;
+    if (!kernel || !plan || !valid(*kernel)) return -1;
+    const auto raster = choose_raster(convert(*hw), convert(*problem), convert(*kernel, *problem));
+    plan->raster = static_cast<int>(raster.order);
+    plan->group_size = raster.group_size;
+    return 0;
+}
+
 int ninfer_cost_eval_plan(const NinferCostSample* s, double* us) {
-    if (!s || !us || !valid(s->kernel)) return -1;
+    if (!s || !us) return -1;
     if (int r = check(&s->hw, &s->problem)) return r;
+    if (!valid(s->kernel)) return -1;
     const auto& p = s->plan;
     const Plan plan{{SplitKMode(p.mode), p.splits, p.full_tiles, p.tail_tiles, p.split_ctas},
                     {RasterOrder(p.raster), p.group_size},
@@ -179,10 +193,9 @@ int ninfer_cost_batch_raster_match(const NinferCostSample* samples, uint32_t n, 
     if (n && (!samples || !matches)) return -1;
     for (uint32_t i = 0; i < n; ++i) {
         const auto& s = samples[i];
-        if (!valid(s.kernel)) return -1;
-        if (int r = check(&s.hw, &s.problem)) return r;
-        const auto choice = choose_raster(convert(s.hw), convert(s.problem), convert(s.kernel, s.problem));
-        matches[i] = int(choice.order) == s.plan.raster && choice.group_size == s.plan.group_size;
+        NinferCostPlan choice{};
+        if (int r = ninfer_cost_choose_raster(&s.hw, &s.problem, &s.kernel, &choice)) return r;
+        matches[i] = choice.raster == s.plan.raster && choice.group_size == s.plan.group_size;
     }
     return 0;
 }

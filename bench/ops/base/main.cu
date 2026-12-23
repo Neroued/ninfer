@@ -520,7 +520,7 @@ int main(int argc, char** argv) {
         const PktBenchCase pkt_cases[] = {
             {"FP8_ROW", QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, ActivationPolicy::AllowA8, 1.0F},
             {"NVFP4", QType::NVFP4, QuantLayout::BlockScaleK16M128x4, ActivationPolicy::AllowA4, 16.0F},
-            {"INT8_ROW", QType::INT8_ROW_FP32, QuantLayout::RowScale, ActivationPolicy::AllowA8, 1.0F},
+            {"INT4_ROW", QType::INT4_ROW_FP32, QuantLayout::RowScale, ActivationPolicy::AllowA8, 1.0F},
         };
         const auto& caps = common::target_capabilities();
         for (const auto& pc : pkt_cases) {
@@ -590,7 +590,7 @@ int main(int argc, char** argv) {
         const SiluPktCase silu_cases[] = {
             {"NVFP4", QType::NVFP4, QuantLayout::BlockScaleK16M128x4, ActivationPolicy::AllowA4, 16.0F},
             {"FP8_ROW", QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, ActivationPolicy::AllowA8, 1.0F},
-            {"INT8_ROW", QType::INT8_ROW_FP32, QuantLayout::RowScale, ActivationPolicy::AllowA8, 1.0F},
+            {"INT4_ROW", QType::INT4_ROW_FP32, QuantLayout::RowScale, ActivationPolicy::AllowA8, 1.0F},
         };
         const auto& caps = common::target_capabilities();
         for (const auto& sc : silu_cases) {

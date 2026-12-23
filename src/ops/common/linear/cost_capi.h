@@ -7,7 +7,7 @@
 extern "C" {
 #endif
 
-#define NINFER_LINEAR_COST_CAPI_VERSION 2
+#define NINFER_LINEAR_COST_CAPI_VERSION 3
 #define NINFER_COST_ARCH_SM12X 1
 #define NINFER_COST_ARCH_IVCORE30 2
 
@@ -46,11 +46,12 @@ typedef struct {
     int32_t align_m, align_k, min_k, max_k, min_tokens, max_tokens;
     int32_t split_k_cap, epilogue_mask, supports_dynamic_raster, is_short_k_unpipelined;
     int32_t fused_quantize, uses_group_w_ratios, dynamic_smem_bytes, static_smem_bytes;
-    int32_t real_occ, fixed_split_k;
+    int32_t real_occ, fixed_split_k, strided_splitk_store, single_wave_only;
+    int32_t pipeline_stages;
     uint64_t internal_partial_bytes;
     /* Hardware measurements for this format and its auxiliary paths. */
     double deq_telements_per_s;
-    NinferCostAux quantize, uniform_reduce, tail_reduce;
+    NinferCostAux quantize, uniform_reduce, tail_reduce, swiglu_post;
 } NinferCostKernel;
 
 typedef struct {
@@ -79,6 +80,9 @@ typedef struct {
  * Enumeration with plans == NULL queries the required count.
  * Selection uses one calibration per kernel, in matching order.
  * Workspace is the maximum over legal plans at this exact problem size. */
+/* Production raster for a kernel, independent of Split-K. */
+int ninfer_cost_choose_raster(const NinferCostHardware* hw, const NinferCostProblem* problem,
+                              const NinferCostKernel* kernel, NinferCostPlan* plan);
 int ninfer_cost_eval_plan(const NinferCostSample* sample, double* us);
 int ninfer_cost_batch_eval(const NinferCostSample* samples, uint32_t count, double* us);
 /* One byte per sample, true only for the raster used by production routing. */

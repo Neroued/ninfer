@@ -676,9 +676,17 @@ TEST_CASE("Paired linear covers independent projections, graph replay and scoped
         int n, k, tokens;
         bool with_epilogue = false;
         bool share_reads = false;
+        bool share_input = false;
     };
     const Shape cases[] = {
+        {QType::BF16, 2048, 128, 4},
         {QType::BF16, 4096, 128, 1},
+        {QType::BF16, 4096, 128, 48},
+        {QType::BF16, 2048, 128, 129},
+        {QType::BF16, 4096, 128, 256},
+        {QType::BF16, 4096, 128, 257, false, false, true},
+        {QType::BF16, 2048, 128, 575},
+        {QType::BF16, 2048, 128, 512, false, true},
         {QType::BF16, 8192, 128, 1},
         {QType::BF16, 4096, 128, 16, false, true},
         {QType::BF16, 512, 128, 17},
@@ -697,8 +705,12 @@ TEST_CASE("Paired linear covers independent projections, graph replay and scoped
         {QType::BF16, 512, 128, 8, true},
         {QType::BF16, 129, 128, 3},
         {QType::BF16, 288, 4096, 128, true, true},
+        {QType::FP8_E4M3FN_ROW_BF16, 256, 1024, 97, true},
         {QType::MXFP8, 256, 1024, 97, true},
     };
+    CHECK_THROWS_AS((void)linear_pair_workspace_capacity_bytes(QType::BF16, QuantLayout::Contiguous,
+                                                         128, 128, ActivationPolicy::A16Only, 0, 1),
+                    std::invalid_argument);
     for (const auto& c : cases) {
         CAPTURE(c.n);
         CAPTURE(c.tokens);
@@ -726,16 +738,16 @@ TEST_CASE("Paired linear covers independent projections, graph replay and scoped
             c.type, w0.weight.layout, c.n, c.k, policy, c.tokens, c.tokens,
             c.with_epilogue, c.with_epilogue);
         CanaryDeviceBuffer scratch(dev.device_id(), std::max<std::size_t>(capacity, 256));
-        WorkspaceArena ws(scratch.span());
+        WorkspaceArena ws(scratch.span().subspan(0, capacity));
         const auto free = ws.remaining_bytes();
         const LinearEpilogue first{.bias = c.with_epilogue ? &bias_tensor : nullptr};
         const LinearEpilogue second{.residual = c.with_epilogue ? &y1 : nullptr};
         const auto& rhs = c.share_reads ? w0 : w1;
         auto run = [&] {
-            linear_pair(x0, c.share_reads ? x0 : x1, w0.weight, rhs.weight, y0, y1,
+            linear_pair(x0, (c.share_reads || c.share_input) ? x0 : x1, w0.weight, rhs.weight, y0, y1,
                         policy, ws, exec, first, second);
         };
-        if (c.tokens == 1 || c.tokens == 65) {
+        if (c.tokens == 1 || c.tokens == 65 || c.tokens == 256) {
             cudaGraph_t graph = nullptr;
             cudaGraphExec_t replay = nullptr;
             CUDA_CHECK(cudaStreamBeginCapture(cuda_stream_of(exec), cudaStreamCaptureModeThreadLocal));
@@ -761,14 +773,174 @@ TEST_CASE("Paired linear covers independent projections, graph replay and scoped
                                   values.size() * 2, cudaMemcpyDeviceToHost));
             std::vector<double> ref;
             reference_linear_f64(lane == 0 ? w0.host_view : rhs.host_view,
-                                 lane == 0 || c.share_reads ? a.data() : b.data(), c.tokens,
+                                 lane == 0 || c.share_reads || c.share_input ? a.data() : b.data(), c.tokens,
                                  lane == 0 && c.with_epilogue ? bias.data() : nullptr,
                                  lane == 1 && c.with_epilogue ? residual.data() : nullptr, {}, ref);
             CHECK(compare_bf16_vs_f64(values, ref).rel_l2 < (c.type == QType::BF16 ? 0.015 : 0.08));
         }
+        CHECK_THROWS_AS(linear_pair(x0, x1, w0.weight, w1.weight, y0, y1, policy, ws, exec,
+                                    {}, {.residual = &y0}), std::invalid_argument);
         CHECK_THROWS_AS(linear_pair(x0, x1, w0.weight, w1.weight, y0, y0,
                                     policy, ws, exec), std::invalid_argument);
     }
+}
+
+TEST_CASE("FP8_ROW proposal head Top1 and TopK use raw and prepared activations") {
+    auto& dev = gpu();
+    const auto exec = dev.compute_view();
+    constexpr auto qtype = QType::FP8_E4M3FN_ROW_BF16;
+    constexpr int n = 9680, k = 4096, max_t = 129;
+    auto w = make_test_weight(dev, qtype, n, k, 9123);
+    // Alternate two dense sign vectors. Their entries are exactly representable
+    // after row quantization, isolating accumulation and logit rounding error.
+    auto host = make_host_bf16(2 * k, 9124);
+    for (auto& v : host) v = float_to_bf16_bits_rn(bf16_bits_to_float(v) < 0 ? -1.F : 1.F);
+    std::vector<double> scores;
+    reference_linear_f64(w.host_view, host.data(), 2, nullptr, nullptr, {}, scores);
+    auto ranks = scores;
+    for (int i : {0, n}) {
+        auto start = ranks.begin() + i;
+        std::partial_sort(start, start + 16, start + n, std::greater<>{});
+    }
+    host.resize(k * max_t);
+    for (int t = 2; t < max_t; ++t)
+        std::copy_n(host.data() + (t % 2) * k, k, host.data() + t * k);
+    DeviceBuffer input(dev.device_id(), host.size() * 2);
+    input.copy_from_host(host.data(), input.size());
+    for (auto policy : {ActivationPolicy::AllowA8, ActivationPolicy::A16Only}) {
+        for (int t : {1, 16, max_t}) {
+            CAPTURE(t);
+            Tensor x(input.span(), DType::BF16, {k, t});
+            const ActivationConsumerDesc consumer{.weight_qtype = qtype,
+                                                   .weight_layout = w.weight.layout,
+                                                   .policy = policy,
+                                                   .k = k, .n = n};
+            const auto plan = plan_activation_packet({&consumer, 1}, t, t, {.allow_alias_bf16 = false});
+            DeviceBuffer storage(dev.device_id(), plan.packet_bytes);
+            ActivationPacket packet{};
+            packet.opaque_storage = storage.span();
+            DeviceBuffer prep(dev.device_id(), std::max<std::size_t>(256, plan.prepare_scratch_bytes));
+            WorkspaceArena scratch(prep.span());
+            prepare_activation_packet(x, plan, packet, scratch, exec);
+            for (int count : {1, 16}) {
+                CAPTURE(count);
+                const CandidateSpec spec{.kind = count == 1 ? CandidateKind::Top1 : CandidateKind::TopK,
+                                         .k = count, .token_begin = n, .token_domain = 2 * n};
+                const auto capacity = linear_candidates_workspace_capacity_bytes(
+                    qtype, w.weight.layout, n, k, spec, policy, t, t);
+                CanaryDeviceBuffer work(dev.device_id(), std::max<std::size_t>(256, capacity));
+                WorkspaceArena ws(work.span().subspan(0, capacity));
+                std::vector<std::int64_t> got(count * t);
+                CanaryDeviceBuffer keys(dev.device_id(), got.size() * sizeof(std::int64_t));
+                Tensor out(keys.span(), DType::I64, {count, t});
+                for (bool prepared : {false, true}) {
+                    CAPTURE(prepared);
+                    if (prepared)
+                        linear_candidates(packet, w.weight, out, spec, policy, ws, exec);
+                    else
+                        linear_candidates(x, w.weight, out, spec, policy, ws, exec);
+                    dev.synchronize();
+                    CHECK(ws.remaining_bytes() == capacity);
+                    REQUIRE(work.verify_guards());
+                    REQUIRE(keys.verify_guards());
+                    CUDA_CHECK(cudaMemcpy(got.data(), out.data, got.size() * sizeof(std::int64_t),
+                                          cudaMemcpyDeviceToHost));
+                    for (int tok = 0; tok < t; ++tok) {
+                        const int base = (tok % 2) * n;
+                        for (int rank = 0; rank < count; ++rank) {
+                            const int idx = tok * count + rank;
+                            const auto key = static_cast<std::uint64_t>(got[idx]);
+                            const int row = unpack_candidate_id(key) - n;
+                            REQUIRE(row >= 0);
+                            REQUIRE(row < n);
+                            if (rank) CHECK(static_cast<std::uint64_t>(got[idx - 1]) > key);
+                            const double score = unpack_candidate_score(key);
+                            CHECK(std::abs(score - scores[base + row]) < 0.01 * std::abs(scores[base + row]));
+                            CHECK(std::abs(score - ranks[base + rank]) < 0.01 * std::abs(ranks[base + rank]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("linear_split writes narrow, strided slices in eager and graph execution") {
+    auto& dev        = gpu();
+    const auto exec  = dev.compute_view();
+    auto check       = [&](QType qtype, int n, int k, int t, int width, ActivationPolicy policy,
+                           bool packet, double tolerance) {
+        CAPTURE(qtype);
+        CAPTURE(t);
+        CAPTURE(width);
+        CAPTURE(packet);
+        auto wb = make_test_weight(dev, qtype, n, k, 0xA101ULL);
+        prepare_test_weight(wb, exec);
+        const int rows[]    = {width, n - width};
+        const auto capacity = linear_split_workspace_capacity_bytes(qtype, wb.weight.layout, rows,
+                                                                    k, policy, t, t, true);
+        CHECK(linear_split_workspace_capacity_bytes(qtype, wb.weight.layout, rows, k, policy, 1, t,
+                                                    true) >= capacity);
+        CanaryDeviceBuffer scratch(dev.device_id(), capacity);
+        CanaryDeviceBuffer input(dev.device_id(), std::size_t(k) * t * 2);
+        CanaryDeviceBuffer output(dev.device_id(), std::size_t(n) * t * 2);
+        const auto bias = make_host_bf16(n, 0xA102ULL);
+        DeviceBuffer db(dev.device_id(), bias.size() * 2);
+        db.copy_from_host(bias.data(), bias.size() * 2);
+        Tensor x(input.span(), DType::BF16, {k, t});
+        Tensor b(db.span(), DType::BF16, {n});
+        Tensor y(output.span(), DType::BF16, {n, t});
+        // Reverse the two slices so a dense store cannot satisfy the contract.
+        const SplitOutputSlice slices[]          = {{y, n - width, width}, {y, 0, n - width}};
+        const ActivationConsumerDesc consumers[] = {{qtype, wb.weight.layout, policy, k, 1.0F, n}};
+        const auto plan = packet ? plan_activation_packet(consumers, t, t) : ActivationPacketPlan{};
+        CanaryDeviceBuffer storage(dev.device_id(), plan.packet_bytes);
+        CanaryDeviceBuffer prep(dev.device_id(), plan.prepare_scratch_bytes);
+        for (bool graph : {false, true}) {
+            CAPTURE(graph);
+            const auto h = make_host_bf16(std::size_t(k) * t, graph ? 0xA103ULL : 0xA104ULL);
+            CUDA_CHECK(cudaMemcpyAsync(x.data, h.data(), x.bytes(), cudaMemcpyHostToDevice,
+                                       cuda_stream_of(exec)));
+            ActivationPacket pkt{};
+            pkt.opaque_storage = storage.span();
+            WorkspaceArena pws(prep.span());
+            if (packet) prepare_activation_packet(x, plan, pkt, pws, exec);
+            WorkspaceArena ws(scratch.span());
+            auto launch = [&] {
+                if (packet) {
+                    linear_split(pkt, wb.weight, slices, policy, ws, exec, &b);
+                } else {
+                    linear_split(x, wb.weight, slices, policy, ws, exec, &b);
+                }
+            };
+            if (graph)
+                capture_and_replay_graph(cuda_stream_of(exec), launch);
+            else
+                launch();
+            dev.synchronize();
+            CHECK(input.verify_guards());
+            CHECK(output.verify_guards());
+            CHECK(scratch.verify_guards());
+            CHECK(storage.verify_guards());
+            CHECK(prep.verify_guards());
+
+            std::vector<std::uint16_t> got(std::size_t(n) * t);
+            CUDA_CHECK(cudaMemcpy(got.data(), y.data, y.bytes(), cudaMemcpyDeviceToHost));
+            for (int i = 0; i < t; ++i) {
+                auto first = got.begin() + i * n;
+                std::rotate(first, first + n - width, first + n);
+            }
+            std::vector<double> ref;
+            reference_linear_f64(wb.host_view, h.data(), t, bias.data(), nullptr, {}, ref);
+            CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < tolerance);
+        }
+    };
+
+    for (int t : {1, 2, 16, 32, 33, 130, 512, 2048, 8192}) {
+        check(QType::BF16, 80, 512, t, 16, ActivationPolicy::A16Only, false, 0.015);
+    }
+    check(QType::BF16, 32, 4096, 130, 16, ActivationPolicy::A16Only, false, 0.015);
+    check(QType::BF16, 80, 4096, 2048, 16, ActivationPolicy::A16Only, false, 0.015);
 }
 
 TEST_CASE("Split projections preserve parent bias indices and independent segment strides") {

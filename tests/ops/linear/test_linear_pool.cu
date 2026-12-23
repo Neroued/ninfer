@@ -60,11 +60,17 @@ TEST_CASE("BF16 EVERY generic pool kernel + Uniform Split-K + TailWave Split-K m
     };
     const ShapeCase cases[] = {
         {256, 512, 1},
+        {64, 512, 4},
+        {2048, 64, 4},
+        {2336, 512, 4},
+        {6144, 512, 66},
+        {1024, 1176, 128},
         {128, 4097, 1},
         {256, 128, 128},
         {192, 128, 129},
         {256, 512, 3},
         {256, 512, 16},
+        {512, 1024, 64},
         {512, 1024, 65},
         {1024, 1024, 128},
         {333, 768, 70},
@@ -82,7 +88,8 @@ TEST_CASE("BF16 EVERY generic pool kernel + Uniform Split-K + TailWave Split-K m
 
         auto cands = tuning::inspect_linear_pool(
             QType::BF16, QuantLayout::Contiguous, sc.n, sc.k, sc.t, ActivationPolicy::A16Only);
-        if (cands.empty()) { return; }
+        INFO("n=" << sc.n << " k=" << sc.k << " t=" << sc.t);
+        CHECK_FALSE(cands.empty());
 
         for (const auto& c : cands) {
             CanaryDeviceBuffer d_out(dev.device_id(), static_cast<std::size_t>(sc.n) * sc.t * 2);

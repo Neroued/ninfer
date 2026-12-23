@@ -44,14 +44,15 @@ struct Exl3MoeScratch {
 };
 
 // Internal launch entry points implemented across exl3_{decode,grouped_f16,grouped_i8}.cu.
-void launch_exl3_small_t_gate_up(const __nv_bfloat16* x, const ExpertBankDeviceView& bank,
-                                 const GroupedRoutingBuffers& grp, const MoeFfnSpec& ffn,
-                                 float* partial_gu, __half* mid_had, int sm_count,
-                                 cudaStream_t stream);
+void launch_exl3_small_t_gate_up(const __nv_bfloat16* x, std::int32_t tokens,
+                                 const ExpertBankDeviceView& bank, const GroupedRoutingBuffers& grp,
+                                 const MoeFfnSpec& ffn, float* partial_gu, float* routed_sum,
+                                 bool pdl_wait_grp, int sm_count, cudaStream_t stream);
 
-void launch_exl3_small_t_down(const __half* mid_had, const ExpertBankDeviceView& bank,
-                              const GroupedRoutingBuffers& grp, const MoeFfnSpec& ffn,
-                              float* routed_sum, int sm_count, cudaStream_t stream);
+void launch_exl3_small_t_down(const float* partial_gu, std::int32_t tokens, std::int32_t top_k,
+                              const ExpertBankDeviceView& bank, const GroupedRoutingBuffers& grp,
+                              const MoeFfnSpec& ffn, float* routed_sum, int sm_count,
+                              cudaStream_t stream);
 
 void launch_exl3_grouped_f16_gate_up(const __nv_bfloat16* x, const ExpertBankDeviceView& bank,
                                      const GroupedRoutingBuffers& grp, const MoeFfnSpec& ffn,

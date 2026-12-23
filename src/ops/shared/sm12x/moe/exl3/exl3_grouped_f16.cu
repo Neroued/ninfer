@@ -8,6 +8,7 @@
 #include "shared/sm12x/moe/exl3/exl3_codec.cuh"
 #include "shared/sm12x/moe/exl3/exl3_fwht.cuh"
 #include "shared/sm12x/primitives/mma.cuh"
+#include "shared/sm12x/primitives/pipeline.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -573,14 +574,17 @@ __global__ __launch_bounds__(256, 2) void exl3_grouped_f16_gate_up_64_kernel(
 }
 
 // ============================================================================
-// Grouped FP16 Tensor Core EXL3 Down (w2) with multi-kb KStage + swz_out_f32 + 0 spill!
+// Grouped FP16 Tensor Core EXL3 Down (w2) with CTA-wide 128B-coalesced KMajor cp.async
+// sCode[2] staging + multi-kb KStage + swz_out_f32 + 0 spill!
 // ============================================================================
-template <int TileM, int KStage>
+template <int Bits, bool NMajor, int TileM, int KStage>
 struct Exl3F16DownSmem {
     static constexpr int kHalfCols   = (((TileM / 8) + 1) / 2) * 8;
     static constexpr int kXHalfCount =
         (KStage * TileM * 128 > kHalfCols * 256) ? (KStage * TileM * 128) : (kHalfCols * 256);
+    static constexpr int kCodeU32PerStage = NMajor ? 1 : (4 * 8 * Bits * 8);
     __align__(16) __half sX[kXHalfCount];
+    __align__(16) std::uint32_t sCode[NMajor ? 1 : 2][kCodeU32PerStage];
     float sXsum[TileM];
 };
 
@@ -589,14 +593,19 @@ __global__ __launch_bounds__(256, TileM >= 64 ? 3 : 4) void exl3_grouped_f16_dow
     const __half* __restrict__ mid_had, ExpertMatrixDeviceView down_bank,
     GroupedRoutingBuffers grp, float* __restrict__ routed_sum, std::int32_t hidden,
     std::int32_t intermediate, std::int32_t row_window) {
-    constexpr int kWarps     = 8;
-    constexpr int kNSteps    = TileM / 8;
-    constexpr int kHalfSteps = (kNSteps + 1) / 2;
-    constexpr int kHalfCols  = kHalfSteps * 8;
-    constexpr bool kStream   = (TileM <= 32);
+    constexpr int kWarps        = 8;
+    constexpr int kNSteps       = TileM / 8;
+    constexpr int kHalfSteps    = (kNSteps + 1) / 2;
+    constexpr int kHalfCols     = kHalfSteps * 8;
+    constexpr bool kStream      = (TileM <= 32);
+    constexpr int kWordsPerTile = 8 * Bits;
+    constexpr int kWordsPerKt   = 8 * kWordsPerTile;
+    constexpr int kVecsPerKt    = 16 * Bits;      // 32 / 48 / 64 x 16B
+    constexpr int kVecsPerStage = 4 * kVecsPerKt; // 128 / 192 / 256 (<= 256 threads)
+    constexpr Cache kCodeCache  = kStream ? Cache::cg : Cache::ca;
 
-    auto& smem = *reinterpret_cast<Exl3F16DownSmem<TileM, KStage>*>(
-        common::shared_storage<sizeof(Exl3F16DownSmem<TileM, KStage>)>());
+    auto& smem = *reinterpret_cast<Exl3F16DownSmem<Bits, NMajor, TileM, KStage>*>(
+        common::shared_storage<sizeof(Exl3F16DownSmem<Bits, NMajor, TileM, KStage>)>());
 
     const int tid       = static_cast<int>(threadIdx.x);
     const int warp      = tid >> 5;
@@ -662,61 +671,145 @@ __global__ __launch_bounds__(256, TileM >= 64 ? 3 : 4) void exl3_grouped_f16_dow
         const int nt          = h_blk * 8 + warp;
         float acc[kNSteps][4] = {};
 
-        auto load_tile = [&](int kt) -> std::uint32_t {
-            const auto* ptr = exl3_tile_ptr<Bits, NMajor>(mat.codes, nt, kt, n_tiles, k_tiles);
-            if constexpr (kStream) { return load_tile_word_cs<Bits>(ptr, lane); }
-            else { return load_tile_word_ca<Bits>(ptr, lane); }
-        };
+        if constexpr (!NMajor) {
+            const int code_kt  = tid / kVecsPerKt;
+            const int code_vec = tid - code_kt * kVecsPerKt;
+
+            const std::uint64_t code_policy =
+                kStream ? common::l2_streaming_policy() : common::l2_retained_policy();
+            auto issue_cp_code = [&](int cs, int kt_base) {
+                if (tid < kVecsPerStage) {
+                    const auto* src =
+                        exl3_tile_ptr<Bits, false>(mat.codes, h_blk * 8, kt_base + code_kt, n_tiles,
+                                                   k_tiles) +
+                        code_vec * 4;
+                    common::cp_async_cache_hint<kCodeCache>(
+                        &smem.sCode[cs][code_kt * kWordsPerKt + code_vec * 4], src, 16,
+                        code_policy);
+                }
+                common::cp_commit();
+            };
 
 #pragma unroll 1
-        for (std::int32_t kb0 = 0; kb0 < k_blocks; kb0 += KStage) {
-            const int chunk_kb = min(KStage, k_blocks - kb0);
+            for (std::int32_t kb0 = 0; kb0 < k_blocks; kb0 += KStage) {
+                const int chunk_kb = min(KStage, k_blocks - kb0);
+                const int total_q  = chunk_kb * 2;
+                const int kt_start = kb0 * 8;
 
-            // Parallelize across ALL (s, c) pairs so warps stay busy even when cols == 1!
-            const int total_sc = chunk_kb * cols;
-            for (int sc = warp; sc < total_sc; sc += kWarps) {
-                const int s  = sc / cols;
-                const int c  = sc - s * cols;
-                const int kb = kb0 + s;
-                __half* dst  = smem.sX + s * (TileM * 128);
-                const __half* src_blk =
-                    mid_had + static_cast<std::int64_t>(p0 + c) * intermediate + kb * 128;
-                const float blk_sum = stage_f16_block_swizzled(src_blk, dst + c * 128, c, lane);
-                if (lane == 0) { atomicAdd(&smem.sXsum[c], blk_sum); }
-            }
-            __syncthreads();
+                // Pre-issue 2 quads (4-8 KB) of coalesced KMajor w2 overlapping sX staging!
+                issue_cp_code(0, kt_start);
+                if (total_q > 1) { issue_cp_code(1, kt_start + 4); }
 
-            std::uint32_t next_raw = load_tile(kb0 * 8);
-            for (int s = 0; s < chunk_kb; ++s) {
-                const int kt_base      = (kb0 + s) * 8;
-                const __half* sX_stage = smem.sX + s * (TileM * 128);
-                const bool has_next_s  = (s + 1 < chunk_kb);
+                const int total_sc = chunk_kb * cols;
+                for (int sc = warp; sc < total_sc; sc += kWarps) {
+                    const int s  = sc / cols;
+                    const int c  = sc - s * cols;
+                    const int kb = kb0 + s;
+                    __half* dst  = smem.sX + s * (TileM * 128);
+                    const __half* src_blk =
+                        mid_had + static_cast<std::int64_t>(p0 + c) * intermediate + kb * 128;
+                    const float blk_sum = stage_f16_block_swizzled(src_blk, dst + c * 128, c, lane);
+                    if (lane == 0) { atomicAdd(&smem.sXsum[c], blk_sum); }
+                }
+
+                if (total_q > 1) { common::cp_wait<1>(); }
+                else { common::cp_wait<0>(); }
+                __syncthreads();
+
+                for (int q = 0; q < total_q; ++q) {
+                    const int cs           = q & 1;
+                    const int s            = q >> 1;
+                    const int kt_off       = (q & 1) * 4;
+                    const __half* sX_stage = smem.sX + s * (TileM * 128);
+
 #pragma unroll
-                for (int kt_in = 0; kt_in < 8; ++kt_in) {
-                    const std::uint32_t cur_raw = next_raw;
-                    if (kt_in + 1 < 8) {
-                        next_raw = load_tile(kt_base + kt_in + 1);
-                    } else if (has_next_s) {
-                        next_raw = load_tile(kt_base + 8);
+                    for (int kt_in = 0; kt_in < 4; ++kt_in) {
+                        const std::uint32_t cur_raw =
+                            (lane < kWordsPerTile)
+                                ? smem.sCode[cs][kt_in * kWordsPerKt + warp * kWordsPerTile + lane]
+                                : 0U;
+                        unsigned a0, a1, a2, a3;
+                        decode_tile_to_mma_f16_a<Bits>(cur_raw, lane, b3, a0, a1, a2, a3);
+
+                        const int bc = (kt_off + kt_in) * 16 + b_koff;
+#pragma unroll
+                        for (int ni = 0; ni < kNSteps; ++ni) {
+                            const int row = ni * 8 + b_rin;
+                            unsigned b0, b1;
+                            common::ldmatrix_x2(
+                                b0, b1,
+                                common::smem_addr(sX_stage + row * 128 +
+                                                  common::swizzle_xor_64(row, bc)));
+                            common::mma_f16(acc[ni][0], acc[ni][1], acc[ni][2], acc[ni][3], a0, a1,
+                                            a2, a3, b0, b1);
+                        }
                     }
-                    unsigned a0, a1, a2, a3;
-                    decode_tile_to_mma_f16_a<Bits>(cur_raw, lane, b3, a0, a1, a2, a3);
 
-                    const int bc = kt_in * 16 + b_koff;
-#pragma unroll
-                    for (int ni = 0; ni < kNSteps; ++ni) {
-                        const int row = ni * 8 + b_rin;
-                        unsigned b0, b1;
-                        common::ldmatrix_x2(
-                            b0, b1,
-                            common::smem_addr(sX_stage + row * 128 +
-                                              common::swizzle_xor_64(row, bc)));
-                        common::mma_f16(acc[ni][0], acc[ni][1], acc[ni][2], acc[ni][3], a0, a1, a2,
-                                        a3, b0, b1);
+                    if (q + 1 < total_q) {
+                        common::cp_wait<0>();
+                        __syncthreads();
+                        if (q + 2 < total_q) { issue_cp_code(cs, kt_start + (q + 2) * 4); }
                     }
                 }
+                __syncthreads();
             }
-            __syncthreads();
+        } else {
+            auto load_tile = [&](int kt) -> std::uint32_t {
+                const auto* ptr = exl3_tile_ptr<Bits, NMajor>(mat.codes, nt, kt, n_tiles, k_tiles);
+                if constexpr (kStream) { return load_tile_word_cs<Bits>(ptr, lane); }
+                else { return load_tile_word_ca<Bits>(ptr, lane); }
+            };
+
+#pragma unroll 1
+            for (std::int32_t kb0 = 0; kb0 < k_blocks; kb0 += KStage) {
+                const int chunk_kb = min(KStage, k_blocks - kb0);
+
+                // Parallelize across ALL (s, c) pairs so warps stay busy even when cols == 1!
+                const int total_sc = chunk_kb * cols;
+                for (int sc = warp; sc < total_sc; sc += kWarps) {
+                    const int s  = sc / cols;
+                    const int c  = sc - s * cols;
+                    const int kb = kb0 + s;
+                    __half* dst  = smem.sX + s * (TileM * 128);
+                    const __half* src_blk =
+                        mid_had + static_cast<std::int64_t>(p0 + c) * intermediate + kb * 128;
+                    const float blk_sum = stage_f16_block_swizzled(src_blk, dst + c * 128, c, lane);
+                    if (lane == 0) { atomicAdd(&smem.sXsum[c], blk_sum); }
+                }
+                __syncthreads();
+
+                std::uint32_t next_raw = load_tile(kb0 * 8);
+                for (int s = 0; s < chunk_kb; ++s) {
+                    const int kt_base      = (kb0 + s) * 8;
+                    const __half* sX_stage = smem.sX + s * (TileM * 128);
+                    const bool has_next_s  = (s + 1 < chunk_kb);
+#pragma unroll
+                    for (int kt_in = 0; kt_in < 8; ++kt_in) {
+                        const std::uint32_t cur_raw = next_raw;
+                        if (kt_in + 1 < 8) {
+                            next_raw = load_tile(kt_base + kt_in + 1);
+                        } else if (has_next_s) {
+                            next_raw = load_tile(kt_base + 8);
+                        }
+                        unsigned a0, a1, a2, a3;
+                        decode_tile_to_mma_f16_a<Bits>(cur_raw, lane, b3, a0, a1, a2, a3);
+
+                        const int bc = kt_in * 16 + b_koff;
+#pragma unroll
+                        for (int ni = 0; ni < kNSteps; ++ni) {
+                            const int row = ni * 8 + b_rin;
+                            unsigned b0, b1;
+                            common::ldmatrix_x2(
+                                b0, b1,
+                                common::smem_addr(sX_stage + row * 128 +
+                                                  common::swizzle_xor_64(row, bc)));
+                            common::mma_f16(acc[ni][0], acc[ni][1], acc[ni][2], acc[ni][3], a0, a1,
+                                            a2, a3, b0, b1);
+                        }
+                    }
+                }
+                __syncthreads();
+            }
         }
 
         // Reuse smem.sX as zero-bank-conflict XOR-swizzled float[kHalfCols][128]
@@ -836,7 +929,8 @@ void launch_exl3_grouped_f16_down(const __half* mid_had, const ExpertBankDeviceV
         dispatch_exl3_cfg(ffn.down_qtype, ffn.down_layout, [&]<int Bits, bool NMajor>() {
             constexpr auto kKernel = exl3_grouped_f16_down_kernel<Bits, NMajor, TileM, KStage>;
             const int smem_b =
-                common::prepare_shared<sizeof(Exl3F16DownSmem<TileM, KStage>), kKernel>(device_id);
+                common::prepare_shared<sizeof(Exl3F16DownSmem<Bits, NMajor, TileM, KStage>),
+                                       kKernel>(device_id);
             kKernel<<<grid, 256, smem_b, stream>>>(
                 mid_had, bank.down, grp, routed_sum, ffn.hidden, ffn.intermediate, row_window);
         });

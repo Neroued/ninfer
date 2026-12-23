@@ -15,6 +15,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 
 namespace ninfer::ops::sm12x::moe {
@@ -43,10 +44,8 @@ __device__ __forceinline__ S8RowMeta* s8_row_meta_mut(std::byte* base, int row,
     return reinterpret_cast<S8RowMeta*>(base + static_cast<std::int64_t>(row) * row_stride + k_dim);
 }
 
-// ============================================================================
-// Helper: streaming 64-bit load of BF16 x[k0..k0+3] (L2 evict-first so x reads
-// do NOT evict L2-resident x_w1_s8 / x_w3_s8 staging during pre-transform!).
-// ============================================================================
+// Streaming 64-bit load of BF16 x[k0..k0+3] (L2 evict-first so x reads do NOT evict
+// L2-resident x_w1_s8 / x_w3_s8 staging during pre-transform).
 __device__ __forceinline__ uint2 ld_uint2_cs(const void* p) {
     uint2 v;
     asm volatile("ld.global.cs.v2.u32 {%0, %1}, [%2];" : "=r"(v.x), "=r"(v.y) : "l"(p));
@@ -66,13 +65,14 @@ __device__ __forceinline__ int pack_store_s8x4(const float (&v)[4], float inv, s
     return (q0 + q1) + (q2 + q3);
 }
 
-// Fast 1-warp parallel row count across a bucket's jobs to skip empty r_beg chunks in ~3us!
-__device__ __forceinline__ std::int32_t bucket_total_rows(const GroupedRoutingBuffers& grp,
-                                                          std::int32_t num_jobs, int warp,
-                                                          int lane, std::int32_t& s_total) {
+// Fast 1-warp parallel row count across contiguous job range [j_begin, j_end).
+__device__ __forceinline__ std::int32_t range_total_rows(const GroupedRoutingBuffers& grp,
+                                                         std::int32_t j_begin, std::int32_t j_end,
+                                                         int warp, int lane,
+                                                         std::int32_t& s_total) {
     if (warp == 0) {
         std::int32_t sum = 0;
-        for (std::int32_t j = lane; j < num_jobs; j += 32) { sum += grp.job_counts[j]; }
+        for (std::int32_t j = j_begin + lane; j < j_end; j += 32) { sum += grp.job_counts[j]; }
         sum = common::warp_sum(sum);
         if (lane == 0) { s_total = sum; }
     }
@@ -81,15 +81,17 @@ __device__ __forceinline__ std::int32_t bucket_total_rows(const GroupedRoutingBu
 }
 
 // ============================================================================
-// Branch-Free Fused Pre-transform: X -> (X_w1_s8, X_w3_s8) at 4 CTAs/SM (66.7% occ, REG <= 64!).
+// Multi-Bucket Fused Pre-transform: X -> (X_w1_s8, X_w3_s8) across b_lo..b_hi!
 // ============================================================================
 __global__ __launch_bounds__(256, 4) void exl3_pretransform_x_s8_fused_kernel(
     const __nv_bfloat16* __restrict__ x, ExpertMatrixDeviceView gate_bank,
-    ExpertMatrixDeviceView up_bank, GroupedRoutingBuffers grp, std::int32_t r_beg,
-    std::int32_t r_end, std::byte* __restrict__ x_w1_buf, std::byte* __restrict__ x_w3_buf,
-    std::int32_t row_stride, std::int32_t hidden, bool cache_in_smem) {
-    const std::int32_t num_jobs = grp.select_jobs();
-    if (num_jobs == 0) { return; }
+    ExpertMatrixDeviceView up_bank, GroupedRoutingBuffers grp, int b_lo, int b_hi,
+    std::int32_t r_beg, std::int32_t r_end, std::byte* __restrict__ x_w1_buf,
+    std::byte* __restrict__ x_w3_buf, std::int32_t row_stride, std::int32_t hidden,
+    bool cache_in_smem) {
+    const std::int32_t j_begin = grp.meta[4 + 2 * b_lo];
+    const std::int32_t j_end   = grp.meta[4 + 2 * b_hi] + grp.meta[5 + 2 * b_hi];
+    if (j_begin >= j_end) { return; }
 
     extern __shared__ __align__(16) __half s_dyn[];
     __shared__ float s_amax1[8];
@@ -101,7 +103,7 @@ __global__ __launch_bounds__(256, 4) void exl3_pretransform_x_s8_fused_kernel(
     const int tid  = static_cast<int>(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    if (r_beg > 0 && r_beg >= bucket_total_rows(grp, num_jobs, warp, lane, s_total_rows)) {
+    if (r_beg > 0 && r_beg >= range_total_rows(grp, j_begin, j_end, warp, lane, s_total_rows)) {
         return;
     }
 
@@ -113,7 +115,7 @@ __global__ __launch_bounds__(256, 4) void exl3_pretransform_x_s8_fused_kernel(
     std::int32_t seen        = 0;
     std::int32_t next_target = static_cast<std::int32_t>(blockIdx.x);
 
-    for (std::int32_t job = 0; job < num_jobs; ++job) {
+    for (std::int32_t job = j_begin; job < j_end; ++job) {
         const std::int32_t cols = grp.job_counts[job];
         const std::int32_t jr0  = r0;
         r0 += cols;
@@ -276,61 +278,99 @@ __global__ __launch_bounds__(256, 4) void exl3_pretransform_x_s8_fused_kernel(
 }
 
 // ============================================================================
-// Branch-Free Multi-Bucket Single-Projection Pre-transform: X -> X_s8 at 4 CTAs/SM (66.7% occ!).
-// Used when 1-proj fits in a single L2/workspace chunk (e.g., same m=256) or tiny-workspace
-// fallback: scans b_lo..b_hi in ONE launch (zero per-empty-bucket pretransform launches!).
+// Multi-Bucket Single-Projection Pre-transform: X -> X_s8 across b_lo..b_hi.
+// RegCache=true (H <= 5120): ZERO dynamic SMEM, 5x MLP prefetch, 6 CTAs/SM!
 // ============================================================================
+template <bool RegCache>
 __global__ __launch_bounds__(256, 4) void exl3_pretransform_x_s8_one_kernel(
     const __nv_bfloat16* __restrict__ x, ExpertMatrixDeviceView proj_bank,
     GroupedRoutingBuffers grp, int b_lo, int b_hi, std::int32_t r_beg, std::int32_t r_end,
     std::byte* __restrict__ x_out_buf, std::int32_t row_stride, std::int32_t hidden,
     bool cache_in_smem, bool use_global_p) {
+    const std::int32_t j_begin = grp.meta[4 + 2 * b_lo];
+    const std::int32_t j_end   = grp.meta[4 + 2 * b_hi] + grp.meta[5 + 2 * b_hi];
+    if (j_begin >= j_end) { return; }
+
     extern __shared__ __align__(16) __half sH[];
     __shared__ float s_amax[8];
     __shared__ int s_qsum[8];
+    __shared__ std::int32_t s_total_rows;
 
     const int tid               = static_cast<int>(threadIdx.x);
     const int warp              = tid >> 5;
     const int lane              = tid & 31;
+    if (!use_global_p && r_beg > 0 &&
+        r_beg >= range_total_rows(grp, j_begin, j_end, warp, lane, s_total_rows)) {
+        return;
+    }
+
     const std::int32_t k_blocks = hidden >> 7;
+    (void)sH;
+    (void)cache_in_smem;
+    std::int32_t r0             = 0;
     std::int32_t seen           = 0;
     std::int32_t next_target    = static_cast<std::int32_t>(blockIdx.x);
 
-    for (int b = b_lo; b <= b_hi; ++b) {
-        const std::int32_t j_off = grp.meta[4 + 2 * b];
-        const std::int32_t j_cnt = grp.meta[5 + 2 * b];
-        std::int32_t r0          = 0;
-        for (std::int32_t j = 0; j < j_cnt; ++j) {
-            const std::int32_t job  = j_off + j;
-            const std::int32_t cols = grp.job_counts[job];
-            const std::int32_t p0   = grp.job_starts[job];
-            const std::int32_t jr0  = r0;
-            r0 += cols;
-            if (!use_global_p) {
-                if (jr0 < r_beg) { continue; }
-                if (jr0 >= r_end) { break; }
-            }
-            const std::int32_t exp = grp.job_experts[job];
+    for (std::int32_t job = j_begin; job < j_end; ++job) {
+        const std::int32_t cols = grp.job_counts[job];
+        const std::int32_t p0   = grp.job_starts[job];
+        const std::int32_t jr0  = r0;
+        r0 += cols;
+        if (!use_global_p) {
+            if (jr0 < r_beg) { continue; }
+            if (jr0 >= r_end) { break; }
+        }
+        const std::int32_t exp = grp.job_experts[job];
 
-            while (next_target >= seen && next_target < seen + cols) {
-                const std::int32_t c  = next_target - seen;
-                const std::int32_t lp = (use_global_p ? p0 : (jr0 - r_beg)) + c;
-                const auto w          = resolve_expert_matrix(proj_bank, exp);
+        while (next_target >= seen && next_target < seen + cols) {
+            const std::int32_t c  = next_target - seen;
+            const std::int32_t lp = (use_global_p ? p0 : (jr0 - r_beg)) + c;
+            const auto w          = resolve_expert_matrix(proj_bank, exp);
 
-                if (!w.valid) {
-                    if (tid == 0) {
-                        *s8_row_meta_mut(x_out_buf, lp, row_stride, hidden) = {0.0F, 0.0F};
-                    }
-                    next_target += static_cast<std::int32_t>(gridDim.x);
-                    continue;
+            if (!w.valid) {
+                if (tid == 0) {
+                    *s8_row_meta_mut(x_out_buf, lp, row_stride, hidden) = {0.0F, 0.0F};
                 }
+                next_target += static_cast<std::int32_t>(gridDim.x);
+                continue;
+            }
 
-                const std::int32_t tok = grp.sorted_tokens[p0 + c];
-                const __nv_bfloat16* x_row =
-                    x + static_cast<std::int64_t>(tok) * static_cast<std::int64_t>(hidden);
-                const auto* suh = reinterpret_cast<const __half*>(w.high);
+            const std::int32_t tok = grp.sorted_tokens[p0 + c];
+            const __nv_bfloat16* x_row =
+                x + static_cast<std::int64_t>(tok) * static_cast<std::int64_t>(hidden);
+            const auto* suh = reinterpret_cast<const __half*>(w.high);
 
-                float amax = 0.0F;
+            float amax = 0.0F;
+            [[maybe_unused]] uint2 h_reg[RegCache ? 5 : 1];
+
+            if constexpr (RegCache) {
+                uint2 xb_reg[5];
+#pragma unroll
+                for (int it = 0; it < 5; ++it) {
+                    const std::int32_t kb = warp + it * 8;
+                    if (kb < k_blocks) {
+                        xb_reg[it] = common::load_vec<uint2>(x_row + kb * 128 + lane * 4);
+                    }
+                }
+#pragma unroll
+                for (int it = 0; it < 5; ++it) {
+                    const std::int32_t kb = warp + it * 8;
+                    if (kb >= k_blocks) { break; }
+                    const float2 x01 = common::bf16x2_bits_to_float2(xb_reg[it].x);
+                    const float2 x23 = common::bf16x2_bits_to_float2(xb_reg[it].y);
+
+                    float s[4];
+                    load_suh_scaled4(suh + kb * 128, lane, s);
+                    float v[4] = {x01.x * s[0], x01.y * s[1], x23.x * s[2], x23.y * s[3]};
+                    fwht_128_contig_unnorm(v, lane);
+                    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])),
+                                             fmaxf(fabsf(v[2]), fabsf(v[3]))));
+                    const __half2 ha = __floats2half2_rn(v[0], v[1]);
+                    const __half2 hb = __floats2half2_rn(v[2], v[3]);
+                    h_reg[it].x      = *reinterpret_cast<const unsigned*>(&ha);
+                    h_reg[it].y      = *reinterpret_cast<const unsigned*>(&hb);
+                }
+            } else {
                 for (std::int32_t kb = warp; kb < k_blocks; kb += 8) {
                     const int k0     = kb * 128 + lane * 4;
                     const uint2 xb   = common::load_vec<uint2>(x_row + k0);
@@ -352,73 +392,88 @@ __global__ __launch_bounds__(256, 4) void exl3_pretransform_x_s8_one_kernel(
                         common::store_vec(sH + k0, p);
                     }
                 }
-
-                amax = common::warp_max(amax);
-                if (lane == 0) { s_amax[warp] = amax; }
-                __syncthreads();
-
-                float row_amax = 0.0F;
-#pragma unroll
-                for (int w_i = 0; w_i < 8; ++w_i) { row_amax = fmaxf(row_amax, s_amax[w_i]); }
-                const float sc  = row_amax * (1.0F / 127.0F);
-                const float inv = (row_amax > 0.0F) ? (127.0F / row_amax) : 0.0F;
-
-                auto* dst = reinterpret_cast<std::int8_t*>(
-                    x_out_buf + static_cast<std::int64_t>(lp) * row_stride);
-
-                int qsum = 0;
-                if (cache_in_smem) {
-                    for (std::int32_t kb = warp; kb < k_blocks; kb += 8) {
-                        const int k0     = kb * 128 + lane * 4;
-                        const uint2 p    = common::load_vec<uint2>(sH + k0);
-                        const float2 fa  = __half22float2(common::half2_from_bits(p.x));
-                        const float2 fb  = __half22float2(common::half2_from_bits(p.y));
-                        const float v[4] = {fa.x, fa.y, fb.x, fb.y};
-                        qsum += pack_store_s8x4(v, inv, dst + k0);
-                    }
-                } else {
-                    for (std::int32_t kb = warp; kb < k_blocks; kb += 8) {
-                        const int k0     = kb * 128 + lane * 4;
-                        const uint2 xb   = common::load_vec<uint2>(x_row + k0);
-                        const float2 x01 = common::bf16x2_bits_to_float2(xb.x);
-                        const float2 x23 = common::bf16x2_bits_to_float2(xb.y);
-
-                        float s[4];
-                        load_suh_scaled4(suh + kb * 128, lane, s);
-                        float v[4] = {x01.x * s[0], x01.y * s[1], x23.x * s[2], x23.y * s[3]};
-                        fwht_128_contig_unnorm(v, lane);
-                        qsum += pack_store_s8x4(v, inv, dst + k0);
-                    }
-                }
-
-                qsum = common::warp_sum(qsum);
-                if (lane == 0) { s_qsum[warp] = qsum; }
-                __syncthreads();
-
-                if (tid == 0) {
-                    int tot = 0;
-#pragma unroll
-                    for (int w_i = 0; w_i < 8; ++w_i) { tot += s_qsum[w_i]; }
-                    *s8_row_meta_mut(x_out_buf, lp, row_stride, hidden) = {
-                        sc, static_cast<float>(tot) * sc};
-                }
-                __syncthreads();
-
-                next_target += static_cast<std::int32_t>(gridDim.x);
             }
-            seen += cols;
+
+            amax = common::warp_max(amax);
+            if (lane == 0) { s_amax[warp] = amax; }
+            __syncthreads();
+
+            float row_amax = 0.0F;
+#pragma unroll
+            for (int w_i = 0; w_i < 8; ++w_i) { row_amax = fmaxf(row_amax, s_amax[w_i]); }
+            const float sc  = row_amax * (1.0F / 127.0F);
+            const float inv = (row_amax > 0.0F) ? (127.0F / row_amax) : 0.0F;
+
+            auto* dst = reinterpret_cast<std::int8_t*>(
+                x_out_buf + static_cast<std::int64_t>(lp) * row_stride);
+
+            int qsum = 0;
+            if constexpr (RegCache) {
+#pragma unroll
+                for (int it = 0; it < 5; ++it) {
+                    const std::int32_t kb = warp + it * 8;
+                    if (kb >= k_blocks) { break; }
+                    const int k0     = kb * 128 + lane * 4;
+                    const float2 fa  = __half22float2(common::half2_from_bits(h_reg[it].x));
+                    const float2 fb  = __half22float2(common::half2_from_bits(h_reg[it].y));
+                    const float v[4] = {fa.x, fa.y, fb.x, fb.y};
+                    qsum += pack_store_s8x4(v, inv, dst + k0);
+                }
+            } else if (cache_in_smem) {
+                for (std::int32_t kb = warp; kb < k_blocks; kb += 8) {
+                    const int k0     = kb * 128 + lane * 4;
+                    const uint2 p    = common::load_vec<uint2>(sH + k0);
+                    const float2 fa  = __half22float2(common::half2_from_bits(p.x));
+                    const float2 fb  = __half22float2(common::half2_from_bits(p.y));
+                    const float v[4] = {fa.x, fa.y, fb.x, fb.y};
+                    qsum += pack_store_s8x4(v, inv, dst + k0);
+                }
+            } else {
+                for (std::int32_t kb = warp; kb < k_blocks; kb += 8) {
+                    const int k0     = kb * 128 + lane * 4;
+                    const uint2 xb   = common::load_vec<uint2>(x_row + k0);
+                    const float2 x01 = common::bf16x2_bits_to_float2(xb.x);
+                    const float2 x23 = common::bf16x2_bits_to_float2(xb.y);
+
+                    float s[4];
+                    load_suh_scaled4(suh + kb * 128, lane, s);
+                    float v[4] = {x01.x * s[0], x01.y * s[1], x23.x * s[2], x23.y * s[3]};
+                    fwht_128_contig_unnorm(v, lane);
+                    qsum += pack_store_s8x4(v, inv, dst + k0);
+                }
+            }
+
+            qsum = common::warp_sum(qsum);
+            if (lane == 0) { s_qsum[warp] = qsum; }
+            __syncthreads();
+
+            if (tid == 0) {
+                int tot = 0;
+#pragma unroll
+                for (int w_i = 0; w_i < 8; ++w_i) { tot += s_qsum[w_i]; }
+                *s8_row_meta_mut(x_out_buf, lp, row_stride, hidden) = {
+                    sc, static_cast<float>(tot) * sc};
+            }
+            __syncthreads();
+
+            next_target += static_cast<std::int32_t>(gridDim.x);
         }
+        seen += cols;
     }
 }
 
 // ============================================================================
 // Multi-Bucket FP16 mid_had[p, 0..I-1] -> per-row INT8 mid_s8 + {scale, xsum}.
-// Writes compacted [A, I+16] into mid_s8_out when available (2x smaller L2/DRAM footprint!),
-// or falls back to in-place quantization inside mid_had (out_row_stride = I * 2).
+// RegCache=true (I <= 2560, k_blocks <= 20): ZERO sMid SMEM, up to 5x MLP prefetch, 8+ CTAs/SM!
 // ============================================================================
-__global__ __launch_bounds__(128, 6) void exl3_quantize_mid_row_s8_kernel(
+template <bool RegCache>
+__global__ __launch_bounds__(128, RegCache ? 8 : 6) void exl3_quantize_mid_row_s8_kernel(
     __half* mid_had, std::byte* mid_s8_out, std::int32_t out_row_stride,
     GroupedRoutingBuffers grp, int b_lo, int b_hi, std::int32_t intermediate) {
+    const std::int32_t j_begin = grp.meta[4 + 2 * b_lo];
+    const std::int32_t j_end   = grp.meta[4 + 2 * b_hi] + grp.meta[5 + 2 * b_hi];
+    if (j_begin >= j_end) { return; }
+
     extern __shared__ __align__(16) __half sMid[];
     __shared__ float s_amax[4];
     __shared__ int s_qsum[4];
@@ -427,23 +482,40 @@ __global__ __launch_bounds__(128, 6) void exl3_quantize_mid_row_s8_kernel(
     const int warp              = tid >> 5;
     const int lane              = tid & 31;
     const std::int32_t k_blocks = intermediate >> 7;
+    (void)sMid;
 
     std::int32_t seen        = 0;
     std::int32_t next_target = static_cast<std::int32_t>(blockIdx.x);
 
-    for (int b = b_lo; b <= b_hi; ++b) {
-        const std::int32_t j_off = grp.meta[4 + 2 * b];
-        const std::int32_t j_cnt = grp.meta[5 + 2 * b];
-        for (std::int32_t j = 0; j < j_cnt; ++j) {
-            const std::int32_t job  = j_off + j;
-            const std::int32_t p0   = grp.job_starts[job];
-            const std::int32_t cols = grp.job_counts[job];
+    for (std::int32_t job = j_begin; job < j_end; ++job) {
+        const std::int32_t p0   = grp.job_starts[job];
+        const std::int32_t cols = grp.job_counts[job];
 
-            while (next_target >= seen && next_target < seen + cols) {
-                const std::int32_t p = p0 + (next_target - seen);
-                const __half* row_h  = mid_had + static_cast<std::int64_t>(p) * intermediate;
+        while (next_target >= seen && next_target < seen + cols) {
+            const std::int32_t p = p0 + (next_target - seen);
+            const __half* row_h  = mid_had + static_cast<std::int64_t>(p) * intermediate;
 
-                float amax = 0.0F;
+            float amax = 0.0F;
+            [[maybe_unused]] uint2 pk_reg[RegCache ? 5 : 1];
+
+            if constexpr (RegCache) {
+#pragma unroll
+                for (int it = 0; it < 5; ++it) {
+                    const std::int32_t kb = warp + it * 4;
+                    if (kb < k_blocks) {
+                        pk_reg[it] = common::load_vec<uint2>(row_h + kb * 128 + lane * 4);
+                    }
+                }
+#pragma unroll
+                for (int it = 0; it < 5; ++it) {
+                    const std::int32_t kb = warp + it * 4;
+                    if (kb >= k_blocks) { break; }
+                    const float2 f01 = __half22float2(common::half2_from_bits(pk_reg[it].x));
+                    const float2 f23 = __half22float2(common::half2_from_bits(pk_reg[it].y));
+                    amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f01.x), fabsf(f01.y)),
+                                             fmaxf(fabsf(f23.x), fabsf(f23.y))));
+                }
+            } else {
                 for (std::int32_t kb = warp; kb < k_blocks; kb += 4) {
                     const int k0     = kb * 128 + lane * 4;
                     const uint2 pk   = common::load_vec<uint2>(row_h + k0);
@@ -453,376 +525,421 @@ __global__ __launch_bounds__(128, 6) void exl3_quantize_mid_row_s8_kernel(
                     amax = fmaxf(amax, fmaxf(fmaxf(fabsf(f01.x), fabsf(f01.y)),
                                              fmaxf(fabsf(f23.x), fabsf(f23.y))));
                 }
-                amax = common::warp_max(amax);
-                if (lane == 0) { s_amax[warp] = amax; }
-                __syncthreads();
+            }
+            amax = common::warp_max(amax);
+            if (lane == 0) { s_amax[warp] = amax; }
+            __syncthreads();
 
-                const float row_amax =
-                    fmaxf(fmaxf(s_amax[0], s_amax[1]), fmaxf(s_amax[2], s_amax[3]));
-                const float sc  = row_amax * (1.0F / 127.0F);
-                const float inv = (row_amax > 0.0F) ? (127.0F / row_amax) : 0.0F;
+            const float row_amax =
+                fmaxf(fmaxf(s_amax[0], s_amax[1]), fmaxf(s_amax[2], s_amax[3]));
+            const float sc  = row_amax * (1.0F / 127.0F);
+            const float inv = (row_amax > 0.0F) ? (127.0F / row_amax) : 0.0F;
 
-                std::byte* dst_row =
-                    mid_s8_out + static_cast<std::int64_t>(p) * static_cast<std::int64_t>(out_row_stride);
-                auto* dst_s8 = reinterpret_cast<std::int8_t*>(dst_row);
+            std::byte* dst_row =
+                mid_s8_out + static_cast<std::int64_t>(p) * static_cast<std::int64_t>(out_row_stride);
+            auto* dst_s8 = reinterpret_cast<std::int8_t*>(dst_row);
 
-                int qsum = 0;
+            int qsum = 0;
+            if constexpr (RegCache) {
+#pragma unroll
+                for (int it = 0; it < 5; ++it) {
+                    const std::int32_t kb = warp + it * 4;
+                    if (kb >= k_blocks) { break; }
+                    const int k0     = kb * 128 + lane * 4;
+                    const float2 f01 = __half22float2(common::half2_from_bits(pk_reg[it].x));
+                    const float2 f23 = __half22float2(common::half2_from_bits(pk_reg[it].y));
+                    const float v[4] = {f01.x, f01.y, f23.x, f23.y};
+                    qsum += pack_store_s8x4(v, inv, dst_s8 + k0);
+                }
+            } else {
                 for (std::int32_t kb = warp; kb < k_blocks; kb += 4) {
                     const int k0     = kb * 128 + lane * 4;
                     const uint2 pk   = common::load_vec<uint2>(sMid + k0);
                     const float2 f01 = __half22float2(common::half2_from_bits(pk.x));
                     const float2 f23 = __half22float2(common::half2_from_bits(pk.y));
-                    const int q0     = __float2int_rn(f01.x * inv);
-                    const int q1     = __float2int_rn(f01.y * inv);
-                    const int q2     = __float2int_rn(f23.x * inv);
-                    const int q3     = __float2int_rn(f23.y * inv);
-                    const std::uint32_t packed =
-                        (static_cast<std::uint32_t>(q0) & 0xFFU) |
-                        ((static_cast<std::uint32_t>(q1) & 0xFFU) << 8) |
-                        ((static_cast<std::uint32_t>(q2) & 0xFFU) << 16) |
-                        ((static_cast<std::uint32_t>(q3) & 0xFFU) << 24);
-                    common::store_vec(dst_s8 + k0, packed);
-                    qsum += (q0 + q1) + (q2 + q3);
+                    const float v[4] = {f01.x, f01.y, f23.x, f23.y};
+                    qsum += pack_store_s8x4(v, inv, dst_s8 + k0);
                 }
-                qsum = common::warp_sum(qsum);
-                if (lane == 0) { s_qsum[warp] = qsum; }
-                __syncthreads();
-
-                if (tid == 0) {
-                    const int tot = (s_qsum[0] + s_qsum[1]) + (s_qsum[2] + s_qsum[3]);
-                    *reinterpret_cast<S8RowMeta*>(dst_row + intermediate) = {
-                        sc, static_cast<float>(tot) * sc};
-                }
-                __syncthreads();
-
-                next_target += static_cast<std::int32_t>(gridDim.x);
             }
-            seen += cols;
+            qsum = common::warp_sum(qsum);
+            if (lane == 0) { s_qsum[warp] = qsum; }
+            __syncthreads();
+
+            if (tid == 0) {
+                const int tot = (s_qsum[0] + s_qsum[1]) + (s_qsum[2] + s_qsum[3]);
+                *reinterpret_cast<S8RowMeta*>(dst_row + intermediate) = {
+                    sc, static_cast<float>(tot) * sc};
+            }
+            __syncthreads();
+
+            next_target += static_cast<std::int32_t>(gridDim.x);
         }
+        seen += cols;
     }
 }
 
 // ============================================================================
-// K=64 Double-Buffered INT8 TC GEMM SMEM & Engine:
-//   - NMajor=true  (w1/w3): ZERO sCode SMEM! Uses direct register QuadTileBatch<Bits,true,...>
-//     (already 100% 128B full-warp coalesced -> avoids sCode cp.async/LDS MIO overhead!),
-//     SMEM = 24 KB (TileM=64) / 32 KB (TileM=128), 1 __syncthreads() per K=64!
-//   - NMajor=false (w2): Cooperative CTA-wide 128B-coalesced cp.async.{cg|ca}.16 into sCode[2]
-//     (eliminating strided 30 KB partial-warp KMajor loads!), SMEM = 28-32 KB / 36-40 KB!
+// Register-Direct K=64 INT8 TC GEMM SMEM & Engine (kNWarps=8, kMWarps=1, ZERO sW SMEM!):
+//   - NMajor (w1/w3) & KMajor B4 (w2, already 128B full-warp coalesced):
+//       * 2-stage sX[2] (16/32 KiB SMEM) + 2x-unrolled 2-Quad (K=128) register QuadTileBatch
+//         using true L2 evict-first ld.global.cs.u32 (streaming) / __ldg (cached).
+//   - KMajor B2/B3 (w2, 64B/96B tiles):
+//       * 3-stage lockstep (sX[3], sCode[3]) cp.async.cg.L2::cache_hint ring buffer with
+//         explicit L2::evict_first (streaming) / L2::evict_last (cached) policies!
+//         18/21 KiB SMEM (TileM=64 -> 4 CTAs/SM!) / 30/33 KiB (TileM=128 -> 2 CTAs/SM).
+//   - sX uses L2::evict_last cache hint so L2-staged x_w1/x_w3/mid_s8 stay pinned in L2!
 // ============================================================================
 template <int Bits, bool NMajor, int TileM>
 struct Exl3I8K64Smem {
-    static constexpr int kCodeStages = NMajor ? 1 : ((TileM == 128 || Bits == 2) ? 3 : 2);
-    static constexpr int kCodeU32PerStage = NMajor ? 1 : (4 * 8 * Bits * 8);
-    __align__(16) std::int8_t sX[2][2][TileM * 32];
-    __align__(16) std::int8_t sW[2][2][128 * 32];
-    __align__(16) std::uint32_t sCode[kCodeStages][kCodeU32PerStage];
+    static constexpr bool kUseSCode       = (!NMajor && Bits != 4);
+    static constexpr int kStages          = kUseSCode ? 3 : 2;
+    static constexpr int kCodeU32PerStage = kUseSCode ? (4 * 8 * Bits * 8) : 1;
+    static constexpr int kEpiCols         = (TileM == 64) ? 32 : 64;
+    union {
+        struct {
+            __align__(16) std::int8_t sX[kStages][2][TileM * 32];
+            __align__(16) std::uint32_t sCode[kUseSCode ? kStages : 1][kCodeU32PerStage];
+        } main;
+        __align__(16) float sTmp[kEpiCols * 128];
+    };
 };
 
-template <int Bits, bool NMajor, int TileM, bool Streaming, bool PackedB3 = false>
+template <int Bits, bool NMajor, int TileM>
 __device__ __forceinline__ void run_exl3_i8_k64_gemm(
     Exl3I8K64Smem<Bits, NMajor, TileM>& smem, const std::byte* x_job_base, std::int32_t row_stride,
     const std::byte* codes, std::int32_t n_blk, std::int32_t n_tiles, std::int32_t k_tiles,
-    std::int32_t k_quads, std::int32_t cols, int tid, int warp, int lane, int wn, int wm,
-    const B3LanePlan& b3, int (&acc)[8 / (8 / (TileM / 32))][4][4]) {
-    constexpr int kMWarps       = TileM / 32;
-    constexpr int kNWarps       = 8 / kMWarps;
-    constexpr int kNTilesWarp   = 8 / kNWarps;
-    constexpr int kMTilesWarp   = 4;
-    constexpr int kWordsPerTile = 8 * Bits;       // 16 / 24 / 32 u32s
+    std::int32_t k_quads, std::int32_t cols, bool cache_weights, int tid, int warp, int lane,
+    int ls, int b4_prv, const B3LanePlan& b3_sw, int (&acc)[TileM / 8][4]) {
+    constexpr bool kUseSCode    = Exl3I8K64Smem<Bits, NMajor, TileM>::kUseSCode;
+    constexpr int kMTiles       = TileM / 8;
+    constexpr int kWordsPerTile = 8 * Bits;
     constexpr int kWordsPerKt   = 8 * kWordsPerTile;
-    constexpr int kVecsPerKt    = 16 * Bits;      // 32 / 48 / 64 x 16B vectors
-    constexpr int kVecsPerStage = 4 * kVecsPerKt; // 128 / 192 / 256 (<= 256 threads!)
-    constexpr Cache kCodeCache  = Streaming ? Cache::cg : Cache::ca;
+    constexpr int kVecsPerKt    = 16 * Bits;      // 32 (B2) / 48 (B3)
+    constexpr int kVecsPerStage = 4 * kVecsPerKt; // 128 (B2) / 192 (B3)
 
 #pragma unroll
-    for (int ni = 0; ni < kNTilesWarp; ++ni) {
-#pragma unroll
-        for (int mi = 0; mi < kMTilesWarp; ++mi) {
-            acc[ni][mi][0] = 0;
-            acc[ni][mi][1] = 0;
-            acc[ni][mi][2] = 0;
-            acc[ni][mi][3] = 0;
-        }
+    for (int mi = 0; mi < kMTiles; ++mi) {
+        acc[mi][0] = 0;
+        acc[mi][1] = 0;
+        acc[mi][2] = 0;
+        acc[mi][3] = 0;
     }
 
-    const int a_m_idx = lane >> 3;
-    const int a_r_off = (lane & 7) + ((a_m_idx & 1) << 3);
-    const int a_c_off = (a_m_idx >> 1) << 4;
-    const int b_r_off = lane & 7;
-    const int b_c_off = ((lane >> 3) & 1) << 4;
+    const int b4_m     = lane >> 3;
+    const int b4_r_off = (lane & 7) + ((b4_m >> 1) << 3);
+    const int b4_c_off = (b4_m & 1) << 4;
 
     const int cp_r                = (TileM == 64) ? (tid >> 2) : (tid >> 1);
     const int cp_sub0             = (TileM == 64) ? ((tid >> 1) & 1) : 0;
     const int cp_c                = (tid & 1) << 4;
+    const int active_rows         = max(32, (cols + 15) & ~15);
+    const bool cp_needed          = (cp_r < active_rows);
     const int safe_cp_r           = (cp_r < cols) ? cp_r : 0;
     const int cp_valid_bytes      = (cp_r < cols) ? 16 : 0;
     const std::int32_t cp_row_off = safe_cp_r * row_stride;
 
     auto issue_cp_x_nocommit = [&](int stage, int kq) {
+        if (!cp_needed) { return; }
         if constexpr (TileM == 64) {
             common::cp_async_zfill<16, Cache::ca>(
-                smem.sX[stage][cp_sub0] + cp_r * 32 + swz_s8_32(cp_r, cp_c),
+                smem.main.sX[stage][cp_sub0] + cp_r * 32 + swz_s8_32(cp_r, cp_c),
                 x_job_base + cp_row_off + kq * 64 + cp_sub0 * 32 + cp_c, cp_valid_bytes);
         } else {
             const std::byte* src0 = x_job_base + cp_row_off + kq * 64 + cp_c;
             const int dst_off     = cp_r * 32 + swz_s8_32(cp_r, cp_c);
-            common::cp_async_zfill<16, Cache::ca>(smem.sX[stage][0] + dst_off, src0,
+            common::cp_async_zfill<16, Cache::ca>(smem.main.sX[stage][0] + dst_off, src0,
                                                   cp_valid_bytes);
-            common::cp_async_zfill<16, Cache::ca>(smem.sX[stage][1] + dst_off, src0 + 32,
+            common::cp_async_zfill<16, Cache::ca>(smem.main.sX[stage][1] + dst_off, src0 + 32,
                                                   cp_valid_bytes);
         }
     };
 
-    const bool warp_active = (wm * 32 < cols);
-
-    auto compute_sub = [&](int stage, int sub) {
-        if (!warp_active) { return; }
-        unsigned b[kMTilesWarp][2];
+    auto preload_b4 = [&](int stage, int sub, unsigned (&b)[2][4]) {
+        const std::int8_t* sX_sub = smem.main.sX[stage][sub];
 #pragma unroll
-        for (int mi = 0; mi < kMTilesWarp; ++mi) {
-            const int br = wm * 32 + mi * 8 + b_r_off;
-            common::ldmatrix_x2(
-                b[mi][0], b[mi][1],
-                common::smem_addr(smem.sX[stage][sub] + br * 32 + swz_s8_32(br, b_c_off)));
+        for (int p = 0; p < 2; ++p) {
+            const int br = p * 16 + b4_r_off;
+            common::ldmatrix_x4(b[p][0], b[p][1], b[p][2], b[p][3],
+                                common::smem_addr(sX_sub + br * 32 + swz_s8_32(br, b4_c_off)));
         }
+    };
+
+    auto run_mma_burst = [&]<int MPairs>(const std::int8_t* sX_sub, unsigned a0, unsigned a1,
+                                         unsigned a2, unsigned a3, unsigned (&b)[2][4]) {
 #pragma unroll
-        for (int ni = 0; ni < kNTilesWarp; ++ni) {
-            const int ar = wn * (kNTilesWarp * 16) + ni * 16 + a_r_off;
-            unsigned a0, a1, a2, a3;
-            common::ldmatrix_x4(
-                a0, a1, a2, a3,
-                common::smem_addr(smem.sW[stage][sub] + ar * 32 + swz_s8_32(ar, a_c_off)));
-#pragma unroll
-            for (int mi = 0; mi < kMTilesWarp; ++mi) {
-                common::mma_s8(acc[ni][mi][0], acc[ni][mi][1], acc[ni][mi][2], acc[ni][mi][3], a0,
-                               a1, a2, a3, b[mi][0], b[mi][1]);
+        for (int p = 0; p < MPairs; ++p) {
+            const int slot = p & 1;
+            common::mma_s8(acc[2 * p + 0][0], acc[2 * p + 0][1], acc[2 * p + 0][2],
+                           acc[2 * p + 0][3], a0, a1, a2, a3, b[slot][0], b[slot][1]);
+            common::mma_s8(acc[2 * p + 1][0], acc[2 * p + 1][1], acc[2 * p + 1][2],
+                           acc[2 * p + 1][3], a0, a1, a2, a3, b[slot][2], b[slot][3]);
+            if (p + 2 < MPairs) {
+                const int br = (p + 2) * 16 + b4_r_off;
+                common::ldmatrix_x4(b[slot][0], b[slot][1], b[slot][2], b[slot][3],
+                                    common::smem_addr(sX_sub + br * 32 + swz_s8_32(br, b4_c_off)));
             }
         }
     };
 
-    if constexpr (NMajor) {
+    auto compute_sub_regs = [&](int stage, int sub, unsigned a0, unsigned a1, unsigned a2,
+                                unsigned a3, unsigned (&b)[2][4]) {
+        const std::int8_t* sX_sub = smem.main.sX[stage][sub];
+        if constexpr (TileM == 64) {
+            if (cols > 48) { run_mma_burst.template operator()<4>(sX_sub, a0, a1, a2, a3, b); }
+            else if (cols > 32) { run_mma_burst.template operator()<3>(sX_sub, a0, a1, a2, a3, b); }
+            else { run_mma_burst.template operator()<2>(sX_sub, a0, a1, a2, a3, b); }
+        } else {
+            if (cols > 96) { run_mma_burst.template operator()<8>(sX_sub, a0, a1, a2, a3, b); }
+            else if (cols > 80) { run_mma_burst.template operator()<6>(sX_sub, a0, a1, a2, a3, b); }
+            else if (cols > 64) { run_mma_burst.template operator()<5>(sX_sub, a0, a1, a2, a3, b); }
+            else if (cols > 32) { run_mma_burst.template operator()<4>(sX_sub, a0, a1, a2, a3, b); }
+            else { run_mma_burst.template operator()<2>(sX_sub, a0, a1, a2, a3, b); }
+        }
+    };
+
+    if constexpr (!kUseSCode) {
         const int w_nt = n_blk * 8 + warp;
 
-        auto decode_quad_sub = [&](int stage, int sub,
-                                   const QuadTileBatch<Bits, true, Streaming, PackedB3>& qb) {
-            std::uint32_t c0[8], c1[8];
-            if (sub == 0) {
-                qb.template extract<0>(lane, b3, c0);
-                qb.template extract<1>(lane, b3, c1);
-            } else {
-                qb.template extract<2>(lane, b3, c0);
-                qb.template extract<3>(lane, b3, c1);
-            }
-            codes_to_sw_s8(c0, lane, warp * 16, 0, smem.sW[stage][sub]);
-            codes_to_sw_s8(c1, lane, warp * 16, 16, smem.sW[stage][sub]);
+        auto decode_quad_sub = [&]<int Sub>(const QuadTileBatch<Bits, NMajor, false, true>& q,
+                                            unsigned& a0, unsigned& a1, unsigned& a2,
+                                            unsigned& a3) {
+            std::uint32_t c[8];
+            q.template extract_mma_s8<Sub * 2 + 0>(ls, b4_prv, b3_sw, c);
+            codes_half_to_mma_s8_a(c, lane, a0, a1);
+            q.template extract_mma_s8<Sub * 2 + 1>(ls, b4_prv, b3_sw, c);
+            codes_half_to_mma_s8_a(c, lane, a2, a3);
         };
 
-        QuadTileBatch<Bits, true, Streaming, PackedB3> cur_q, nxt_q;
-        cur_q.load(codes, w_nt, 0, n_tiles, k_tiles, lane);
+        // 2x-unrolled 2-Quad (K=128) direct register weight prefetch with true L2 evict-first!
+        QuadTileBatch<Bits, NMajor, false, true> q0, q1;
+        q0.load_mma_s8(codes, w_nt, 0, n_tiles, k_tiles, lane, ls, cache_weights);
+        if (k_quads > 1) {
+            q1.load_mma_s8(codes, w_nt, 4, n_tiles, k_tiles, lane, ls, cache_weights);
+        }
         issue_cp_x_nocommit(0, 0);
         common::cp_commit();
-        decode_quad_sub(0, 0, cur_q);
-        decode_quad_sub(0, 1, cur_q);
-        if (k_quads > 1) { cur_q.load(codes, w_nt, 4, n_tiles, k_tiles, lane); }
-        common::cp_wait<0>();
+        if (k_quads > 1) {
+            issue_cp_x_nocommit(1, 1);
+            common::cp_commit();
+            common::cp_wait<1>();
+        } else {
+            common::cp_wait<0>();
+        }
         __syncthreads();
 
-#pragma unroll 1
-        for (int kq = 0; kq < k_quads; ++kq) {
-            const int cur          = kq & 1;
-            const int nxt          = cur ^ 1;
-            const bool has_next_q  = (kq + 1 < k_quads);
-            const bool has_next2_q = (kq + 2 < k_quads);
-
-            if (has_next_q) {
-                issue_cp_x_nocommit(nxt, kq + 1);
-                common::cp_commit();
+        auto run_stage_quad = [&](int stage, int kq_idx,
+                                  QuadTileBatch<Bits, NMajor, false, true>& q_cur) {
+            {
+                unsigned b[2][4];
+                preload_b4(stage, 0, b);
+                unsigned a0, a1, a2, a3;
+                decode_quad_sub.template operator()<0>(q_cur, a0, a1, a2, a3);
+                compute_sub_regs(stage, 0, a0, a1, a2, a3, b);
             }
-            if (has_next2_q) { nxt_q.load(codes, w_nt, (kq + 2) * 4, n_tiles, k_tiles, lane); }
-
-            compute_sub(cur, 0);
-            if (has_next_q) { decode_quad_sub(nxt, 0, cur_q); }
-            compute_sub(cur, 1);
-            if (has_next_q) {
-                decode_quad_sub(nxt, 1, cur_q);
-                if (has_next2_q) { cur_q = nxt_q; }
+            {
+                unsigned b[2][4];
+                preload_b4(stage, 1, b);
+                unsigned a0, a1, a2, a3;
+                decode_quad_sub.template operator()<1>(q_cur, a0, a1, a2, a3);
+                if (kq_idx + 2 < k_quads) {
+                    q_cur.load_mma_s8(codes, w_nt, (kq_idx + 2) * 4, n_tiles, k_tiles, lane, ls,
+                                      cache_weights);
+                }
+                compute_sub_regs(stage, 1, a0, a1, a2, a3, b);
+            }
+            if (kq_idx + 1 < k_quads) {
                 common::cp_wait<0>();
                 __syncthreads();
+                if (kq_idx + 2 < k_quads) {
+                    issue_cp_x_nocommit(stage, kq_idx + 2);
+                    common::cp_commit();
+                }
             }
+        };
+
+#pragma unroll 1
+        for (int kq = 0; kq < k_quads; kq += 2) {
+            run_stage_quad(0, kq, q0);
+            if (kq + 1 < k_quads) { run_stage_quad(1, kq + 1, q1); }
         }
     } else {
-        const int code_kt  = tid / kVecsPerKt;
-        const int code_vec = tid - code_kt * kVecsPerKt;
+        const int code_kt            = tid / kVecsPerKt;
+        const int code_vec           = tid - code_kt * kVecsPerKt;
+        const std::uint64_t w_policy = cache_weights ? common::l2_retained_policy()
+                                                     : common::l2_streaming_policy();
 
-        auto issue_cp_code_nocommit = [&](int cs, int kq) {
+        auto issue_cp_code_nocommit = [&](int st, int kq) {
             if (tid < kVecsPerStage) {
                 const auto* src =
                     exl3_tile_ptr<Bits, false>(codes, n_blk * 8, kq * 4 + code_kt, n_tiles,
                                                k_tiles) +
                     code_vec * 4;
-                common::cp_async<16, kCodeCache>(
-                    &smem.sCode[cs][code_kt * kWordsPerKt + code_vec * 4], src);
+                std::uint32_t* dst = &smem.main.sCode[st][code_kt * kWordsPerKt + code_vec * 4];
+                if (cache_weights) {
+                    common::cp_async_cache_hint<Cache::ca>(dst, src, 16, w_policy);
+                } else {
+                    common::cp_async_cache_hint<Cache::cg>(dst, src, 16, w_policy);
+                }
             }
         };
 
-        auto decode_scode_sub = [&](int cs_idx, int w_stage, int sub) {
-            const int kt0      = sub * 2;
-            const int kt1      = kt0 + 1;
-            std::uint32_t raw0 = 0U, raw1 = 0U;
-            if (lane < kWordsPerTile) {
-                raw0 = smem.sCode[cs_idx][kt0 * kWordsPerKt + warp * kWordsPerTile + lane];
-                raw1 = smem.sCode[cs_idx][kt1 * kWordsPerKt + warp * kWordsPerTile + lane];
-            }
-            std::uint32_t c0[8], c1[8];
-            extract_tile_codes<Bits>(raw0, lane, b3, c0);
-            extract_tile_codes<Bits>(raw1, lane, b3, c1);
-            codes_to_sw_s8(c0, lane, warp * 16, 0, smem.sW[w_stage][sub]);
-            codes_to_sw_s8(c1, lane, warp * 16, 16, smem.sW[w_stage][sub]);
+        auto decode_scode_sub_regs = [&](int st, int sub, unsigned& a0, unsigned& a1, unsigned& a2,
+                                         unsigned& a3) {
+            const int kt0 = sub * 2;
+            const int kt1 = kt0 + 1;
+            std::uint32_t c[8];
+            const std::uint32_t raw0 =
+                (lane < kWordsPerTile)
+                    ? smem.main.sCode[st][kt0 * kWordsPerKt + warp * kWordsPerTile + lane]
+                    : 0U;
+            extract_tile_codes_mma_s8<Bits>(raw0, ls, b4_prv, b3_sw, c);
+            codes_half_to_mma_s8_a(c, lane, a0, a1);
+
+            const std::uint32_t raw1 =
+                (lane < kWordsPerTile)
+                    ? smem.main.sCode[st][kt1 * kWordsPerKt + warp * kWordsPerTile + lane]
+                    : 0U;
+            extract_tile_codes_mma_s8<Bits>(raw1, ls, b4_prv, b3_sw, c);
+            codes_half_to_mma_s8_a(c, lane, a2, a3);
         };
 
-        if constexpr (Exl3I8K64Smem<Bits, NMajor, TileM>::kCodeStages == 3) {
-            // 3-stage sCode ring buffer (TileM=128): 2-Quad (K=128) DRAM prefetch overlapping
-            // TWO full K=64 compute+decode stages with ONLY 1 __syncthreads() per K=64!
-            issue_cp_code_nocommit(0, 0);
-            issue_cp_x_nocommit(0, 0);
-            common::cp_commit();
-            if (k_quads > 1) { issue_cp_code_nocommit(1, 1); }
-            common::cp_commit();
+        // 3-stage lockstep (sX[3], sCode[3]) ring buffer with L2::evict_first streaming policy!
+        issue_cp_code_nocommit(0, 0);
+        issue_cp_x_nocommit(0, 0);
+        common::cp_commit();
+        if (k_quads > 1) {
+            issue_cp_code_nocommit(1, 1);
+            issue_cp_x_nocommit(1, 1);
+        }
+        common::cp_commit();
+        if (k_quads > 2) {
+            issue_cp_code_nocommit(2, 2);
+            issue_cp_x_nocommit(2, 2);
+        }
+        common::cp_commit();
+        common::cp_wait<2>();
+        __syncthreads();
 
-            common::cp_wait<1>();
-            __syncthreads();
-            decode_scode_sub(0, 0, 0);
-            decode_scode_sub(0, 0, 1);
-            if (k_quads > 2) { issue_cp_code_nocommit(2, 2); }
-            common::cp_commit();
-            common::cp_wait<1>();
-            __syncthreads();
-
-            int cs_cur = 0;
-            int cs_nxt = 1;
+        int st = 0;
 #pragma unroll 1
-            for (int kq = 0; kq < k_quads; ++kq) {
-                const int cur          = kq & 1;
-                const int nxt          = cur ^ 1;
-                const bool has_next_q  = (kq + 1 < k_quads);
-                const bool has_next3_q = (kq + 3 < k_quads);
-
-                if (has_next_q) {
-                    issue_cp_x_nocommit(nxt, kq + 1);
-                    common::cp_commit();
-                }
-                if (has_next3_q) {
-                    issue_cp_code_nocommit(cs_cur, kq + 3);
-                    common::cp_commit();
-                }
-
-                compute_sub(cur, 0);
-                if (has_next_q) { decode_scode_sub(cs_nxt, nxt, 0); }
-                compute_sub(cur, 1);
-                if (has_next_q) {
-                    decode_scode_sub(cs_nxt, nxt, 1);
-                    if (has_next3_q) { common::cp_wait<1>(); }
-                    else { common::cp_wait<0>(); }
-                    __syncthreads();
-                }
-                cs_cur = cs_nxt;
-                cs_nxt = (cs_nxt == 2) ? 0 : (cs_nxt + 1);
+        for (int kq = 0; kq < k_quads; ++kq) {
+            {
+                unsigned b[2][4];
+                preload_b4(st, 0, b);
+                unsigned a0, a1, a2, a3;
+                decode_scode_sub_regs(st, 0, a0, a1, a2, a3);
+                compute_sub_regs(st, 0, a0, a1, a2, a3, b);
             }
-            common::cp_wait<0>();
-        } else {
-            issue_cp_code_nocommit(0, 0);
-            issue_cp_x_nocommit(0, 0);
-            common::cp_commit();
-            if (k_quads > 1) { issue_cp_code_nocommit(1, 1); }
-            common::cp_commit();
+            {
+                unsigned b[2][4];
+                preload_b4(st, 1, b);
+                unsigned a0, a1, a2, a3;
+                decode_scode_sub_regs(st, 1, a0, a1, a2, a3);
+                compute_sub_regs(st, 1, a0, a1, a2, a3, b);
+            }
 
-            common::cp_wait<1>();
-            __syncthreads();
-            decode_scode_sub(0, 0, 0);
-            decode_scode_sub(0, 0, 1);
-            common::cp_wait<0>();
-            __syncthreads();
-
-#pragma unroll 1
-            for (int kq = 0; kq < k_quads; ++kq) {
-                const int cur          = kq & 1;
-                const int nxt          = cur ^ 1;
-                const bool has_next_q  = (kq + 1 < k_quads);
-                const bool has_next2_q = (kq + 2 < k_quads);
-
-                if (has_next2_q) { issue_cp_code_nocommit(cur, kq + 2); }
-                if (has_next_q) { issue_cp_x_nocommit(nxt, kq + 1); }
-                if (has_next_q || has_next2_q) { common::cp_commit(); }
-
-                compute_sub(cur, 0);
-                if (has_next_q) { decode_scode_sub(nxt, nxt, 0); }
-                compute_sub(cur, 1);
-                if (has_next_q) {
-                    decode_scode_sub(nxt, nxt, 1);
-                    common::cp_wait<0>();
-                    __syncthreads();
+            if (kq + 1 < k_quads) {
+                common::cp_wait<1>();
+                __syncthreads();
+                if (kq + 3 < k_quads) {
+                    issue_cp_code_nocommit(st, kq + 3);
+                    issue_cp_x_nocommit(st, kq + 3);
                 }
+                common::cp_commit();
+                st = (st == 2) ? 0 : (st + 1);
             }
         }
+        common::cp_wait<0>();
     }
     __syncthreads();
 }
 
 // ============================================================================
-// Unified K=64 INT8 TC GateUp (TileM in {64, 128}):
-//   - pass_begin..pass_end = 0..2: fused single-CTA w1+w3 (ZERO sGate SMEM, 24/32 KB SMEM!)
-//   - pass_begin..pass_end = 0..1 then 1..2: single-chunk split-pass when 1-proj fits workspace/L2!
+// Unified Register-Direct K=64 INT8 TC GateUp (TileM in {64, 128}):
+//   - Handles contiguous bucket range [b_exec_lo .. b_exec_hi] in ONE launch!
+//   - Per-job L2 cache policy: streaming (evict_first) for b < b_cache_start,
+//     retained (evict_last) for b >= b_cache_start.
 // ============================================================================
-template <int Bits, bool NMajor, int TileM, bool Streaming>
-__global__ __launch_bounds__(256, (TileM == 64) ? 3 : 2) void exl3_grouped_i8_gate_up_kernel(
+template <int Bits, bool NMajor, int TileM>
+__global__ __launch_bounds__(256, (TileM == 64) ? (Exl3I8K64Smem<Bits, NMajor, TileM>::kUseSCode ? 4 : 3) : 2)
+void exl3_grouped_i8_gate_up_kernel(
     const std::byte* __restrict__ x_w1_buf, const std::byte* __restrict__ x_w3_buf,
     std::int32_t row_stride, ExpertMatrixDeviceView gate_bank, ExpertMatrixDeviceView up_bank,
-    ExpertMatrixDeviceView down_bank, GroupedRoutingBuffers grp, std::int32_t r_beg,
-    std::int32_t r_end, int pass_begin, int pass_end, MoeActivationSpec act,
-    __half* __restrict__ mid_had, std::int32_t hidden, std::int32_t intermediate) {
-    const std::int32_t num_jobs = grp.select_jobs();
-    if (num_jobs == 0) { return; }
+    ExpertMatrixDeviceView down_bank, GroupedRoutingBuffers grp, int b_all_lo, int b_exec_lo,
+    int b_exec_hi, int b_cache_start, std::int32_t r_beg, std::int32_t r_end, int pass_begin,
+    int pass_end, MoeActivationSpec act, __half* __restrict__ mid_had, std::int32_t hidden,
+    std::int32_t intermediate) {
+    const std::int32_t j_exec_begin = grp.meta[4 + 2 * b_exec_lo];
+    const std::int32_t j_exec_end   = grp.meta[4 + 2 * b_exec_hi] + grp.meta[5 + 2 * b_exec_hi];
+    if (j_exec_begin >= j_exec_end) { return; }
 
     constexpr int kWarps      = 8;
-    constexpr int kMWarps     = TileM / 32;
-    constexpr int kNWarps     = kWarps / kMWarps;
-    constexpr int kNTilesWarp = 8 / kNWarps;
-    constexpr int kMTilesWarp = 4;
+    constexpr int kMTiles     = TileM / 8;
     constexpr int kEpiCols    = (TileM == 64) ? 32 : 64;
+    constexpr int kEpiMTiles  = kEpiCols / 8;
     constexpr int kEpiBatches = 2;
 
     auto& smem = *reinterpret_cast<Exl3I8K64Smem<Bits, NMajor, TileM>*>(
         common::shared_storage<sizeof(Exl3I8K64Smem<Bits, NMajor, TileM>)>());
-    __shared__ std::int32_t s_total_rows;
+    __shared__ std::int32_t s_r_prefix;
+    __shared__ std::int32_t s_r_exec_end;
 
-    const int tid       = static_cast<int>(threadIdx.x);
-    const int warp      = tid >> 5;
-    const int lane      = tid & 31;
-    if (r_beg > 0 && r_beg >= bucket_total_rows(grp, num_jobs, warp, lane, s_total_rows)) {
-        return;
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    std::int32_t r0 = 0;
+    if (r_beg >= 0) {
+        const std::int32_t j_all_begin = grp.meta[4 + 2 * b_all_lo];
+        if (warp == 0) {
+            std::int32_t pre = 0;
+            for (std::int32_t j = j_all_begin + lane; j < j_exec_begin; j += 32) {
+                pre += grp.job_counts[j];
+            }
+            pre = common::warp_sum(pre);
+            std::int32_t ex = 0;
+            for (std::int32_t j = j_exec_begin + lane; j < j_exec_end; j += 32) {
+                ex += grp.job_counts[j];
+            }
+            ex = common::warp_sum(ex);
+            if (lane == 0) {
+                s_r_prefix   = pre;
+                s_r_exec_end = pre + ex;
+            }
+        }
+        __syncthreads();
+        if (r_beg >= s_r_exec_end || r_end <= s_r_prefix) { return; }
+        r0 = s_r_prefix;
     }
-    const int wn        = (kMWarps == 2) ? (warp >> 1) : (warp >> 2);
-    const int wm        = (kMWarps == 2) ? (warp & 1) : (warp & 3);
-    const int gid       = lane >> 2;
-    const int lid       = lane & 3;
-    const B3LanePlan b3 = B3LanePlan::make(lane);
+
+    const std::int32_t j_cache_begin =
+        (b_cache_start <= b_exec_hi) ? grp.meta[4 + 2 * b_cache_start] : j_exec_end;
+    const int gid          = lane >> 2;
+    const int lid          = lane & 3;
+    const int ls           = lane_swap_mma_s8(lane);
+    const int b4_prv       = b4_prv_lane_mma_s8(lane);
+    const B3LanePlan b3_sw = B3LanePlan::make(ls);
+    const int r0_o         = warp * 16 + gid;
+    const int r1_o         = r0_o + 8;
 
     const std::int32_t i_blks  = intermediate >> 7;
     const std::int32_t n_tiles = intermediate >> 4;
     const std::int32_t k_tiles = hidden >> 4;
     const std::int32_t k_quads = hidden >> 6;
 
-    std::int32_t r0          = 0;
     std::int32_t seen        = 0;
     std::int32_t next_target = static_cast<std::int32_t>(blockIdx.x);
 
-    for (std::int32_t job = 0; job < num_jobs; ++job) {
+    for (std::int32_t job = j_exec_begin; job < j_exec_end; ++job) {
         const std::int32_t cols = grp.job_counts[job];
         const std::int32_t jr0  = r0;
         r0 += cols;
-        if (jr0 < r_beg) { continue; }
-        if (jr0 >= r_end) { break; }
+        if (r_beg >= 0) {
+            if (jr0 < r_beg) { continue; }
+            if (jr0 >= r_end) { break; }
+        }
+
+        const bool cache_weights = (job >= j_cache_begin);
 
         while (next_target >= seen && next_target < seen + i_blks) {
             const std::int32_t i_blk = next_target - seen;
@@ -847,25 +964,24 @@ __global__ __launch_bounds__(256, (TileM == 64) ? 3 : 2) void exl3_grouped_i8_ga
                 continue;
             }
 
-            int acc[kNTilesWarp][kMTilesWarp][4];
-            auto* sTmp      = reinterpret_cast<float*>(smem.sX);
+            int acc[kMTiles][4];
+            float* sTmp     = smem.sTmp;
             const float s_k = kMul1Int8Scale * kInvSqrt128;
 
 #pragma unroll 1
             for (int pass = pass_begin; pass < pass_end; ++pass) {
                 const std::byte* x_buf = (pass == 0) ? x_w1_buf : x_w3_buf;
                 const auto w_cur = resolve_expert_matrix((pass == 0) ? gate_bank : up_bank, exp);
-                const std::int32_t lp0 = (r_beg < 0) ? grp.job_starts[job] : (jr0 - r_beg);
+                const std::int32_t p0  = grp.job_starts[job];
+                const std::int32_t lp0 = (r_beg < 0) ? p0 : (jr0 - r_beg);
                 const std::byte* x_job_base =
                     x_buf + static_cast<std::int64_t>(lp0) * static_cast<std::int64_t>(row_stride);
 
-                run_exl3_i8_k64_gemm<Bits, NMajor, TileM, Streaming, true>(
+                run_exl3_i8_k64_gemm<Bits, NMajor, TileM>(
                     smem, x_job_base, row_stride, w_cur.codes, i_blk, n_tiles, k_tiles, k_quads,
-                    cols, tid, warp, lane, wn, wm, b3, acc);
+                    cols, cache_weights, tid, warp, lane, ls, b4_prv, b3_sw, acc);
 
-                const std::int32_t p0  = grp.job_starts[job];
-                const std::int32_t lpE = (r_beg < 0) ? p0 : (jr0 - r_beg);
-                const uint2 svb        = common::load_vec<uint2>(
+                const uint2 svb = common::load_vec<uint2>(
                     reinterpret_cast<const __half*>(w_cur.scales) + i0 + lane * 4);
                 const float2 sv01 = __half22float2(common::half2_from_bits(svb.x));
                 const float2 sv23 = __half22float2(common::half2_from_bits(svb.y));
@@ -890,40 +1006,26 @@ __global__ __launch_bounds__(256, (TileM == 64) ? 3 : 2) void exl3_grouped_i8_ga
                     if (c_base >= cols) { break; }
                     const int c_cnt = min(kEpiCols, cols - c_base);
 
-                    const bool active_wm = (TileM == 64) ? (wm == q) : ((wm >> 1) == q);
-                    const int wm_col_off = (TileM == 64) ? 0 : ((wm & 1) * 32);
-                    if (active_wm) {
 #pragma unroll
-                        for (int mi = 0; mi < kMTilesWarp; ++mi) {
-                            const int lc0 = wm_col_off + mi * 8 + 2 * lid;
-                            const int lc1 = lc0 + 1;
+                    for (int lm = 0; lm < kEpiMTiles; ++lm) {
+                        const int mi  = q * kEpiMTiles + lm;
+                        const int lc0 = lm * 8 + 2 * lid;
+                        const int lc1 = lc0 + 1;
+                        if (lc0 < c_cnt) {
                             const float sc0 =
-                                (lc0 < c_cnt)
-                                    ? s8_row_meta(x_buf, lpE + c_base + lc0, row_stride, hidden)
-                                          ->scale
-                                    : 0.0F;
+                                s8_row_meta(x_buf, lp0 + c_base + lc0, row_stride, hidden)->scale;
+                            sTmp[lc0 * 128 + swz_out_f32(lc0, r0_o)] =
+                                static_cast<float>(acc[mi][0]) * sc0;
+                            sTmp[lc0 * 128 + swz_out_f32(lc0, r1_o)] =
+                                static_cast<float>(acc[mi][2]) * sc0;
+                        }
+                        if (lc1 < c_cnt) {
                             const float sc1 =
-                                (lc1 < c_cnt)
-                                    ? s8_row_meta(x_buf, lpE + c_base + lc1, row_stride, hidden)
-                                          ->scale
-                                    : 0.0F;
-#pragma unroll
-                            for (int ni = 0; ni < kNTilesWarp; ++ni) {
-                                const int r0_o = wn * (kNTilesWarp * 16) + ni * 16 + gid;
-                                const int r1_o = r0_o + 8;
-                                if (lc0 < c_cnt) {
-                                    sTmp[lc0 * 128 + swz_out_f32(lc0, r0_o)] =
-                                        static_cast<float>(acc[ni][mi][0]) * sc0;
-                                    sTmp[lc0 * 128 + swz_out_f32(lc0, r1_o)] =
-                                        static_cast<float>(acc[ni][mi][2]) * sc0;
-                                }
-                                if (lc1 < c_cnt) {
-                                    sTmp[lc1 * 128 + swz_out_f32(lc1, r0_o)] =
-                                        static_cast<float>(acc[ni][mi][1]) * sc1;
-                                    sTmp[lc1 * 128 + swz_out_f32(lc1, r1_o)] =
-                                        static_cast<float>(acc[ni][mi][3]) * sc1;
-                                }
-                            }
+                                s8_row_meta(x_buf, lp0 + c_base + lc1, row_stride, hidden)->scale;
+                            sTmp[lc1 * 128 + swz_out_f32(lc1, r0_o)] =
+                                static_cast<float>(acc[mi][1]) * sc1;
+                            sTmp[lc1 * 128 + swz_out_f32(lc1, r1_o)] =
+                                static_cast<float>(acc[mi][3]) * sc1;
                         }
                     }
                     __syncthreads();
@@ -935,7 +1037,7 @@ __global__ __launch_bounds__(256, (TileM == 64) ? 3 : 2) void exl3_grouped_i8_ga
                         float v[4] = {z4.x, z4.y, z4.z, z4.w};
                         fwht_128_contig_unnorm(v, lane);
                         const float xsum =
-                            s8_row_meta(x_buf, lpE + c, row_stride, hidden)->xsum;
+                            s8_row_meta(x_buf, lp0 + c, row_stride, hidden)->xsum;
                         const float bias0 =
                             (lane == 0) ? (kSqrt128 * kMul1Int8Bias * xsum) : 0.0F;
 
@@ -986,70 +1088,69 @@ __global__ __launch_bounds__(256, (TileM == 64) ? 3 : 2) void exl3_grouped_i8_ga
 }
 
 // ============================================================================
-// Unified K=64 Coalesced-KMajor INT8 TC Down Kernel (TileM in {64, 128}):
-//   - Shares run_exl3_i8_k64_gemm: 0 spills, 3 CTAs/SM (TileM=64) / 2 CTAs/SM (TileM=128)!
-//   - Compacted mid_s8 stride (I+16 when workspace allows, else in-place I*2) + 2-batch epilogue!
+// Unified Register-Direct K=64 Coalesced INT8 TC Down (TileM in {64, 128}):
+//   - Handles contiguous bucket range [b_exec_lo .. b_exec_hi] in ONE launch!
+//   - 3-stage (sX[3], sCode[3]) for ALL B2/B3/B4 + ZERO sW SMEM -> 4 CTAs/SM (TileM=64 B2/B3)!
 // ============================================================================
-template <int Bits, bool NMajor, int TileM, bool Streaming>
-__global__ __launch_bounds__(256, (TileM == 64) ? 3 : 2) void exl3_grouped_i8_down_kernel(
+template <int Bits, bool NMajor, int TileM>
+__global__ __launch_bounds__(256, (TileM == 64) ? (Exl3I8K64Smem<Bits, NMajor, TileM>::kUseSCode ? 4 : 3) : 2)
+void exl3_grouped_i8_down_kernel(
     const std::byte* __restrict__ mid_s8, std::int32_t row_stride,
-    ExpertMatrixDeviceView down_bank, GroupedRoutingBuffers grp, float* __restrict__ routed_sum,
-    std::int32_t hidden, std::int32_t intermediate, std::int32_t row_window) {
-    const std::int32_t num_jobs = grp.select_jobs();
-    if (num_jobs == 0) { return; }
+    ExpertMatrixDeviceView down_bank, GroupedRoutingBuffers grp, int b_exec_lo, int b_exec_hi,
+    int b_cache_start, float* __restrict__ routed_sum, std::int32_t hidden,
+    std::int32_t intermediate, std::int32_t row_window) {
+    const std::int32_t j_begin = grp.meta[4 + 2 * b_exec_lo];
+    const std::int32_t j_end   = grp.meta[4 + 2 * b_exec_hi] + grp.meta[5 + 2 * b_exec_hi];
+    const std::int32_t num_jobs = j_end - j_begin;
+    if (num_jobs <= 0) { return; }
+
+    const std::int32_t j_cache_begin =
+        (b_cache_start <= b_exec_hi) ? grp.meta[4 + 2 * b_cache_start] : j_end;
 
     constexpr int kWarps      = 8;
-    constexpr int kMWarps     = TileM / 32;
-    constexpr int kNWarps     = kWarps / kMWarps;
-    constexpr int kNTilesWarp = 8 / kNWarps;
-    constexpr int kMTilesWarp = 4;
+    constexpr int kMTiles     = TileM / 8;
     constexpr int kEpiCols    = (TileM == 64) ? 32 : 64;
+    constexpr int kEpiMTiles  = kEpiCols / 8;
     constexpr int kEpiBatches = 2;
 
     auto& smem = *reinterpret_cast<Exl3I8K64Smem<Bits, NMajor, TileM>*>(
         common::shared_storage<sizeof(Exl3I8K64Smem<Bits, NMajor, TileM>)>());
 
-    const int tid       = static_cast<int>(threadIdx.x);
-    const int warp      = tid >> 5;
-    const int lane      = tid & 31;
-    const int wn        = (kMWarps == 2) ? (warp >> 1) : (warp >> 2);
-    const int wm        = (kMWarps == 2) ? (warp & 1) : (warp & 3);
-    const int gid       = lane >> 2;
-    const int lid       = lane & 3;
-    const B3LanePlan b3 = B3LanePlan::make(lane);
+    const int tid          = static_cast<int>(threadIdx.x);
+    const int warp         = tid >> 5;
+    const int lane         = tid & 31;
+    const int ls           = lane_swap_mma_s8(lane);
+    const int b4_prv       = b4_prv_lane_mma_s8(lane);
+    const B3LanePlan b3_sw = B3LanePlan::make(ls);
 
     const std::int32_t h_blks  = hidden >> 7;
-    const std::int32_t n_tiles = hidden >> 4;
-    const std::int32_t k_tiles = intermediate >> 4;
-    const std::int32_t k_quads = intermediate >> 6;
     const std::int32_t total   = num_jobs * h_blks;
-
-    const std::int32_t full_wins =
-        (row_window > 0 && row_window < h_blks) ? (h_blks / row_window) : 0;
-    const std::int32_t full_tasks = full_wins * row_window * num_jobs;
 
     for (std::int32_t work = static_cast<std::int32_t>(blockIdx.x); work < total;
          work += static_cast<std::int32_t>(gridDim.x)) {
-        std::int32_t job   = 0;
-        std::int32_t h_blk = 0;
-        if (full_wins > 0) {
+        std::int32_t rel_job = 0;
+        std::int32_t h_blk   = 0;
+        if (row_window > 0 && row_window < h_blks) {
+            const std::int32_t full_wins  = h_blks / row_window;
+            const std::int32_t full_tasks = full_wins * row_window * num_jobs;
             if (work < full_tasks) {
                 const std::int32_t w_sz  = num_jobs * row_window;
                 const std::int32_t w_idx = work / w_sz;
                 const std::int32_t rem   = work - w_idx * w_sz;
-                job                      = rem / row_window;
-                h_blk                    = w_idx * row_window + (rem - job * row_window);
+                rel_job                  = rem / row_window;
+                h_blk                    = w_idx * row_window + (rem - rel_job * row_window);
             } else {
                 const std::int32_t rem    = work - full_tasks;
                 const std::int32_t last_w = h_blks - full_wins * row_window;
-                job                       = rem / last_w;
-                h_blk                     = full_wins * row_window + (rem - job * last_w);
+                rel_job                   = rem / last_w;
+                h_blk                     = full_wins * row_window + (rem - rel_job * last_w);
             }
         } else {
-            job   = work / h_blks;
-            h_blk = work - job * h_blks;
+            rel_job = work / h_blks;
+            h_blk   = work - rel_job * h_blks;
         }
 
+        const std::int32_t job  = j_begin + rel_job;
         const std::int32_t exp  = grp.job_experts[job];
         const std::int32_t p0   = grp.job_starts[job];
         const std::int32_t cols = grp.job_counts[job];
@@ -1057,16 +1158,22 @@ __global__ __launch_bounds__(256, (TileM == 64) ? 3 : 2) void exl3_grouped_i8_do
         const auto mat = resolve_expert_matrix(down_bank, exp);
         if (!mat.valid) { continue; }
 
-        int acc[kNTilesWarp][kMTilesWarp][4];
+        const bool cache_weights = (job >= j_cache_begin);
+
+        int acc[kMTiles][4];
         const std::byte* x_job_base =
             mid_s8 + static_cast<std::int64_t>(p0) * static_cast<std::int64_t>(row_stride);
 
-        run_exl3_i8_k64_gemm<Bits, NMajor, TileM, Streaming>(
-            smem, x_job_base, row_stride, mat.codes, h_blk, n_tiles, k_tiles, k_quads, cols, tid,
-            warp, lane, wn, wm, b3, acc);
+        run_exl3_i8_k64_gemm<Bits, NMajor, TileM>(
+            smem, x_job_base, row_stride, mat.codes, h_blk, hidden >> 4, intermediate >> 4,
+            intermediate >> 6, cols, cache_weights, tid, warp, lane, ls, b4_prv, b3_sw, acc);
 
-        // ---- 2-Batch Epilogue reusing sX + sW as sTmp[kEpiCols * 128] ----
-        auto* sTmp        = reinterpret_cast<float*>(smem.sX);
+        // ---- 2-Batch Epilogue reusing smem.sTmp[kEpiCols * 128] ----
+        const int gid     = lane >> 2;
+        const int lid     = lane & 3;
+        const int r0      = warp * 16 + gid;
+        const int r1      = r0 + 8;
+        float* sTmp       = smem.sTmp;
         const int h0      = h_blk * 128;
         const uint2 svb   = common::load_vec<uint2>(
             reinterpret_cast<const __half*>(mat.scales) + h0 + lane * 4);
@@ -1081,40 +1188,22 @@ __global__ __launch_bounds__(256, (TileM == 64) ? 3 : 2) void exl3_grouped_i8_do
             if (c_base >= cols) { break; }
             const int c_cnt = min(kEpiCols, cols - c_base);
 
-            const bool active_wm = (TileM == 64) ? (wm == q) : ((wm >> 1) == q);
-            const int wm_col_off = (TileM == 64) ? 0 : ((wm & 1) * 32);
-            if (active_wm) {
 #pragma unroll
-                for (int mi = 0; mi < kMTilesWarp; ++mi) {
-                    const int lc0 = wm_col_off + mi * 8 + 2 * lid;
-                    const int lc1 = lc0 + 1;
+            for (int lm = 0; lm < kEpiMTiles; ++lm) {
+                const int mi  = q * kEpiMTiles + lm;
+                const int lc0 = lm * 8 + 2 * lid;
+                const int lc1 = lc0 + 1;
+                if (lc0 < c_cnt) {
                     const float sc0 =
-                        (lc0 < c_cnt)
-                            ? s8_row_meta(mid_s8, p0 + c_base + lc0, row_stride, intermediate)
-                                  ->scale
-                            : 0.0F;
+                        s8_row_meta(mid_s8, p0 + c_base + lc0, row_stride, intermediate)->scale;
+                    sTmp[lc0 * 128 + swz_out_f32(lc0, r0)] = static_cast<float>(acc[mi][0]) * sc0;
+                    sTmp[lc0 * 128 + swz_out_f32(lc0, r1)] = static_cast<float>(acc[mi][2]) * sc0;
+                }
+                if (lc1 < c_cnt) {
                     const float sc1 =
-                        (lc1 < c_cnt)
-                            ? s8_row_meta(mid_s8, p0 + c_base + lc1, row_stride, intermediate)
-                                  ->scale
-                            : 0.0F;
-#pragma unroll
-                    for (int ni = 0; ni < kNTilesWarp; ++ni) {
-                        const int r0 = wn * (kNTilesWarp * 16) + ni * 16 + gid;
-                        const int r1 = r0 + 8;
-                        if (lc0 < c_cnt) {
-                            sTmp[lc0 * 128 + swz_out_f32(lc0, r0)] =
-                                static_cast<float>(acc[ni][mi][0]) * sc0;
-                            sTmp[lc0 * 128 + swz_out_f32(lc0, r1)] =
-                                static_cast<float>(acc[ni][mi][2]) * sc0;
-                        }
-                        if (lc1 < c_cnt) {
-                            sTmp[lc1 * 128 + swz_out_f32(lc1, r0)] =
-                                static_cast<float>(acc[ni][mi][1]) * sc1;
-                            sTmp[lc1 * 128 + swz_out_f32(lc1, r1)] =
-                                static_cast<float>(acc[ni][mi][3]) * sc1;
-                        }
-                    }
+                        s8_row_meta(mid_s8, p0 + c_base + lc1, row_stride, intermediate)->scale;
+                    sTmp[lc1 * 128 + swz_out_f32(lc1, r0)] = static_cast<float>(acc[mi][1]) * sc1;
+                    sTmp[lc1 * 128 + swz_out_f32(lc1, r1)] = static_cast<float>(acc[mi][3]) * sc1;
                 }
             }
             __syncthreads();
@@ -1126,8 +1215,11 @@ __global__ __launch_bounds__(256, (TileM == 64) ? 3 : 2) void exl3_grouped_i8_do
                 float v[4] = {z4.x, z4.y, z4.z, z4.w};
                 fwht_128_contig_unnorm(v, lane);
 
-                const float xsum  = s8_row_meta(mid_s8, p0 + c, row_stride, intermediate)->xsum;
-                const float bias0 = (lane == 0) ? (kSqrt128 * kMul1Int8Bias * xsum) : 0.0F;
+                const float bias0 =
+                    (lane == 0)
+                        ? (kSqrt128 * kMul1Int8Bias *
+                           s8_row_meta(mid_s8, p0 + c, row_stride, intermediate)->xsum)
+                        : 0.0F;
                 const float rw    = grp.sorted_weights[p0 + c];
                 const float o0    = fmaf(v[0], s_k, bias0) * sv[0] * rw;
                 const float o1    = (v[1] * s_k) * sv[1] * rw;
@@ -1162,30 +1254,36 @@ void dispatch_exl3_cfg(QType qt, QuantLayout layout, Fn&& fn) {
 void launch_exl3_i8_gate_up_buckets(const __nv_bfloat16* x, std::int32_t tokens,
                                     const RoutedMoeSpec& spec, const ExpertBankDeviceView& bank,
                                     const GroupedRoutingBuffers& grp, const ExpertTiles& tiles,
-                                    int b_lo, int b_hi, __half* mid_had, std::byte* stage_buf,
-                                    std::size_t stage_bytes, int sm_count, std::size_t l2_bytes,
-                                    int device_id, cudaStream_t stream) {
+                                    int b_lo, int b_hi, int b_cache_start, __half* mid_had,
+                                    std::byte* stage_buf, std::size_t stage_bytes, int sm_count,
+                                    std::size_t l2_bytes, int device_id, cudaStream_t stream) {
     const std::int32_t H          = spec.ffn.hidden;
     const std::int32_t I          = spec.ffn.intermediate;
     const std::int32_t A          = tokens * spec.top_k;
     const std::int32_t row_stride = H + 16; // 16-byte aligned (H % 128 == 0)
 
+    const bool reg_cache_one        = (H <= 5120);
     const bool cache_smem_dual      = (static_cast<std::size_t>(H) * 4U <= 48U * 1024U);
-    const bool cache_smem_one       = (static_cast<std::size_t>(H) * 2U <= 48U * 1024U);
+    const bool cache_smem_one       = !reg_cache_one && (static_cast<std::size_t>(H) * 2U <= 48U * 1024U);
     const std::size_t pre_smem_dual = cache_smem_dual ? (static_cast<std::size_t>(H) * 4U) : 0U;
     const std::size_t pre_smem_one  = cache_smem_one ? (static_cast<std::size_t>(H) * 2U) : 0U;
     const int grid_pre              = std::max(1, sm_count * 4);
     const int grid_gemm64           = std::max(1, sm_count * 6);
     const int grid_gemm128          = std::max(1, sm_count * 4);
 
-    // Per-bucket compact L2-resident chunking:
-    //   100% of staging rows belong to the active bucket b (zero cross-bucket L2 eviction!).
-    //   Working set <= ~58% of L2 (~14 MiB on GB10 24 MiB L2) paired with streaming ld.cs on x
-    //   so x_w1_buf + x_w3_buf stay 100% L2-resident without spilling to DRAM!
     int active_hi = b_lo;
     for (int b = b_lo; b <= b_hi; ++b) {
         if (b == 0 || tokens > tiles.upper[b - 1]) { active_hi = b; }
     }
+
+    // Split active INT8 buckets into <=2 tile-width groups: TileM=64 (first) and TileM=128 (rest).
+    int b64_hi = b_lo - 1;
+    for (int b = b_lo; b <= active_hi; ++b) {
+        if (tiles.columns[b] <= 64) { b64_hi = b; }
+        else { break; }
+    }
+    const int b128_lo = b64_hi + 1;
+
     const std::size_t l2_cap    = (l2_bytes > 0U) ? (l2_bytes * 7U / 12U) : (14U * 1024U * 1024U);
     const std::size_t cap_bytes = std::min(stage_bytes, l2_cap);
     const std::size_t one_proj_bytes =
@@ -1194,31 +1292,45 @@ void launch_exl3_i8_gate_up_buckets(const __nv_bfloat16* x, std::int32_t tokens,
     const std::int32_t j_max_all     = std::min<std::int32_t>(tiles.columns[active_hi], tokens);
     const std::size_t max_rows_dual  = cap_bytes / (2U * static_cast<std::size_t>(row_stride));
 
-    auto launch_bucket_gemm = [&](int b, std::byte* x_w1, std::byte* x_w3, std::int32_t r_beg,
-                                  std::int32_t r_end, int pass_begin, int pass_end) {
-        GroupedRoutingBuffers bgrp = grp;
-        bgrp.bucket                = b;
-        const int tile_m           = tiles.columns[b];
-        const bool is_streaming    = (b < 5);
+    auto launch_pre_fused = [&](std::int32_t r_beg, std::int32_t r_end, std::byte* x_w1,
+                                std::byte* x_w3) {
+        exl3_pretransform_x_s8_fused_kernel<<<grid_pre, 256, pre_smem_dual, stream>>>(
+            x, bank.gate_up, bank.up, grp, b_lo, active_hi, r_beg, r_end, x_w1, x_w3, row_stride, H,
+            cache_smem_dual);
+        CUDA_CHECK(cudaGetLastError());
+    };
 
+    auto launch_pre_one = [&](const ExpertMatrixDeviceView& proj_bank, std::int32_t r_beg,
+                              std::int32_t r_end, std::byte* x_out, bool use_global_p) {
+        if (reg_cache_one) {
+            exl3_pretransform_x_s8_one_kernel<true><<<grid_pre, 256, 0, stream>>>(
+                x, proj_bank, grp, b_lo, active_hi, r_beg, r_end, x_out, row_stride, H, false,
+                use_global_p);
+        } else {
+            exl3_pretransform_x_s8_one_kernel<false><<<grid_pre, 256, pre_smem_one, stream>>>(
+                x, proj_bank, grp, b_lo, active_hi, r_beg, r_end, x_out, row_stride, H,
+                cache_smem_one, use_global_p);
+        }
+        CUDA_CHECK(cudaGetLastError());
+    };
+
+    auto launch_gemm_groups = [&](std::byte* x_w1, std::byte* x_w3, std::int32_t r_beg,
+                                  std::int32_t r_end, int pass_begin, int pass_end) {
         dispatch_exl3_cfg(
             spec.ffn.gate_up_qtype, spec.ffn.gate_up_layout, [&]<int Bits, bool NMajor>() {
-                auto launch_one = [&]<int TM, bool Strm>() {
-                    constexpr auto kKernel =
-                        exl3_grouped_i8_gate_up_kernel<Bits, NMajor, TM, Strm>;
+                auto launch_group = [&]<int TM>(int exec_lo, int exec_hi) {
+                    constexpr auto kKernel = exl3_grouped_i8_gate_up_kernel<Bits, NMajor, TM>;
                     const int smem_b =
                         common::prepare_shared<sizeof(Exl3I8K64Smem<Bits, NMajor, TM>), kKernel>(
                             device_id);
                     kKernel<<<(TM == 64 ? grid_gemm64 : grid_gemm128), 256, smem_b, stream>>>(
-                        x_w1, x_w3, row_stride, bank.gate_up, bank.up, bank.down, bgrp, r_beg,
-                        r_end, pass_begin, pass_end, spec.ffn.activation, mid_had, H, I);
+                        x_w1, x_w3, row_stride, bank.gate_up, bank.up, bank.down, grp, b_lo,
+                        exec_lo, exec_hi, b_cache_start, r_beg, r_end, pass_begin, pass_end,
+                        spec.ffn.activation, mid_had, H, I);
                 };
-                if (tile_m <= 64) {
-                    if (is_streaming) { launch_one.template operator()<64, true>(); }
-                    else { launch_one.template operator()<64, false>(); }
-                } else {
-                    if (is_streaming) { launch_one.template operator()<128, true>(); }
-                    else { launch_one.template operator()<128, false>(); }
+                if (b64_hi >= b_lo) { launch_group.template operator()<64>(b_lo, b64_hi); }
+                if (b128_lo <= active_hi) {
+                    launch_group.template operator()<128>(b128_lo, active_hi);
                 }
             });
         CUDA_CHECK(cudaGetLastError());
@@ -1237,65 +1349,48 @@ void launch_exl3_i8_gate_up_buckets(const __nv_bfloat16* x, std::int32_t tokens,
             const ExpertMatrixDeviceView proj_bank = (pass == 0) ? bank.gate_up : bank.up;
             std::byte* w1_ptr                      = (pass == 0) ? stage_buf : nullptr;
             std::byte* w3_ptr                      = (pass == 1) ? stage_buf : nullptr;
-            exl3_pretransform_x_s8_one_kernel<<<grid_pre, 256, pre_smem_one, stream>>>(
-                x, proj_bank, grp, b_lo, active_hi, 0, A, stage_buf, row_stride, H,
-                cache_smem_one, true);
-            CUDA_CHECK(cudaGetLastError());
-            for (int b = b_lo; b <= active_hi; ++b) {
-                launch_bucket_gemm(b, w1_ptr, w3_ptr, -1, A, pass, pass + 1);
-            }
+            launch_pre_one(proj_bank, 0, A, stage_buf, true);
+            launch_gemm_groups(w1_ptr, w3_ptr, -1, A, pass, pass + 1);
         }
     } else if (force_split_pass) {
-        // Tiny-workspace fallback: per-bucket chunked single-pass using compact jr0 in [r_beg, r_end).
+        // Tiny-workspace fallback: unified multi-bucket chunked single-pass.
         const std::size_t max_rows_one = cap_bytes / static_cast<std::size_t>(row_stride);
-        for (int b = b_lo; b <= active_hi; ++b) {
-            const std::int32_t j_max = std::min<std::int32_t>(tiles.columns[b], tokens);
-            const std::int32_t r_chunk =
-                std::max<std::int32_t>(1, static_cast<std::int32_t>(max_rows_one) - j_max);
-            for (std::int32_t r_beg = 0; r_beg < A; r_beg += r_chunk) {
-                const std::int32_t r_end = std::min<std::int32_t>(A, r_beg + r_chunk);
-                for (int pass = 0; pass < 2; ++pass) {
-                    const ExpertMatrixDeviceView proj_bank = (pass == 0) ? bank.gate_up : bank.up;
-                    std::byte* w1_ptr                      = (pass == 0) ? stage_buf : nullptr;
-                    std::byte* w3_ptr                      = (pass == 1) ? stage_buf : nullptr;
-                    exl3_pretransform_x_s8_one_kernel<<<grid_pre, 256, pre_smem_one, stream>>>(
-                        x, proj_bank, grp, b, b, r_beg, r_end, stage_buf, row_stride, H,
-                        cache_smem_one, false);
-                    CUDA_CHECK(cudaGetLastError());
-                    launch_bucket_gemm(b, w1_ptr, w3_ptr, r_beg, r_end, pass, pass + 1);
-                }
+        const std::int32_t r_chunk =
+            std::max<std::int32_t>(1, static_cast<std::int32_t>(max_rows_one) - j_max_all);
+        for (std::int32_t r_beg = 0; r_beg < A; r_beg += r_chunk) {
+            const std::int32_t r_end = std::min<std::int32_t>(A, r_beg + r_chunk);
+            for (int pass = 0; pass < 2; ++pass) {
+                const ExpertMatrixDeviceView proj_bank = (pass == 0) ? bank.gate_up : bank.up;
+                std::byte* w1_ptr                      = (pass == 0) ? stage_buf : nullptr;
+                std::byte* w3_ptr                      = (pass == 1) ? stage_buf : nullptr;
+                launch_pre_one(proj_bank, r_beg, r_end, stage_buf, false);
+                launch_gemm_groups(w1_ptr, w3_ptr, r_beg, r_end, pass, pass + 1);
             }
         }
     } else {
-        for (int b = b_lo; b <= active_hi; ++b) {
-            GroupedRoutingBuffers bgrp = grp;
-            bgrp.bucket                = b;
-            const std::int32_t j_max   = std::min<std::int32_t>(tiles.columns[b], tokens);
-            const std::size_t rows_per_proj =
-                (two_proj_bytes <= cap_bytes) ? static_cast<std::size_t>(A) : max_rows_dual;
-            const std::int32_t r_chunk =
-                (two_proj_bytes <= cap_bytes)
-                    ? A
-                    : std::max<std::int32_t>(1, static_cast<std::int32_t>(rows_per_proj) - j_max);
-            const std::size_t half_bytes = rows_per_proj * static_cast<std::size_t>(row_stride);
-            std::byte* x_w1_buf          = stage_buf;
-            std::byte* x_w3_buf          = stage_buf + ((half_bytes + 15U) & ~std::size_t{15U});
+        // Unified multi-bucket L2-resident chunking across ALL active INT8 buckets!
+        // Cuts chunk/pretransform launches by 3x and eliminates partial-wave splits between buckets.
+        const std::size_t rows_per_proj =
+            (two_proj_bytes <= cap_bytes) ? static_cast<std::size_t>(A) : max_rows_dual;
+        const std::int32_t r_chunk =
+            (two_proj_bytes <= cap_bytes)
+                ? A
+                : std::max<std::int32_t>(1, static_cast<std::int32_t>(rows_per_proj) - j_max_all);
+        const std::size_t half_bytes = rows_per_proj * static_cast<std::size_t>(row_stride);
+        std::byte* x_w1_buf          = stage_buf;
+        std::byte* x_w3_buf          = stage_buf + ((half_bytes + 15U) & ~std::size_t{15U});
 
-            for (std::int32_t r_beg = 0; r_beg < A; r_beg += r_chunk) {
-                const std::int32_t r_end = std::min<std::int32_t>(A, r_beg + r_chunk);
-                exl3_pretransform_x_s8_fused_kernel<<<grid_pre, 256, pre_smem_dual, stream>>>(
-                    x, bank.gate_up, bank.up, bgrp, r_beg, r_end, x_w1_buf, x_w3_buf, row_stride, H,
-                    cache_smem_dual);
-                CUDA_CHECK(cudaGetLastError());
-                launch_bucket_gemm(b, x_w1_buf, x_w3_buf, r_beg, r_end, 0, 2);
-            }
+        for (std::int32_t r_beg = 0; r_beg < A; r_beg += r_chunk) {
+            const std::int32_t r_end = std::min<std::int32_t>(A, r_beg + r_chunk);
+            launch_pre_fused(r_beg, r_end, x_w1_buf, x_w3_buf);
+            launch_gemm_groups(x_w1_buf, x_w3_buf, r_beg, r_end, 0, 2);
         }
     }
 }
 
 void launch_exl3_i8_down_buckets(__half* mid_had, std::byte* mid_s8_opt, std::int32_t tokens,
                                  const ExpertBankDeviceView& bank, const GroupedRoutingBuffers& grp,
-                                 const ExpertTiles& tiles, int b_lo, int b_hi,
+                                 const ExpertTiles& tiles, int b_lo, int b_hi, int b_cache_start,
                                  const MoeFfnSpec& ffn, float* routed_sum, int row_window,
                                  int sm_count, int device_id, cudaStream_t stream) {
     int active_hi = b_lo;
@@ -1306,40 +1401,41 @@ void launch_exl3_i8_down_buckets(__half* mid_had, std::byte* mid_s8_opt, std::in
     const bool use_compact       = (mid_s8_opt != nullptr);
     std::byte* mid_s8_dst        = use_compact ? mid_s8_opt : reinterpret_cast<std::byte*>(mid_had);
     const std::int32_t s8_stride = use_compact ? (I + 16) : (I * static_cast<std::int32_t>(sizeof(__half)));
-    const int grid_q             = std::max(1, sm_count * 6);
-    const std::size_t q_sm       = static_cast<std::size_t>(I) * sizeof(__half);
+    const bool reg_cache_i       = (I <= 2560);
+    const int grid_q             = std::max(1, sm_count * (reg_cache_i ? 8 : 6));
+    const std::size_t q_sm       = reg_cache_i ? 0U : (static_cast<std::size_t>(I) * sizeof(__half));
 
-    exl3_quantize_mid_row_s8_kernel<<<grid_q, 128, q_sm, stream>>>(
-        mid_had, mid_s8_dst, s8_stride, grp, b_lo, active_hi, I);
+    if (reg_cache_i) {
+        exl3_quantize_mid_row_s8_kernel<true><<<grid_q, 128, 0, stream>>>(
+            mid_had, mid_s8_dst, s8_stride, grp, b_lo, active_hi, I);
+    } else {
+        exl3_quantize_mid_row_s8_kernel<false><<<grid_q, 128, q_sm, stream>>>(
+            mid_had, mid_s8_dst, s8_stride, grp, b_lo, active_hi, I);
+    }
     CUDA_CHECK(cudaGetLastError());
 
+    int b64_hi = b_lo - 1;
+    for (int b = b_lo; b <= active_hi; ++b) {
+        if (tiles.columns[b] <= 64) { b64_hi = b; }
+        else { break; }
+    }
+    const int b128_lo    = b64_hi + 1;
     const int grid_dn64  = std::max(1, sm_count * 6);
     const int grid_dn128 = std::max(1, sm_count * 4);
-    for (int b = b_lo; b <= active_hi; ++b) {
-        GroupedRoutingBuffers bgrp = grp;
-        bgrp.bucket                = b;
-        const int tile_m           = tiles.columns[b];
-        const bool is_streaming    = (b < 5);
 
-        dispatch_exl3_cfg(ffn.down_qtype, ffn.down_layout, [&]<int Bits, bool NMajor>() {
-            auto launch_one = [&]<int TM, bool Strm>() {
-                constexpr auto kKernel = exl3_grouped_i8_down_kernel<Bits, NMajor, TM, Strm>;
-                const int smem_b =
-                    common::prepare_shared<sizeof(Exl3I8K64Smem<Bits, NMajor, TM>), kKernel>(
-                        device_id);
-                kKernel<<<(TM == 64 ? grid_dn64 : grid_dn128), 256, smem_b, stream>>>(
-                    mid_s8_dst, s8_stride, bank.down, bgrp, routed_sum, ffn.hidden, I, row_window);
-            };
-            if (tile_m <= 64) {
-                if (is_streaming) { launch_one.template operator()<64, true>(); }
-                else { launch_one.template operator()<64, false>(); }
-            } else {
-                if (is_streaming) { launch_one.template operator()<128, true>(); }
-                else { launch_one.template operator()<128, false>(); }
-            }
-        });
-        CUDA_CHECK(cudaGetLastError());
-    }
+    dispatch_exl3_cfg(ffn.down_qtype, ffn.down_layout, [&]<int Bits, bool NMajor>() {
+        auto launch_group = [&]<int TM>(int exec_lo, int exec_hi) {
+            constexpr auto kKernel = exl3_grouped_i8_down_kernel<Bits, NMajor, TM>;
+            const int smem_b =
+                common::prepare_shared<sizeof(Exl3I8K64Smem<Bits, NMajor, TM>), kKernel>(device_id);
+            kKernel<<<(TM == 64 ? grid_dn64 : grid_dn128), 256, smem_b, stream>>>(
+                mid_s8_dst, s8_stride, bank.down, grp, exec_lo, exec_hi, b_cache_start, routed_sum,
+                ffn.hidden, I, row_window);
+        };
+        if (b64_hi >= b_lo) { launch_group.template operator()<64>(b_lo, b64_hi); }
+        if (b128_lo <= active_hi) { launch_group.template operator()<128>(b128_lo, active_hi); }
+    });
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace
@@ -1356,12 +1452,13 @@ void launch_exl3_routed_moe(const __nv_bfloat16* x, std::int32_t tokens,
                             cudaStream_t stream) {
     const std::int32_t H = spec.ffn.hidden;
 
-    // Choose row_window for Down projection so active routed_sum slice fits comfortably in L2
-    // (<= 60% of L2) to eliminate L2-missing RMW atomicAdd storms at T=1024..4096.
+    // Choose row_window for Down projection so active routed_sum slice fits in ~3/4 of L2
+    // (~18 MiB on GB10 24 MiB L2); streaming w2 uses explicit L2::evict_first so routed_sum +
+    // mid_s8 stay pinned in L2 without excessive mid_s8 window passes.
     const std::size_t sum_bytes = static_cast<std::size_t>(tokens) * H * sizeof(float);
     const std::int32_t h_blks   = H >> 7;
     std::int32_t row_window     = h_blks;
-    if (l2_bytes > 0U && sum_bytes > (l2_bytes / 2U)) {
+    if (l2_bytes > 0U && sum_bytes > (l2_bytes * 3U / 4U)) {
         const std::size_t bytes_per_blk = static_cast<std::size_t>(tokens) * 128U * sizeof(float);
         const std::size_t max_blks =
             std::max<std::size_t>(1U, (l2_bytes * 3U / 4U) / std::max<std::size_t>(bytes_per_blk, 1U));
@@ -1369,31 +1466,35 @@ void launch_exl3_routed_moe(const __nv_bfloat16* x, std::int32_t tokens,
     }
 
     // Regime 1: Tiny-T Decode (T <= 8 and partial_gu available):
-    // K-parallel GateUp + PDL-overlapped L2 Finalize + Coalesced-KMajor Split-K Down.
+    // PDL-chained Grouping -> GateUp (with fused routed_sum zeroing) -> Fused Finalize-GU + Down!
     if (sc.partial_gu != nullptr) {
-        launch_moe_grouping(route_ids, route_weights, tokens, spec.experts, spec.top_k, 8, subset,
-                            validity, hit_counter, sc.grp, stream);
-        launch_zero_fp32_buffer(sc.routed_sum, static_cast<std::size_t>(tokens) * H, stream);
-        launch_exl3_small_t_gate_up(x, bank, sc.grp, spec.ffn, sc.partial_gu, sc.mid_had, sm_count,
-                                    stream);
-        launch_exl3_small_t_down(sc.mid_had, bank, sc.grp, spec.ffn, sc.routed_sum, sm_count,
-                                 stream);
+        const bool grp_pdl = launch_moe_grouping(
+            route_ids, route_weights, tokens, spec.experts, spec.top_k, 8, subset, validity,
+            hit_counter, sc.grp, stream, false, true);
+        launch_exl3_small_t_gate_up(x, tokens, bank, sc.grp, spec.ffn, sc.partial_gu,
+                                    sc.routed_sum, grp_pdl, sm_count, stream);
+        launch_exl3_small_t_down(sc.partial_gu, tokens, spec.top_k, bank, sc.grp, spec.ffn,
+                                 sc.routed_sum, sm_count, stream);
     } else {
-        // Regime 2 & 3: Empirical GB10 2-Regime Per-Expert Bucketing!
-        //   b0: m in [1, 8]     -> TileM=8   FP16 TC (fused single-pass w1+w3, KStage=4)
-        //   b1: m in [9, 16]    -> TileM=16  FP16 TC (fused single-pass w1+w3, KStage=2)
-        //   b2: m in [17, 24]   -> TileM=32  FP16 TC (fused single-pass w1+w3, KStage=1)
-        //   b3: m in [25, 64]   -> TileM=64  INT8 TC (K=64, 3 CTAs/SM, streaming weights)
-        //   b4: m in [65, 128]  -> TileM=128 INT8 TC (K=64, 2 CTAs/SM, empty-warp skip, streaming)
-        //   b5: m > 128         -> TileM=128 INT8 TC (K=64, 2 CTAs/SM, cached weights for hot experts)
+        // Regime 2 & 3: Empirical GB10 2-Regime Per-Expert Bucketing:
+        //   AllowA8 (use_tile128):
+        //     b0: m in [1, 8]     -> TileM=8   FP16 TC (fused single-pass w1+w3, KStage=4)
+        //     b1: m in [9, 16]    -> TileM=16  FP16 TC (fused single-pass w1+w3, KStage=2)
+        //     b2: m in [17, 64]   -> TileM=64  INT8 TC (register-direct, 4 CTAs/SM, streaming)
+        //     b3: m in [65, 128]  -> TileM=128 INT8 TC (register-direct, 2 CTAs/SM, streaming)
+        //     b4: m > 128         -> TileM=128 INT8 TC (register-direct, 2 CTAs/SM, L2 retained)
+        //     b5: unused sentinel (upper[4] = INT_MAX)
         const bool allow_gu_i8 = (spec.ffn.gate_up_policy != ActivationPolicy::A16Only);
         const bool allow_dn_i8 = (spec.ffn.down_policy != ActivationPolicy::A16Only) &&
                                  (static_cast<std::size_t>(spec.ffn.intermediate) * sizeof(__half) <=
                                   48U * 1024U);
         const bool use_tile128 = allow_gu_i8 && allow_dn_i8;
         const ExpertTiles tiles =
-            use_tile128 ? ExpertTiles{{8, 16, 24, 64, 128}, {8, 16, 32, 64, 128, 128}}
+            use_tile128 ? ExpertTiles{{8, 16, 64, 128, INT_MAX}, {8, 16, 64, 128, 128, 128}}
                         : ExpertTiles{{8, 16, 32, 48, 64}, {8, 16, 32, 64, 64, 64}};
+        const int i8_b_lo       = use_tile128 ? 2 : 3;
+        const int i8_b_hi       = use_tile128 ? 4 : 5;
+        const int i8_cache_b    = use_tile128 ? 4 : 5;
 
         launch_moe_grouping(route_ids, route_weights, tokens, spec.experts, spec.top_k, 0, subset,
                             validity, hit_counter, sc.grp, stream);
@@ -1408,7 +1509,7 @@ void launch_exl3_routed_moe(const __nv_bfloat16* x, std::int32_t tokens,
                 ? sc.x_stage_bytes
                 : sc.routed_sum_bytes;
 
-        const int f16_gu_end = allow_gu_i8 ? 3 : ExpertTiles::count;
+        const int f16_gu_end = allow_gu_i8 ? i8_b_lo : ExpertTiles::count;
         for (int b = 0; b < f16_gu_end; ++b) {
             if (b > 0 && tokens <= tiles.upper[b - 1]) { break; }
             GroupedRoutingBuffers bgrp = sc.grp;
@@ -1416,16 +1517,16 @@ void launch_exl3_routed_moe(const __nv_bfloat16* x, std::int32_t tokens,
             launch_exl3_grouped_f16_gate_up(x, bank, bgrp, spec.ffn, sc.mid_had, tiles.columns[b],
                                             sm_count, device_id, stream);
         }
-        if (allow_gu_i8 && tokens > tiles.upper[2]) {
-            launch_exl3_i8_gate_up_buckets(x, tokens, spec, bank, sc.grp, tiles, 3, 5, sc.mid_had,
-                                           stage_buf, stage_bytes, sm_count, l2_bytes, device_id,
-                                           stream);
+        if (allow_gu_i8 && tokens > tiles.upper[i8_b_lo - 1]) {
+            launch_exl3_i8_gate_up_buckets(x, tokens, spec, bank, sc.grp, tiles, i8_b_lo, i8_b_hi,
+                                           i8_cache_b, sc.mid_had, stage_buf, stage_bytes, sm_count,
+                                           l2_bytes, device_id, stream);
         }
 
         // Zero routed_sum AFTER GateUp (so GateUp freely reuses routed_sum as L2 x_s8 staging!)
         launch_zero_fp32_buffer(sc.routed_sum, static_cast<std::size_t>(tokens) * H, stream);
 
-        const int f16_dn_end = allow_dn_i8 ? 3 : ExpertTiles::count;
+        const int f16_dn_end = allow_dn_i8 ? i8_b_lo : ExpertTiles::count;
         for (int b = 0; b < f16_dn_end; ++b) {
             if (b > 0 && tokens <= tiles.upper[b - 1]) { break; }
             GroupedRoutingBuffers bgrp = sc.grp;
@@ -1433,10 +1534,10 @@ void launch_exl3_routed_moe(const __nv_bfloat16* x, std::int32_t tokens,
             launch_exl3_grouped_f16_down(sc.mid_had, bank, bgrp, spec.ffn, sc.routed_sum,
                                          tiles.columns[b], row_window, sm_count, device_id, stream);
         }
-        if (allow_dn_i8 && tokens > tiles.upper[2]) {
-            launch_exl3_i8_down_buckets(sc.mid_had, sc.mid_s8, tokens, bank, sc.grp, tiles, 3, 5,
-                                        spec.ffn, sc.routed_sum, row_window, sm_count, device_id,
-                                        stream);
+        if (allow_dn_i8 && tokens > tiles.upper[i8_b_lo - 1]) {
+            launch_exl3_i8_down_buckets(sc.mid_had, sc.mid_s8, tokens, bank, sc.grp, tiles, i8_b_lo,
+                                        i8_b_hi, i8_cache_b, spec.ffn, sc.routed_sum, row_window,
+                                        sm_count, device_id, stream);
         }
     }
 

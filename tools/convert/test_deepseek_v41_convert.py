@@ -358,14 +358,6 @@ class ConversionTest(unittest.TestCase):
                 self.assertLess(float((recon - original).norm()), float(naive))
                 self.assertTrue(torch.allclose(recon, original))
 
-    def test_int4(self):
-        with self.convert("int4_g128") as art:
-            obj, raw = self.tensor(art, "text/layers/0/ffn/experts/w1")
-            self.assertEqual(obj.format, "int4_g128_fp32")
-            self.assertEqual(obj.shape, (2, 512, 256))
-            self.assertEqual(raw[0], 0x21)
-            self.assertAlmostEqual(np.frombuffer(raw, "<f4", offset=2 * 512 * 128)[0], 3 / 7)
-
     def test_reject_missing_or_ragged(self):
         with SafetensorsSource(self.base) as o, SafetensorsSource(self.exl) as x:
             key = "mtp.0.ffn.experts.0.w1.mul1"

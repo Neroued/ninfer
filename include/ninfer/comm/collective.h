@@ -35,7 +35,7 @@ enum class Collective : std::uint8_t {
 
 enum class CommSelectionMode : std::uint8_t {
     Auto,     // Select highest-priority applicable target plugin for (Group, Locality, Requirements)
-    Explicit, // Exact match by plugin name (e.g. "noop", "nccl", "roce_verbs", "ivcore30_ll256", "ixccl")
+    Explicit, // Exact match by registered plugin name
 };
 
 struct CommSelectionPolicy {
@@ -159,7 +159,7 @@ struct GroupRequirements {
 
 void merge_group_requirements(std::vector<GroupRequirements>& target, GroupRequirements req);
 
-// Abstract L1 collective/P2P group implemented by noop, NCCL, RoCE verbs, IXCCL, or supernode plugins.
+// Abstract L1 collective/P2P group implemented by transport plugins.
 // Never exposes hardware capability queries (supports_*()); upfront GroupRequirements + prepare/connect
 // validate every contract at startup.
 class CollectiveGroup {
@@ -198,8 +198,7 @@ public:
     [[nodiscard]] virtual SymmetricWindowHandle register_window(MemorySpan local_span) = 0;
     virtual void unregister_window(SymmetricWindowHandle handle) noexcept              = 0;
 
-    // Allocates and registers a transport-optimal symmetric window (e.g. ncclMemAlloc +
-    // ncclCommWindowRegister for NCCL/ixCCL Device API, or DeviceBuffer + MR for RoCE verbs).
+    // Allocates and registers a symmetric window using the transport's native memory API.
     [[nodiscard]] virtual SymmetricWindowHandle alloc_symmetric_window(std::size_t /*bytes*/,
                                                                        std::int32_t /*device_id*/) {
         throw std::logic_error(

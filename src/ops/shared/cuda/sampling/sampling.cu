@@ -3,6 +3,7 @@
 #include "ninfer/ops/sampling.h"
 #include "common/base/operands.h"
 #include "common/numeric/math.h"
+#include "common/target_hardware.h"
 #include "shared/cuda/primitives/convert.cuh"
 #include "shared/cuda/primitives/launch.h"
 #include "shared/cuda/primitives/memory.cuh"
@@ -2029,17 +2030,15 @@ __device__ float exact_proposal_mass(SparseProposalView proposal, int row, int c
         const float prob = __shfl_sync(0xffffffffU, q, j);
         if (token == other) { mass += prob; }
     };
-#if defined(NINFER_TARGET_SPARK)
     // The usual proposal fits in one warp. Keep the same order of additions
     // as the chunked path, including repeated IDs.
     if (width == kSamplerCandidateCap) {
         const int id  = lane < width ? proposal.ids.at(row, col)[lane] : -1;
         const float q = id >= 0 ? proposal.q.at(row, col)[lane] : 0.0F;
-#    pragma unroll
+#pragma unroll
         for (int j = 0; j < kSamplerCandidateCap; ++j) { match(id, q, j); }
         return mass;
     }
-#endif
     for (int start = 0; start < width; start += 32) {
         const int i   = start + lane;
         const int id  = i < width ? proposal.ids.at(row, col)[i] : -1;
@@ -3587,14 +3586,6 @@ void increment_token_counts_batch(const Tensor& token_ids, const Tensor& valid_c
 
 namespace {
 
-#if defined(NINFER_TARGET_SPARK)
-constexpr bool kRegisterPrefix  = true;
-constexpr bool kNarrowMarkovMma = true;
-#else
-constexpr bool kRegisterPrefix  = false;
-constexpr bool kNarrowMarkovMma = false;
-#endif
-
 constexpr int kMarkovTile = 256;
 using KeyWord             = unsigned long long;
 using Bf                  = __nv_bfloat16;
@@ -3640,7 +3631,7 @@ __device__ __forceinline__ void markov_mma(float* d, unsigned a, unsigned b, uns
 
 // A warp owns 32 vocabulary rows. Across batch tiles, adjacent CTAs consume
 // the same head before advancing to the next tile.
-template <int Columns>
+template <int Columns, bool StreamHead>
 __device__ __forceinline__ void markov_project(const MarkovArgs& a, int start, int batch, int n,
                                                float* scores) {
     constexpr int stride = kMarkovTile + 4;
@@ -3659,9 +3650,7 @@ __device__ __forceinline__ void markov_project(const MarkovArgs& a, int start, i
             const auto* p = reinterpret_cast<const uint4*>(a.head) +
                             static_cast<std::int64_t>(v) * 32 + slice + lane;
             auto& x = head[i];
-            // Eight-column tiles issue more requests for each head row.
-            // Stream through L1 while adjacent CTAs share the row via L2.
-            if constexpr (Columns == 8) {
+            if constexpr (StreamHead) {
                 x = __ldcs(p);
             } else {
                 asm("ld.global.L2::128B.v4.u32 {%0,%1,%2,%3}, [%4];"
@@ -3799,7 +3788,7 @@ __device__ __forceinline__ void markov_select(const MarkovArgs& a, int b, int st
     if (lane < a.cap) { out[lane] = result; }
 }
 
-enum class MarkovProjection { Generic, Warp, Mma };
+enum class MarkovProjection { Generic, Warp, Mma, StreamingMma };
 
 template <int Columns, MarkovProjection Projection>
 __global__ void markov_partial(MarkovArgs a, int offset, int batch, int blocks, KeyWord* partial) {
@@ -3832,8 +3821,9 @@ __global__ void markov_partial(MarkovArgs a, int offset, int batch, int blocks, 
                 if (!lane) scores[c][v] = val;
             }
         }
-    } else if constexpr (Projection == MarkovProjection::Mma) {
-        markov_project<Columns>(a, start, offset + first, n, scores[0]);
+    } else if constexpr (Projection != MarkovProjection::Generic) {
+        markov_project<Columns, Projection == MarkovProjection::StreamingMma>(
+            a, start, offset + first, n, scores[0]);
     } else {
         const int v = start + threadIdx.x;
         for (int j = 0; j < n; ++j) {
@@ -3860,7 +3850,7 @@ __global__ void markov_partial(MarkovArgs a, int offset, int batch, int blocks, 
 
 // A lane owns a sorted list. Ties among lists always favor the lower
 // lane because consecutive lists cover increasing ranges of global IDs.
-template <int Cached, bool Shift = false>
+template <int Cached>
 __device__ KeyWord markov_merge_warp(KeyWord* prefix, const KeyWord* list, int count) {
     const int lane = threadIdx.x & 31;
     int cursor     = 0;
@@ -3872,14 +3862,14 @@ __device__ KeyWord markov_merge_warp(KeyWord* prefix, const KeyWord* list, int c
             if constexpr (Cached == kSamplerCandidateCap)
                 k = prefix[cursor];
             else
-                k = cursor < Cached ? prefix[Shift ? 0 : cursor] : list[cursor];
+                k = cursor < Cached ? prefix[0] : list[cursor];
         }
         const auto score    = static_cast<unsigned>(k >> 32);
         const unsigned best = __reduce_max_sync(0xffffffffU, score);
         const auto winner   = __ffs(__ballot_sync(0xffffffffU, score == best)) - 1;
         const auto key      = __shfl_sync(0xffffffffU, k, winner);
         if (lane == j) { result = key; }
-        if constexpr (Shift) {
+        if constexpr (Cached != kSamplerCandidateCap) {
             // Fixed indices keep the prefix in registers. Only the winning
             // lane consumes an entry. Skewed lists fall back to global memory.
             if (lane == winner) {
@@ -3897,8 +3887,7 @@ __global__ void markov_merge(MarkovArgs a, const KeyWord* in, int parts, KeyWord
     constexpr int cached = 5;
     constexpr int warps  = Threads / 32;
     constexpr int cap    = kSamplerCandidateCap;
-    __shared__ KeyWord shared_prefix[Threads][cached];
-    KeyWord local_prefix[cached]{};
+    KeyWord prefix[cached]{};
     __shared__ KeyWord winners[warps][cap];
     const int b    = offset + blockIdx.x;
     const int tid  = threadIdx.x;
@@ -3911,7 +3900,6 @@ __global__ void markov_merge(MarkovArgs a, const KeyWord* in, int parts, KeyWord
         return;
     }
     const auto* list = in + (static_cast<std::int64_t>(blockIdx.x) * parts + tid) * width;
-    auto* prefix     = kRegisterPrefix ? local_prefix : shared_prefix[tid];
     // Most lists contribute at most one key. Stage only the leading prefix,
     // following the original list on skewed distributions.
     SoftmaxMass mass;
@@ -3927,7 +3915,7 @@ __global__ void markov_merge(MarkovArgs a, const KeyWord* in, int parts, KeyWord
         mass            = block_softmax_mass<Threads>(mass, tau);
         if (!tid) { write_mass(mass.sum, result + cap, true); }
     }
-    const auto key = markov_merge_warp<cached, kRegisterPrefix>(prefix, list, parts - warp * 32);
+    const auto key = markov_merge_warp<cached>(prefix, list, parts - warp * 32);
     if (lane < cap) { winners[warp][lane] = key; }
     __syncthreads();
     if (warp == 0) {
@@ -4050,12 +4038,24 @@ void dspark_markov_candidates(const Tensor& base, const Tensor& embed, const Wei
             launch.template operator()<4, MarkovProjection::Warp>();
         } else if (n <= 8) {
             launch.template operator()<8, MarkovProjection::Warp>();
-        } else if (kNarrowMarkovMma && !(plan.partials <= 256 && n > 16 && n <= 32)) {
-            launch.template operator()<8, MarkovProjection::Mma>();
         } else {
-            // Keep two 16-column tiles for the smaller shard. Four narrow
-            // tiles increased tail latency in this range on GB10.
-            launch.template operator()<16, MarkovProjection::Mma>();
+            const auto& hw    = target_chip_profile(dev);
+            const int sms     = exec.multiprocessor_count();
+            const int tiles8  = div_up(n, 8);
+            const int tiles16 = div_up(n, 16);
+            // Eight columns give each warp one selection pass. Split short grids
+            // for parallelism. Otherwise budget one cold head read plus the extra
+            // L2 requests from splitting (a half-empty last tile costs no split).
+            const int grid16 = plan.partials * tiles16;
+            if (grid16 >= 2 * sms && (1 + tiles8 - tiles16) * hw.hbm_bw_gbps > hw.l2_bw_gbps) {
+                launch.template operator()<16, MarkovProjection::Mma>();
+            } else if (plan.partials * tiles8 < 16 * sms) {
+                // Prefetch the next 64 bytes on short grids. The measured
+                // crossover to streaming loads is about 16 CTAs per SM.
+                launch.template operator()<8, MarkovProjection::Mma>();
+            } else {
+                launch.template operator()<8, MarkovProjection::StreamingMma>();
+            }
         }
         if (plan.partials == 1) { continue; }
         if (cap > 1 && plan.partials <= 512) {

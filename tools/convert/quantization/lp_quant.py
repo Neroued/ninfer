@@ -244,6 +244,7 @@ def quantize(
     return_diagnostics=False,
     moments_only=False,
     top01_threshold=None,
+    compute_percentiles=True,
 ):
     """Run the ABI on the input device. Return codes, scales and optional statistics."""
     if weight.dtype not in (torch.bfloat16, torch.float32) or weight.ndim != 2:
@@ -310,6 +311,7 @@ def quantize(
             threshold,
             return_diagnostics,
             moments_only,
+            compute_percentiles,
         )
     codes = torch.empty(
         (n, k // 2 if alignment > 1 else k),
@@ -357,7 +359,14 @@ def quantize(
     if buffers is not None:
         values = tuple(getattr(moments, field) for field, _ in moments._fields_)
         stats = (
-            QuantDiagnostics(*values, threshold, eta, chop, _p95(eta), _p95(chop))
+            QuantDiagnostics(
+                *values,
+                threshold,
+                eta,
+                chop,
+                _p95(eta) if compute_percentiles else 0.0,
+                _p95(chop) if compute_percentiles else 0.0,
+            )
             if return_diagnostics
             else values[:5]
         )
@@ -556,6 +565,7 @@ def _portable(
     threshold,
     diagnostics,
     moments_only,
+    compute_percentiles=True,
 ):
     n, k = weight.shape
     fp4 = kind == "fp4_g256"
@@ -607,7 +617,14 @@ def _portable(
     result = tuple(totals[:5]) if moments_only else None
     if diagnostics:
         eta, chop = torch.cat(etas), torch.cat(chops)
-        result = QuantDiagnostics(*totals, threshold, eta, chop, _p95(eta), _p95(chop))
+        result = QuantDiagnostics(
+            *totals,
+            threshold,
+            eta,
+            chop,
+            _p95(eta) if compute_percentiles else 0.0,
+            _p95(chop) if compute_percentiles else 0.0,
+        )
     return (
         torch.cat(codes).view(n, -1),
         torch.cat(scales).view((n, -1) if fp4 else (n,)),

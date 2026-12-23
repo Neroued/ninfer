@@ -22,6 +22,7 @@ def quantize_int8_row(
     allow_neg_scale: bool = True,
     return_diagnostics: bool = False,
     top01_threshold: float | None = None,
+    compute_percentiles: bool = True,
 ) -> Int8RowWords | tuple[Int8RowWords, QuantDiagnostics]:
     """Default to asym_flip_maxabs, preferring positive scale on a tie."""
     flags = SYMMETRIC if symmetric else ALLOW_NEG_SCALE if allow_neg_scale else 0
@@ -31,6 +32,7 @@ def quantize_int8_row(
         flags=flags | MAXABS_ONLY,
         return_diagnostics=return_diagnostics,
         top01_threshold=top01_threshold,
+        compute_percentiles=compute_percentiles,
     )
     words = Int8RowWords(codes, scales)
     return (words, diag) if return_diagnostics else words

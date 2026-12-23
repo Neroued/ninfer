@@ -219,8 +219,8 @@ class ArtifactWriter:
             if count <= 0:
                 raise OSError(f"short write at file offset {offset}")
             view = view[count:]
+            self._writeback.written(fd, count, offset=offset)
             offset += count
-            self._writeback.written(fd, count)
 
     def _write_range(self, offset: int, data: memoryview) -> None:
         cursor = 0

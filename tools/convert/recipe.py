@@ -403,6 +403,7 @@ class Recipe:
         rows_per_chunk=None,
         source_cache_bytes=SOURCE_CACHE_BYTES,
         reader=None,
+        writer=None,
     ) -> PreparedRecipe:
         weights = []
         fragments = {name: [] for name in self.selections}
@@ -514,6 +515,7 @@ class Recipe:
                 auxiliary_overrides=self.auxiliary_overrides,
                 source_cache_bytes=source_cache_bytes,
                 reader=reader,
+                writer=writer,
             )
             try:
                 prepared = selection.method(request)

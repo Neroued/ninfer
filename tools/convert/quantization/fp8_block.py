@@ -21,6 +21,7 @@ def _fp32_block_diagnostics(
     words: torch.Tensor,
     scales: torch.Tensor,
     top01_threshold: float | None = None,
+    compute_percentiles: bool = True,
 ) -> QuantDiagnostics:
     threshold = (
         estimate_top01_threshold(groups) if top01_threshold is None else float(top01_threshold)
@@ -43,8 +44,8 @@ def _fp32_block_diagnostics(
         top01_threshold=threshold,
         unit_eta=eta,
         unit_peak_chop=chop,
-        eta_p95=_p95(eta),
-        peak_chop_p95=_p95(chop),
+        eta_p95=_p95(eta) if compute_percentiles else 0.0,
+        peak_chop_p95=_p95(chop) if compute_percentiles else 0.0,
     )
 
 
@@ -55,6 +56,7 @@ def quantize_blocks(
     phase_mode: str = "maxabs",
     return_diagnostics: bool = False,
     top01_threshold: float | None = None,
+    compute_percentiles: bool = True,
 ) -> BlockScaledFp8Words | tuple[BlockScaledFp8Words, QuantDiagnostics]:
     """Encode BF16/FP32 ``[N,K]`` values; both axes contain complete 128 tiles."""
 
@@ -85,13 +87,16 @@ def quantize_blocks(
         words = z.clamp(-448, 448).to(torch.float8_e4m3fn).view(torch.uint8)
         words[peak == 0] = 0
         if return_diagnostics:
-            diag = _fp32_block_diagnostics(groups, words, scales, top01_threshold)
+            diag = _fp32_block_diagnostics(
+                groups, words, scales, top01_threshold, compute_percentiles
+            )
     else:
         encoded = quantize_fp32_rows(
             groups,
             phase_mode=phase_mode,
             return_diagnostics=return_diagnostics,
             top01_threshold=top01_threshold,
+            compute_percentiles=compute_percentiles,
         )
         if return_diagnostics:
             encoded, diag = encoded

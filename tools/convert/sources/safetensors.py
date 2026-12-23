@@ -41,8 +41,13 @@ class TensorInfo:
     bytes: int
 
 
+_MAX_OPEN_FDS = 32
+_DISCARD_BATCH_BYTES = 128 * 1024 * 1024
+_READAHEAD_KEEP_BYTES = 16 * 1024 * 1024
+
+
 class SafetensorsSource:
-    """Read bounded flat regions; retain only a small set of file descriptors."""
+    """Read bounded flat regions; retain a bounded LRU of file descriptors."""
 
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
@@ -53,6 +58,8 @@ class SafetensorsSource:
         )
         self._headers: dict[Path, dict[str, TensorInfo]] = {}
         self._fds: OrderedDict[Path, int] = OrderedDict()
+        self._discard_ranges: dict[Path, list[tuple[int, int]]] = {}
+        self._discard_bytes: dict[Path, int] = {}
         self.bytes_read = 0
         if self.path.is_file() and self.path.suffix == ".safetensors":
             file = self.path
@@ -115,16 +122,52 @@ class SafetensorsSource:
         except KeyError as error:
             raise ValueError(f"{self.path}: missing source tensor {name!r}") from error
 
+    def _flush_discard(self, path: Path, fd: int, *, keep_tail: bool) -> None:
+        ranges = self._discard_ranges.get(path)
+        if not ranges:
+            self._discard_bytes[path] = 0
+            return
+        ranges.sort()
+        merged: list[tuple[int, int]] = []
+        for begin, end in ranges:
+            if merged and begin <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((begin, end))
+        kept: list[tuple[int, int]] = []
+        kept_bytes = 0
+        if keep_tail and merged:
+            # Keep the tail window intact so sequential kernel readahead is preserved.
+            tail_begin, tail_end = merged[-1]
+            if tail_end - tail_begin <= _READAHEAD_KEEP_BYTES:
+                kept.append(merged.pop())
+                kept_bytes = tail_end - tail_begin
+            else:
+                split = tail_end - _READAHEAD_KEEP_BYTES
+                merged[-1] = (tail_begin, split)
+                kept.append((split, tail_end))
+                kept_bytes = _READAHEAD_KEEP_BYTES
+        for begin, end in merged:
+            discard_cached_pages(fd, begin, end - begin)
+        self._discard_ranges[path] = kept
+        self._discard_bytes[path] = kept_bytes
+
     def _file(self, path: Path) -> int:
         if path in self._fds:
             self._fds.move_to_end(path)
             return self._fds[path]
-        if len(self._fds) == 4:
-            _, fd = self._fds.popitem(last=False)
+        if len(self._fds) == _MAX_OPEN_FDS:
+            evicted_path, fd = self._fds.popitem(last=False)
+            self._discard_ranges.pop(evicted_path, None)
+            self._discard_bytes.pop(evicted_path, None)
             discard_cached_pages(fd)
             os.close(fd)
         fd = os.open(path, os.O_RDONLY)
+        if hasattr(os, "posix_fadvise"):
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_SEQUENTIAL)
         self._fds[path] = fd
+        self._discard_ranges[path] = []
+        self._discard_bytes[path] = 0
         return fd
 
     def read_flat(
@@ -154,12 +197,17 @@ class SafetensorsSource:
         if os.preadv(fd, [raw], offset) != count:
             raise ValueError(f"{name}: short source read")
         self.bytes_read += count
-        discard_cached_pages(fd, offset, count)
+        self._discard_ranges[info.file].append((offset, offset + count))
+        self._discard_bytes[info.file] += count
+        if self._discard_bytes[info.file] >= _DISCARD_BATCH_BYTES:
+            self._flush_discard(info.file, fd, keep_tail=True)
         return torch.frombuffer(raw, dtype=dtype)
 
     def close(self) -> None:
         while self._fds:
-            _, fd = self._fds.popitem()
+            path, fd = self._fds.popitem()
+            self._discard_ranges.pop(path, None)
+            self._discard_bytes.pop(path, None)
             discard_cached_pages(fd)
             os.close(fd)
 

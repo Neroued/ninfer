@@ -64,15 +64,21 @@ def convert(
     chosen_device = torch.device(device)
     if chosen_device.type == "cuda" and not torch.cuda.is_available():
         raise ValueError("CUDA conversion requested but CUDA is unavailable")
-    with ThreadPoolExecutor(
-        max_workers=1, thread_name_prefix="ninfer-convert-read"
-    ) as reader:
+    with (
+        ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="ninfer-convert-read"
+        ) as reader,
+        ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="ninfer-convert-write"
+        ) as writer_pool,
+    ):
         start = time.perf_counter()
         prepared = recipe.prepare(
             device=str(chosen_device),
             rows_per_chunk=rows_per_chunk,
             source_cache_bytes=source_cache_bytes,
             reader=reader,
+            writer=writer_pool,
         )
         preparation_seconds = time.perf_counter() - start
         metadata = {} if name is None else {"name": name}

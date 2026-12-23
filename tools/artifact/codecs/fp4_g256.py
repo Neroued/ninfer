@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Sequence
 
+import numpy as np
 import torch
 
 from ..layouts import row_group_scale_geometry
@@ -33,14 +34,15 @@ def _exact_fp32_scales(
 
 
 def validate_fp4_g256_words(codes: torch.Tensor, scales: torch.Tensor) -> None:
-    if not bool(torch.isfinite(scales).all()) or bool((scales < 0).any()):
+    s_np = scales.detach().cpu().numpy()
+    if not np.isfinite(s_np).all() or (s_np < 0).any():
         raise ValueError("FP4 G256 scales must be nonnegative finite FP32 values")
-    zero_scale = scales == 0
-    if bool(zero_scale.any()):
-        g_codes = codes.reshape(*scales.shape, 128)
+    zero_scale = s_np == 0
+    if zero_scale.any():
+        g_codes = codes.detach().cpu().numpy().reshape(*s_np.shape, 128)
         lo_nz = (g_codes & 0x07) != 0
         hi_nz = ((g_codes >> 4) & 0x07) != 0
-        if bool((zero_scale.unsqueeze(-1) & (lo_nz | hi_nz)).any()):
+        if (zero_scale[..., None] & (lo_nz | hi_nz)).any():
             raise ValueError("a zero FP4 G256 scale requires only signed-zero codes")
 
 

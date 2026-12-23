@@ -1,8 +1,11 @@
 """DeepSeek V4.1 Flash 1214 full-model conversion.
 
-Use --model OFFICIAL --recipe deepseek_v41_spark_exl3 --source exl3=EXL3
-or --model OFFICIAL --recipe deepseek_v41_f4f8. Both include the
-vision and DSpark components. validate_manifests needs only source metadata.
+Usage with the official checkpoint
+
+    --model OFFICIAL --recipe deepseek_v41_f4f8
+    --model OFFICIAL --recipe deepseek_v41_spark_exl3 --source exl3=EXL3
+
+All recipes include vision and DSpark. validate_manifests needs only source metadata.
 """
 
 from __future__ import annotations
@@ -25,7 +28,6 @@ from .sources.safetensors import tensor_source
 
 ARCH = "DeepseekV41ForCausalLM"
 FP4 = "fp4_e2m1_g256_fp32"
-INT4 = "int4_g128_fp32"
 
 
 @dataclass(frozen=True)
@@ -352,8 +354,8 @@ def requantize_mxfp4(request):
     """Decode the original low-nibble-first E2M1 codes once per bounded chunk."""
     source = request.source
     experts, n, k = request.target.shape
-    if source.encoding() != "mxfp4" or request.target.format not in (FP4, INT4):
-        raise ValueError("expected MXFP4 to FP4 G256 or INT4 G128 conversion")
+    if source.encoding() != "mxfp4" or request.target.format != FP4:
+        raise ValueError("expected MXFP4 to FP4 G256 conversion")
     chunk = request.chunk_rows(k * 4)
     levels = torch.tensor(
         [0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6],
@@ -375,17 +377,8 @@ def requantize_mxfp4(request):
                 scales = torch.exp2(words.scales.to(request.device).float() - 127)
                 values = levels[nibbles.long()].reshape(end - begin, -1, 32)
                 values = (values * scales.unsqueeze(-1)).reshape(end - begin, k)
-                if request.target.format == FP4:
-                    result = quantize_fp4_g256(values, scales)
-                    codes, multipliers = result.codes, result.scales
-                else:
-                    groups = values.reshape(end - begin, -1, 128)
-                    multipliers = groups.abs().amax(-1) / 7
-                    divisor = torch.where(multipliers > 0, multipliers, 1.0)
-                    signed = (groups / divisor.unsqueeze(-1)).round().clamp(-8, 7)
-                    digits = signed.to(torch.int8).view(torch.uint8).reshape(end - begin, k) & 15
-                    codes = digits[:, ::2] | (digits[:, 1::2] << 4)
-                output.write_codes(begin, codes.cpu(), multipliers.cpu(), matrix=matrix)
+                result = quantize_fp4_g256(values, scales)
+                output.write_codes(begin, result.codes.cpu(), result.scales.cpu(), matrix=matrix)
 
     return request.job(produce=produce)
 
@@ -458,7 +451,3 @@ def deepseek_v41_spark_exl3(model, recipe, sources):
 
 def deepseek_v41_f4f8(model, recipe, sources):
     _configure(model, recipe, sources, FP4)
-
-
-def deepseek_v41_int4_g128(model, recipe, sources):
-    _configure(model, recipe, sources, INT4)

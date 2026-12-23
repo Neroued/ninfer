@@ -131,7 +131,7 @@ TEST_CASE("dsv41: L0 QType, QuantLayout, KvQuantFormat & 8-plane ContextSchema c
         CHECK(artifact::parse_layout(name) == lay);
     }
 
-    // Spark native 3-track FP4/FP8: exact 28,672 B = 28.00 KiB/page (73 pages / 2 MiB slab)
+    // Native 3-track FP4/FP8: exact 28,672 B = 28.00 KiB/page (73 pages / 2 MiB slab)
     const auto native_fmt = Csa2KvFormat::native_fp4_fp8(32);
     CHECK(native_fmt.swa_slot_bytes(512) == 528);
     CHECK(is_valid_csa2_kv_format(native_fmt, 512, 128));

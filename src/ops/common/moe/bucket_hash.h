@@ -5,7 +5,7 @@
 namespace ninfer::ops::common {
 
 // Full-avalanche bijective Murmur3 finalizer shared bit-for-bit across CPU reference,
-// L2 EPLB bucket partitioner, and all GPU kernels (CUDA SM12x / SM90 / SM100 / ivcore30).
+// L2 EPLB bucket partitioner, and all GPU kernels.
 // Immune to power-of-2 token strides (e.g. MTP5 W=6, DFlash2 W=4/8/16).
 [[nodiscard]]
 #if defined(__CUDACC__)

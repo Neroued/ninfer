@@ -148,6 +148,12 @@ EngineCore::Impl::Impl(EngineConfig cfg, model::ExecutionBackend& be, text::Gram
         pp_size         = config.topology.config.pp_size;
         block_tokens    = config.model_spec.context_schema.block_tokens;
         has_durable_fixed_state = config.model_spec.context_schema.has_durable_state;
+        // Host migrations have an independent transfer stream. They require
+        // device retirement before publishing a newly checkpointed state image.
+        if (config.scheduler.speculative.overlap_retirement &&
+            !config.context_config.host_arena_bytes && has_durable_fixed_state) {
+            flight_window.enable_speculative_retirement_overlap();
+        }
         ewma_h2d_bytes_per_ms      = config.cache_policy.initial_h2d_bytes_per_ms;
         ewma_prefill_tokens_per_ms = config.cache_policy.initial_prefill_tokens_per_ms;
         effective_max_batch     = std::min(config.scheduler.max_batch_size,
@@ -422,7 +428,8 @@ void EngineCore::Impl::remove_active_id(ReplicaState& rep, model::RequestId id) 
         view.request_id             = r.id;
         view.replica_id             = r.replica_id;
         view.phase                  = r.phase;
-        view.finish_reason          = r.finish_reason;
+        view.finish_reason          = r.phase == RequestPhase::Decoding ? FinishReason::None
+                                                                       : r.finish_reason;
         view.prompt_tokens          = r.prompt_len;
         view.cached_prompt_tokens   = r.cached_prompt_tokens;
         view.computed_tokens        = r.kv_computed_tokens;
@@ -490,6 +497,7 @@ void EngineCore::Impl::enter_fatal_state(std::string reason) {
         ninfer::log::error("engine", "fatal backend error latched: " + fatal_error_msg);
     }
     flight_window.clear();
+    retiring_record.reset();
     pending_head_decisions.clear();
     // A failed rank cannot certify DMA retirement. Stop dispatch and settle waiters
     // below, retaining the store's migration pins until backend teardown.
@@ -926,8 +934,32 @@ bool EngineCore::Impl::poll_and_process_outcomes(std::uint64_t now_ns) {
                 continue;
             }
 
-            handle_committed_flight(*finished_flight, now_ns, poll_segment_start_ns);
+            if (finished_flight->tokens_committed) {
+                handle_committed_flight(*finished_flight, now_ns, poll_segment_start_ns);
+                if (retiring_record) {
+                    retiring_record->committed_ns = now_ns;
+                    report_retired_step(*finished_flight, *retiring_record);
+                    retiring_record.reset();
+                }
+            } else {
+                handle_committed_flight(*finished_flight, now_ns, poll_segment_start_ns);
+            }
             if (timing_enabled) { poll_segment_start_ns = steady_now_ns(); }
+        }
+
+        // Authority outputs fix the next input and accepted length. Commit
+        // exactly once without advancing any compute epoch or recycling a slot.
+        // A later target joins background state work even for mapping-only steps.
+        if (auto* flight = flight_window.speculative_commit_candidate();
+            flight && role == ServingRole::Unified &&
+            std::ranges::all_of(flight->envelope.replica_commands, [](const auto& cmd) {
+                return cmd.mode == model::StepMode::SpeculativeVerify ||
+                       cmd.mode == model::StepMode::ZeroSource;
+            }) && std::ranges::any_of(flight->envelope.replica_commands, [](const auto& cmd) {
+                return cmd.mode == model::StepMode::SpeculativeVerify;
+            })) {
+            flight->tokens_committed = true;
+            handle_committed_flight(*flight, now_ns, poll_segment_start_ns);
         }
         return true;
     }
@@ -1007,6 +1039,11 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
             std::string error;
         };
 
+        // A split verification runs the token pass once, then only the resource
+        // pass. in_flight_count counts device references throughout both passes.
+        const bool early = flight.tokens_committed && flight.pending_retirements != 0;
+        const bool retiring = flight.tokens_committed && !early;
+
         // Pass 1: Process ALL replica outcomes across the domain BEFORE deciding whether
         // to promote or discard an optimistic step k+1 (prevents multi-DP premature promote UAF!).
         bool domain_batch_invalidated = false;
@@ -1036,9 +1073,21 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
             }
             if (!cmd_ptr) continue;
 
-            scratch_out_map.clear();
-            scratch_out_map.reserve(out.outputs.size());
-            for (const auto& so : out.outputs) scratch_out_map[so.request_id] = &so;
+            if (!retiring) {
+                scratch_out_map.clear();
+                scratch_out_map.reserve(out.outputs.size());
+                for (const auto& so : out.outputs) scratch_out_map[so.request_id] = &so;
+            } else {
+                // A rejected boundary can be staged again by the next flight.
+                // The old slot remains pinned by step id until this retirement.
+                for (const auto& cap : cmd_ptr->spec_capture_targets) {
+                    auto& req = requests.at(cmd_ptr->work[cap.work_index].request_id);
+                    if (req.pending_spec_capture && req.pending_spec_capture->step_id != flight.step_id) {
+                        for (std::size_t c = 0; c < rep.cp_stores.size(); ++c)
+                            rep.cp_stores[c]->release_spec_checkpoint_slot(req.sequence(c), flight.step_id);
+                    }
+                }
+            }
             auto& out_map = scratch_out_map;
 
             if (!out.ok()) domain_batch_invalidated = true;
@@ -1047,8 +1096,8 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                 auto req_it = requests.find(w.request_id);
                 if (req_it == requests.end()) continue;
                 auto& req = req_it->second;
-                if (req.in_flight_count > 0) --req.in_flight_count;
-                if (req.seq_id != context::kInvalidId) {
+                if (!early && req.in_flight_count > 0) --req.in_flight_count;
+                if (!early && req.seq_id != context::kInvalidId) {
                     const auto fence = current_compute_fence(out.completed_epochs.compute_epoch);
                     rep.store->commit_step(req.seq_id, fence, flight.step_id);
                     for (std::size_t c = 1; c <= req.cp_seq_ids.size(); ++c) {
@@ -1060,6 +1109,28 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                     req.phase == RequestPhase::Failed) {
                     if (req.in_flight_count == 0) {
                         deferred_terminal_erases.push_back(req.id);
+                    }
+                    continue;
+                }
+
+                auto retire_decode = [&] {
+                    publish_completed_blocks(rep, req, flight.step_id);
+                    // A successor may already have reserved a longer write horizon.
+                    if (w.kind != model::SequenceWorkKind::SpecVerify || req.in_flight_count ||
+                        req.seq_id == context::kInvalidId || !block_tokens) return;
+                    const auto keep = ceil_blocks(req.total_tokens(), block_tokens);
+                    const auto trim = current_compute_fence(safe_fence_for_replica(rep.replica_id));
+                    for (std::size_t c = 0; c < rep.cp_stores.size(); ++c)
+                        rep.cp_stores[c]->truncate_sequence(req.sequence(c), keep, trim);
+                };
+                if (retiring) {
+                    if (req.finish_reason != FinishReason::Error &&
+                        req.finish_reason != FinishReason::Cancelled) retire_decode();
+                    if (!req.in_flight_count) {
+                        if (req.finish_reason != FinishReason::None)
+                            pending_finishes.push_back({req.id, req.finish_reason, std::move(req.error)});
+                        else if (req.cancel_requested)
+                            pending_finishes.push_back({req.id, FinishReason::Cancelled, {}});
                     }
                     continue;
                 }
@@ -1105,7 +1176,8 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                     publish_completed_blocks(rep, req, flight.step_id);
 
                     if (req.kv_computed_tokens >= req.prefill_end()) {
-                        req.high_priority_recovery = false;
+                        req.high_priority_recovery       = false;
+                        rep.pp_prefill_completed_in_busy = true;
                         if (req.prefill_done_ns == 0U) req.prefill_done_ns = now_ns;
                         const bool exporting = role == ServingRole::PrefillOnly;
                         if (!exporting) req.phase = RequestPhase::Decoding;
@@ -1277,16 +1349,7 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                     hit_eos = true;
                 }
 
-                // Publish ONLY blocks strictly covered by kv_computed_tokens (zero off-by-one!).
-                publish_completed_blocks(rep, req, flight.step_id);
-
-                if (w.kind == model::SequenceWorkKind::SpecVerify &&
-                    req.seq_id != context::kInvalidId && block_tokens > 0) {
-                    const std::uint32_t keep_blocks = ceil_blocks(req.total_tokens(), block_tokens);
-                    const auto trim = current_compute_fence(safe_fence_for_replica(rep.replica_id));
-                    for (std::size_t c = 0; c < rep.cp_stores.size(); ++c)
-                        rep.cp_stores[c]->truncate_sequence(req.sequence(c), keep_blocks, trim);
-                }
+                if (!early) retire_decode();
 
                 stats.committed_decode_tokens += committed_tokens.size();
                 step_committed_decode += static_cast<std::uint32_t>(committed_tokens.size());
@@ -1325,6 +1388,12 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
 
         // Pass 3: Execute finishes using max(completed_epoch, domain_discard_step, highest_in_flight).
         for (auto& pf : pending_finishes) {
+            if (early) {
+                auto& req = requests.at(pf.id);
+                req.finish_reason = pf.reason;
+                req.error = std::move(pf.error);
+                continue;
+            }
             finish_request_by_id(pf.id, pf.reason,
                                  std::max(completed_epochs.compute_epoch, domain_discard_step),
                                  std::move(pf.error));
@@ -1369,20 +1438,28 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                 rec.timing.present          = true;
                 rec.timing.poll_commit_ns   = flight.poll_commit_ns + commit_delta;
                 rec.timing.schedule_prep_ns = flight.schedule_prep_ns;
-                for (const auto& out : flight.collected_outcomes) {
-                    if (out.timing.present) {
-                        rec.timing.control_wire_ns =
-                            std::max(rec.timing.control_wire_ns, out.timing.control_wire_ns);
-                        rec.timing.stage_launch_ns =
-                            std::max(rec.timing.stage_launch_ns, out.timing.stage_launch_ns);
-                        rec.timing.gpu_active_ns =
-                            std::max(rec.timing.gpu_active_ns, out.timing.gpu_active_ns);
-                    }
-                }
             }
-            observer->on_step_committed(rec);
+            // The benchmark and observers retain the original device-retired
+            // boundary, including timing sent only in the retirement outcome.
+            if (flight.tokens_committed) retiring_record = rec;
+            else report_retired_step(flight, rec);
         }
     }
+
+void EngineCore::Impl::report_retired_step(const InFlightStep& flight, obs::StepCommitRecord& rec) {
+    if (rec.timing.present) {
+        for (const auto& out : flight.collected_outcomes) {
+            if (!out.timing.present) continue;
+            rec.timing.control_wire_ns =
+                std::max(rec.timing.control_wire_ns, out.timing.control_wire_ns);
+            rec.timing.stage_launch_ns =
+                std::max(rec.timing.stage_launch_ns, out.timing.stage_launch_ns);
+            rec.timing.gpu_active_ns =
+                std::max(rec.timing.gpu_active_ns, out.timing.gpu_active_ns);
+        }
+    }
+    observer->on_step_committed(rec);
+}
 
 void EngineCore::Impl::maybe_complete_role_switch() {
         if (!pending_role.has_value()) return;
@@ -1749,11 +1826,14 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                     };
                     context::StateStepAction state_action = context::StateStepAction::Normal;
                     std::optional<PendingOverlapFreeze> candidate_freeze;
-                    if (is_overlap_second && has_durable_fixed_state && block_tokens > 0 &&
-                        req_it->second.phase == RequestPhase::Decoding &&
+                    const bool after_verify = flight_window.has_retiring_verification();
+                    if ((is_overlap_second || after_verify) && has_durable_fixed_state &&
+                        block_tokens > 0 && req_it->second.phase == RequestPhase::Decoding &&
                         req_it->second.in_flight_count == 1U) {
-                        const std::uint32_t step_k_end = req_it->second.kv_computed_tokens + 1U;
-                        if ((step_k_end % block_tokens) == 0U) {
+                        const auto step_k_end = req_it->second.kv_computed_tokens +
+                                                (is_overlap_second ? 1U : 0U);
+                        if (step_k_end && step_k_end % block_tokens == 0U &&
+                            !req_it->second.pending_spec_capture) {
                             const std::uint32_t cap_blk = (step_k_end / block_tokens) - 1U;
                             const bool already_staged = std::ranges::any_of(
                                 req_it->second.pending_state_freezes,
@@ -1902,7 +1982,8 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                     }
                     if (has_durable_fixed_state && block_tokens > 0 &&
                         w_ok.kind == model::SequenceWorkKind::SpecVerify &&
-                        w_ok.draft_budget > 0 && !req_ok.pending_spec_capture.has_value() &&
+                        w_ok.draft_budget > 0 && (!req_ok.pending_spec_capture ||
+                            req_ok.kv_computed_tokens < req_ok.pending_spec_capture->cap_tokens) &&
                         w_ok.src_state_offset != context::kInvalidByteOffset) {
                         const std::uint32_t base_tok   = w_ok.token_offset;
                         const std::uint32_t step_width = w_ok.draft_budget + 1U;
@@ -2089,16 +2170,19 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
                                        (flight_window.in_flight_count() == 1);
 
         SmallVector<std::uint8_t, 8> rep_waiting_prefill(replicas.size(), 0U);
+        SmallVector<std::uint32_t, 8> rep_active_prefill_seqs(replicas.size(), 0U);
         bool any_waiting_prefill       = false;
         bool any_waiting_decode_joiner = false;
         for (std::size_t ri = 0; ri < replicas.size(); ++ri) {
             for (model::RequestId id : replicas[ri].active_ids) {
                 const auto& r = requests.at(id);
                 if (r.cancel_requested || r.blocked_on_grammar()) continue;
-                if (r.phase == RequestPhase::Prefilling &&
-                    (r.kv_scheduled_tokens < r.prefill_end() || r.replay_tokens_pending > 0)) {
-                    rep_waiting_prefill[ri] = 1U;
-                    any_waiting_prefill     = true;
+                if (r.phase == RequestPhase::Prefilling) {
+                    ++rep_active_prefill_seqs[ri];
+                    if (r.kv_scheduled_tokens < r.prefill_end() || r.replay_tokens_pending > 0) {
+                        rep_waiting_prefill[ri] = 1U;
+                        any_waiting_prefill     = true;
+                    }
                 } else if (r.phase == RequestPhase::Decoding && r.in_flight_count == 0) {
                     any_waiting_decode_joiner = true;
                 }
@@ -2182,6 +2266,7 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
                domain_planner.prefill_wait_steps() <
                    domain_planner.effective_prefill_wait_steps(config.scheduler)));
 
+        const bool continuing_verification = flight_window.has_retiring_verification();
         const std::uint32_t free_slots = flight_window.free_slots();
         for (std::size_t ri = 0; ri < replicas.size(); ++ri) {
             auto& rep = replicas[ri];
@@ -2190,7 +2275,8 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
 
             for (model::RequestId id : rep.active_ids) {
                 const auto& req = requests.at(id);
-                if (req.cancel_requested || req.phase == RequestPhase::PreparingVision ||
+                if (req.cancel_requested || req.finish_reason != FinishReason::None ||
+                    req.phase == RequestPhase::PreparingVision ||
                     req.blocked_on_grammar()) continue;
                 const bool is_prefill_phase = (req.phase == RequestPhase::Prefilling);
                 const bool has_unscheduled_prefill =
@@ -2206,7 +2292,7 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
                     if (req.in_flight_count >= pp_size + 1U) continue;
                 } else {
                     // Decode, ExactBoundedReplay, or a Prefill whose final chunk is in flight.
-                    if (req.in_flight_count > 0) continue;
+                    if (req.in_flight_count && !continuing_verification) continue;
                 }
 
                 SchedulableSeq s;
@@ -2248,10 +2334,17 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
                 candidates.push_back(s);
             }
 
+            if (rep_in_flight_prefill_toks[ri] == 0U && rep_active_prefill_seqs[ri] == 0U) {
+                rep.pp_prefill_completed_in_busy = false;
+                rep.pp_sustained_prefill         = false;
+            }
+            const bool pp_steady_saturated =
+                (pp_size > 1U) && rep.pp_sustained_prefill &&
+                (rep_active_prefill_seqs[ri] + 1U >= pp_size);
             auto offer = scheduler.build_offer(
                 rep.replica_id, free_slots, role, is_overlap_second || !pp_prefill_allowed,
                 config.enable_decode_overlap, candidates, config.model_spec, now_ns, pp_size,
-                block_tokens, rep_in_flight_prefill_toks[ri]);
+                block_tokens, rep_in_flight_prefill_toks[ri], pp_steady_saturated);
             offer.has_waiting_prefill = (rep_waiting_prefill[ri] != 0U);
             offers.push_back(std::move(offer));
         }

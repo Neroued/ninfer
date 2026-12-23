@@ -889,6 +889,7 @@ std::vector<std::byte> encode_mux_telemetry(const MuxTelemetryDelta& m) {
         w.u64(ack.source);
         w.u64(ack.seq);
     }
+    w.f64(t.prefill_ms_per_token);
     return w.take();
 }
 
@@ -920,6 +921,7 @@ MuxTelemetryDelta decode_mux_telemetry(std::span<const std::byte> data) {
         for (std::uint32_t i = 0; i < n; ++i)
             m.acked_prefill_dispatches.push_back({r.u64(), r.u64()});
     }
+    if (r.has_more()) t.prefill_ms_per_token = r.f64();
     return m;
 }
 

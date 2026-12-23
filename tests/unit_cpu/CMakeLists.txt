@@ -35,7 +35,7 @@ ninfer_add_unit_test(test_model_contract
 )
 
 ninfer_add_unit_test(test_engine
-  SOURCES test_engine_core.cpp test_engine_control_bus.cpp
+  SOURCES test_engine_core.cpp test_engine_control_bus.cpp ../engine/test_pipeline.cpp
   LIBS ninfer_base ninfer_context ninfer_grammar ninfer_model_contract ninfer_engine ninfer_distributed
 )
 
@@ -57,7 +57,7 @@ ninfer_add_unit_test(test_frontend_grammar
 )
 
 ninfer_add_unit_test(test_router
-  SOURCES test_replica_router.cpp
+  SOURCES test_replica_router.cpp ../router/test_pipeline.cpp
   LIBS ninfer_base ninfer_context ninfer_replica_router
 )
 

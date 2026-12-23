@@ -460,4 +460,117 @@ TEST_CASE("ReplicaRouter classifies transient saturation vs permanent model/topo
     CHECK(d_ok.mode == RouteMode::DisaggregatedPd);
 }
 
+TEST_CASE("Idle Unified replicas prefer a cached prefix even below the bypass bonus") {
+    ReplicaRouter router;
+    ReplicaTelemetry t;
+    t.prefill_ms_per_token = 0.01;
+    DiscoveredEndpoint ep;
+    ep.instance_id = "cold";
+    (void)router.register_instance(ep, t);
+    ep.instance_id = "cached";
+    (void)router.register_instance(ep, t);
+    const Hash128 key{1, 2};
+    const PrefixDelta delta{1, PrefixDeltaKind::Add, StorageTier::Device, key};
+    router.apply_prefix_deltas("cached", std::span(&delta, 1));
+
+    RouteRequest req;
+    req.prompt_tokens = 128;
+    req.block_tokens  = 64;
+    req.prefix_keys   = std::span(&key, 1);
+    const auto d      = router.route(req);
+    REQUIRE(d.mode == RouteMode::DirectUnified);
+    CHECK(d.prefill_instance_id == "cached");
+    CHECK(d.prefill_cached_blocks == 1);
+    CHECK(d.estimated_cost_ms == doctest::Approx(0.64));
+}
+
+TEST_CASE(
+    "Unified routing prices backlog and new work at each worker's rate or the configured prior") {
+    ReplicaRouterConfig cfg;
+    cfg.prefill_ms_per_token = 0.04;
+    ReplicaRouter router(cfg);
+    ReplicaTelemetry t;
+    DiscoveredEndpoint ep;
+    ep.instance_id = "first";
+    (void)router.register_instance(ep, t);
+    ep.instance_id = "second";
+    (void)router.register_instance(ep, t);
+    RouteRequest req;
+    req.prompt_tokens = 1000;
+
+    struct Case {
+        double first_rate;
+        double second_rate;
+        std::uint64_t second_queue;
+        const char* expected;
+        double cost_ms;
+    };
+
+    for (const auto& c : {
+             Case{0.05, 0.01, 1000, "second", 20.0},
+             Case{0.05, 0.01, 5000, "first", 50.0},
+             Case{0.0, 0.0, 1000, "first", 40.0},
+             Case{0.0, 0.03, 500, "first", 30.0},
+             Case{0.05, 0.0, 500, "first", 50.0},
+         }) {
+        CAPTURE(c.first_rate);
+        CAPTURE(c.second_rate);
+        CAPTURE(c.second_queue);
+        ++t.sample_seq;
+        t.prefill_ms_per_token  = c.first_rate;
+        t.queued_prefill_tokens = 0;
+        router.update_telemetry("first", t);
+        t.prefill_ms_per_token  = c.second_rate;
+        t.queued_prefill_tokens = c.second_queue;
+        router.update_telemetry("second", t);
+        const auto d = router.route(req);
+        REQUIRE(d.mode == RouteMode::DirectUnified);
+        CHECK(d.prefill_instance_id == c.expected);
+        CHECK(d.estimated_cost_ms == doctest::Approx(c.cost_ms));
+    }
+}
+
+TEST_CASE("ReplicaRouter balances DirectUnified bursts across unified workers via prefill and decode reservations") {
+    ReplicaRouter router;
+    ReplicaTelemetry u_tel;
+    u_tel.healthy                 = true;
+    u_tel.decode_step_ms          = 5.0;
+    u_tel.max_prefill_concurrency = 32;
+    u_tel.max_export_leases       = 16;
+    u_tel.max_concurrent_imports  = 16;
+    u_tel.device_avail_bytes      = 16ULL << 30;
+
+    const auto s0 = router.register_instance(
+        DiscoveredEndpoint{"u0", 1, "127.0.0.1", 33200, ServingRole::Unified, "m", {}, {1, 2, 0, 0}, 0, ""},
+        u_tel);
+    const auto s1 = router.register_instance(
+        DiscoveredEndpoint{"u1", 1, "127.0.0.1", 33201, ServingRole::Unified, "m", {}, {1, 2, 0, 0}, 0, ""},
+        u_tel);
+
+    RouteRequest req;
+    req.model_id           = "m";
+    req.prompt_tokens      = 8192;
+    req.block_tokens       = 64;
+    req.estimated_kv_bytes = 64ULL << 20;
+
+    std::uint32_t c0 = 0, c1 = 0;
+    std::vector<std::uint32_t> slots;
+    for (int i = 0; i < 8; ++i) {
+        const auto dec = router.route(req);
+        REQUIRE(dec.mode == RouteMode::DirectUnified);
+        if (dec.prefill_slot == s0) ++c0;
+        else if (dec.prefill_slot == s1) ++c1;
+        router.reserve_prefill(dec.prefill_slot, req.prompt_tokens, std::nullopt, {});
+        router.reserve_decode(dec.decode_slot, req.estimated_kv_bytes, 0);
+        slots.push_back(dec.prefill_slot);
+    }
+    CHECK(c0 == 4U);
+    CHECK(c1 == 4U);
+    for (auto sl : slots) router.release_prefill(sl, req.prompt_tokens, std::nullopt, {});
+    router.release_decode(s0, req.estimated_kv_bytes);
+    const auto dec_after = router.route(req);
+    CHECK(dec_after.mode == RouteMode::DirectUnified);
+    CHECK(dec_after.decode_slot == s0);
+}
+
 } // namespace

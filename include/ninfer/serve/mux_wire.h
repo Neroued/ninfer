@@ -226,6 +226,8 @@ struct MuxHello {
     Hash128 logical_abi_fingerprint{};
 };
 
+// The optional trailing prefill_ms_per_token follows all dispatch acknowledgements.
+// Workers without a measurement and older frames both yield zero.
 struct MuxTelemetryDelta {
     router::ReplicaTelemetry telemetry{};
     // Consumed on publication, never stored in cluster snapshots.

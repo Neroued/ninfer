@@ -189,6 +189,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Override max_tokens for deep_reasoning scenarios (0 = profile default)",
     )
     p.add_argument(
+        "--thinking-budget",
+        type=int,
+        default=0,
+        help="Optional chat request thinking_budget for bounded reasoning (0 = omitted; capped below max_tokens)",
+    )
+    p.add_argument(
         "--tool-think-delay-ms",
         type=int,
         default=0,
@@ -328,6 +334,7 @@ async def _run_external(
                 seeds=cfg["seeds"],
                 max_tokens=cfg["context_max_tokens"],
                 sampling_mode=args.sampling,
+                thinking_budget=(args.thinking_budget or None),
                 timeout_s=args.request_timeout_s,
             )
         }
@@ -342,6 +349,7 @@ async def _run_external(
             concurrencies=cfg["agentic_concurrencies"],
             sampling_mode=args.sampling,
             reasoning_max_tokens=(args.reasoning_max_tokens or None),
+            thinking_budget=(args.thinking_budget or None),
             tool_think_delay_ms=args.tool_think_delay_ms,
             timeout_s=args.request_timeout_s,
         )
@@ -355,6 +363,7 @@ async def _run_external(
             prompt_tokens_target=2048,
             decode_tokens=cfg["batch_decode_tokens"],
             sampling_mode=args.sampling,
+            thinking_budget=(args.thinking_budget or None),
             timeout_s=args.request_timeout_s,
         )
     if "saturation" in suites_req:
@@ -365,6 +374,7 @@ async def _run_external(
             run_id=run_id,
             batch_sizes=cfg["saturation_batches"],
             max_tokens=cfg["saturation_max_tokens"],
+            thinking_budget=(args.thinking_budget or None),
             timeout_s=max(args.request_timeout_s, 900.0),
         )
     return suites_data
@@ -424,6 +434,7 @@ async def _run_managed(
                     seeds=cfg["seeds"],
                     max_tokens=cfg["context_max_tokens"],
                     sampling_mode=args.sampling,
+                    thinking_budget=(args.thinking_budget or None),
                     timeout_s=args.request_timeout_s,
                 )
             if "batch" in suites_req:
@@ -436,6 +447,7 @@ async def _run_managed(
                     prompt_tokens_target=2048,
                     decode_tokens=cfg["batch_decode_tokens"],
                     sampling_mode=args.sampling,
+                    thinking_budget=(args.thinking_budget or None),
                     timeout_s=args.request_timeout_s,
                 )
 
@@ -471,6 +483,7 @@ async def _run_managed(
                 concurrencies=cfg["agentic_concurrencies"],
                 sampling_mode=args.sampling,
                 reasoning_max_tokens=(args.reasoning_max_tokens or None),
+                thinking_budget=(args.thinking_budget or None),
                 tool_think_delay_ms=args.tool_think_delay_ms,
                 timeout_s=args.request_timeout_s,
             )
@@ -508,6 +521,7 @@ async def _run_managed(
                     seeds=cfg["seeds"],
                     max_tokens=cfg["context_max_tokens"],
                     sampling_mode=args.sampling,
+                    thinking_budget=(args.thinking_budget or None),
                     timeout_s=args.request_timeout_s,
                 )
             if "saturation" in suites_req:
@@ -518,6 +532,7 @@ async def _run_managed(
                     run_id=run_id,
                     batch_sizes=cfg["saturation_batches"],
                     max_tokens=cfg["saturation_max_tokens"],
+                    thinking_budget=(args.thinking_budget or None),
                     timeout_s=max(args.request_timeout_s, 900.0),
                 )
 
@@ -545,6 +560,8 @@ async def run_cli_async(argv: list[str] | None = None) -> int:
         base_cfg["context_run_spec"] = False
     if args.saturation_max_tokens > 0:
         base_cfg["saturation_max_tokens"] = int(args.saturation_max_tokens)
+    if args.thinking_budget > 0:
+        base_cfg["thinking_budget"] = int(args.thinking_budget)
 
     now_utc = dt.datetime.now(dt.timezone.utc)
     run_id = now_utc.strftime("%Y%m%d_%H%M%S")

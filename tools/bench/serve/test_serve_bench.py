@@ -44,6 +44,7 @@ class _MockNInferServer:
         }
         self._active = 0
         self._seen_prefixes: set[str] = set()
+        self.chat_payloads: list[dict[str, Any]] = []
 
     async def start(self) -> None:
         self._server = await asyncio.start_server(self._handle_client, "127.0.0.1", 0)
@@ -128,6 +129,7 @@ class _MockNInferServer:
                     writer, 200, {"object": "response.input_tokens", "input_tokens": toks}
                 )
             elif method == "POST" and path == "/v1/chat/completions":
+                self.chat_payloads.append(payload)
                 await self._handle_chat(writer, payload, headers)
             else:
                 await self._send_json(writer, 404, {"error": f"not found: {path}"})
@@ -633,6 +635,44 @@ class ServeBenchUnitTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Peak Saturation (Ceiling Reference", report)
                 self.assertIn("Completion & Quality Outcomes", report)
                 self.assertEqual(results["quality_summary"]["flagged_requests"], 0)
+        finally:
+            await srv.stop()
+
+
+    async def test_thinking_budget_forwarding_and_capping(self) -> None:
+        srv = _MockNInferServer(max_context=32768, kv_peak=32768)
+        await srv.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                rc = await run_cli_async(
+                    [
+                        "--profile",
+                        "dev",
+                        "--url",
+                        f"http://127.0.0.1:{srv.port}",
+                        "--suite",
+                        "context,agentic,saturation",
+                        "--context-lengths",
+                        "1024",
+                        "--concurrency",
+                        "1",
+                        "--batch-sizes",
+                        "1",
+                        "--thinking-budget",
+                        "128",
+                        "--run-dir",
+                        tmp,
+                    ]
+                )
+                self.assertEqual(rc, 0)
+                self.assertGreater(len(srv.chat_payloads), 0)
+                for p in srv.chat_payloads:
+                    mt = int(p["max_tokens"])
+                    expected = min(128, mt - 16) if mt > 16 else max(1, mt // 2)
+                    self.assertEqual(p.get("thinking_budget"), expected)
+                    self.assertEqual((p.get("chat_template_kwargs") or {}).get("enable_thinking"), True)
+                manifest = json.loads((Path(tmp) / "manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(manifest["effective_config"].get("thinking_budget"), 128)
         finally:
             await srv.stop()
 

@@ -417,6 +417,9 @@ bool EngineCore::Impl::admit_one_from_queue(ReplicaState& rep, std::deque<model:
             append_step_patch(rep.cp_pending_patches[c], cp_admit_patches[c]);
         }
         rep.active_ids.push_back(id);
+        if (req.phase == RequestPhase::Prefilling && rep.pp_prefill_completed_in_busy) {
+            rep.pp_sustained_prefill = true;
+        }
         if (media_pool && !req.multimodal_slices.empty() && req.phase == RequestPhase::Prefilling)
             vision_windows.try_emplace(id);
         if (!req.admitted) {

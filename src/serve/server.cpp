@@ -337,6 +337,9 @@ struct ServingRuntime::Impl {
     mutable std::uint64_t last_step_count_sample = 0;
     mutable std::uint64_t last_step_sample_ns    = 0;
     mutable double observed_step_ms              = 5.0;
+    std::uint64_t last_prefill_tokens            = 0;
+    std::uint64_t last_prefill_busy_ns           = 0;
+    double ewma_prefill_tokens_per_ms            = 0.0;
     std::atomic<std::uint64_t> tokens_generated{0};
     protocol::AtomicLatencyHistogram ttft_hist;
     protocol::AtomicLatencyHistogram tpot_hist;
@@ -641,17 +644,37 @@ struct ServingRuntime::Impl {
                                          : snap.kv_pressure.total_host_avail_bytes;
         tel.peak_kv_utilization    = snap.kv_pressure.peak_utilization;
         {
-            const auto ssnap            = step_observer.table.snapshot();
+            // Initial mux handshakes and periodic heartbeats share the same sample cursors.
+            std::lock_guard lk(step_ewma_mu);
+            const auto ssnap       = step_observer.table.snapshot();
+            constexpr double alpha = 0.3;
+            // Pure prefill steps count computed input tokens and exclude idle gaps and overlap.
+            const auto& pf = ssnap.prefill;
+            if (pf.input_tokens > last_prefill_tokens &&
+                pf.busy_cadence_ns > last_prefill_busy_ns) {
+                const double tokens = static_cast<double>(pf.input_tokens - last_prefill_tokens);
+                const double busy_ms =
+                    static_cast<double>(pf.busy_cadence_ns - last_prefill_busy_ns) / 1'000'000.0;
+                const double sample = tokens / busy_ms;
+                ewma_prefill_tokens_per_ms =
+                    ewma_prefill_tokens_per_ms > 0.0
+                        ? alpha * sample + (1.0 - alpha) * ewma_prefill_tokens_per_ms
+                        : sample;
+                last_prefill_tokens  = pf.input_tokens;
+                last_prefill_busy_ns = pf.busy_cadence_ns;
+            }
+            tel.prefill_ms_per_token =
+                ewma_prefill_tokens_per_ms > 0.0 ? 1.0 / ewma_prefill_tokens_per_ms : 0.0;
+
             const std::uint64_t dec_units =
                 ssnap.decode.steps + ssnap.speculative_verify.steps;
             const std::uint64_t dec_busy_ns =
                 ssnap.decode.busy_cadence_ns + ssnap.speculative_verify.busy_cadence_ns;
-            std::lock_guard lk(step_ewma_mu);
             if (dec_units > last_step_count_sample && dec_busy_ns >= last_step_sample_ns) {
                 const std::uint64_t du   = dec_units - last_step_count_sample;
                 const double busy_dt_ms  = static_cast<double>(dec_busy_ns - last_step_sample_ns) / 1'000'000.0;
                 const double sample_ms   = std::clamp(busy_dt_ms / static_cast<double>(du), 0.1, 200.0);
-                observed_step_ms         = 0.3 * sample_ms + 0.7 * observed_step_ms;
+                observed_step_ms         = alpha * sample_ms + (1.0 - alpha) * observed_step_ms;
             }
             last_step_count_sample = dec_units;
             last_step_sample_ns    = dec_busy_ns;

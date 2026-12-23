@@ -120,6 +120,8 @@ struct ReplicaTelemetry {
     std::size_t device_evictable_bytes    = 0;
     double peak_kv_utilization            = 0.0;
     double decode_step_ms                 = 0.0;
+    // Worker service time per computed token. Zero inherits the cluster median or configured prior.
+    double prefill_ms_per_token           = 0.0;
     std::uint64_t sample_seq              = 0;
     std::uint64_t acked_export_seq        = 0;
 };

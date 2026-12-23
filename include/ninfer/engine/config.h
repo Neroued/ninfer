@@ -21,6 +21,7 @@ namespace ninfer::engine {
 enum class OrderPolicy : std::uint8_t {
     Fcfs,
     SrptAging,
+    Auto, // Fcfs on a single stage, pipeline_order on PP.
 };
 
 enum class BudgetPolicy : std::uint8_t {
@@ -47,10 +48,13 @@ struct SpeculativePolicy {
     double min_accept_to_expand    = 0.45;
     double max_accept_to_shrink    = 0.20;
     std::uint32_t probe_interval_steps = 16;
+    // Allow another proposal after all token authorities have replied. The
+    // previous flight still owns its slot and retirement fences.
+    bool overlap_retirement = true;
 };
 
 struct SchedulerPolicy {
-    OrderPolicy order            = OrderPolicy::Fcfs;
+    OrderPolicy order            = OrderPolicy::Auto;
     BudgetPolicy budget          = BudgetPolicy::Fixed;
     BatchShapePolicy batch_shape = BatchShapePolicy::GraphBucketFirst;
     SpeculativePolicy speculative{};
@@ -69,6 +73,9 @@ struct SchedulerPolicy {
     std::uint32_t max_prefill_decode_credit_steps     = 4;
     std::uint64_t srpt_aging_ns_per_token             = 500'000ULL;
     CoupledStepMode coupled_step_mode                 = CoupledStepMode::HomogeneousFirst;
+    OrderPolicy pipeline_order                       = OrderPolicy::SrptAging;
+    // Fixed cost of one pipeline stage per microbatch, in equivalent Prefill tokens.
+    std::uint32_t pp_stage_overhead_tokens           = 1024;
 };
 
 struct SemanticCacheBoundary {

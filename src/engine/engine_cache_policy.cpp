@@ -89,7 +89,9 @@ void EngineCore::Impl::build_capture_plan(const ReplicaState& rep, RequestRecord
     //    periodic anchors (v1 capture_policy +-stride/4 snap, skip if next anchor <= stride/2).
     //    Note: NEVER splits short cold prompt tails (0 cold TTFT penalty!).
     const std::uint32_t stride = effective_sparse_stride_blocks(rep);
-    if (stride > 0) {
+    // Automatic PP checkpoints follow natural chunk ends. Semantic and
+    // confirmed radix anchors still constrain scheduling on every topology.
+    if (stride > 0 && (pp_size == 1U || config.checkpoint_interval_blocks > 0U)) {
         const std::uint32_t snap_radius = stride / 4U;
         const std::uint32_t skip_margin = stride / 2U;
 
@@ -201,6 +203,15 @@ EngineCore::Impl::planned_capture_tier_at_token(const RequestRecord& req,
             return req.capture_plan[idx].tier;
         }
         if (req.capture_plan[idx].block_index > target_blk) break;
+    }
+    if (pp_size > 1U && !config.checkpoint_interval_blocks &&
+        token_boundary < req.prompt_len) {
+        const auto& rep = replicas[req.local_replica_idx];
+        const auto stride = effective_sparse_stride_blocks(rep);
+        const auto last = req.pending_state_freezes.empty()
+                              ? req.last_ckpt_blocks
+                              : req.pending_state_freezes.back().target_block + 1U;
+        if (target_blk + 1U >= last + stride) return context::CheckpointTier::SparseStride;
     }
     return std::nullopt;
 }

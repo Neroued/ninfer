@@ -254,8 +254,9 @@ struct RouterRuntime::Impl {
         }
 
         // Reservation tracking (guarantees exact balanced release on every exit path).
-        bool prefill_reserved  = false;
-        bool lease_reserved     = false;
+        bool prefill_reserved                = false;
+        std::uint32_t prefill_reserved_tokens = 0;
+        bool lease_reserved                  = false;
         bool decode_reserved   = false;
         bool import_outstanding = false;
 
@@ -1124,10 +1125,12 @@ struct RouterRuntime::Impl {
 
     void finish_prefill(RoutedRequestSession& s) {
         if (!s.prefill_reserved) return;
-        replica_router.release_prefill(s.decision.prefill_slot,
-                                       static_cast<std::uint32_t>(s.prepared.token_ids.size()),
-                                       s.warming_key, s.dispatch);
-        s.prefill_reserved = false;
+        const std::optional<Hash128> wkey =
+            (s.decision.mode == router::RouteMode::DirectUnified) ? std::nullopt : s.warming_key;
+        replica_router.release_prefill(s.decision.prefill_slot, s.prefill_reserved_tokens,
+                                       wkey, s.dispatch);
+        s.prefill_reserved        = false;
+        s.prefill_reserved_tokens = 0;
     }
 
     void release_session_resources(RoutedRequestSession& s, bool allow_normal_lease_release) {
@@ -1404,6 +1407,18 @@ struct RouterRuntime::Impl {
             }
         }
 
+        if (!is_pd && !s->count_only) {
+            const std::uint32_t bt = std::max<std::uint32_t>(1U, s->block_tokens);
+            const std::uint32_t cached_est = std::min<std::uint32_t>(
+                s->prompt_tok_n, s->decision.prefill_cached_blocks * bt);
+            const std::uint32_t uncached_est =
+                s->prompt_tok_n > cached_est ? (s->prompt_tok_n - cached_est) : 0U;
+            s->dispatch                = {};
+            s->prefill_reserved_tokens = uncached_est;
+            replica_router.reserve_prefill(s->decision.prefill_slot, uncached_est,
+                                           std::nullopt, s->dispatch);
+            s->prefill_reserved = true;
+        }
         s->import_bytes = is_pd ? s->est_kv_bytes : 0;
         replica_router.reserve_decode(s->decision.decode_slot, s->est_kv_bytes, s->import_bytes);
         s->decode_reserved    = true;
@@ -1528,8 +1543,9 @@ struct RouterRuntime::Impl {
         const std::uint64_t mux_sid = psess->session_id();
         s->dispatch                 = {hash64(std::as_bytes(std::span(&mux_sid, 1)), dispatch_salt),
                                        next_dispatch_seq++};
-        replica_router.reserve_prefill(s->decision.prefill_slot, s->prompt_tok_n, s->warming_key,
-                                       s->dispatch);
+        s->prefill_reserved_tokens = s->prompt_tok_n;
+        replica_router.reserve_prefill(s->decision.prefill_slot, s->prefill_reserved_tokens,
+                                       s->warming_key, s->dispatch);
         s->prefill_reserved = true;
 
         const std::uint32_t psid    = psess->allocate_stream_id();
@@ -1885,6 +1901,7 @@ struct RouterRuntime::Impl {
                              "received TokenChunk before decode import completed", true);
                 return;
             }
+            if (s->prefill_reserved) { finish_prefill(*s); }
             try {
                 const auto tc = serve::decode_mux_token_chunk(frame.payload);
                 if (s->decoder->stopped_by_stop_string()) return;

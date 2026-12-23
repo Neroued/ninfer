@@ -2551,6 +2551,21 @@ TEST_CASE("E2E: v2 Observability API (/stats, /v1/system/info, X-NInfer-Metrics,
                             {}, {}, 0, ""},
                            router::ReplicaTelemetry{.healthy = true});
     REQUIRE(wait_until([&]() { return router.ready(); }));
+
+    // All prefill work preceded the first mux connection, so its first sample covers all steps.
+    const auto tokens  = sdoc.root().ptr("/steps/prefill/input_tokens").as_u64();
+    const auto busy_ns = sdoc.root().ptr("/steps/prefill/busy_cadence_ns").as_u64();
+    REQUIRE(tokens > 0);
+    REQUIRE(busy_ns > 0);
+    REQUIRE(wait_until([&] {
+        const auto snap = router.replica_router().snapshot();
+        return !snap->replicas.empty() &&
+               snap->replicas.front().telemetry.prefill_ms_per_token > 0.0;
+    }));
+    const auto snap = router.replica_router().snapshot();
+    CHECK(snap->replicas.front().telemetry.prefill_ms_per_token ==
+          doctest::Approx(static_cast<double>(busy_ns) / 1.0e6 / static_cast<double>(tokens)));
+
     const auto rstats = http_call(router.port(), "GET", "/stats");
     REQUIRE(rstats.status == 200);
     const auto rdoc = json::Doc::parse(rstats.body);
@@ -2720,17 +2735,32 @@ TEST_CASE("Mux handshake, dispatch and lease fields round trip and reject trunca
     CHECK(serve::decode_mux_prefill_manifest(wire).expanded_prompt_token_count == 0);
     router::ReplicaTelemetry sample;
     const std::vector<router::PrefillDispatch> acks{{7, 151}, {9, 321}};
-    sample.sample_seq       = 443;
-    sample.acked_export_seq = 442;
-    wire                    = serve::encode_mux_telemetry({sample, acks});
-    const auto result       = serve::decode_mux_telemetry(wire);
+    sample.sample_seq           = 443;
+    sample.acked_export_seq     = 442;
+    sample.decode_step_ms       = 7.5;
+    sample.prefill_ms_per_token = 0.0125;
+    wire                        = serve::encode_mux_telemetry({sample, acks});
+    const auto result           = serve::decode_mux_telemetry(wire);
     CHECK(result.telemetry.sample_seq == sample.sample_seq);
     CHECK(result.telemetry.acked_export_seq == sample.acked_export_seq);
-    REQUIRE(result.acked_prefill_dispatches.size() == 2);
-    CHECK(result.acked_prefill_dispatches.back().source == 9);
-    CHECK(result.acked_prefill_dispatches.back().seq == 321);
-    wire.resize(wire.size() - 52);
-    CHECK(serve::decode_mux_telemetry(wire).acked_prefill_dispatches.empty());
+    CHECK(result.telemetry.decode_step_ms == sample.decode_step_ms);
+    CHECK(result.telemetry.prefill_ms_per_token == sample.prefill_ms_per_token);
+    CHECK(result.acked_prefill_dispatches == acks);
+
+    // A partial f64 is malformed. Both earlier frame boundaries remain valid.
+    const auto partial = std::span(wire).first(wire.size() - 1);
+    CHECK_THROWS((void)serve::decode_mux_telemetry(partial));
+    wire.resize(wire.size() - 8);
+    const auto without_rate = serve::decode_mux_telemetry(wire);
+    CHECK(without_rate.telemetry.prefill_ms_per_token == 0.0);
+    CHECK(without_rate.telemetry.sample_seq == sample.sample_seq);
+    CHECK(without_rate.telemetry.acked_export_seq == sample.acked_export_seq);
+    CHECK(without_rate.acked_prefill_dispatches == acks);
+    wire.resize(wire.size() - 20 - 16 * acks.size()); // Two sequences, count and dispatches.
+    const auto without_acks = serve::decode_mux_telemetry(wire);
+    CHECK(without_acks.telemetry.prefill_ms_per_token == 0.0);
+    CHECK(without_acks.telemetry.decode_step_ms == sample.decode_step_ms);
+    CHECK(without_acks.acked_prefill_dispatches.empty());
 }
 
 TEST_CASE("Prefill acknowledgements distinguish router connections, retries and export cycles") {
@@ -2808,8 +2838,12 @@ TEST_CASE("A fresh worker sample with one active prefill leaves the second slot 
         return entry.telemetry.max_prefill_concurrency == 2 &&
                entry.telemetry.active_requests == n && entry.router_prefill_active == 0;
     };
+    const auto prefill_rate = [&] {
+        return router.replica_router().snapshot()->replicas.front().telemetry.prefill_ms_per_token;
+    };
     auto first = std::async(std::launch::async, request);
     CHECK(wait_until([&] { return observed(1); }, std::chrono::seconds(1)));
+    CHECK(prefill_rate() == 0.0);
     auto second     = std::async(std::launch::async, request);
     const bool full = wait_until([&] { return observed(2); }, std::chrono::seconds(1));
     CHECK(full);
@@ -2817,6 +2851,7 @@ TEST_CASE("A fresh worker sample with one active prefill leaves the second slot 
     p_backend.set_stall(false);
     CHECK(first.get().status == 200);
     CHECK(second.get().status == 200);
+    CHECK(wait_until([&] { return prefill_rate() > 0.0; }));
     router.stop();
 }
 

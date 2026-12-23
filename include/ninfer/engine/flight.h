@@ -55,6 +55,28 @@ public:
 
     [[nodiscard]] FlightMode mode() const noexcept { return mode_; }
 
+    // One logical transaction at a time, plus one retiring device flight.
+    // Keep the old flight visible to allocation, drain, watchdog and epoch fences.
+    void enable_speculative_retirement_overlap() noexcept {
+        if (mode_ == FlightMode::SpeculativeFourStage) max_flights_ = 2;
+    }
+
+    // In this window the only device reader still live at the next scheduling
+    // opportunity is the preceding, logically committed verification.
+    [[nodiscard]] bool has_retiring_verification() const noexcept {
+        return mode_ == FlightMode::SpeculativeFourStage && flights_.size() == 1 &&
+               flights_.front().tokens_committed;
+    }
+
+    [[nodiscard]] InFlightStep* speculative_commit_candidate() noexcept {
+        if (mode_ != FlightMode::SpeculativeFourStage || max_flights_ != 2 ||
+            flights_.size() != 1) return nullptr;
+        auto& f = flights_.front();
+        if (f.tokens_committed || f.pending_replicas || f.pending_decisions ||
+            f.discard_on_complete) return nullptr;
+        return &f;
+    }
+
     [[nodiscard]] std::uint32_t max_flights() const noexcept { return max_flights_; }
 
     [[nodiscard]] std::uint32_t in_flight_count() const noexcept {
@@ -62,6 +84,8 @@ public:
     }
 
     [[nodiscard]] std::uint32_t free_slots() const noexcept {
+        if (mode_ == FlightMode::SpeculativeFourStage && !flights_.empty() &&
+            !flights_.back().tokens_committed) return 0;
         return max_flights_ > in_flight_count() ? max_flights_ - in_flight_count() : 0;
     }
 

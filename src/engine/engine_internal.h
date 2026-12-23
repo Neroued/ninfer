@@ -264,6 +264,8 @@ struct EngineCore::Impl {
         std::vector<model::RequestId> promoting_ids;
         std::vector<model::RequestId> active_ids;
         bool prefill_frozen                = false;
+        bool pp_prefill_completed_in_busy  = false;
+        bool pp_sustained_prefill          = false;
 
         // Per-replica Host Tier async state:
         // Migration IDs are local to this replica's store.
@@ -300,6 +302,8 @@ struct EngineCore::Impl {
     std::unordered_map<model::RequestId, VisionWindow> vision_windows;
 
     StepScheduler scheduler;
+    std::optional<obs::StepCommitRecord> retiring_record;
+    void report_retired_step(const InFlightStep& flight, obs::StepCommitRecord& rec);
     DomainPlanner domain_planner;
     FlightWindow flight_window;
     StallWatchdog watchdog;

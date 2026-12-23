@@ -1,8 +1,7 @@
 #include "ninfer/engine/scheduler.h"
 
 #include <algorithm>
-#include <limits>
-#include <stdexcept>
+#include <cmath>
 
 namespace ninfer::engine {
 
@@ -51,15 +50,16 @@ std::uint32_t prefill_token_count(const model::StepCommand& cmd) noexcept {
 }
 
 bool is_prefill_higher_priority(const SchedulableSeq& a, const SchedulableSeq& b,
-                                const SchedulerPolicy& policy, std::uint64_t now_ns) noexcept {
+                                OrderPolicy order, std::uint64_t aging_ns_per_token,
+                                std::uint64_t now_ns) noexcept {
     // Recompute-preempted victims always recover first (anti-starvation).
     if (a.high_priority_recovery != b.high_priority_recovery) { return a.high_priority_recovery; }
-    if (policy.order == OrderPolicy::SrptAging) {
+    if (order == OrderPolicy::SrptAging) {
         const auto effective_remaining = [&](const SchedulableSeq& s) noexcept -> std::uint64_t {
             const std::uint64_t rem    = s.remaining_prefill();
             const std::uint64_t waited = now_ns > s.arrival_ns ? (now_ns - s.arrival_ns) : 0ULL;
             const std::uint64_t credit =
-                policy.srpt_aging_ns_per_token > 0 ? (waited / policy.srpt_aging_ns_per_token) : 0;
+                aging_ns_per_token > 0 ? (waited / aging_ns_per_token) : 0;
             return rem > credit ? rem - credit : 0ULL;
         };
         const std::uint64_t ea = effective_remaining(a);
@@ -208,7 +208,7 @@ model::StepCommand build_prefill_command(model::StepId step_id, std::uint32_t fl
     const std::uint32_t max_batch =
         std::min(policy.max_batch_size,
                  model_spec.max_batch_size > 0 ? model_spec.max_batch_size : policy.max_batch_size);
-    std::uint32_t budget = std::min(offer.prefill_budget, token_cap);
+    auto budget = std::min(offer.prefill_budget, token_cap);
     for (const auto& s : offer.prefill_candidates) {
         if (budget == 0 || cmd.work.size() >= max_batch) break;
         const auto chunk = s.prefill_chunk(budget);
@@ -295,7 +295,8 @@ ReplicaOffer StepScheduler::build_offer(std::uint32_t replica_id, std::uint32_t 
                                         const model::ModelSpec& model_spec,
                                         std::uint64_t now_ns, std::uint32_t pp_size,
                                         std::uint32_t block_tokens,
-                                        std::uint64_t in_flight_prefill_tokens) const {
+                                        std::uint64_t in_flight_prefill_tokens,
+                                        bool pp_steady_saturated) const {
     ReplicaOffer offer;
     offer.replica_id               = replica_id;
     offer.free_flight_slots        = free_flight_slots;
@@ -308,8 +309,10 @@ ReplicaOffer StepScheduler::build_offer(std::uint32_t replica_id, std::uint32_t 
                                    model_spec.max_draft_tokens > 0;
     offer.decode_overlap_enabled = enable_decode_overlap;
 
+    std::uint64_t pending_tokens = in_flight_prefill_tokens;
     for (const auto& s : active_seqs) {
         if (s.needs_prefill()) {
+            pending_tokens += s.remaining_prefill();
             offer.prefill_candidates.push_back(s);
         } else {
             offer.decode_candidates.push_back(s);
@@ -322,9 +325,13 @@ ReplicaOffer StepScheduler::build_offer(std::uint32_t replica_id, std::uint32_t 
         !prefill_frozen && (role != ServingRole::DecodeOnly || !offer.prefill_candidates.empty());
 
     // Order prefill candidates by recovery priority + OrderPolicy.
+    const auto order = policy_.order == OrderPolicy::Auto
+                           ? (offer.pp_size > 1 ? policy_.pipeline_order : OrderPolicy::Fcfs)
+                           : policy_.order;
     std::ranges::sort(offer.prefill_candidates,
                       [&](const SchedulableSeq& a, const SchedulableSeq& b) {
-                          return is_prefill_higher_priority(a, b, policy_, now_ns);
+                          return is_prefill_higher_priority(a, b, order,
+                                                            policy_.srpt_aging_ns_per_token, now_ns);
                       });
 
     // Order decode candidates deterministically by arrival/id.
@@ -350,23 +357,33 @@ ReplicaOffer StepScheduler::build_offer(std::uint32_t replica_id, std::uint32_t 
         }
         break;
     }
-    // Adaptive PP prefill quantum:
-    //   Q = min(C_max, max(Q_min, align_up(ceil(T_wave / P), block_tokens)))
-    // where T_wave = unscheduled_prefill + in_flight_prefill is time-invariant across
-    // micro-batches of a wave (parallelizes medium bursts without shredding long tails).
-    if (offer.pp_size > 1U && policy_.min_pp_chunk_tokens > 0U &&
+
+    if (offer.pp_size > 1 && policy_.min_pp_chunk_tokens && offer.can_accept_prefill &&
         !offer.prefill_candidates.empty()) {
-        std::uint64_t total_wave = offer.in_flight_prefill_tokens;
-        for (const auto& s : offer.prefill_candidates) {
-            total_wave += s.remaining_prefill();
+        const auto cap = budget;
+        double ideal   = 0.0;
+        if (pp_steady_saturated) {
+            // Sustained stream filling all PP stages: no cold fill/drain bubble, so size to
+            // keep every stage busy at full whole-request or steady per-stage throughput.
+            std::uint32_t longest = 0;
+            for (const auto& seq : offer.prefill_candidates) {
+                longest = std::max(longest, seq.remaining_prefill());
+            }
+            ideal = std::max(static_cast<double>(pending_tokens) / offer.pp_size,
+                             static_cast<double>(longest));
+        } else {
+            // Cold wave: minimize (W / c + P - 1) * (c + T0) over work pending in this pipeline.
+            ideal = std::sqrt(static_cast<double>(pending_tokens) *
+                              policy_.pp_stage_overhead_tokens / (offer.pp_size - 1U));
         }
-        const std::uint64_t per_stage = (total_wave + offer.pp_size - 1U) / offer.pp_size;
-        const std::uint64_t align     = offer.block_tokens;
-        const std::uint64_t aligned   = ((per_stage + align - 1U) / align) * align;
-        const std::uint32_t q_min     = std::min(budget, policy_.min_pp_chunk_tokens);
-        const std::uint64_t q = std::min<std::uint64_t>(
-            budget, std::max<std::uint64_t>(q_min, aligned));
-        budget = std::max<std::uint32_t>(1U, static_cast<std::uint32_t>(q));
+        const auto aligned = std::ceil(ideal / offer.block_tokens) * offer.block_tokens;
+        budget = static_cast<std::uint32_t>(std::clamp<double>(
+            aligned, std::min(policy_.min_pp_chunk_tokens, cap), cap));
+
+        // Finish a near-sized head request in one step without breaching the policy cap.
+        const auto remaining = offer.prefill_candidates.front().remaining_prefill();
+        if (remaining <= cap && remaining >= 0.75 * budget && remaining <= 1.25 * budget)
+            budget = remaining;
     }
     offer.prefill_budget = budget;
     return offer;

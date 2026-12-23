@@ -112,7 +112,9 @@ public:
         return inbound.load();
     }
     std::optional<PdInstanceLayout> pd_instance_layout() const override { return pd_layout; }
-    bool submit_pd_transfer(std::uint64_t id, std::span<const PdRankTransferJob>) override {
+    std::vector<PdRankTransferJob> submitted_jobs;
+    bool submit_pd_transfer(std::uint64_t id, std::span<const PdRankTransferJob> jobs) override {
+        submitted_jobs.assign(jobs.begin(), jobs.end());
         submitted_pull = id;
         return true;
     }
@@ -1674,6 +1676,130 @@ TEST_CASE("PD lease identity spans replicas and prefix exports, with drain-gated
     rt.stop();
 }
 
+TEST_CASE("PP4 Prefill exports the aligned terminal checkpoint for direct Decode reuse") {
+    constexpr unsigned block = 64, layer_bytes = 4096;
+    ParallelConfig pp;
+    pp.pp_size = 4;
+    EngineConfig cfg;
+    cfg.topology = build_topology(pp);
+    cfg.initial_role = ServingRole::PrefillOnly;
+    cfg.model_spec.context_schema = make_hybrid_schema(block, 4 * layer_bytes, 4 * layer_bytes);
+    cfg.model_spec.vocab_size = 257;
+    cfg.context_config.device_arena_bytes = 16ULL << 20;
+    cfg.cache_policy.sparse_stride_blocks = 14;
+    MockExecutionBackend source;
+    source.sample_final_prefill = true;
+    EngineCore prefill(cfg, source);
+    RequestSpec req;
+    req.prompt_tokens.assign(3072, 7);
+    req.semantic_boundaries = {{785, true}};
+    (void)prefill.submit(std::move(req));
+    REQUIRE(prefill.tick(1000));
+    REQUIRE(source.submitted_envelopes.size() == 3);
+    REQUIRE(prefill.tick(2000));
+    auto events = prefill.poll_events();
+    const auto done = std::ranges::find(events, FinishReason::PrefillExported,
+                                        &RequestDeltaEvent::finish_reason);
+    REQUIRE(done != events.end());
+    REQUIRE(done->exported_prefill);
+    const auto& exported = *done->exported_prefill;
+    REQUIRE(exported.first_token);
+    const auto& mf = exported.manifest;
+    REQUIRE(mf.prompt_tokens_covered == 3072);
+    REQUIRE(mf.tracks.size() == 1);
+    CHECK(mf.tracks.front().published_blocks == 48);
+    REQUIRE(mf.state_byte_offsets.size() == 1);
+
+    // The semantic anchor rounds down. Automatic PP checkpoints follow natural
+    // chunk ends, and only the last state image crosses the PD boundary.
+    auto& store = prefill.context_store(0);
+    const auto keys = store.compute_prefix_keys(derive_prefix_namespace(0, 0, 0),
+                                                 exported.expanded_prompt_tokens);
+    REQUIRE(keys.size() == 48);
+    unsigned index = 0;
+    for (unsigned end : {768U, 1792U, 3072U}) {
+        CAPTURE(end);
+        const auto& cmd = source.submitted_envelopes[index++].replica_commands.front();
+        REQUIRE(cmd.work.size() == 1);
+        const auto& w = cmd.work.front();
+        CHECK(w.token_offset + w.token_count == end);
+        const auto match = store.match_prefix(std::span(keys).first(end / block), false);
+        REQUIRE(match.matched_blocks == end / block);
+        REQUIRE(match.checkpoint_node);
+        const auto slot = store.node_checkpoint(*match.checkpoint_node, StorageTier::Device);
+        REQUIRE(slot);
+        CHECK(slot->byte_offset == w.dst_state_offset);
+        CHECK((slot->byte_offset == mf.state_byte_offsets.front()) == (end == 3072));
+    }
+
+    // One layer per Prefill stage, all four layers on one Decode rank.
+    auto endpoint = [](std::vector<std::uint32_t> layers) {
+        PdEndpointLayout ep;
+        ep.tracks = {{.name = "mla_kv",
+                      .planes = {{.name = "kv", .logical_layers = layers,
+                                  .row_bytes = layer_bytes / block, .head_stride_bytes = layer_bytes,
+                                  .layer_stride_bytes = layer_bytes}}}};
+        ep.state_fields = {{.name = "rec_state", .logical_layers = layers,
+                            .layer_stride_bytes = layer_bytes,
+                            .segments = {{.segment_name = "default", .bytes_per_head = layer_bytes}}}};
+        return ep;
+    };
+    PdInstanceLayout src, dst;
+    src.logical_abi_hash = dst.logical_abi_hash = mf.logical_abi_hash;
+    src.topology = cfg.topology;
+    for (RankId r = 0; r < 4; ++r) src.rank_layouts.push_back(endpoint({r}));
+    dst.topology = build_topology(ParallelConfig{});
+    dst.rank_layouts = {endpoint({0, 1, 2, 3})};
+
+    cfg.topology = dst.topology;
+    cfg.initial_role = ServingRole::DecodeOnly;
+    cfg.enable_decode_overlap = false;
+    MockExecutionBackend sink;
+    sink.pd_layout = dst;
+    std::promise<RequestDeltaEvent> terminal;
+    EngineRuntime decode({.engine = cfg}, sink);
+    decode.register_remote_pd_layout({4, 1}, src);
+    decode.set_event_callback([&](auto batch) {
+        for (auto& ev : batch)
+            if (ev.finished) terminal.set_value(std::move(ev));
+    });
+    decode.start();
+    RequestSpec imported;
+    imported.prompt_tokens = exported.expanded_prompt_tokens;
+    imported.pd_first_token = exported.first_token;
+    imported.max_output_tokens = 2;
+    (void)decode.start_pd_manifest_import(std::move(imported), {4, 1}, exported.export_lease_id, mf);
+    REQUIRE(await_runtime([&] { return sink.submitted_pull.load() != 0; }));
+    sink.complete_pull = true;
+    auto result = terminal.get_future();
+    REQUIRE(result.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    decode.stop();
+    for (auto lease : exported.cp_lease_ids) store.release_remote_reader(lease);
+    const auto ev = result.get();
+    REQUIRE(ev.finish_reason == FinishReason::Length);
+    REQUIRE(ev.metrics);
+    CHECK(ev.metrics->computed_prefill_tokens == 0);
+    REQUIRE(sink.submitted_envelopes.size() == 1);
+    const auto& cmd = sink.submitted_envelopes.front().replica_commands.front();
+    REQUIRE(cmd.mode == StepMode::Decode);
+    REQUIRE(cmd.work.size() == 1);
+    const auto& row = cmd.work.front();
+    CHECK(row.token_offset == mf.prompt_tokens_covered);
+    REQUIRE(row.input_tokens.size() == 1);
+    CHECK(row.input_tokens.front() == *exported.first_token);
+    REQUIRE(row.src_state_offset != kInvalidByteOffset);
+    REQUIRE(sink.submitted_jobs.size() == 4);
+    for (RankId r = 0; r < 4; ++r) {
+        const auto job = std::ranges::find_if(sink.submitted_jobs, [r](const auto& j) {
+            return j.remote_peer.global_rank == r;
+        });
+        REQUIRE(job != sink.submitted_jobs.end());
+        const PdTransferOp state{mf.state_byte_offsets.front(), row.src_state_offset + r * layer_bytes,
+                                 layer_bytes};
+        CHECK(std::ranges::find(job->ops, state) != job->ops.end());
+    }
+}
+
 TEST_CASE("Heterogeneous PD imports allocate and publish only transferred tracks") {
     for (bool mismatched : {false, true}) {
         CAPTURE(mismatched);
@@ -2917,7 +3043,7 @@ TEST_CASE("Single request exceeding StateImage CoW capacity fails cleanly instea
     CHECK(*reason == FinishReason::Error);
 }
 
-TEST_CASE("Admission waits for one retiring page without draining unrelated cold prefixes") {
+TEST_CASE("Admission synchronously reclaims one cold page without stalling or draining unrelated cold prefixes") {
     EngineConfig cfg;
     cfg.model_spec.context_schema         = make_kv_only_schema(16, kChunkBytes);
     cfg.context_config.device_arena_bytes = 7 * kChunkBytes;
@@ -2946,18 +3072,13 @@ TEST_CASE("Admission waits for one retiring page without draining unrelated cold
     queued.max_output_tokens = 1;
     const auto id            = engine.submit(std::move(queued));
     (void)engine.tick(200);
-    REQUIRE(store.capacity().device.retiring_bytes == kChunkBytes);
-    REQUIRE(store.match_prefix(keys, false).matched_blocks == 5);
-    const auto epoch = store.allocation_epoch();
-    for (int i = 3; i < 100; ++i) (void)engine.tick(i * 100);
-    CHECK(engine.request_status(id)->phase == RequestPhase::Queued);
-    CHECK(store.allocation_epoch() == epoch);
-    CHECK(store.capacity().device.retiring_bytes == kChunkBytes);
+    CHECK(store.capacity().device.retiring_bytes == 0);
+    CHECK(engine.request_status(id)->phase == RequestPhase::Prefilling);
     CHECK(store.match_prefix(keys, false).matched_blocks == 5);
     CHECK(engine.stats().preemptions == 0);
 
     backend.hold_completions = false;
-    for (int i = 100; i < 116; ++i) (void)engine.tick(i * 100);
+    for (int i = 3; i < 20; ++i) (void)engine.tick(i * 100);
     REQUIRE(engine.request_status(id)->phase == RequestPhase::Completed);
     CHECK(engine.request_status(id)->cached_prompt_tokens == 64);
     CHECK(store.capacity().device.retiring_bytes == 0);
@@ -4026,7 +4147,7 @@ TEST_CASE("PP Prefill dual-frontier: single-req P+1 fill, focused c4 handoff, ad
         CHECK(engine.context_store(0).sequence_count() == 0U);
     }
 
-    // 3. Adaptive PP quantum Q splits c2 x 1K into 2x1024 on PP=2 and c1 x 4K into 4x1024 on PP=4!
+    // 3. Keep in-flight work in the budget and pack the next request into any free space.
     {
         auto schema = make_kv_only_schema(64, 65536);
         ParallelConfig pcfg;
@@ -4053,8 +4174,17 @@ TEST_CASE("PP Prefill dual-frontier: single-req P+1 fill, focused c4 handoff, ad
         }
         CHECK(engine.tick(1'000'000ULL));
         REQUIRE(backend.submitted_envelopes.size() == 2U);
-        CHECK(backend.submitted_envelopes[0].replica_commands[0].work[0].token_count == 1024U);
-        CHECK(backend.submitted_envelopes[1].replica_commands[0].work[0].token_count == 1024U);
+        const auto& first = backend.submitted_envelopes[0].replica_commands[0].work;
+        const auto& next = backend.submitted_envelopes[1].replica_commands[0].work;
+        REQUIRE(first.size() == 2);
+        REQUIRE(next.size() == 1);
+        CHECK(first[0].token_count == 1024U);
+        CHECK(first[1].token_count == 448U);
+        CHECK_FALSE(first[1].sample);
+        CHECK(next[0].request_id == first[1].request_id);
+        CHECK(next[0].token_offset == 448U);
+        CHECK(next[0].token_count == 576U);
+        CHECK(next[0].sample);
     }
     {
         auto schema = make_kv_only_schema(64, 65536);
@@ -4081,7 +4211,11 @@ TEST_CASE("PP Prefill dual-frontier: single-req P+1 fill, focused c4 handoff, ad
         CHECK(engine.tick(1'000'000ULL));
         REQUIRE(backend.submitted_envelopes.size() == 4U);
         for (std::size_t k = 0; k < 4U; ++k) {
-            CHECK(backend.submitted_envelopes[k].replica_commands[0].work[0].token_count == 1024U);
+            const auto& work = backend.submitted_envelopes[k].replica_commands[0].work;
+            REQUIRE(work.size() == 1);
+            CHECK(work.front().token_offset == k * 1216U);
+            CHECK(work.front().token_count == (k < 3 ? 1216U : 448U));
+            CHECK(work.front().sample == (k == 3));
         }
     }
 

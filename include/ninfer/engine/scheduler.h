@@ -106,7 +106,8 @@ public:
                 std::span<const SchedulableSeq> active_seqs, const model::ModelSpec& model_spec,
                 std::uint64_t now_ns, std::uint32_t pp_size = 1,
                 std::uint32_t block_tokens = 64,
-                std::uint64_t in_flight_prefill_tokens = 0) const;
+                std::uint64_t in_flight_prefill_tokens = 0,
+                bool pp_steady_saturated = false) const;
 
     [[nodiscard]] static std::uint32_t
     select_graph_bucket(std::uint32_t rows, std::span<const std::uint32_t> buckets) noexcept;

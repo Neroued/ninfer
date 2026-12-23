@@ -1,4 +1,5 @@
 #include "indexer_mma.cuh"
+#include "pdl.cuh"
 #include "indexer_plan.cuh"
 #include "shared/sm12x/primitives/pipeline.cuh"
 #include "indexer_select.cuh"
@@ -61,6 +62,26 @@ __device__ int coarse(Key key) {
 
 constexpr int extra = threads * sizeof(int) / sizeof(Key);
 
+// Large score streams would require many CTA-wide bitonic passes.
+// Reuse the inactive frontier for the complete 64-bit score/ID ordering.
+__device__ void radix_scores(Key* keys, int size) {
+    using Radix = cub::BlockRadixSort<Key, threads, 8>;
+    static_assert(sizeof(Radix::TempStorage) <= parent_keys * sizeof(Key));
+    Key values[8];
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+        int i     = j * threads + threadIdx.x;
+        values[j] = i < size ? keys[i] : 0;
+    }
+    __syncthreads();
+    auto& scratch = *reinterpret_cast<Radix::TempStorage*>(keys);
+    Radix(scratch).SortDescendingBlockedToStriped(values);
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < 8; j++) keys[j * threads + threadIdx.x] = values[j];
+    __syncthreads();
+}
+
 struct Histogram {
     int bins[256], above[8], digit, need, hits;
 
@@ -90,11 +111,33 @@ struct Histogram {
         __syncthreads();
     }
 
+    template <bool Refine>
     __device__ Key threshold(const Key* src, int n, int k) {
         // MSD radix refinement over score, then inverted ID for exact ties.
         Key prefix = 0, mask = 0;
-        int t = threadIdx.x;
-        for (int bit = 56; bit >= 0; bit -= 8) {
+        int t      = threadIdx.x;
+        bool exact = false;
+        if constexpr (Refine) {
+            // A first digit across exponent and mantissa avoids serializing
+            // thousands of votes on the common sign and exponent prefix.
+            bins[t] = 0;
+            __syncthreads();
+            for (int i = t; i < n; i += threads) atomicAdd(bins + coarse(src[i]), 1);
+            __syncthreads();
+            locate(k);
+            int d = digit;
+            exact = d > 0 && d != 127 && d != 128 && d < 255;
+            if (exact) {
+                int v  = d > 128 ? d - 128 + 960 : d - 127 - 960;
+                mask   = ~Key(0) << 52;
+                prefix = (Key(unsigned(v)) << 52) ^ (Key(1) << 63);
+                k      = need;
+            }
+            bool complete = exact && hits == k;
+            __syncthreads();
+            if (complete) return prefix;
+        }
+        for (int bit = exact ? 48 : 56; bit >= 0; bit -= 8) {
             bins[t] = 0;
             __syncthreads();
             for (int i = t; i < n; i += threads) {
@@ -123,7 +166,7 @@ __device__ void add(Key* keys, int* size, Key key, bool keep) {
     if (keep) keys[off + __popc(ballot & ((1u << lane) - 1))] = key;
 }
 
-template <int Capacity>
+template <int Capacity, bool Tree = false>
 struct Buffer {
     Key keys[Capacity], cut;
     int size;
@@ -140,7 +183,7 @@ struct Buffer {
     __device__ void prune(Histogram& hist, int k) {
         int n = size;
         if (n <= k) return;
-        Key bound = hist.threshold(keys, n, k);
+        Key bound = hist.threshold<Tree>(keys, n, k);
         Key local[(Capacity + threads - 1) / threads];
 #pragma unroll
         for (int j = 0; j < int(sizeof(local) / sizeof(Key)); j++) {
@@ -154,7 +197,7 @@ struct Buffer {
         }
         __syncthreads();
 #pragma unroll
-        for (auto v : local) add(keys, &size, v, v >= bound);
+        for (auto v : local) add(keys, &size, v, (!Tree || v) && v >= bound);
         __syncthreads();
     }
 
@@ -183,8 +226,10 @@ struct Buffer {
                 if (out.keys) out.keys[i] = 0;
             }
             if (size) {
-                out.k = size;
-                publish_selection(keys, out);
+                out.k      = size;
+                bool radix = Tree && out.keys && size > 1024;
+                if (radix) radix_scores(keys, size);
+                publish_selection(keys, out, 1, 0, 1, radix);
             } else if (!threadIdx.x)
                 *out.count = 0;
         }
@@ -280,7 +325,7 @@ __global__ void score_kernel(Index a) {
 template <bool Tree>
 __global__ void finish_kernel(Index a, int slot_parents = 0, int all_parents = 0) {
     __shared__ Histogram hist;
-    __shared__ Buffer<4096> top;
+    __shared__ Buffer<4096, Tree> top;
     int q         = blockIdx.x;
     Selection out = (blockIdx.y ? a.blocks : a.slots).row(q);
     int n, fan;
@@ -304,6 +349,7 @@ __global__ void finish_kernel(Index a, int slot_parents = 0, int all_parents = 0
         n      = fan * (blockIdx.y ? min(width, a.blocks.k) : sw);
     }
     top.init();
+    if constexpr (Tree) pdl::wait_for_dependencies();
     __syncthreads();
     int digit = 0;
     Key cut   = 0;
@@ -320,7 +366,7 @@ __global__ void finish_kernel(Index a, int slot_parents = 0, int all_parents = 0
         digit       = hist.digit;
         bool refine = out.k - hist.need + hist.hits > 4096;
         __syncthreads();
-        if (refine) cut = hist.threshold(src, n, out.k);
+        if (refine) cut = hist.threshold<Tree>(src, n, out.k);
     }
     for (int base = 0; base < n; base += 8 * threads) {
         int i = base + threadIdx.x;
@@ -344,12 +390,24 @@ void launch(Index a, cudaStream_t stream) {
                 pipeline_kernel<F, 4><<<a.b.b*((a.b.t + 3) / 4) * a.splits, 128, 0, stream>>>(a);
             else
                 pipeline_kernel<F, 1><<<(a.b.n * a.splits + 1) / 2, 64, 0, stream>>>(a);
-            int slot_parents = (a.splits + 7) / 8;
-            int parents      = slot_parents + (a.blocks.ids ? (a.splits + 1) / 2 : 0);
-            parent_kernel<<<a.b.n * parents, threads, 0, stream>>>(a, slot_parents, parents);
-            if (slot_parents > 1 || (a.blocks.ids && a.splits > 2))
-                finish_kernel<true><<<dim3(a.b.n, a.blocks.ids ? 2 : 1), threads, 0, stream>>>(
-                    a, slot_parents, parents);
+            // Even a padded final leaf adds fewer than one leaf of
+            // extra blocks. Tighten the launch using the host-visible
+            // local page or filter bound, without reading device lengths.
+            size_t max_blocks =
+                a.filter ? size_t(a.blocks.k) : size_t(a.p.stride) << (a.p.shift - 3);
+            auto parent_count = [&](int units, int cap) {
+                size_t bound = std::min(size_t(a.splits) * cap, max_blocks * units + cap - 1);
+                return int((bound + parent_keys - 1) / parent_keys);
+            };
+            int slot_parents  = parent_count(8, leaf_slots);
+            int block_parents = a.blocks.ids ? parent_count(1, 2048) : 0;
+            int parents       = slot_parents + block_parents;
+            CUDA_CHECK(pdl::launch_dependent({dim3(a.b.n * parents), dim3(threads), 0, stream},
+                                             parent_kernel, a, slot_parents, parents));
+            if (slot_parents > 1 || block_parents > 1)
+                CUDA_CHECK(pdl::launch_dependent(
+                    {dim3(a.b.n, a.blocks.ids ? 2 : 1), dim3(threads), 0, stream},
+                    finish_kernel<true>, a, slot_parents, parents));
             CUDA_CHECK(cudaGetLastError());
             return;
         }
@@ -436,8 +494,12 @@ void index(const Tensor& q, const Tensor& weights, const Csa2CompressedTrackBind
                          (!a.blocks.ids || p.cp == 1 || b.n < sms * 16));
     if (!direct && g.top_k == 512 && (!a.blocks.ids || a.blocks.k == 2048) &&
         fmt.index_k_quant != bf) {
-        a.shared  = !b.cu && b.t >= 4 && !a.filter;
-        a.splits  = std::max(1, sms * 6 / b.n);
+        a.shared = !b.cu && b.t >= 4 && !a.filter;
+        a.splits = std::max(1, sms * 6 / b.n);
+        // Independent dense FP8 rows provide parallelism without
+        // spending the whole split budget on intermediate slot lists.
+        const bool batched_dense = !b.cu && b.t == 1 && b.n > 1 && !a.blocks.ids && !a.filter;
+        if (batched_dense && fmt.index_k_quant == fp8) a.splits = std::max(1, sms * 4 / b.n);
         a.parents = a.partial + size_t(b.n) * a.splits * leaf_stride;
     }
     auto stream = cuda_stream_of(exec);

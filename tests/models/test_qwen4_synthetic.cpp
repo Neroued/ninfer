@@ -3,6 +3,7 @@
 
 #include "common/dflash/executor.h"
 #include "common/runtime_assembly.h"
+#include "ninfer/ops/weight_preparer.h"
 #include "ninfer/distributed/media_transfer.h"
 #include "ninfer/core/task_pool.h"
 #include <thread>
@@ -1700,16 +1701,33 @@ struct Q4Matrices {
     std::vector<DeviceBuffer> buffers;
     ExecutionView exec;
 
-    Weight make(int rows, int cols, const auto& value) {
+    Weight make(int rows, int cols, const auto& value,
+                WeightUsage usage = WeightUsage::LinearMatrix) {
         const std::vector<std::uint64_t> shape{static_cast<std::uint64_t>(rows),
                                                static_cast<std::uint64_t>(cols)};
-        const auto geom = weight_geometry(QType::BF16, QuantLayout::Contiguous, shape);
-        auto& mem       = buffers.emplace_back(exec.device_id(), geom.bytes);
+        const auto geom     = weight_geometry(QType::BF16, QuantLayout::Contiguous, shape);
+        const auto preparer = ops::make_weight_preparer();
+        const auto prep     = preparer ? preparer->plan_device_weight(geom, usage)
+                                       : artifact::WeightPrepPlan{geom.bytes, 0U, {}};
+        const MemorySpan dst_span =
+            buffers.emplace_back(
+                exec.device_id(),
+                std::max<std::size_t>(geom.bytes, static_cast<std::size_t>(prep.total_bytes)))
+                .span();
         std::vector<std::uint16_t> words(rows * cols);
         for (int r = 0; r < rows; ++r)
             for (int c = 0; c < cols; ++c) words[r * cols + c] = q4_bf16(value(r, c));
-        q4_upload(mem.span(), words, exec);
-        const WeightParent parent{geom, MemoryKind::Device, exec.device_id(), mem.data(), {}};
+        q4_upload(dst_span.subspan(0, geom.bytes), words, exec);
+        WeightParent parent{geom, MemoryKind::Device, exec.device_id(), dst_span.data, {}};
+        if (preparer && prep.meta.storage_tag != 0U) {
+            MemorySpan scratch_span{};
+            if (prep.scratch_bytes > 0U) {
+                scratch_span = buffers.emplace_back(
+                    exec.device_id(), static_cast<std::size_t>(prep.scratch_bytes)).span();
+            }
+            preparer->prepare_device_weight(parent, usage, dst_span, scratch_span, exec);
+            parent.prepared = prep.meta;
+        }
         return native_weight({shape, {{&parent, 0, geom.elements}}});
     }
 };
@@ -1820,11 +1838,13 @@ TEST_CASE(
             auto& vit       = w.vision.emplace();
             const auto zero = [](int, int) { return 0.F; };
             auto bias       = [&](int n, float val = 0.F) {
-                return as_dense(matrices.make(1, n, [&](int, int) { return val; })).view({n});
+                return as_dense(matrices.make(1, n, [&](int, int) { return val; },
+                                              WeightUsage::DirectTensor)).view({n});
             };
             vit.patch_embedding      = matrices.make(64, vision.patch_width(), zero);
             vit.patch_embedding_bias = bias(64);
-            vit.position_embedding   = as_dense(matrices.make(16, 64, zero)).view({64, 16});
+            vit.position_embedding   = as_dense(matrices.make(16, 64, zero,
+                                                              WeightUsage::DirectTensor)).view({64, 16});
             auto& layer              = vit.layers.emplace_back();
             layer.norm1_weight = layer.norm2_weight = bias(64, 1.F);
             layer.norm1_bias = layer.norm2_bias = bias(64);
@@ -2280,11 +2300,17 @@ TEST_CASE("Qwen4 MTP pairs carry exact index tails through ragged chunks, drafts
             q.history_kv_proj.weight = full.weight;
             auto& history            = q.history_kv_proj.weight;
             history.n = history.shape[0] = history.padded_shape[0] = ik + 128;
+            if (history.prepared.storage_tag != 0U) {
+                const auto p = history.prepared.panel_rows;
+                history.prepared.padded_rows =
+                    static_cast<std::uint32_t>((static_cast<std::uint64_t>(history.n) + p - 1U) / p * p);
+            }
         }
         weights.vocab_shard_begin = begin;
         weights.vocab_shard_rows  = 256;
         weights.draft_token_embedding =
-            matrices.make(256, H, [](int r, int) { return r % 2 ? -1.F : 1.F; });
+            matrices.make(256, H, [](int r, int) { return r % 2 ? -1.F : 1.F; },
+                          WeightUsage::LookupTable);
         const auto head = [&](int winner) {
             return matrices.make(256, H, [&](int r, int) {
                 return r == winner ? 1.F : (r == winner + 1 ? -1.F : 0.F);

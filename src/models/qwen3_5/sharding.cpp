@@ -106,7 +106,8 @@ void register_moe_block(const artifact::Reader& reader, const TextConfig& tc,
     const std::string c_name = prefix + "moe/control";
     const std::array<std::string_view, 2> ctrl_parts{r_name, s_name};
     dev_comp.emplace(c_name, artifact::concat_bindings(reader, ctrl_parts));
-    add_spec(dev_specs, c_name, {E + 1U, H}, stage_replicated(role, layer_idx));
+    add_spec(dev_specs, c_name, {E + 1U, H}, stage_replicated(role, layer_idx),
+             WeightUsage::LinearMatrix);
 
     // Shared expert: gate+up composite [2*Is, H], down [H, Is]
     // Under TP/ETP (when EP==1 and TP>1), shard shared expert along TP or replicate if EP>1.

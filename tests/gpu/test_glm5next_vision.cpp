@@ -9,6 +9,8 @@
 #include "glm5next/vision/preprocessor_config.h"
 #include "glm5next/vision/runner.h"
 #include "glm5next/weights.h"
+#include "ninfer/ops/weight_preparer.h"
+#include "ninfer/core/weight_view.h"
 #include "ninfer/comm/collective.h"
 #include "ninfer/core/buffer.h"
 #include "ninfer/core/device.h"
@@ -157,27 +159,29 @@ struct SyntheticVisionFixture {
             bf16[i]         = float_to_bf16_rn(rng.uniform(-scale, scale));
             host_out.f32[i] = bf16_to_float(bf16[i]);
         }
-        const std::size_t bytes = count * sizeof(std::uint16_t);
-        DeviceBuffer buf(device_id, bytes);
-        copy_bytes(buf.span(),
-                   ConstMemorySpan{reinterpret_cast<const std::byte*>(bf16.data()), bytes,
+        const std::array<std::uint64_t, 2> shape{static_cast<std::uint64_t>(n),
+                                                 static_cast<std::uint64_t>(k)};
+        const auto g        = weight_geometry(QType::BF16, QuantLayout::Contiguous, shape);
+        const auto preparer = ops::make_weight_preparer();
+        const auto prep = preparer ? preparer->plan_device_weight(g, WeightUsage::LinearMatrix)
+                                   : artifact::WeightPrepPlan{g.bytes, 0U, {}};
+        DeviceBuffer buf(device_id,
+                         std::max<std::size_t>(g.bytes, static_cast<std::size_t>(prep.total_bytes)));
+        copy_bytes(buf.span().subspan(0, g.bytes),
+                   ConstMemorySpan{reinterpret_cast<const std::byte*>(bf16.data()), g.bytes,
                                    MemoryKind::Cpu, -1},
                    exec);
-        Weight w{};
-        w.memory_kind     = MemoryKind::Device;
-        w.device_id       = device_id;
-        w.payload         = buf.data();
-        w.payload_bytes   = bytes;
-        w.qtype           = QType::BF16;
-        w.layout          = QuantLayout::Contiguous;
-        w.qdata           = buf.data();
-        w.n               = n;
-        w.k               = k;
-        w.shape[0]        = n;
-        w.shape[1]        = k;
-        w.padded_shape[0] = n;
-        w.padded_shape[1] = k;
-        w.ndim            = 2;
+        WeightParent parent{g, MemoryKind::Device, device_id, buf.data(), {}};
+        if (preparer && prep.meta.storage_tag != 0U) {
+            MemorySpan scratch_span{};
+            if (prep.scratch_bytes > 0U) {
+                scratch_span = storage.emplace_back(device_id, static_cast<std::size_t>(prep.scratch_bytes)).span();
+            }
+            preparer->prepare_device_weight(parent, WeightUsage::LinearMatrix, buf.span(),
+                                            scratch_span, exec);
+            parent.prepared = prep.meta;
+        }
+        const Weight w = native_weight({g.shape, {{&parent, 0, g.elements}}});
         storage.push_back(std::move(buf));
         return ProjWeight{w, ops::ActivationPolicy::A16Only};
     }

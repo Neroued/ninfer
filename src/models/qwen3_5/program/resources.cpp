@@ -1,6 +1,7 @@
 #include "qwen3_5/program/internal.h"
 #include "common/graph_warmup.h"
 
+#include "ninfer/ops/weight_preparer.h"
 #include "ninfer/artifact/reader.h"
 #include "ninfer/core/log.h"
 #include "ninfer/core/transfer.h"
@@ -772,7 +773,8 @@ StageExpertCache::StageExpertCache(Qwen35Weights& weights, const DeviceContext& 
     }
     ExpertCacheConfig config{};
     config.capacity_bytes = (capacity_bytes / 256U) * 256U;
-    const auto reqs       = describe_expert_cache(sources_, config);
+    auto expert_preparer  = ops::make_expert_matrix_preparer();
+    const auto reqs       = describe_expert_cache(sources_, config, expert_preparer.get());
 
     // Allocate one expert per bank per round in natural priority order. Entry sizes
     // already include alignment, scales and any auxiliary quantization planes.
@@ -797,7 +799,10 @@ StageExpertCache::StageExpertCache(Qwen35Weights& weights, const DeviceContext& 
             "Qwen35: ExpertCache budget cannot accommodate one local expert");
     }
     planner.validate_host_alloc("ExpertCache pinned index ring", reqs.pinned_bytes);
-    cache_ = std::make_unique<ExpertCache>(sources_, reqs, device, device.transfer_view());
+    cache_ = std::make_unique<ExpertCache>(sources_, reqs, device, device.transfer_view(),
+                                           std::span<const ExpertPlacement>{},
+                                           std::function<void(bool)>{},
+                                           std::move(expert_preparer));
     cache_->replace({0U, config.capacity_bytes, 256U}, placements);
     cache_->prepare({keys, {}});
     // Published means queued on the transfer stream. Finish those writes before

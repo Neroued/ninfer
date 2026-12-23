@@ -1133,8 +1133,9 @@ void Qwen4InstanceState::init_expert_cache(std::size_t capacity_bytes) {
     }
     if (offload_sources.empty()) { return; }
     ExpertCacheConfig ecfg{};
-    ecfg.capacity_bytes = (capacity_bytes / 256U) * 256U;
-    const auto reqs     = describe_expert_cache(offload_sources, ecfg);
+    ecfg.capacity_bytes  = (capacity_bytes / 256U) * 256U;
+    auto expert_preparer = ops::make_expert_matrix_preparer();
+    const auto reqs      = describe_expert_cache(offload_sources, ecfg, expert_preparer.get());
     if (config.memory.expert_cache_budget > 0U) {
         const auto smallest =
             std::ranges::min_element(reqs.banks, {}, &ExpertBankCacheLayout::entry_bytes);
@@ -1148,7 +1149,10 @@ void Qwen4InstanceState::init_expert_cache(std::size_t capacity_bytes) {
         mem_planner->validate_host_alloc("ExpertCache pinned index ring", reqs.pinned_bytes);
     }
     expert_cache = std::make_unique<ExpertCache>(offload_sources, reqs, dev_ctx,
-                                                 dev_ctx.transfer_view());
+                                                 dev_ctx.transfer_view(),
+                                                 std::span<const ExpertPlacement>{},
+                                                 std::function<void(bool)>{},
+                                                 std::move(expert_preparer));
     if (mem_planner.has_value()) {
         mem_planner->record_device_alloc(
             MemoryAllocCategory::Zone1ExpertCache,

@@ -2,6 +2,7 @@
 
 #include "common/coupled_vocab.h"
 #include "common/dflash/executor.h"
+#include "ninfer/ops/weight_preparer.h"
 #include "ninfer/core/context_bridge.h"
 #include "ninfer/core/device.h"
 #include "ninfer/core/graph.h"
@@ -175,7 +176,22 @@ struct Fixture {
                 words[i] = bf16(x);
             }
         }
-        const WeightParent parent{g, MemoryKind::Device, 0, upload(data).data, {}};
+        const auto preparer = ops::make_weight_preparer();
+        const auto prep = preparer ? preparer->plan_device_weight(g, WeightUsage::LinearMatrix)
+                                   : artifact::WeightPrepPlan{g.bytes, 0U, {}};
+        auto dst = allocate(std::max<std::size_t>(g.bytes, static_cast<std::size_t>(prep.total_bytes)));
+        copy_bytes(dst.subspan(0, g.bytes),
+                   {reinterpret_cast<const std::byte*>(data.data()), g.bytes}, exec);
+        WeightParent parent{g, MemoryKind::Device, 0, dst.data, {}};
+        if (preparer && prep.meta.storage_tag != 0U) {
+            MemorySpan scratch_span{};
+            if (prep.scratch_bytes > 0U) {
+                scratch_span = allocate(static_cast<std::size_t>(prep.scratch_bytes));
+            }
+            preparer->prepare_device_weight(parent, WeightUsage::LinearMatrix, dst, scratch_span,
+                                            exec);
+            parent.prepared = prep.meta;
+        }
         return native_weight({g.shape, {{&parent, 0, g.elements}}});
     }
 };

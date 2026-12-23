@@ -254,7 +254,8 @@ void register_moe_block(const artifact::Reader& reader, const TextConfig& tc,
     const std::string c_name = prefix + "moe/control";
     const std::array<std::string_view, 2> ctrl_parts{r_name, s_name};
     dev_comp.emplace(c_name, artifact::concat_bindings(reader, ctrl_parts));
-    add_spec(dev_specs, c_name, {E + 1U, H}, stage_replicated(role, layer_idx));
+    add_spec(dev_specs, c_name, {E + 1U, H}, stage_replicated(role, layer_idx),
+             WeightUsage::LinearMatrix);
 
     // Shared expert: gate_up [2*Is, H], down [H, Is].
     // Always shard over ETP to match the fused MoE backend's reduction domain for all (TP, EP, ETP).

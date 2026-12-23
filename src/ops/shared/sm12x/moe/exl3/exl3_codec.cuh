@@ -38,6 +38,14 @@ __device__ __forceinline__ std::uint32_t dp4a_u8_sum(std::uint32_t x, std::uint3
     return out;
 }
 
+// Exact 32-bit unsigned byte-sum * 64 + acc using hardware DP4A.U8.U8.
+// With acc = 514U << 6, byte 1 directly holds (((byte_sum + 2) >> 2) - 128) & 0xFF (0 shift, 0 XOR).
+__device__ __forceinline__ std::uint32_t dp4a_u8_sum_shl6(std::uint32_t x, std::uint32_t acc) {
+    std::uint32_t out;
+    asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(out) : "r"(x), "r"(0x40404040U), "r"(acc));
+    return out;
+}
+
 // Bit-field extract (width = 16 bits at bit position pos).
 __device__ __forceinline__ std::uint32_t bfe16(std::uint32_t v, std::uint32_t pos) {
     std::uint32_t out;
@@ -65,15 +73,29 @@ __device__ __forceinline__ std::uint32_t decode_mul1_raw_f16x2(std::uint32_t c0,
 }
 
 // Decode four 16-bit EXL3 codes into four signed int8 packed in one uint32_t (unbiased round).
+// Bit-exact to (((byte_sum + 2) >> 2) ^ 0x80): (byte_sum + 514) << 6 places the exact signed int8
+// in byte 1, saving 4 right-shifts and 1 XOR per 4 weights.
 __device__ __forceinline__ std::uint32_t decode_mul1_s8x4(std::uint32_t c0, std::uint32_t c1,
                                                           std::uint32_t c2, std::uint32_t c3) {
-    const std::uint32_t b0  = dp4a_u8_sum(c0 * kMul1Multiplier, 2U) >> 2;
-    const std::uint32_t b1  = dp4a_u8_sum(c1 * kMul1Multiplier, 2U) >> 2;
-    const std::uint32_t b2  = dp4a_u8_sum(c2 * kMul1Multiplier, 2U) >> 2;
-    const std::uint32_t b3  = dp4a_u8_sum(c3 * kMul1Multiplier, 2U) >> 2;
-    const std::uint32_t p01 = __byte_perm(b0, b1, 0x7640U);
-    const std::uint32_t p23 = __byte_perm(b2, b3, 0x7640U);
-    return __byte_perm(p01, p23, 0x5410U) ^ 0x80808080U;
+    constexpr std::uint32_t kAcc = 514U << 6;
+    const std::uint32_t d0       = dp4a_u8_sum_shl6(c0 * kMul1Multiplier, kAcc);
+    const std::uint32_t d1       = dp4a_u8_sum_shl6(c1 * kMul1Multiplier, kAcc);
+    const std::uint32_t d2       = dp4a_u8_sum_shl6(c2 * kMul1Multiplier, kAcc);
+    const std::uint32_t d3       = dp4a_u8_sum_shl6(c3 * kMul1Multiplier, kAcc);
+    const std::uint32_t p01      = __byte_perm(d0, d1, 0x7651U);
+    const std::uint32_t p23      = __byte_perm(d2, d3, 0x7651U);
+    return __byte_perm(p01, p23, 0x5410U);
+}
+
+// Involution swapping bits 0 and 1 within each 4-lane quad (0->0, 1->2, 2->1, 3->3).
+// Extracting EXL3 tiles for virtual lane `lane_swap_mma_s8(lane)` lets a single shfl_xor(..., 2)
+// land weights DIRECTLY in mma.m16n8k32.row.col.s32.s8.s8.s32 Operand A registers with ZERO SMEM!
+__device__ __forceinline__ int lane_swap_mma_s8(int lane) {
+    return (lane & ~3) | ((lane & 1) << 1) | ((lane >> 1) & 1);
+}
+
+__device__ __forceinline__ int b4_prv_lane_mma_s8(int lane) {
+    return lane_swap_mma_s8((lane_swap_mma_s8(lane) - 1) & 31);
 }
 
 // Precomputed per-lane shuffle/shift indices for B3 tile extraction (loop-invariant).
@@ -95,16 +117,17 @@ struct B3LanePlan {
 
 __device__ __forceinline__ void decode_b3_ab_to_codes(std::uint32_t a, std::uint32_t b, int shift,
                                                       std::uint32_t (&c)[8]) {
-    const std::uint32_t lo = __funnelshift_r(b, a, shift);
-    const std::uint32_t hi = a >> shift;
-    c[0]                   = __funnelshift_r(lo, hi, 21) & 0xFFFFU;
-    c[1]                   = __funnelshift_r(lo, hi, 18) & 0xFFFFU;
-    c[2]                   = bfe16(lo, 15);
-    c[3]                   = bfe16(lo, 12);
-    c[4]                   = bfe16(lo, 9);
-    c[5]                   = bfe16(lo, 6);
-    c[6]                   = bfe16(lo, 3);
-    c[7]                   = lo & 0xFFFFU;
+    const std::uint32_t lo   = __funnelshift_r(b, a, shift);
+    const std::uint32_t hi   = a >> shift;
+    const std::uint32_t hi18 = __funnelshift_r(lo, hi, 18);
+    c[0]                     = bfe16(hi18, 3);
+    c[1]                     = hi18 & 0xFFFFU;
+    c[2]                     = bfe16(lo, 15);
+    c[3]                     = bfe16(lo, 12);
+    c[4]                     = bfe16(lo, 9);
+    c[5]                     = bfe16(lo, 6);
+    c[6]                     = bfe16(lo, 3);
+    c[7]                     = lo & 0xFFFFU;
 }
 
 __device__ __forceinline__ void decode_b2_cur_prv_to_codes(std::uint32_t cur, std::uint32_t prv,
@@ -136,23 +159,61 @@ __device__ __forceinline__ void extract_tile_codes(std::uint32_t raw_word, int l
         decode_b3_ab_to_codes(a, b, b3.shift, c);
     } else {
         static_assert(Bits == 4);
-        const std::uint32_t cur = raw_word;
-        const std::uint32_t prv = __shfl_sync(0xFFFFFFFFU, cur, (lane - 1) & 31);
-        c[0]                    = __funnelshift_r(cur, prv, 28) & 0xFFFFU;
-        c[1]                    = __funnelshift_r(cur, prv, 24) & 0xFFFFU;
-        c[2]                    = __funnelshift_r(cur, prv, 20) & 0xFFFFU;
-        c[3]                    = cur >> 16;
-        c[4]                    = bfe16(cur, 12);
-        c[5]                    = bfe16(cur, 8);
-        c[6]                    = bfe16(cur, 4);
-        c[7]                    = cur & 0xFFFFU;
+        const std::uint32_t cur  = raw_word;
+        const std::uint32_t prv  = __shfl_sync(0xFFFFFFFFU, cur, (lane - 1) & 31);
+        const std::uint32_t hi20 = __funnelshift_r(cur, prv, 20);
+        c[0]                     = bfe16(hi20, 8);
+        c[1]                     = bfe16(hi20, 4);
+        c[2]                     = hi20 & 0xFFFFU;
+        c[3]                     = cur >> 16;
+        c[4]                     = bfe16(cur, 12);
+        c[5]                     = bfe16(cur, 8);
+        c[6]                     = bfe16(cur, 4);
+        c[7]                     = cur & 0xFFFFU;
     }
 }
 
-// Streaming / cached single-word loads.
+// Extract 8 EXL3 codes for virtual lane `ls = lane_swap_mma_s8(lane)`.
+// For Bits==2/3 raw_word is loaded at standard `lane`; for Bits==4 raw_word is loaded at `ls`.
+template <int Bits>
+__device__ __forceinline__ void extract_tile_codes_mma_s8(std::uint32_t raw_word, int ls,
+                                                          int b4_prv_lane, const B3LanePlan& b3_sw,
+                                                          std::uint32_t (&c)[8]) {
+    if constexpr (Bits == 2) {
+        const int half          = ls >> 1;
+        const std::uint32_t cur = __shfl_sync(0xFFFFFFFFU, raw_word, half);
+        const std::uint32_t prv = __shfl_sync(0xFFFFFFFFU, raw_word, (half - 1) & 15);
+        decode_b2_cur_prv_to_codes(cur, prv, ls, c);
+    } else if constexpr (Bits == 3) {
+        const std::uint32_t a = __shfl_sync(0xFFFFFFFFU, raw_word, b3_sw.idx0);
+        const std::uint32_t b = __shfl_sync(0xFFFFFFFFU, raw_word, b3_sw.idx1);
+        decode_b3_ab_to_codes(a, b, b3_sw.shift, c);
+    } else {
+        static_assert(Bits == 4);
+        const std::uint32_t cur  = raw_word;
+        const std::uint32_t prv  = __shfl_sync(0xFFFFFFFFU, cur, b4_prv_lane);
+        const std::uint32_t hi20 = __funnelshift_r(cur, prv, 20);
+        c[0]                     = bfe16(hi20, 8);
+        c[1]                     = bfe16(hi20, 4);
+        c[2]                     = hi20 & 0xFFFFU;
+        c[3]                     = cur >> 16;
+        c[4]                     = bfe16(cur, 12);
+        c[5]                     = bfe16(cur, 8);
+        c[6]                     = bfe16(cur, 4);
+        c[7]                     = cur & 0xFFFFU;
+    }
+}
+
+// Streaming / cached / L2-hinted single-word loads.
 __device__ __forceinline__ std::uint32_t ld_u32_cs(const std::uint32_t* p) {
     std::uint32_t w;
     asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(w) : "l"(p));
+    return w;
+}
+
+__device__ __forceinline__ std::uint32_t ld_u32_hint(const std::uint32_t* p, std::uint64_t policy) {
+    std::uint32_t w;
+    asm volatile("ld.global.nc.L2::cache_hint.u32 %0, [%1], %2;" : "=r"(w) : "l"(p), "l"(policy));
     return w;
 }
 
@@ -236,23 +297,26 @@ __device__ __forceinline__ void decode_tile_to_mma_f16_a(std::uint32_t raw_word,
     codes_to_mma_f16_a(c, a0, a1, a2, a3);
 }
 
-// Pack extracted 8 codes (one 16x16 tile) to signed int8 and store to swizzled sW[128, 32]
-// with ZERO bank conflicts and only 1 shfl_xor per row-half!
-__device__ __forceinline__ void codes_to_sw_s8(const std::uint32_t (&c)[8], int lane, int row_base,
-                                               int k_off, std::int8_t* sW) {
-    const int gid          = lane >> 2;
-    const int tid          = lane & 3;
+// Decode one 16x16 tile's extracted codes (for virtual lane `lane_swap_mma_s8(lane)`) directly into
+// one half of mma.m16n8k32.row.col.s32.s8.s8.s32 Operand A: {a0, a1} (k=0..15) or {a2, a3} (k=16..31).
+// Decoding one tile at a time halves live code register pressure (8 regs instead of 16)!
+__device__ __forceinline__ void codes_half_to_mma_s8_a(const std::uint32_t (&c)[8], int lane,
+                                                       unsigned& a_lo, unsigned& a_hi) {
+    const bool hi_tid      = ((lane & 2) != 0);
     const std::uint32_t p0 = decode_mul1_s8x4(c[0], c[1], c[2], c[3]);
     const std::uint32_t p1 = decode_mul1_s8x4(c[4], c[5], c[6], c[7]);
-    const std::uint32_t q0 = __shfl_xor_sync(0xFFFFFFFFU, p0, 1);
-    const std::uint32_t q1 = __shfl_xor_sync(0xFFFFFFFFU, p1, 1);
-    const std::uint32_t u0 = (tid & 1) ? __byte_perm(q0, p0, 0x7632U) : __byte_perm(p0, q0, 0x5410U);
-    const std::uint32_t u1 = (tid & 1) ? __byte_perm(q1, p1, 0x7632U) : __byte_perm(p1, q1, 0x5410U);
-    const int k_col        = k_off + ((tid & 1) << 3) + ((tid & 2) << 1);
-    const int r0           = row_base + gid;
-    const int r1           = r0 + 8;
-    common::store_vec(sW + r0 * 32 + swz_s8_32(r0, k_col), u0);
-    common::store_vec(sW + r1 * 32 + swz_s8_32(r1, k_col), u1);
+    const std::uint32_t q0 = __shfl_xor_sync(0xFFFFFFFFU, p0, 2);
+    const std::uint32_t q1 = __shfl_xor_sync(0xFFFFFFFFU, p1, 2);
+    a_lo = hi_tid ? __byte_perm(q0, p0, 0x7632U) : __byte_perm(p0, q0, 0x5410U);
+    a_hi = hi_tid ? __byte_perm(q1, p1, 0x7632U) : __byte_perm(p1, q1, 0x5410U);
+}
+
+__device__ __forceinline__ void codes_pair_to_mma_s8_a(const std::uint32_t (&c0)[8],
+                                                       const std::uint32_t (&c1)[8], int lane,
+                                                       unsigned& a0, unsigned& a1, unsigned& a2,
+                                                       unsigned& a3) {
+    codes_half_to_mma_s8_a(c0, lane, a0, a1);
+    codes_half_to_mma_s8_a(c1, lane, a2, a3);
 }
 
 // Compute tile pointer in Exl3TileNMajor or Exl3TileKMajor layout.
@@ -266,8 +330,7 @@ __device__ __forceinline__ const std::uint32_t* exl3_tile_ptr(const std::byte* b
 }
 
 // Load 4 consecutive K-tiles (kt_base..kt_base+3) in 128B-aligned coalesced batches for NMajor
-// (PackedB3=true for bandwidth-bound FP16 kernels; PackedB3=false for compute-bound INT8 kernels
-// to avoid extra MIO shuffle instructions while keeping full 4-tile prefetch distance).
+// (PackedB3=true for bandwidth-bound FP16 and register-direct INT8 kernels).
 template <int Bits, bool NMajor, bool Streaming, bool PackedB3 = true>
 struct QuadTileBatch {
     std::uint32_t w[4]; // B2 NMajor uses w[0..1], B3 NMajor Packed uses w[0..2], else w[0..3]
@@ -293,6 +356,51 @@ struct QuadTileBatch {
         }
     }
 
+    // Streaming (ld.cs) or cached (__ldg) load for register-direct INT8 MMA (B4 loaded at `ls`).
+    __device__ __forceinline__ void load_mma_s8(const std::byte* base, int nt, int kt_base,
+                                                int n_tiles, int k_tiles, int lane, int ls,
+                                                bool cache_weights) {
+        if constexpr (NMajor && Bits == 2) {
+            const auto* p0 = exl3_tile_ptr<2, true>(base, nt, kt_base, n_tiles, k_tiles);
+            if (cache_weights) {
+                w[0] = __ldg(p0 + lane);
+                w[1] = __ldg(p0 + 32 + lane);
+            } else {
+                w[0] = ld_u32_cs(p0 + lane);
+                w[1] = ld_u32_cs(p0 + 32 + lane);
+            }
+        } else if constexpr (NMajor && Bits == 3 && PackedB3) {
+            const auto* p0 = exl3_tile_ptr<3, true>(base, nt, kt_base, n_tiles, k_tiles);
+            if (cache_weights) {
+                w[0] = __ldg(p0 + lane);
+                w[1] = __ldg(p0 + 32 + lane);
+                w[2] = __ldg(p0 + 64 + lane);
+            } else {
+                w[0] = ld_u32_cs(p0 + lane);
+                w[1] = ld_u32_cs(p0 + 32 + lane);
+                w[2] = ld_u32_cs(p0 + 64 + lane);
+            }
+        } else {
+            constexpr int kWords = Bits * 8;
+            const int l_eff      = (Bits == 4) ? ls : lane;
+            if (cache_weights) {
+#pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    const auto* pt =
+                        exl3_tile_ptr<Bits, NMajor>(base, nt, kt_base + t, n_tiles, k_tiles);
+                    w[t] = (l_eff < kWords) ? __ldg(pt + l_eff) : 0U;
+                }
+            } else {
+#pragma unroll
+                for (int t = 0; t < 4; ++t) {
+                    const auto* pt =
+                        exl3_tile_ptr<Bits, NMajor>(base, nt, kt_base + t, n_tiles, k_tiles);
+                    w[t] = (l_eff < kWords) ? ld_u32_cs(pt + l_eff) : 0U;
+                }
+            }
+        }
+    }
+
     template <int TIdx>
     __device__ __forceinline__ void extract(int lane, const B3LanePlan& b3,
                                             std::uint32_t (&c)[8]) const {
@@ -302,6 +410,19 @@ struct QuadTileBatch {
             extract_b3_quad_tile<TIdx>(w[0], w[1], w[2], b3, c);
         } else {
             extract_tile_codes<Bits>(w[TIdx], lane, b3, c);
+        }
+    }
+
+    template <int TIdx>
+    __device__ __forceinline__ void extract_mma_s8(int ls, int b4_prv_lane,
+                                                   const B3LanePlan& b3_sw,
+                                                   std::uint32_t (&c)[8]) const {
+        if constexpr (NMajor && Bits == 2) {
+            extract_b2_pair_tile<TIdx & 1>(w[TIdx >> 1], ls, c);
+        } else if constexpr (NMajor && Bits == 3 && PackedB3) {
+            extract_b3_quad_tile<TIdx>(w[0], w[1], w[2], b3_sw, c);
+        } else {
+            extract_tile_codes_mma_s8<Bits>(w[TIdx], ls, b4_prv_lane, b3_sw, c);
         }
     }
 };

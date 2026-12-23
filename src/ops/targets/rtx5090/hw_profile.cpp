@@ -68,6 +68,7 @@ inline constexpr TargetCapabilities kSm12xCapabilities{
     .attention_kv_formats  = kSm12xAttentionKvFormats,
     .has_fused_bf16_swiglu = true,
     .has_sparse_attention  = true,
+    .has_qsa_attention     = true,
     .has_hc_ple            = true,
 };
 

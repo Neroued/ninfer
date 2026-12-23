@@ -10,6 +10,22 @@ bool state_is_unpinned_on_tier(const PrefixNode& n, std::size_t ti) noexcept {
            !n.migrating_state_to_dev;
 }
 
+bool kv_is_unpinned_on_tier(const PrefixNode& n, std::size_t ti) noexcept {
+    return n.total_track_active_refs == 0 && n.remote_readers[ti] == 0 &&
+           n.quarantined_readers[ti] == 0 && !n.migrating_kv_to_host &&
+           !n.migrating_kv_to_device;
+}
+
+// Cold unpinned Radix nodes have already waited for their releasing steps via
+// retire_node_ref. Use the node's own last_compute_epoch (never an unrelated
+// caller's future in-flight fence) so cold eviction frees synchronously without
+// stalling PP/Decode admission; retire_slot still enforces any pending copy_epoch.
+RetirementFence node_eviction_fence(const PrefixNode& n, RetirementFence caller_fence) noexcept {
+    RetirementFence f = caller_fence;
+    f.compute_epoch   = std::min(caller_fence.compute_epoch, n.last_compute_epoch);
+    return f;
+}
+
 } // namespace
 
 // Releases a node's Device or Host KV blocks cleanly.
@@ -19,7 +35,8 @@ bool state_is_unpinned_on_tier(const PrefixNode& n, std::size_t ti) noexcept {
 // Note: Host demotion (complete_demote_to_host) does NOT call this function, so demoting KV
 // while preserving Device checkpoint keeps them cleanly decoupled!
 std::size_t ContextStore::Impl::drop_node_kv_tier(NodeId id, StorageTier tier,
-                                                  RetirementFence fence, bool emit_delta) {
+                                                  RetirementFence fence, bool emit_delta,
+                                                  bool use_node_fence) {
     auto it = nodes.find(id);
     if (it == nodes.end()) return 0;
     PrefixNode& n       = it->second;
@@ -28,10 +45,13 @@ std::size_t ContextStore::Impl::drop_node_kv_tier(NodeId id, StorageTier tier,
     bool dropped_any    = false;
     const PrefixKey key = n.key;
 
+    const std::size_t ti = tier_idx(tier);
+    const RetirementFence kv_fence =
+        (use_node_fence && kv_is_unpinned_on_tier(n, ti)) ? node_eviction_fence(n, fence) : fence;
     for (std::uint32_t t = 0; t < blocks.size(); ++t) {
         if (blocks[t].valid()) {
             freed += blocks[t].bytes;
-            retire_slot(blocks[t], fence);
+            retire_slot(blocks[t], kv_fence);
             blocks[t]   = SlotRef{};
             dropped_any = true;
         }
@@ -41,12 +61,14 @@ std::size_t ContextStore::Impl::drop_node_kv_tier(NodeId id, StorageTier tier,
     if (dropped_any && !n.has_any_device_block() && !n.has_any_host_block()) {
         if (n.device_checkpoint.valid() && state_is_unpinned_on_tier(n, 0)) {
             if (tier == StorageTier::Device) freed += n.device_checkpoint.bytes;
-            retire_slot(n.device_checkpoint, fence);
+            retire_slot(n.device_checkpoint,
+                        use_node_fence ? node_eviction_fence(n, fence) : fence);
             n.device_checkpoint = SlotRef{};
         }
         if (n.host_checkpoint.valid() && state_is_unpinned_on_tier(n, 1)) {
             if (tier == StorageTier::Host) freed += n.host_checkpoint.bytes;
-            retire_slot(n.host_checkpoint, fence);
+            retire_slot(n.host_checkpoint,
+                        use_node_fence ? node_eviction_fence(n, fence) : fence);
             n.host_checkpoint = SlotRef{};
         }
     }
@@ -58,28 +80,36 @@ std::size_t ContextStore::Impl::drop_node_kv_tier(NodeId id, StorageTier tier,
 }
 
 std::size_t ContextStore::Impl::drop_node_state_tier(NodeId id, StorageTier tier,
-                                                     RetirementFence fence) {
+                                                     RetirementFence fence,
+                                                     bool use_node_fence) {
     auto it = nodes.find(id);
     if (it == nodes.end()) return 0;
     PrefixNode& n = it->second;
     SlotRef& ckpt = (tier == StorageTier::Device) ? n.device_checkpoint : n.host_checkpoint;
     if (!ckpt.valid()) return 0;
     const std::size_t freed = ckpt.bytes;
-    retire_slot(ckpt, fence);
+    const std::size_t ti    = tier_idx(tier);
+    const RetirementFence st_fence =
+        (use_node_fence && state_is_unpinned_on_tier(n, ti)) ? node_eviction_fence(n, fence)
+                                                             : fence;
+    retire_slot(ckpt, st_fence);
     ckpt = SlotRef{};
     maybe_prune_empty_node(id);
     return freed;
 }
 
-std::size_t ContextStore::Impl::drop_node_aux(NodeId id, RetirementFence fence) {
+std::size_t ContextStore::Impl::drop_node_aux(NodeId id, RetirementFence fence,
+                                              bool use_node_fence) {
     auto it = nodes.find(id);
     if (it == nodes.end()) return 0;
     PrefixNode& n     = it->second;
     std::size_t freed = 0;
+    const RetirementFence aux_fence =
+        (use_node_fence && kv_is_unpinned_on_tier(n, 0)) ? node_eviction_fence(n, fence) : fence;
     for (std::size_t i = 0; i < n.device_blocks.size(); ++i) {
         if (n.device_blocks[i].valid() && reclaimable_aux(n, i)) {
             freed += n.device_blocks[i].bytes;
-            retire_slot(n.device_blocks[i], fence);
+            retire_slot(n.device_blocks[i], aux_fence);
             n.device_blocks[i] = SlotRef{};
         }
     }
@@ -109,11 +139,13 @@ std::size_t ContextStore::Impl::evict_impl(StorageTier tier, std::size_t target_
     std::size_t freed = 0;
     // A state record can be much smaller than its slab. As soon as a slot is
     // released, let the allocator reuse it or trim it for pages before evicting more.
-    const auto* states     = for_allocation ? tier_pools(tier).state_pool.get() : nullptr;
-    const auto free_states = states ? states->free_slots() : 0;
-    auto enough            = [&] {
-        return freed >= target_bytes || (states && (states->free_slots() > free_states ||
-                                                    retirement.pending_state_slots(tier)));
+    const auto* states               = for_allocation ? tier_pools(tier).state_pool.get() : nullptr;
+    const auto free_states           = states ? states->free_slots() : 0;
+    const auto pending_states_before = states ? retirement.pending_state_slots(tier) : 0;
+    auto enough                      = [&] {
+        return freed >= target_bytes ||
+               (states && (states->free_slots() > free_states ||
+                           retirement.pending_state_slots(tier) > pending_states_before));
     };
 
     auto peek_eligible = [&](LruKind kind) -> NodeId {
@@ -138,13 +170,13 @@ std::size_t ContextStore::Impl::evict_impl(StorageTier tier, std::size_t target_
 
     if (tier == StorageTier::Device) {
         auto drop_dev_kv = [&](NodeId id) {
-            return drop_node_kv_tier(id, StorageTier::Device, fence, /*emit_delta=*/true);
+            return drop_node_kv_tier(id, StorageTier::Device, fence, /*emit_delta=*/true, for_allocation);
         };
         auto drop_dev_state = [&](NodeId id) {
-            return drop_node_state_tier(id, StorageTier::Device, fence);
+            return drop_node_state_tier(id, StorageTier::Device, fence, for_allocation);
         };
         auto drain_zero_loss = [&]() {
-            drain_list(LruKind::DeviceAux, [&](NodeId id) { return drop_node_aux(id, fence); });
+            drain_list(LruKind::DeviceAux, [&](NodeId id) { return drop_node_aux(id, fence, for_allocation); });
             // Invariant I-2: cascade-reclaim unreachable leaf KV tails (0 hit-rate loss).
             drain_list(LruKind::DeadTailKvDev, drop_dev_kv);
         };
@@ -168,7 +200,7 @@ std::size_t ContextStore::Impl::evict_impl(StorageTier tier, std::size_t target_
         // State-slot allocation fast path: releasing one evictable StateImage checkpoint directly
         // feeds StatePool::free_slots() in O(1) without fragmenting or evicting unrelated KV cache.
         if (prefer_state_slot && states && states->free_slots() == free_states &&
-            !retirement.pending_state_slots(tier)) {
+            retirement.pending_state_slots(tier) == pending_states_before) {
             for (const LruKind k :
                  {LruKind::DevStateCold, LruKind::DevStateWarm, LruKind::DevStateAnchor}) {
                 const NodeId id = peek_eligible(k);
@@ -264,10 +296,10 @@ std::size_t ContextStore::Impl::evict_impl(StorageTier tier, std::size_t target_
     // Host Tier eviction: Pass 0 DeadTailKvHost -> Pass 1 age-balanced HostKv vs HostStateCold/Warm
     // -> Pass 2 fallback HostStateAnchor & remaining HostKv.
     auto drop_host_kv = [&](NodeId id) {
-        return drop_node_kv_tier(id, StorageTier::Host, fence, /*emit_delta=*/true);
+        return drop_node_kv_tier(id, StorageTier::Host, fence, /*emit_delta=*/true, for_allocation);
     };
     auto drop_host_state = [&](NodeId id) {
-        return drop_node_state_tier(id, StorageTier::Host, fence);
+        return drop_node_state_tier(id, StorageTier::Host, fence, for_allocation);
     };
     auto drain_host_dead = [&]() { drain_list(LruKind::DeadTailKvHost, drop_host_kv); };
 
@@ -563,11 +595,18 @@ ReclaimResult ContextStore::reclaim_for_allocation(StorageTier tier, std::size_t
                                                    std::span<const NodeId> protected_path,
                                                    RetirementFence fence,
                                                    bool prefer_state_slot) {
-    if (impl_->retirement.pending_bytes(tier)) return ReclaimResult::PendingRetirement;
+    const std::size_t pending_before = impl_->retirement.pending_bytes(tier);
+    const auto* states               = impl_->tier_pools(tier).state_pool.get();
+    const std::size_t free_st_before = states ? states->free_slots() : 0;
     const auto removed = impl_->evict_impl(tier, target_bytes, protected_path, fence,
                                            /*for_allocation=*/true, prefer_state_slot);
-    if (removed > impl_->retirement.pending_bytes(tier)) return ReclaimResult::Retry;
-    return removed ? ReclaimResult::PendingRetirement : ReclaimResult::Exhausted;
+    const std::size_t pending_after  = impl_->retirement.pending_bytes(tier);
+    const std::size_t added_pending =
+        pending_after > pending_before ? (pending_after - pending_before) : 0;
+    const bool state_freed_now = states && (states->free_slots() > free_st_before);
+    if (removed > added_pending || state_freed_now) return ReclaimResult::Retry;
+    return (removed > 0 || pending_after > 0) ? ReclaimResult::PendingRetirement
+                                              : ReclaimResult::Exhausted;
 }
 
 std::size_t ContextStore::evict_to_free(StorageTier tier, std::size_t target_bytes,

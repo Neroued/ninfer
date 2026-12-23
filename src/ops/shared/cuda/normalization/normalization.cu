@@ -1258,25 +1258,27 @@ __global__ void rmsnorm_pack_tail_kernel(const __nv_bfloat16* __restrict__ input
     }
 }
 
-template <int Block, bool UnitOffset>
+template <int Block, bool UnitOffset, bool Lookup>
 __global__ __launch_bounds__(Block) void paired_rmsnorm_vec8_kernel(
     const uint4* emb, const uint4* hid, const uint4* emb_w, const uint4* hid_w,
-    const std::int32_t* enabled, uint4* __restrict__ out, float eps) {
+    const std::int32_t* enabled, uint4* __restrict__ out, float eps, const int* ids, int vocab) {
     constexpr int vectors = 4096 / 8;
     constexpr int count   = vectors / Block;
     constexpr int warps   = Block / 32;
     const int tid         = threadIdx.x;
     const int col         = blockIdx.x / 2;
     const bool is_emb     = (blockIdx.x & 1) == 0;
-    const auto* src       = (is_emb ? emb : hid) + std::int64_t(col) * vectors;
+    const int src_row     = Lookup && is_emb ? ids[col] : col;
     const auto* weight    = is_emb ? emb_w : hid_w;
     auto* dst             = out + std::int64_t(blockIdx.x) * vectors;
 
-    if (is_emb && !enabled[col]) {
+    if (is_emb && (!enabled[col] ||
+                   (Lookup && static_cast<unsigned>(src_row) >= static_cast<unsigned>(vocab)))) {
 #pragma unroll
         for (int i = 0; i < count; ++i) { dst[tid + i * Block] = {}; }
         return;
     }
+    const auto* src = (is_emb ? emb : hid) + std::int64_t(src_row) * vectors;
     uint4 x[count], w[count];
 #pragma unroll
     for (int i = 0; i < count; ++i) {
@@ -1312,14 +1314,14 @@ __global__ __launch_bounds__(Block) void paired_rmsnorm_vec8_kernel(
     }
 }
 
-template <bool Fp32EW, bool Fp32HW, bool UnitOffset>
+template <bool Fp32EW, bool Fp32HW, bool UnitOffset, bool Lookup>
 __global__ void paired_rmsnorm_concat_kernel(const __nv_bfloat16* __restrict__ emb,
                                              const __nv_bfloat16* __restrict__ hid,
                                              const void* __restrict__ emb_w,
                                              const void* __restrict__ hid_w,
                                              const std::int32_t* __restrict__ enabled,
                                              __nv_bfloat16* __restrict__ out, int d, int m,
-                                             float eps) {
+                                             float eps, const int* ids, int vocab) {
     __shared__ float warp_sums[8];
     __shared__ float inv_s;
     const std::int64_t total_halves = static_cast<std::int64_t>(m) * 2;
@@ -1327,14 +1329,16 @@ __global__ void paired_rmsnorm_concat_kernel(const __nv_bfloat16* __restrict__ e
         const bool is_emb = (idx & 1) == 0;
         const int col     = static_cast<int>(idx >> 1);
         auto* dst         = out + static_cast<std::int64_t>(col) * (2 * d) + (is_emb ? 0 : d);
-        if (is_emb && enabled[col] == 0) {
+        const int src_row = Lookup && is_emb ? ids[col] : col;
+        if (is_emb && (!enabled[col] ||
+                       (Lookup && static_cast<unsigned>(src_row) >= static_cast<unsigned>(vocab)))) {
             for (int i = static_cast<int>(threadIdx.x); i < d; i += 256) {
                 dst[i] = __float2bfloat16_rn(0.0F);
             }
             if (idx + gridDim.x < total_halves) { __syncthreads(); }
             continue;
         }
-        const auto* src = (is_emb ? emb : hid) + static_cast<std::int64_t>(col) * d;
+        const auto* src = (is_emb ? emb : hid) + static_cast<std::int64_t>(src_row) * d;
         float sum       = 0.0F;
         for (int i = static_cast<int>(threadIdx.x); i < d; i += 256) {
             const float v = __bfloat162float(src[i]);
@@ -1642,14 +1646,25 @@ void rmsnorm_pack_tail(const Tensor& input, const Tensor& weight, float epsilon,
     CUDA_CHECK(cudaGetLastError());
 }
 
-void paired_rmsnorm_concat(const Tensor& embedding, const Tensor& hidden,
-                           const Tensor& embedding_weight, const Tensor& hidden_weight,
-                           const Tensor& embedding_enabled, float epsilon, Tensor& out,
-                           const ExecutionView& exec, bool unit_offset) {
+template <bool Lookup>
+static void paired_rmsnorm_impl(const Tensor& ids, const Tensor& embedding, const Tensor& hidden,
+                                const Tensor& embedding_weight, const Tensor& hidden_weight,
+                                const Tensor& embedding_enabled, float epsilon, Tensor& out,
+                                const ExecutionView& exec, bool unit_offset) {
     if (!exec.valid()) {
         throw std::invalid_argument("paired_rmsnorm_concat: invalid ExecutionView");
     }
     common::check_positive_finite(epsilon, "epsilon", "paired_rmsnorm_concat");
+    if constexpr (Lookup) {
+        common::check_contiguous_dtype(ids, DType::I32, "ids", exec.device_id(),
+                                       "embedding_paired_rmsnorm_concat");
+        if (ids.ne[0] != hidden.ne[1] || ids.ne[1] != 1 || ids.ne[2] != 1 || ids.ne[3] != 1) {
+            throw std::invalid_argument("embedding_paired_rmsnorm_concat: ids must be [M]");
+        }
+        common::check_disjoint(ids, out, "ids and out", "embedding_paired_rmsnorm_concat");
+    }
+    const auto* indices = static_cast<const int*>(ids.data);
+    const int vocab = embedding.ne[1];
     common::check_contiguous_dtype(embedding, DType::BF16, "embedding", exec.device_id(),
                                    "paired_rmsnorm_concat");
     common::check_contiguous_dtype(hidden, DType::BF16, "hidden", exec.device_id(),
@@ -1667,8 +1682,10 @@ void paired_rmsnorm_concat(const Tensor& embedding, const Tensor& hidden,
     common::check_device_tensor(hidden_weight, "hidden_weight", exec.device_id(),
                                 "paired_rmsnorm_concat", false);
     const int d = embedding.ne[0];
-    const int m = embedding.ne[1];
-    if (d <= 0 || !common::same_shape(embedding, hidden) || embedding.ne[2] != 1 ||
+    const int m = hidden.ne[1];
+    if (d <= 0 || embedding.ne[0] != hidden.ne[0] ||
+        (!Lookup && embedding.ne[1] != hidden.ne[1]) || hidden.ne[2] != 1 || hidden.ne[3] != 1 ||
+        embedding.ne[2] != 1 ||
         embedding.ne[3] != 1 || out.ne[0] != 2 * d || out.ne[1] != m || out.ne[2] != 1 ||
         out.ne[3] != 1 || embedding_weight.ne[0] != d || hidden_weight.ne[0] != d ||
         embedding_enabled.ne[0] != m || embedding_enabled.ne[1] != 1) {
@@ -1689,14 +1706,14 @@ void paired_rmsnorm_concat(const Tensor& embedding, const Tensor& hidden,
         common::is_aligned_ptr(embedding_weight.data, 16) &&
         common::is_aligned_ptr(hidden_weight.data, 16) && common::is_aligned_ptr(out.data, 16)) {
         auto launch = [&]<int Block, bool UnitOffset>() {
-            paired_rmsnorm_vec8_kernel<Block, UnitOffset>
+            paired_rmsnorm_vec8_kernel<Block, UnitOffset, Lookup>
                 <<<2 * m, Block, 0, cuda_stream_of(exec)>>>(
                     static_cast<const uint4*>(embedding.data),
                     static_cast<const uint4*>(hidden.data),
                     static_cast<const uint4*>(embedding_weight.data),
                     static_cast<const uint4*>(hidden_weight.data),
                     static_cast<const std::int32_t*>(embedding_enabled.data),
-                    static_cast<uint4*>(out.data), epsilon);
+                    static_cast<uint4*>(out.data), epsilon, indices, vocab);
         };
         auto dispatch = [&]<bool UnitOffset>() {
             if ((m >= 16 && m <= 32) || m >= 1024) {
@@ -1715,17 +1732,17 @@ void paired_rmsnorm_concat(const Tensor& embedding, const Tensor& hidden,
     }
     auto run = [&]<bool Fp32EW, bool Fp32HW>() {
         if (unit_offset) {
-            paired_rmsnorm_concat_kernel<Fp32EW, Fp32HW, true><<<grid, 256, 0, cuda_stream_of(exec)>>>(
+            paired_rmsnorm_concat_kernel<Fp32EW, Fp32HW, true, Lookup><<<grid, 256, 0, cuda_stream_of(exec)>>>(
                 static_cast<const __nv_bfloat16*>(embedding.data),
                 static_cast<const __nv_bfloat16*>(hidden.data), embedding_weight.data,
                 hidden_weight.data, static_cast<const std::int32_t*>(embedding_enabled.data),
-                static_cast<__nv_bfloat16*>(out.data), d, m, epsilon);
+                static_cast<__nv_bfloat16*>(out.data), d, m, epsilon, indices, vocab);
         } else {
-            paired_rmsnorm_concat_kernel<Fp32EW, Fp32HW, false><<<grid, 256, 0, cuda_stream_of(exec)>>>(
+            paired_rmsnorm_concat_kernel<Fp32EW, Fp32HW, false, Lookup><<<grid, 256, 0, cuda_stream_of(exec)>>>(
                 static_cast<const __nv_bfloat16*>(embedding.data),
                 static_cast<const __nv_bfloat16*>(hidden.data), embedding_weight.data,
                 hidden_weight.data, static_cast<const std::int32_t*>(embedding_enabled.data),
-                static_cast<__nv_bfloat16*>(out.data), d, m, epsilon);
+                static_cast<__nv_bfloat16*>(out.data), d, m, epsilon, indices, vocab);
         }
     };
     if (ew_f32 && hw_f32) { run.template operator()<true, true>(); }
@@ -1733,6 +1750,29 @@ void paired_rmsnorm_concat(const Tensor& embedding, const Tensor& hidden,
     else if (hw_f32) { run.template operator()<false, true>(); }
     else { run.template operator()<false, false>(); }
     CUDA_CHECK(cudaGetLastError());
+}
+
+void paired_rmsnorm_concat(const Tensor& embedding, const Tensor& hidden,
+                           const Tensor& embedding_weight, const Tensor& hidden_weight,
+                           const Tensor& embedding_enabled, float epsilon, Tensor& out,
+                           const ExecutionView& exec, bool unit_offset) {
+    paired_rmsnorm_impl<false>({}, embedding, hidden, embedding_weight, hidden_weight,
+                               embedding_enabled, epsilon, out, exec, unit_offset);
+}
+
+void embedding_paired_rmsnorm_concat(const Tensor& ids, const Weight& token_embedding,
+                                     const Tensor& hidden, const Tensor& embedding_weight,
+                                     const Tensor& hidden_weight, const Tensor& positions,
+                                     float epsilon, Tensor& out, const ExecutionView& exec,
+                                     bool unit_offset) {
+    if (token_embedding.qtype != QType::BF16 || token_embedding.layout != QuantLayout::Contiguous ||
+        token_embedding.n <= 0) {
+        throw std::invalid_argument("embedding_paired_rmsnorm_concat: expected a dense BF16 table");
+    }
+    const Tensor table(const_cast<void*>(token_embedding.qdata), token_embedding.memory_kind,
+                       token_embedding.device_id, DType::BF16, {token_embedding.k, token_embedding.n});
+    paired_rmsnorm_impl<true>(ids, table, hidden, embedding_weight, hidden_weight, positions, epsilon,
+                              out, exec, unit_offset);
 }
 
 void rmsnorm_gathered_features(const Tensor& gathered, const Tensor& gamma, float epsilon,

@@ -538,6 +538,13 @@ void GpuExecutionBackend::dispatch_flight(FlightState& flight) {
             ? cmd.cp_context_patches[config_.local_cp_rank]
             : cmd.context_patch;
     // Always apply active_patch (even on ZeroSource if waterline RelocatePage is present).
+    if (std::any_of(active_patch.record_ops.begin(), active_patch.record_ops.end(),
+                    [](const context::RecordOp& op) {
+                        return op.kind == context::RecordOp::Kind::ClearState ||
+                               op.kind == context::RecordOp::Kind::CopyState;
+                    })) {
+        executor_.sync_background_state_work(compute_view);
+    }
     patch_applier_.apply(active_patch, cmd.flight_slot, compute_view, device_arena_,
                          host_arena_, aux_pool_, config_.state_image_bytes,
                          flight.resolved_states);

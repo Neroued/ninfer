@@ -81,9 +81,11 @@ struct PrefixNode {
     SlotRef host_checkpoint{};
 
     // Checkpoint retention metadata (O(1) tiered LRU classification, zero solver).
-    CheckpointTier ckpt_tier       = CheckpointTier::SparseStride;
-    std::uint16_t ckpt_hit_count   = 0;
-    std::uint64_t last_access_tick = 0;
+    CheckpointTier ckpt_tier          = CheckpointTier::SparseStride;
+    std::uint16_t ckpt_hit_count      = 0;
+    std::uint64_t last_access_tick    = 0;
+    // Highest compute epoch that wrote or held a reference to this node's device slots.
+    std::uint64_t last_compute_epoch  = 0;
 
     // Per-track active sequence pins (allows unpinning expired Paged SWA while Full KV stays live).
     SmallVector<std::uint32_t, 4> track_active_refs;

@@ -3,6 +3,7 @@
 
 #include "common/dflash/executor.h"
 #include "common/runtime_assembly.h"
+#include "common/target_hardware.h"
 #include "glm5next/config.h"
 #include "glm5next/context_schema.h"
 #include "glm5next/execution/text.h"
@@ -547,6 +548,39 @@ EncodedTensor synthesize_quant_tensor(const std::vector<std::uint64_t>& shape, Q
         return out;
     }
 
+    if (qtype == QType::FP8_E4M3FN_ROW_BF16) {
+        auto* scales = reinterpret_cast<std::uint16_t*>(out.raw_bytes.data() + geom.scale_offset);
+        synth_parallel_rows(total_rows, total_elems, [&](std::uint64_t rb, std::uint64_t re) {
+            for (auto mr = rb; mr < re; ++mr) {
+                auto rng = make_row_rng(mr);
+                scales[mr] = f32_to_bf16(rng.uniform(0.75F, 1.25F) * (amp / 4.0F));
+                const float scale = bf16_to_f32(scales[mr]);
+                for (std::uint64_t c = 0; c < cols; ++c) {
+                    const float sig = has_sig ? signal_fn(mr / rows, mr % rows, c) : 0.0F;
+                    const auto code = f32_to_fp8_e4m3fn(rng.uniform(-4.0F, 4.0F) + sig / scale);
+                    out.raw_bytes[mr * cols + c] = std::byte{code};
+                    dq[mr * cols + c] = f32_to_bf16(fp8_e4m3fn_to_f32(code) * scale);
+                }
+            }
+        });
+        return out;
+    }
+
+    if (qtype == QType::FP4_E2M1_G256_FP32) {
+        auto* scales = reinterpret_cast<float*>(out.raw_bytes.data() + geom.scale_offset);
+        Rng rng(seed);
+        for (std::uint64_t g = 0; g < total_elems / geom.group_size; ++g) {
+            scales[g] = rng.uniform(0.75F, 1.25F) * (amp / 6.0F);
+            for (std::uint64_t i = g * geom.group_size; i < (g + 1) * geom.group_size; i += 2) {
+                const auto pair = static_cast<std::uint8_t>(rng.next_u64());
+                out.raw_bytes[i / 2] = std::byte{pair};
+                dq[i]     = f32_to_bf16(fp4_e2m1_to_f32(pair & 15U) * scales[g]);
+                dq[i + 1] = f32_to_bf16(fp4_e2m1_to_f32(pair >> 4U) * scales[g]);
+            }
+        }
+        return out;
+    }
+
     if (qtype == QType::MXFP8) {
         const std::uint64_t gpr = cols / 32U;
         auto* c_dst             = reinterpret_cast<std::uint8_t*>(out.raw_bytes.data());
@@ -762,6 +796,15 @@ std::string make_512_glm_tokenizer_json() {
     return js.str();
 }
 
+// Run the same scenarios and dequantized controls on both format families.
+// G256 keeps KDA, MLA factors, mHC and vision in BF16. Recipe A uses row
+// FP8 queries, B also exercises block FP8 prepare and row FP8 MTP prepare.
+bool use_g256_recipe() {
+    const auto& caps = ops::common::target_capabilities();
+    return !caps.supports_moe_qtype(QType::NVFP4) &&
+           caps.supports_moe_qtype(QType::FP4_E2M1_G256_FP32);
+}
+
 enum class SynthRecipe {
     RecipeA,           // Fused5Way BF16 + Fused2Way Q8_G32 + BF16 factors + NVFP4 Batched + FP8_BLOCK128_BF16 MTP + [K,V,Q] DFlash2 + Q4_G64 proposal + BF16 Vision
     RecipeB,           // Split2And3 FP8_BLOCK128_FP32/BF16 + Split4And1 MXFP8/BF16 + MXFP8 query/factors + NVFP4_MUL Csf32 (cal) + NVFP4_MUL Batched MTP + [K,V,Q] DFlash2 + NVFP4_MUL Vision QKV
@@ -780,6 +823,9 @@ struct SynthArtifactOpts {
     bool include_dflash2       = true;
     bool include_vision        = true;
     std::uint64_t seed         = 0x51A7F00DULL;
+    bool all_index_blocks      = false;
+    QType mhc_projection       = QType::BF16;
+    bool dequantize_mhc        = false;
 
     friend bool operator==(const SynthArtifactOpts&, const SynthArtifactOpts&) noexcept = default;
 };
@@ -1005,10 +1051,10 @@ struct SyntheticGlm5NextGpuArtifact {
     static constexpr std::uint32_t kMlaDi       = 128;
     static constexpr std::uint32_t kMlaPool     = 4;
     static constexpr std::uint32_t kMlaTopk     = 32;   // pool_budget = 8 blocks!
+    static constexpr std::uint32_t kMaxPrefill  = 256;
     // MoE:
     static constexpr std::uint32_t kMoeE        = 8;
     static constexpr std::uint32_t kMoeTopK     = 2;
-    static constexpr std::uint32_t kMoeIr       = 256;
     static constexpr std::uint32_t kMoeShared   = 1;
     // DFlash2:
     static constexpr std::uint32_t kDfLayers    = 2;
@@ -1090,6 +1136,11 @@ struct SyntheticGlm5NextGpuArtifact {
         entry    = dir / "glm5next.ninfer";
         owns_dir = true;
 
+        const bool g256 = use_g256_recipe();
+        // TP2 shards the down projection along K. Keep a full scale group on each rank.
+        const std::uint32_t moe_ir = g256 ? 512U : 256U;
+        const auto row_qt = g256 ? QType::FP8_E4M3FN_ROW_BF16 : QType::MXFP8;
+        const auto row_ql = g256 ? QuantLayout::RowScale : QuantLayout::RowGroupScale;
         const bool is_rec_a = (opt.recipe == SynthRecipe::RecipeA);
         const bool is_rec_b = (opt.recipe == SynthRecipe::RecipeB);
         const bool dq_from_b = (opt.recipe == SynthRecipe::DequantBf16FromB);
@@ -1153,13 +1204,14 @@ struct SyntheticGlm5NextGpuArtifact {
         }
 
         if (opt.include_proposal) {
-            auto enc = synthesize_quant_tensor({kV, kH}, QType::Q4_G64_FP16, QuantLayout::RowSplit,
+            const auto qt = g256 ? QType::FP8_E4M3FN_ROW_BF16 : QType::Q4_G64_FP16;
+            const auto ql = g256 ? QuantLayout::RowScale : QuantLayout::RowSplit;
+            auto enc = synthesize_quant_tensor({kV, kH}, qt, ql,
                                                tag_seed(opt.seed, "proposal/head"), 0.08F);
             const auto p_obj =
                 pure_bf16 ? b.add_tensor("obj/proposal/head", {kV, kH}, QType::BF16,
                                          QuantLayout::Contiguous, enc.dequant_bf16)
-                          : b.add_tensor("obj/proposal/head", {kV, kH}, QType::Q4_G64_FP16,
-                                         QuantLayout::RowSplit, enc.raw_bytes);
+                          : b.add_tensor("obj/proposal/head", {kV, kH}, qt, ql, enc.raw_bytes);
             b.bind_whole("proposal/head", p_obj);
             if (opt.include_mtp) { b.add_use("proposal/head", "mtp/final_hidden", "A16Only"); }
             if (opt.include_dflash2) {
@@ -1176,31 +1228,44 @@ struct SyntheticGlm5NextGpuArtifact {
             b.bind_whole(p + "scale", sc_o);
         };
 
+        // Only the mHC consumers change between packet and dequantized controls.
+        const auto branch_qt     = opt.mhc_projection;
+        const bool fp8_branch    = branch_qt != QType::BF16;
+        const auto branch_layout = branch_qt == QType::FP8_E4M3FN_ROW_BF16
+                                       ? QuantLayout::RowScale
+                                       : QuantLayout::BlockScaleM128K128;
+        const auto branch_policy = fp8_branch && !opt.dequantize_mhc ? "AllowA8" : "A16Only";
+        auto branch_matrix       = [&](const std::string& name, std::uint64_t rows) {
+            const auto layout = fp8_branch ? branch_layout : QuantLayout::Contiguous;
+            auto enc          = synthesize_quant_tensor({rows, kH}, branch_qt, layout,
+                                                        tag_seed(opt.seed, name), 0.05F);
+            return opt.dequantize_mhc
+                       ? b.add_tensor("obj/" + name, {rows, kH}, QType::BF16,
+                                      QuantLayout::Contiguous, enc.dequant_bf16)
+                       : b.add_tensor("obj/" + name, {rows, kH}, branch_qt, layout, enc.raw_bytes);
+        };
+
         auto add_kda = [&](const std::string& prefix) {
             const std::string k   = prefix + "kda/";
             const std::uint64_t W = kKdaHeads * kKdaHeadDim;
             const std::uint64_t C = 3U * W;
             const std::string in  = prefix + "attention_input";
 
-            auto qkv_enc = synthesize_quant_tensor({3U * W, kH}, QType::BF16,
-                                                   QuantLayout::Contiguous,
-                                                   tag_seed(opt.seed, k + "qkv"), 0.05F);
-            const auto qkv_obj = b.add_tensor("obj/" + k + "qkv", {3U * W, kH}, QType::BF16,
-                                              QuantLayout::Contiguous, qkv_enc.raw_bytes);
+            const auto qkv_obj = branch_matrix(k + "qkv", 3U * W);
             b.bind_part(k + "query", qkv_obj, 0U, W * kH);
             b.bind_part(k + "key", qkv_obj, W * kH, 2U * W * kH);
             b.bind_part(k + "value", qkv_obj, 2U * W * kH, 3U * W * kH);
-            b.add_use(k + "query", in, "A16Only");
-            b.add_use(k + "key", in, "A16Only");
-            b.add_use(k + "value", in, "A16Only");
+            b.add_use(k + "query", in, branch_policy);
+            b.add_use(k + "key", in, branch_policy);
+            b.add_use(k + "value", in, branch_policy);
 
             // Control {beta, forget_a, gate_a}: Recipe A fused BF16; Recipe B split BF16 + MXFP8
             auto beta_enc = synthesize_quant_tensor({kKdaHeads, kH}, QType::BF16,
                                                     QuantLayout::Contiguous,
                                                     tag_seed(opt.seed, k + "beta"), 0.05F);
-            const QType fg_qt = (is_rec_b || dq_from_b) ? QType::MXFP8 : QType::BF16;
+            const QType fg_qt = !g256 && (is_rec_b || dq_from_b) ? QType::MXFP8 : QType::BF16;
             const QuantLayout fg_ql =
-                (is_rec_b || dq_from_b) ? QuantLayout::RowGroupScale : QuantLayout::Contiguous;
+                fg_qt == QType::MXFP8 ? QuantLayout::RowGroupScale : QuantLayout::Contiguous;
             auto fa_enc = synthesize_quant_tensor({kKdaLowrank, kH}, fg_qt, fg_ql,
                                                   tag_seed(opt.seed, k + "forget_a"), 0.05F);
             auto ga_enc = synthesize_quant_tensor({kKdaLowrank, kH}, fg_qt, fg_ql,
@@ -1232,7 +1297,7 @@ struct SyntheticGlm5NextGpuArtifact {
                 const auto bo = b.add_tensor("obj/" + k + "beta", {kKdaHeads, kH}, QType::BF16,
                                              QuantLayout::Contiguous, beta_enc.dequant_bf16);
                 b.bind_whole(k + "beta", bo);
-                if (is_rec_b) {
+                if (is_rec_b && !g256) {
                     const auto fo = b.add_tensor("obj/" + k + "forget_a", {kKdaLowrank, kH},
                                                  QType::MXFP8, QuantLayout::RowGroupScale,
                                                  fa_enc.raw_bytes);
@@ -1310,14 +1375,15 @@ struct SyntheticGlm5NextGpuArtifact {
             // Generate the 5 prepare projections using canonical recipe source so DequantBf16From* matches bit-for-bit!
             const bool rec_b_src = (is_rec_b || dq_from_b);
             EncodedTensor lat_e, ik_e, pg_e, qa_e, iw_e;
-            if (rec_b_src && !is_mtp) {
+            const bool branch = fp8_branch && !is_mtp;
+            if ((rec_b_src || branch) && !is_mtp) {
+                const auto qt = branch ? branch_qt : QType::FP8_E4M3FN_BLOCK128X128_FP32;
+                const auto ql = branch ? branch_layout : QuantLayout::BlockScaleM128K128;
                 const SynthSignalFn g0_sig = [&](std::uint64_t, std::uint64_t r, std::uint64_t c) noexcept {
                     return (r >= kMlaDc) ? qa_sig_at(r - kMlaDc, c) : 0.0F;
                 };
-                auto g0_enc = synthesize_quant_tensor({kMlaDc + kMlaRq, kH},
-                                                      QType::FP8_E4M3FN_BLOCK128X128_FP32,
-                                                      QuantLayout::BlockScaleM128K128,
-                                                      tag_seed(opt.seed, a + "prep_g0"), 0.05F, g0_sig);
+                auto g0_enc   = synthesize_quant_tensor({kMlaDc + kMlaRq, kH}, qt, ql,
+                                                        tag_seed(opt.seed, a + "prep_g0"), 0.05F, g0_sig);
                 const std::size_t lat_b = std::size_t{kMlaDc} * kH * 2U;
                 lat_e.dequant_bf16.assign(g0_enc.dequant_bf16.begin(),
                                           g0_enc.dequant_bf16.begin() + static_cast<std::ptrdiff_t>(lat_b));
@@ -1333,15 +1399,17 @@ struct SyntheticGlm5NextGpuArtifact {
                     {kMlaHi, kH}, QType::BF16, QuantLayout::Contiguous,
                     tag_seed(opt.seed, a + "iw"), 0.05F,
                     [&](std::uint64_t, std::uint64_t r, std::uint64_t c) noexcept { return iw_sig_at(r, c); });
-                if (is_rec_b) {
-                    const auto g0 = b.add_tensor("obj/" + a + "prep_g0", {kMlaDc + kMlaRq, kH},
-                                                 QType::FP8_E4M3FN_BLOCK128X128_FP32,
-                                                 QuantLayout::BlockScaleM128K128, g0_enc.raw_bytes);
+                if (is_rec_b || branch) {
+                    const bool dq = branch && opt.dequantize_mhc;
+                    const auto g0 =
+                        b.add_tensor("obj/" + a + "prep_g0", {kMlaDc + kMlaRq, kH},
+                                     dq ? QType::BF16 : qt, dq ? QuantLayout::Contiguous : ql,
+                                     dq ? g0_enc.dequant_bf16 : g0_enc.raw_bytes);
                     b.bind_part(a + "latent", g0, 0U, std::uint64_t{kMlaDc} * kH);
                     b.bind_part(a + "query_a", g0, std::uint64_t{kMlaDc} * kH,
                                 std::uint64_t{kMlaDc + kMlaRq} * kH);
-                    b.add_use(a + "latent", in, "AllowA8");
-                    b.add_use(a + "query_a", in, "AllowA8");
+                    b.add_use(a + "latent", in, dq ? "A16Only" : "AllowA8");
+                    b.add_use(a + "query_a", in, dq ? "A16Only" : "AllowA8");
 
                     std::vector<std::byte> g1_bytes;
                     g1_bytes.insert(g1_bytes.end(), ik_e.raw_bytes.begin(), ik_e.raw_bytes.end());
@@ -1367,8 +1435,7 @@ struct SyntheticGlm5NextGpuArtifact {
                     if (r < kMlaDc + kMlaDi + kMlaRq) { return qa_sig_at(r - (kMlaDc + kMlaDi), c); }
                     return iw_sig_at(r - (kMlaDc + kMlaDi + kMlaRq), c);
                 };
-                auto g0_enc = synthesize_quant_tensor({g0_rows, kH}, QType::MXFP8,
-                                                      QuantLayout::RowGroupScale,
+                auto g0_enc = synthesize_quant_tensor({g0_rows, kH}, row_qt, row_ql,
                                                       tag_seed(opt.seed, a + "prep_mtp4"), 0.05F, m4_sig);
                 auto slice_dq = [&](std::uint64_t r0, std::uint64_t rn) {
                     const std::size_t off = r0 * kH * 2U;
@@ -1385,7 +1452,7 @@ struct SyntheticGlm5NextGpuArtifact {
                                                tag_seed(opt.seed, a + "pg"), 0.05F);
                 if (is_rec_b) {
                     const auto g0 = b.add_tensor("obj/" + a + "prep_mtp4", {g0_rows, kH},
-                                                 QType::MXFP8, QuantLayout::RowGroupScale,
+                                                 row_qt, row_ql,
                                                  g0_enc.raw_bytes);
                     std::uint64_t cur = 0U;
                     auto sub = [&](const std::string& sfx, std::uint64_t rn) {
@@ -1423,7 +1490,7 @@ struct SyntheticGlm5NextGpuArtifact {
                     [&](std::uint64_t, std::uint64_t r, std::uint64_t c) noexcept { return iw_sig_at(r, c); });
             }
 
-            if (!is_rec_b) {
+            if (!is_rec_b && !branch) {
                 if (use_split_packing && !is_mtp) {
                     // PureBf16Split Text: Split2And3 {latent, query_a} + {index_key, pool_gate, index_weight}
                     std::vector<std::byte> g0_b;
@@ -1502,15 +1569,16 @@ struct SyntheticGlm5NextGpuArtifact {
             const std::uint64_t HqD  = std::uint64_t{kMlaHeads} * kMlaDq;
             const std::uint64_t HiDi = std::uint64_t{kMlaHi} * kMlaDi;
             if (!rec_b_src) {
+                const auto qt = g256 ? QType::FP8_E4M3FN_ROW_BF16 : QType::Q8_G32_FP16;
+                const auto ql = g256 ? QuantLayout::RowScale : QuantLayout::RowSplit;
                 const SynthSignalFn qi_sig = [&](std::uint64_t, std::uint64_t r, std::uint64_t c) noexcept {
                     return (r >= HqD) ? iq_sig_at(r - HqD, c) : 0.0F;
                 };
-                auto qi_enc = synthesize_quant_tensor({HqD + HiDi, kMlaRq}, QType::Q8_G32_FP16,
-                                                      QuantLayout::RowSplit,
+                auto qi_enc = synthesize_quant_tensor({HqD + HiDi, kMlaRq}, qt, ql,
                                                       tag_seed(opt.seed, a + "qi"), 0.03F, qi_sig);
                 const auto qi_obj =
                     is_rec_a ? b.add_tensor("obj/" + a + "qi", {HqD + HiDi, kMlaRq},
-                                            QType::Q8_G32_FP16, QuantLayout::RowSplit,
+                                            qt, ql,
                                             qi_enc.raw_bytes)
                              : b.add_tensor("obj/" + a + "qi", {HqD + HiDi, kMlaRq}, QType::BF16,
                                             QuantLayout::Contiguous, qi_enc.dequant_bf16);
@@ -1519,19 +1587,19 @@ struct SyntheticGlm5NextGpuArtifact {
                 b.add_use(a + "query_b", a + "query_lowrank", "A16Only");
                 b.add_use(a + "index_query", a + "query_lowrank", "A16Only");
             } else {
-                auto qb_enc = synthesize_quant_tensor({HqD, kMlaRq}, QType::MXFP8,
-                                                      QuantLayout::RowGroupScale,
+                auto qb_enc = synthesize_quant_tensor({HqD, kMlaRq}, row_qt,
+                                                      row_ql,
                                                       tag_seed(opt.seed, a + "qb"), 0.03F);
                 auto iq_enc = synthesize_quant_tensor(
-                    {HiDi, kMlaRq}, QType::MXFP8, QuantLayout::RowGroupScale,
+                    {HiDi, kMlaRq}, row_qt, row_ql,
                     tag_seed(opt.seed, a + "iq"), 0.03F,
                     [&](std::uint64_t, std::uint64_t r, std::uint64_t c) noexcept { return iq_sig_at(r, c); });
                 if (is_rec_b) {
                     const auto qbo = b.add_tensor("obj/" + a + "query_b", {HqD, kMlaRq},
-                                                  QType::MXFP8, QuantLayout::RowGroupScale,
+                                                  row_qt, row_ql,
                                                   qb_enc.raw_bytes);
                     const auto iqo = b.add_tensor("obj/" + a + "index_query", {HiDi, kMlaRq},
-                                                  QType::MXFP8, QuantLayout::RowGroupScale,
+                                                  row_qt, row_ql,
                                                   iq_enc.raw_bytes);
                     b.bind_whole(a + "query_b", qbo);
                     b.bind_whole(a + "index_query", iqo);
@@ -1552,7 +1620,7 @@ struct SyntheticGlm5NextGpuArtifact {
             }
 
             // key_up / value_up
-            if (rec_b_src) {
+            if (rec_b_src && !g256) {
                 auto ku_enc = synthesize_quant_tensor({kMlaHeads, kMlaDq, kMlaDc}, QType::MXFP8,
                                                       QuantLayout::RowGroupScale,
                                                       tag_seed(opt.seed, a + "key_up"), 0.04F);
@@ -1580,7 +1648,11 @@ struct SyntheticGlm5NextGpuArtifact {
                 (void)bind_bf16_mat(a + "value_up", {kMlaHeads, kMlaDv, kMlaDc}, 0.04F);
             }
 
-            (void)bind_bf16_mat(a + "output", {kH, std::uint64_t{kMlaHeads} * kMlaDv}, 0.015F);
+            // Scale the wide attention residual by fan-in and depth for the G256 fixture.
+            // The indexer's discrete top-k can change across sharded reductions.
+            constexpr auto fan_in = std::uint64_t{kMlaHeads} * kMlaDv;
+            const float bound = g256 ? std::sqrt(3.0F / (2 * kLayers * fan_in)) : 0.015F;
+            (void)bind_bf16_mat(a + "output", {kH, fan_in}, bound);
             b.add_use(a + "output", a + "output_heads", "A16Only");
             bind_norm(a + "query_norm", kMlaRq);
             bind_norm(a + "latent_norm", kMlaDc);
@@ -1592,20 +1664,30 @@ struct SyntheticGlm5NextGpuArtifact {
             (void)bind_bf16_mat(a + "pool_ape", {kMlaPool, kMlaDi}, 0.08F);
         };
 
+        auto add_gate_up = [&](const std::string& prefix, const std::string& input,
+                               std::uint64_t rows) {
+            if (fp8_branch) {
+                const auto obj = branch_matrix(prefix + "gate_up", 2U * rows);
+                b.bind_part(prefix + "gate", obj, 0U, rows * kH);
+                b.bind_part(prefix + "up", obj, rows * kH, 2U * rows * kH);
+            } else {
+                (void)bind_bf16_mat(prefix + "gate", {rows, kH}, 0.05F);
+                (void)bind_bf16_mat(prefix + "up", {rows, kH}, 0.05F);
+            }
+            b.add_use(prefix + "gate", input, branch_policy);
+            b.add_use(prefix + "up", input, branch_policy);
+        };
         auto add_dense_mlp = [&](const std::string& prefix) {
             const std::string m = prefix + "mlp/";
-            (void)bind_bf16_mat(m + "gate", {kDenseI, kH}, 0.05F);
-            (void)bind_bf16_mat(m + "up", {kDenseI, kH}, 0.05F);
+            add_gate_up(m, prefix + "mlp_input", kDenseI);
             (void)bind_bf16_mat(m + "down", {kH, kDenseI}, 0.05F);
-            b.add_use(m + "gate", prefix + "mlp_input", "A16Only");
-            b.add_use(m + "up", prefix + "mlp_input", "A16Only");
             b.add_use(m + "down", m + "product", "A16Only");
         };
 
         auto add_moe = [&](const std::string& prefix, bool is_mtp) {
             const std::string m    = prefix + "moe/";
             const std::string in   = prefix + "moe_input";
-            const std::uint64_t Is = std::uint64_t{kMoeShared} * kMoeIr;
+            const std::uint64_t Is = std::uint64_t{kMoeShared} * moe_ir;
 
             (void)bind_bf16_mat(m + "router", {kMoeE, kH}, 0.025F);
             b.add_use(m + "router", in, "A16Only");
@@ -1621,19 +1703,23 @@ struct SyntheticGlm5NextGpuArtifact {
             }
             b.bind_whole(m + "correction_bias", b.add_f32_vec("obj/" + m + "correction_bias", cb));
 
-            (void)bind_bf16_mat(m + "shared/gate", {Is, kH}, 0.05F);
-            (void)bind_bf16_mat(m + "shared/up", {Is, kH}, 0.05F);
-            (void)bind_bf16_mat(m + "shared/down", {kH, Is}, 0.05F);
-            b.add_use(m + "shared/gate", in, "A16Only");
-            b.add_use(m + "shared/up", in, "A16Only");
-            b.add_use(m + "shared/down", m + "shared/product", "A16Only");
+            add_gate_up(m + "shared/", in, Is);
+            // Match the variance of the 256-wide fixture after widening for G256 TP.
+            const float down_scale = std::sqrt(256.0F / moe_ir);
+            (void)bind_bf16_mat(m + "shared/down", {kH, Is}, 0.05F * down_scale);
+            b.add_use(m + "shared/down", m + "shared/product", branch_policy);
 
             const bool rec_b_src = (is_rec_b || dq_from_b);
             QType src_qt         = QType::NVFP4;
             QuantLayout src_ql   = QuantLayout::BatchedBlockScaleK16M128x4;
             std::string pol      = "AllowA4";
             std::string aux_role = "activation_input_divisor";
-            if (!rec_b_src && is_mtp) {
+            if (g256) {
+                src_qt   = QType::FP4_E2M1_G256_FP32;
+                src_ql   = QuantLayout::RowGroupScale;
+                pol      = "AllowA8";
+                aux_role = {};
+            } else if (!rec_b_src && is_mtp) {
                 src_qt   = QType::FP8_E4M3FN_BLOCK128X128_BF16;
                 src_ql   = QuantLayout::BlockScaleM128K128;
                 pol      = "AllowA8";
@@ -1645,24 +1731,24 @@ struct SyntheticGlm5NextGpuArtifact {
                 aux_role = "activation_input_multiplier";
             }
 
-            auto gu_enc = synthesize_quant_tensor({kMoeE, 2U * kMoeIr, kH}, src_qt, src_ql,
+            auto gu_enc = synthesize_quant_tensor({kMoeE, 2U * moe_ir, kH}, src_qt, src_ql,
                                                   tag_seed(opt.seed, m + "gu"), 0.06F);
-            auto dn_enc = synthesize_quant_tensor({kMoeE, kH, kMoeIr}, src_qt, src_ql,
-                                                  tag_seed(opt.seed, m + "dn"), 0.06F);
+            auto dn_enc = synthesize_quant_tensor({kMoeE, kH, moe_ir}, src_qt, src_ql,
+                                                  tag_seed(opt.seed, m + "dn"), 0.06F * down_scale);
 
             const std::string gu_obj =
-                pure_bf16 ? b.add_tensor("obj/" + m + "experts/gu", {kMoeE, 2U * kMoeIr, kH},
+                pure_bf16 ? b.add_tensor("obj/" + m + "experts/gu", {kMoeE, 2U * moe_ir, kH},
                                          QType::BF16, QuantLayout::Contiguous, gu_enc.dequant_bf16)
-                          : b.add_tensor("obj/" + m + "experts/gu", {kMoeE, 2U * kMoeIr, kH},
+                          : b.add_tensor("obj/" + m + "experts/gu", {kMoeE, 2U * moe_ir, kH},
                                          src_qt, src_ql, gu_enc.raw_bytes, gu_enc.exception_count);
             const std::string dn_obj =
-                pure_bf16 ? b.add_tensor("obj/" + m + "experts/dn", {kMoeE, kH, kMoeIr},
+                pure_bf16 ? b.add_tensor("obj/" + m + "experts/dn", {kMoeE, kH, moe_ir},
                                          QType::BF16, QuantLayout::Contiguous, dn_enc.dequant_bf16)
-                          : b.add_tensor("obj/" + m + "experts/dn", {kMoeE, kH, kMoeIr}, src_qt,
+                          : b.add_tensor("obj/" + m + "experts/dn", {kMoeE, kH, moe_ir}, src_qt,
                                          src_ql, dn_enc.raw_bytes, dn_enc.exception_count);
 
             std::vector<ArtifactBuilder::BindingPart> g_parts, u_parts;
-            const std::uint64_t pe = std::uint64_t{kMoeIr} * kH;
+            const std::uint64_t pe = std::uint64_t{moe_ir} * kH;
             for (std::uint64_t e = 0; e < kMoeE; ++e) {
                 g_parts.push_back({gu_obj, (2U * e) * pe, (2U * e + 1U) * pe});
                 u_parts.push_back({gu_obj, (2U * e + 1U) * pe, (2U * e + 2U) * pe});
@@ -1823,7 +1909,7 @@ struct SyntheticGlm5NextGpuArtifact {
                 bind_norm(vp + "input_norm", kVisH);
                 bind_norm(vp + "post_attention_norm", kVisH);
 
-                if (is_rec_b) {
+                if (is_rec_b && !g256) {
                     auto qkv_e = synthesize_quant_tensor({3U * kVisH, kVisH}, QType::NVFP4_MUL,
                                                          QuantLayout::BlockScaleK16M128x4,
                                                          tag_seed(opt.seed, vp + "qkv"), 0.06F);
@@ -1965,12 +2051,12 @@ struct SyntheticGlm5NextGpuArtifact {
            << R"("index_n_heads":)" << kMlaHi << ","
            << R"("index_head_dim":)" << kMlaDi << ","
            << R"("index_kpool":)" << kMlaPool << ","
-           << R"("index_topk":)" << kMlaTopk << ","
+           << R"("index_topk":)" << (opt.all_index_blocks ? kMaxPrefill : kMlaTopk) << ","
            << R"("index_share_for_mtp_iteration":)"
            << (opt.share_mtp_selection ? "true" : "false") << ","
            << R"("n_routed_experts":)" << kMoeE << ","
            << R"("num_experts_per_tok":)" << kMoeTopK << ","
-           << R"("moe_intermediate_size":)" << kMoeIr << ","
+           << R"("moe_intermediate_size":)" << moe_ir << ","
            << R"("n_shared_experts":)" << kMoeShared << ","
            << R"("n_group":)" << opt.n_group << ","
            << R"("topk_group":)" << opt.topk_group << ","
@@ -2571,7 +2657,7 @@ model::ModelLoadOptions make_base_load_opts(const SyntheticGlm5NextGpuArtifact& 
     opt.model_id               = "glm5next-synth";
     opt.device_id              = 0;
     opt.max_batch_size         = 4U;
-    opt.max_prefill_tokens     = 256U;
+    opt.max_prefill_tokens     = SyntheticGlm5NextGpuArtifact::kMaxPrefill;
     opt.max_context_tokens     = 512U;
     opt.kv_quant               = model::KvQuantKind::Fp8G128;
     opt.index_cache_quant      = model::KvQuantKind::Fp8G128;
@@ -2966,8 +3052,9 @@ struct MultiRankCluster {
         world->set_trace_mode(CommTraceMode::ReplayCapture);
         auto cap_out = run_per_replica(graph_rep_cmds);
         if (verify_replay) {
-            // 3. Second invocation hits cached CUDA Graph (replay)!
-            world->set_trace_mode(CommTraceMode::ReplayCapture);
+            // The cached graph already owns the body copies. Any uncaptured
+            // phase (e.g. an eager sampling head) must exchange its live inputs.
+            world->set_trace_mode(CommTraceMode::Live);
             cap_out = run_per_replica(graph_rep_cmds);
         }
         world->set_trace_mode(CommTraceMode::Live);
@@ -3277,17 +3364,133 @@ RefSnapshots capture_tp1_reference(const SyntheticGlm5NextGpuArtifact& /*art*/,
 //              and --step-timing
 // ============================================================================
 
+// Observe the dispatch contract while the real backend still performs both contributions.
+// A numerical comparison alone would also pass if dispatch silently used the combined path.
+namespace {
+struct SharedDispatchProbe final : comm::MoeBackend {
+    comm::MoeBackend& backend;
+    std::size_t bf16_splits = 0;
+
+    explicit SharedDispatchProbe(comm::MoeBackend& impl) : backend(impl) {}
+
+    std::string_view name() const noexcept override { return backend.name(); }
+
+    std::size_t workspace_bytes(const comm::MoeTopologySpec& spec) const override {
+        return backend.workspace_bytes(spec);
+    }
+
+    comm::MoeAdditiveOutputPlan plan_additive_output() const noexcept override {
+        return backend.plan_additive_output();
+    }
+
+    void prepare(const comm::MoeTopologySpec& spec) override { backend.prepare(spec); }
+
+    void update_eplb(const comm::MoeEplbTable& table, const ExecutionView& exec) override {
+        backend.update_eplb(table, exec);
+    }
+
+    comm::MoeOverflowResult dispatch_and_compute(const comm::MoeDispatchInput& in,
+                                                 const ExpertBankDeviceView& experts, Tensor out,
+                                                 MemorySpan scratch,
+                                                 const ExecutionView& exec) override {
+        if (!in.hidden_packet && in.hidden.data && in.split_shared_output &&
+            in.split_shared_output->data && in.split_shared_output->data != out.data &&
+            in.split_shared_output->data != in.hidden.data) {
+            ++bf16_splits;
+        }
+        return backend.dispatch_and_compute(in, experts, out, scratch, exec);
+    }
+};
+} // namespace
+
+TEST_CASE("GLM5Next mHC packets and split shared experts match dequantized projections") {
+    QType format = QType::FP8_E4M3FN_BLOCK128X128_FP32;
+    if (ops::common::target_capabilities().supports_linear(QType::FP8_E4M3FN_ROW_BF16,
+                                                           QuantLayout::RowScale)) {
+        SUBCASE("perf FP8 row") { format = QType::FP8_E4M3FN_ROW_BF16; }
+        SUBCASE("fp8_orig FP8 block128") {}
+    }
+    CAPTURE(static_cast<int>(format));
+    SynthArtifactOpts opts{.include_proposal = false,
+                           .include_mtp      = false,
+                           .include_dflash2  = false,
+                           .include_vision   = false,
+                           .all_index_blocks = true,
+                           .mhc_projection   = format};
+    const SyntheticGlm5NextGpuArtifact art(opts);
+    opts.dequantize_mhc = true;
+    const SyntheticGlm5NextGpuArtifact control(opts);
+    auto opt             = make_bf16_kv_load_opts(art);
+    opt.enable_graph     = false;
+    opt.parallel.dp_size = opt.parallel.ep_size = opt.parallel.vocab_tp_size = 2U;
+    opt.moe_backend                                                          = "ep_dense_agrs";
+    MultiRankCluster split(art, opt);
+    MultiRankCluster bf16(control, make_bf16_kv_load_opts(control));
+    auto& st = *split.ranks.front();
+    REQUIRE(st.weights.layers[0].kda.qkv.weight.qtype == format);
+    REQUIRE(st.weights.layers[0].dense.gate_up.weight.qtype == format);
+    REQUIRE(st.weights.layers[1].moe.shared.gate_up.weight.qtype == format);
+    const auto& projs = st.weights.layers[1].mla.prepare[0].projs;
+    REQUIRE(std::any_of(projs.begin(), projs.end(),
+                        [&](const auto& sub) { return sub.proj.weight.qtype == format; }));
+    auto bindings = st.comm_bindings;
+    auto observe  = [&](comm::MoeBackend*& backend) {
+        auto probe = std::make_unique<SharedDispatchProbe>(*backend);
+        auto* ptr  = probe.get();
+        st.moe_pool.push_back(std::move(probe));
+        backend = ptr;
+        return ptr;
+    };
+    const auto* pre_probe = observe(bindings.layer_moe_prefill_backends[1]);
+    const auto* dec_probe = observe(bindings.layer_moe_decode_backends[1]);
+    st.text_exec          = std::make_unique<Glm5NextTextExecutor>(
+        st.model_cfg, st.ctx_layout, st.weights, st.topo, st.config.rank, std::move(bindings),
+        st.max_step_tokens, st.max_graph_batch, st.dflash_relay);
+    const auto stride = split.pages[0].state_stride;
+    REQUIRE(stride == bf16.pages[0].state_stride);
+    auto compare = [&](const char* label, const model::StepCommand& cmd, std::uint32_t slot) {
+        (void)split.run_all(cmd);
+        (void)bf16.run_all(cmd);
+        const auto ref = read_sample_hidden(*bf16.ranks[0], slot);
+        for (auto& rank : split.ranks) {
+            check_finite_and_close(label, read_sample_hidden(*rank, slot), ref,
+                                   art.host_output_head_bf16, 0.98, 0.8, 0.98);
+        }
+    };
+    model::StepId sid = 1;
+    for (auto len : {16U, 17U}) {
+        CAPTURE(len);
+        model::StepCommand pre{};
+        pre.step_id = sid++;
+        pre.mode    = model::StepMode::Prefill;
+        pre.work.push_back(
+            make_prefill_work(0U, 0U, make_prompt_tokens(len, 17U), stride, true, 0));
+        compare("mHC FP8 vs BF16 prefill", pre, 0U);
+
+        model::StepCommand dec{};
+        dec.step_id           = sid++;
+        dec.mode              = model::StepMode::Decode;
+        dec.is_decode_step    = true;
+        dec.graph_bucket_rows = 1U;
+        dec.work.push_back(make_decode_work(0U, len, 42, stride, false, 0U, 0, 1));
+        compare("mHC FP8 vs BF16 decode", dec, 1U);
+    }
+    CHECK(pre_probe->bf16_splits == 2U);
+    CHECK(dec_probe->bf16_splits == 2U);
+}
+
 TEST_CASE("GLM5Next single-rank core, dual-recipe equivalence, GroupLimitedTopK, KV/Index/State "
           "matrix, and step-timing") {
     // 1.1 Recipe A vs exact DequantBf16FromA + Packing Invariance vs PureBf16Split
+    if (use_g256_recipe()) {
+        std::puts("[GLM5Next-Synth] FP4_E2M1_G256_FP32 MoE, FP8 row/block projections, BF16 controls");
+    }
     SyntheticGlm5NextGpuArtifact art_a({.recipe = SynthRecipe::RecipeA});
     SyntheticGlm5NextGpuArtifact art_a_dq({.recipe = SynthRecipe::DequantBf16FromA});
-    SyntheticGlm5NextGpuArtifact art_split_bf16({.recipe = SynthRecipe::PureBf16Split});
 
     const auto opt_a  = make_base_load_opts(art_a);
     const auto ref_a  = capture_tp1_reference(art_a_dq, make_base_load_opts(art_a_dq));
     const auto got_a  = capture_tp1_reference(art_a, opt_a);
-    const auto got_sp = capture_tp1_reference(art_split_bf16, make_base_load_opts(art_split_bf16));
 
     check_finite_and_close("TC1 RecipeA vs DequantA (L=12)", got_a.h_l12, ref_a.h_l12,
                            art_a.host_output_head_bf16, 0.97, 0.80, 0.97);
@@ -3300,11 +3503,26 @@ TEST_CASE("GLM5Next single-rank core, dual-recipe equivalence, GroupLimitedTopK,
     check_finite_and_close("TC1 RecipeA vs DequantA (Decode1)", got_a.h_dec1, ref_a.h_dec1,
                            art_a.host_output_head_bf16, 0.95, 1.20, 0.95);
 
-    // Exact packing invariance: Fused5Way BF16 vs Split2And3/Split4And1 BF16 (same weights!)
-    check_finite_and_close("TC1 Packing Invariance (L=130)", got_sp.h_l130, ref_a.h_l130,
-                           art_a.host_output_head_bf16, 0.9999, 0.03, 0.9998);
-    check_finite_and_close("TC1 Packing Invariance (Decode1)", got_sp.h_dec1, ref_a.h_dec1,
-                           art_a.host_output_head_bf16, 0.9999, 0.03, 0.9998);
+    // Packing changes the reduction shape. Exercise sparse selection as well
+    // as a control that keeps every block for strict projection comparisons.
+    for (bool all_blocks : {false, true}) {
+        CAPTURE(all_blocks);
+        std::printf("[GLM5Next-Synth] BF16 control, all_index_blocks=%d\n", int(all_blocks));
+        SyntheticGlm5NextGpuArtifact split({.recipe = SynthRecipe::PureBf16Split,
+                                            .all_index_blocks = all_blocks});
+        const auto got = capture_tp1_reference(split, make_base_load_opts(split));
+        auto ref = ref_a;
+        if (all_blocks) {
+            SyntheticGlm5NextGpuArtifact fused({.recipe = SynthRecipe::DequantBf16FromA,
+                                                .all_index_blocks = true});
+            ref = capture_tp1_reference(fused, make_base_load_opts(fused));
+        }
+        const double max_abs = use_g256_recipe() ? 0.05 : 0.03;
+        check_finite_and_close("TC1 Packing Invariance (L=130)", got.h_l130, ref.h_l130,
+                               art_a.host_output_head_bf16, 0.9999, max_abs, 0.9998);
+        check_finite_and_close("TC1 Packing Invariance (Decode1)", got.h_dec1, ref.h_dec1,
+                               art_a.host_output_head_bf16, 0.9999, max_abs, 0.9998);
+    }
 
     // 1.2 Recipe B (Split2And3 FP8/BF16, Split4And1 MXFP8/BF16, MXFP8 factors, NVFP4_MUL Csf32
     // calibrated) vs exact DequantBf16FromB
@@ -3321,11 +3539,31 @@ TEST_CASE("GLM5Next single-rank core, dual-recipe equivalence, GroupLimitedTopK,
             Glm5NextInstanceState st_b(opt_check);
             REQUIRE(st_b.weights.layers.size() == 4U);
             CHECK(st_b.weights.layers[1].mixer_kind == MixerKind::Mla);
-            CHECK(st_b.weights.layers[1].mla.prepare[0].projs.size() == 2U); // Split2And3
+            REQUIRE(st_b.weights.layers[1].mla.prepare[0].projs.size() == 2U); // Split2And3
             CHECK(st_b.weights.layers[1].ffn_kind == FfnKind::Moe);
-            CHECK(st_b.weights.layers[1].moe.has_calibrated_gate_up);
+            if (use_g256_recipe()) {
+                const auto& layer = st_b.weights.layers[1];
+                CHECK(st_b.weights.layers[0].kda.qkv.weight.qtype == QType::BF16);
+                CHECK(layer.attention_hc.pre.projection.qtype == QType::BF16);
+                CHECK(layer.mla.output.weight.qtype == QType::BF16);
+                CHECK(layer.mla.query_b.weight.qtype == QType::FP8_E4M3FN_ROW_BF16);
+                CHECK(layer.moe.device_experts.gate_up.format == QType::FP4_E2M1_G256_FP32);
+                CHECK(layer.moe.device_experts.down.format == QType::FP4_E2M1_G256_FP32);
+                CHECK(layer.moe.gate_up_policy == ops::ActivationPolicy::AllowA8);
+                CHECK(layer.mla.prepare[0].projs.front().proj.weight.qtype ==
+                      QType::FP8_E4M3FN_BLOCK128X128_FP32);
+                CHECK(st_b.weights.mtp.proposal.head.weight.qtype == QType::FP8_E4M3FN_ROW_BF16);
+                CHECK(st_b.weights.mtp.moe.device_experts.gate_up.format ==
+                      QType::FP4_E2M1_G256_FP32);
+            } else {
+                CHECK(st_b.weights.layers[1].moe.has_calibrated_gate_up);
+            }
             REQUIRE(st_b.weights.mtp.loaded);
-            CHECK(st_b.weights.mtp.mla.prepare[0].projs.size() == 2U); // Split4And1
+            REQUIRE(st_b.weights.mtp.mla.prepare[0].projs.size() == 2U); // Split4And1
+            if (use_g256_recipe()) {
+                CHECK(st_b.weights.mtp.mla.prepare[0].projs.front().proj.weight.qtype ==
+                      QType::FP8_E4M3FN_ROW_BF16);
+            }
         }
 
         const auto ref_b = capture_tp1_reference(art_b_dq, make_base_load_opts(art_b_dq));
@@ -3423,7 +3661,12 @@ TEST_CASE("GLM5Next single-rank core, dual-recipe equivalence, GroupLimitedTopK,
             h_graph_replay = read_sample_hidden(st, (iter == 0) ? 2U : 3U);
         }
         CHECK(st.graph_suite.body_hits() >= 1U);
-        CHECK(st.graph_suite.head_hits() >= 1U);
+        if (st.dev_ctx.properties().prefer_eager_light_heads) {
+            CHECK(st.graph_suite.head_hits() == 0U);
+            CHECK(st.graph_suite.head_misses() == 0U);
+        } else {
+            CHECK(st.graph_suite.head_hits() >= 1U);
+        }
         check_finite_and_close("TC1 Eager vs Graph+Overlap Decode", h_graph_replay, h_eager,
                                art_a.host_output_head_bf16, 0.9999, 0.02, 0.9998);
         CHECK(graph_tok == eager_tok);
@@ -3628,6 +3871,34 @@ TEST_CASE("GLM5Next single-rank core, dual-recipe equivalence, GroupLimitedTopK,
         auto opt_bf16               = make_bf16_kv_load_opts(art_a);
         const auto ref_bf16         = capture_tp1_reference(art_a, opt_bf16);
 
+        // Compare state precision on the same sparse prompts with dequantized
+        // weights. The A4 expert requantization step otherwise introduces a
+        // second rounding boundary even when the KV and index caches are BF16.
+        auto state_bf16 = opt_dq_bf16;
+        state_bf16.linear_state_dtype = DType::BF16;
+        const auto dq_state = capture_tp1_reference(art_a_dq, state_bf16);
+        check_finite_and_close("TC1 KDA BF16 vs FP32 state (L=130)", dq_state.h_l130,
+                               ref_dq_bf16.h_l130, art_a_dq.host_output_head_bf16, 0.99, 0.55, 0.99);
+        check_finite_and_close("TC1 KDA BF16 vs FP32 state (Dec1)", dq_state.h_dec1,
+                               ref_dq_bf16.h_dec1, art_a_dq.host_output_head_bf16, 0.99, 0.55, 0.99);
+        check_finite_and_close("TC1 KDA BF16 vs FP32 state (Dec2)", dq_state.h_dec2,
+                               ref_dq_bf16.h_dec2, art_a_dq.host_output_head_bf16, 0.99, 0.55, 0.99);
+
+        // Check both quantized runs against the same independent BF16 control
+        // under the Recipe A quantization contract used in 1.1.
+        auto quant_state = opt_bf16;
+        quant_state.linear_state_dtype = DType::BF16;
+        const auto got_state = capture_tp1_reference(art_a, quant_state);
+        for (const auto* sample : {&ref_bf16, &got_state}) {
+            CAPTURE(sample == &got_state);
+            check_finite_and_close("TC1 RecipeA vs DequantA state (L=130)", sample->h_l130,
+                                   ref_dq_bf16.h_l130, art_a.host_output_head_bf16, 0.95, 1.20, 0.95);
+            check_finite_and_close("TC1 RecipeA vs DequantA state (Dec1)", sample->h_dec1,
+                                   ref_dq_bf16.h_dec1, art_a.host_output_head_bf16, 0.95, 1.20, 0.95);
+            check_finite_and_close("TC1 RecipeA vs DequantA state (Dec2)", sample->h_dec2,
+                                   ref_dq_bf16.h_dec2, art_a.host_output_head_bf16, 0.95, 1.20, 0.95);
+        }
+
         auto opt_fp8_fp8               = make_base_load_opts(art_a);
         opt_fp8_fp8.kv_quant           = model::KvQuantKind::Fp8G128;
         opt_fp8_fp8.index_cache_quant  = model::KvQuantKind::Fp8G128;
@@ -3656,6 +3927,168 @@ TEST_CASE("GLM5Next single-rank core, dual-recipe equivalence, GroupLimitedTopK,
 // TEST CASE 2: Speculative Decoding (MTP K=3, DFlash2 K=7) & Cross-64-Token
 //              Prefix Cache COW Snapshot
 // ============================================================================
+
+TEST_CASE("GLM5Next MTP5 replay across flights, checkpoint, abort and slot reuse") {
+    SyntheticGlm5NextGpuArtifact art({.recipe = SynthRecipe::DequantBf16FromA,
+                                      .share_mtp_selection = true,
+                                      .include_proposal = true,
+                                      .include_mtp = true,
+                                      .include_dflash2 = false,
+                                      .include_vision = false});
+    auto opt               = make_bf16_kv_load_opts(art);
+    opt.speculative        = model::SpeculativeKind::Mtp;
+    opt.draft_tokens       = 5U;
+    opt.linear_state_dtype = DType::BF16;
+    Glm5NextInstanceState st(opt);
+    auto& backend = *st.gpu_backend;
+    const auto pm = bind_test_pages(st, 2U, 4U);
+    model::StepId sid = 1U;
+    const auto prompt = make_prompt_tokens(63U, 17U);
+    model::StepCommand pre{};
+    pre.mode    = model::StepMode::Prefill;
+    pre.step_id = sid++;
+    for (unsigned row : {0U, 1U}) {
+        pre.work.push_back(make_prefill_work(row, 0U, prompt, pm.state_stride));
+    }
+    const auto first = run_backend_step_blocking(backend, pre);
+    REQUIRE(first.size() == 2U);
+    std::array<TokenId, 2> anchor{};
+    std::array<std::uint32_t, 2> pos{63U, 63U};
+    for (unsigned row : {0U, 1U}) {
+        REQUIRE_FALSE(first[row].generated_tokens.empty());
+        anchor[row] = first[row].generated_tokens.back();
+    }
+
+    auto verify = [&](unsigned row) {
+        model::StepCommand cmd{};
+        cmd.step_id           = sid++;
+        cmd.flight_slot       = row;
+        cmd.mode              = model::StepMode::SpeculativeVerify;
+        cmd.is_decode_step    = true;
+        cmd.use_graph         = true;
+        cmd.graph_bucket_rows = 1U;
+        cmd.verify_width      = 6U;
+        cmd.work.push_back(make_decode_work(row, pos[row], anchor[row], pm.state_stride, false, 5U));
+        return cmd;
+    };
+    // Both submissions share the same device staging area. Reuse each flight only
+    // after retirement, even when tokens have become visible earlier.
+    for (int round = 0; round < 3; ++round) {
+        const auto begin = sid;
+        for (unsigned row : {0U, 1U}) {
+            auto cmd = verify(row);
+            if (round == 0) {
+                cmd.spec_capture_targets.push_back({
+                    .work_index = 0U,
+                    .cap_cols = 1U,
+                    .src_state_offset = row * pm.state_stride,
+                    .live_state_offset = row * pm.state_stride,
+                    .dst_state_offset = (row + 2U) * pm.state_stride,
+                    .target_block_index = 0U,
+                });
+            }
+            model::CollectiveEnvelope env{};
+            env.step_id     = cmd.step_id;
+            env.flight_slot = cmd.flight_slot;
+            env.replica_commands.push_back(std::move(cmd));
+            backend.submit_envelope(env);
+        }
+        auto next = begin;
+        std::array<bool, 2> delivered{};
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        while (next != sid && std::chrono::steady_clock::now() < deadline) {
+            for (const auto& result : backend.poll_outcomes(0U)) {
+                INFO(result.error);
+                REQUIRE(result.ok());
+                const auto row = result.flight_slot;
+                REQUIRE(row < 2U);
+                if (result.tokens_ready) {
+                    REQUIRE(result.outputs.size() == 1U);
+                    const auto& tokens = result.outputs[0].generated_tokens;
+                    REQUIRE_FALSE(tokens.empty());
+                    REQUIRE(tokens.size() <= 6U);
+                    pos[row] += static_cast<std::uint32_t>(tokens.size());
+                    anchor[row] = tokens.back();
+                    delivered[row] = true;
+                }
+                if (result.device_retired) {
+                    CHECK(delivered[row]);
+                    CHECK(result.step_id == next);
+                    ++next;
+                }
+            }
+            std::this_thread::yield();
+        }
+        REQUIRE(next == sid);
+        const auto field = st.ctx_layout.kda_recurrent_field_idx;
+        const auto lhs = read_state_field_all_layers(st, field, 0U);
+        const auto rhs = read_state_field_all_layers(st, field, 1U);
+        const auto metrics = compare_bf16_vectors(lhs, rhs);
+        CHECK(metrics.nonfinite == 0);
+        CHECK(metrics.cos_sim > 0.99);
+    }
+    CHECK(st.graph_suite.body_hits() > 0U);
+    auto grammar = verify(0U);
+    grammar.work.front().has_grammar_mask = true;
+    model::DecisionBatch abort{};
+    abort.step_id       = grammar.step_id;
+    abort.stage         = model::DecisionStage::DraftProposal;
+    abort.abort_discard = true;
+    CHECK(run_backend_step_blocking(backend, grammar, &abort).empty());
+
+    // Continue from the immutable 64-token checkpoint, then release the live
+    // sequence and use its old slot for a fresh prefill.
+    model::StepCommand dec{};
+    dec.step_id        = sid++;
+    dec.mode           = model::StepMode::Decode;
+    dec.is_decode_step = true;
+    dec.work.push_back(make_decode_work(0U, 64U, 93, pm.state_stride, false, 0U, 2, 0));
+    REQUIRE(run_backend_step_blocking(backend, dec).size() == 1U);
+    const auto checkpoint_hidden = read_sample_hidden(st, 0U);
+    backend.on_release_sequence(0U, 1U);
+    auto ref = prompt;
+    ref.push_back(first[0].generated_tokens.back());
+    ref.push_back(93);
+    pre.step_id = sid++;
+    pre.work.clear();
+    pre.work.push_back(make_prefill_work(0U, 0U, ref, pm.state_stride));
+    pre.work.front().request_id = 3U;
+    pre.work.front().seq_id = 3U;
+    pre.context_patch.record_ops.push_back(
+        {.kind = context::RecordOp::Kind::ClearState, .bytes = pm.state_stride});
+    const auto fresh = run_backend_step_blocking(backend, pre);
+    REQUIRE(fresh.size() == 1U);
+    check_finite_and_close("MTP5 checkpoint continuation", checkpoint_hidden,
+                           read_sample_hidden(st, 0U), art.host_output_head_bf16, 0.98, 0.5, 0.98);
+
+    // An idle flight applies its patch without calling execute_step. Queue it
+    // behind a live fold, then cancel both flights during backend teardown.
+    anchor[0] = fresh.front().generated_tokens.back();
+    pos[0]    = static_cast<std::uint32_t>(ref.size());
+    auto live = verify(0U);
+    live.work.front().request_id = 3U;
+    live.work.front().seq_id     = 3U;
+    model::StepCommand idle{};
+    idle.step_id     = sid++;
+    idle.flight_slot = 1U;
+    idle.mode        = model::StepMode::Idle;
+    idle.context_patch.record_ops.push_back({.kind = context::RecordOp::Kind::CopyState,
+                                             .src_byte_offset = 0U,
+                                             .dst_byte_offset = 4U * pm.state_stride,
+                                             .bytes = pm.state_stride});
+    for (const auto& cmd : {live, idle}) {
+        model::CollectiveEnvelope env{};
+        env.step_id     = cmd.step_id;
+        env.flight_slot = cmd.flight_slot;
+        env.replica_commands.push_back(cmd);
+        backend.submit_envelope(env);
+    }
+    st.gpu_backend.reset();
+    const auto field = st.ctx_layout.kda_recurrent_field_idx;
+    const auto source = read_state_field_all_layers(st, field, 0U);
+    const auto copied = read_state_field_all_layers(st, field, 4U);
+    CHECK(source == copied);
+}
 
 TEST_CASE("GLM5Next speculative decoding (MTP K=3, DFlash2 K=7) and cross-64-token Prefix Cache COW") {
     // 2.1 MTP (K=3): index_share=true & false, Dedicated & Main, Recipe A & B, Graph replay,
@@ -3784,13 +4217,19 @@ TEST_CASE("GLM5Next speculative decoding (MTP K=3, DFlash2 K=7) and cross-64-tok
     }
 
     // 2.1b Pure-BF16 strict MTP state continuity + UNCONDITIONAL cross-64 COW (cap_cols=1 & 2)
+    // Separate continuous BF16 math (all_index_blocks=true) from discrete sparse top-k flips
+    // (all_index_blocks=false, seq_len=65 > index_topk=32), matching TC1/TC4/TC5.
+    for (const bool all_blocks : {false, true}) {
+        CAPTURE(all_blocks);
+        const bool sparse_g256 = use_g256_recipe() && !all_blocks;
     for (const bool share_idx : {true, false}) {
         SyntheticGlm5NextGpuArtifact art_bf({.recipe = SynthRecipe::DequantBf16FromA,
                                              .share_mtp_selection = share_idx,
                                              .include_proposal = true,
                                              .include_mtp = true,
                                              .include_dflash2 = false,
-                                             .include_vision = false});
+                                             .include_vision = false,
+                                             .all_index_blocks = all_blocks});
         auto opt          = make_bf16_kv_load_opts(art_bf);
         opt.speculative   = model::SpeculativeKind::Mtp;
         opt.draft_tokens  = 3U;
@@ -3884,10 +4323,15 @@ TEST_CASE("GLM5Next speculative decoding (MTP K=3, DFlash2 K=7) and cross-64-tok
             rc.work.push_back(make_prefill_work(0U, 0U, cow_seq, pm_ref.state_stride, true, 0));
             (void)run_step_direct(st_ref, rc, staging);
             const std::string tag = std::string("TC2 PureBF16 MTP cross-64 COW (cap=2, share=") +
-                                    (share_idx ? "1" : "0") + ")";
+                                    (share_idx ? "1" : "0") + ", all_blk=" +
+                                    (all_blocks ? "1" : "0") + ")";
             check_finite_and_close(tag.c_str(), h_cow, read_sample_hidden(st_ref, 0U),
-                                   art_bf.host_output_head_bf16, 0.999, 0.10, 0.999);
+                                   art_bf.host_output_head_bf16,
+                                   sparse_g256 ? 0.99 : 0.999,
+                                   sparse_g256 ? 0.55 : 0.10,
+                                   sparse_g256 ? 0.99 : 0.999);
         }
+    }
     }
 
     // 2.2 DFlash2 (K=7): [K,V,Q] -> [Q,K,V] reorder equivalence, Dedicated & Main, Graph replay,
@@ -3940,8 +4384,9 @@ TEST_CASE("GLM5Next speculative decoding (MTP K=3, DFlash2 K=7) and cross-64-tok
 
         const auto [h_qkv, toks_qkv] = run_dflash_step(art_qkv, model::ProposalHeadMode::Dedicated);
         const auto [h_kvq, toks_kvq] = run_dflash_step(art_kvq, model::ProposalHeadMode::Dedicated);
+        const double reorder_max_abs = use_g256_recipe() ? 0.05 : 0.03;
         check_finite_and_close("TC2 DFlash2 [K,V,Q] vs [Q,K,V] reorder", h_kvq, h_qkv,
-                               art_qkv.host_output_head_bf16, 0.9999, 0.03, 0.9998);
+                               art_qkv.host_output_head_bf16, 0.9999, reorder_max_abs, 0.9998);
         CHECK(toks_kvq.size() == toks_qkv.size());
 
         // UNCONDITIONAL Direct cross-64-token SpecCaptureTarget COW verification for DFlash2:
@@ -4237,6 +4682,9 @@ TEST_CASE("GLM5Next speculative decoding (MTP K=3, DFlash2 K=7) and cross-64-tok
             auto inst_cold               = create_glm5next_instance(opt_cold);
             auto eng_cold_cfg            = runtime::build_engine_config(*inst_cold);
             eng_cold_cfg.enable_prefix_cache = false;
+            // End the cold prefix at the same block boundary. Both paths then
+            // process the four suffix tokens in a separate prefill step.
+            eng_cold_cfg.scheduler.max_prefill_tokens_per_step = res2.cached_prompt_tokens;
             engine::EngineCore eng_cold(eng_cold_cfg, inst_cold->execution_backend());
 
             engine::RequestSpec rc{};
@@ -4468,15 +4916,21 @@ TEST_CASE("GLM5Next Spark primary topologies: TP=2 + DCP=2 and TP=2 + DCP=2 + SP
         ref_vis_h = read_sample_hidden(st, 0U);
     }
 
-    // Strict Pure-BF16 mathematical equivalence verification for BOTH TP=2+DCP=2 and TP=2+DCP=2+SP=2
-    // (isolates exact multi-rank TP/DCP/SP algebra from 4-bit NVFP4 AllowA4 bin-flip noise).
-    {
+    // Separate TP reduction error (all blocks) from discrete top-k changes
+    // in sparse decode. Both runs use the same BF16 weights and fixed tokens.
+    for (bool all_blocks : {false, true}) {
+        CAPTURE(all_blocks);
+        std::printf("[GLM5Next-Synth] BF16 control, all_index_blocks=%d\n", int(all_blocks));
+        // Use the state/quantization error budget when top-k can change.
+        // The all-block control retains the tight BF16 sharding bounds.
+        const bool sparse_g256 = use_g256_recipe() && !all_blocks;
         SyntheticGlm5NextGpuArtifact art_bf({.recipe = SynthRecipe::DequantBf16FromA,
                                              .share_mtp_selection = true,
                                              .include_proposal = true,
                                              .include_mtp = true,
                                              .include_dflash2 = true,
-                                             .include_vision = false});
+                                             .include_vision = false,
+                                             .all_index_blocks = all_blocks});
         const auto ref_bf = capture_tp1_reference(art_bf, make_bf16_kv_load_opts(art_bf));
         for (const std::uint32_t sp_size : {1U, 2U}) {
             const std::string tname = (sp_size == 1U) ? "TP2+DCP2" : "TP2+DCP2+SP2";
@@ -4513,7 +4967,8 @@ TEST_CASE("GLM5Next Spark primary topologies: TP=2 + DCP=2 and TP=2 + DCP=2 + SP
             (void)cl.run_all(dc);
             check_finite_and_close(("TC4 PureBF16 " + tname + " Dec1").c_str(),
                                    read_sample_hidden(*cl.ranks[0], 0U), ref_bf.h_dec1,
-                                   art_bf.host_output_head_bf16, 0.999, 0.12, 0.999);
+                                   art_bf.host_output_head_bf16, sparse_g256 ? 0.99 : 0.999,
+                                   sparse_g256 ? 0.55 : 0.12, sparse_g256 ? 0.99 : 0.999);
         }
 
         // Pure-BF16 TP=2 vs TP=1 DFlash2 materialize (sharded feature_projection + AllGather +
@@ -5423,6 +5878,7 @@ TEST_CASE("GLM5Next D-role topologies: DP=2 + EP=2 (agrs + varlen a2a BF16/FP8 +
         const char* wire_fmt;
         double min_cos;
         double max_abs;
+        std::uint32_t vocab_tp = 1;
     };
     // 6.0 Strict Pure-BF16 equivalence for DP=2+EP=2 (agrs & varlen_a2a BF16) and TP=2+EP=2+DCP=2
     {
@@ -5496,25 +5952,38 @@ TEST_CASE("GLM5Next D-role topologies: DP=2 + EP=2 (agrs + varlen a2a BF16/FP8 +
         }
     }
 
-    const std::array<EpCase, 3> ep_cases{{
-        {"DP2+EP2 agrs RecipeB(cal)", &art_b, &ref_b, &ref_b_alt48, "ep_dense_agrs", "bf16",
+    std::vector<EpCase> ep_cases{
+        {"DP2+EP2 agrs RecipeB", &art_b, &ref_b, &ref_b_alt48, "ep_dense_agrs", "bf16",
          0.98, 0.75},
         {"DP2+EP2 varlen_a2a BF16", &art_a, &ref_a, &ref_a_alt48, "ep_varlen_a2a", "bf16",
          0.975, 0.80},
         {"DP2+EP2 varlen_a2a FP8", &art_a, &ref_a, &ref_a_alt48, "ep_varlen_a2a", "fp8",
          0.94, 1.15},
-    }};
+    };
+    if (use_g256_recipe()) {
+        ep_cases.push_back({"DP2+EP2+VTP2 agrs", &art_a, &ref_a, &ref_a_alt48,
+                            "ep_dense_agrs", "bf16", 0.98, 0.75, 2U});
+    }
 
     for (const auto& ec : ep_cases) {
+        CAPTURE(ec.name);
         // 6.1 Base Prefill (symmetric + asymmetric ZeroSource) + Decode Eager & Graph (with ZeroSource!)
         {
             auto opt               = make_base_load_opts(*ec.art);
             opt.parallel.dp_size   = 2U;
             opt.parallel.ep_size   = 2U;
+            opt.parallel.vocab_tp_size = ec.vocab_tp;
             opt.moe_backend        = ec.moe_backend;
             opt.ep_wire_format     = ec.wire_fmt;
             opt.enable_graph       = true;
             MultiRankCluster cl(*ec.art, opt, 2U, 8U);
+            if (ec.vocab_tp > 1) {
+                const auto shard = static_cast<std::int32_t>(SyntheticGlm5NextGpuArtifact::kV /
+                                                             ec.vocab_tp);
+                CHECK(cl.ranks[0]->weights.vocab_shard_rows == shard);
+                CHECK(cl.ranks[1]->weights.vocab_shard_begin == shard);
+                CHECK(cl.ranks[1]->weights.output_head.weight.n == shard);
+            }
             REQUIRE(!cl.ranks[0]->moe_pool.empty());
             CHECK(cl.ranks[0]->moe_pool[0]->name() == ec.moe_backend);
             const auto stride = cl.pages[0].state_stride;
@@ -5604,12 +6073,13 @@ TEST_CASE("GLM5Next D-role topologies: DP=2 + EP=2 (agrs + varlen a2a BF16/FP8 +
             }
         }
 
-        // 6.2 Speculative MTP (K=3) & DFlash2 (K=7) with ZeroSource on DP2+EP2!
+        // 6.2 Speculative MTP (K=3) & DFlash2 (K=7) with ZeroSource on DP2+EP2 (+VTP2)!
         for (const auto sk : {model::SpeculativeKind::Mtp, model::SpeculativeKind::DFlash}) {
             const std::uint32_t K = (sk == model::SpeculativeKind::Mtp) ? 3U : 7U;
             auto opt              = make_base_load_opts(*ec.art);
             opt.parallel.dp_size  = 2U;
             opt.parallel.ep_size  = 2U;
+            opt.parallel.vocab_tp_size = ec.vocab_tp;
             opt.moe_backend       = ec.moe_backend;
             opt.ep_wire_format    = ec.wire_fmt;
             opt.speculative       = sk;
@@ -5764,13 +6234,19 @@ TEST_CASE("GLM5Next heterogeneous PD remap runtime transfer: P(PP=2) -> D(TP=2+D
     const auto prompt130 = make_prompt_tokens(130U, 17U);
 
     // 7.0 Strict Pure-BF16 PD Remap equivalence: P(PP2)->D(TP1), P(PP2)->D(TP2+DCP2), P(TP2+DCP2)->D(TP1)
-    {
+    for (bool all_blocks : {false, true}) {
+        CAPTURE(all_blocks);
+        std::printf("[GLM5Next-Synth] BF16 control, all_index_blocks=%d\n", int(all_blocks));
+        // Use the state/quantization error budget when top-k can change.
+        // The all-block control retains the tight BF16 sharding bounds.
+        const bool sparse_g256 = use_g256_recipe() && !all_blocks;
         SyntheticGlm5NextGpuArtifact art_bf({.recipe = SynthRecipe::DequantBf16FromA,
                                              .share_mtp_selection = true,
                                              .include_proposal = true,
                                              .include_mtp = true,
                                              .include_dflash2 = true,
-                                             .include_vision = false});
+                                             .include_vision = false,
+                                             .all_index_blocks = all_blocks});
         const auto ref_bf = capture_tp1_reference(art_bf, make_bf16_kv_load_opts(art_bf));
 
         // P(PP=2) -> D(TP=1) AND P(PP=2) -> D(TP=2+DCP=2)
@@ -5833,7 +6309,8 @@ TEST_CASE("GLM5Next heterogeneous PD remap runtime transfer: P(PP=2) -> D(TP=2+D
                 (void)d_cl.run_all(d1);
                 check_finite_and_close("TC7 PureBF16 PD P(PP2)->D(TP2+DCP2) Dec1",
                                        read_sample_hidden(*d_cl.ranks[0], 0U), ref_bf.h_dec1,
-                                       art_bf.host_output_head_bf16, 0.9995, 0.10, 0.9995);
+                                       art_bf.host_output_head_bf16, sparse_g256 ? 0.99 : 0.9995,
+                                       sparse_g256 ? 0.55 : 0.10, sparse_g256 ? 0.99 : 0.9995);
             }
         }
 
@@ -6217,15 +6694,6 @@ TEST_CASE("GLM5Next registry smoke and fail-fast contracts") {
         opt.speculative   = model::SpeculativeKind::Mtp;
         opt.draft_tokens  = 3U;
         opt.proposal_head = model::ProposalHeadMode::Dedicated;
-        CHECK_THROWS_AS((void)create_glm5next_instance(opt), std::invalid_argument);
-    }
-    {
-        auto opt                    = make_base_load_opts(art);
-        opt.parallel.dp_size        = 2U;
-        opt.parallel.vocab_tp_size  = 2U;
-        opt.speculative             = model::SpeculativeKind::DFlash;
-        opt.draft_tokens            = 7U;
-        opt.proposal_head           = model::ProposalHeadMode::Dedicated;
         CHECK_THROWS_AS((void)create_glm5next_instance(opt), std::invalid_argument);
     }
 }

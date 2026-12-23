@@ -10,6 +10,7 @@
 #include "ninfer/ops/moe/moe.h"
 #include "ninfer/ops/normalization.h"
 #include "ninfer/ops/sequence.h"
+#include "qwen4/execution/text.h"
 #include "qwen4/program/step_meta.h"
 #include "qwen4/program/vision.h"
 
@@ -20,13 +21,6 @@
 
 namespace ninfer::models::qwen4 {
 namespace {
-
-void collective(comm::CollectiveGroup* group, comm::Collective op, const Tensor& src, Tensor& dst,
-                const ExecutionView& exec) {
-    const auto elements = op == comm::Collective::ReduceScatter ? dst.numel() : src.numel();
-    group->enqueue({op, src.dtype, static_cast<std::size_t>(elements), comm::Reduction::Sum, 0},
-                   src.const_memory_span(), dst.memory_span(), &exec);
-}
 
 std::size_t linear_bytes(const ProjWeight& p, int tokens) {
     const auto& w = p.weight;
@@ -244,7 +238,7 @@ Qwen4MtpExecutor::Qwen4MtpExecutor(const Qwen4Config& cfg, const Qwen4ContextLay
 }
 
 void Qwen4MtpExecutor::stem(const Tensor& ids, const Tensor& conditioning,
-                            const VisionEmbeddings* vision, int slot_tokens, Tensor& residual,
+                            const VisionEmbeddings* vision, Tensor& residual,
                             Tensor& input, Tensor& injection, WorkspaceArena& ws,
                             const ExecutionView& exec) const {
     const auto& m = w_.mtp;
@@ -254,33 +248,7 @@ void Qwen4MtpExecutor::stem(const Tensor& ids, const Tensor& conditioning,
     {
         auto inner = ws.scope();
         auto emb   = ws.alloc_tensor(DType::BF16, {h, n});
-        const ops::EmbeddingOptions opts{.vocab_begin = w_.vocab_shard_begin};
-        if (full_vocab_.config().vtp_replicas > 1) {
-            auto gather    = ws.scope();
-            const int slot = std::max(n, slot_tokens);
-            const int all  = slot * static_cast<int>(rank_.vocab_tp.size);
-            auto local_ids = ids;
-            auto local_emb = emb;
-            if (slot > n) {
-                local_ids = ws.alloc_tensor(DType::I32, {slot});
-                local_emb = ws.alloc_tensor(DType::BF16, {h, slot});
-                copy_bytes_async(local_ids.slice(0, 0, n).memory_span(), ids.const_memory_span(),
-                                 exec);
-                zero_device_bytes_kernel_async(local_ids.slice(0, n, slot - n).memory_span(), exec);
-            }
-            auto all_ids = ws.alloc_tensor(DType::I32, {all});
-            auto all_emb = ws.alloc_tensor(DType::BF16, {h, all});
-            collective(comm_.vocab_tp, comm::Collective::AllGather, local_ids, all_ids, exec);
-            ops::embedding(all_ids, w_.draft_token_embedding, all_emb, exec, opts);
-            collective(comm_.vocab_tp, comm::Collective::ReduceScatter, all_emb, local_emb, exec);
-            if (slot > n)
-                copy_bytes_async(emb.memory_span(), local_emb.slice(1, 0, n).const_memory_span(),
-                                 exec);
-        } else {
-            ops::embedding(ids, w_.draft_token_embedding, emb, exec, opts);
-            if (rank_.vocab_tp.size > 1)
-                collective(comm_.vocab_tp, comm::Collective::AllReduce, emb, emb, exec);
-        }
+        ops::embedding(ids, w_.draft_token_embedding, emb, exec);
         if (vision) vision->inject(emb, exec);
         auto norm_emb = ws.alloc_tensor(DType::BF16, {h, n});
         ops::rmsnorm(emb, m.pre_fc_embedding_norm, norm_emb, exec,
@@ -388,8 +356,7 @@ void Qwen4MtpExecutor::materialize(const Qwen4StepView& s, const Qwen4ContextVie
             auto stem_scope = ws.scope();
             auto residual   = ws.alloc_tensor(DType::BF16, {h, ops::kHcStreams, n});
             Tensor no_injection;
-            stem(ids.view({n}), paired, in.vision, in.slot_tokens, residual, x, no_injection, ws,
-                 exec);
+            stem(ids.view({n}), paired, in.vision, residual, x, no_injection, ws, exec);
         }
         const auto proj = project_qsa(w_.mtp.qsa, geometry_, x, width, batch, true, ws, &exec);
         const ops::QsaKvProjectionView kv{proj.qsa.key, proj.qsa.value, proj.qsa.index_key};
@@ -400,19 +367,6 @@ void Qwen4MtpExecutor::materialize(const Qwen4StepView& s, const Qwen4ContextVie
             ops::qsa_prepare_kv(kv, params_.kv, pos, valid, s.table_rows, rope, tail, ctx.mtp_kv,
                                 ctx.mtp_qsa_index, 0, rec, exec);
         }
-    } else if (in.slot_tokens > 0 && full_vocab_.config().vtp_replicas > 1) {
-        // A rank with only initial single-token prompts still joins the coupled embedding.
-        auto scratch   = ws.scope();
-        const int slot = in.slot_tokens, all = slot * static_cast<int>(rank_.vocab_tp.size);
-        auto ids     = ws.alloc_tensor(DType::I32, {slot});
-        auto emb     = ws.alloc_tensor(DType::BF16, {h, slot});
-        auto all_ids = ws.alloc_tensor(DType::I32, {all});
-        auto all_emb = ws.alloc_tensor(DType::BF16, {h, all});
-        zero_device_bytes_kernel_async(ids.memory_span(), exec);
-        collective(comm_.vocab_tp, comm::Collective::AllGather, ids, all_ids, exec);
-        ops::embedding(all_ids, w_.draft_token_embedding, all_emb, exec,
-                       {.vocab_begin = w_.vocab_shard_begin});
-        collective(comm_.vocab_tp, comm::Collective::ReduceScatter, all_emb, emb, exec);
     }
 
     // Extract every requested prefix before an in-place live update can consume the source.
@@ -467,7 +421,7 @@ void Qwen4MtpExecutor::feed_forward(const Tensor& x, const Tensor& valid, Tensor
         }
         project(mid, dense.down, output, ws, exec);
         if (rank_.tp.size > 1)
-            collective(comm_.tp, comm::Collective::AllReduce, output, output, exec);
+            group_all_reduce_sum(comm_.tp, output, exec);
         return;
     }
     const auto& moe = w_.mtp.moe;
@@ -497,24 +451,6 @@ void Qwen4MtpExecutor::feed_forward(const Tensor& x, const Tensor& valid, Tensor
     if (result.overflowed) throw std::runtime_error("Qwen4 MTP expert dispatch overflow");
 }
 
-void Qwen4MtpExecutor::materialize_history_zero_source(int slot_tokens, WorkspaceArena& ws,
-                                                     const ExecutionView& exec) const {
-    if (slot_tokens <= 0 || full_vocab_.config().vtp_replicas <= 1U) { return; }
-    auto scratch   = ws.scope();
-    const int h    = static_cast<int>(text_.hidden_size);
-    const int slot = slot_tokens;
-    const int all  = slot * static_cast<int>(rank_.vocab_tp.size);
-    auto ids       = ws.alloc_tensor(DType::I32, {slot});
-    auto emb       = ws.alloc_tensor(DType::BF16, {h, slot});
-    auto all_ids   = ws.alloc_tensor(DType::I32, {all});
-    auto all_emb   = ws.alloc_tensor(DType::BF16, {h, all});
-    zero_device_bytes_kernel_async(ids.memory_span(), exec);
-    collective(comm_.vocab_tp, comm::Collective::AllGather, ids, all_ids, exec);
-    ops::embedding(all_ids, w_.draft_token_embedding, all_emb, exec,
-                   {.vocab_begin = w_.vocab_shard_begin});
-    collective(comm_.vocab_tp, comm::Collective::ReduceScatter, all_emb, emb, exec);
-}
-
 void Qwen4MtpExecutor::propose_chain_zero_source(int batch, int draft_steps,
                                                  model::ProposalHeadMode mode, WorkspaceArena& ws,
                                                  const ExecutionView& exec,
@@ -539,7 +475,6 @@ void Qwen4MtpExecutor::propose_chain_zero_source(int batch, int draft_steps,
     zero_device_bytes_kernel_async(z_valid.memory_span(), exec);
     zero_device_bytes_kernel_async(z_pos.memory_span(), exec);
     for (int j = 0; j < draft_steps; ++j) {
-        if (has_vtp) { materialize_history_zero_source(batch, ws, exec); }
         if (has_ep) { feed_forward(z_x, z_valid, z_y, ws, exec, graph_capture); }
         if (has_vtp) {
             vocab.propose_top1(z_x, head.weight, z_pos, z_valid, z_out, ws, exec);
@@ -582,8 +517,8 @@ void Qwen4MtpExecutor::propose_chain(const Qwen4StepView& s, const Qwen4ContextV
         const auto pos   = s.draft_positions.slice(1, j, 1).view({1, b});
         const auto valid = s.draft_valid.slice(1, j, 1).view({b});
         const auto rope  = s.draft_rope.slice(2, j, 1).view({1, 3, b});
-        stem(j == 0 ? anchors.view({b}) : sampled, previous, nullptr, b, residual, x, attn_inj, ws,
-             exec);
+        stem(j == 0 ? anchors.view({b}) : sampled, previous, nullptr, residual, x, attn_inj,
+             ws, exec);
         {
             auto scratch = ws.scope();
             auto proj    = project_qsa(m.qsa, geometry_, x, 1, b, false, ws, &exec);
@@ -610,7 +545,7 @@ void Qwen4MtpExecutor::propose_chain(const Qwen4StepView& s, const Qwen4ContextV
             project(attn.view({geometry_.head_dim * geometry_.query_heads, b}), m.qsa.output, y, ws,
                     exec);
             if (rank_.tp.size > 1)
-                collective(comm_.tp, comm::Collective::AllReduce, y, y, exec);
+                group_all_reduce_sum(comm_.tp, y, exec);
         }
         {
             auto scratch = ws.scope();
@@ -656,14 +591,6 @@ std::size_t Qwen4MtpExecutor::workspace_bytes(int max_tokens, int max_batch) con
         {
             auto inner = ws.scope();
             (void)ws.alloc_tensor(DType::BF16, {h, cols});
-            if (full_vocab_.config().vtp_replicas > 1) {
-                auto gather   = ws.scope();
-                const int all = cols * static_cast<int>(rank_.vocab_tp.size);
-                (void)ws.alloc_tensor(DType::I32, {cols});
-                (void)ws.alloc_tensor(DType::BF16, {h, cols});
-                (void)ws.alloc_tensor(DType::I32, {all});
-                (void)ws.alloc_tensor(DType::BF16, {h, all});
-            }
             (void)ws.alloc_tensor(DType::BF16, {h, cols});
             reserve(linear_bytes(m.fc_embedding, cols));
         }

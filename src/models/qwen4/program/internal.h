@@ -76,6 +76,7 @@ struct BatchedStepBinding {
     std::int32_t collective_slot_tokens = 0;
     comm::MoeRegime moe_regime  = comm::MoeRegime::Decode;
     common::SamplingPathKind spath = common::SamplingPathKind::FastGreedy;
+    common::SamplingConfigScope config_scope = common::SamplingConfigScope::Portable;
 
     Qwen4StepView view{};
     Qwen4ContextViews ctx_views{};
@@ -212,7 +213,7 @@ struct Qwen4StepExecutor final : public GpuStepExecutor {
     // Batched Decode (decode.cpp)
     [[nodiscard]] BatchedStepBinding pack_batched_step(const GpuStepContext& ctx,
                                                        const EnvelopeSyncInfo& si, bool is_spec);
-    void run_decode_post_trunk_state(const EnvelopeSyncInfo& si, const BatchedStepBinding& b,
+    void run_decode_post_trunk_state(const BatchedStepBinding& b,
                                      const Tensor& tok_b, const Tensor& norm_b,
                                      const Tensor& mtp_cond, const Tensor& dflash_cap,
                                      WorkspaceArena& ws, const ExecutionView& exec);

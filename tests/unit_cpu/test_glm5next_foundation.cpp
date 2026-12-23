@@ -1,9 +1,12 @@
 #include <doctest.h>
 
+#include "common/coupled_vocab.h"
 #include "common/memory_setup.h"
 #include "glm5next/config.h"
 #include "glm5next/context_schema.h"
 #include "glm5next/sharding.h"
+#include "qwen3_5/sharding.h"
+#include "qwen4/sharding.h"
 #include "ninfer/artifact/binder.h"
 #include "ninfer/artifact/formats.h"
 #include "ninfer/artifact/framing.h"
@@ -66,6 +69,7 @@ enum class RecipeKind {
 };
 
 struct ArtifactOptions {
+    std::uint32_t routed_experts = 4;
     RecipeKind recipe             = RecipeKind::RecipeA_Fused5Way_Nvfp4Batched;
     bool include_mtp              = true;
     bool include_dflash2          = true;
@@ -311,7 +315,6 @@ struct SyntheticGlm5NextArtifact {
     static constexpr std::uint32_t kMlaDi       = 128;
     static constexpr std::uint32_t kMlaPool     = 4;
     static constexpr std::uint32_t kMlaTopk     = 32;
-    static constexpr std::uint32_t kMoeE        = 4;
     static constexpr std::uint32_t kMoeTopK     = 2;
     static constexpr std::uint32_t kMoeIr       = 128;
     static constexpr std::uint32_t kMoeShared   = 1;
@@ -347,6 +350,7 @@ struct SyntheticGlm5NextArtifact {
         std::filesystem::create_directories(dir);
         entry = dir / "glm5next.ninfer";
 
+        const auto kMoeE = opt.routed_experts;
         ArtifactBuilder b;
 
         auto bind_bf16 = [&](const std::string& name, std::vector<std::uint64_t> shape,
@@ -1257,8 +1261,9 @@ TEST_CASE("GLM5Next dual-recipe sharding, materialization, DFlash2 [K,V,Q]->[Q,K
             CHECK(qi_asg.ownership == model::WeightOwnership::Sliced);
             CHECK(qi_asg.local_shape == std::vector<std::uint64_t>{256 + 512, 256});
 
-            // token_embedding, output_head, proposal/head VocabTP-sharded [256, 256]
-            CHECK(find_asg("text/token_embedding").local_shape == std::vector<std::uint64_t>{256, 256});
+            // Only projection rows are split across the vocabulary group.
+            CHECK(find_asg("text/token_embedding").ownership == model::WeightOwnership::Whole);
+            CHECK(find_asg("text/token_embedding").local_shape == std::vector<std::uint64_t>{512, 256});
             CHECK(find_asg("text/output_head").local_shape == std::vector<std::uint64_t>{256, 256});
             CHECK(find_asg("proposal/head").local_shape == std::vector<std::uint64_t>{256, 256});
 
@@ -1494,7 +1499,7 @@ TEST_CASE("GLM5Next dual-recipe sharding, materialization, DFlash2 [K,V,Q]->[Q,K
     }
 }
 
-TEST_CASE("GLM5Next PP=2 byte-weighted stage balancing and draft/token_embedding ownership") {
+TEST_CASE("GLM5Next PP=2 compute-balanced stage planning and draft/token_embedding ownership") {
     SyntheticGlm5NextArtifact art({.recipe = RecipeKind::RecipeA_Fused5Way_Nvfp4Batched});
     model::ParallelConfig pc{};
     pc.pp_size = 2;
@@ -1503,8 +1508,6 @@ TEST_CASE("GLM5Next PP=2 byte-weighted stage balancing and draft/token_embedding
     CHECK(pc.stage_layers[0].begin == 0U);
     CHECK(pc.stage_layers[1].end == 4U);
     CHECK(pc.stage_layers[0].end == pc.stage_layers[1].begin);
-    // Byte-weighted PP=2 (matching qwen3_5/qwen4: text/layers/* + 0.25x output_head, excluding
-    // optional vision/MTP/DFlash2) splits the 4-layer synthetic model evenly into [0, 2) and [2, 4).
     CHECK(pc.stage_layers[0].end == 2U);
 
     artifact::Reader reader(art.entry);
@@ -1752,49 +1755,145 @@ TEST_CASE("GLM5Next ContextSchema exact bytes, fail-fast quants, replay records,
     }
 }
 
-TEST_CASE("GLM5Next DeviceProperties graph budget planner: Spark unbounded vs simulated ivcore30") {
+TEST_CASE("GLM5Next accounts for inline decision graphs in each speculative bucket") {
     using namespace ninfer::models::common;
-    constexpr std::size_t kMiB = std::size_t{1} << 20;
-
     model::ModelLoadOptions cfg{};
-    cfg.max_batch_size   = 64;
-    cfg.speculative      = model::SpeculativeKind::DFlash;
-    cfg.draft_tokens     = 7;
-    cfg.parallel.tp_size = 2;
+    cfg.parallel.tp_size  = 2;
     cfg.parallel.dcp_size = 2;
-    const auto topo      = model::build_topology(cfg.parallel);
+    const auto topo       = model::build_topology(cfg.parallel);
 
-    // 1. DGX Spark / RTX 5090: max_graph_executables=0 (unbounded fine buckets + extra heads)
-    DeviceProperties spark{};
-    spark.max_graph_executables      = 0;
-    spark.prefer_eager_light_heads   = false;
-    spark.min_graph_executable_bytes = 0;
-
-    const auto spark_buckets = select_graph_buckets(cfg, topo, 45, spark, {});
-    CHECK(spark_buckets == make_fine_graph_buckets(cfg.max_batch_size));
-    const auto spark_plan = plan_batched_graphs({cfg, topo, 45, true, spark_buckets, spark}, {});
-    CHECK(spark_plan.warmup_extra_heads);
-    CHECK(total_planned_graphs(spark_plan.memory) > 0U);
-
-    // 2. Simulated ivcore30: max_graph_executables=120, prefer_eager_light_heads=true, 4 MiB floor
-    DeviceProperties ivcore30{};
-    ivcore30.max_graph_executables      = 120;
-    ivcore30.prefer_eager_light_heads   = true;
-    ivcore30.min_graph_executable_bytes = 4U * kMiB;
-
-    for (const auto& [batch, spec, drafts] : {
-             std::tuple{64U, model::SpeculativeKind::None, 0U},
-             std::tuple{64U, model::SpeculativeKind::Mtp, 4U},
-             std::tuple{64U, model::SpeculativeKind::DFlash, 7U},
-             std::tuple{256U, model::SpeculativeKind::DFlash, 7U},
+    DeviceProperties device{};
+    device.max_graph_executables      = 96;
+    device.prefer_eager_light_heads   = true;
+    device.min_graph_executable_bytes = 4U << 20;
+    for (const auto& [batch, spec, drafts, graphs] : {
+             std::tuple{64U, model::SpeculativeKind::None, 0U, 13U},
+             std::tuple{40U, model::SpeculativeKind::Mtp, 4U, 50U},
+             std::tuple{64U, model::SpeculativeKind::DFlash, 7U, 65U},
+             std::tuple{256U, model::SpeculativeKind::DFlash, 7U, 85U},
          }) {
+        CAPTURE(batch);
         cfg.max_batch_size = batch;
         cfg.speculative    = spec;
         cfg.draft_tokens   = drafts;
-        const auto buckets = select_graph_buckets(cfg, topo, 45, ivcore30, {});
-        const auto plan    = plan_batched_graphs({cfg, topo, 45, true, buckets, ivcore30}, {});
-        CHECK(total_planned_graphs(plan.memory) <= ivcore30.max_graph_executables);
+        const GraphCapturePolicy policy{.zero_source_dflash_proposal = true,
+                                        .inline_spec_decision        = drafts != 0U};
+        const auto buckets = select_graph_buckets(cfg, topo, 45, device, policy);
+        CHECK(buckets == make_fine_graph_buckets(batch));
+        const auto plan = plan_batched_graphs({cfg, topo, 45, true, buckets, device}, policy);
+        CHECK(total_planned_graphs(plan.memory) == graphs);
+        CHECK(plan.memory.min_graph_executable_bytes == device.min_graph_executable_bytes);
         CHECK_FALSE(plan.warmup_extra_heads);
+    }
+}
+
+TEST_CASE("Coupled vocabulary sampling scope is shared by all replicas, including zero source") {
+    using models::common::CoupledVocabExecutor;
+    using enum models::common::SamplingConfigScope;
+
+    model::CollectiveEnvelope envelope;
+    envelope.replica_commands.resize(2);
+    envelope.replica_commands.front().mode = model::StepMode::ZeroSource;
+    auto& peer      = envelope.replica_commands.back();
+    peer.replica_id = 1;
+    peer.mode       = model::StepMode::Decode;
+    peer.work.resize(2);
+    for (auto& row : peer.work) { row.kind = model::SequenceWorkKind::Decode; }
+
+    CHECK(CoupledVocabExecutor::resolve_scope(envelope, false, false, false) == Portable);
+    CHECK(CoupledVocabExecutor::resolve_scope(envelope, true, false, false) == RankLocal);
+    CHECK(CoupledVocabExecutor::resolve_scope(envelope, false, true, false) == RankLocal);
+
+    auto& row                = peer.work.back();
+    row.sampling.temperature = 0.7F;
+    row.sampling.top_k       = 32;
+    const auto scope = [&] {
+        return CoupledVocabExecutor::resolve_scope(envelope, false, false, true);
+    };
+    CHECK(scope() == Portable);
+    row.min_tokens_remaining     = 3;
+    row.sampling.return_logprobs = true;
+    CHECK(scope() == Portable);
+
+    SUBCASE("deferred grammar mask") { row.has_grammar_mask = true; }
+    SUBCASE("packed grammar words") { row.grammar_mask = {1U}; }
+    SUBCASE("presence penalty") { row.sampling.presence_penalty = -0.25F; }
+    SUBCASE("frequency penalty") { row.sampling.frequency_penalty = 0.5F; }
+    SUBCASE("repetition penalty") { row.sampling.repetition_penalty = 1.1F; }
+    CHECK(scope() == RankLocal);
+}
+
+TEST_CASE("Coupled decode plans and dispatch agree on every captured width and batch") {
+    using namespace ninfer::models::common;
+    model::ModelLoadOptions cfg{};
+    cfg.draft_tokens = 5;
+    for (const auto [dp, vtp] : {std::array{8U, 8U}, std::array{16U, 8U}, std::array{16U, 16U}}) {
+        for (auto kind : {model::SpeculativeKind::Mtp, model::SpeculativeKind::DFlash}) {
+            cfg.speculative      = kind;
+            cfg.parallel.dp_size = cfg.parallel.ep_size = dp;
+            cfg.parallel.vocab_tp_size                  = vtp;
+            const auto topology                         = model::build_topology(cfg.parallel);
+            for (bool limited : {false, true}) {
+                DeviceProperties device{};
+                device.max_graph_executables    = limited ? 96U : 0U;
+                device.prefer_eager_light_heads = limited;
+                const GraphCapturePolicy policy{.zero_source_dflash_proposal = true,
+                                                .inline_spec_decision        = limited};
+                for (auto batch : {1U, 12U, 20U, 24U, 36U, 40U, 48U, 64U, 65U}) {
+                    CAPTURE(dp);
+                    CAPTURE(vtp);
+                    CAPTURE(limited);
+                    CAPTURE(batch);
+                    cfg.max_batch_size = batch;
+                    auto expected      = make_fine_graph_buckets(batch);
+                    if (limited && batch >= 64U) {
+                        expected = {1, 2, 4, 6, 8, 12, 16, 24, 32, 40, 48, batch};
+                    }
+                    const auto buckets = select_graph_buckets(cfg, topology, 45, device, policy);
+                    REQUIRE(buckets == expected);
+                    const auto plan =
+                        plan_batched_graphs({cfg, topology, 45, true, buckets, device}, policy);
+                    std::size_t shapes = 0;
+                    for (auto b : buckets) {
+                        const bool mid = !limited && b <= 4;
+                        const auto widths =
+                            mid ? std::vector<unsigned>{3, 6} : std::vector<unsigned>{6};
+                        CHECK(planned_spec_verify_widths(b, 5, device) == widths);
+                        for (unsigned w = 1; w <= 6; ++w) {
+                            const auto chosen = select_graph_verify_width(w, b, 5, device);
+                            CHECK(chosen == (w == 1 ? 1U : mid && w <= 3 ? 3U : 6U));
+                        }
+                        shapes += 1 + widths.size();
+                    }
+                    CHECK(plan.batches.size() == 2 * shapes);
+                    const auto full = limited ? 4U * buckets.size() : shapes;
+                    CHECK(plan.memory.full_trunk_graphs == full);
+                    CHECK(plan.memory.zero_source_trunk_graphs == shapes);
+                    const auto graphs = total_planned_graphs(plan.memory);
+                    CHECK(graphs == (limited ? 8U * buckets.size() : 6U * shapes));
+                    CHECK(plan.warmup_extra_heads == !limited);
+                    if (limited) {
+                        CHECK(graphs <= device.max_graph_executables);
+                        for (const auto& entry : plan.batches) {
+                            CHECK((entry.verify_width == 1U || entry.verify_width == 6U));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("Pipeline partition distributes unweighted residual layers to the first stages") {
+    const std::vector<double> unweighted(45);
+    for (const auto& split :
+         {std::vector<unsigned>{12, 11, 11, 11}, std::vector<unsigned>{6, 6, 6, 6, 6, 5, 5, 5}}) {
+        const auto stages = model::plan_balanced_stage_layers(
+            unweighted, 0, 0, static_cast<std::uint32_t>(split.size()));
+        REQUIRE(stages.size() == split.size());
+        for (std::size_t i = 0; i < split.size(); ++i) {
+            CHECK(stages[i].end - stages[i].begin == split[i]);
+        }
     }
 }
 
@@ -1837,4 +1936,138 @@ TEST_CASE("plan_glm5next_stage_layers ignores optional speculative/vision bytes 
     CHECK(pp4[1].end == 24U); // 11 MoE
     CHECK(pp4[2].end == 35U); // 11 MoE
     CHECK(pp4[3].end == 45U); // 10 MoE + head
+
+    // Preserve the original active-compute partition, including minimax tie breaks.
+    Glm5NextConfig full45 = cfg_plain;
+    full45.text.dense_intermediate   = 12288;
+    full45.text.moe.top_k            = 8;
+    full45.text.moe.shared_experts   = 1;
+    full45.text.moe.intermediate     = 1536;
+    full45.text.layers.assign(45U, LayerConfig{});
+    for (std::uint32_t l = 0U; l < 45U; ++l) {
+        full45.text.layers[l].ffn = (l < 3U) ? FfnKind::Dense : FfnKind::Moe;
+    }
+    using Ranges = std::vector<model::StageLayerRange>;
+    CHECK(plan_glm5next_stage_layers(r_plain, full45, 1U) == Ranges{{0, 45}});
+    CHECK(plan_glm5next_stage_layers(r_plain, full45, 2U) == Ranges{{0, 23}, {23, 45}});
+    CHECK(plan_glm5next_stage_layers(r_plain, full45, 4U) ==
+          Ranges{{0, 12}, {12, 23}, {23, 34}, {34, 45}});
+    CHECK(plan_glm5next_stage_layers(r_plain, full45, 8U) ==
+          Ranges{{0, 6}, {6, 11}, {11, 16}, {16, 22}, {22, 28}, {28, 34}, {34, 40}, {40, 45}});
+}
+
+TEST_CASE("VocabTP replicates the input table and partitions only output rows") {
+    SyntheticGlm5NextArtifact art({.routed_experts = 8});
+    artifact::Reader reader(art.entry);
+    const auto glm = parse_config(reader);
+    REQUIRE(glm.dflash.is_v2);
+    REQUIRE(glm.mtp.present);
+    const auto v = glm.text.vocab_size;
+    const auto h = glm.text.hidden_size;
+    models::qwen4::Qwen4Config q4{};
+    q4.text.vocab_size        = v;
+    q4.text.hidden_size       = h;
+    q4.text.has_proposal_head = true;
+    q4.dflash                 = glm.dflash;
+    models::qwen3_5::Qwen35Config q35{};
+    q35.text.vocab_size    = v;
+    q35.text.hidden_size   = h;
+    q35.text.proposal_rows = v;
+    q35.dflash             = glm.dflash;
+
+    model::ParallelConfig pc{};
+    pc.dp_size = pc.ep_size = pc.vocab_tp_size = 8;
+    const auto topo                            = model::build_topology(pc);
+    const auto check_plan                      = [&](const auto& plan) {
+        for (model::RankId r = 0; r < topo.world_size(); ++r) {
+            const auto rp = model::plan_rank_weights(plan.device_specs, topo, r);
+            int tables = 0, heads = 0;
+            for (const auto& a : rp.assignments) {
+                if (a.name.ends_with("/token_embedding")) {
+                    ++tables;
+                    CHECK(a.ownership == model::WeightOwnership::Whole);
+                    CHECK(a.local_shape == artifact::Shape{v, h});
+                    CHECK(a.axis_slices.empty());
+                }
+                if (a.name == "text/output_head" || a.name == "proposal/head") {
+                    ++heads;
+                    CHECK(a.ownership == model::WeightOwnership::Sliced);
+                    CHECK(a.local_shape == artifact::Shape{v / 8, h});
+                    CHECK(a.axis_slices ==
+                          std::vector<model::SliceRange>{{r * v / 8, (r + 1) * v / 8}});
+                }
+            }
+            CHECK(tables == 1);
+            CHECK(heads == 2);
+        }
+    };
+    check_plan(build_sharding_plan(reader, glm, topo));
+    check_plan(models::qwen4::build_sharding_plan(reader, q4, topo));
+    check_plan(models::qwen3_5::build_sharding_plan(reader, q35, topo));
+
+    pc.pp_size             = 2;
+    pc.stage_layers        = {{0, 2}, {2, 4}};
+    const auto pipe        = model::build_topology(pc);
+    const auto check_draft = [&](const auto& plan) {
+        for (model::RankId r = 0; r < pipe.world_size(); ++r) {
+            const auto rp    = model::plan_rank_weights(plan.device_specs, pipe, r);
+            const bool first = pipe.rank(r).pp.rank == 0;
+            int tables       = 0;
+            for (const auto& a : rp.assignments) {
+                if (!a.name.ends_with("/token_embedding")) continue;
+                ++tables;
+                const bool local =
+                    a.name == (first ? "text/token_embedding" : "draft/token_embedding");
+                CHECK(a.ownership ==
+                      (local ? model::WeightOwnership::Whole : model::WeightOwnership::Omitted));
+                if (local) CHECK(a.local_shape == artifact::Shape{v, h});
+            }
+            CHECK(tables == 2);
+        }
+    };
+    check_draft(build_sharding_plan(reader, glm, pipe));
+    check_draft(models::qwen4::build_sharding_plan(reader, q4, pipe));
+}
+
+TEST_CASE("Qwen3.5 tied output borrows the exact local projection rows on the head stage") {
+    SyntheticGlm5NextArtifact art;
+    artifact::Reader reader(art.entry);
+    models::qwen3_5::Qwen35Config cfg{};
+    cfg.text.tie_word_embeddings = true;
+    cfg.text.vocab_size          = SyntheticGlm5NextArtifact::kV;
+    cfg.text.hidden_size         = SyntheticGlm5NextArtifact::kH;
+    const auto v = cfg.text.vocab_size, h = cfg.text.hidden_size;
+    for (auto pp : {1U, 2U}) {
+        for (auto degree : {1U, 4U, 8U}) {
+            CAPTURE(pp);
+            CAPTURE(degree);
+            model::ParallelConfig pc{};
+            pc.dp_size = pc.vocab_tp_size = degree;
+            pc.pp_size                    = pp;
+            const auto topo               = model::build_topology(pc);
+            const auto plan               = models::qwen3_5::build_sharding_plan(reader, cfg, topo);
+            REQUIRE(plan.device_specs.size() == 2U); // table and final norm
+            for (model::RankId r = 0; r < topo.world_size(); ++r) {
+                const auto rp     = model::plan_rank_weights(plan.device_specs, topo, r);
+                const auto& table = rp.assignments.front();
+                REQUIRE(table.name == "text/token_embedding");
+                CHECK(table.ownership == model::WeightOwnership::Whole);
+                if (topo.rank(r).pp.rank + 1 != pp) { continue; }
+                const auto req =
+                    artifact::build_rank_tensor_requests(reader, rp, MemoryKind::Cpu, -1);
+                auto mp            = artifact::plan_materialization(reader, req.requests);
+                const auto id      = mp.requests.at(req.assignment_request_index.front().value());
+                auto mat           = artifact::materialize(reader, std::move(mp));
+                const auto& parent = mat.parent(id, MemoryKind::Cpu, -1);
+                const auto head    = models::qwen3_5::bind_tied_output_head(parent, topo, r);
+                const auto rows    = v / degree;
+                const auto begin   = rows * topo.rank(r).vocab_tp.rank;
+                CHECK(head.begin == static_cast<int>(begin));
+                CHECK(head.weight.n == static_cast<int>(rows));
+                CHECK(head.weight.k == static_cast<int>(h));
+                CHECK(head.weight.payload == parent.data);
+                CHECK(head.weight.qdata == parent.data + begin * h * sizeof(std::uint16_t));
+            }
+        }
+    }
 }

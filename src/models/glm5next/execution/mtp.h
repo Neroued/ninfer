@@ -44,7 +44,7 @@ struct MtpHistoryInput {
     Tensor vision_columns{};   // Optional I32 [V] destination columns in causal pairs
     Tensor accepted_columns{}; // Batched only, Main count including anchor. Empty uses valid_columns.
     Tensor commit_columns{};   // Batched only, matching zero-based Main selectors (-1 inactive).
-    std::int32_t slot_tokens = 0; // Uniform pair slots for cross-replica VTP collectives.
+    std::int32_t slot_tokens = 0; // Scheduling extent. History uses only local pairs.
 };
 
 class Glm5NextMtpExecutor {
@@ -66,8 +66,9 @@ public:
                                      const MtpHistoryInput& input, WorkspaceArena& ws,
                                      const ExecutionView& exec) const;
 
-    void materialize_history_zero_source(std::int32_t slot_tokens, WorkspaceArena& ws,
-                                         const ExecutionView& exec) const;
+    // History only writes local KV and conditioning. An idle stage has no work.
+    void materialize_history_zero_source(std::int32_t, WorkspaceArena&,
+                                         const ExecutionView&) const noexcept {}
 
     // Graph-safe K-step autoregressive MTP proposal chain.
     // anchors [B] may be device-resolved. drafts [K, B] feed prepare_verify_ids directly.
@@ -88,7 +89,7 @@ private:
 
     void run_stem(const Tensor& ids, const Tensor& positions_1d, const Tensor& conditioning,
                   const Tensor& vision_features, const Tensor& vision_columns,
-                  std::int32_t slot_tokens, Tensor& residual, Tensor& input_normed,
+                  Tensor& residual, Tensor& input_normed,
                   WorkspaceArena& ws, const ExecutionView& exec) const;
 
     void run_moe(const Tensor& hidden, const Tensor& valid_columns, Tensor& output,
@@ -105,6 +106,7 @@ private:
     common::CoupledVocabExecutor full_vocab_;
     common::CoupledVocabExecutor proposal_vocab_;
     std::unique_ptr<comm::MoeBackend> backend_;
+    comm::MoeAdditiveOutputPlan moe_output_{};
     std::size_t moe_bytes_  = 0;
     std::int32_t max_batch_ = 0;
     bool replicated_        = false;

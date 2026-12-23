@@ -108,14 +108,9 @@ void Glm5NextInstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     runtime_desc.bind_ngram(0U, model::NgramPlacement::Auto);
     runtime_desc.model_spec.max_draft_tokens       = config.draft_tokens;
     runtime_desc.model_spec.max_vision_unit_tokens = vision_pool_plan.max_unit_features;
-    if (config.enable_graph) {
-        runtime_desc.model_spec.graph_buckets = common::select_graph_buckets(
-            config, topo, static_cast<std::uint32_t>(weights.layers.size()), dev_ctx.properties(),
-            graph_policy());
-    }
 
     runtime_desc.weight_arena_bytes     = weights.device_weight_bytes();
-    runtime_desc.workspace_arena_bytes  = ws_dev.size();
+    runtime_desc.workspace_arena_bytes  = ws_dev.size() + pp_alternate_ws.size();
     runtime_desc.vision_output_bytes    = vision_output_dev.size();
     runtime_desc.context_host_bytes     = zone3_host_arena ? zone3_host_arena->size() : 0U;
     runtime_desc.shared_physical_memory = dev_ctx.properties().memory_profile.shared_physical_memory;
@@ -175,13 +170,7 @@ void Glm5NextInstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
 
 model::ModelWarmupReport Glm5NextInstanceState::warmup(const model::ModelWarmupOptions& opts) {
     if (!opts.enabled) { return {}; }
-    const auto graphs = common::plan_batched_graphs(
-        {config, topo, static_cast<std::uint32_t>(weights.layers.size()), weights.owns_lm_head,
-         runtime_desc.model_spec.graph_buckets, dev_ctx.properties(),
-         /*owns_ngram_table=*/false},
-        graph_policy());
-
-    return common::run_graph_warmup(*this, opts, graphs);
+    return common::run_graph_warmup(*this, opts, graph_capture_plan);
 }
 
 model::ModelWarmupReport
@@ -367,6 +356,12 @@ Glm5NextInstanceState::warmup_once(const model::ModelWarmupOptions& opts,
                 cmd.collective.vocab_slot_cols   = cmd.collective.domain_max_tokens;
             }
             run_step(std::move(cmd));
+            if (inline_spec_decision() && batch.verify_width > 1 && !batch.zero_source) {
+                run_step(make_batched(batch.verify_width, batch.bucket, true));
+                auto deferred = make_batched(batch.verify_width, batch.bucket, true);
+                for (auto& row : deferred.work) row.sampling.return_logprobs = true;
+                run_step(std::move(deferred));
+            }
         }
         step_executor->warmup_capture_extra_heads = false;
         report.decode_graph_ms                    = ms_since(t0);
@@ -420,6 +415,7 @@ Glm5NextInstanceState::warmup_once(const model::ModelWarmupOptions& opts,
     // 4. Zero-pollution cleanup of all warmup-touched state, aux tables, Zone-3 head, and Vision pool.
     {
         auto reset_exec = dev_ctx.compute_view();
+        step_executor->sync_background_state_work(reset_exec);
         initialize_fixed_aux_page_tables(aux_pool, reset_exec);
         if (touched_zone3_bytes > 0U) {
             zero_device_bytes_kernel_async(

@@ -283,20 +283,16 @@ Qwen35Weights load_weights(const artifact::Reader& reader, const Qwen35Config& c
         out.owns_embedding      = c.pp.rank == 0U;
         out.token_embedding     = out.device_loader.bind_weight("text/token_embedding");
         out.mtp_token_embedding = out.token_embedding;
-        const auto& a       = out.device_loader.assignment("text/token_embedding");
-        if (!a.axis_slices.empty()) {
-            out.vocab_shard_begin = static_cast<std::int32_t>(a.axis_slices[0].begin);
-            out.vocab_shard_rows  = static_cast<std::int32_t>(a.axis_slices[0].size());
-        } else {
-            out.vocab_shard_begin = 0;
-            out.vocab_shard_rows  = static_cast<std::int32_t>(tc.vocab_size);
-        }
     }
     if (out.device_loader.owns("text/final_norm")) {
         out.owns_lm_head = true;
         out.final_norm   = out.device_loader.bind_tensor("text/final_norm");
         if (tc.tie_word_embeddings) {
-            out.output_head.weight = out.token_embedding;
+            const auto head = bind_tied_output_head(out.device_loader.parent("text/token_embedding"),
+                                                     topo, rank);
+            out.vocab_shard_begin  = head.begin;
+            out.vocab_shard_rows   = head.weight.n;
+            out.output_head.weight = head.weight;
             out.output_head.policy = ops::ActivationPolicy::A16Only;
         } else {
             out.output_head =

@@ -97,7 +97,64 @@ Glm5NextStepExecutor::Glm5NextStepExecutor(Glm5NextInstanceState& state)
         proposal_ready_events.emplace_back(st.dev_ctx);
     }
 
+    // With graphed decisions the existing synchronous fold remains inside its graph.
+    if (max_w > 1 && st.ctx_layout.local_kda_layers > 0U &&
+        st.dev_ctx.properties().prefer_eager_light_heads) {
+        // Target roughly half a millisecond of recurrent-state traffic per
+        // scheduling opportunity (~1 TiB/s measured), rounded up to whole rows.
+        constexpr std::size_t traffic_quantum = 512ULL << 20;
+        const auto& layout = st.ctx_layout;
+        const auto recurrent = layout.state_field(layout.kda_recurrent_field_idx);
+        const auto bytes = 2 * recurrent.per_layer_bytes * layout.local_kda_layers;
+        fold_rows_per_launch_ = static_cast<std::int32_t>((traffic_quantum + bytes - 1) / bytes);
+        kda_fold_stream_.emplace(st.dev_ctx);
+        kda_fold_ready_event_ = CompletionEvent(st.dev_ctx);
+        const auto stride = align_up(fold_row_bytes * st.max_graph_batch, alignof(std::int64_t));
+        fold_metadata_ = DeviceBuffer(st.config.device_id, stride * st.max_flight_slots);
+        st.mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
+                                             fold_metadata_.size());
+        fold_flights_.reserve(st.max_flight_slots);
+        for (std::uint32_t i = 0; i < st.max_flight_slots; ++i) {
+            fold_flights_.push_back({CompletionEvent(st.dev_ctx),
+                                     fold_metadata_.span().subspan(i * stride, stride)});
+        }
+    }
     bind_graph_scratch();
+}
+
+Glm5NextStepExecutor::~Glm5NextStepExecutor() {
+    if (!kda_fold_stream_) { return; }
+    try {
+        // Also drain a partially submitted fold if a launch or event record failed.
+        kda_fold_ready_event_.record(kda_fold_stream_->view());
+        kda_fold_ready_event_.synchronize();
+    } catch (...) {
+        device_synchronize(st.dev_ctx.device_id());
+    }
+}
+
+void Glm5NextStepExecutor::sync_background_state_work(const ExecutionView& compute_stream) {
+    // Sequence release itself does not touch the state. ContextStore already
+    // fences reuse with this flight's compute epoch, advanced only after
+    // is_step_retired observes done. Join only at an actual state dependency.
+    if (pending_fold_) {
+        pending_fold_->done.wait(compute_stream);
+        pending_fold_ = nullptr;
+    }
+}
+
+bool Glm5NextStepExecutor::is_step_retired(std::uint32_t flight_slot) const noexcept {
+    if (fold_flights_.empty()) { return true; }
+    const auto& flight = fold_flights_[flight_slot];
+    if (!flight.outstanding) { return true; }
+    try {
+        if (!flight.done.ready()) { return false; }
+        flight.outstanding = false;
+        return true;
+    } catch (...) {
+        fold_failure_ = {flight_slot, std::current_exception()};
+        return false;
+    }
 }
 
 void Glm5NextStepExecutor::bind_graph_scratch() {
@@ -151,6 +208,7 @@ void Glm5NextStepExecutor::bind_graph_scratch() {
 
 const GpuStepFailure* Glm5NextStepExecutor::unrecoverable_error() const noexcept {
     if (const auto* failure = GpuStepExecutor::unrecoverable_error()) { return failure; }
+    if (fold_failure_) { return &fold_failure_; }
     if (comm_failure) { return &comm_failure; }
     for (const auto& group : st.comm_groups) {
         if (auto error = group->async_error()) {
@@ -278,10 +336,9 @@ BatchedStepBinding Glm5NextStepExecutor::pack_batched_step(const GpuStepContext&
     if (si.coupled && si.max_batch > 0) { B = std::max(B, si.max_batch); }
     if (B <= 0) { B = 1; }
     if (is_spec && allow_graph && !si.domain_any_ragged) {
-        W = static_cast<std::int32_t>(
-            common::select_graph_verify_width(static_cast<std::uint32_t>(W),
-                                              static_cast<std::uint32_t>(B),
-                                              st.config.draft_tokens));
+        W = static_cast<std::int32_t>(common::select_graph_verify_width(
+            static_cast<std::uint32_t>(W), static_cast<std::uint32_t>(B), st.config.draft_tokens,
+            st.dev_ctx.properties()));
     }
     const std::int32_t H = static_cast<std::int32_t>(st.model_cfg.text.hidden_size);
     const std::int32_t T = W * B;
@@ -337,6 +394,10 @@ BatchedStepBinding Glm5NextStepExecutor::pack_batched_step(const GpuStepContext&
                                                                  : comm::MoeRegime::Decode;
 
     BatchedStepBinding out{};
+    if (vtp_replicas > 1U && si.coupled) {
+        out.config_scope = common::CoupledVocabExecutor::resolve_scope(
+            *ctx.envelope, si.domain_any_ragged, si.domain_any_split_head, si.domain_any_ms);
+    }
     out.is_zero_src            = is_zero_src;
     out.is_spec                = is_spec;
     out.any_pen                = any_pen;
@@ -346,6 +407,16 @@ BatchedStepBinding Glm5NextStepExecutor::pack_batched_step(const GpuStepContext&
     out.any_spec_grammar       = any_spec_grammar;
     out.split_head_decision    = split_head_decision;
     out.use_graph              = use_graph;
+    // In a mixed active/empty vocabulary domain all peers must run their
+    // verification collectives on the same side of the graph boundary.
+    // Eager verification can publish the same token event before history materialization.
+    out.inline_decision = is_spec && st.inline_spec_decision() &&
+                          !is_zero_src && !any_spec_grammar && !any_lp &&
+                          out.config_scope == common::SamplingConfigScope::Portable &&
+                          !(si.coupled && vtp_replicas > 1U &&
+                            std::ranges::any_of(ctx.envelope->replica_commands, [](const auto& c) {
+                                return c.mode == model::StepMode::ZeroSource;
+                            }));
     out.B_act                  = B_act;
     out.B                      = B;
     out.B_slot                 = B;
@@ -421,15 +492,16 @@ void Glm5NextStepExecutor::run_decode_split_head(const EnvelopeSyncInfo& si,
                 zero_device_bytes_kernel_async(z_pos.memory_span(), exec);
                 zero_device_bytes_kernel_async(z_live.memory_span(), exec);
                 st.vocab_exec->sample_step(z_norm, st.weights.output_head.weight,
-                                           fast_g ? nullptr : b.view.sampling_configs, z_pos, z_live,
-                                           Tensor{}, Tensor{}, fast_g, ops::kSamplePurposeDecode,
-                                           z_out, Tensor{}, ws, exec, lp.enabled() ? &lp : nullptr);
+                                           fast_g ? nullptr : b.view.sampling_configs, z_pos,
+                                           z_live, Tensor{}, Tensor{}, fast_g,
+                                           ops::kSamplePurposeDecode, z_out, Tensor{}, ws, exec,
+                                           lp.enabled() ? &lp : nullptr, b.config_scope);
             } else {
-                st.vocab_exec->sample_step(z_norm, st.weights.output_head.weight,
-                                           fast_g ? nullptr : b.view.sampling_configs,
-                                           b.view.base_positions, b.view.live_rows, Tensor{},
-                                           Tensor{}, fast_g, ops::kSamplePurposeDecode, z_out,
-                                           Tensor{}, ws, exec, lp.enabled() ? &lp : nullptr);
+                st.vocab_exec->sample_step(
+                    z_norm, st.weights.output_head.weight,
+                    fast_g ? nullptr : b.view.sampling_configs, b.view.base_positions,
+                    b.view.live_rows, Tensor{}, Tensor{}, fast_g, ops::kSamplePurposeDecode, z_out,
+                    Tensor{}, ws, exec, lp.enabled() ? &lp : nullptr, b.config_scope);
             }
             return;
         }
@@ -453,11 +525,10 @@ void Glm5NextStepExecutor::run_decode_split_head(const EnvelopeSyncInfo& si,
             copy_bytes_async(liv_pad.memory_span().subspan(0, b.view.live_rows.bytes()),
                              b.view.live_rows.const_memory_span(), exec);
             const auto lp_pad = make_batched_logprob_outputs(Bs, 1, b.any_lp);
-            st.vocab_exec->sample_step(nh_pad, st.weights.output_head.weight,
-                                       fast_g ? nullptr : b.view.sampling_configs, pos_pad, liv_pad,
-                                       Tensor{}, Tensor{}, fast_g, ops::kSamplePurposeDecode,
-                                       out_pad, Tensor{}, ws, exec,
-                                       lp_pad.enabled() ? &lp_pad : nullptr);
+            st.vocab_exec->sample_step(
+                nh_pad, st.weights.output_head.weight, fast_g ? nullptr : b.view.sampling_configs,
+                pos_pad, liv_pad, Tensor{}, Tensor{}, fast_g, ops::kSamplePurposeDecode, out_pad,
+                Tensor{}, ws, exec, lp_pad.enabled() ? &lp_pad : nullptr, b.config_scope);
             copy_bytes_async(out_b.memory_span(),
                              out_pad.const_memory_span().subspan(0, out_b.bytes()), exec);
         } else {
@@ -465,14 +536,16 @@ void Glm5NextStepExecutor::run_decode_split_head(const EnvelopeSyncInfo& si,
                                        fast_g ? nullptr : b.view.sampling_configs,
                                        b.view.base_positions, b.view.live_rows, Tensor{}, Tensor{},
                                        fast_g, ops::kSamplePurposeDecode, out_b, Tensor{}, ws, exec,
-                                       lp.enabled() ? &lp : nullptr);
+                                       lp.enabled() ? &lp : nullptr, b.config_scope);
         }
         Tensor ltok_mut = b.ltok_t;
         ops::commit_row_tokens(out_b, Tensor{}, b.view.table_rows, b.view.live_rows, ltok_mut,
                                b.tcnt_t, Tensor{}, Tensor{}, exec);
     };
 
-    if (b.use_graph) {
+    // The cached stochastic head uses portable configs. Pointer-bearing batches
+    // use a different collective sequence and must not replay that graph.
+    if (b.use_graph && b.config_scope == common::SamplingConfigScope::Portable) {
         (void)st.graph_suite.run_phase(head_key, exec, head_fn);
     } else {
         head_fn();
@@ -521,6 +594,8 @@ StepSubmitStatus Glm5NextStepExecutor::execute_batched_step(const GpuStepContext
     auto& ws               = ctx.workspace;
     const auto& rid        = st.topo.rank(st.config.rank);
     const bool is_zero_src = (cmd.mode == model::StepMode::ZeroSource);
+
+    if (cmd.mode != model::StepMode::SpeculativeVerify) { sync_background_state_work(exec); }
 
     const bool zero_src_pure_decode =
         is_zero_src && si.coupled && !si.domain_is_spec && !si.domain_any_ragged &&
@@ -675,10 +750,28 @@ StepSubmitStatus Glm5NextStepExecutor::execute_batched_step(const GpuStepContext
 
 StepSubmitStatus Glm5NextStepExecutor::execute_step(const GpuStepContext& ctx) {
     const auto si = analyze_envelope(ctx);
-    return is_ragged_step(ctx.command) ? execute_ragged(ctx, si) : execute_batched_step(ctx, si);
+    if (is_ragged_step(ctx.command)) {
+        auto result = execute_ragged(ctx, si);
+        if (st.direct_prefill && !ctx.command.work.empty()) {
+            if (st.pp_prev_link) st.pp_prev_link->end_frame(ctx.compute_stream);
+            if (st.pp_next_link) st.pp_next_link->end_frame(ctx.compute_stream);
+        }
+        return result;
+    }
+    if (st.direct_prefill) {
+        if (st.pp_next_link) st.pp_next_link->wait_send(0, ctx.compute_stream);
+        st.shared_ws_used = true;
+    }
+    return execute_batched_step(ctx, si);
 }
 
 void Glm5NextStepExecutor::on_cancel_step(std::uint32_t flight_slot) noexcept {
+    // Backend teardown still polls is_step_retired for cancelled flights.
+    try {
+        sync_background_state_work(st.dev_ctx.compute_view());
+    } catch (...) {
+        fold_failure_ = {flight_slot, std::current_exception()};
+    }
     if (flight_slot < pending_decisions.size()) { pending_decisions[flight_slot].active = false; }
 }
 
@@ -737,6 +830,7 @@ StepSubmitStatus Glm5NextStepExecutor::on_decision_batch(const GpuDecisionContex
     slot_pd.active          = false;
 
     if (ctx.batch.abort_discard) {
+        sync_background_state_work(ctx.compute_stream);
         slot_had_output[ctx.flight_slot]    = false;
         slot_output_layout[ctx.flight_slot] = OutputStagingLayout{};
         return StepSubmitStatus::Completed;
@@ -771,7 +865,7 @@ StepSubmitStatus Glm5NextStepExecutor::on_decision_batch(const GpuDecisionContex
     if (pd.stage == model::DecisionStage::HeadSampling) {
         run_decode_split_head(si, b, ws, exec);
     } else {
-        run_spec_decision_stage(b, ws, exec, false);
+        run_spec_decision_stage(b, ws, exec, cmd.flight_slot);
     }
     slot_had_output[ctx.flight_slot] = (st.weights.owns_lm_head && b.B_act > 0);
     enqueue_batched_output_d2h(ctx.flight_slot, b, ctx.output_staging, exec);
@@ -865,8 +959,5 @@ Glm5NextStepExecutor::decode_outputs(const model::StepCommand& cmd, ConstMemoryS
     }
     return out;
 }
-
-void Glm5NextStepExecutor::on_release_sequence(std::uint32_t /*replica_id*/,
-                                               context::SequenceId /*seq_id*/) {}
 
 } // namespace ninfer::models::glm5next

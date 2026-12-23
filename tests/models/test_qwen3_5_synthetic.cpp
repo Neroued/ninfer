@@ -1068,19 +1068,25 @@ TEST_CASE("Qwen3.5 pipeline stages share the tied vocabulary shard without repea
             REQUIRE(w.qdata != nullptr);
             REQUIRE(w.n == 256);
             REQUIRE(w.k == 512);
-            const auto read = [&](const Weight& weight) {
-                std::vector<std::uint16_t> values(256 * 512);
-                copy_bytes({reinterpret_cast<std::byte*>(values.data()), values.size() * 2,
-                            MemoryKind::Cpu},
-                           {static_cast<const std::byte*>(weight.qdata), values.size() * 2,
-                            weight.memory_kind, weight.device_id},
+            const auto read = [&](const Weight& weight, std::int32_t first_row) {
+                REQUIRE(weight.k == w.k);
+                REQUIRE(first_row + head.vocab_shard_rows <= weight.n);
+                const auto offset = static_cast<std::size_t>(first_row) * w.k;
+                std::vector<std::uint16_t> values(static_cast<std::size_t>(w.n) * w.k);
+                const auto bytes = values.size() * sizeof(std::uint16_t);
+                const auto* src  = static_cast<const std::uint16_t*>(weight.qdata) + offset;
+                copy_bytes({reinterpret_cast<std::byte*>(values.data()), bytes, MemoryKind::Cpu},
+                           {reinterpret_cast<const std::byte*>(src), bytes, weight.memory_kind,
+                            weight.device_id},
                            exec);
                 return values;
             };
-            const auto rows = read(w);
-            CHECK(rows == read(stem.token_embedding));
+            const auto rows = read(w, 0);
+            CHECK(rows == read(stem.token_embedding, head.vocab_shard_begin));
             CHECK(rows.front() != 0);
-            if (draft) { CHECK(rows == read(head.mtp_token_embedding)); }
+            if (draft) {
+                CHECK(rows == read(head.mtp_token_embedding, head.vocab_shard_begin));
+            }
         }
     }
 }
@@ -1454,7 +1460,8 @@ TEST_CASE("Shared DFlash selects causal or symmetric drafts and resolves global 
 
     // Anchor embedding +1, masks -1. The first residual channel becomes -1 - 4*mean(V).
     // For the first mask this is -1 with causal visibility and +1 with four visible tokens.
-    const auto embedding = matrix(rows, H, [](int i) { return i < H ? 1 : -1; });
+    // DFlash looks up global token IDs in the replicated embedding. Only the heads are sharded.
+    const auto embedding = matrix(vocab_size, H, [](int i) { return i / H == begin ? 1 : -1; });
     const ProjWeight output{matrix(rows, H, [](int i) { return i == 9 * H + 1 ? -4 : 0; })};
     ProposalHeadView proposal{};
     proposal.loaded = true;
@@ -2128,6 +2135,7 @@ inline bool pair_single_rank_pp_bypass = true;
 
 struct PairGroup : comm::CollectiveGroup {
     comm::CommGroupCreateParams params;
+    comm::CollectiveCall last_all_to_all{};
 
     explicit PairGroup(const comm::CommGroupCreateParams& p) : params(p) {}
 
@@ -2172,6 +2180,7 @@ struct PairGroup : comm::CollectiveGroup {
     void enqueue(const comm::CollectiveCall& c, ConstMemorySpan src, MemorySpan dst,
                  const ExecutionView* exec, comm::CommExecutionHint) override {
         using Op = comm::Collective;
+        if (c.operation == Op::AllToAll) { last_all_to_all = c; }
         // The single-rank PP test drives only the last stage, the sender of acceptance counts.
         if (pair_single_rank_pp_bypass && c.operation == Op::Broadcast && c.root == 1 &&
             rank() == 1) {
@@ -3301,6 +3310,78 @@ void check_token_counts(Qwen35InstanceState& state, int row, std::span<const Tok
     CHECK(actual == expected);
 }
 } // namespace
+
+TEST_CASE("Qwen3.5 VTP exchanges candidates only for portable decode and verification rows") {
+    const SyntheticArtifact file{build_synthetic_qwen35(false, false)};
+    auto opt                   = parallel_options(file);
+    opt.parallel.dp_size       = 2;
+    opt.parallel.vocab_tp_size = 2;
+    opt.speculative            = model::SpeculativeKind::Mtp;
+    opt.proposal_head          = model::ProposalHeadMode::Main;
+    opt.draft_tokens           = 1;
+    Qwen35InstanceState idle(opt);
+    opt.rank = 1;
+    Qwen35InstanceState active(opt);
+    bind_pages(idle);
+    bind_pages(active);
+
+    model::CollectiveEnvelope env;
+    env.replica_commands.resize(2);
+    auto& zero     = env.replica_commands.front();
+    auto& cmd      = env.replica_commands.back();
+    zero.mode      = model::StepMode::ZeroSource;
+    cmd.replica_id = 1;
+    auto& row      = cmd.work.emplace_back(prompt_row(0, 0, 4));
+    auto run = [&](DType wire_type) {
+        zero.step_id = cmd.step_id = ++env.step_id;
+        CAPTURE(env.step_id);
+        on_pair(idle, active, [&](auto& st) { st.gpu_backend->submit_envelope(env); });
+        for (auto* st : {&idle, &active}) {
+            const auto outputs = finish_step(*st);
+            REQUIRE(outputs.size() == (st == &active ? 1U : 0U));
+            if (st == &active) {
+                const auto& ids = outputs.front().generated_tokens;
+                REQUIRE_FALSE(ids.empty());
+                row.token_offset +=
+                    cmd.mode == model::StepMode::Prefill ? row.token_count : ids.size();
+                row.input_tokens = {ids.back()};
+            }
+            auto& group = dynamic_cast<PairGroup&>(*st->comm_bindings.vtp_group);
+            // MTP also exchanges proposal keys. Inspect the final sampling exchange.
+            const auto call = std::exchange(group.last_all_to_all, comm::CollectiveCall{});
+            REQUIRE(call.operation == comm::Collective::AllToAll);
+            CHECK(call.dtype == wire_type);
+            if (wire_type == DType::I64) {
+                CHECK(call.count == cmd.verify_width * ops::kSamplerCandidateCap);
+            }
+        }
+    };
+
+    cmd.mode                 = model::StepMode::Prefill;
+    row.sample               = true;
+    row.sampling.temperature = 0.7F;
+    run(DType::BF16);
+
+    zero.is_decode_step = cmd.is_decode_step = true;
+    cmd.mode            = model::StepMode::Decode;
+    row.kind            = model::SequenceWorkKind::Decode;
+    row.token_count     = 1;
+    row.zero_init_state = false;
+    run(DType::I64);
+    row.has_grammar_mask = true;
+    row.grammar_mask.assign((active.runtime_desc.model_spec.vocab_size + 31U) / 32U, 1U);
+    run(DType::BF16);
+
+    row.has_grammar_mask = false;
+    row.grammar_mask.clear();
+    cmd.mode          = model::StepMode::SpeculativeVerify;
+    zero.verify_width = cmd.verify_width = 2;
+    row.kind          = model::SequenceWorkKind::SpecVerify;
+    row.draft_budget  = 1;
+    run(DType::I64);
+    row.sampling.presence_penalty = 0.5F;
+    run(DType::BF16);
+}
 
 TEST_CASE("Qwen3.5 TP grammar commits follow sequence IDs across reordered rows") {
     const SyntheticArtifact file{build_synthetic_qwen35(false, false)};

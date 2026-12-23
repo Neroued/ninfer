@@ -818,8 +818,7 @@ Glm5NextShardingPlan build_sharding_plan(const artifact::Reader& reader, const G
 
     // 1. Embeddings, Final Norm, Output Head, Proposal Head
     add_spec(plan.device_specs, "text/token_embedding", {V, H},
-             shard_vtp ? stage_row_sharded(model::StageRole::Embedding, vtp_axis)
-                       : stage_replicated(model::StageRole::Embedding));
+             stage_replicated(model::StageRole::Embedding));
 
     const bool want_mtp    = opts.load_mtp && cfg.mtp.present;
     const bool want_dflash = opts.load_dflash && cfg.dflash.present;
@@ -834,8 +833,7 @@ Glm5NextShardingPlan build_sharding_plan(const artifact::Reader& reader, const G
         plan.device_composites.emplace("draft/token_embedding",
                                        artifact::concat_bindings(reader, emb_ref));
         add_spec(plan.device_specs, "draft/token_embedding", {V, H},
-                 shard_vtp ? stage_row_sharded(model::StageRole::LmHead, vtp_axis)
-                           : stage_replicated(model::StageRole::LmHead));
+                 stage_replicated(model::StageRole::LmHead));
         plan.has_draft_token_embedding = true;
     }
 

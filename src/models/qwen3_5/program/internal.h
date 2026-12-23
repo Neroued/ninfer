@@ -129,6 +129,7 @@ struct BatchedStepBinding {
     std::int32_t collective_slot_tokens = 0;
     comm::MoeRegime moe_regime  = comm::MoeRegime::Decode;
     common::SamplingPathKind spath = common::SamplingPathKind::FastGreedy;
+    common::SamplingConfigScope config_scope = common::SamplingConfigScope::Portable;
 
     Tensor d_host_tok;
     Tensor d_pos;

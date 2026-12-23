@@ -562,14 +562,6 @@ Glm5NextWeights load_weights(const artifact::Reader& reader, const Glm5NextConfi
         out.owns_embedding        = true;
         out.token_embedding       = out.device_loader.bind_weight("text/token_embedding");
         out.draft_token_embedding = out.token_embedding;
-        const auto& a             = out.device_loader.assignment("text/token_embedding");
-        if (!a.axis_slices.empty()) {
-            out.vocab_shard_begin = static_cast<std::int32_t>(a.axis_slices[0].begin);
-            out.vocab_shard_rows  = static_cast<std::int32_t>(a.axis_slices[0].size());
-        } else {
-            out.vocab_shard_begin = 0;
-            out.vocab_shard_rows  = static_cast<std::int32_t>(tc.vocab_size);
-        }
     }
 
     if (out.device_loader.owns("text/final_norm")) {

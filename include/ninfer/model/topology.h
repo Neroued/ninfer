@@ -28,6 +28,8 @@ enum class ParallelAxis : std::uint8_t {
     Sp,
     Ep,
     Etp,
+    // Output vocabulary only: projection rows, grammar masks and sampling/candidate
+    // reductions. Input token tables are replicated on every consuming stage.
     VocabTp,
 };
 
@@ -148,7 +150,7 @@ struct ExecutionDomainTopology {
 //     - dcp_size | tp_size      => kv_cp_size = pcp_size * dcp_size
 //     - sp_size  | (pcp * tp)
 //     - (ep_size, etp_size): 2D MoE grid (etp_size == 0 => auto)
-//     - vocab_tp_size (0 => tp_size)
+//     - vocab_tp_size (output heads only, 0 => tp_size)
 struct ParallelConfig {
     // Tier 1: Physical grid
     std::uint32_t dp_size  = 1;
@@ -248,6 +250,14 @@ struct ExecutionTopology {
 [[nodiscard]] std::vector<StageLayerRange>
 plan_balanced_stage_layers(std::span<const double> layer_costs, double embed_cost,
                            double head_cost, std::uint32_t pp_size);
+
+// Balance active prefill compute in units of one MoE layer. Each nonzero flag marks
+// a dense layer. The active MoE width includes both selected and shared experts.
+[[nodiscard]] std::vector<StageLayerRange>
+plan_compute_balanced_stage_layers(std::span<const std::uint8_t> is_dense_layer,
+                                   double dense_intermediate, double active_moe_intermediate,
+                                   std::uint32_t pp_size, double embed_cost = 0.0,
+                                   double head_cost = 0.15);
 
 // Validates explicit PP stage_layers against actual model depth num_hidden_layers.
 // No-op when stage_layers is empty; throws std::invalid_argument on any mismatch.

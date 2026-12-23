@@ -85,6 +85,8 @@ struct GraphCapturePolicy {
     bool segmented_offload                = false;
     bool zero_source_vocab_verify         = false;
     bool zero_source_ep_mtp_head          = false;
+    bool zero_source_dflash_proposal      = false;
+    bool inline_spec_decision             = false;
     model::NgramPlacement ngram_placement = model::NgramPlacement::Device;
     bool has_ngram_table                  = false;
 };
@@ -113,21 +115,17 @@ struct GraphCapturePlan {
     bool warmup_extra_heads = true;
 };
 
-[[nodiscard]] std::vector<std::uint32_t> planned_spec_verify_widths(std::uint32_t bucket,
-                                                                    std::uint32_t max_draft_tokens);
-[[nodiscard]] std::uint32_t select_graph_verify_width(std::uint32_t req_width, std::uint32_t bucket,
-                                                      std::uint32_t max_draft_tokens) noexcept;
+[[nodiscard]] std::vector<std::uint32_t>
+planned_spec_verify_widths(std::uint32_t bucket, std::uint32_t max_draft_tokens,
+                           const DeviceProperties& device);
+[[nodiscard]] std::uint32_t
+select_graph_verify_width(std::uint32_t req_width, std::uint32_t bucket,
+                          std::uint32_t max_draft_tokens, const DeviceProperties& device) noexcept;
 
-// Pure-CPU batched decode graph bucket builders.
 [[nodiscard]] std::vector<std::uint32_t> make_fine_graph_buckets(std::uint32_t max_batch);
 [[nodiscard]] std::vector<std::uint32_t> make_offload_graph_buckets(std::uint32_t max_batch);
 
-// Selects rank-invariant batched decode graph buckets honoring a device graph-executable budget
-// via a 4-tier monotonic ladder (evaluated on worst-case owns_lm_head=true rank):
-//   Tier 1: fine buckets + extra_heads=true  (if budget == 0 or total <= budget)
-//   Tier 2: fine buckets + extra_heads=false (preserves fine Decode buckets under tight budgets)
-//   Tier 3: power-of-two buckets + extra_heads=true
-//   Tier 4: power-of-two buckets + extra_heads=false (+ memory spec cap)
+// Keep the widest rank-invariant grid that fits the executable budget, retaining both endpoints.
 [[nodiscard]] std::vector<std::uint32_t>
 select_graph_buckets(const model::ModelLoadOptions& config,
                      const model::ExecutionTopology& topology, std::uint32_t local_layers,

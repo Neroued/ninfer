@@ -61,13 +61,14 @@ common::dflash::DFlashBindings
 bind_dflash(const Glm5NextConfig& config, const Glm5NextContextLayout& layout,
             const Glm5NextWeights& weights, const model::RankIdentity& rank,
             const ParallelCommBindings& comm, std::uint32_t public_vocab_size,
-            model::ProposalHeadMode mode) {
+            model::ProposalHeadMode mode, std::uint32_t vtp_replicas) {
     common::dflash::DFlashGeometry geometry{
         .hidden_size       = config.text.hidden_size,
         .vocab_size        = public_vocab_size,
         .vocab_shard_begin = weights.vocab_shard_begin,
         .swa_capacity      = layout.dflash_swa_capacity,
         .swa_padded_cap    = layout.dflash_swa_padded_cap,
+        .vtp_replicas      = vtp_replicas,
     };
     if (layout.dflash_swa_k_field_idx != UINT32_MAX &&
         layout.dflash_swa_v_field_idx != UINT32_MAX) {
@@ -173,14 +174,6 @@ Glm5NextInstanceState::Glm5NextInstanceState(model::ModelLoadOptions opt)
     if (config.memory.offload_moe_requested()) {
         throw std::invalid_argument(
             "Glm5NextInstance: --expert-cache (CPU MoE offload) is unsupported on GLM5Next");
-    }
-
-    const std::uint32_t rep_stage_check = std::max(1U, rid.tp.size * rid.pcp.size);
-    const std::uint32_t vtp_rep_check =
-        (rid.vocab_tp.size > rep_stage_check) ? (rid.vocab_tp.size / rep_stage_check) : 1U;
-    if (enable_dflash && vtp_rep_check > 1U) {
-        throw std::invalid_argument(
-            "Glm5NextInstance: cross-replica VTP (DP x VTP) is unsupported with DFlash2");
     }
 
     const bool vision_active   = config.enable_vision && model_cfg.vision.has_value();
@@ -301,15 +294,16 @@ Glm5NextInstanceState::Glm5NextInstanceState(model::ModelLoadOptions opt)
 
     graph_suite.set_max_entries(dev_ctx.properties().max_graph_executables);
     graph_suite.set_eager_light_heads(dev_ctx.properties().prefer_eager_light_heads);
-    const auto decode_buckets = common::select_graph_buckets(
-        config, topo, static_cast<std::uint32_t>(weights.layers.size()), dev_ctx.properties(),
-        graph_policy());
-    const auto graph_spec = common::plan_batched_graphs(
-                                {config, topo, static_cast<std::uint32_t>(weights.layers.size()),
-                                 weights.owns_lm_head, decode_buckets, dev_ctx.properties(),
-                                 /*owns_ngram_table=*/false},
-                                graph_policy())
-                                .memory;
+    const common::GraphCapturePolicy policy{
+        .zero_source_dflash_proposal = true,
+        .inline_spec_decision        = inline_spec_decision(),
+    };
+    const auto local_layers = static_cast<std::uint32_t>(weights.layers.size());
+    auto buckets = common::select_graph_buckets(config, topo, local_layers, dev_ctx.properties(),
+                                                policy);
+    graph_capture_plan = common::plan_batched_graphs(
+        {config, topo, local_layers, weights.owns_lm_head, buckets, dev_ctx.properties()}, policy);
+    const auto& graph_spec = graph_capture_plan.memory;
 
     // 4. Allocate Zone 2 fixed metadata & auxiliary buffers.
     const std::uint32_t max_seqs = std::max<std::uint32_t>(config.max_batch_size * 2U, 16U);
@@ -427,7 +421,7 @@ Glm5NextInstanceState::Glm5NextInstanceState(model::ModelLoadOptions opt)
     if (has_dflash_weights) {
         dflash_exec = std::make_unique<common::dflash::DFlashExecutor>(
             bind_dflash(model_cfg, ctx_layout, weights, rid, comm_bindings, public_vocab_size,
-                        config.proposal_head));
+                        config.proposal_head, vcfg.vtp_replicas));
     }
 
     // Account for simultaneously live ragged outputs + vision chunk alongside inner executor peaks.
@@ -578,6 +572,14 @@ Glm5NextInstanceState::Glm5NextInstanceState(model::ModelLoadOptions opt)
         ws_bytes = align_up(std::max(llm_ws_bytes, vision_pool_plan.workspace_bytes), 256U);
     }
 
+    if (direct_prefill) {
+        constexpr auto seed_bytes = common::PenaltySeedStaging::kChunkBytes;
+        pp_alternate_ws = DeviceBuffer(config.device_id, llm_ws_bytes + seed_bytes);
+        pp_alternate_arena = WorkspaceArena(pp_alternate_ws.span().subspan(0, llm_ws_bytes));
+        pp_seed_arena = WorkspaceArena(pp_alternate_ws.span().subspan(llm_ws_bytes, seed_bytes));
+        zero_device_bytes_kernel_async(pp_alternate_ws.span(), upload_exec);
+        mem_planner->record_device_alloc(MemoryAllocCategory::Zone2Workspace, pp_alternate_ws.size());
+    }
     ws_dev = DeviceBuffer(config.device_id, ws_bytes);
     // Cold ragged graphs can read padded columns before any warmup has run.
     zero_device_bytes_kernel_async(ws_dev.span(), upload_exec);
@@ -658,6 +660,7 @@ Glm5NextInstanceState::Glm5NextInstanceState(model::ModelLoadOptions opt)
 
     // 9. Populate ModelRuntimeDescriptor for L4 EngineCore / ServingRuntime.
     build_runtime_descriptor(max_seqs);
+    if (config.enable_graph) runtime_desc.model_spec.graph_buckets = std::move(buckets);
     runtime_desc.remote_snapshot_budget = snapshot_budget;
 
     log::debug("model",
@@ -751,8 +754,15 @@ void Glm5NextInstanceState::init_comm_groups() {
     if (rid.pp.size > 1U) {
         pipeline_exec_storage.emplace(dev_ctx.view(StreamDomain::Pipeline));
         comm_bindings.pipeline_exec = &*pipeline_exec_storage;
+        const auto local_link = [](const comm::CollectiveGroup* group) {
+            return !group || group->fabric_profile() == model::GroupFabricProfile::IntraNodeHighSpeed;
+        };
+        // A frame owns the complete text workspace until peer send completes.
+        // Relay bundles, vision scratch and remote transports retain packed slots.
+        direct_prefill = !dflash_relay.active && !(config.enable_vision && model_cfg.vision) &&
+                         local_link(pp_prev_grp) && local_link(pp_next_grp);
         const std::size_t pp_max_toks = std::max<std::size_t>(
-            config.max_prefill_tokens,
+            direct_prefill ? 0U : config.max_prefill_tokens,
             static_cast<std::size_t>(max_graph_batch) *
                 static_cast<std::size_t>(std::max<std::uint32_t>(8U, config.draft_tokens + 1U)));
         // GLM5Next exchanges 4-stream mHC residual [4*H, M] BF16 between PP stages (no M-RoPE).

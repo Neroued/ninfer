@@ -428,6 +428,9 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
     const std::int32_t K = W - 1;
     const bool fast_g    = (b.spath == common::SamplingPathKind::FastGreedy);
 
+    const bool use_dec_graph =
+        b.use_graph && b.config_scope == common::SamplingConfigScope::Portable;
+
     Tensor drafts_kb(g_drafts.memory_span(), DType::I32, {K, B});
     Tensor v_pos(g_verify_pos.memory_span(), DType::I32, {W, B});
     Tensor v_rpos(g_verify_rpos.memory_span(), DType::I32, {W, B});
@@ -441,7 +444,7 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
         const bool z_has_mtp = (st.config.speculative == model::SpeculativeKind::Mtp &&
                                 st.mtp_exec != nullptr && st.weights.owns_lm_head);
         if (!z_has_vtp && !z_has_mtp) { return; }
-        const bool cap_z_dec = b.use_graph && !(z_has_mtp && st.offload_moe);
+        const bool cap_z_dec = use_dec_graph && !(z_has_mtp && st.offload_moe);
         const common::DecodeGraphKey z_dec_key{
             static_cast<std::uint32_t>(B),
             static_cast<std::uint32_t>(W),
@@ -459,7 +462,8 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
                 st.vocab_exec->verify_and_accept(z_wb, st.weights.output_head.weight, b.d_scfg,
                                                  drafts_kb, b.d_ext, b.d_pos, b.d_vcol, b.d_live,
                                                  lic_tok, lic_cnt, ws, exec, nullptr, nullptr,
-                                                 fast_g, lp.enabled() ? &lp : nullptr);
+                                                 fast_g, lp.enabled() ? &lp : nullptr,
+                                                 b.config_scope);
             }
             if (z_has_mtp) {
                 MtpStepInput ain{};
@@ -512,7 +516,7 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
             b.d_live, lic_tok, lic_cnt, ws, exec,
             (df2_cids_v.data != nullptr) ? &df2_cids_v : nullptr,
             (df2_pq_v.data != nullptr) ? &df2_pq_v : nullptr, fast_g,
-            lp.enabled() ? &lp : nullptr);
+            lp.enabled() ? &lp : nullptr, b.config_scope);
     };
 
     auto run_fold_and_commit = [&]() {
@@ -585,7 +589,7 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
     const bool mtp_offload = (st.offload_moe && st.mtp_exec != nullptr);
 
     if (rid.pp.size == 1U) {
-        if (b.use_graph && !mtp_offload) {
+        if (use_dec_graph && !mtp_offload) {
             const common::DecodeGraphKey dec_key{
                 static_cast<std::uint32_t>(B),
                 static_cast<std::uint32_t>(W),
@@ -598,7 +602,7 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
                 run_fold_and_commit();
                 run_mtp_align(true);
             });
-        } else if (b.use_graph && mtp_offload) {
+        } else if (use_dec_graph && mtp_offload) {
             const common::DecodeGraphKey dec_key{
                 static_cast<std::uint32_t>(B),
                 static_cast<std::uint32_t>(W),
@@ -622,7 +626,7 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
 
     // PP > 1: Split VerifyHead (Stage P-1) -> outside-Graph backward broadcast(lic_cnt) -> FoldCommit (All stages)!
     if (st.weights.owns_lm_head) {
-        if (b.use_graph) {
+        if (use_dec_graph) {
             const common::DecodeGraphKey vh_key{
                 static_cast<std::uint32_t>(B),
                 static_cast<std::uint32_t>(W),
@@ -639,7 +643,7 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
 
     pp_ctrl_broadcast_backward(lic_cnt, exec);
 
-    if (b.use_graph && !mtp_offload) {
+    if (use_dec_graph && !mtp_offload) {
         const common::DecodeGraphKey fc_key{
             static_cast<std::uint32_t>(B),
             static_cast<std::uint32_t>(W),
@@ -651,7 +655,7 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
             run_fold_and_commit();
             run_mtp_align(true);
         });
-    } else if (b.use_graph && mtp_offload) {
+    } else if (use_dec_graph && mtp_offload) {
         const common::DecodeGraphKey fc_key{
             static_cast<std::uint32_t>(B),
             static_cast<std::uint32_t>(W),

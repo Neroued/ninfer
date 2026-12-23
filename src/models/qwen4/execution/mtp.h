@@ -39,7 +39,6 @@ struct MtpHistoryInput {
     Tensor
         accepted_columns{};  // Batched only, Main count including anchor. Empty uses valid_columns.
     Tensor commit_columns{}; // Matching zero-based Main selectors, -1 for inactive rows
-    std::int32_t slot_tokens = 0; // Uniform pair slots for cross-replica vocabulary collectives
 };
 
 class Qwen4MtpExecutor {
@@ -60,9 +59,6 @@ public:
                                      const MtpHistoryInput& input, WorkspaceArena& ws,
                                      const ExecutionView& exec) const;
 
-    void materialize_history_zero_source(std::int32_t slot_tokens, WorkspaceArena& ws,
-                                         const ExecutionView& exec) const;
-
     // anchors [B] may be resolved on device. drafts [K,B] can feed prepare_verify_ids directly.
     // Working state is private to this call. Only history materialization advances durable state.
     void propose_chain(const Qwen4StepView& step, const Qwen4ContextViews& ctx,
@@ -77,7 +73,7 @@ private:
     void materialize(const Qwen4StepView&, const Qwen4ContextViews&, const MtpHistoryInput&,
                      WorkspaceArena&, const ExecutionView&) const;
     void stem(const Tensor& ids, const Tensor& conditioning, const VisionEmbeddings* vision,
-              std::int32_t slot_tokens, Tensor& residual, Tensor& input, Tensor& injection,
+              Tensor& residual, Tensor& input, Tensor& injection,
               WorkspaceArena& ws, const ExecutionView& exec) const;
     void feed_forward(const Tensor& hidden, const Tensor& valid, Tensor& output, WorkspaceArena&,
                       const ExecutionView&, bool graph_capture) const;

@@ -6,7 +6,9 @@
 #include "glm5next/program/step_meta.h"
 #include "ninfer/core/context_bridge.h"
 #include "ninfer/core/transfer.h"
+#include "ninfer/ops/activation_packet.h"
 #include "ninfer/ops/attention/indexer.h"
+#include "ninfer/ops/elementwise.h"
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/indexing.h"
 #include "ninfer/ops/linear/linear.h"
@@ -14,6 +16,7 @@
 #include "ninfer/ops/sequence.h"
 
 #include <algorithm>
+#include <array>
 #include <stdexcept>
 #include <string>
 
@@ -23,6 +26,18 @@ namespace {
 std::size_t linear_scratch_bytes(const ProjWeight& p, std::int32_t tokens) {
     const auto& w = p.weight;
     return ops::linear_workspace_capacity_bytes(w.qtype, w.layout, w.n, w.k, p.policy, 1, tokens);
+}
+
+ops::ActivationPacketPlan draft_input_plan(const MlaLayerWeights& mla, MlaPrepareMode mode,
+                                           std::int32_t rows) {
+    const auto& prep = mla.prepare[static_cast<std::size_t>(mode)];
+    std::array<ops::ActivationConsumerDesc, kMlaPrepareSlotCount> consumers;
+    std::size_t count = 0;
+    for (const auto& sub : prep.projs) {
+        const auto& w = sub.proj.weight;
+        consumers[count++] = {w.qtype, w.layout, sub.proj.policy, w.k, w.input_scale, w.n};
+    }
+    return ops::plan_activation_packet({consumers.data(), count}, rows, rows);
 }
 
 ops::KpoolTailStateView make_scratch_tail(MemorySpan span, const Tensor& working_offsets,
@@ -126,55 +141,50 @@ Glm5NextMtpExecutor::Glm5NextMtpExecutor(const Glm5NextConfig& cfg,
         if (!plugin) { throw std::runtime_error("glm5next MTP: no matching MoE backend"); }
         backend_ = plugin->create(spec);
         backend_->prepare(spec);
-        moe_bytes_ = backend_->workspace_bytes(spec);
+        moe_bytes_  = backend_->workspace_bytes(spec);
+        moe_output_ = backend_->plan_additive_output();
     }
 }
 
 void Glm5NextMtpExecutor::run_stem(const Tensor& ids, const Tensor& positions_1d,
                                    const Tensor& conditioning, const Tensor& vision_features,
-                                   const Tensor& vision_columns, std::int32_t slot_tokens,
+                                   const Tensor& vision_columns,
                                    Tensor& residual, Tensor& input_normed, WorkspaceArena& ws,
                                    const ExecutionView& exec) const {
     const auto& m       = w_.mtp;
     const auto h        = static_cast<std::int32_t>(text_.hidden_size);
-    const std::int32_t n = input_normed.ne[1];
+    const std::int32_t n = residual.ne[1];
     auto scope          = ws.scope();
 
     Tensor concat_buf = ws.alloc_tensor(DType::BF16, {2 * h, n});
-    {
-        auto inner          = ws.scope();
-        Tensor emb          = ws.alloc_tensor(DType::BF16, {h, n});
-        const bool distinct = (full_vocab_.config().vtp_replicas > 1U);
-        const std::int32_t slot = std::max(n, slot_tokens);
-        if (distinct && slot > n) {
-            Tensor pad_ids = ws.alloc_tensor(DType::I32, {slot});
-            Tensor pad_emb = ws.alloc_tensor(DType::BF16, {h, slot});
-            copy_bytes_async(pad_ids.slice(0, 0, n).memory_span(), ids.const_memory_span(), exec);
-            zero_device_bytes_kernel_async(pad_ids.slice(0, n, slot - n).memory_span(), exec);
-            vtp_embed_tokens(pad_ids, w_.draft_token_embedding, w_.vocab_shard_begin, pad_emb,
-                             rank_.vocab_tp.size, true, comm_.vocab_tp, ws, exec);
-            copy_bytes_async(emb.memory_span(), pad_emb.slice(1, 0, n).const_memory_span(), exec);
-        } else {
-            vtp_embed_tokens(ids.view({n}), w_.draft_token_embedding, w_.vocab_shard_begin, emb,
-                             rank_.vocab_tp.size, distinct, comm_.vocab_tp, ws, exec);
-        }
-        if (vision_features.data != nullptr && vision_columns.data != nullptr &&
-            vision_columns.numel() > 0) {
-            ops::scatter(vision_features, vision_columns, emb, exec);
-        }
+    if (vision_features.data && vision_columns.data && vision_columns.numel() > 0) {
+        auto inner = ws.scope();
+        Tensor emb = ws.alloc_tensor(DType::BF16, {h, n});
+        ops::embedding(ids.view({n}), w_.draft_token_embedding, emb, exec);
+        ops::scatter(vision_features, vision_columns, emb, exec);
         ops::paired_rmsnorm_concat(emb, conditioning.view({h, n}), m.pre_fc_embedding_norm,
                                    m.pre_fc_hidden_norm, positions_1d.view({n}), text_.norm_epsilon,
-                                   concat_buf, exec, /*unit_offset=*/false);
+                                   concat_buf, exec);
+    } else {
+        ops::embedding_paired_rmsnorm_concat(
+            ids.view({n}), w_.draft_token_embedding, conditioning.view({h, n}),
+            m.pre_fc_embedding_norm, m.pre_fc_hidden_norm, positions_1d.view({n}),
+            text_.norm_epsilon, concat_buf, exec);
     }
     ops::linear(concat_buf, m.fc.weight, residual, m.fc.policy, ws, exec);
-    ops::rmsnorm(residual, m.input_norm, input_normed, exec,
-                 ops::RmsNormOptions{.epsilon = text_.norm_epsilon, .unit_offset = false});
+    if (input_normed.data) {
+        ops::rmsnorm(residual, m.input_norm, input_normed, exec,
+                     ops::RmsNormOptions{.epsilon = text_.norm_epsilon, .unit_offset = false});
+    }
 }
 
 void Glm5NextMtpExecutor::run_moe(const Tensor& hidden, const Tensor& valid_columns, Tensor& output,
                                   WorkspaceArena& ws, const ExecutionView& exec, bool graph_capture,
                                   bool zero_source) const {
     const std::int32_t b = hidden.ne[1];
+    auto scope = ws.scope();
+    const bool split = !zero_source && moe_output_.shared_width;
+    Tensor shared = split ? ws.alloc_tensor(DType::BF16, {static_cast<int>(moe_output_.shared_width), b}) : Tensor{};
     const MoeDispatchParams dp{
         .rank                = rank_,
         .comm                = parallel_comm_,
@@ -186,10 +196,15 @@ void Glm5NextMtpExecutor::run_moe(const Tensor& hidden, const Tensor& valid_colu
         .ep_input_replicated = replicated_,
         .graph_capture_mode  = graph_capture,
         .zero_source         = zero_source,
+        .split_shared_output = split ? &shared : nullptr,
     };
     const ops::TokenValidity val = zero_source ? ops::TokenValidity{}
                                                : ops::TokenValidity{valid_columns, 1};
     run_moe_ffn(text_, w_.mtp.moe, dp, hidden, val, output, ws, exec);
+    // The routed collective writes directly to output. Keep the BF16 rounding
+    // boundary before the residual RMSNorm. Inactive draft rows are discarded
+    // by the validity-aware vocabulary projection.
+    if (split) ops::residual_add(shared, output, exec);
 }
 
 void Glm5NextMtpExecutor::materialize_history_ragged(const Glm5NextStepView& step,
@@ -313,7 +328,7 @@ void Glm5NextMtpExecutor::materialize(const Glm5NextStepView& s, const Glm5NextC
             auto stem_sc    = ws.scope();
             Tensor residual = ws.alloc_tensor(DType::BF16, {h, n});
             run_stem(ids.view({n}), pos.view({n}), paired, in.vision_features, in.vision_columns,
-                     in.slot_tokens, residual, x, ws, exec);
+                     residual, x, ws, exec);
         }
 
         TextBatch hstep{};
@@ -327,8 +342,6 @@ void Glm5NextMtpExecutor::materialize(const Glm5NextStepView& s, const Glm5NextC
         // Without captures: rec is empty -> kpool_mla_prepare updates tail directly in-place.
         // With captures: rec is non-empty -> before_tail stays strictly read-only until extracted.
         run_mla_history(text_, w_.mtp.mla, kv_format_, x, hstep, cache, rec, ws, exec);
-    } else if (in.slot_tokens > 0 && full_vocab_.config().vtp_replicas > 1U) {
-        materialize_history_zero_source(in.slot_tokens, ws, exec);
     }
 
     if (has_caps) {
@@ -382,19 +395,6 @@ void Glm5NextMtpExecutor::materialize(const Glm5NextStepView& s, const Glm5NextC
     }
 }
 
-void Glm5NextMtpExecutor::materialize_history_zero_source(std::int32_t slot_tokens,
-                                                          WorkspaceArena& ws,
-                                                          const ExecutionView& exec) const {
-    if (slot_tokens <= 0 || full_vocab_.config().vtp_replicas <= 1U) { return; }
-    auto sc    = ws.scope();
-    const auto h = static_cast<std::int32_t>(text_.hidden_size);
-    Tensor ids = ws.alloc_tensor(DType::I32, {slot_tokens});
-    Tensor emb = ws.alloc_tensor(DType::BF16, {h, slot_tokens});
-    zero_device_bytes_kernel_async(ids.memory_span(), exec);
-    vtp_embed_tokens(ids, w_.draft_token_embedding, w_.vocab_shard_begin, emb, rank_.vocab_tp.size,
-                     true, comm_.vocab_tp, ws, exec);
-}
-
 void Glm5NextMtpExecutor::propose_chain_zero_source(std::int32_t batch, std::int32_t draft_steps,
                                                     model::ProposalHeadMode proposal_head,
                                                     WorkspaceArena& ws, const ExecutionView& exec,
@@ -422,7 +422,6 @@ void Glm5NextMtpExecutor::propose_chain_zero_source(std::int32_t batch, std::int
     zero_device_bytes_kernel_async(z_val.memory_span(), exec);
     zero_device_bytes_kernel_async(z_pos.memory_span(), exec);
     for (std::int32_t j = 0; j < draft_steps; ++j) {
-        if (has_vtp) { materialize_history_zero_source(batch, ws, exec); }
         if (has_ep) { run_moe(z_x, z_val, z_y, ws, exec, graph_capture, /*zero_source=*/true); }
         if (has_vtp) { vocab.propose_top1(z_x, head.weight, z_pos, z_val, z_out, ws, exec); }
     }
@@ -477,6 +476,11 @@ void Glm5NextMtpExecutor::propose_chain(const Glm5NextStepView& s, const Glm5Nex
         shared_sel.selection_end = ws.alloc_tensor(DType::I32, {1, b});
     }
 
+    const auto full_plan = draft_input_plan(m.mla, MlaPrepareMode::Full, b);
+    const auto reuse_plan = share_sel
+                                ? draft_input_plan(m.mla, MlaPrepareMode::QueryAndHistory, b)
+                                : full_plan;
+
     for (std::int32_t j = 0; j < k; ++j) {
         const Tensor pos        = s.draft_positions.slice(1, j, 1).view({1, b});
         const Tensor pos_1d     = pos.view({b});
@@ -484,8 +488,10 @@ void Glm5NextMtpExecutor::propose_chain(const Glm5NextStepView& s, const Glm5Nex
         const Tensor& cond_in   = (j == 0) ? previous : (((j - 1) & 1) == 0 ? rec_h0 : rec_h1);
         Tensor& cond_out        = ((j & 1) == 0) ? rec_h0 : rec_h1;
 
-        run_stem(j == 0 ? anchors.view({b}) : sampled, pos_1d, cond_in, Tensor{}, Tensor{}, b,
-                 residual, x, ws, exec);
+        const auto& plan = (share_sel && j > 0) ? reuse_plan : full_plan;
+        Tensor stem_output = plan.packet_bytes ? Tensor{} : x;
+        run_stem(j == 0 ? anchors.view({b}) : sampled, pos_1d, cond_in, Tensor{}, Tensor{},
+                 residual, stem_output, ws, exec);
 
         const auto& before_tail =
             (j == 0) ? durable_tail : (((j & 1) == 1) ? scratch_tail_0 : scratch_tail_1);
@@ -502,8 +508,19 @@ void Glm5NextMtpExecutor::propose_chain(const Glm5NextStepView& s, const Glm5Nex
         const MlaSelectionReuse reuse_sel =
             share_sel ? MlaSelectionReuse{&shared_sel, j > 0, Tensor{}} : MlaSelectionReuse{};
 
-        run_mla(text_, m.mla, kv_format_, rank_, parallel_comm_, x, mstep, cache,
-                ops::KpoolRawRecordWriteView{}, /*pcp_split=*/false, reuse_sel, y, ws, exec);
+        {
+            auto mla_scope = ws.scope();
+            ops::ActivationPacket packet{};
+            if (plan.packet_bytes) {
+                packet.opaque_storage = ws.alloc_bytes(plan.packet_bytes, 256U);
+                if (plan.requires_bf16) packet.bf16_view = x;
+                ops::rmsnorm_to_packet(residual, m.input_norm, plan, packet, exec,
+                                       {.epsilon = text_.norm_epsilon});
+            }
+            run_mla(text_, m.mla, kv_format_, rank_, parallel_comm_, x, mstep, cache,
+                    ops::KpoolRawRecordWriteView{}, /*pcp_split=*/false, reuse_sel, y, ws, exec,
+                    plan.packet_bytes ? &packet : nullptr);
+        }
         group_all_reduce_sum(comm_.tp, y, exec);
 
         ops::rmsnorm(y, m.post_attention_norm, x, exec,
@@ -550,19 +567,12 @@ std::size_t Glm5NextMtpExecutor::workspace_bytes(std::int32_t max_tokens,
         auto sc = ws.scope();
         (void)ws.alloc_bytes(bytes);
     };
-    const auto stem_space = [&](std::int32_t cols) {
+    const auto stem_space = [&](std::int32_t cols, bool history) {
         auto sc = ws.scope();
         (void)ws.alloc_tensor(DType::BF16, {2 * h, cols});
-        {
+        if (history) {
             auto inner = ws.scope();
             (void)ws.alloc_tensor(DType::BF16, {h, cols});
-            if (full_vocab_.config().vtp_replicas > 1U) {
-                const auto all = cols * static_cast<std::int32_t>(rank_.vocab_tp.size);
-                (void)ws.alloc_tensor(DType::I32, {cols});
-                (void)ws.alloc_tensor(DType::BF16, {h, cols});
-                (void)ws.alloc_tensor(DType::I32, {all});
-                (void)ws.alloc_tensor(DType::BF16, {h, all});
-            }
         }
         reserve(linear_scratch_bytes(m.fc, cols));
     };
@@ -585,7 +595,7 @@ std::size_t Glm5NextMtpExecutor::workspace_bytes(std::int32_t max_tokens,
         {
             auto st = ws.scope();
             (void)ws.alloc_tensor(DType::BF16, {h, n}); // residual
-            stem_space(n);
+            stem_space(n, true);
         }
         reserve(mla_workspace_bytes(text_, m.mla, kv_format_, rank_, n, b));
     }
@@ -608,9 +618,29 @@ std::size_t Glm5NextMtpExecutor::workspace_bytes(std::int32_t max_tokens,
             (void)ws.alloc_tensor(DType::I32, {1, b});
             (void)ws.alloc_tensor(DType::I32, {1, b});
         }
-        stem_space(b);
-        reserve(mla_workspace_bytes(text_, m.mla, kv_format_, rank_, b, b));
-        reserve(moe_ffn_workspace_bytes(moe_bytes_));
+        stem_space(b, false);
+        {
+            auto mla_scope = ws.scope();
+            // Packet eligibility may change with the batch. Size the exact
+            // single-batch plans used below each graph bucket.
+            std::size_t bytes = 0;
+            for (int rows = 1; rows <= b; ++rows) {
+                bytes = std::max(bytes, draft_input_plan(
+                    m.mla, MlaPrepareMode::Full, rows).packet_bytes);
+                if (text_.mla.share_mtp_selection) {
+                    bytes = std::max(bytes, draft_input_plan(
+                        m.mla, MlaPrepareMode::QueryAndHistory, rows).packet_bytes);
+                }
+            }
+            if (bytes) (void)ws.alloc_bytes(bytes, 256U);
+            reserve(mla_workspace_bytes(text_, m.mla, kv_format_, rank_, b, b));
+        }
+        {
+            auto moe_scope = ws.scope();
+            if (moe_output_.shared_width)
+                (void)ws.alloc_tensor(DType::BF16, {static_cast<int>(moe_output_.shared_width), b});
+            reserve(moe_ffn_workspace_bytes(moe_bytes_));
+        }
         reserve(common::CoupledVocabExecutor::workspace_bytes(full_vocab_.config()));
         if (w_.mtp.proposal.loaded) {
             reserve(common::CoupledVocabExecutor::workspace_bytes(proposal_vocab_.config()));
@@ -625,7 +655,6 @@ std::size_t Glm5NextMtpExecutor::workspace_bytes(std::int32_t max_tokens,
         (void)ws.alloc_tensor(DType::I32, {b});
         (void)ws.alloc_tensor(DType::I32, {b});
         (void)ws.alloc_tensor(DType::I32, {b});
-        stem_space(b);
         reserve(moe_ffn_workspace_bytes(moe_bytes_));
         reserve(common::CoupledVocabExecutor::workspace_bytes(full_vocab_.config()));
         if (w_.mtp.proposal.loaded) {

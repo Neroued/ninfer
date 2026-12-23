@@ -275,7 +275,6 @@ Qwen35TextExecutor::Qwen35TextExecutor(const Qwen35Config& cfg,
       dflash_relay_(std::move(dflash_relay)) {
     const auto& rid = topo.rank(rank);
     tp_size_        = rid.tp.size;
-    vtp_size_       = rid.vocab_tp.size;
     pcp_size_       = rid.pcp.size;
     pcp_rank_       = rid.pcp.rank;
     dcp_size_       = rid.dcp.size;
@@ -293,8 +292,6 @@ Qwen35TextExecutor::Qwen35TextExecutor(const Qwen35Config& cfg,
             "explicit SP partitioning across TP lanes");
     }
 
-    const std::uint32_t rep_stage = std::max(1U, tp_size_ * pcp_size_);
-    vtp_replicas_                 = (vtp_size_ > rep_stage) ? (vtp_size_ / rep_stage) : 1U;
     if (tp_size_ > 1U) {
         gdn_shard_sz_ = tp_size_;
         gdn_group_    = comm_.tp_group;
@@ -379,13 +376,6 @@ std::size_t Qwen35TextExecutor::workspace_bytes(std::int32_t max_tokens,
         (void)s.alloc_tensor(DType::BF16, {H, max_local}); // active_res
         auto gather = s.scope();
         (void)s.alloc_tensor(DType::BF16, {H, max_t_pad}); // target capture or final gather
-    }
-    if (vtp_size_ > 1U && vtp_replicas_ > 1U) {
-        auto embed = s.scope();
-        (void)s.alloc_tensor(DType::I32, {max_tokens});
-        (void)s.alloc_tensor(DType::BF16, {H, max_tokens});
-        (void)s.alloc_tensor(DType::BF16, {H, max_t_pad * static_cast<std::int32_t>(vtp_size_)});
-        (void)s.alloc_tensor(DType::I32, {max_t_pad * static_cast<std::int32_t>(vtp_size_)});
     }
 
     std::size_t gdn_linear = 0, attn_linear = 0, ffn_linear = 0;
@@ -1374,18 +1364,9 @@ void Qwen35TextExecutor::forward_ragged(const RaggedTextStepInput& in, Tensor& n
 
     auto outer = workspace.scope();
 
-    // ZeroSource path (coupled DP2 rank with 0 owned tokens): participate in VTP/EP collectives!
+    // ZeroSource path (coupled DP2 rank with 0 owned tokens): participate in EP collectives.
     if (in.zero_source) {
         const std::int32_t pad = std::max(1, T_slot);
-        if (w_.owns_embedding && vtp_size_ > 1U && vtp_replicas_ > 1U &&
-            comm_.vtp_group != nullptr) {
-            auto embedding = workspace.scope();
-            Tensor z_ids = workspace.alloc_tensor(DType::I32, {pad});
-            Tensor z_emb = workspace.alloc_tensor(DType::BF16, {H, pad});
-            zero_device_bytes_kernel_async(z_ids.memory_span(), exec);
-            vtp_embed_tokens(z_ids, w_.token_embedding, w_.vocab_shard_begin, z_emb, vtp_size_,
-                             true, comm_.vtp_group, workspace, exec);
-        }
         Tensor dummy_res = workspace.alloc_tensor(DType::BF16, {H, pad});
         for (std::size_t i = 0; i < w_.layers.size(); ++i) {
             run_layer_ffn(i, dummy_res, 0, pad, ops::TokenValidity{}, false, false, true,
@@ -1407,29 +1388,9 @@ void Qwen35TextExecutor::forward_ragged(const RaggedTextStepInput& in, Tensor& n
                           ? *raw_hidden_out
                           : workspace.alloc_tensor(DType::BF16, {H, N});
 
-    // Stage 0: Embedding (+ VTP + optional Vision feature column scatter) or PP recv
+    // Stage 0: Embedding (+ optional Vision feature column scatter) or PP recv
     if (w_.owns_embedding) {
-        auto embedding          = workspace.scope();
-        const bool distinct_vtp = (vtp_replicas_ > 1U);
-        if (distinct_vtp && vtp_size_ > 1U && comm_.vtp_group != nullptr && T_slot > N) {
-            Tensor pad_ids = workspace.alloc_tensor(DType::I32, {T_slot});
-            copy_bytes_async(pad_ids.memory_span().subspan(0, static_cast<std::size_t>(N) * 4U),
-                             in.token_ids.const_memory_span().subspan(0, static_cast<std::size_t>(N) * 4U),
-                             exec);
-            zero_device_bytes_kernel_async(
-                pad_ids.memory_span().subspan(static_cast<std::size_t>(N) * 4U,
-                                              static_cast<std::size_t>(T_slot - N) * 4U),
-                exec);
-            Tensor pad_emb = workspace.alloc_tensor(DType::BF16, {H, T_slot});
-            vtp_embed_tokens(pad_ids, w_.token_embedding, w_.vocab_shard_begin, pad_emb, vtp_size_,
-                             true, comm_.vtp_group, workspace, exec);
-            copy_bytes_async(residual.memory_span(),
-                             pad_emb.const_memory_span().subspan(0, static_cast<std::size_t>(H) * N * 2U),
-                             exec);
-        } else {
-            vtp_embed_tokens(in.token_ids, w_.token_embedding, w_.vocab_shard_begin, residual,
-                             vtp_size_, distinct_vtp, comm_.vtp_group, workspace, exec);
-        }
+        ops::embedding(in.token_ids, w_.token_embedding, residual, exec);
         if (in.vision_features.data != nullptr && in.vision_dst_cols.data != nullptr &&
             in.vision_dst_cols.ne[0] > 0) {
             ops::scatter(in.vision_features, in.vision_dst_cols, residual, exec);
@@ -1552,15 +1513,6 @@ void Qwen35TextExecutor::forward_batched(const BatchedTextStepInput& in, Tensor&
     // ZeroSource path (coupled DP2 rank with 0 owned sequences)
     if (in.zero_source) {
         const std::int32_t pad = std::max(1, T_slot);
-        if (w_.owns_embedding && vtp_size_ > 1U && vtp_replicas_ > 1U &&
-            comm_.vtp_group != nullptr) {
-            auto embedding = workspace.scope();
-            Tensor z_ids = workspace.alloc_tensor(DType::I32, {pad});
-            Tensor z_emb = workspace.alloc_tensor(DType::BF16, {H, pad});
-            zero_device_bytes_kernel_async(z_ids.memory_span(), exec);
-            vtp_embed_tokens(z_ids, w_.token_embedding, w_.vocab_shard_begin, z_emb, vtp_size_,
-                             true, comm_.vtp_group, workspace, exec);
-        }
         Tensor dummy_res = workspace.alloc_tensor(DType::BF16, {H, pad});
         for (std::size_t i = 0; i < w_.layers.size(); ++i) {
             run_layer_ffn(i, dummy_res, 0, pad, ops::TokenValidity{}, false, in.graph_capture_mode,
@@ -1578,27 +1530,7 @@ void Qwen35TextExecutor::forward_batched(const BatchedTextStepInput& in, Tensor&
                           : workspace.alloc_tensor(DType::BF16, {H, T});
 
     if (w_.owns_embedding) {
-        auto embedding          = workspace.scope();
-        const bool distinct_vtp = (vtp_replicas_ > 1U);
-        if (distinct_vtp && vtp_size_ > 1U && comm_.vtp_group != nullptr && T_slot > T) {
-            Tensor pad_ids = workspace.alloc_tensor(DType::I32, {T_slot});
-            copy_bytes_async(pad_ids.memory_span().subspan(0, static_cast<std::size_t>(T) * 4U),
-                             in.token_ids.const_memory_span().subspan(0, static_cast<std::size_t>(T) * 4U),
-                             exec);
-            zero_device_bytes_kernel_async(
-                pad_ids.memory_span().subspan(static_cast<std::size_t>(T) * 4U,
-                                              static_cast<std::size_t>(T_slot - T) * 4U),
-                exec);
-            Tensor pad_emb = workspace.alloc_tensor(DType::BF16, {H, T_slot});
-            vtp_embed_tokens(pad_ids, w_.token_embedding, w_.vocab_shard_begin, pad_emb, vtp_size_,
-                             true, comm_.vtp_group, workspace, exec);
-            copy_bytes_async(residual.memory_span(),
-                             pad_emb.const_memory_span().subspan(0, static_cast<std::size_t>(H) * T * 2U),
-                             exec);
-        } else {
-            vtp_embed_tokens(in.token_ids.view({T}), w_.token_embedding, w_.vocab_shard_begin,
-                             residual, vtp_size_, distinct_vtp, comm_.vtp_group, workspace, exec);
-        }
+        ops::embedding(in.token_ids.view({T}), w_.token_embedding, residual, exec);
     } else if (in.external_pp_io && in.external_hidden_in.data != nullptr) {
         copy_bytes_async(residual.memory_span(),
                          in.external_hidden_in.const_memory_span().subspan(0, residual.bytes()),
@@ -1701,9 +1633,7 @@ void Qwen35TextExecutor::forward_batched_offload_segmented(
                           ? in.residual_out
                           : workspace.alloc_tensor(DType::BF16, {H, T});
     if (w_.owns_embedding) {
-        vtp_embed_tokens(in.token_ids.view({T}), w_.token_embedding, w_.vocab_shard_begin,
-                         residual, vtp_size_, (vtp_replicas_ > 1U), comm_.vtp_group, workspace,
-                         exec);
+        ops::embedding(in.token_ids.view({T}), w_.token_embedding, residual, exec);
     } else if (in.external_pp_io && in.external_hidden_in.data != nullptr) {
         copy_bytes_async(residual.memory_span(),
                          in.external_hidden_in.const_memory_span().subspan(0, residual.bytes()),

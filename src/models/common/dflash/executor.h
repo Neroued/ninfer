@@ -32,6 +32,7 @@ struct DFlashGeometry {
     ops::StateFieldSlice swa_k_field{};
     ops::StateFieldSlice swa_v_field{};
     bool has_swa_fields = false;
+    std::uint32_t vtp_replicas = 1U;
 };
 
 // The model owns the configuration, device weight views and collective groups for the
@@ -108,7 +109,17 @@ public:
                        DFlashProposeOutputs& out, WorkspaceArena& workspace,
                        const ExecutionView& exec) const;
 
+    // An idle replica still owns output rows for every active replica.
+    void propose_zero_source(std::int32_t batch, std::int32_t width, model::ProposalHeadMode mode,
+                             WorkspaceArena& workspace, const ExecutionView& exec) const;
+
 private:
+    [[nodiscard]] bool cross_replica() const noexcept {
+        return geom_.vtp_replicas > 1U && vtp_size_ > 1U;
+    }
+
+    [[nodiscard]] Tensor head_keys(const Tensor& tail, bool dedicated, WorkspaceArena& workspace,
+                                   const ExecutionView& exec) const;
     void materialize(const Tensor& captured_features, const Tensor& positions,
                      const ops::RaggedBatchView* ragged, const Tensor& counts,
                      const Tensor& table_rows, ops::KvPrefixEnvelope envelope,

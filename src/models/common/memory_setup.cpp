@@ -293,7 +293,7 @@ void cap_memory_spec_to_budget(GraphCaptureMemorySpec& spec, std::uint32_t budge
 GraphCapturePlan enumerate_graphs(const GraphCaptureInputs& in, const GraphCapturePolicy& policy,
                                   bool extra_heads) {
     GraphCapturePlan plan{};
-    plan.warmup_extra_heads         = extra_heads && !in.device.prefer_eager_light_heads;
+    plan.warmup_extra_heads = extra_heads && !in.device.prefer_eager_light_heads;
     auto& spec              = plan.memory;
     const auto& cfg         = in.config;
     const auto& rank        = in.topology.rank(cfg.rank);
@@ -334,6 +334,9 @@ GraphCapturePlan enumerate_graphs(const GraphCaptureInputs& in, const GraphCaptu
         }
         if (in.owns_lm_head) spec.lightweight_head_graphs += sampling_paths;
         if (verify) {
+            // Two sampling paths capture SpecTargetWithDecision in addition to the shared
+            // target used for deferred decisions. Zero-source batches use only their own body.
+            if (policy.inline_spec_decision && in.owns_lm_head) spec.full_trunk_graphs += 2U;
             // Proposal also resolves the anchor on non-head stages. Offloaded MTP runs it eagerly.
             if (!(offload && mtp)) ++spec.lightweight_head_graphs;
             if (pipeline && !in.device.prefer_eager_light_heads) ++spec.lightweight_head_graphs;
@@ -345,7 +348,9 @@ GraphCapturePlan enumerate_graphs(const GraphCaptureInputs& in, const GraphCaptu
             plan.batches.push_back({bucket, width, false, true});
             ++spec.zero_source_trunk_graphs;
             if (!in.owns_lm_head) return;
-            if (verify && mtp) ++spec.lightweight_head_graphs;
+            if (verify && (mtp || (domain.coupled_vocab && policy.zero_source_dflash_proposal))) {
+                ++spec.lightweight_head_graphs;
+            }
             if (domain.coupled_vocab && (!verify || policy.zero_source_vocab_verify)) {
                 spec.lightweight_head_graphs += sampling_paths;
             } else if (verify && policy.zero_source_ep_mtp_head && mtp &&
@@ -357,9 +362,20 @@ GraphCapturePlan enumerate_graphs(const GraphCaptureInputs& in, const GraphCaptu
     for (const auto bucket : in.decode_buckets) {
         add_batch(bucket, 1U);
         if (cfg.speculative == model::SpeculativeKind::None) continue;
-        for (const auto width : planned_spec_verify_widths(bucket, cfg.draft_tokens)) {
+        for (const auto width : planned_spec_verify_widths(bucket, cfg.draft_tokens, in.device)) {
             add_batch(bucket, width);
         }
+    }
+    return plan;
+}
+
+// Bucket selection needs the uncapped cost, including any mandatory heads.
+GraphCapturePlan plan_with_optional_heads(const GraphCaptureInputs& in,
+                                          const GraphCapturePolicy& policy) {
+    auto plan = enumerate_graphs(in, policy, true);
+    const auto limit = in.device.max_graph_executables;
+    if (plan.warmup_extra_heads && limit && total_planned_graphs(plan.memory) > limit) {
+        return enumerate_graphs(in, policy, false);
     }
     return plan;
 }
@@ -371,53 +387,58 @@ std::vector<std::uint32_t> select_graph_buckets(const model::ModelLoadOptions& c
                                                 std::uint32_t local_layers,
                                                 const DeviceProperties& device,
                                                 const GraphCapturePolicy& policy) {
+    auto buckets = (policy.segmented_offload && config.memory.offload_moe_requested())
+                       ? make_offload_graph_buckets(config.max_batch_size)
+                       : make_fine_graph_buckets(config.max_batch_size);
+    const auto limit = device.max_graph_executables;
+    if (!limit || !config.enable_graph) return buckets;
+
+    // All ranks probe the head and table costs. Segmented capture also depends on stage depth.
     if (policy.segmented_offload && config.memory.offload_moe_requested()) {
-        return make_offload_graph_buckets(config.max_batch_size);
+        for (const auto& stage : topology.config.stage_layers) {
+            local_layers = std::max(local_layers, stage.size());
+        }
     }
-    auto fine = make_fine_graph_buckets(config.max_batch_size);
-    if (device.max_graph_executables == 0U || !config.enable_graph ||
-        config.memory.offload_moe_requested()) {
-        return fine;
+    while (buckets.size() > 2U) {
+        const GraphCaptureInputs probe{config, topology, local_layers, true, buckets, device,
+                                       policy.has_ngram_table};
+        if (total_planned_graphs(plan_with_optional_heads(probe, policy).memory) <= limit) break;
+
+        // A removed bucket rounds up to its successor. On equal ratios drop the smaller one.
+        auto drop = buckets.begin() + 1;
+        for (auto it = drop + 1; it + 1 < buckets.end(); ++it) {
+            if (double(it[1]) / it[0] < double(drop[1]) / drop[0]) drop = it;
+        }
+        buckets.erase(drop);
     }
-    // Evaluate worst-case rank (owns_lm_head = true) so all PP/TP/DP ranks pick identical buckets.
-    // Tier 1: fine buckets + extra_heads=true; Tier 2: fine buckets + extra_heads=false.
-    const GraphCaptureInputs probe_in{config, topology, local_layers,          true,
-                                      fine,   device,   policy.has_ngram_table};
-    if (total_planned_graphs(enumerate_graphs(probe_in, policy, true).memory) <=
-        device.max_graph_executables) {
-        return fine;
-    }
-    if (total_planned_graphs(enumerate_graphs(probe_in, policy, false).memory) <=
-        device.max_graph_executables) {
-        return fine;
-    }
-    // Tier 3/4: fall back to power-of-two buckets (extra_heads chosen in plan_batched_graphs).
-    return make_offload_graph_buckets(config.max_batch_size);
+    return buckets;
 }
 
 GraphCapturePlan plan_batched_graphs(const GraphCaptureInputs& in,
                                      const GraphCapturePolicy& policy) {
-    auto plan = enumerate_graphs(in, policy, true);
-    if (in.device.max_graph_executables > 0U &&
-        total_planned_graphs(plan.memory) > in.device.max_graph_executables) {
-        plan = enumerate_graphs(in, policy, false);
-        cap_memory_spec_to_budget(plan.memory, in.device.max_graph_executables);
-    }
+    auto plan = plan_with_optional_heads(in, policy);
+    // Even just the endpoints can exceed the cache limit, e.g. with per-layer capture.
+    cap_memory_spec_to_budget(plan.memory, in.device.max_graph_executables);
     return plan;
 }
 
 std::uint32_t select_graph_verify_width(std::uint32_t req_width, std::uint32_t bucket,
-                                        std::uint32_t max_draft_tokens) noexcept {
+                                        std::uint32_t max_draft_tokens,
+                                        const DeviceProperties& device) noexcept {
     if (req_width <= 1U) return 1U;
     const auto mid = 1U + max_draft_tokens / 2U;
-    if (bucket <= 4U && max_draft_tokens >= 3U && req_width <= mid) return mid;
+    if (!device.max_graph_executables && bucket <= 4U && max_draft_tokens >= 3U &&
+        req_width <= mid) {
+        return mid;
+    }
     return max_draft_tokens + 1U;
 }
 
-std::vector<std::uint32_t> planned_spec_verify_widths(std::uint32_t bucket,
-                                                      std::uint32_t max_draft_tokens) {
+std::vector<std::uint32_t>
+planned_spec_verify_widths(std::uint32_t bucket, std::uint32_t max_draft_tokens,
+                           const DeviceProperties& device) {
     if (!max_draft_tokens) return {};
-    const auto first = select_graph_verify_width(2U, bucket, max_draft_tokens);
+    const auto first = select_graph_verify_width(2U, bucket, max_draft_tokens, device);
     if (first == max_draft_tokens + 1U) return {first};
     return {first, max_draft_tokens + 1U};
 }

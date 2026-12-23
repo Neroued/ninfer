@@ -172,7 +172,8 @@ std::size_t kda_workspace_bytes(const TextConfig& cfg, const Glm5NextContextLayo
 void run_kda(const TextConfig& cfg, const Glm5NextContextLayout& ctx, const KdaLayerWeights& w,
              const Tensor& input, const TextBatch& step, const ops::StateImageBatchView& state,
              std::uint32_t local_kda_ord, const ops::LinearReplayRecordView* records,
-             Tensor& output, WorkspaceArena& ws, const ExecutionView& exec) {
+             Tensor& output, WorkspaceArena& ws, const ExecutionView& exec,
+             const ops::ActivationPacket* input_packet) {
     auto scope       = ws.scope();
     const auto geom  = kda_geometry(cfg, ctx);
     const auto d     = geom.key_dim;
@@ -198,7 +199,11 @@ void run_kda(const TextConfig& cfg, const Glm5NextContextLayout& ctx, const KdaL
             Tensor qkv_buf = ws.alloc_tensor(DType::BF16, {c_ch, m});
             {
                 auto lin_sc = ws.scope();
-                ops::linear(input, w.qkv.weight, qkv_buf, w.qkv.policy, ws, exec);
+                if (input_packet) {
+                    ops::linear(*input_packet, w.qkv.weight, qkv_buf, w.qkv.policy, ws, exec);
+                } else {
+                    ops::linear(input, w.qkv.weight, qkv_buf, w.qkv.policy, ws, exec);
+                }
             }
             const ops::LinearStateView conv_state{state, ctx.state_field(ctx.kda_conv_field_idx),
                                                   local_kda_ord};

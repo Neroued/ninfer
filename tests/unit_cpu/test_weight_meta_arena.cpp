@@ -656,7 +656,7 @@ TEST_CASE("Decode buckets cover every requested maximum and sparse verify rounds
     using namespace models::common;
     const std::vector<std::uint32_t> grid{1,  2,  4,  6,   8,   12,  16,  24,  32,  40,  48,
                                           56, 64, 96, 128, 192, 256, 384, 512, 768, 1024};
-    for (auto max : {0U, 1U, 4U, 6U, 8U, 16U, 64U, 256U, 300U, 1024U}) {
+    for (auto max : {0U, 1U, 4U, 6U, 8U, 16U, 40U, 64U, 256U, 300U, 1024U}) {
         CAPTURE(max);
         auto expected = grid;
         std::erase_if(expected, [&](auto bucket) { return bucket > max; });
@@ -664,6 +664,7 @@ TEST_CASE("Decode buckets cover every requested maximum and sparse verify rounds
         CHECK(make_fine_graph_buckets(max) == expected);
     }
     CHECK(make_offload_graph_buckets(9) == std::vector<std::uint32_t>{1, 2, 4, 8, 9});
+    const DeviceProperties device{};
 
     struct Case {
         std::uint32_t budget;
@@ -676,10 +677,10 @@ TEST_CASE("Decode buckets cover every requested maximum and sparse verify rounds
             CAPTURE(c.budget);
             CAPTURE(bucket);
             const auto& widths = bucket <= 4U ? c.small : c.large;
-            CHECK(planned_spec_verify_widths(bucket, c.budget) == widths);
-            CHECK(select_graph_verify_width(1, bucket, c.budget) == 1);
+            CHECK(planned_spec_verify_widths(bucket, c.budget, device) == widths);
+            CHECK(select_graph_verify_width(1, bucket, c.budget, device) == 1);
             for (auto req = 2U; req <= c.budget + 1U; ++req) {
-                CHECK(select_graph_verify_width(req, bucket, c.budget) ==
+                CHECK(select_graph_verify_width(req, bucket, c.budget, device) ==
                       *std::ranges::lower_bound(widths, req));
             }
         }
@@ -695,7 +696,7 @@ TEST_CASE("Limited executable budgets retain the full grid with eager light head
     model::ModelLoadOptions cfg{};
     const auto topo = model::build_topology(cfg.parallel);
     for (const auto [batch, drafts, graphs] :
-         {std::array{64U, 0U, 13U}, std::array{64U, 4U, 45U}, std::array{256U, 4U, 57U}}) {
+         {std::array{64U, 0U, 13U}, std::array{64U, 4U, 39U}, std::array{256U, 4U, 51U}}) {
         cfg.max_batch_size = batch;
         cfg.speculative    = drafts ? model::SpeculativeKind::Mtp : model::SpeculativeKind::None;
         cfg.draft_tokens   = drafts;
@@ -917,15 +918,8 @@ TEST_CASE("Graph reservations follow replica domains and pipeline stage ownershi
     CHECK(std::ranges::count_if(dp.batches, [](const auto& b) { return b.zero_source; }) == 2);
 }
 
-TEST_CASE("Graph bucket selection follows 4-tier monotonic ladder across ranks") {
+TEST_CASE("Graph budgets shed extra heads before merging buckets consistently across ranks") {
     using namespace models::common;
-    auto total_graphs = [](const GraphCapturePlan& p) -> std::uint64_t {
-        return static_cast<std::uint64_t>(p.memory.full_trunk_graphs) +
-               p.memory.segmented_layer_graphs + p.memory.lightweight_head_graphs +
-               p.memory.zero_source_trunk_graphs;
-    };
-
-    // Unbounded budget (0) keeps fine buckets and full warmup extra heads.
     model::ModelLoadOptions cfg{};
     cfg.max_batch_size = 64U;
     cfg.speculative    = model::SpeculativeKind::Mtp;
@@ -933,16 +927,34 @@ TEST_CASE("Graph bucket selection follows 4-tier monotonic ladder across ranks")
     const auto single  = model::build_topology(cfg.parallel);
     const auto fine    = make_fine_graph_buckets(64U);
     DeviceProperties device{};
-    CHECK(select_graph_buckets(cfg, single, 40U, device, kSegmentedPolicy) == fine);
-    for (const auto limit : {120U, 80U, 50U, 32U}) {
-        device.max_graph_executables = limit;
+    struct Case {
+        std::uint32_t limit;
+        std::vector<std::uint32_t> buckets;
+        bool extra_heads;
+        std::uint32_t graphs;
+    };
+    // With one width per speculative bucket the single-rank cost is 7 with both
+    // sampling paths and 5 with one. Ties for the next merge go to the smaller bucket.
+    for (const auto& c : std::vector<Case>{
+             {0, fine, true, 103},
+             {91, fine, true, 91},
+             {80, fine, false, 65},
+             {50, {1, 2, 4, 8, 12, 16, 24, 32, 48, 64}, false, 50},
+             {32, {1, 4, 8, 16, 32, 64}, false, 30},
+             {10, {1, 64}, false, 10},
+         }) {
+        CAPTURE(c.limit);
+        device.max_graph_executables = c.limit;
         const auto buckets = select_graph_buckets(cfg, single, 40U, device, kSegmentedPolicy);
         const auto plan =
             plan_batched_graphs({cfg, single, 40U, true, buckets, device}, kSegmentedPolicy);
-        CHECK(buckets == (limit >= 74U ? fine : make_offload_graph_buckets(64U)));
-        CHECK(plan.warmup_extra_heads == (limit == 120U));
-        CHECK(total_graphs(plan) <= limit);
+        CHECK(buckets == c.buckets);
+        CHECK(plan.warmup_extra_heads == c.extra_heads);
+        CHECK(total_planned_graphs(plan.memory) == c.graphs);
     }
+    cfg.enable_graph = false;
+    CHECK(select_graph_buckets(cfg, single, 40U, device, kSegmentedPolicy) == fine);
+    cfg.enable_graph = true;
 
     device.max_graph_executables = 80U;
     // PP stages must deterministically select identical decode buckets despite differing lm_head ownership.
@@ -958,7 +970,7 @@ TEST_CASE("Graph bucket selection follows 4-tier monotonic ladder across ranks")
     CHECK(stage0_buckets == stage1_buckets);
     const auto stage1_plan =
         plan_batched_graphs({pp_cfg, pp_topo, 20U, true, stage1_buckets, device}, kSegmentedPolicy);
-    CHECK(total_graphs(stage1_plan) <= 80U);
+    CHECK(total_planned_graphs(stage1_plan.memory) == 78U);
 
     // Budget fits the fine grid on the head stage alone, but not with a disk table.
     device.max_graph_executables = 100U;
@@ -968,7 +980,20 @@ TEST_CASE("Graph bucket selection follows 4-tier monotonic ladder across ranks")
         pp_cfg.rank = rank;
         CHECK(select_graph_buckets(pp_cfg, pp_topo, 20U, device, {}) == fine);
         CHECK(select_graph_buckets(pp_cfg, pp_topo, 20U, device, disk) ==
+              std::vector<std::uint32_t>{1, 2, 4, 6, 8, 12, 16, 24, 32, 40, 48, 64});
+    }
+
+    // Segmented capture must also agree when the two pipeline stages have different depths.
+    pp_cfg.parallel.stage_layers    = {{0, 5}, {5, 13}};
+    pp_cfg.memory.expert_cache_auto = true;
+    const auto uneven = model::build_topology(pp_cfg.parallel);
+    for (auto rank : {0U, 1U}) {
+        pp_cfg.rank = rank;
+        const auto layers = pp_cfg.parallel.stage_layers[rank].size();
+        CHECK(select_graph_buckets(pp_cfg, uneven, layers, {}, kSegmentedPolicy) ==
               make_offload_graph_buckets(64U));
+        const auto buckets = select_graph_buckets(pp_cfg, uneven, layers, device, kSegmentedPolicy);
+        CHECK(buckets == std::vector<std::uint32_t>{1, 8, 16, 32, 64});
     }
 }
 

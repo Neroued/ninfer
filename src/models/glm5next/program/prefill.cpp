@@ -74,9 +74,9 @@ void Glm5NextStepExecutor::execute_zero_source_non_spec(const GpuStepContext& ct
 
 StepSubmitStatus Glm5NextStepExecutor::execute_ragged(const GpuStepContext& ctx,
                                                       const EnvelopeSyncInfo& si) {
+    sync_background_state_work(ctx.compute_stream);
     const auto& cmd      = ctx.command;
     const auto& exec     = ctx.compute_stream;
-    auto& ws             = ctx.workspace;
     const auto& rid      = st.topo.rank(st.config.rank);
     const std::int32_t H = static_cast<std::int32_t>(st.model_cfg.text.hidden_size);
     if (cmd.work.empty()) {
@@ -85,7 +85,24 @@ StepSubmitStatus Glm5NextStepExecutor::execute_ragged(const GpuStepContext& ctx,
         return StepSubmitStatus::Completed;
     }
 
-    prepare_penalty_rows(cmd.work, ctx.workspace, exec);
+    // Pipeline slot ownership is independent of the engine's P+2 flight IDs.
+    // On a middle stage send and receive share the ordered pipeline stream.
+    const auto slot = st.next_pp_slot;
+    if (st.direct_prefill) {
+        st.next_pp_slot ^= 1U;
+        const auto& pipe = *st.comm_bindings.pipeline_exec;
+        if (st.pp_prev_link) {
+            if (st.shared_ws_used) st.pp_prev_link->release_receive(0, exec);
+            st.pp_prev_link->begin_frame(slot, exec, pipe);
+        }
+        st.shared_ws_used = false;
+        if (st.pp_next_link) st.pp_next_link->begin_frame(slot, exec, pipe);
+    }
+    auto& ws = slot ? st.pp_alternate_arena : ctx.workspace;
+    auto frame_scope = ws.scope();
+    // Peer writes into this frame may already be in flight. History uploads
+    // use a separate region and cannot alias the receiving residual.
+    prepare_penalty_rows(cmd.work, st.direct_prefill ? st.pp_seed_arena : ws, exec);
 
     std::span<const model::SequenceStepWork> work_span(cmd.work);
 

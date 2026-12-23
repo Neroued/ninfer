@@ -82,6 +82,7 @@ int main(int argc, char** argv) {
         std::string master       = "192.168.100.50";
         std::uint16_t port       = 29660;
         std::string backend      = "roce_verbs";
+        bool intra_node          = false;
         unsigned graph_rounds    = 50;
         std::string proxy_host;
         std::uint16_t proxy_port = 0;
@@ -96,12 +97,20 @@ int main(int argc, char** argv) {
             if (a == "--rank") { rank = static_cast<std::uint32_t>(std::stoul(next())); }
             else if (a == "--master") { master = next(); }
             else if (a == "--port") { port = static_cast<std::uint16_t>(std::stoul(next())); }
-            else if (a == "--backend") { backend = next(); }
-            else if (a == "--graph-rounds") { graph_rounds = static_cast<unsigned>(std::stoul(next())); }
-            else if (a == "--proxy-host") { proxy_host = next(); }
-            else if (a == "--proxy-port") { proxy_port = static_cast<std::uint16_t>(std::stoul(next())); }
-            else if (a == "--worker-bin") { worker_bin = next(); }
-            else { throw std::invalid_argument("unknown flag: " + a); }
+            else if (a == "--backend") { backend = next();
+            } else if (a == "--intra-node") {
+                intra_node = true;
+            } else if (a == "--graph-rounds") {
+                graph_rounds = static_cast<unsigned>(std::stoul(next()));
+            } else if (a == "--proxy-host") {
+                proxy_host = next();
+            } else if (a == "--proxy-port") {
+                proxy_port = static_cast<std::uint16_t>(std::stoul(next()));
+            } else if (a == "--worker-bin") {
+                worker_bin = next();
+            } else {
+                throw std::invalid_argument("unknown flag: " + a);
+            }
         }
 
         // Mode B: Leader-only cross-node NodeProxy fault-injection verification.
@@ -170,7 +179,7 @@ int main(int argc, char** argv) {
         model::ParallelConfig pcfg{};
         pcfg.tp_size       = 2;
         pcfg.vocab_tp_size = 2;
-        pcfg.ranks_per_node = 1;
+        pcfg.ranks_per_node = intra_node ? 2 : 1;
         const auto topo    = model::build_topology(pcfg);
         const auto digest  = compute_topology_digest(topo);
 
@@ -188,12 +197,14 @@ int main(int argc, char** argv) {
             gp.description.members       = {0, 1};
             gp.description.stream_domain = dom;
             gp.description.usage         = usage;
-            gp.description.fabric        = model::GroupFabricProfile::InterCliqueRdma;
+            gp.description.fabric = intra_node ? model::GroupFabricProfile::IntraNodeHighSpeed
+                                               : model::GroupFabricProfile::InterCliqueRdma;
             gp.local_group_rank          = rank;
             gp.device_id                 = ctx.device_id();
             gp.policy                    = CommSelectionPolicy::explicit_backend(backend);
 
             auto pl  = CommBackendRegistry::instance().select(gp);
+            if (!pl) { throw std::runtime_error("No backend for requested fabric: " + backend); }
             auto grp = pl->create_group(gp);
             const auto eps =
                 bcli.exchange_group_endpoints(gid, 2, rank, grp->local_endpoint(), 20000);
@@ -519,17 +530,18 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("Expected P+2=4 in-flight frontiers");
             }
 
-            std::vector<std::uint8_t> h_pat(kSlotBytes);
-            std::vector<std::uint8_t> h_chk(kSlotBytes);
-            PinnedHostBuffer h_stage(kSlotBytes);
+            // The H2D copies stay in flight until the batch of slots drains.
+            // Keep each pinned source live and immutable over that interval.
+            PinnedHostBuffer h_stage(kSlotBytes * (rank == 0U ? kSlots : 1U));
 
             for (std::uint32_t m = 0; m < kMicros; ++m) {
                 const std::uint32_t slot = m % kSlots;
                 if (rank == 0U) {
                     const std::uint8_t val = static_cast<std::uint8_t>((m * 37U + 13U) & 0xFFU);
-                    std::memset(h_stage.data(), val, kSlotBytes);
+                    const auto source      = h_stage.span().subspan(slot * kSlotBytes, kSlotBytes);
+                    std::memset(source.data, val, kSlotBytes);
                     MemorySpan sspan = link.send_slot_span(slot);
-                    copy_bytes_async(sspan, h_stage.span(), compute_exec);
+                    copy_bytes_async(sspan, source, compute_exec);
                     Tensor t_src(sspan, DType::BF16,
                                  {512, static_cast<std::int32_t>(kSlotBytes / 1024U)});
                     stage.send_to_next_stage(m, t_src, compute_exec, pipeline_exec);

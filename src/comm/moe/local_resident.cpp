@@ -1,9 +1,11 @@
 #include "comm/moe/moe_spec_helpers.h"
 #include "ninfer/comm/moe.h"
+#include "ninfer/core/context_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/ops/moe/ep_wire.h"
 #include "ninfer/ops/moe/moe.h"
 
+#include <optional>
 #include <stdexcept>
 
 namespace ninfer::comm {
@@ -17,6 +19,10 @@ public:
 
     [[nodiscard]] std::string_view name() const noexcept override { return "local_resident"; }
 
+    [[nodiscard]] MoeAdditiveOutputPlan plan_additive_output() const noexcept override {
+        return {can_split(spec_) ? spec_.hidden_size : 0U};
+    }
+
     [[nodiscard]] std::size_t workspace_bytes(const MoeTopologySpec& spec) const override {
 #if NINFER_HAS_GPU
         const auto [min_t, max_t] = token_range(spec);
@@ -28,6 +34,10 @@ public:
             rspec, spec.shared, ops::ExpertSubsetKind::All, spec.output_dtype, spec.epilogue,
             min_t, max_t);
         std::size_t total = std::max(fused_ws, routed_ws);
+        if (can_split(spec)) {
+            // Both arenas remain live until the shared projection rejoins the caller.
+            total += shared_workspace_bytes(spec);
+        }
         if (spec.etp_size > 1) {
             total += align_up(static_cast<std::size_t>(spec.hidden_size) *
                                   static_cast<std::size_t>(max_t) * dtype_size(spec.output_dtype),
@@ -47,6 +57,20 @@ public:
         if (spec.etp_size > 1 && spec.etp_group == nullptr) {
             throw std::invalid_argument("LocalResidentMoeBackend requires etp_group when etp_size > 1");
         }
+#if NINFER_HAS_GPU
+        shared_view_.reset();
+        shared_stream_.reset();
+        if (can_split(spec)) {
+            shared_bytes_ = shared_workspace_bytes(spec);
+            if (spec.device_context) {
+                shared_stream_.emplace(*spec.device_context);
+                shared_view_.emplace(
+                    spec.device_context->borrowed_view(*shared_stream_, StreamDomain::Compute));
+                fork_ = CompletionEvent(*spec.device_context);
+                join_ = CompletionEvent(*spec.device_context);
+            }
+        }
+#endif
         spec_     = spec;
         prepared_ = true;
     }
@@ -55,10 +79,15 @@ public:
                                            const ExpertBankDeviceView& layer_experts, Tensor output,
                                            MemorySpan workspace,
                                            const ExecutionView& exec) override {
+        if (input.split_shared_output && !can_split(spec_)) {
+            throw std::invalid_argument(
+                "local_resident split requires an unscaled shared Write topology");
+        }
 #if NINFER_HAS_GPU
         if (!prepared_) {
             throw std::logic_error("LocalResidentMoeBackend::dispatch_and_compute before prepare()");
         }
+        if (input.split_shared_output && input.owned_count == 0U) { return {}; }
         const std::uint32_t local_tokens = static_cast<std::uint32_t>(input.hidden.ne[1]);
         if (local_tokens == 0U) { return MoeOverflowResult{false, 0}; }
 
@@ -80,6 +109,10 @@ public:
         }
 
         const ops::MoeExpertsView exp_view{layer_experts, input.calibration};
+        if (input.split_shared_output) {
+            execute_split_shared(input, exp_view, output, arena, exec);
+            return {};
+        }
         if (input.routing_weights.has_value()) {
             const auto fspec = make_fused_spec(spec_);
             ops::FusedMoeWeights w{};
@@ -128,6 +161,80 @@ public:
     void update_eplb(const MoeEplbTable& /*table*/, const ExecutionView& /*exec*/) override {}
 
 private:
+    static bool can_split(const MoeTopologySpec& spec) noexcept {
+        return spec.ep_size == 1U && spec.etp_size == 1U &&
+               spec.shared.kind == ops::SharedExpertKind::Unscaled &&
+               spec.epilogue == ops::MoeEpilogue::Write;
+    }
+
+#if NINFER_HAS_GPU
+    static std::size_t shared_workspace_bytes(const MoeTopologySpec& spec) {
+        const auto [min_t, max_t] = token_range(spec);
+        return align_up(ops::routed_moe_workspace_capacity_bytes(
+                            make_routed_spec(spec), spec.shared, ops::ExpertSubsetKind::None,
+                            DType::BF16, ops::MoeEpilogue::Write, min_t, max_t),
+                        256U);
+    }
+
+    void execute_split_shared(const MoeDispatchInput& input, const ops::MoeExpertsView& experts,
+                              Tensor routed_out, WorkspaceArena& arena, const ExecutionView& exec) {
+        auto& shared_out = *input.split_shared_output;
+        if (input.epilogue != ops::MoeEpilogue::Write || input.shared_coefficients ||
+            input.exec_options.aux_residual || !input.shared_weights ||
+            (!input.routing_weights && (!input.topk_ids || !input.topk_weights))) {
+            throw std::invalid_argument(
+                "local_resident split requires routes and unscaled shared Write");
+        }
+        if (routed_out.dtype != DType::BF16 || shared_out.dtype != DType::BF16 ||
+            routed_out.data == shared_out.data || routed_out.data == input.hidden.data ||
+            shared_out.data == input.hidden.data || shared_out.ne[1] != input.hidden.ne[1]) {
+            throw std::invalid_argument("local_resident requires disjoint BF16 split outputs");
+        }
+        if (input.hidden_packet && (input.hidden_packet->tokens != input.hidden.ne[1] ||
+                                    input.hidden_packet->k != input.hidden.ne[0])) {
+            throw std::invalid_argument("local_resident activation packet must describe hidden");
+        }
+
+        WorkspaceArena shared_arena(arena.alloc_bytes(shared_bytes_));
+        SharedExpertJoin guard(exec, join_);
+        const auto& aux = shared_view_ ? *shared_view_ : exec;
+        if (shared_view_) { guard.fork(fork_, aux); }
+
+        // The shared-only Write path projects directly to the consumer's destination.
+        // Keep joint activation policy resolution and packet binding in the ops layer.
+        const auto rspec   = make_routed_spec(spec_);
+        const auto shared  = make_shared_expert_term(spec_, input);
+        const auto project = [&](const auto& hidden) {
+            ops::routed_moe(hidden, rspec, experts, {}, {ops::ExpertSubsetKind::None, {}}, shared,
+                            ops::MoeEpilogue::Write, shared_out, shared_arena, aux,
+                            {.validity = input.exec_options.validity});
+        };
+        if (input.hidden_packet) {
+            project(*input.hidden_packet);
+        } else {
+            project(input.hidden);
+        }
+        guard.record();
+
+        if (input.routing_weights) {
+            const ops::FusedMoeSpec routed{make_routing_spec(spec_), rspec, {}};
+            const ops::FusedMoeWeights weights{*input.routing_weights, experts, {}};
+            ops::fused_moe(input.hidden, routed, weights, input.subset, ops::MoeEpilogue::Write,
+                           routed_out, arena, exec, input.exec_options);
+        } else {
+            const ops::ExpertRoutes routes{*input.topk_ids, *input.topk_weights};
+            ops::routed_moe(input.hidden, rspec, experts, routes, input.subset, {},
+                            ops::MoeEpilogue::Write, routed_out, arena, exec, input.exec_options);
+        }
+        guard.join();
+    }
+
+    std::size_t shared_bytes_ = 0;
+    std::optional<DeviceStream> shared_stream_;
+    std::optional<ExecutionView> shared_view_;
+    CompletionEvent fork_;
+    CompletionEvent join_;
+#endif
     MoeTopologySpec spec_;
     bool prepared_ = false;
 };

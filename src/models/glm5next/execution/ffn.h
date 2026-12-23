@@ -7,6 +7,7 @@
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/tensor.h"
 #include "ninfer/model/topology.h"
+#include "ninfer/ops/activation_packet.h"
 #include "ninfer/ops/views.h"
 
 #include <cstddef>
@@ -39,6 +40,8 @@ struct MoeDispatchParams {
     bool graph_capture_mode   = false;
     bool zero_source          = false;
     bool skip_etp_all_reduce  = false;
+    const ops::ActivationPacket* hidden_packet = nullptr;
+    Tensor* split_shared_output                = nullptr;
 };
 
 [[nodiscard]] std::size_t moe_backend_workspace_bytes(const Glm5NextConfig& cfg,
@@ -57,7 +60,8 @@ struct MoeDispatchParams {
 // Pure local Dense FFN: out = down(ClampedSwiGLU(gate_up(x), swiglu_limit)).
 // Caller handles TP AllReduce / SP ReduceScatter.
 void run_dense_ffn(const TextConfig& cfg, const DenseMlpWeights& w, const Tensor& input,
-                   Tensor& output, WorkspaceArena& ws, const ExecutionView& exec);
+                   Tensor& output, WorkspaceArena& ws, const ExecutionView& exec,
+                   const ops::ActivationPacket* input_packet = nullptr);
 
 // Semantically complete MoE FFN (routed + shared, including EP & ETP reductions inside MoeBackend).
 // Caller MUST NOT add an extra TP/ETP AllReduce after run_moe_ffn.

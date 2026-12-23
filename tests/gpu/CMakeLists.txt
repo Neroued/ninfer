@@ -65,3 +65,11 @@ if(TARGET ninfer_glm5next AND TARGET ninfer_ops_base AND TARGET ninfer_ops_linea
     TIMEOUT 180
   )
 endif()
+
+if(TARGET ninfer_models_dflash)
+  ninfer_add_gpu_test(test_coupled_vocab_and_dflash_vtp
+    SOURCES test_coupled_vocab_and_dflash_vtp.cpp
+    LIBS ninfer_models_dflash
+    TIMEOUT 180
+  )
+endif()

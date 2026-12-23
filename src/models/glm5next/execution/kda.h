@@ -6,6 +6,7 @@
 #include "glm5next/weights.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/tensor.h"
+#include "ninfer/ops/activation_packet.h"
 #include "ninfer/ops/linear_attention/types.h"
 #include "ninfer/ops/views.h"
 
@@ -32,7 +33,8 @@ namespace ninfer::models::glm5next {
 void run_kda(const TextConfig& cfg, const Glm5NextContextLayout& ctx, const KdaLayerWeights& w,
              const Tensor& input, const TextBatch& step, const ops::StateImageBatchView& state,
              std::uint32_t local_kda_ord, const ops::LinearReplayRecordView* records,
-             Tensor& output, WorkspaceArena& ws, const ExecutionView& exec);
+             Tensor& output, WorkspaceArena& ws, const ExecutionView& exec,
+             const ops::ActivationPacket* input_packet = nullptr);
 
 // Folds both KDA recurrent state and conv tail across all local KDA layers in one launch.
 void fold_kda(const Glm5NextContextLayout& ctx, const ops::LinearReplayRecordView& records,

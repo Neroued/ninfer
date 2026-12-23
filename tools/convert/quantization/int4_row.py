@@ -32,6 +32,7 @@ def quantize_int4_row(
     allow_neg_scale: bool = True,
     maxabs_only: bool = False,
     return_diagnostics: bool = False,
+    top01_threshold: float | None = None,
 ) -> Int4RowWords | tuple[Int4RowWords, QuantDiagnostics]:
     """Use L3/L3.5/L4 at K boundaries 2048 and 8192, or a fixed positive lp.
 
@@ -49,6 +50,7 @@ def quantize_int4_row(
         lp=lp,
         channel_weights=channel_weights,
         return_diagnostics=return_diagnostics,
+        top01_threshold=top01_threshold,
     )
     words = Int4RowWords(codes, scales)
     return (words, diag) if return_diagnostics else words

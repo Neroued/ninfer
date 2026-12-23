@@ -40,7 +40,7 @@ from .quantization.fp8_row import quantize_bf16_rows, quantize_fp32_rows
 from .quantization.groupwise import quantize_matrix
 from .quantization.int4_row import quantize_int4_row
 from .quantization.int8_row import quantize_int8_row
-from .quantization.lp_quant import QuantDiagnostics
+from .quantization.lp_quant import QuantDiagnostics, estimate_top01_threshold
 from .quantization.mxfp8 import Mxfp8Words, quantize_mxfp8
 from .quantization.stored_scale import (
     mxfp4_to_nvfp4_aligned,
@@ -98,6 +98,8 @@ class QuantizationStats:
     top01_err_sq: float = 0.0
     _unit_eta: list[torch.Tensor] = field(default_factory=list, repr=False)
     _unit_peak_chop: list[torch.Tensor] = field(default_factory=list, repr=False)
+    _cached_eta_p95: float | None = field(default=None, repr=False)
+    _cached_peak_chop_p95: float | None = field(default=None, repr=False)
     _has_diagnostics: bool = False
 
     def update(self, source: torch.Tensor, decoded: torch.Tensor) -> None:
@@ -137,7 +139,19 @@ class QuantizationStats:
         self._unit_peak_chop.append(
             diag.unit_peak_chop.detach().to(device="cpu", dtype=torch.float32)
         )
+        self._cached_eta_p95 = None
+        self._cached_peak_chop_p95 = None
         self._has_diagnostics = True
+
+    def release_buffers(self) -> None:
+        """Cache final percentiles and drop per-unit diagnostic buffers."""
+        if self._has_diagnostics:
+            if self._cached_eta_p95 is None:
+                self._cached_eta_p95 = _tensor_p95(self._unit_eta)
+            if self._cached_peak_chop_p95 is None:
+                self._cached_peak_chop_p95 = _tensor_p95(self._unit_peak_chop)
+        self._unit_eta.clear()
+        self._unit_peak_chop.clear()
 
     def report(self) -> dict:
         # JSON null denotes an undefined ratio or infinite (lossless) SQNR.
@@ -150,8 +164,16 @@ class QuantizationStats:
             "cosine_similarity": self.dot / norm if norm else None,
         }
         if self._has_diagnostics:
-            eta_p95 = _tensor_p95(self._unit_eta)
-            peak_chop_p95 = _tensor_p95(self._unit_peak_chop)
+            eta_p95 = (
+                self._cached_eta_p95
+                if self._cached_eta_p95 is not None
+                else _tensor_p95(self._unit_eta)
+            )
+            peak_chop_p95 = (
+                self._cached_peak_chop_p95
+                if self._cached_peak_chop_p95 is not None
+                else _tensor_p95(self._unit_peak_chop)
+            )
             top01_rel = (
                 sqrt(self.top01_err_sq / self.top01_ref_sq)
                 if self.top01_ref_sq > 0.0
@@ -352,7 +374,8 @@ def _preflight(
 
 
 @lru_cache(maxsize=8)
-def _load_calibration_json(path_str: str) -> Mapping[str, object]:
+def _load_calibration_json(path_str: str, mtime_ns: int, size: int) -> Mapping[str, object]:
+    del mtime_ns, size
     data = json.loads(Path(path_str).read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError(f"{path_str}: calibration file must contain a JSON object")
@@ -369,7 +392,9 @@ def _resolve_channel_weights(request: PrepareRequest, k: int) -> torch.Tensor | 
     if cal_path is not None:
         if not isinstance(cal_path, (str, Path)):
             raise TypeError("calibration parameter must be a path to calibration.json")
-        data = _load_calibration_json(str(Path(cal_path).resolve()))
+        resolved = Path(cal_path).resolve()
+        st = resolved.stat()
+        data = _load_calibration_json(str(resolved), st.st_mtime_ns, st.st_size)
         table = data.get("parameters", data)
         if not isinstance(table, Mapping):
             raise ValueError("calibration file 'parameters' entry must be a mapping")
@@ -406,6 +431,56 @@ def _resolve_channel_weights(request: PrepareRequest, k: int) -> torch.Tensor | 
     return tensor.contiguous()
 
 
+def _source_has_encoded(source: LogicalSource) -> bool:
+    return source.read_encoded is not None or (
+        bool(source.matrix_sources)
+        and all(child.read_encoded is not None for child in source.matrix_sources)
+    )
+
+
+def _read_logical_encoded(
+    source: LogicalSource, local_begin: int, local_end: int, expected_formats: Sequence[str]
+) -> EncodedRows:
+    if source.read_encoded is not None:
+        part = source.read_encoded(local_begin, local_end)
+        if part.format not in expected_formats:
+            raise ValueError(
+                f"{source.label}: expected encoded source in {expected_formats}, got {part.format!r}"
+            )
+        return part
+    if not source.matrix_sources:
+        raise ValueError(f"{source.label}: encoded rows are unavailable")
+    pieces = []
+    rows_per_matrix = source.shape[-2]
+    pos = local_begin
+    while pos < local_end:
+        mat_idx, row_in_mat = divmod(pos, rows_per_matrix)
+        stop = min(local_end - pos, rows_per_matrix - row_in_mat)
+        child = source.matrix_sources[mat_idx]
+        if child.read_encoded is None:
+            raise ValueError(f"{source.label}: encoded rows are unavailable")
+        part = child.read_encoded(row_in_mat, row_in_mat + stop)
+        if part.format not in expected_formats:
+            raise ValueError(
+                f"{source.label}: expected encoded source in {expected_formats}, got {part.format!r}"
+            )
+        pieces.append(part)
+        pos += stop
+    if len(pieces) == 1:
+        return pieces[0]
+    normalize_block = set(expected_formats) == set(_BLOCK_FP8_FORMATS)
+    first = pieces[0]
+    if not normalize_block and any(p.format != first.format for p in pieces):
+        raise ValueError("grouped encoded inputs have mismatched source formats")
+    scales = (
+        torch.cat([p.scales.float() for p in pieces])
+        if normalize_block
+        else torch.cat([p.scales for p in pieces])
+    )
+    fmt = "fp8_e4m3fn_block128x128_fp32" if normalize_block else first.format
+    return EncodedRows(fmt, torch.cat([p.codes for p in pieces]), scales, first.weight_scale)
+
+
 def _read_source_encoded_rows(
     request: PrepareRequest,
     begin: int,
@@ -426,27 +501,89 @@ def _read_source_encoded_rows(
         cursor = request.source_offsets[index] // k
         total_rows = prod(source.shape[:-1])
         high = min(end, cursor + total_rows)
-        if source.read_encoded is None:
-            raise ValueError(f"{item.parameter}: encoded rows are unavailable")
-        part = source.read_encoded(begin - cursor, high - cursor)
-        if part.format not in expected_formats:
-            raise ValueError(
-                f"{item.parameter}: expected encoded source in {expected_formats}, got {part.format!r}"
-            )
-        pieces.append(part)
+        pieces.append(
+            _read_logical_encoded(source, begin - cursor, high - cursor, expected_formats)
+        )
         begin = high
         index += 1
     first = pieces[0]
     if len(pieces) == 1:
         return first
-    if any(p.format != first.format for p in pieces):
+    normalize_block = set(expected_formats) == set(_BLOCK_FP8_FORMATS)
+    if not normalize_block and any(p.format != first.format for p in pieces):
         raise ValueError("grouped encoded inputs have mismatched source formats")
+    scales = (
+        torch.cat([p.scales.float() for p in pieces])
+        if normalize_block
+        else torch.cat([p.scales for p in pieces])
+    )
+    fmt = "fp8_e4m3fn_block128x128_fp32" if normalize_block else first.format
     return EncodedRows(
-        first.format,
+        fmt,
         torch.cat([p.codes for p in pieces]),
-        torch.cat([p.scales for p in pieces]),
+        scales,
         first.weight_scale,
     )
+
+
+def _estimate_request_top01_threshold(
+    request: PrepareRequest,
+    matrices: int,
+    n: int,
+    k: int,
+    chunk: int,
+    *,
+    mode: str = "values",
+) -> float | None:
+    """Compute one chunk-invariant top-0.1% magnitude threshold across a multi-chunk tensor."""
+    total_rows = matrices * n
+    if matrices == 1 and n <= chunk:
+        return None
+    if mode == "src_block":
+        total_blocks = total_rows // 128
+        sample_blocks = min(total_blocks, max(1, min(4, (16384 + 128 * k - 1) // (128 * k))))
+        if sample_blocks == total_blocks:
+            words = _read_source_encoded_rows(request, 0, total_rows, _BLOCK_FP8_FORMATS)
+            scales = words.scales.float()
+            sample = words.codes.view(torch.float8_e4m3fn).float()
+            sample.view(-1, 128, k // 128, 128).mul_(scales[:, None, :, None])
+        else:
+            parts = []
+            for i in range(sample_blocks):
+                blk = i * total_blocks // sample_blocks
+                words = _read_source_encoded_rows(
+                    request, blk * 128, (blk + 1) * 128, _BLOCK_FP8_FORMATS
+                )
+                scales = words.scales.float()
+                vals = words.codes.view(torch.float8_e4m3fn).float()
+                vals.view(-1, 128, k // 128, 128).mul_(scales[:, None, :, None])
+                parts.append(vals)
+            sample = torch.cat(parts)
+        return estimate_top01_threshold(sample)
+    sample_rows = min(total_rows, max(16, (16384 + k - 1) // k))
+    if mode == "mxfp4":
+        levels = torch.tensor(_E2M1_TABLE, dtype=torch.float32)
+        if sample_rows == total_rows:
+            words = _read_source_encoded_rows(request, 0, total_rows, ("mxfp4",))
+            sample, _ = _decode_mxfp4_chunk(words, "cpu", k, levels)
+        else:
+            parts = []
+            for i in range(sample_rows):
+                row = i * total_rows // sample_rows
+                words = _read_source_encoded_rows(request, row, row + 1, ("mxfp4",))
+                vals, _ = _decode_mxfp4_chunk(words, "cpu", k, levels)
+                parts.append(vals)
+            sample = torch.cat(parts)
+        return estimate_top01_threshold(sample)
+    if sample_rows == total_rows:
+        sample = request.values(0, total_rows * k)
+    else:
+        parts = []
+        for i in range(sample_rows):
+            row = i * total_rows // sample_rows
+            parts.append(request.values(row * k, (row + 1) * k))
+        sample = torch.cat(parts)
+    return estimate_top01_threshold(sample)
 
 
 def _decode_mxfp4_chunk(
@@ -528,15 +665,14 @@ def fp8_row_maxabs(request: PrepareRequest) -> PreparedMethod:
     matrices = request.target.shape[0] if len(request.target.shape) == 3 else 1
     encodings = [item.source.encoding() for item in request.inputs]
     all_block_fp8 = (
-        len(request.target.shape) == 2
-        and k % 128 == 0
+        k % 128 == 0
         and n % 128 == 0
         and all(
             enc in _BLOCK_FP8_FORMATS
-            and item.source.read_encoded is not None
-            and len(item.source.shape) == 2
-            and item.source.shape[0] % 128 == 0
-            and item.source.shape[1] == k
+            and _source_has_encoded(item.source)
+            and len(item.source.shape) in (2, 3)
+            and item.source.shape[-2] % 128 == 0
+            and item.source.shape[-1] == k
             for enc, item in zip(encodings, request.inputs)
         )
     )
@@ -569,22 +705,29 @@ def fp8_row_maxabs(request: PrepareRequest) -> PreparedMethod:
         chunk = request.chunk_rows(k * 4, alignment=128)
 
         def produce_src_block(output):
-            read = lambda begin, end: _read_source_encoded_rows(
-                request, begin, end, _BLOCK_FP8_FORMATS
+            top01_thr = _estimate_request_top01_threshold(
+                request, matrices, n, k, chunk, mode="src_block"
             )
-            for begin, _, words in request.read_chunks(read, n, chunk):
-                scales = words.scales.to(device=request.device, dtype=torch.float32)
-                source = words.codes.to(device=request.device).view(torch.float8_e4m3fn).float()
-                source.view(-1, 128, k // 128, 128).mul_(scales[:, None, :, None])
-                encoded, diag = quantize_fp32_rows(
-                    source,
-                    phase_mode="src_block",
-                    src_block_scales=scales,
-                    src_block_rows=128,
-                    return_diagnostics=True,
+            for matrix in range(matrices):
+                read = lambda begin, end: _read_source_encoded_rows(
+                    request, matrix * n + begin, matrix * n + end, _BLOCK_FP8_FORMATS
                 )
-                stats.merge_diagnostics(diag)
-                output.write_codes(begin, encoded.codes.cpu(), encoded.scales.cpu())
+                for begin, _, words in request.read_chunks(read, n, chunk):
+                    scales = words.scales.to(device=request.device, dtype=torch.float32)
+                    source = words.codes.to(device=request.device).view(torch.float8_e4m3fn).float()
+                    source.view(-1, 128, k // 128, 128).mul_(scales[:, None, :, None])
+                    encoded, diag = quantize_fp32_rows(
+                        source,
+                        phase_mode="src_block",
+                        src_block_scales=scales,
+                        src_block_rows=128,
+                        return_diagnostics=True,
+                        top01_threshold=top01_thr,
+                    )
+                    stats.merge_diagnostics(diag)
+                    output.write_codes(
+                        begin, encoded.codes.cpu(), encoded.scales.cpu(), matrix=matrix
+                    )
 
         return request.job(produce=produce_src_block, statistics=stats)
 
@@ -593,6 +736,7 @@ def fp8_row_maxabs(request: PrepareRequest) -> PreparedMethod:
     chunk = request.chunk_rows(k * 4)
 
     def produce(output):
+        top01_thr = _estimate_request_top01_threshold(request, matrices, n, k, chunk)
         for matrix in range(matrices):
             offset = matrix * n * k
             read = lambda begin, end: request.values(offset + begin, offset + end)
@@ -600,11 +744,17 @@ def fp8_row_maxabs(request: PrepareRequest) -> PreparedMethod:
                 source = values.reshape((end - begin) // k, k).to(device=request.device)
                 if source.dtype == torch.bfloat16:
                     encoded, diag = quantize_bf16_rows(
-                        source, phase_mode=phase_mode, return_diagnostics=True
+                        source,
+                        phase_mode=phase_mode,
+                        return_diagnostics=True,
+                        top01_threshold=top01_thr,
                     )
                 else:
                     encoded, diag = quantize_fp32_rows(
-                        source.float(), phase_mode=phase_mode, return_diagnostics=True
+                        source.float(),
+                        phase_mode=phase_mode,
+                        return_diagnostics=True,
+                        top01_threshold=top01_thr,
                     )
                 stats.merge_diagnostics(diag)
                 output.write_codes(
@@ -652,6 +802,7 @@ def fp8_block_maxabs(request: PrepareRequest) -> PreparedMethod:
     stats = QuantizationStats()
 
     def produce(output):
+        top01_thr = _estimate_request_top01_threshold(request, matrices, n, k, chunk)
         for matrix in range(matrices):
             offset = matrix * n * k
             read = lambda begin, end: request.values(offset + begin, offset + end)
@@ -661,6 +812,7 @@ def fp8_block_maxabs(request: PrepareRequest) -> PreparedMethod:
                     scale_format=scale_format,
                     phase_mode=phase_mode,
                     return_diagnostics=True,
+                    top01_threshold=top01_thr,
                 )
                 stats.merge_diagnostics(diag)
                 output.write_codes(
@@ -718,6 +870,13 @@ def _fp4_g256(request: PrepareRequest, *, mode: str) -> PreparedMethod:
     def produce(output):
         cw_dev = None if cw is None else cw.to(device=request.device)
         levels = torch.tensor(_E2M1_TABLE, device=request.device, dtype=torch.float32)
+        top01_thr = (
+            _estimate_request_top01_threshold(
+                request, matrices, n, k, chunk, mode="mxfp4" if all_mxfp4 else "values"
+            )
+            if mode == "lp"
+            else None
+        )
         for matrix in range(matrices):
             if all_mxfp4:
                 read = lambda begin, end: _read_source_encoded_rows(
@@ -732,6 +891,7 @@ def _fp4_g256(request: PrepareRequest, *, mode: str) -> PreparedMethod:
                             lp=lp,
                             channel_weights=cw_dev,
                             return_diagnostics=True,
+                            top01_threshold=top01_thr,
                         )
                         stats.merge_diagnostics(diag)
                     elif mode == "mse":
@@ -761,6 +921,7 @@ def _fp4_g256(request: PrepareRequest, *, mode: str) -> PreparedMethod:
                             lp=lp,
                             channel_weights=cw_dev,
                             return_diagnostics=True,
+                            top01_threshold=top01_thr,
                         )
                         stats.merge_diagnostics(diag)
                     elif mode == "mse":
@@ -823,6 +984,7 @@ def _int4_row(request: PrepareRequest, *, maxabs_only: bool) -> PreparedMethod:
 
     def produce(output):
         cw_dev = None if cw is None else cw.to(device=request.device)
+        top01_thr = _estimate_request_top01_threshold(request, matrices, n, k, chunk)
         for matrix in range(matrices):
             offset = matrix * n * k
             read = lambda begin, end: request.values(offset + begin, offset + end)
@@ -839,6 +1001,7 @@ def _int4_row(request: PrepareRequest, *, maxabs_only: bool) -> PreparedMethod:
                     allow_neg_scale=allow_neg_scale,
                     maxabs_only=maxabs_only,
                     return_diagnostics=True,
+                    top01_threshold=top01_thr,
                 )
                 stats.merge_diagnostics(diag)
                 output.write_codes(
@@ -863,6 +1026,7 @@ def int8_row_maxabs(request: PrepareRequest) -> PreparedMethod:
     stats = QuantizationStats()
 
     def produce(output):
+        top01_thr = _estimate_request_top01_threshold(request, matrices, n, k, chunk)
         for matrix in range(matrices):
             offset = matrix * n * k
             read = lambda begin, end: request.values(offset + begin, offset + end)
@@ -875,6 +1039,7 @@ def int8_row_maxabs(request: PrepareRequest) -> PreparedMethod:
                     symmetric=symmetric,
                     allow_neg_scale=allow_neg_scale,
                     return_diagnostics=True,
+                    top01_threshold=top01_thr,
                 )
                 stats.merge_diagnostics(diag)
                 output.write_codes(

@@ -23,7 +23,23 @@ from .recipe import Recipe, WeightJob
 def _json_default(value):
     if isinstance(value, Path):
         return str(value)
+    if isinstance(value, torch.Tensor):
+        return {"type": "tensor", "shape": list(value.shape), "dtype": str(value.dtype)}
     raise TypeError(f"conversion report cannot serialize {type(value).__name__}")
+
+
+def _report_parameters(parameters: dict) -> dict:
+    summary = {}
+    for key, value in parameters.items():
+        if (
+            isinstance(value, (list, tuple))
+            and len(value) > 32
+            and all(isinstance(v, (int, float)) for v in value)
+        ):
+            summary[key] = {"type": "vector", "length": len(value)}
+        else:
+            summary[key] = value
+    return summary
 
 
 def convert(
@@ -93,7 +109,7 @@ def convert(
                     "parameters": job.parameters,
                     "sources": job.sources,
                     "method": job.method_name,
-                    "method_parameters": job.method_parameters,
+                    "method_parameters": _report_parameters(job.method_parameters),
                     "format": job.spec.format,
                     "layout": job.spec.layout,
                     "shape": job.spec.shape,
@@ -132,6 +148,7 @@ def convert(
                     report["methods"][index]["quantization"] = (
                         job.prepared.statistics.report()
                     )
+                    job.prepared.statistics.release_buffers()
             report["artifact_id"] = writer.artifact_id.hex()
             report["files"] = [
                 {

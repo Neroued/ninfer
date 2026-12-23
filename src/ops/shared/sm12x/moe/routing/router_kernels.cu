@@ -721,15 +721,20 @@ void dispatch_routes(const __nv_bfloat16* x, std::int32_t tokens, const MoeRouti
             }
         }
     };
-    if (decode_partitions(spec, tokens) > 1) {
+    const bool compact_route = compact && spec.hidden == kSlabHidden && sqrt_entries_per_lane(spec);
+    const auto alignment =
+        reinterpret_cast<std::uintptr_t>(x) | reinterpret_cast<std::uintptr_t>(control);
+    if (compact_route &&
+        (tokens <= 16 || (spec.experts < 256 && tokens <= 64 && (alignment & 31) == 0))) {
+        launch_slab(x, control, scratch_scores, tokens, spec, stream);
+    } else if (decode_partitions(spec, tokens) > 1) {
         launch_decode(x, control, scratch_scores, tokens, spec, stream);
     } else if (sqrt_route && tokens > 16 && spec.hidden % 64 == 0 && ctrl_rows % 16 == 0 &&
                tokens <= 65535) {
-        project_sqrt_scores(x, control, {scratch_scores, ctrl_rows}, tokens, spec.hidden,
-                            sm_count, dev, stream);
+        project_sqrt_scores(x, control, {scratch_scores, ctrl_rows}, tokens, spec.hidden, sm_count,
+                            compact_route, dev, stream);
     } else if (compact && tokens > 1 && spec.kind == MoeRoutingKind::TopKSigmoid &&
-        ctrl_rows % 48 == 0 && spec.hidden % 1024 == 0 && !read_ahead &&
-        tokens <= 65535) {
+               ctrl_rows % 48 == 0 && spec.hidden % 1024 == 0 && !read_ahead && tokens <= 65535) {
         // Keep wider projections on ties. A narrower tile may remove
         // a partially occupied final wave on a small device.
         const auto cost = [&](int n) {

@@ -85,7 +85,7 @@ __device__ __forceinline__ void mix_streams(const float (&x)[4], float y, const 
     }
 }
 
-template <int D, int Values>
+template <int D, bool HasAux, int Values>
 __device__ __forceinline__ void mixed_vectors(Operands o, std::int64_t m, int d, const float* q,
                                               const float* c,
                                               common::Bf16Vector<Values> (&out)[4]) {
@@ -96,18 +96,24 @@ __device__ __forceinline__ void mixed_vectors(Operands o, std::int64_t m, int d,
                                                   m * (4 * D) + i * D + d);
     const auto y =
         common::Bf16Vector<Values>::load(static_cast<const __nv_bfloat16*>(o.block) + m * D + d);
+    common::Bf16Vector<Values> aux;
+    if constexpr (HasAux)
+        aux =
+            common::Bf16Vector<Values>::load(static_cast<const __nv_bfloat16*>(o.aux) + m * D + d);
 #pragma unroll
     for (int v = 0; v < Values; ++v) {
         float x[4], values[4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) x[i] = __bfloat162float(old[i].word[v]);
-        mix_streams(x, __bfloat162float(y.word[v]), q, c, values);
+        float block = __bfloat162float(y.word[v]);
+        if constexpr (HasAux) block += __bfloat162float(aux.word[v]);
+        mix_streams(x, block, q, c, values);
 #pragma unroll
         for (int j = 0; j < 4; ++j) out[j].word[v] = __float2bfloat16_rn(values[j]);
     }
 }
 
-template <int D, Form F>
+template <int D, Form F, bool HasAux = false>
 __device__ __forceinline__ void residual_values(Operands o, std::int64_t m, int d,
                                                 __nv_bfloat16 (&out)[4]) {
     const auto* input = static_cast<const __nv_bfloat16*>(o.residual);
@@ -121,8 +127,10 @@ __device__ __forceinline__ void residual_values(Operands o, std::int64_t m, int 
         float x[4], value[4];
 #pragma unroll
         for (int i = 0; i < 4; ++i) x[i] = __bfloat162float(input[m * (4 * D) + i * D + d]);
-        mix_streams(x, __bfloat162float(static_cast<const __nv_bfloat16*>(o.block)[m * D + d]),
-                    o.post + m * 4, o.mix + m * 16, value);
+        float block = __bfloat162float(static_cast<const __nv_bfloat16*>(o.block)[m * D + d]);
+        if constexpr (HasAux)
+            block += __bfloat162float(static_cast<const __nv_bfloat16*>(o.aux)[m * D + d]);
+        mix_streams(x, block, o.post + m * 4, o.mix + m * 16, value);
 #pragma unroll
         for (int i = 0; i < 4; ++i) out[i] = __float2bfloat16_rn(value[i]);
     }

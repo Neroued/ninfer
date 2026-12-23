@@ -202,7 +202,7 @@ std::size_t scratch_bytes(Form f, MhcGeometry g, Plan p, int m) {
 }
 } // namespace
 
-std::size_t capacity(Form form, MhcGeometry g, int first, int last, int sm) {
+std::size_t capacity(Form form, MhcGeometry g, int first, int last, int sm, bool stage_packet) {
     validate_geometry(g);
     require(sm > 0 && first > 0 && last >= first, "invalid SM count or column interval");
     std::size_t maximum = 0;
@@ -210,15 +210,24 @@ std::size_t capacity(Form form, MhcGeometry g, int first, int last, int sm) {
         const auto plan = select(form, g, static_cast<int>(cursor));
         const int end   = std::min(last, plan.interval_end);
         // Tap and untapped use the same scratch. Each region is monotone in M.
-        maximum = std::max(maximum, scratch_bytes(form, g, plan, end));
+        auto bytes = scratch_bytes(form, g, plan, end);
+        if (stage_packet && form != Form::Post && form != Form::PostMeanNorm) {
+            // The staging matrix and the partials coexist. Maximize their
+            // combined size within each schedule before taking the peak.
+            SizingArena sizing;
+            (void)sizing.alloc_bytes(bytes);
+            (void)sizing.alloc_tensor(DType::BF16, {g.hidden, end});
+            bytes = sizing.used_bytes();
+        }
+        maximum = std::max(maximum, bytes);
         cursor  = std::int64_t(end) + 1;
     }
     return maximum;
 }
 
-Dispatch validate(const Request& request, WorkspaceArena* arena, int device_id) {
+Dispatch validate(const Request& request, WorkspaceArena* arena, int device_id, bool stage_packet) {
     auto& [form, x, block, c, weights, p, updated, outputs, final_gamma, final_epsilon, hidden,
-           mean_tap, external_pre_mix, collapse_pre_mix, round_collapse_to_bf16,
+           mean_tap, aux, external_pre_mix, collapse_pre_mix, round_collapse_to_bf16,
            collapsed_pre_norm_out] = request;
     const bool expand    = form == Form::ExpandPre;
     const auto& geometry = expand ? *updated : x;
@@ -233,7 +242,7 @@ Dispatch validate(const Request& request, WorkspaceArena* arena, int device_id) 
         v.input(x, DType::BF16, {kHidden, m}, "embedding");
     else
         v.input(x, DType::BF16, {kHidden, kStreams, m}, "residual");
-    Operands o;
+    BoundOperands o;
     o.geometry = g;
     o.residual = x.data;
     o.columns  = m;
@@ -241,6 +250,10 @@ Dispatch validate(const Request& request, WorkspaceArena* arena, int device_id) 
         v.input(*block, DType::BF16, {kHidden, m}, "block output");
         v.input(c->post, DType::FP32, {kStreams, m}, "post coefficients");
         v.input(c->mix, DType::FP32, {kStreams, kStreams, m}, "mix coefficients");
+        if (aux && aux->data) {
+            v.input(*aux, DType::BF16, {kHidden, m}, "auxiliary block output");
+            o.aux = aux->data;
+        }
         o.block = block->data;
         o.post  = static_cast<const float*>(c->post.data);
         o.mix   = static_cast<const float*>(c->mix.data);
@@ -276,7 +289,21 @@ Dispatch validate(const Request& request, WorkspaceArena* arena, int device_id) 
         o.updated = updated->data;
     }
     if (outputs) {
-        v.output(outputs->block_input, DType::BF16, {kHidden, m}, "block input");
+        const auto* packet      = outputs->packet;
+        const auto* packet_plan = outputs->packet_plan;
+        require(bool(packet) == bool(packet_plan), "packet and plan must be supplied together");
+        if (packet && packet_plan->packet_bytes) {
+            const auto storage = packet->opaque_storage;
+            v.check_device(storage.kind, storage.device_id);
+            require(aligned(storage.data) && storage.bytes >= packet_plan->packet_bytes,
+                    "insufficient or misaligned packet storage");
+            v.output_range(range_of(storage.data, packet_plan->packet_bytes));
+        }
+        if (outputs->block_input.data)
+            v.output(outputs->block_input, DType::BF16, {kHidden, m}, "block input");
+        else
+            require(packet_plan && !packet_plan->requires_bf16 && packet_plan->packet_bytes,
+                    "missing BF16 block input");
         v.output(outputs->coefficients.post, DType::FP32, {kStreams, m}, "next post coefficients");
         v.output(outputs->coefficients.mix, DType::FP32, {kStreams, kStreams, m},
                  "next mix coefficients");
@@ -339,6 +366,11 @@ Dispatch validate(const Request& request, WorkspaceArena* arena, int device_id) 
     if (bytes) {
         scratch = arena->alloc_bytes(bytes);
         v.scratch(scratch);
+    }
+    if (stage_packet && outputs && !o.output) {
+        auto staging = arena->alloc_tensor(DType::BF16, {kHidden, m});
+        v.scratch(staging.memory_span());
+        o.output = staging.data;
     }
     return {o, plan, reinterpret_cast<float*>(scratch.data)};
 }

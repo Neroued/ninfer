@@ -332,6 +332,11 @@ TEST_CASE("mHC validation rejects malformed projection, coefficients, aliases an
     MhcParams p;
     MhcPreOutputs out{view(7, DType::BF16, {16, 6}),
                       {view(8, DType::FP32, {2, 6}), view(9, DType::FP32, {2, 2, 6})}};
+    Tensor aux{};
+    ActivationPacket packet{};
+    packet.opaque_storage = {reinterpret_cast<std::byte*>(kBufA + 12 * 2048), 512,
+                             MemoryKind::Device, 0};
+    ActivationPacketPlan plan{.packet_bytes = 512, .requires_bf16 = false};
     auto tap      = view(10, DType::BF16, {16, 3, 2});
     tap.nb[1]     = 34;
     tap.nb[2]     = 112;
@@ -346,10 +351,29 @@ TEST_CASE("mHC validation rejects malformed projection, coefficients, aliases an
                        .params  = &p,
                        .updated = &updated,
                        .out     = &out,
-                       .tap     = &tap},
+                       .tap     = &tap,
+                       .aux     = &aux},
                       &arena, 0);
     };
     CHECK_NOTHROW(validate());
+    SUBCASE("auxiliary shape") { aux = x; }
+    SUBCASE("auxiliary dtype") { aux = view(11, DType::FP32, {16, 6}); }
+    SUBCASE("auxiliary alias") { aux = out.block_input; }
+    SUBCASE("missing plan") { out.packet = &packet; }
+    SUBCASE("missing packet") { out.packet_plan = &plan; }
+    SUBCASE("missing both outputs") { out.block_input = {}; }
+    SUBCASE("packet with auxiliary input") {
+        aux             = view(11, DType::BF16, {16, 6});
+        out.packet      = &packet;
+        out.packet_plan = &plan;
+        CHECK_NOTHROW(validate());
+        out.block_input = {};
+        CHECK_NOTHROW(validate());
+        SUBCASE("BF16 still required") { plan.requires_bf16 = true; }
+        SUBCASE("insufficient packet storage") { --packet.opaque_storage.bytes; }
+        SUBCASE("wrong device") { packet.opaque_storage.device_id = 1; }
+        SUBCASE("packet alias") { packet.opaque_storage.data = static_cast<std::byte*>(aux.data); }
+    }
     SUBCASE("partial overlap") { updated.data = kBufA + 16; }
     SUBCASE("live coefficients") { out.coefficients.mix = c.mix; }
     SUBCASE("wrong dtype") { weights.scale.dtype = DType::I32; }
@@ -371,10 +395,12 @@ TEST_CASE("mHC workspace intervals reject invalid dimensions and include interna
     for (auto g : {MhcGeometry{4096, 4}, MhcGeometry{5120, 4}, MhcGeometry{256, 3}}) {
         for (auto form : {Form::Pre, Form::ExpandPre, Form::PostPre, Form::PostMeanNorm}) {
             for (auto first : {1, 6, 31, 140, 451, 618}) {
-                std::size_t peak = 0;
-                for (int m = first; m <= 701; ++m)
-                    peak = std::max(peak, mhc::capacity(form, g, m, m, 48));
-                CHECK(mhc::capacity(form, g, first, 701, 48) == peak);
+                for (bool stage : {false, true}) {
+                    std::size_t peak = 0;
+                    for (int m = first; m <= 701; ++m)
+                        peak = std::max(peak, mhc::capacity(form, g, m, m, 48, stage));
+                    CHECK(mhc::capacity(form, g, first, 701, 48, stage) == peak);
+                }
             }
         }
     }
@@ -397,4 +423,12 @@ TEST_CASE("mHC post oracle averages the rounded residual before normalization") 
     const double mean = 1. + 1. / 256.;
     CHECK(ref.hidden.front() ==
           doctest::Approx(mean / std::sqrt(mean * mean + 1.)).epsilon(1.e-12));
+}
+
+TEST_CASE("mHC adds the auxiliary branch before scaling without BF16 rounding") {
+    std::vector<std::uint16_t> x(32, 0x3f80), y(16, 0x3f80), aux(16, 0x3b00);
+    const Tensor gamma(y.data(), MemoryKind::Cpu, -1, DType::BF16, {16});
+    const float post[]{1, 1}, mix[]{-1, 0, 0, -1};
+    const auto ref = reference_mhc_post_f64({16, 2}, x, y, post, mix, gamma, 1.F, nullptr, {}, false, aux);
+    CHECK(ref.residual == std::vector<std::uint16_t>(32, 0x3b00));
 }

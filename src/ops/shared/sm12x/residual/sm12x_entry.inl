@@ -3,6 +3,7 @@
 #include "ninfer/ops/residual/dynamic_grouped_conv.h"
 #include "ninfer/ops/residual/gated_residual.h"
 #include "ninfer/ops/residual/mhc.h"
+#include "ninfer/core/execution_arena.h"
 #include "ninfer/ops/residual/engram.h"
 #include "common/residual/engram_operands.h"
 #include "shared/sm12x/residual/mhc/launch.h"
@@ -279,13 +280,23 @@ using MhcForm = common::mhc::Form;
 
 std::size_t mhc_capacity(MhcForm form, MhcGeometry g, int first, int last, int sm) {
     return common::mhc::capacity(form, g, first, last,
-                                 sm == 0 ? target_hw::kChipProfile.sm_count : sm);
+                                 sm == 0 ? target_hw::kChipProfile.sm_count : sm,
+                                 /*stage_packet=*/true);
 }
 
 void run_mhc(const common::mhc::Request& r, WorkspaceArena& workspace, const ExecutionView& exec) {
     auto scope = workspace.scope();
-    sm12x::residual::mhc::launch(r.form, common::mhc::validate(r, &workspace, exec.device_id()),
-                                 exec);
+    const auto dispatch =
+        common::mhc::validate(r, &workspace, exec.device_id(), /*stage_packet=*/true);
+    sm12x::residual::mhc::launch(r.form, dispatch, exec);
+    if (!r.out || !r.out->packet) return;
+    const auto& o = dispatch.operands;
+    const Tensor source(o.output, MemoryKind::Device, exec.device_id(), DType::BF16,
+                        {o.geometry.hidden, o.columns});
+    auto& packet = *r.out->packet;
+    prepare_activation_packet(source, *r.out->packet_plan, packet, workspace, exec);
+    // Never publish a view into the temporary arena, even for aliasable plans.
+    if (!r.out->packet_plan->requires_bf16) packet.bf16_view = r.out->block_input;
 }
 } // namespace
 
@@ -319,8 +330,13 @@ void mhc_pre(const Tensor& x, const MhcPreWeights& w, const MhcParams& p, MhcPre
 }
 
 void mhc_post(const Tensor& x, const Tensor& block, const MhcCoefficients& c, Tensor& updated,
-              const ExecutionView& exec) {
-    const common::mhc::Request r{MhcForm::Post, x, &block, &c, nullptr, nullptr, &updated};
+              const ExecutionView& exec, const Tensor* aux) {
+    const common::mhc::Request r{.form    = MhcForm::Post,
+                                 .input   = x,
+                                 .block   = &block,
+                                 .coeff   = &c,
+                                 .updated = &updated,
+                                 .aux     = aux};
     sm12x::residual::mhc::launch(r.form, common::mhc::validate(r, nullptr, exec.device_id()), exec);
 }
 
@@ -339,8 +355,8 @@ void mhc_expand_pre(const Tensor& x, const MhcPreWeights& w, const MhcParams& p,
 
 void mhc_post_pre(const Tensor& x, const Tensor& block, const MhcCoefficients& c,
                   const MhcPreWeights& w, const MhcParams& p, Tensor& updated, MhcPreOutputs& out,
-                  WorkspaceArena& workspace, const ExecutionView& exec, const Tensor* tap,
-                  const Tensor* external_pre_mix) {
+                  WorkspaceArena& workspace, const ExecutionView& exec,
+                  const MhcPostPreOptions& options) {
     run_mhc({.form             = MhcForm::PostPre,
              .input            = x,
              .block            = &block,
@@ -349,16 +365,16 @@ void mhc_post_pre(const Tensor& x, const Tensor& block, const MhcCoefficients& c
              .params           = &p,
              .updated          = &updated,
              .out              = &out,
-             .tap              = tap,
-             .external_pre_mix = external_pre_mix},
+             .tap              = options.mean_tap,
+             .aux              = options.aux_block_output,
+             .external_pre_mix = options.external_pre_mix},
             workspace, exec);
 }
 
 void mhc_post_mean_norm(const Tensor& x, const Tensor& block, const MhcCoefficients& c,
                         const Tensor& gamma, float epsilon, Tensor& hidden,
                         WorkspaceArena& workspace, const ExecutionView& exec,
-                        const Tensor* collapse_pre_mix, bool round_collapse_to_bf16,
-                        Tensor* collapsed_pre_norm_out) {
+                        const MhcPostMeanNormOptions& options) {
     run_mhc({.form                   = MhcForm::PostMeanNorm,
              .input                  = x,
              .block                  = &block,
@@ -366,9 +382,10 @@ void mhc_post_mean_norm(const Tensor& x, const Tensor& block, const MhcCoefficie
              .gamma                  = &gamma,
              .epsilon                = epsilon,
              .hidden                 = &hidden,
-             .collapse_pre_mix       = collapse_pre_mix,
-             .round_collapse_to_bf16 = round_collapse_to_bf16,
-             .collapsed_pre_norm_out = collapsed_pre_norm_out},
+             .aux                    = options.aux_block_output,
+             .collapse_pre_mix       = options.collapse_pre_mix,
+             .round_collapse_to_bf16 = options.round_collapse_to_bf16,
+             .collapsed_pre_norm_out = options.collapsed_pre_norm_out},
             workspace, exec);
 }
 

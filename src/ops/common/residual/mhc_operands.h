@@ -33,6 +33,11 @@ struct Operands {
     int tap_columns = 0;
 };
 
+// Backends can pass just the base operands to kernels without an auxiliary input.
+struct BoundOperands : Operands {
+    const void* aux = nullptr;
+};
+
 enum class Method {
     Generic,
     Projection,
@@ -67,6 +72,7 @@ struct Request {
     float epsilon                = 0;
     const Tensor* hidden                 = nullptr;
     const Tensor* tap                    = nullptr;
+    const Tensor* aux                    = nullptr;
     const Tensor* external_pre_mix       = nullptr;
     const Tensor* collapse_pre_mix       = nullptr;
     bool round_collapse_to_bf16          = false;
@@ -74,11 +80,13 @@ struct Request {
 };
 
 struct Dispatch {
-    Operands operands;
+    BoundOperands operands;
     Plan plan;
     float* scratch;
 };
 
-std::size_t capacity(Form form, MhcGeometry geometry, int first, int last, int sm_count);
-Dispatch validate(const Request& request, WorkspaceArena* workspace, int device_id);
+std::size_t capacity(Form form, MhcGeometry geometry, int first, int last, int sm_count,
+                     bool stage_packet = false);
+Dispatch validate(const Request& request, WorkspaceArena* workspace, int device_id,
+                  bool stage_packet = false);
 } // namespace ninfer::ops::common::mhc

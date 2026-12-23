@@ -8,7 +8,7 @@ namespace ninfer::ops::sm12x::residual::mhc {
 // Stage a complete hidden partition at once. Loading uses the full CTA, while
 // each pair of MMA warps projects eight columns and uses the spare eight rows
 // for that group's X*X^T diagonal. Each CTA owns all streams of its tile.
-template <int D, Form F, int Hidden, int Tokens, int Threads, bool Tap = false>
+template <int D, Form F, int Hidden, int Tokens, int Threads, bool Tap = false, bool HasAux = false>
 __global__ __launch_bounds__(Threads) void projection_partition_kernel(Operands o, float* partial,
                                                                        std::int64_t tile_offset) {
     constexpr int Parts = D / Hidden, Vector = Tokens * Hidden / Threads;
@@ -57,7 +57,8 @@ __global__ __launch_bounds__(Threads) void projection_partition_kernel(Operands 
         common::Bf16Vector<Vector> values[4] = {};
         if (m0 + t < o.columns) {
             if constexpr (F == Form::PostPre) {
-                mixed_vectors<D>(o, m0 + t, d0 + col, coefficients[t], coefficients[t] + 4, values);
+                mixed_vectors<D, HasAux>(o, m0 + t, d0 + col, coefficients[t], coefficients[t] + 4,
+                                         values);
                 if constexpr (Tap) store_mean_tap(o, m0 + t, d0 + col, values);
             } else {
                 const auto value = common::Bf16Vector<Vector>::load(

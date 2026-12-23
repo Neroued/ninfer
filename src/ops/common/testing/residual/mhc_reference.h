@@ -31,6 +31,7 @@ MhcReferencePost reference_mhc_post_f64(MhcGeometry g, std::span<const std::uint
                                         std::span<const float> post, std::span<const float> mix,
                                         const Tensor& gamma, float epsilon, const Tensor* mean_tap,
                                         std::span<const float> collapse_pre_mix = {},
-                                        bool round_collapse_to_bf16             = false);
+                                        bool round_collapse_to_bf16 = false,
+                                        std::span<const std::uint16_t> aux = {});
 
 } // namespace ninfer::ops::common

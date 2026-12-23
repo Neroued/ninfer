@@ -229,7 +229,7 @@ struct Buffer {
                 out.k      = size;
                 bool radix = Tree && out.keys && size > 1024;
                 if (radix) radix_scores(keys, size);
-                publish_selection(keys, out, 1, 0, 1, radix);
+                publish_selection<Tree>(keys, out, 1, 0, 1, radix);
             } else if (!threadIdx.x)
                 *out.count = 0;
         }

@@ -74,6 +74,8 @@ struct TensorPlacement {
     LayoutRegion region;
     WeightUsage usage = WeightUsage::DirectTensor;
     WeightPrepPlan prep{};
+    // The encoded tensor and its copies retain the primary-only disk geometry.
+    std::optional<WeightGeometry> reserved_geometry{};
 };
 
 struct TensorRequest {
@@ -83,6 +85,7 @@ struct TensorRequest {
     HostAccess host_access       = HostAccess::CpuOnly;
     std::uint64_t storage_domain = 0;
     WeightUsage usage            = WeightUsage::DirectTensor;
+    std::uint32_t extra_leading_slices = 0;
 };
 
 struct MaterializationPlan {

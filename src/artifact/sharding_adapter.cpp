@@ -277,11 +277,12 @@ Binding concat_bindings(const Reader& reader, std::span<const std::string_view> 
     return merged;
 }
 
-RankTensorPlan build_rank_tensor_requests(
-    const Reader& reader, const model::RankWeightPlan& rank_plan, MemoryKind target_memory_kind,
-    std::int32_t device_id, HostAccess host_access,
-    const CompositeBindingMap* composite_bindings,
-    const std::unordered_map<std::string, Shape>* logical_shapes) {
+RankTensorPlan
+build_rank_tensor_requests(const Reader& reader, const model::RankWeightPlan& rank_plan,
+                           MemoryKind target_memory_kind, std::int32_t device_id,
+                           HostAccess host_access, const CompositeBindingMap* composite_bindings,
+                           const std::unordered_map<std::string, Shape>* logical_shapes,
+                           std::uint32_t extra_expert_slots) {
     RankTensorPlan out;
     out.assignment_request_index.resize(rank_plan.assignments.size());
     for (std::size_t i = 0; i < rank_plan.assignments.size(); ++i) {
@@ -328,8 +329,10 @@ RankTensorPlan build_rank_tensor_requests(
             continue;
         }
         out.assignment_request_index[i] = out.requests.size();
+        const bool expert_bank          = assignment.ownership == model::WeightOwnership::Expert &&
+                                 assignment.local_shape.size() == 3U;
         out.requests.push_back({std::move(*encoded), target_memory_kind, device_id, host_access, 0,
-                                assignment.usage});
+                                assignment.usage, expert_bank ? extra_expert_slots : 0U});
     }
     return out;
 }

@@ -25,7 +25,8 @@ void ParallelWeightLoader::load(const artifact::Reader& reader,
                                 MemoryKind target_memory, std::int32_t device_id,
                                 const ExecutionView* upload_exec, artifact::HostAccess host_access,
                                 const artifact::MaterializeOptions& options,
-                                const artifact::CompositeBindingMap* composite_bindings) {
+                                const artifact::CompositeBindingMap* composite_bindings,
+                                std::uint32_t extra_expert_slots) {
     entries_.clear();
     physical_groups_.clear();
     expert_index_buffers_.clear();
@@ -39,7 +40,7 @@ void ParallelWeightLoader::load(const artifact::Reader& reader,
 
     const auto tensor_plan = artifact::build_rank_tensor_requests(
         reader, rank_plan_, target_memory, device_id, host_access, composite_bindings,
-        &logical_shapes);
+        &logical_shapes, extra_expert_slots);
     omitted_count_ = tensor_plan.omitted_count;
 
     std::unique_ptr<artifact::WeightStoragePreparer> default_preparer;
@@ -173,72 +174,89 @@ Tensor ParallelWeightLoader::bind_tensor(std::string_view name) const {
                                 std::string(name));
 }
 
-ExpertBankDeviceView ParallelWeightLoader::bind_expert_bank(std::string_view gate_up_name,
-                                                            std::string_view down_name) {
-    const auto& gu_entry  = lookup(gate_up_name);
-    const auto& gu_assign = rank_plan_.assignments[gu_entry.assignment_index];
-    const auto& dn_assign = assignment(down_name);
-    const auto& gu_p      = parent(gate_up_name);
-    const auto& dn_p      = parent(down_name);
+ExpertBankDeviceView ParallelWeightLoader::bind_expert_bank(std::string_view gate_up,
+                                                            std::string_view down) {
+    return bind_bank(gate_up, {}, down, std::nullopt).bank;
+}
 
-    const auto& gu_lshape = gu_assign.local_shape;
-    const auto& dn_lshape = dn_assign.local_shape;
-    const std::uint32_t local_count = static_cast<std::uint32_t>(
-        gu_lshape.size() >= 3 ? gu_lshape[0]
-                              : (gu_p.geometry.shape.empty() ? 0U : gu_p.geometry.shape[0]));
-    const std::uint64_t gu_rows =
-        gu_lshape.size() >= 3
-            ? gu_lshape[1]
-            : (gu_p.geometry.shape.size() >= 2 ? gu_p.geometry.shape[1]
-                                               : geometry_total_rows(gu_p.geometry));
-    const std::uint64_t dn_rows =
-        dn_lshape.size() >= 3
-            ? dn_lshape[1]
-            : (dn_p.geometry.shape.size() >= 2 ? dn_p.geometry.shape[1]
-                                               : geometry_total_rows(dn_p.geometry));
+ExpertBankDeviceView ParallelWeightLoader::bind_expert_bank(std::string_view gate,
+                                                            std::string_view up,
+                                                            std::string_view down) {
+    return bind_bank(gate, up, down, std::nullopt).bank;
+}
 
-    const auto gu_layout =
-        describe_weight_bank(gu_p.geometry, WeightBankRegion{0U, local_count, gu_rows, gu_rows});
-    const auto dn_layout =
-        describe_weight_bank(dn_p.geometry, WeightBankRegion{0U, local_count, dn_rows, dn_rows});
-    ExpertBankDeviceView bank =
-        device_expert_bank(bind_weight_bank(gu_p, gu_layout), bind_weight_bank(dn_p, dn_layout));
+EplbBoundBank ParallelWeightLoader::bind_expert_bank_for_eplb(std::string_view gate_up,
+                                                              std::string_view down,
+                                                              std::uint32_t top_k) {
+    return bind_bank(gate_up, {}, down, top_k);
+}
 
-    if (gu_assign.ownership == model::WeightOwnership::Expert && !gu_assign.expert_ids.empty()) {
-        const std::uint32_t global_experts =
-            static_cast<std::uint32_t>(gu_entry.global_shape.empty() ? local_count
-                                                                     : gu_entry.global_shape[0]);
-        if (gu_assign.expert_ids != dn_assign.expert_ids) {
-            throw std::invalid_argument(
-                "ParallelWeightLoader::bind_expert_bank: gate_up/down expert_ids mismatch");
+EplbBoundBank ParallelWeightLoader::bind_expert_bank_for_eplb(std::string_view gate,
+                                                              std::string_view up,
+                                                              std::string_view down,
+                                                              std::uint32_t top_k) {
+    return bind_bank(gate, up, down, top_k);
+}
+
+EplbBoundBank ParallelWeightLoader::bind_bank(std::string_view gate, std::string_view up,
+                                              std::string_view down,
+                                              std::optional<std::uint32_t> top_k) {
+    const auto& a        = assignment(gate);
+    const auto& ids      = a.expert_ids;
+    const auto& shape    = a.local_shape;
+    const auto primaries = static_cast<std::uint32_t>(shape.at(0));
+    const auto logical =
+        ids.empty() ? primaries : static_cast<std::uint32_t>(lookup(gate).global_shape.at(0));
+    const auto matrix = [&](std::string_view name) {
+        const auto& m = assignment(name);
+        if (m.expert_ids != ids || m.local_shape.at(0) != primaries) {
+            throw std::invalid_argument("expert bank assignments differ in physical placement");
         }
-        bool identity = (global_experts == local_count);
-        if (identity) {
-            for (std::uint32_t i = 0; i < local_count; ++i) {
-                if (gu_assign.expert_ids[i] != i) {
-                    identity = false;
-                    break;
-                }
-            }
+        const auto& p    = parent(name);
+        const auto& g    = p.geometry;
+        const auto count = g.shape.size() == 3 ? static_cast<std::uint32_t>(g.shape[0]) : primaries;
+        const auto rows  = m.local_shape.size() >= 3
+                               ? m.local_shape[1]
+                               : (g.shape.size() >= 3 ? g.shape[1] : geometry_total_rows(g));
+        return bind_weight_bank(p, describe_weight_bank(g, {0, count, rows, rows}));
+    };
+    const auto gu = matrix(gate);
+    const auto dn = matrix(down);
+    auto bank  = up.empty() ? device_expert_bank(gu, dn) : device_expert_bank(gu, matrix(up), dn);
+    bank.count = logical;
+    EplbBoundBank result;
+    result.bank = bank;
+    if (top_k) {
+        const auto& ds = assignment(down).local_shape;
+        if (!*top_k || *top_k > logical || shape.size() != 3 || ds.size() != 3 ||
+            shape[2] != ds[1] || shape[1] != (up.empty() ? 2 : 1) * ds[2] ||
+            (!up.empty() && assignment(up).local_shape != shape)) {
+            throw std::invalid_argument("invalid EPLB gate/up/down dimensions or top_k");
         }
-        bank.count                  = global_experts;
-        bank.gate_up.physical_count = local_count;
-        bank.down.physical_count    = local_count;
-        if (!identity) {
-            std::vector<std::uint32_t> idx(global_experts, UINT32_MAX);
-            for (std::uint32_t slot = 0; slot < local_count; ++slot) {
-                const std::uint32_t logical = gu_assign.expert_ids[slot];
-                if (logical < global_experts) { idx[logical] = slot; }
-            }
-            DeviceBuffer dev_idx(gu_p.device_id, idx.size() * sizeof(std::uint32_t));
-            dev_idx.copy_from_host(idx.data(), dev_idx.size());
-            const auto* dev_ptr         = reinterpret_cast<const std::uint32_t*>(dev_idx.data());
-            bank.gate_up.expert_indices = dev_ptr;
-            bank.down.expert_indices    = dev_ptr;
-            expert_index_buffers_.push_back(std::move(dev_idx));
-        }
+        const auto storage = [&](std::string_view name) {
+            return materialized_.mutable_device_span(lookup(name).storage_id.value());
+        };
+        result = describe_eplb_bank(bank, static_cast<std::uint32_t>(ds[1]),
+                                    static_cast<std::uint32_t>(ds[2]), *top_k, storage(gate),
+                                    up.empty() ? MemorySpan{} : storage(up), storage(down));
     }
-    return bank;
+    // EPLB always needs an address-stable mapping, including identity placement at startup.
+    bool identity = logical == primaries;
+    for (std::size_t i = 0; identity && i < ids.size(); ++i) { identity = ids[i] == i; }
+    if (top_k || !identity) {
+        auto& idx = result.initial_logical_to_physical;
+        idx.assign(logical, eplb::kInvalidSlot);
+        for (std::uint32_t i = 0; i < primaries; ++i) { idx.at(ids.empty() ? i : ids.at(i)) = i; }
+        DeviceBuffer indices(bank.device_id, idx.size() * sizeof(std::uint32_t));
+        indices.copy_from_host(idx.data(), indices.size());
+        result.logical_to_physical_dev     = indices.span();
+        const auto* ptr                    = reinterpret_cast<const std::uint32_t*>(indices.data());
+        result.bank.gate_up.expert_indices = ptr;
+        result.bank.down.expert_indices    = ptr;
+        if (!up.empty()) result.bank.up.expert_indices = ptr;
+        expert_index_buffers_.push_back(std::move(indices));
+    }
+    return result;
 }
 
 std::vector<std::string>

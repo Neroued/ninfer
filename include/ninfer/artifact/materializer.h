@@ -63,6 +63,12 @@ public:
     [[nodiscard]] const WeightParent& parent(StorageId id, MemoryKind memory_kind,
                                              std::int32_t device_id = -1) const;
 
+    // Includes target-prepared planes and any reserved slots. Device matrix scalars live
+    // inside this allocation at geometry.matrix_scale_offset. WeightParent::matrix_scales
+    // borrows the host startup snapshot and does not track subsequent device migrations.
+    [[nodiscard]] MemorySpan mutable_device_span(StorageId id);
+    [[nodiscard]] MemorySpan mutable_device_matrix_scales_span(StorageId id);
+
     [[nodiscard]] const MaterializationStats& stats() const noexcept { return stats_; }
 
 private:
@@ -71,6 +77,7 @@ private:
 
     struct TensorStorage {
         std::vector<float> matrix_scales;
+        MemorySpan device_bytes{};
         std::optional<WeightParent> device;
         std::optional<WeightParent> host;
     };

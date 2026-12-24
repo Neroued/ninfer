@@ -3,6 +3,7 @@
 #include "ninfer/artifact/reader.h"
 
 #include <algorithm>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -98,6 +99,7 @@ MaterializationPlan plan_materialization(const Reader& reader,
     std::vector<std::uint64_t> domains;
     std::vector<WeightUsage> device_usages;
     std::vector<WeightPrepPlan> device_preps;
+    std::vector<std::optional<WeightGeometry>> reservations;
     bool has_device = false;
     for (const auto& request : requests) {
         const auto& preparation = request.tensor.preparation;
@@ -105,13 +107,25 @@ MaterializationPlan plan_materialization(const Reader& reader,
             out.preparation_read_bytes = checked_add(
                 out.preparation_read_bytes, preparation->read_bytes, "encoded preparation reads");
         }
+        const auto& primary = request.tensor.geometry;
+        std::optional<WeightGeometry> expanded;
+        if (request.extra_leading_slices) {
+            if (request.memory_kind != MemoryKind::Device || primary.shape.size() != 3 ||
+                primary.layout == QuantLayout::Csf32 ||
+                primary.shape[0] > UINT32_MAX - request.extra_leading_slices) {
+                throw std::invalid_argument("extra slots require a fixed-stride 3D device bank");
+            }
+            auto shape = primary.shape;
+            shape[0] += request.extra_leading_slices;
+            expanded = weight_geometry(primary.format, primary.layout, shape);
+        }
+        const auto& allocated = expanded ? *expanded : primary;
         WeightPrepPlan req_prep{};
         if (request.memory_kind == MemoryKind::Device && storage_preparer != nullptr) {
-            req_prep =
-                storage_preparer->plan_device_weight(request.tensor.geometry, request.usage);
+            req_prep = storage_preparer->plan_device_weight(allocated, request.usage);
         } else {
-            req_prep.total_bytes = request.tensor.geometry.bytes;
-            req_prep.alignment   = request.tensor.geometry.alignment;
+            req_prep.total_bytes = allocated.bytes;
+            req_prep.alignment   = allocated.alignment;
         }
         const auto key =
             tensor_hash(request.tensor) ^ std::hash<std::uint64_t>{}(request.storage_domain);
@@ -120,6 +134,8 @@ MaterializationPlan plan_materialization(const Reader& reader,
         for (auto it = begin; it != end; ++it) {
             const auto idx = it->second.index;
             if (domains[idx] != request.storage_domain ||
+                reservations[idx].has_value() != expanded.has_value() ||
+                (expanded && reservations[idx]->shape != expanded->shape) ||
                 !same_tensor(out.tensors[idx], request.tensor)) {
                 continue;
             }
@@ -136,6 +152,7 @@ MaterializationPlan plan_materialization(const Reader& reader,
             catalog.emplace(key, id);
             out.tensors.push_back(request.tensor);
             domains.push_back(request.storage_domain);
+            reservations.push_back(std::move(expanded));
             host.push_back(false);
             registered.push_back(false);
             device.push_back(false);
@@ -189,13 +206,15 @@ MaterializationPlan plan_materialization(const Reader& reader,
         }
         if (device[i]) {
             auto prep = device_preps[i];
-            prep.total_bytes = std::max<std::uint64_t>(g.bytes, prep.total_bytes);
+            auto& reserved   = reservations[i];
+            prep.total_bytes = std::max(reserved ? reserved->bytes : g.bytes, prep.total_bytes);
             prep.alignment   = std::max<std::uint64_t>(g.alignment, prep.alignment);
             out.device_objects.push_back(
                 {{i},
                  device_layout.add(prep.total_bytes, prep.alignment, "device tensor"),
                  device_usages[i],
-                 prep});
+                 prep,
+                 std::move(reserved)});
             out.device_alignment =
                 std::max(out.device_alignment, static_cast<std::size_t>(prep.alignment));
             out.max_prep_scratch_bytes =

@@ -1,0 +1,188 @@
+#include <doctest.h>
+
+#include "common/parallel_weights.h"
+#include "ninfer/core/memory_planner.h"
+
+#include <array>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
+
+namespace {
+using namespace ninfer;
+using models::common::describe_eplb_bank;
+
+struct BankFile {
+    std::filesystem::path path = std::filesystem::temp_directory_path() /
+                                 ("ninfer-bank-" + std::to_string(::getpid()) + ".ninfer");
+
+    BankFile() {
+        constexpr std::string_view json = R"({
+            "files":[{"path":null,"payload_bytes":4096}],
+            "objects":[{"id":"bank","kind":"tensor","shape":[4,8,16],"format":"bf16",
+                        "layout":"contiguous_le_v1","offset":0,"bytes":1024}],
+            "components":{"text":{"config":{},"resources":{}}},
+            "bindings":{"gate":{"object":"bank"}},"uses":[],"metadata":{}})";
+        std::vector<std::byte> data(artifact::kPayloadAlignment + 4096);
+        std::copy(artifact::kEntryMagic.begin(), artifact::kEntryMagic.end(), data.begin());
+        const std::uint64_t size = json.size();
+        std::memcpy(data.data() + 8, &size, sizeof(size));
+        data[16] = std::byte{1};
+        std::memcpy(data.data() + 32, json.data(), json.size());
+        std::ofstream(path, std::ios::binary)
+            .write(reinterpret_cast<const char*>(data.data()),
+                   static_cast<std::streamsize>(data.size()));
+    }
+
+    ~BankFile() { std::filesystem::remove(path); }
+};
+
+struct PanelPreparer final : artifact::WeightStoragePreparer {
+    artifact::WeightPrepPlan plan_device_weight(const WeightGeometry& g,
+                                                WeightUsage usage) const override {
+        if (usage != WeightUsage::ExpertBank) throw std::invalid_argument("expected expert bank");
+        PreparedWeightMeta panel{};
+        panel.storage_tag  = 23;
+        panel.code_stride  = 512;
+        panel.scale_stride = 64;
+        panel.code_bytes   = panel.code_stride * g.shape[0];
+        panel.scale_bytes  = panel.scale_stride * g.shape[0];
+        panel.scale_offset = panel.code_bytes;
+        panel.total_bytes  = panel.code_bytes + panel.scale_bytes;
+        return {panel.total_bytes, 256, 0, panel};
+    }
+
+    void prepare_device_weight(const WeightParent&, WeightUsage, MemorySpan, MemorySpan,
+                               const ExecutionView&) const override {}
+};
+
+struct Matrix {
+    std::vector<std::byte> bytes;
+    std::vector<float> scales;
+    WeightParent parent{};
+    WeightBankView view{};
+
+    Matrix(QType format, QuantLayout layout, std::uint64_t rows, std::uint64_t cols,
+           PreparedWeightMeta panel = {}) {
+        const auto g = weight_geometry(format, layout, std::array<std::uint64_t, 3>{4, rows, cols});
+        bytes.resize(std::max(g.bytes, panel.total_bytes));
+        scales.resize(g.matrix_scale_count, 1.0F);
+        parent = {g, MemoryKind::Device, 0, bytes.data(), scales, panel};
+        view   = bind_weight_bank(parent, describe_weight_bank(g, {0, 4, rows, rows}));
+    }
+
+    MemorySpan span() { return {bytes.data(), bytes.size(), MemoryKind::Device, 0}; }
+};
+
+TEST_CASE("Zone 1 charges reserved expert slots once and preserves primary-only reads") {
+    BankFile file;
+    artifact::Reader reader(file.path);
+    model::RankWeightPlan weights;
+    auto& m       = weights.assignments.emplace_back();
+    m.name        = "gate";
+    m.ownership   = model::WeightOwnership::Expert;
+    m.local_shape = {2, 8, 16};
+    m.expert_ids  = {0, 2};
+    m.usage       = WeightUsage::ExpertBank;
+    auto requests =
+        artifact::build_rank_tensor_requests(reader, weights, MemoryKind::Device, 0,
+                                             artifact::HostAccess::CpuOnly, nullptr, nullptr, 2)
+            .requests;
+    REQUIRE(requests.size() == 1);
+    REQUIRE(requests[0].extra_leading_slices == 2);
+    requests.push_back(requests.front());
+    PanelPreparer panel;
+    for (bool prepare : {false, true}) {
+        CAPTURE(prepare);
+        auto plan =
+            artifact::plan_materialization(reader, requests, {}, prepare ? &panel : nullptr);
+        REQUIRE(plan.device_objects.size() == 1);
+        const auto per_slot = prepare ? 576U : 256U;
+        CHECK(plan.device_capacity_bytes == 4 * per_slot);
+        std::size_t reads = 0;
+        for (const auto& c : plan.tensors.front().copies) reads += c.bytes * c.count;
+        CHECK(reads == 512);
+        StartupMemoryPlanner planner({1ULL << 30, 1ULL << 30, 1ULL << 32, 1ULL << 32, false}, {});
+        planner.record_device_alloc(MemoryAllocCategory::Zone1Weights, plan.device_capacity_bytes);
+        CHECK(planner.report().zone1_weights_device == 4 * per_slot);
+        if (prepare) {
+            const auto meta = plan.device_objects[0].prep.meta;
+            Matrix gate(QType::BF16, QuantLayout::Contiguous, 8, 16, meta);
+            Matrix down(QType::BF16, QuantLayout::Contiguous, 16, 4, meta);
+            const auto bound = describe_eplb_bank(device_expert_bank(gate.view, down.view), 16, 4,
+                                                  2, gate.span(), {}, down.span());
+            CHECK(bound.signature.prepared_storage_tag == 23);
+            CHECK(bound.slot_payload.slot_bytes == 2 * per_slot);
+            CHECK(bound.slot_payload.planes[1].slot_ptr(3) == gate.bytes.data() + 2048 + 3 * 64);
+        }
+    }
+    requests[1].extra_leading_slices = 0;
+    auto mixed                       = artifact::plan_materialization(reader, requests);
+    CHECK(mixed.requests[0] != mixed.requests[1]);
+    CHECK(mixed.device_capacity_bytes == 1536);
+    requests[0].tensor.geometry.layout = QuantLayout::Csf32;
+    CHECK_THROWS_AS((void)artifact::plan_materialization(reader, requests), std::invalid_argument);
+}
+
+TEST_CASE("EPLB complete matrix payloads include every fixed-stride plane") {
+    constexpr std::size_t h = 512, i = 256, n = h * i;
+
+    struct Case {
+        QType format;
+        QuantLayout layout;
+        std::size_t matrix_planes, bytes;
+        bool split   = false;
+        bool scalars = false;
+    };
+
+    const Case cases[] = {
+        {QType::BF16, QuantLayout::Contiguous, 1, 6 * n},
+        {QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4, 3, 3 * n * 9 / 16 + 8, false, true},
+        {QType::NVFP4_MUL, QuantLayout::BatchedBlockScaleK16M128x4, 3, 3 * n * 9 / 16 + 8, false,
+         true},
+        {QType::FP8_E4M3FN_BLOCK128X128_BF16, QuantLayout::BlockScaleM128K128, 2,
+         3 * n + 3 * n / 8192},
+        {QType::FP8_E4M3FN_BLOCK128X128_FP32, QuantLayout::BlockScaleM128K128, 2,
+         3 * n + 3 * n / 4096},
+        {QType::FP8_E4M3FN_BLOCK64X64_BF16, QuantLayout::BlockScaleM64K64, 2, 3 * n + 3 * n / 2048},
+        {QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale, 2, 3 * n + 2 * (2 * i + h)},
+        {QType::MXFP8, QuantLayout::RowGroupScale, 2, 3 * n * 33 / 32},
+        {QType::FP4_E2M1_G256_FP32, QuantLayout::RowGroupScale, 2, 3 * n / 2 + 3 * n / 64},
+        {QType::INT4_ROW_FP32, QuantLayout::RowScale, 2, 3 * n / 2 + 4 * (2 * i + h)},
+        {QType::EXL3_MUL1_B2, QuantLayout::Exl3TileNMajor, 3, 3 * (n / 4 + 2 * (h + i)), true},
+        {QType::EXL3_MUL1_B3, QuantLayout::Exl3TileKMajor, 3, 3 * (3 * n / 8 + 2 * (h + i)), true},
+        {QType::EXL3_MUL1_B4, QuantLayout::Exl3TileNMajor, 3, 3 * (n / 2 + 2 * (h + i)), true},
+    };
+    for (const auto& c : cases) {
+        CAPTURE(c.format);
+        Matrix gate(c.format, c.layout, c.split ? i : 2 * i, h);
+        Matrix up(c.format, c.layout, i, h);
+        Matrix down(c.format, c.layout, h, i);
+        auto bank           = c.split ? device_expert_bank(gate.view, up.view, down.view)
+                                      : device_expert_bank(gate.view, down.view);
+        bank.count          = 8;
+        const auto describe = [&] {
+            return describe_eplb_bank(bank, h, i, 2, gate.span(), up.span(), down.span());
+        };
+        const auto r = describe();
+        const eplb::MoeLayerSignature expected{c.format, c.layout, c.format,  c.layout, 0, h, i, 8,
+                                               2,        c.split,  c.scalars, c.bytes};
+        CHECK(r.signature == expected);
+        CHECK(r.slot_payload.slot_count == 4);
+        CHECK(r.slot_payload.plane_count == c.matrix_planes * (c.split ? 3 : 2));
+        CHECK(r.slot_payload.slot_bytes == c.bytes);
+        if (c.scalars) {
+            CHECK(r.slot_payload.planes[2].exact_bytes == sizeof(float));
+            CHECK(r.slot_payload.planes[2].slot_ptr(3) ==
+                  gate.bytes.data() + gate.bytes.size() - 4);
+        }
+        std::uint64_t offsets[8]{};
+        bank.down.offsets = offsets;
+        CHECK_THROWS_AS((void)describe(), std::invalid_argument);
+        bank.down.offsets                      = nullptr;
+        (c.split ? bank.up : bank.down).layout = QuantLayout::Csf32;
+        CHECK_THROWS_AS((void)describe(), std::invalid_argument);
+    }
+}
+} // namespace

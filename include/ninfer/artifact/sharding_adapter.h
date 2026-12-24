@@ -41,8 +41,9 @@ using CompositeBindingMap = std::unordered_map<std::string, Binding>;
 [[nodiscard]] RankTensorPlan
 build_rank_tensor_requests(const Reader& reader, const model::RankWeightPlan& rank_plan,
                            MemoryKind target_memory_kind, std::int32_t device_id = -1,
-                           HostAccess host_access = HostAccess::CpuOnly,
+                           HostAccess host_access                        = HostAccess::CpuOnly,
                            const CompositeBindingMap* composite_bindings = nullptr,
-                           const std::unordered_map<std::string, Shape>* logical_shapes = nullptr);
+                           const std::unordered_map<std::string, Shape>* logical_shapes = nullptr,
+                           std::uint32_t extra_expert_slots                             = 0);
 
 } // namespace ninfer::artifact

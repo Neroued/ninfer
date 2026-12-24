@@ -299,12 +299,26 @@ TEST_CASE("Incremental transfer budget, exact wake, pure ROI and free stale evic
     CHECK(r.proposed_makespan_us ==
           doctest::Approx(evaluate_placement_makespan_us(p, c, prob, 256)));
     opts.max_moves = 0;
+    // Unified pool preserves dormant Prefill replicas across low-batch Decode windows...
+    CHECK_FALSE(plan_incremental_bounded(p, c, prob, 1, opts).accepted);
+    // ...and evicts them at zero transfer cost when domain drift cools them even at peak load.
+    auto drifted   = prob;
+    drifted[0]     = .001;
+    auto drift_ev  = plan_incremental_bounded(p, c, drifted, 1, opts);
+    REQUIRE(drift_ev.accepted);
+    CHECK(drift_ev.plan.transfer_slots == 0);
+    CHECK(drift_ev.evicted_count == 1);
+    CHECK(build_transfer_rounds(drift_ev.plan).empty());
+    CHECK(drift_ev.plan.next_expert_owners[0].size() == 1);
+    // Dedicated PD pools evaluate eviction directly at the pool's active token count.
+    opts.pool_mode = EplbPoolMode::PdDecode;
     r              = plan_incremental_bounded(p, c, prob, 1, opts);
     REQUIRE(r.accepted);
     CHECK(r.plan.transfer_slots == 0);
     CHECK(r.evicted_count == 1);
     CHECK(build_transfer_rounds(r.plan).empty());
     CHECK(r.plan.next_expert_owners[0].size() == 1);
+    opts.pool_mode         = EplbPoolMode::Unified;
     opts.max_moves         = 2;
     opts.allow_replication = false;
     prob[1]                = .65;

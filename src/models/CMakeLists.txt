@@ -14,6 +14,7 @@ if(TARGET ninfer_ops_base AND TARGET ninfer_ops_linear AND TARGET ninfer_ops_moe
     PUBLIC
       ninfer_artifact
       ninfer_comm
+      ninfer_eplb
       ninfer_model_contract
       ninfer_context
       ninfer_device

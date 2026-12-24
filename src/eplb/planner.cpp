@@ -371,9 +371,14 @@ IncrementalPlanResult plan_incremental_bounded(const Placement& current, const C
     auto p                     = current;
     auto& plan                 = result.plan;
     result.current_makespan_us = evaluate_placement_makespan_us(current, c, probs, tokens);
+    // In Unified pool mode, dormant Prefill replicas must not be evicted merely because the
+    // recent window happened to be low-batch Decode; only evict if cold even at peak load.
+    const double evict_tokens = opts.pool_mode == EplbPoolMode::Unified
+                                    ? std::max(tokens, opts.peak_tokens_for_unified)
+                                    : tokens;
     for (Id e = 0; e < p.num_global_experts; ++e) {
         auto& owners = p.expert_owners[e];
-        while (owners.size() > 1 && probs[e] * tokens / (owners.size() - 1) < .65 * c.n_split) {
+        while (owners.size() > 1 && probs[e] * evict_tokens / (owners.size() - 1) < .65 * c.n_split) {
             const Rank b = owners.back();
             const Id y   = slot_of(p, b, e);
             plan.moves.push_back({EplbMoveKind::EvictReplica, e, owners.front(),

@@ -47,7 +47,7 @@ std::string from_bytes(std::span<const std::byte> b) {
 
 TEST_CASE("DeploymentConfig TOML parsing, 8-axis topology build, and digest sensitivity") {
     const std::string toml = R"(
-master_host = "192.168.100.50"
+master_host = "198.51.100.50"
 bootstrap_port = 29500
 control_mux_port = 29501
 comm_backend = "roce_verbs"
@@ -67,7 +67,7 @@ vocab_tp = 2
 node_id = 0
 clique_id = 0
 host = "192.168.1.50"
-data_ip = "192.168.100.50"
+data_ip = "198.51.100.50"
 rdma_hcas = "rocep1s0f0,roceP2p1s0f0"
 devices = ["0"]
 local = true
@@ -76,14 +76,14 @@ local = true
 node_id = 1
 clique_id = 1
 host = "192.168.1.51"
-data_ip = "192.168.100.51"
+data_ip = "198.51.100.51"
 rdma_hcas = "rocep1s0f0,roceP2p1s0f0"
 devices = ["0"]
 local = false
 )";
 
     const auto cfg  = parse_deployment_toml(toml);
-    CHECK(cfg.master_host == "192.168.100.50");
+    CHECK(cfg.master_host == "198.51.100.50");
     CHECK(cfg.comm_policy.mode == comm::CommSelectionMode::Explicit);
     CHECK(cfg.comm_policy.backend_name == "roce_verbs");
     REQUIRE(cfg.nodes.size() == 2);
@@ -760,7 +760,7 @@ tp = 1
 stage_layer_counts = [40, 24]
 
 [node_defaults]
-ssh_user = "neroued"
+ssh_user = "ninfer"
 env = { NCCL_IB_DISABLE = "1", COMMON = "yes" }
 
 [[nodes]]
@@ -770,8 +770,8 @@ clique_id = 0
 host = "192.168.1.10"
 devices = [0]
 numa_nodes = [0]
-artifact = "/home/neroued/ninfer/out/qwen3_6_27b_nvfp4.ninfer"
-worker_binary = "/home/neroued/ninfer-v2/build/rtx5090-release/apps/ninfer-worker"
+artifact = "/opt/ninfer/models/qwen3_6_27b_nvfp4.ninfer"
+worker_binary = "/opt/ninfer/build/rtx5090-release/apps/ninfer-worker"
 env = { NCCL_SOCKET_IFNAME = "eth0" }
 
 [[nodes]]
@@ -783,8 +783,8 @@ ssh_port = 2222
 control_port = 29611
 devices = [0]
 numa_nodes = [1]
-artifact = "/home/neroued/models/Qwen3.5-NInfer/qwen3_6_27b_nvfp4.ninfer"
-worker_binary = "/home/neroued/ninfer-v2/build/spark-release/apps/ninfer-worker"
+artifact = "/opt/ninfer/models/Qwen3.5-NInfer/qwen3_6_27b_nvfp4.ninfer"
+worker_binary = "/opt/ninfer/build/spark-release/apps/ninfer-worker"
 env = { NCCL_SOCKET_IFNAME = "enP7s7", COMMON = "override" }
 )";
 
@@ -800,9 +800,9 @@ env = { NCCL_SOCKET_IFNAME = "enP7s7", COMMON = "override" }
     CHECK(cfg.parallel.stage_layers[1].end == 64U);
 
     REQUIRE(cfg.nodes.size() == 2U);
-    CHECK(cfg.nodes[0].artifact_path == "/home/neroued/ninfer/out/qwen3_6_27b_nvfp4.ninfer");
-    CHECK(cfg.nodes[1].artifact_path == "/home/neroued/models/Qwen3.5-NInfer/qwen3_6_27b_nvfp4.ninfer");
-    CHECK(cfg.nodes[1].ssh_user == "neroued");
+    CHECK(cfg.nodes[0].artifact_path == "/opt/ninfer/models/qwen3_6_27b_nvfp4.ninfer");
+    CHECK(cfg.nodes[1].artifact_path == "/opt/ninfer/models/Qwen3.5-NInfer/qwen3_6_27b_nvfp4.ninfer");
+    CHECK(cfg.nodes[1].ssh_user == "ninfer");
     CHECK(cfg.nodes[1].ssh_port == 2222U);
     CHECK(cfg.nodes[1].control_port == 29611U);
 
@@ -1087,7 +1087,7 @@ TEST_CASE("WorkerRuntimeSpec binary codec + Bootstrap NodeProxy registration & F
     CHECK(resolve_local_bootstrap_host("") == "127.0.0.1");
     CHECK(resolve_local_bootstrap_host("0.0.0.0") == "127.0.0.1");
     CHECK(resolve_local_bootstrap_host("::") == "127.0.0.1");
-    CHECK(resolve_local_bootstrap_host("192.168.100.50") == "192.168.100.50");
+    CHECK(resolve_local_bootstrap_host("198.51.100.50") == "198.51.100.50");
     BootstrapCoordinator specific_coord("127.0.0.2", 0, 1, kDigest);
     specific_coord.start();
     BootstrapClient specific_client;

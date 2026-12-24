@@ -61,7 +61,7 @@ private:
     std::atomic<bool> l2_offload_busy_{false};
 };
 
-// Abstract DMA / RDMA / IXLink transfer transport hook.
+// Abstract DMA / RDMA / interconnect transfer transport hook.
 class TransferSubmitter {
 public:
     virtual ~TransferSubmitter() = default;

@@ -604,7 +604,7 @@ TEST_CASE("Qwen4 PLE placement policy follows physical memory boundaries across 
     const auto res        = load_embedded_resources(reader);
     const auto ple_params = ple::load_lookup_parameters(reader, cfg.text, res.ple_hash_controls);
 
-    // 8-GPU single-node discrete topology (e.g. 8x ivcore30 or 8x H200 with DP=2, TP=4)
+    // 8-GPU single-node discrete topology (e.g. 8x H200 with DP=2, TP=4)
     model::ParallelConfig pcfg{};
     pcfg.dp_size        = 2U;
     pcfg.tp_size        = 4U;

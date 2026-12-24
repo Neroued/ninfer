@@ -70,7 +70,7 @@ enum class DType : std::uint8_t {
     return (bits >= 8 && (bits % 8) == 0) ? (bits / 8) : 0;
 }
 
-// On-disk v3 .ninfer quantization formats (synced across CUDA / Blackwell / Spark / TG-V300).
+// On-disk v3 .ninfer quantization formats (synced across CUDA / Blackwell / Spark and external targets).
 enum class QType : std::uint16_t {
     Q4_G64_FP16                  = 0,
     Q5_G64_FP16                  = 1,

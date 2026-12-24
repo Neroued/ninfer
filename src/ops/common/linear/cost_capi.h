@@ -9,7 +9,7 @@ extern "C" {
 
 #define NINFER_LINEAR_COST_CAPI_VERSION 3
 #define NINFER_COST_ARCH_SM12X 1
-#define NINFER_COST_ARCH_IVCORE30 2
+/* Downstream targets define distinct nonzero arch IDs in target-local headers. */
 
 /* Numeric enum values follow types.h, activation_packet.h and routing_types.h.
  * All arrays use natural alignment. No pointers are retained across calls. */

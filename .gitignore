@@ -60,4 +60,5 @@ out/
 .DS_Store
 .chatgpt/
 .claude/settings.local.json
+.codex/
 *.toml

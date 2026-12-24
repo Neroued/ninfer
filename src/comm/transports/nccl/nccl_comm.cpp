@@ -122,7 +122,7 @@ public:
                                                      static_cast<int>(rank_), &config);
         wait_ready(status, deadline, "ncclCommInitRankConfig");
 
-        // Probe NCCL/ixCCL Device API (intra-node LSA / inter-node GIN) for zero-host-sync A2A.
+        // Probe NCCL Device API (intra-node LSA / inter-node GIN) for zero-host-sync A2A.
         device_varlen_ = nccl_detail::try_init_device_varlen(
             comm_, rank_, static_cast<std::uint32_t>(description_.members.size()), device_id_);
     }
@@ -349,7 +349,7 @@ public:
         }
         if (!device_varlen_) {
             throw std::logic_error(
-                "NcclCollectiveGroup::variable_all_to_all requires NCCL/ixCCL Device API "
+                "NcclCollectiveGroup::variable_all_to_all requires NCCL Device API "
                 "(LSA or GIN); host-synced fallbacks are prohibited. Use ep_dense_agrs or a "
                 "native device-varlen transport.");
         }

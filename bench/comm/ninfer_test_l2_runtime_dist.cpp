@@ -79,7 +79,7 @@ std::vector<std::byte> str_bytes(std::string_view s) {
 int main(int argc, char** argv) {
     try {
         std::uint32_t rank       = 0;
-        std::string master       = "192.168.100.50";
+        std::string master       = "127.0.0.1";
         std::uint16_t port       = 29660;
         std::string backend      = "roce_verbs";
         bool intra_node          = false;

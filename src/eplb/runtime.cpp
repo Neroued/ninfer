@@ -2,8 +2,10 @@
 
 #include "ninfer/core/buffer.h"
 #include "ninfer/core/device.h"
+#include "ninfer/core/log.h"
 #include "ninfer/core/transfer.h"
 
+#include <cstdio>
 #include <cstring>
 #include <numeric>
 #include <stdexcept>
@@ -432,8 +434,22 @@ struct EplbRuntime::Impl {
                 case EplbMoveKind::EvictReplica: ++stats.replicas_evicted; break;
                 }
             }
+            const auto committed_id    = pending->plan_id;
+            const auto committed_layer = pending->layer_id;
+            const auto committed_epoch = pending->target_epoch;
+            const auto committed_slots = pending->transfer_slots;
+            const auto committed_gain  = pending->expected_gain_us;
             pending.reset();
             ++stats.plans_committed;
+            if (!cfg.ep_rank) {
+                char cbuf[192];
+                std::snprintf(cbuf, sizeof(cbuf),
+                              "eplb_commit plan_id=%llu layer=%u epoch=%llu slots=%u gain_us=%.2f",
+                              static_cast<unsigned long long>(committed_id), committed_layer,
+                              static_cast<unsigned long long>(committed_epoch), committed_slots,
+                              committed_gain);
+                log::info("eplb", cbuf);
+            }
         }
     }
 };

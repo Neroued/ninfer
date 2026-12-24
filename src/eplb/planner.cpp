@@ -494,7 +494,9 @@ IncrementalPlanResult plan_incremental_bounded(const Placement& current, const C
         const double step_gain     = result.current_makespan_us - step_makespan;
         const double step_net =
             step_gain * opts.amort_horizon - opts.roi_factor * plan.transfer_slots * opts.slot_tax_us;
-        if (step_net >= 0.0 && step_net > best_net_roi) {
+        if (step_net >= 0.0 &&
+            step_gain >= opts.min_relative_gain * result.current_makespan_us &&
+            step_net > best_net_roi) {
             best_net_roi        = step_net;
             best_makespan       = step_makespan;
             best_transfer_slots = plan.transfer_slots;

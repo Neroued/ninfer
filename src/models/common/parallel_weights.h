@@ -8,6 +8,7 @@
 #include "ninfer/core/weight.h"
 #include "ninfer/core/weight_bank.h"
 #include "ninfer/core/weight_view.h"
+#include "ninfer/eplb/types.h"
 #include "ninfer/model/sharding.h"
 #include "ninfer/model/topology.h"
 #include "ninfer/ops/activation_packet.h"
@@ -17,6 +18,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -38,6 +40,78 @@ struct DenseMlpWeights {
     ProjWeight down;    // [H, local_I]
 };
 
+struct EplbBoundBank {
+    ExpertBankDeviceView bank{};
+    eplb::MoeLayerSignature signature{};
+    eplb::ExpertSlotPayload slot_payload{};
+    MemorySpan logical_to_physical_dev{};
+    std::vector<std::uint32_t> initial_logical_to_physical;
+};
+
+// Bind whole physical matrices only. Their affine device strides include any target
+// panel padding, but never the gap between different planes. No device access required.
+[[nodiscard]] inline EplbBoundBank describe_eplb_bank(ExpertBankDeviceView bank,
+                                                      std::uint32_t hidden_size,
+                                                      std::uint32_t local_inter_size,
+                                                      std::uint32_t top_k, MemorySpan gate,
+                                                      MemorySpan up, MemorySpan down) {
+    EplbBoundBank result;
+    result.bank          = bank;
+    auto& payload        = result.slot_payload;
+    payload.device_id    = bank.device_id;
+    payload.slot_count   = bank.gate_up.physical_count;
+    auto& sig            = result.signature;
+    sig.gate_up_format   = bank.gate_up.format;
+    sig.gate_up_layout   = bank.gate_up.layout;
+    sig.down_format      = bank.down.format;
+    sig.down_layout      = bank.down.layout;
+    sig.hidden_size      = hidden_size;
+    sig.local_inter_size = local_inter_size;
+    sig.global_experts   = bank.count;
+    sig.top_k            = top_k;
+    sig.split_gate_up    = bank.up.codes != nullptr;
+    const auto append    = [&](const ExpertMatrixDeviceView& m, MemorySpan storage) {
+        if (m.layout == QuantLayout::Csf32 || m.offsets || !m.codes || !m.physical_count ||
+            m.physical_count != payload.slot_count) {
+            throw std::invalid_argument("EPLB requires fixed-stride expert matrices");
+        }
+        if (m.prepared.storage_tag) {
+            if (sig.prepared_storage_tag && sig.prepared_storage_tag != m.prepared.storage_tag) {
+                throw std::invalid_argument("EPLB bank has incompatible prepared storage tags");
+            }
+            sig.prepared_storage_tag = m.prepared.storage_tag;
+        }
+        const auto plane = [&](const std::byte* ptr, std::uint64_t stride) {
+            if (!ptr) return;
+            const auto offset = reinterpret_cast<std::uintptr_t>(ptr) -
+                                reinterpret_cast<std::uintptr_t>(storage.data);
+            if (!stride || offset > storage.bytes ||
+                stride > (storage.bytes - offset) / payload.slot_count ||
+                storage.device_id != bank.device_id || storage.kind != bank.memory_kind) {
+                throw std::invalid_argument("EPLB plane exceeds its mutable bank storage");
+            }
+            payload.planes[payload.plane_count++] = {storage.data + offset, stride, stride,
+                                                     storage.kind, storage.device_id};
+            payload.slot_bytes += stride;
+        };
+        plane(m.codes, m.code_stride);
+        plane(m.high, m.high_stride);
+        plane(m.scales, m.scale_stride);
+        if (m.matrix_scales) {
+            if (m.physical_count > 1 && m.matrix_scale_stride != 1) {
+                throw std::invalid_argument("EPLB requires one matrix scalar per physical slot");
+            }
+            sig.has_matrix_scales = true;
+            plane(reinterpret_cast<const std::byte*>(m.matrix_scales), sizeof(float));
+        }
+    };
+    append(bank.gate_up, gate);
+    if (sig.split_gate_up) append(bank.up, up);
+    append(bank.down, down);
+    sig.slot_bytes = payload.slot_bytes;
+    return result;
+}
+
 // Platform-agnostic L2 parallel weight loader shared across all models (Qwen3.5/Qwen4/GLM/Inkling2).
 // Chains: plan_rank_weights -> build_rank_tensor_requests (skipping Omitted) ->
 //         plan_materialization -> materialize (+ target WeightStoragePreparer).
@@ -50,10 +124,11 @@ public:
     void load(const artifact::Reader& reader, const model::ExecutionTopology& topology,
               model::RankId rank_id, std::span<const model::WeightParamSpec> params,
               MemoryKind target_memory, std::int32_t device_id,
-              const ExecutionView* upload_exec = nullptr,
-              artifact::HostAccess host_access = artifact::HostAccess::CpuOnly,
+              const ExecutionView* upload_exec            = nullptr,
+              artifact::HostAccess host_access            = artifact::HostAccess::CpuOnly,
               const artifact::MaterializeOptions& options = {},
-              const artifact::CompositeBindingMap* composite_bindings = nullptr);
+              const artifact::CompositeBindingMap* composite_bindings = nullptr,
+              std::uint32_t extra_expert_slots                        = 0);
 
     [[nodiscard]] bool owns(std::string_view name) const noexcept;
     [[nodiscard]] const model::RankWeightAssignment& assignment(std::string_view name) const;
@@ -77,6 +152,17 @@ public:
     [[nodiscard]] ExpertBankDeviceView bind_expert_bank(std::string_view gate_up_name,
                                                         std::string_view down_name);
 
+    [[nodiscard]] ExpertBankDeviceView bind_expert_bank(std::string_view gate_name,
+                                                        std::string_view up_name,
+                                                        std::string_view down_name);
+    [[nodiscard]] EplbBoundBank bind_expert_bank_for_eplb(std::string_view gate_up_name,
+                                                          std::string_view down_name,
+                                                          std::uint32_t top_k);
+    [[nodiscard]] EplbBoundBank bind_expert_bank_for_eplb(std::string_view gate_name,
+                                                          std::string_view up_name,
+                                                          std::string_view down_name,
+                                                          std::uint32_t top_k);
+
     // Returns all parameter names in this plan that share the same underlying artifact object_id.
     [[nodiscard]] std::vector<std::string> physical_group_members(std::string_view name) const;
 
@@ -94,6 +180,10 @@ public:
     }
 
 private:
+    [[nodiscard]] EplbBoundBank bind_bank(std::string_view gate, std::string_view up,
+                                          std::string_view down,
+                                          std::optional<std::uint32_t> top_k);
+
     struct ParamEntry {
         std::size_t assignment_index = 0;
         std::optional<artifact::StorageId> storage_id;

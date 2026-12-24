@@ -270,6 +270,52 @@ void validate_matrix_scales(std::span<float> values, const std::string& name) {
     }
 }
 
+#if NINFER_HAS_GPU
+// Upload and prepare only the primary matrices. In the same allocation, expand each
+// plane from the back so that no write can destroy a later plane's source. Usually
+// only the small scale plane moves. Each individual DMA has disjoint ranges.
+void expand_bank(MemorySpan storage, const WeightParent& primary, const WeightGeometry& full,
+                 const PreparedWeightMeta& prepared, ConstMemorySpan ones, ExecutionView exec) {
+    const auto& g     = primary.geometry;
+    const auto count  = g.shape.front();
+    const auto extra  = full.shape.front() - count;
+    const auto expand = [&](std::size_t src, std::size_t dst, std::size_t stride) {
+        if (!stride) return;
+        if (dst < src) throw ArtifactError("expert plane moved backwards during expansion");
+        const auto bytes = count * stride;
+        if (dst != src) {
+            for (auto end = bytes; end != 0;) {
+                const auto n = std::min(end, dst - src);
+                end -= n;
+                copy_bytes_async(storage.subspan(dst + end, n), storage.subspan(src + end, n),
+                                 exec);
+            }
+        }
+        fill_bytes_async(storage.subspan(dst + bytes, extra * stride), 0, exec);
+    };
+    if (g.matrix_scale_count) {
+        expand(g.matrix_scale_offset, full.matrix_scale_offset, sizeof(float));
+        const auto n = extra * sizeof(float);
+        copy_bytes_async(storage.subspan(full.matrix_scale_offset + count * sizeof(float), n),
+                         ones.subspan(0, n), exec);
+    }
+    if (prepared.storage_tag) {
+        const auto& old = primary.prepared;
+        if (old.storage_tag != prepared.storage_tag || old.code_stride != prepared.code_stride ||
+            old.scale_stride != prepared.scale_stride || !prepared.code_stride ||
+            (prepared.scale_bytes && !prepared.scale_stride)) {
+            throw ArtifactError("prepared expert bank has no constant per-matrix stride");
+        }
+        expand(old.scale_offset, prepared.scale_offset, prepared.scale_stride);
+        expand(old.code_offset, prepared.code_offset, prepared.code_stride);
+    } else {
+        expand(g.scale_offset, full.scale_offset, g.scale_bytes / count);
+        expand(g.high_offset, full.high_offset, g.high_bytes / count);
+        expand(0, 0, g.code_bytes / count);
+    }
+}
+#endif
+
 } // namespace
 
 io::ReadMode resolve_weight_read_mode(std::uint64_t file_bytes,
@@ -329,6 +375,18 @@ MappedHostView MaterializedArtifact::host_transfer_view(ObjectHandle handle) con
         throw ArtifactError("object has no Host weight backing");
     }
     return host_transfer_view(*object_storage_[handle.index]);
+}
+
+MemorySpan MaterializedArtifact::mutable_device_span(StorageId id) {
+    auto& tensor = tensors_.at(id.index);
+    if (!tensor.device) throw ArtifactError("tensor has no device storage");
+    return tensor.device_bytes;
+}
+
+MemorySpan MaterializedArtifact::mutable_device_matrix_scales_span(StorageId id) {
+    const auto bytes = mutable_device_span(id);
+    const auto& g    = tensors_[id.index].device->geometry;
+    return bytes.subspan(g.matrix_scale_offset, g.matrix_scale_count * sizeof(float));
 }
 
 const WeightParent& MaterializedArtifact::device_parent(ObjectHandle handle) const {
@@ -477,7 +535,11 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
             if (parent) { throw ArtifactError("duplicate tensor placement"); }
             const auto bytes = region.bind(backing);
             parent           = WeightParent{g, bytes.kind, bytes.device_id, bytes.data, {}};
-            if (!on_device) { out.stats_.retained_host_bytes += g.bytes; }
+            if (on_device) {
+                object.device_bytes = bytes;
+            } else {
+                out.stats_.retained_host_bytes += g.bytes;
+            }
             if (!tensor.whole_object) {
                 if (on_device) {
 #if NINFER_HAS_GPU
@@ -589,6 +651,19 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
     }
 
 #if NINFER_HAS_GPU
+    std::size_t max_extra_scales = 0;
+    for (const auto& placement : plan.device_objects) {
+        if (const auto& full = placement.reserved_geometry) {
+            const auto count = plan.tensors[placement.storage.index].geometry.matrix_scale_count;
+            max_extra_scales = std::max(max_extra_scales, full->matrix_scale_count - count);
+        }
+    }
+    PinnedHostBuffer ones;
+    if (max_extra_scales) {
+        ones = PinnedHostBuffer(max_extra_scales * sizeof(float));
+        std::fill_n(reinterpret_cast<float*>(ones.data()), max_extra_scales, 1.0F);
+        out.stats_.peak_staging_bytes += ones.size();
+    }
     TransferCompletion completion{use_gpu ? cuda_stream_of(*execution) : nullptr, use_gpu};
 #endif
 
@@ -778,44 +853,47 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
     }
 
 #if NINFER_HAS_GPU
-    if (use_gpu && options.storage_preparer != nullptr) {
+    if (use_gpu) {
         DeviceBuffer prep_scratch;
         if (plan.max_prep_scratch_bytes > 0U) {
             prep_scratch = DeviceBuffer(plan.device_id, plan.max_prep_scratch_bytes);
         }
         for (const auto& placement : plan.device_objects) {
             auto& object = out.tensors_.at(placement.storage.index);
-            if (!object.device) { continue; }
-            const auto expected_prep = options.storage_preparer->plan_device_weight(
-                object.device->geometry, placement.usage);
-            if (expected_prep.total_bytes > placement.region.bytes ||
-                expected_prep.scratch_bytes > prep_scratch.size() ||
-                expected_prep.meta != placement.prep.meta) {
-                throw ArtifactError(
-                    "materialize: storage_preparer plan differs from MaterializationPlan");
-            }
-            const MemorySpan mutable_bytes{
-                const_cast<std::byte*>(object.device->data),
-                static_cast<std::size_t>(placement.region.bytes),
-                object.device->memory_kind,
-                object.device->device_id,
-            };
-            const MemorySpan scratch_span =
-                placement.prep.scratch_bytes > 0U
-                    ? prep_scratch.span().subspan(
-                          0U, static_cast<std::size_t>(placement.prep.scratch_bytes))
-                    : MemorySpan{};
-            options.storage_preparer->prepare_device_weight(*object.device, placement.usage,
-                                                            mutable_bytes, scratch_span,
-                                                            *execution);
-            object.device->prepared = placement.prep.meta;
-        }
-        completion.finish();
-    } else if (use_gpu) {
-        for (const auto& placement : plan.device_objects) {
-            if (placement.prep.meta.storage_tag != 0U) {
+            auto& parent       = *object.device;
+            const auto& full   = placement.reserved_geometry;
+            const auto storage = object.device_bytes;
+            if (const auto* preparer = options.storage_preparer) {
+                const auto allocated =
+                    preparer->plan_device_weight(full ? *full : parent.geometry, placement.usage);
+                const auto primary =
+                    full ? preparer->plan_device_weight(parent.geometry, placement.usage)
+                         : allocated;
+                if (allocated.total_bytes > storage.bytes ||
+                    allocated.meta != placement.prep.meta || primary.total_bytes > storage.bytes ||
+                    primary.scratch_bytes > prep_scratch.size() ||
+                    primary.meta.storage_tag != allocated.meta.storage_tag) {
+                    throw ArtifactError(
+                        "materialize: storage_preparer plan differs from MaterializationPlan");
+                }
+                const auto scratch       = primary.scratch_bytes
+                                               ? prep_scratch.span().subspan(0, primary.scratch_bytes)
+                                               : MemorySpan{};
+                const auto primary_bytes = std::max(primary.total_bytes, parent.geometry.bytes);
+                preparer->prepare_device_weight(parent, placement.usage,
+                                                storage.subspan(0, primary_bytes), scratch,
+                                                *execution);
+                parent.prepared = primary.meta;
+            } else if (placement.prep.meta.storage_tag) {
                 throw ArtifactError(
                     "materialize: MaterializationPlan requires a matching storage_preparer");
+            }
+            if (full) {
+                expand_bank(storage, parent, *full, placement.prep.meta, ones.span(), *execution);
+                object.matrix_scales.resize(full->matrix_scale_count, 1.0F);
+                parent.matrix_scales = object.matrix_scales;
+                parent.geometry      = *full;
+                parent.prepared      = placement.prep.meta;
             }
         }
         completion.finish();

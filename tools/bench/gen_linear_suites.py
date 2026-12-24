@@ -11,8 +11,8 @@ import math
 from pathlib import Path
 
 SUITES = Path(__file__).resolve().parents[2] / 'bench/ops/linear/suites'
-# SM/CU, L2 MiB and measured FLOP/byte for BF16, FP8 and FP4 on SM12x.
-# ivcore30 values are sampling priors at 4096 BF16 FLOP/CU/clk, not fit inputs.
+# SM/CU, L2 MiB and measured FLOP/byte for BF16, FP8 and native FP4.
+# Sampling priors only. Fits and audits use the supplied hardware profiles.
 CHIPS = {
     '5090': (170, 96, 255491.548816/1787.85341648, 1018472.74923/1787.85341648, 2026572.81881/1787.85341648),
     'spark': (48, 24, 122871.719082/269.301537342, 245417.347201/269.301537342, 490937.572518/269.301537342),
@@ -49,16 +49,17 @@ def knee(sku, dtype, policy):
     return rho(sku, policy) * FORMATS[dtype][2] / 2
 
 
-def regime(sku, dtype, policy, n, k, t, *, packets=False):
+def regime(sku, dtype, policy, n, k, t, *, packets=False, flop_per_byte=None, tile=(128, 64)):
     sm, l2, *_ = CHIPS[sku]
-    star = knee(sku, dtype, policy)
+    ratio = rho(sku, policy) if flop_per_byte is None else flop_per_byte
+    star = ratio * FORMATS[dtype][2] / 2
     # Streaming BF16 inputs for end-to-end samples, packed bytes for bare GEMM.
     x_bytes = {'a16': 2, 'a8': 1, 'a4': 9/16}[policy] if packets else 2
     ai_limit = 2*n*k / (k*x_bytes + 2*n)
-    tiles = math.ceil(n/128) * math.ceil(t/64)
+    tiles = math.ceil(n/tile[0]) * math.ceil(t/tile[1])
     if t <= 0.1*star and n*k*FORMATS[dtype][2] > 0.8*l2*2**20:
         return 'bandwidth'
-    if ai_limit > rho(sku, policy) and t >= 2*star and tiles >= sm:
+    if ai_limit > ratio and t >= 2*star and tiles >= sm:
         return 'compute'
     if k >= 4096 and tiles < sm:
         return 'serial'

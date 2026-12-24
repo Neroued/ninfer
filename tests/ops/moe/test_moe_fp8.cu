@@ -1221,6 +1221,7 @@ TEST_CASE("Shared-only Write consumes FP8 row packets and masks inactive rows on
     constexpr auto qt     = QType::FP8_E4M3FN_ROW_BF16;
     constexpr auto layout = QuantLayout::RowScale;
     constexpr auto policy = ActivationPolicy::AllowA8;
+    if (!common::target_capabilities().supports_moe(qt, layout)) { return; }
     constexpr int H = 512, I = 256, T = 24, W = 6;
     auto gu = DeviceSyntheticBank::create(ctx, qt, layout, 1, 2 * I, H, 833);
     auto dn = DeviceSyntheticBank::create(ctx, qt, layout, 1, H, I, 834);
@@ -1250,7 +1251,7 @@ TEST_CASE("Shared-only Write consumes FP8 row packets and masks inactive rows on
     ActivationPacket packet{};
     packet.opaque_storage = storage.span();
     prepare_activation_packet(x, plan, packet, arena, exec);
-    routed_moe(x, spec, {}, {}, subset, term, MoeEpilogue::Write, y, arena, exec);
+    routed_moe(packet, spec, {}, {}, subset, term, MoeEpilogue::Write, y, arena, exec);
     ctx.synchronize();
     dy.copy_to_host(got.data(), dy.size());
     std::vector<double> ref;

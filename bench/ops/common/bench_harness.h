@@ -50,23 +50,50 @@ fill_f32_uniform_kernel(float* __restrict__ dst, std::size_t n, std::uint64_t se
     }
 }
 
-// One contiguous 8 KiB read per CTA. Disjoint output storage keeps every vector
-// observable without consuming any of the requested eviction footprint.
-inline constexpr unsigned kReadThreads = 512;
+// Stream coalesced vectors with independent accumulators. The direct probe uses a
+// block checksum. Eviction only needs one observable store per warp.
+inline constexpr unsigned kReadThreads = 256;
 
+template <bool WarpSink = false>
 static __global__ void l2_flush_read_kernel(const uint4* __restrict__ buf, std::size_t n,
                                             unsigned* __restrict__ sink) {
-    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * kReadThreads + threadIdx.x;
-    const auto v = i < n ? buf[i] : uint4{};
-    __shared__ unsigned partial[kReadThreads];
-    partial[threadIdx.x] = v.x ^ v.y ^ v.z ^ v.w;
-    __syncthreads();
+    const unsigned tid = threadIdx.x;
+    const unsigned g = blockIdx.x * kReadThreads + tid;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * kReadThreads;
+    uint4 acc{};
+    std::size_t i = static_cast<std::size_t>(blockIdx.x) * kReadThreads;
+    for (; i + 7 * stride + kReadThreads <= n; i += 8 * stride) {
 #pragma unroll
-    for (unsigned stride = kReadThreads / 2; stride; stride >>= 1) {
-        if (threadIdx.x < stride) partial[threadIdx.x] ^= partial[threadIdx.x + stride];
-        __syncthreads();
+        for (unsigned j = 0; j < 8; ++j) {
+            const auto v = buf[i + j * stride + tid];
+            acc.x ^= v.x;
+            acc.y ^= v.y;
+            acc.z ^= v.z;
+            acc.w ^= v.w;
+        }
     }
-    if (!threadIdx.x) sink[blockIdx.x] = partial[0];
+    for (; i + tid < n; i += stride) {
+        const auto v = buf[i + tid];
+        acc.x ^= v.x;
+        acc.y ^= v.y;
+        acc.z ^= v.z;
+        acc.w ^= v.w;
+    }
+    unsigned sum = acc.x ^ acc.y ^ acc.z ^ acc.w;
+    for (int offset = warpSize / 2; offset; offset >>= 1) {
+        sum ^= __shfl_xor_sync(0xffffffffU, sum, offset, warpSize);
+    }
+    if constexpr (WarpSink) {
+        if (!(tid % warpSize)) sink[g / warpSize] = sum;
+    } else {
+        __shared__ unsigned partial[kReadThreads / 32];
+        if (!(tid % warpSize)) partial[tid / warpSize] = sum;
+        __syncthreads();
+        if (tid == 0) {
+            for (unsigned w = 1; w < kReadThreads / warpSize; ++w) sum ^= partial[w];
+            sink[blockIdx.x] = sum;
+        }
+    }
 }
 
 // Portable register-only clock conditioning kernel (touches neither inputs nor L2 flush buffer).
@@ -132,9 +159,10 @@ public:
                          static_cast<double>(plan_.device_l2_bytes) / (1024.0 * 1024.0));
         }
         const auto vecs = plan_.flush_bytes / sizeof(uint4);
-        blocks_ = static_cast<unsigned>((vecs + kReadThreads - 1) / kReadThreads);
+        blocks_ = static_cast<unsigned>(std::min<std::size_t>(
+            (vecs + 32 * kReadThreads - 1) / (32 * kReadThreads), 256U * sm_count_));
         buf_ = DeviceBuffer(device_id_, plan_.flush_bytes);
-        sink_ = DeviceBuffer(device_id_, blocks_ * sizeof(unsigned));
+        sink_ = DeviceBuffer(device_id_, blocks_ * (kReadThreads / 32) * sizeof(unsigned));
         const auto stream = ninfer::cuda_stream_of(dev.compute_view());
         fill_f32_uniform_kernel<<<1024, 256, 0, stream>>>(
             reinterpret_cast<float*>(buf_.data()), plan_.flush_bytes / sizeof(float),
@@ -216,18 +244,29 @@ public:
             return live_read_gbs_;
         }
 
-        // Measure 5 streaming read passes to obtain live sustained read bandwidth.
+        return calibrate_read(buf_, wake_stream);
+    }
+
+    // A benchmark may already have a larger, non-compressible streaming operand.
+    // Calibrate on that footprint without resizing or warming the eviction buffer.
+    double calibrate_read(const DeviceBuffer& input, cudaStream_t stream) {
+        if (input.size() < 2 * plan_.device_l2_bytes) {
+            throw std::invalid_argument("read calibration requires at least twice the LLC capacity");
+        }
+        // Back-to-back full sweeps amortize event/launch latency.
         cudaEvent_t ev_a = nullptr, ev_b = nullptr;
         CUDA_CHECK(cudaEventCreate(&ev_a));
         CUDA_CHECK(cudaEventCreate(&ev_b));
         constexpr int kCalibPasses = 5;
+        constexpr int kSweeps = 4;
         std::vector<double> pass_gbs;
         pass_gbs.reserve(kCalibPasses);
-        const double read_bytes = static_cast<double>(plan_.flush_bytes / sizeof(uint4) * sizeof(uint4));
+        const double read_bytes =
+            kSweeps * static_cast<double>(input.size() / sizeof(uint4) * sizeof(uint4));
         for (int p = 0; p < kCalibPasses; ++p) {
-            CUDA_CHECK(cudaEventRecord(ev_a, wake_stream));
-            read_all(wake_stream);
-            CUDA_CHECK(cudaEventRecord(ev_b, wake_stream));
+            CUDA_CHECK(cudaEventRecord(ev_a, stream));
+            for (int j = 0; j < kSweeps; ++j) read_all(stream, input);
+            CUDA_CHECK(cudaEventRecord(ev_b, stream));
             CUDA_CHECK(cudaEventSynchronize(ev_b));
             float ms = 0.0F;
             CUDA_CHECK(cudaEventElapsedTime(&ms, ev_a, ev_b));
@@ -247,9 +286,10 @@ private:
     int sm_count_             = 1;
     std::uint64_t clock_khz_  = 1500000ULL;
     FlushPlan plan_{};
-    void read_all(cudaStream_t stream) const {
-        l2_flush_read_kernel<<<blocks_, kReadThreads, 0, stream>>>(
-            reinterpret_cast<const uint4*>(buf_.data()), plan_.flush_bytes / sizeof(uint4),
+    void read_all(cudaStream_t stream) const { read_all(stream, buf_); }
+    void read_all(cudaStream_t stream, const DeviceBuffer& input) const {
+        l2_flush_read_kernel<true><<<blocks_, kReadThreads, 0, stream>>>(
+            reinterpret_cast<const uint4*>(input.data()), input.size() / sizeof(uint4),
             reinterpret_cast<unsigned*>(sink_.data()));
     }
 

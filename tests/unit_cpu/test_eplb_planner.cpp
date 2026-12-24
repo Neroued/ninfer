@@ -368,7 +368,11 @@ TEST_CASE("Incremental planner picks max-net-ROI prefix and scales cleanly to 51
     opts.roi_factor        = 3.0;
     opts.slot_tax_us       = 500.0;
     opts.amort_horizon     = 256;
-    const auto r           = plan_incremental_bounded(p, c, prob, 256.0, opts);
+    // Below 3% relative layer-makespan gain: hysteresis rejects low-yield noise swap.
+    CHECK_FALSE(plan_incremental_bounded(p, c, prob, 256.0, opts).accepted);
+    // Genuine hotspot exceeding both absolute ROI and 3% relative makespan hysteresis:
+    prob[0] = 4.0;
+    const auto r = plan_incremental_bounded(p, c, prob, 256.0, opts);
     REQUIRE(r.accepted);
     CHECK(r.plan.transfer_slots == 2);
     CHECK(r.plan.moves.size() == 1);

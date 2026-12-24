@@ -122,6 +122,7 @@ struct IncrementalPlanOptions {
     bool allow_replication         = true;
     EplbPoolMode pool_mode         = EplbPoolMode::Unified;
     double peak_tokens_for_unified = 4096.0;
+    double min_relative_gain       = 0.03;
 };
 
 struct IncrementalPlanResult {

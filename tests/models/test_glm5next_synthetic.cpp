@@ -1,6 +1,8 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest.h>
 
+#include "eplb_synthetic.h"
+
 #include "common/dflash/executor.h"
 #include "common/runtime_assembly.h"
 #include "common/target_hardware.h"
@@ -826,6 +828,7 @@ struct SynthArtifactOpts {
     bool all_index_blocks      = false;
     QType mhc_projection       = QType::BF16;
     bool dequantize_mhc        = false;
+    bool skewed_top3           = false;
 
     friend bool operator==(const SynthArtifactOpts&, const SynthArtifactOpts&) noexcept = default;
 };
@@ -1701,6 +1704,7 @@ struct SyntheticGlm5NextGpuArtifact {
                 const std::uint32_t slot = (e + kMoeE - (rot % kMoeE)) % kMoeE;
                 cb[e] = (slot == 0U) ? 4.0F : (slot == 1U) ? 3.0F : (-1.0F - 0.5F * slot);
             }
+            if (opt.skewed_top3) cb = {4, 3, 2, -3, -3, -3, -3, -3};
             b.bind_whole(m + "correction_bias", b.add_f32_vec("obj/" + m + "correction_bias", cb));
 
             add_gate_up(m + "shared/", in, Is);
@@ -2055,7 +2059,7 @@ struct SyntheticGlm5NextGpuArtifact {
            << R"("index_share_for_mtp_iteration":)"
            << (opt.share_mtp_selection ? "true" : "false") << ","
            << R"("n_routed_experts":)" << kMoeE << ","
-           << R"("num_experts_per_tok":)" << kMoeTopK << ","
+           << R"("num_experts_per_tok":)" << (opt.skewed_top3 ? 3U : kMoeTopK) << ","
            << R"("moe_intermediate_size":)" << moe_ir << ","
            << R"("n_shared_experts":)" << kMoeShared << ","
            << R"("n_group":)" << opt.n_group << ","
@@ -5827,6 +5831,16 @@ TEST_CASE("GLM5Next P-role topologies: PP=2 (DFlash relay + Vision MTP), PCP=2 +
 //              Recipe B + ep_varlen_a2a BF16/FP8 + ZeroSource) and
 //              TP=2 + EP=2 + DCP=2
 // ============================================================================
+
+TEST_CASE("GLM5Next EP2 EPLB migrates experts during graph replay") {
+    SyntheticGlm5NextGpuArtifact art({.recipe = SynthRecipe::DequantBf16FromA,
+                                      .include_proposal = false,
+                                      .include_mtp = true,
+                                      .include_dflash2 = false,
+                                      .include_vision = false,
+                                      .skewed_top3 = true});
+    test::check_live_eplb(art.entry, 512, use_g256_recipe() ? 512U : 256U);
+}
 
 TEST_CASE("GLM5Next D-role topologies: DP=2 + EP=2 (agrs + varlen a2a BF16/FP8 + ZeroSource) "
           "and TP=2 + EP=2 + DCP=2") {

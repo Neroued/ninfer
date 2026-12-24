@@ -1,6 +1,8 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest.h>
 
+#include "eplb_synthetic.h"
+
 #include "common/dflash/executor.h"
 #include "common/runtime_assembly.h"
 #include "ninfer/ops/weight_preparer.h"
@@ -2478,7 +2480,7 @@ namespace {
 void populate_full_qwen4_instance_artifact(
     const std::filesystem::path& path, bool is_moe, bool fused6_qsa, bool include_mtp,
     bool include_dflash2, const std::function<void(Qwen4SynthBuilder&)>& customize = {},
-    bool dedicated = false, bool include_vision = false) {
+    bool dedicated = false, bool include_vision = false, unsigned experts_per_token = 2) {
     populate_text_execution(path, is_moe, fused6_qsa);
     Qwen4SynthBuilder b;
     std::string text_cfg;
@@ -2707,8 +2709,29 @@ void populate_full_qwen4_instance_artifact(
         if (include_mtp) b.uses.push_back({"proposal/head", "mtp/final_hidden"});
         if (include_dflash2) b.uses.push_back({"proposal/head", "dflash2/final_hidden"});
     }
+    if (is_moe && experts_per_token != 2) {
+        const std::string key = R"("num_experts_per_tok":)";
+        const auto pos = text_cfg.find(key);
+        REQUIRE(pos != std::string::npos);
+        text_cfg.replace(pos + key.size(), 1, std::to_string(experts_per_token));
+    }
     if (customize) customize(b);
     b.write_to(path, text_cfg, extra_components, dedicated);
+}
+
+TEST_CASE("Qwen4 EP2 EPLB migrates experts during graph replay") {
+    const TempArtifact file{std::filesystem::temp_directory_path() /
+                            ("qwen4_eplb_" + std::to_string(::getpid()) + ".ninfer")};
+    populate_full_qwen4_instance_artifact(
+        file.path, true, true, true, false, [](Qwen4SynthBuilder& b) {
+            for (const auto& bind : b.bindings) {
+                if (!bind.name.ends_with("moe/router")) continue;
+                const auto obj = std::ranges::find(b.objs, bind.single_obj, &Qwen4SynthBuilder::Obj::id);
+                REQUIRE(obj != b.objs.end());
+                std::memset(b.payload.data() + obj->offset, 0, obj->bytes);
+            }
+        }, false, false, 3);
+    test::check_live_eplb(file.path, 256, 128);
 }
 
 TEST_CASE("Qwen4 draft configuration requires causal sliding layers and explicit RoPE geometry") {
@@ -3440,7 +3463,7 @@ TEST_CASE("Two-process vision runs coupled DP and PP with speculative history on
         config.bootstrap_port      = 0;
         config.bootstrap_bind_host = "127.0.0.1";
         config.local_device_ids    = {0, 0};
-        config.worker_binary       = VISION_TEST_WORKER;
+        config.worker_binary       = MODEL_TEST_WORKER;
         config.connect_timeout_ms  = 15000;
         auto& opt                  = config.rank0_options;
         opt                        = speculative_options(file);
@@ -5076,7 +5099,7 @@ TEST_CASE("Qwen4 PP2 cross-stage Causal DFlash2 relays features across Device an
         dcfg.bootstrap_port      = 0;
         dcfg.bootstrap_bind_host = "127.0.0.1";
         dcfg.local_device_ids    = {0, 0};
-        dcfg.worker_binary       = VISION_TEST_WORKER;
+        dcfg.worker_binary       = MODEL_TEST_WORKER;
         dcfg.connect_timeout_ms  = 15000;
         dcfg.rank0_options       = make_opts();
         DistributedExecutionDriver driver(dcfg, runtime::load_model_instance);

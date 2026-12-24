@@ -5,6 +5,8 @@
 #define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
 #include <doctest.h>
 
+#include "eplb_synthetic.h"
+
 #include "common/coupled_vocab.h"
 #include "common/dflash/executor.h"
 #include "qwen3_5/config.h"
@@ -337,6 +339,7 @@ struct SynthOptions {
     std::string factor     = "0.25";
     unsigned first_capture = 0;
     std::string theta      = "10000000.0";
+    unsigned experts_per_token = 2;
     std::function<void(SynthBuilder&)> edit{};
 };
 
@@ -519,6 +522,8 @@ std::filesystem::path build_synthetic_qwen35(bool is_moe, bool dflash_v2,
     auto replace = [](std::string& str, std::string_view old, const std::string& value) {
         str.replace(str.find(old), old.size(), value);
     };
+    if (is_moe) replace(text_cfg, R"("num_experts_per_tok":2)",
+                        R"("num_experts_per_tok":)" + std::to_string(opt.experts_per_token));
     if (opt.tied) { replace(text_cfg, "false", "true"); }
     replace(text_cfg, "[11,11,10]", opt.axes);
     replace(text_cfg, "0.25", opt.factor);
@@ -1970,6 +1975,28 @@ TEST_CASE("Qwen3.5 validates media offsets before reading images and preserves l
         CHECK(tok->decode(std::span(result.expanded_tokens).first(13)) == "<|image_pad|>");
         CHECK(std::ranges::count(result.expanded_tokens, 257) == 4);
     }
+}
+
+TEST_CASE("Qwen3.5 EP2 EPLB migrates experts during graph replay") {
+    SynthOptions fixture;
+    fixture.experts_per_token = 3;
+    fixture.edit = [](SynthBuilder& b) {
+        // Route the three tied winners to one rank and give every expert distinct,
+        // non-collinear projections so a stale physical mapping changes the logits.
+        std::uint32_t seed = 41;
+        for (const auto& obj : b.objs) {
+            if (obj.format != "bf16" || !obj.id.starts_with("obj/text/") ||
+                obj.shape.size() != 2) continue;
+            auto values = b.fill_bf16(obj.id.substr(4));
+            if (obj.id.ends_with("moe/router")) continue;
+            for (auto& v : values) {
+                seed = seed * 1664525U + 1013904223U;
+                v = f32_to_bf16((float(seed >> 24) - 128.F) / 4096.F);
+            }
+        }
+    };
+    const SyntheticArtifact file{build_synthetic_qwen35(true, false, fixture)};
+    test::check_live_eplb(file.path, 512, 256);
 }
 
 TEST_CASE("Qwen3.5 binds activation metadata by consumer and logical expert") {

@@ -463,38 +463,83 @@ int main(int argc, char** argv) {
     }
 
     // -------------------------------------------------------------------------
-    // 4. RoPE & Fused rmsnorm_rope (D=128, Hq=32, Hkv=8, T=1..4096)
+    // 4. RoPE & Fused rmsnorm_rope (D=128/R=128 & Qwen3.5/3.8 D=256/R=64, T=1..4096)
     // -------------------------------------------------------------------------
-    for (int t : {1, 16, 64, 1024, 4096}) {
-        const int d = 128, hq = 32, hk = 8;
-        const std::size_t nq = std::size_t(d) * hq * t, nk = std::size_t(d) * hk * t;
-        DeviceBuffer dq(dev0, nq * 2), dk(dev0, nk * 2), dp(dev0, t * 4), dqw(dev0, d * 2),
-            dkw(dev0, d * 2);
-        fill_bf16_uniform_kernel<<<256, 256, 0, cuda_stream_of(exec)>>>(
-            reinterpret_cast<__nv_bfloat16*>(dq.data()), nq, 41, -1.0F, 1.0F);
-        fill_bf16_uniform_kernel<<<128, 256, 0, cuda_stream_of(exec)>>>(
-            reinterpret_cast<__nv_bfloat16*>(dk.data()), nk, 42, -1.0F, 1.0F);
-        fill_bf16_uniform_kernel<<<4, 256, 0, cuda_stream_of(exec)>>>(
-            reinterpret_cast<__nv_bfloat16*>(dqw.data()), d, 43, 0.5F, 1.5F);
-        fill_bf16_uniform_kernel<<<4, 256, 0, cuda_stream_of(exec)>>>(
-            reinterpret_cast<__nv_bfloat16*>(dkw.data()), d, 44, 0.5F, 1.5F);
-        std::vector<std::int32_t> hp(t);
-        for (int i = 0; i < t; ++i) hp[i] = i;
-        CUDA_CHECK(cudaMemcpy(dp.data(), hp.data(), t * 4, cudaMemcpyHostToDevice)); CUDA_CHECK(cudaStreamSynchronize(nullptr));
-        Tensor tq(dq.span(), DType::BF16, {d, hq, t}), tk(dk.span(), DType::BF16, {d, hk, t}),
-            tp(dp.span(), DType::I32, {t}), tqw(dqw.span(), DType::BF16, {d}),
-            tkw(dkw.span(), DType::BF16, {d});
-        RopeSpec spec{};
-        char rshp[64];
-        std::snprintf(rshp, sizeof(rshp), "D=128,H=32+8,T=%d", t);
-        auto restore = [q = snapshot(dq), k = snapshot(dk)] {
-            q();
-            k();
+    {
+        struct RopeBenchGeometry {
+            int d;
+            int rotary_dim;
+            int hq;
+            int hk;
+            float theta;
+            bool unit_offset;
+            bool compare_separate;
+            std::vector<int> tokens;
         };
-        run_case("rope", "rope(Q+K)", rshp, double((nq + nk) * 4),
-                 [&]() { rope(tp, spec, tq, tk, exec); }, restore);
-        run_case("rope", "rmsnorm_rope(Q+K)", rshp, double((nq + nk) * 4),
-                 [&]() { rmsnorm_rope(tp, tqw, tkw, 1e-6F, spec, tq, tk, exec, true); }, restore);
+        const RopeBenchGeometry geoms[] = {
+            {128, 128, 32, 8, 1.0e7F, false, false, {1, 8, 16, 64, 128, 1024, 4096}},
+            {128, 128, 24, 8, 1.0e6F, false, false, {1, 8, 16, 64, 1024}},
+            {256, 64, 24, 4, 1.0e7F, true, true, {1, 4, 8, 16, 32, 64, 96, 128, 256, 512, 1024, 4096}},
+            {256, 64, 16, 2, 1.0e7F, true, true, {1, 4, 8, 16, 32, 64, 128, 256, 1024, 4096}},
+        };
+        for (const auto& g : geoms) {
+            for (int t : g.tokens) {
+                const std::size_t nq = std::size_t(g.d) * g.hq * t;
+                const std::size_t nk = std::size_t(g.d) * g.hk * t;
+                DeviceBuffer dq(dev0, nq * 2), dk(dev0, nk * 2), dp(dev0, std::size_t(t) * 4),
+                    dqw(dev0, std::size_t(g.d) * 2), dkw(dev0, std::size_t(g.d) * 2);
+                fill_bf16_uniform_kernel<<<256, 256, 0, cuda_stream_of(exec)>>>(
+                    reinterpret_cast<__nv_bfloat16*>(dq.data()), nq, 41, -1.0F, 1.0F);
+                fill_bf16_uniform_kernel<<<128, 256, 0, cuda_stream_of(exec)>>>(
+                    reinterpret_cast<__nv_bfloat16*>(dk.data()), nk, 42, -1.0F, 1.0F);
+                fill_bf16_uniform_kernel<<<4, 256, 0, cuda_stream_of(exec)>>>(
+                    reinterpret_cast<__nv_bfloat16*>(dqw.data()), g.d, 43, 0.5F, 1.5F);
+                fill_bf16_uniform_kernel<<<4, 256, 0, cuda_stream_of(exec)>>>(
+                    reinterpret_cast<__nv_bfloat16*>(dkw.data()), g.d, 44, 0.5F, 1.5F);
+                std::vector<std::int32_t> hp(t);
+                for (int i = 0; i < t; ++i) hp[i] = 262000 + i;
+                CUDA_CHECK(cudaMemcpy(dp.data(), hp.data(), std::size_t(t) * 4,
+                                      cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaStreamSynchronize(nullptr));
+                Tensor tq(dq.span(), DType::BF16, {g.d, g.hq, t}),
+                    tk(dk.span(), DType::BF16, {g.d, g.hk, t}), tp(dp.span(), DType::I32, {t}),
+                    tqw(dqw.span(), DType::BF16, {g.d}), tkw(dkw.span(), DType::BF16, {g.d});
+                RopeSpec spec{};
+                spec.rotary_dim = g.rotary_dim;
+                spec.theta      = g.theta;
+                char rshp[64];
+                std::snprintf(rshp, sizeof(rshp), "D%dR%d,H=%d+%d,T=%d", g.d, g.rotary_dim, g.hq,
+                              g.hk, t);
+                const double fused_bytes =
+                    double((nq + nk) * 4 + std::size_t(g.d) * 4 + std::size_t(t) * 4);
+                auto restore = [q = snapshot(dq), k = snapshot(dk)] {
+                    q();
+                    k();
+                };
+                if (g.d == 128 && g.hq == 32) {
+                    run_case("rope", "rope(Q+K)", rshp, double((nq + nk) * 4),
+                             [&]() { rope(tp, spec, tq, tk, exec); }, restore);
+                }
+                if (g.compare_separate) {
+                    DeviceBuffer dqn(dev0, nq * 2), dkn(dev0, nk * 2);
+                    Tensor tqn(dqn.span(), DType::BF16, {g.d, g.hq, t}),
+                        tkn(dkn.span(), DType::BF16, {g.d, g.hk, t});
+                    const RmsNormOptions nopts{.epsilon = 1e-6F, .unit_offset = g.unit_offset};
+                    run_case(
+                        "rope", "rmsnorm+rmsnorm+rope(Q+K)", rshp, fused_bytes,
+                        [&]() {
+                            rmsnorm(tq, tqw, tqn, exec, nopts);
+                            rmsnorm(tk, tkw, tkn, exec, nopts);
+                            rope(tp, spec, tqn, tkn, exec);
+                        });
+                }
+                run_case("rope", "rmsnorm_rope(Q+K)", rshp, fused_bytes,
+                         [&]() {
+                             rmsnorm_rope(tp, tqw, tkw, 1e-6F, spec, tq, tk, exec, g.unit_offset);
+                         },
+                         restore);
+            }
+        }
     }
 
     // -------------------------------------------------------------------------

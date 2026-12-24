@@ -1,10 +1,15 @@
-// Eager two-process transport for testing PP on a single physical GPU. Each
+// Two-process PP and graph-capable EP transport on a single physical GPU. Each
 // endpoint has its own CUDA context. Only test binaries register this plugin.
+#include "cuda_bridge.h"
+#include "ninfer/core/buffer.h"
 #include "ninfer/core/device.h"
 #include "ninfer/comm/collective.h"
 #include "ninfer/core/transfer.h"
 
+#include <atomic>
+#include <bit>
 #include <cstring>
+#include <deque>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -102,11 +107,84 @@ struct LoopbackGroup final : comm::CollectiveGroup {
         }
     }
 
+    // The graph includes the communication itself. The two ranks run in separate worker
+    // processes, so a stream callback can exchange pinned host data without calling CUDA.
+    // This group is used on one compute stream only, including all graph replays.
+    struct Round {
+        LoopbackGroup* group;
+        comm::CollectiveCall call;
+        std::size_t bytes;
+    };
+
+    std::deque<Round> rounds;
+    PinnedHostBuffer staging{2U << 20};
+    std::atomic<bool> failed = false;
+
+    std::exception_ptr async_error() const noexcept override {
+        if (failed.load()) return std::make_exception_ptr(std::runtime_error("EP loopback failed"));
+        return {};
+    }
+
+    void run(const Round& round) {
+        const auto n = round.bytes;
+        auto* local  = staging.data() + rank() * n;
+        auto* peer   = staging.data() + (1 - rank()) * n;
+        for (unsigned sender : {0U, 1U}) {
+            std::size_t off = 0;
+            while (off < n) {
+                const auto len = rank() == sender ? send(fd, local + off, n - off, MSG_NOSIGNAL)
+                                                  : recv(fd, peer + off, n - off, 0);
+                if (len <= 0) {
+                    failed.store(true);
+                    return;
+                }
+                off += len;
+            }
+        }
+        if (round.call.operation == comm::Collective::AllGather) return;
+        if (round.call.dtype == DType::U32) {
+            auto* values = reinterpret_cast<std::uint32_t*>(staging.data());
+            for (std::size_t i = 0; i < n / 4; ++i) values[i] += values[i + n / 4];
+        } else {
+            const auto to_float = [](std::uint16_t x) {
+                return std::bit_cast<float>(std::uint32_t{x} << 16);
+            };
+            auto* values = reinterpret_cast<std::uint16_t*>(staging.data());
+            for (std::size_t i = 0; i < n / 2; ++i) {
+                const auto sum  = to_float(values[i]) + to_float(values[i + n / 2]);
+                const auto bits = std::bit_cast<std::uint32_t>(sum);
+                values[i] =
+                    static_cast<std::uint16_t>((bits + 0x7FFFU + ((bits >> 16) & 1U)) >> 16);
+            }
+        }
+    }
+
     void enqueue(const comm::CollectiveCall& call, ConstMemorySpan src, MemorySpan dst,
                  const ExecutionView* exec, comm::CommExecutionHint) override {
-        if (call.operation != comm::Collective::Broadcast)
-            throw std::logic_error("unexpected collective");
-        transfer(rank() == call.root, src, dst, *exec);
+        using Op = comm::Collective;
+        if (call.operation == Op::Broadcast) {
+            transfer(rank() == call.root, src, dst, *exec);
+            return;
+        }
+        const auto n = src.bytes;
+        if (2 * n > staging.size() ||
+            !((call.operation == Op::AllGather && dst.bytes == 2 * n) ||
+              (call.reduction == comm::Reduction::Sum &&
+               (call.dtype == DType::BF16 || call.dtype == DType::U32) &&
+               ((call.operation == Op::AllReduce && dst.bytes == n) ||
+                (call.operation == Op::ReduceScatter && 2 * dst.bytes == n)))))
+            throw std::logic_error("unexpected EP loopback operation");
+        copy_bytes_async(staging.span().subspan(rank() * n, n), src, *exec);
+        auto& round = rounds.emplace_back(this, call, n);
+        CUDA_CHECK(cudaLaunchHostFunc(
+            cuda_stream_of(*exec),
+            [](void* ptr) {
+                const auto& r = *static_cast<const Round*>(ptr);
+                r.group->run(r);
+            },
+            &round));
+        const auto off = call.operation == Op::ReduceScatter ? rank() * dst.bytes : 0;
+        copy_bytes_async(dst, staging.span().subspan(off, dst.bytes), *exec);
     }
 
     void exchange(std::span<const comm::PeerTransfer> transfers, const ExecutionView* exec,

@@ -18,6 +18,8 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -962,6 +964,20 @@ inline bool encode_bf16_tma_2d(CuTensorMapEncodeTiledFn fn, CUtensorMap* out, co
     return st == CUDA_SUCCESS;
 }
 
+inline bool kvmat_tma_binary_supported(int dev, const void* kernel_fn) noexcept {
+    // Verify once per device that the compiled binary targeting this GPU is SM90+
+    // so TMA barriers/loads are never skipped at compile time and selected at runtime.
+    static std::array<std::atomic<std::int8_t>, 64> cache{};
+    if (dev < 0 || dev >= static_cast<int>(cache.size())) { return false; }
+    const std::int8_t cached = cache[dev].load(std::memory_order_relaxed);
+    if (cached != 0) { return cached > 0; }
+    cudaFuncAttributes attr{};
+    const bool ok =
+        (cudaFuncGetAttributes(&attr, kernel_fn) == cudaSuccess) && (attr.binaryVersion >= 90);
+    cache[dev].store(ok ? 1 : -1, std::memory_order_relaxed);
+    return ok;
+}
+
 __device__ __forceinline__ void kvmat_mbar_init(std::uint64_t* bar, std::uint32_t count) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
     asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;"
@@ -1533,6 +1549,12 @@ void launch_fast_batch(const __nv_bfloat16* ctx_ptr, const std::int32_t* positio
             const auto tma_fn = resolve_tma_encode_fn();
             if (tma_fn != nullptr) {
                 auto try_tma = [&]<int BM, int BN, int WM, int WN, int Stages, int MinBlk>() -> bool {
+                    constexpr bool norm_fp32 = BM == 128 && Fp32NormW;
+                    constexpr auto kfn =
+                        context_kv_bf16_tma_kernel<BM, BN, 64, WM, WN, Stages, MinBlk, norm_fp32>;
+                    if (!kvmat_tma_binary_supported(dev, reinterpret_cast<const void*>(kfn))) {
+                        return false;
+                    }
                     KvMatTmaDescs descs{};
                     if (!encode_bf16_tma_2d(tma_fn, &descs.x_map, ctx_ptr, total_tasks, h_dim, BN,
                                             64)) {
@@ -1559,9 +1581,6 @@ void launch_fast_batch(const __nv_bfloat16* ctx_ptr, const std::int32_t* positio
                         4, static_cast<int>(l2_budget / std::max<std::size_t>(x_tile_bytes, 1U)));
                     const int group_n = std::min(nt, target_gn);
                     const dim3 g(static_cast<unsigned>(mt * nt * 2 * num_layers));
-                    constexpr bool norm_fp32 = BM == 128 && Fp32NormW;
-                    constexpr auto kfn =
-                        context_kv_bf16_tma_kernel<BM, BN, 64, WM, WN, Stages, MinBlk, norm_fp32>;
                     const int sm = common::prepare_shared<kSmem, kfn, true>(dev);
                     kfn<<<g, kThreads, sm, stream>>>(
                         descs, batch, positions_ptr, cu_seqlens_ptr, counts_ptr, scratch, num_seqs,

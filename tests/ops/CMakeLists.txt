@@ -16,9 +16,8 @@ if(TARGET ninfer_ops_linear)
 endif()
 
 if(TARGET ninfer_ops_base)
-  add_subdirectory(normalization)
-  ninfer_add_ops_test(test_ops_base base/test_base_core.cu
-    LIBS ninfer_ops_base ninfer_ops_linear ninfer_ops_weight_preparer)
+  ninfer_add_ops_test(test_ops_normalization base/test_normalization.cu
+    LIBS ninfer_ops_base)
   ninfer_add_ops_test(test_ops_base_rope_kv base/test_base_rope_kv.cu
     LIBS ninfer_ops_base ninfer_ops_weight_preparer)
   ninfer_add_ops_test(test_ops_base_decode base/test_base_decode.cu
@@ -28,6 +27,8 @@ if(TARGET ninfer_ops_base)
 endif()
 
 if(TARGET ninfer_ops_base AND TARGET ninfer_ops_linear)
+  ninfer_add_ops_test(test_ops_base base/test_base_core.cu
+    LIBS ninfer_ops_base ninfer_ops_linear ninfer_ops_weight_preparer)
   ninfer_add_ops_test(test_ops_base_packet base/test_base_packet_interop.cu
     LIBS ninfer_ops_base ninfer_ops_linear ninfer_ops_weight_preparer)
 endif()

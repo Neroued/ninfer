@@ -6,17 +6,17 @@ ninfer 是面向单机、集群和超节点的多硬件 C++20 推理引擎。架
 
 | 层 | 目录与职责 |
 | --- | --- |
-| L1 硬件基础 | `src/ops/` 算子、`src/comm/` 通信 |
+| L1 硬件基础 | `src/ops/` 算子、`src/comm/` 通信、`src/eplb/` MoE 专家负载均衡 |
 | L2 模型 | `src/models/` 模型实现、`src/artifact/` 模型产物读取、`src/model_contract/` 拓扑与分片契约 |
 | L3 上下文存储 | `src/context/` 统一多态上下文存储（Paged / Sliding / Linear / Checkpoint / Tiering） |
 | L4 实时引擎 | `src/engine/` 双通道调度、FlightWindow、Recompute 抢占、PD 协调，`src/distributed/` 负责分布式执行与部署 |
 | L5 服务与集群 | `src/{net,protocol,frontends,router,serve}/` 异步网络与多路复用、OpenAI/Anthropic 协议、纯文本前端、联合代价路由与服务编排 |
 
-`include/ninfer/` 存放对外公开头文件（零第三方依赖泄露），`src/{core,text}/` 提供基础与文本模块，`apps/` 提供服务、路由、工作进程与引擎基准入口，`tests/` 存放 CPU、设备、模型与算子测试。
+`include/ninfer/` 存放对外公开头文件（零第三方依赖泄露），`src/{core,text,media}/` 提供基础、文本与媒体解码模块，`apps/` 提供服务、路由、工作进程与引擎基准入口，`tools/convert/` 提供模型离线量化与转换工具，`tools/bench/` 提供基准与标定工具，`tests/{unit_cpu,gpu,ops,models}/` 存放 CPU、设备、算子与模型测试。
 
 ## CPU 构建与测试
 
-需要 Linux、CMake 3.25+、Ninja、支持 C11 和 C++20 的编译器、pkg-config 以及 hwloc 2.5+ 的开发文件。可选使用 liburing 2.5+ 和 ccache。
+需要 Linux、CMake 3.25+、Ninja、支持 C11 和 C++20 的编译器、pkg-config、hwloc 2.5+、libjpeg、libpng、libcurl 7.85+ 与 FFmpeg（`libavformat`、`libavcodec`、`libavutil`、`libswscale`）开发文件。可选使用 liburing 2.5+ 和 ccache。
 
 ```bash
 cmake --preset cpu-only-debug
@@ -24,7 +24,7 @@ cmake --build --preset cpu-only-debug
 ctest --preset cpu-only-debug --output-on-failure
 ```
 
-CPU 构建在 `build/cpu-only-debug/apps/` 生成 `ninfer-router` 与 `ninfer-worker`。可通过 `cmake --build --preset cpu-only-debug --target ninfer-router` 单独构建路由器。另有 `cpu-only-release` 与 `cpu-only-asan` 预设。
+CPU 构建在 `build/cpu-only-debug/apps/` 生成 `ninfer-router` 与 `ninfer-worker`。可通过 `cmake --build --preset cpu-only-debug --target ninfer-router` 单独构建路由器。另有 `cpu-only-release`、`cpu-only-asan` 与 `cpu-only-tsan` 预设。
 
 `tests/unit_cpu/` 下的测试由 CTest 分别运行，覆盖基础设施、文本与约束解码、上下文存储、拓扑与分片、实时引擎、HTTP 与 Mux、服务协议、路由和本地环回故障注入。
 

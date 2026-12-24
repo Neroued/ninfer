@@ -98,7 +98,7 @@ WeightStorageGeometry weight_storage_geometry(QType format, QuantLayout layout,
         layout == QuantLayout::Exl3TileNMajor || layout == QuantLayout::Exl3TileKMajor;
     const bool matrix_bank =
         exl3 || fp8_block || layout == QuantLayout::Csf32 || layout == QuantLayout::RowGroupScale ||
-        layout == QuantLayout::RowScale;
+        layout == QuantLayout::RowScale || layout == QuantLayout::RowSplit;
     if ((nvfp4_bank && shape.size() != 3) ||
         (matrix_bank && shape.size() != 2 && shape.size() != 3) ||
         (!nvfp4_bank && !matrix_bank && shape.size() != 2))
@@ -259,9 +259,10 @@ WeightStorageGeometry weight_storage_geometry(QType format, QuantLayout layout,
         out.high_bytes_per_row = mul(groups, high_per_group);
         out.scale_row_bytes    = mul(groups, 2);
         out.scale_word_bytes   = 2;
-        out.code_bytes         = mul(n, out.code_bytes_per_row);
+        const auto total_rows  = mul(matrices, n);
+        out.code_bytes         = mul(total_rows, out.code_bytes_per_row);
         out.high_offset        = aligned(out.code_bytes, 256);
-        out.high_bytes         = mul(n, out.high_bytes_per_row);
+        out.high_bytes         = mul(total_rows, out.high_bytes_per_row);
         out.scale_offset       = add(out.high_offset, aligned(out.high_bytes, 256));
     } else if (layout == QuantLayout::RowScale) {
         if (format == QType::FP8_E4M3FN_ROW_BF16) {

@@ -103,7 +103,14 @@ struct Candidate {
 
 void choose_swap(Candidate& best, const Placement& p, const Objective& obj, double beta,
                  const Affinity& affinity, const std::vector<bool>& reserved) {
-    const Rank a = obj.order.back();
+    struct Entry {
+        Id slot;
+        Id expert;
+        double cost;
+    };
+    const Rank a    = obj.order.back();
+    const Id prim_a = primary_count(p, a);
+    std::vector<Entry> cand_b;
     for (Id i = 0; i < std::min(3U, p.ep_size - 1); ++i) {
         const Rank b = obj.order[i];
         double other = 0;
@@ -113,20 +120,85 @@ void choose_swap(Candidate& best, const Placement& p, const Objective& obj, doub
                 break;
             }
         }
-        for (Id x = 0; x < primary_count(p, a); ++x) {
+        const Id prim_b = primary_count(p, b);
+        cand_b.clear();
+        cand_b.reserve(prim_b);
+        for (Id y = 0; y < prim_b; ++y) {
+            const auto f = p.rank_slot_to_expert[b][y];
+            if (!reserved[f] && !owns(p, f, a)) cand_b.push_back({y, f, obj.cost[f]});
+        }
+        if (cand_b.empty()) continue;
+        std::stable_sort(cand_b.begin(), cand_b.end(),
+                         [](const Entry& u, const Entry& v) { return u.cost < v.cost; });
+
+        auto try_pair = [&](Id x, Id e, const Entry& eb) {
+            if (obj.cost[e] <= eb.cost) return;
+            const double next =
+                std::max({other, obj.load[a].cost(beta, obj.cost[e], eb.cost),
+                          obj.load[b].cost(beta, eb.cost, obj.cost[e])});
+            if (next > best.makespan || (!best.found && next == best.makespan)) return;
+            const auto tie = affinity.penalty(p, a, eb.expert, e) +
+                             affinity.penalty(p, b, e, eb.expert) - affinity.penalty(p, a, e) -
+                             affinity.penalty(p, b, eb.expert);
+            if (next < best.makespan || tie < best.tie)
+                best = {next, tie, {EplbMoveKind::SwapPrimary, e, a, x, eb.expert, b, eb.slot}, 0,
+                        true};
+        };
+
+        for (Id x = 0; x < prim_a; ++x) {
             const auto e = p.rank_slot_to_expert[a][x];
             if (reserved[e] || owns(p, e, b)) continue;
-            for (Id y = 0; y < primary_count(p, b); ++y) {
-                const auto f = p.rank_slot_to_expert[b][y];
-                if (reserved[f] || owns(p, f, a) || obj.cost[e] <= obj.cost[f]) continue;
-                const double next =
-                    std::max({other, obj.load[a].cost(beta, obj.cost[e], obj.cost[f]),
-                              obj.load[b].cost(beta, obj.cost[f], obj.cost[e])});
-                if (next > best.makespan || (!best.found && next == best.makespan)) continue;
-                const auto tie = affinity.penalty(p, a, f, e) + affinity.penalty(p, b, e, f) -
-                                 affinity.penalty(p, a, e) - affinity.penalty(p, b, f);
-                if (next < best.makespan || tie < best.tie)
-                    best = {next, tie, {EplbMoveKind::SwapPrimary, e, a, x, f, b, y}, 0, true};
+            const double ce = obj.cost[e];
+            // Only candidates with cost[f] < cost[e] can reduce rank a's load.
+            const auto hi_it = std::lower_bound(
+                cand_b.begin(), cand_b.end(), ce,
+                [](const Entry& eb, double v) { return eb.cost < v; });
+            std::size_t hi = static_cast<std::size_t>(hi_it - cand_b.begin());
+            if (!hi) continue;
+            // When beta > 0, removing load[b].first drops b's max to second, creating a single
+            // boundary discontinuity at the top of cand_b; evaluate those explicitly.
+            std::size_t mono_end = hi;
+            if (beta > 0.) {
+                while (mono_end > 0 && cand_b[mono_end - 1].cost == obj.load[b].first) {
+                    --mono_end;
+                    try_pair(x, e, cand_b[mono_end]);
+                }
+            }
+            if (!mono_end) continue;
+            auto ca = [&](std::size_t idx) {
+                return obj.load[a].cost(beta, ce, cand_b[idx].cost);
+            };
+            auto cb = [&](std::size_t idx) {
+                return obj.load[b].cost(beta, cand_b[idx].cost, ce);
+            };
+            // On [0, mono_end), ca is non-decreasing and cb is non-increasing, so max(other, ca, cb)
+            // is unimodal and achieves its minimum at the crossing point lo or lo - 1.
+            std::size_t lo = 0, r = mono_end;
+            while (lo < r) {
+                const auto mid = lo + (r - lo) / 2;
+                if (ca(mid) < cb(mid))
+                    lo = mid + 1;
+                else
+                    r = mid;
+            }
+            const auto val_at = [&](std::size_t idx) {
+                return std::max({other, ca(idx), cb(idx)});
+            };
+            double min_val = std::numeric_limits<double>::infinity();
+            if (lo < mono_end) min_val = std::min(min_val, val_at(lo));
+            if (lo > 0) min_val = std::min(min_val, val_at(lo - 1));
+            if (min_val > best.makespan || (!best.found && min_val == best.makespan)) continue;
+
+            constexpr std::size_t kMaxTieScan = 16;
+            for (std::size_t step = 0; step < kMaxTieScan && lo + step < mono_end; ++step) {
+                const auto idx = lo + step;
+                if (val_at(idx) > best.makespan + 1e-12) break;
+                try_pair(x, e, cand_b[idx]);
+            }
+            for (std::size_t step = 0; step < kMaxTieScan && step < lo; ++step) {
+                const auto idx = lo - 1 - step;
+                if (val_at(idx) > best.makespan + 1e-12) break;
+                try_pair(x, e, cand_b[idx]);
             }
         }
     }
@@ -391,8 +463,15 @@ IncrementalPlanResult plan_incremental_bounded(const Placement& current, const C
     }
 
     // Every source must still name its pre-commit payload. Never read a staged RX slot.
+    // Pick the move prefix maximizing net ROI so low-yield tail moves never waste transfer slots.
     const Affinity affinity(table, p.num_global_experts);
     std::vector<bool> reserved(p.num_global_experts), swapped(p.num_global_experts);
+    auto best_p             = p;
+    auto best_moves         = plan.moves;
+    Id best_transfer_slots  = 0;
+    double best_makespan    = evaluate_placement_makespan_us(p, c, probs, tokens);
+    double best_net_roi     = -std::numeric_limits<double>::infinity();
+    bool has_accepted_moves = false;
     while (plan.transfer_slots < opts.max_moves) {
         const Objective obj(p, c, probs, tokens);
         Candidate best{obj.makespan(c.beta_tail)};
@@ -411,13 +490,38 @@ IncrementalPlanResult plan_incremental_bounded(const Placement& current, const C
         } else
             ++plan.transfer_slots;
         plan.moves.push_back(m);
+        const double step_makespan = best.makespan;
+        const double step_gain     = result.current_makespan_us - step_makespan;
+        const double step_net =
+            step_gain * opts.amort_horizon - opts.roi_factor * plan.transfer_slots * opts.slot_tax_us;
+        if (step_net >= 0.0 && step_net > best_net_roi) {
+            best_net_roi        = step_net;
+            best_makespan       = step_makespan;
+            best_transfer_slots = plan.transfer_slots;
+            best_moves          = plan.moves;
+            best_p              = p;
+            has_accepted_moves  = true;
+        }
     }
-    result.proposed_makespan_us = evaluate_placement_makespan_us(p, c, probs, tokens);
-    result.pure_gain_us         = result.current_makespan_us - result.proposed_makespan_us;
-    result.accepted             = plan.transfer_slots
-                                      ? result.pure_gain_us * opts.amort_horizon >=
-                                opts.roi_factor * plan.transfer_slots * opts.slot_tax_us
-                                      : result.evicted_count != 0;
+    if (has_accepted_moves) {
+        p                   = std::move(best_p);
+        plan.moves          = std::move(best_moves);
+        plan.transfer_slots = best_transfer_slots;
+        result.proposed_makespan_us = best_makespan;
+        result.pure_gain_us         = result.current_makespan_us - best_makespan;
+        result.accepted             = true;
+    } else if (result.evicted_count != 0) {
+        plan.moves.resize(result.evicted_count);
+        plan.transfer_slots         = 0;
+        p                           = std::move(best_p);
+        result.proposed_makespan_us = evaluate_placement_makespan_us(p, c, probs, tokens);
+        result.pure_gain_us         = result.current_makespan_us - result.proposed_makespan_us;
+        result.accepted             = true;
+    } else {
+        result.proposed_makespan_us = evaluate_placement_makespan_us(p, c, probs, tokens);
+        result.pure_gain_us         = result.current_makespan_us - result.proposed_makespan_us;
+        result.accepted             = false;
+    }
     if (!result.accepted) return result;
     plan.plan_id                  = plan_id;
     plan.ep_group_id              = group;

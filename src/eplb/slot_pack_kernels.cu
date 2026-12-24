@@ -49,6 +49,13 @@ __global__ void copy_slot(ExpertSlotPayload payload, std::uint32_t slot, const s
 }
 } // namespace
 
+void warmup_slot_pack_kernels(const ExecutionView& transfer_exec) {
+    const ExpertSlotPayload empty{};
+    copy_slot<true><<<1, 1, 0, cuda_stream_of(transfer_exec)>>>(empty, 0, nullptr, nullptr);
+    copy_slot<false><<<1, 1, 0, cuda_stream_of(transfer_exec)>>>(empty, 0, nullptr, nullptr);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 void pack_expert_slot_async(const ExpertSlotPayload& payload, std::uint32_t src_slot,
                             std::byte* dst_packet, const ExecutionView& transfer_exec) {
     const auto blocks = static_cast<unsigned>((payload.slot_bytes + kTile - 1) / kTile);

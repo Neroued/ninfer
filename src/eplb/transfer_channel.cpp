@@ -150,7 +150,8 @@ public:
                 cross_node_ |= cfg.ep_peer_localities[i].node_id !=
                                cfg.ep_peer_localities[cfg.ep_rank].node_id;
         }
-        fill_bytes_async(arena_.span().subspan(control_, kControl), 0, exec_);
+        fill_bytes_async(arena_.span(), 0, exec_);
+        warmup_slot_pack_kernels(exec_);
         fence_.record(exec_);
         model::PdTransferConfig pd;
         pd.enabled                     = true;

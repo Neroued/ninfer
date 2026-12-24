@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from math import prod
 from typing import Callable, Mapping
 
 import torch
+
+BLOCK_FP8_FORMATS = (
+    "fp8_e4m3fn_block128x128_bf16",
+    "fp8_e4m3fn_block128x128_fp32",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,6 +31,47 @@ class EncodedPlanes:
     sizes: Mapping[str, int]
     read: Callable[[str, int, int], torch.Tensor]
     exception_count: int
+
+
+def concat_encoded_rows(
+    pieces: Sequence[EncodedRows],
+    *,
+    expected_formats: Sequence[str] | None = None,
+    allow_mixed_weight_scale: bool = False,
+) -> EncodedRows:
+    """Concatenate encoded row chunks, normalizing mixed BF16/FP32 block-FP8 scales."""
+    if not pieces:
+        raise ValueError("cannot concatenate an empty encoded row sequence")
+    first = pieces[0]
+    if len(pieces) == 1:
+        return first
+    all_block_fp8 = all(part.format in BLOCK_FP8_FORMATS for part in pieces)
+    normalize_block = all_block_fp8 and (
+        any(part.format != first.format for part in pieces)
+        or (
+            expected_formats is not None
+            and set(expected_formats) == set(BLOCK_FP8_FORMATS)
+        )
+    )
+    if not normalize_block and any(part.format != first.format for part in pieces):
+        raise ValueError("grouped encoded inputs have mismatched source formats")
+    weight_scale = first.weight_scale
+    if any(part.weight_scale != first.weight_scale for part in pieces):
+        if not allow_mixed_weight_scale:
+            raise ValueError("grouped encoded inputs have mismatched weight scales")
+        weight_scale = None
+    scales = (
+        torch.cat([part.scales.float() for part in pieces])
+        if normalize_block
+        else torch.cat([part.scales for part in pieces])
+    )
+    fmt = "fp8_e4m3fn_block128x128_fp32" if normalize_block else first.format
+    return EncodedRows(
+        fmt,
+        torch.cat([part.codes for part in pieces]),
+        scales,
+        weight_scale,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -47,6 +94,58 @@ class LogicalSource:
             self.encoded_format()
             if callable(self.encoded_format)
             else self.encoded_format
+        )
+
+    def has_encoded(self) -> bool:
+        """True when encoded rows can be read directly or across matrix_sources."""
+        return self.read_encoded is not None or (
+            bool(self.matrix_sources)
+            and all(child.has_encoded() for child in self.matrix_sources)
+        )
+
+    def encoded_rows(
+        self,
+        begin: int,
+        end: int,
+        expected_formats: Sequence[str] | None = None,
+        *,
+        allow_mixed_weight_scale: bool = False,
+    ) -> EncodedRows:
+        """Read encoded rows [begin, end) across a 2D matrix or 3D matrix bank."""
+        if len(self.shape) < 2:
+            raise ValueError(f"{self.label}: encoded rows require at least 2D shape")
+        total_rows = prod(self.shape[:-1])
+        if not 0 <= begin < end <= total_rows:
+            raise ValueError(
+                f"{self.label}: encoded row range [{begin},{end}) exceeds {total_rows}"
+            )
+        if self.read_encoded is not None:
+            part = self.read_encoded(begin, end)
+            if expected_formats is not None and part.format not in expected_formats:
+                raise ValueError(
+                    f"{self.label}: expected encoded source in {tuple(expected_formats)}, got {part.format!r}"
+                )
+            return part
+        if not self.matrix_sources:
+            raise ValueError(f"{self.label}: encoded rows are unavailable")
+        rows_per_matrix = self.shape[-2]
+        pieces: list[EncodedRows] = []
+        pos = begin
+        while pos < end:
+            mat_idx, row_in_mat = divmod(pos, rows_per_matrix)
+            take = min(end - pos, rows_per_matrix - row_in_mat)
+            part = self.matrix_sources[mat_idx].encoded_rows(
+                row_in_mat,
+                row_in_mat + take,
+                expected_formats,
+                allow_mixed_weight_scale=allow_mixed_weight_scale,
+            )
+            pieces.append(part)
+            pos += take
+        return concat_encoded_rows(
+            pieces,
+            expected_formats=expected_formats,
+            allow_mixed_weight_scale=allow_mixed_weight_scale,
         )
 
     def values(self, begin: int = 0, end: int | None = None) -> torch.Tensor:
@@ -76,6 +175,61 @@ class LogicalSource:
                 f"{self.label}: encoded reshape must preserve matrix columns"
             )
         return replace(self, shape=shape)
+
+
+def bank_source(
+    sources: Sequence[LogicalSource],
+    shape: tuple[int, int, int],
+    *,
+    label: str | None = None,
+) -> LogicalSource:
+    """Assemble a canonical 3D (E, N, K) expert bank from per-expert 2D LogicalSources."""
+    matrices = tuple(sources)
+    if len(shape) != 3 or shape[0] <= 0 or len(matrices) != shape[0]:
+        raise ValueError(
+            f"bank_source requires {shape[0] if len(shape) == 3 else 'E'} matrices for {shape}"
+        )
+    matrix_shape = shape[1:]
+    for child in matrices:
+        if child.shape != matrix_shape:
+            raise ValueError(
+                f"{child.label}: bank matrix shape {child.shape} differs from {matrix_shape}"
+            )
+    width = prod(matrix_shape)
+
+    def read(begin: int, end: int) -> torch.Tensor:
+        parts = []
+        while begin < end:
+            expert, local = divmod(begin, width)
+            stop = min(end, (expert + 1) * width)
+            parts.append(matrices[expert].values(local, local + stop - begin))
+            begin = stop
+        if not parts:
+            return matrices[0].values(0, 0)
+        return parts[0] if len(parts) == 1 else torch.cat(parts)
+
+    def resolve_encoding() -> str | None:
+        encodings = [child.encoding() for child in matrices]
+        first = encodings[0]
+        if all(enc == first for enc in encodings):
+            return first
+        if all(enc in BLOCK_FP8_FORMATS for enc in encodings):
+            return "fp8_e4m3fn_block128x128_fp32"
+        return None
+
+    # Preserve static encoding string when every child has a static encoding string.
+    if all(not callable(child.encoded_format) for child in matrices):
+        encoded_format: str | Callable[[], str | None] | None = resolve_encoding()
+    else:
+        encoded_format = resolve_encoding
+
+    return LogicalSource(
+        shape,
+        label or f"bank({matrices[0].label}, {len(matrices)} experts)",
+        read,
+        encoded_format=encoded_format,
+        matrix_sources=matrices,
+    )
 
 
 def array_source(values: torch.Tensor, label: str) -> LogicalSource:
@@ -134,29 +288,18 @@ def select_rows(
         return torch.cat(parts) if len(parts) != 1 else parts[0]
 
     def encoded(begin: int, end: int) -> EncodedRows:
-        if source.read_encoded is None:
+        if not source.has_encoded():
             raise ValueError(f"{source.label}: encoded source rows are unavailable")
         pieces = [
-            source.read_encoded(a // k, b // k) for a, b in spans(begin * k, end * k)
+            source.encoded_rows(a // k, b // k) for a, b in spans(begin * k, end * k)
         ]
-        first = pieces[0]
-        if any(
-            (part.format, part.weight_scale) != (first.format, first.weight_scale)
-            for part in pieces
-        ):
-            raise ValueError(f"{source.label}: incompatible encoded row groups")
-        return EncodedRows(
-            first.format,
-            torch.cat([p.codes for p in pieces]),
-            torch.cat([p.scales for p in pieces]),
-            first.weight_scale,
-        )
+        return concat_encoded_rows(pieces)
 
     return LogicalSource(
         (rows, k),
         f"rows({source.label}, {len(ranges)} spans, {rows} rows)",
         read,
-        encoded if source.read_encoded is not None else None,
+        encoded if source.has_encoded() else None,
         source.weight_scale,
         source.activation_scale,
         encoded_format=source.encoded_format,

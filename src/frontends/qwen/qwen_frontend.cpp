@@ -170,7 +170,7 @@ std::string_view qwen4_effort(std::string_view effort) {
 }
 
 void validate_qwen4_tokenizer(const text::Tokenizer& tokenizer) {
-    const auto visible = models::qwen::kVisibleMarkers;
+    const auto visible = text::qwen::kVisibleMarkers;
     for (const auto marker : {std::string_view("<|im_start|>"), std::string_view("<|im_end|>"),
                               kThinkOpen, kThinkClose, kToolOpen, kToolClose}) {
         const auto ids = tokenizer.encode(marker);
@@ -976,7 +976,7 @@ class QwenFactory final : public FrontendFactory {
 public:
     std::string_view family_name() const noexcept override { return "qwen"; }
     std::span<const std::string_view> visible_added_tokens(std::string_view config) const override {
-        if (models::qwen::is_qwen4_protocol(config)) return models::qwen::kVisibleMarkers;
+        if (text::qwen::is_qwen4_protocol(config)) return text::qwen::kVisibleMarkers;
         return {};
     }
     std::unique_ptr<TextFrontend> create(TextFrontendConfig cfg) const override {

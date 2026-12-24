@@ -1,6 +1,6 @@
 #include "qwen4/weights.h"
 
-#include "common/qwen/tokenizer.h"
+#include "ninfer/text/qwen_protocol.h"
 #include "ninfer/artifact/binder.h"
 #include "ninfer/core/device.h"
 #include "ninfer/core/nf4.h"
@@ -332,8 +332,8 @@ std::shared_ptr<const text::Tokenizer> make_qwen4_tokenizer(const Qwen4Config& c
                                                             const EmbeddedResources& resources) {
     const auto& config = resources.tokenizer_config_json;
     text::TokenizerResources input{resources.tokenizer_json, config};
-    if (!cfg.text.is_exp_family || qwen::is_qwen4_protocol(config))
-        input.visible_added_tokens = qwen::kVisibleMarkers;
+    if (!cfg.text.is_exp_family || text::qwen::is_qwen4_protocol(config))
+        input.visible_added_tokens = text::qwen::kVisibleMarkers;
     return std::make_shared<const text::Tokenizer>(input);
 }
 

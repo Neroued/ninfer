@@ -73,6 +73,21 @@ function(ninfer_assert_no_link_dependency target)
   endforeach()
 endfunction()
 
+function(ninfer_assert_no_link_prefix target)
+  set(_all_deps "")
+  set(_visited "")
+  _ninfer_collect_link_deps("${target}" _all_deps _visited)
+  list(REMOVE_DUPLICATES _all_deps)
+  foreach(_prefix IN LISTS ARGN)
+    foreach(_dep IN LISTS _all_deps)
+      string(FIND "${_dep}" "${_prefix}" _pos)
+      if(_pos EQUAL 0)
+        message(FATAL_ERROR "Link boundary violation: target '${target}' transitively links forbidden dependency '${_dep}' matching prefix '${_prefix}'")
+      endif()
+    endforeach()
+  endforeach()
+endfunction()
+
 # Recursively verify that a target's compile-time usage closure (direct LINK_LIBRARIES plus
 # transitive non-$<LINK_ONLY:...> INTERFACE_LINK_LIBRARIES) never exposes forbidden platform targets
 # such as ninfer_gpu_runtime or ninfer_gpu_internal to platform-agnostic L2-L5 layers.

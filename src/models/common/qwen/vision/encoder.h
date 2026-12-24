@@ -3,6 +3,7 @@
 #include "common/parallel_weights.h"
 #include "common/qwen/vision/config.h"
 #include "common/qwen/vision/preprocessor.h"
+#include "common/qwen/vision/sharding.h"
 #include "ninfer/core/buffer.h"
 #include "ninfer/core/device.h"
 #include "ninfer/core/execution_arena.h"
@@ -55,11 +56,6 @@ struct VisionWeights {
     ops::ActivationPolicy merger_fc1_policy = ops::ActivationPolicy::A16Only;
     ops::ActivationPolicy merger_fc2_policy = ops::ActivationPolicy::A16Only;
 };
-
-// Appends Qwen Vision parameter specs (StageOwned on Stage 0) and composite QKV bindings.
-void register_vision_weight_specs(const artifact::Reader& reader, const VisionConfig& cfg,
-                                  std::vector<model::WeightParamSpec>& out_specs,
-                                  artifact::CompositeBindingMap& out_composites);
 
 // Binds loaded Qwen Vision weights from a ParallelWeightLoader (must be called only when Stage 0 owns them).
 [[nodiscard]] VisionWeights bind_vision_weights(const artifact::Reader& reader,

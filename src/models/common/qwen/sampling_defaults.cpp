@@ -2,7 +2,7 @@
 
 #include "ninfer/json/json.h"
 
-#include "common/qwen/tokenizer.h"
+#include "ninfer/text/qwen_protocol.h"
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -68,7 +68,7 @@ ModelSamplingDefaults parse_qwen_sampling_defaults(std::string_view generation_c
     };
     if (!do_sample) { preset.temperature = 0.0F; }
 
-    if (!is_qwen4_protocol(tokenizer_config_json)) {
+    if (!text::qwen::is_qwen4_protocol(tokenizer_config_json)) {
         return ModelSamplingDefaults{.thinking = preset, .non_thinking = preset, .has_presets = true};
     }
 

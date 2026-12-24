@@ -4,12 +4,6 @@ if(NINFER_HAS_GPU)
   add_subdirectory(ops)
 endif()
 
-add_executable(test_media_decode media/test_media_decode.cpp)
-target_link_libraries(test_media_decode PRIVATE ninfer_media JPEG::JPEG PNG::PNG ninfer::doctest)
-ninfer_apply_warnings(test_media_decode)
-  add_test(NAME test_media_decode COMMAND test_media_decode)
-  set_tests_properties(test_media_decode PROPERTIES TIMEOUT 30 LABELS "unit_cpu;fast")
-
 if(TARGET ninfer_qwen3_5 OR TARGET ninfer_qwen4 OR TARGET ninfer_glm5next)
   add_library(model_loopback OBJECT models/loopback_collective.cpp)
   target_link_libraries(model_loopback PRIVATE ninfer_device ninfer_comm ninfer_gpu_internal)

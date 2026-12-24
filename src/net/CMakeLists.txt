@@ -7,6 +7,7 @@ target_link_libraries(ninfer_net
   PUBLIC
     ninfer_base
   PRIVATE
+    ninfer_protocol
     ninfer::asio
     ninfer_third_party_llhttp
     Threads::Threads

@@ -13,6 +13,11 @@ function(ninfer_add_unit_test name)
   set_tests_properties(${name} PROPERTIES TIMEOUT 30 LABELS "unit_cpu;fast")
 endfunction()
 
+ninfer_add_unit_test(test_media_decode
+  SOURCES test_media_decode.cpp test_media_acquire.cpp
+  LIBS ninfer_media JPEG::JPEG PNG::PNG
+)
+
 ninfer_add_unit_test(test_core
   SOURCES test_core_l0.cpp test_json.cpp test_hash.cpp test_core_cpu_io.cpp
   LIBS ninfer_base ninfer_io ninfer_internal_containers
@@ -35,7 +40,7 @@ ninfer_add_unit_test(test_model_contract
 )
 
 ninfer_add_unit_test(test_engine
-  SOURCES test_engine_core.cpp test_engine_control_bus.cpp ../engine/test_pipeline.cpp
+  SOURCES test_engine_core.cpp test_engine_control_bus.cpp test_engine_pipeline.cpp
   LIBS ninfer_base ninfer_context ninfer_grammar ninfer_model_contract ninfer_engine ninfer_distributed
 )
 
@@ -57,7 +62,7 @@ ninfer_add_unit_test(test_frontend_grammar
 )
 
 ninfer_add_unit_test(test_router
-  SOURCES test_replica_router.cpp ../router/test_pipeline.cpp
+  SOURCES test_replica_router.cpp test_router_pipeline.cpp
   LIBS ninfer_base ninfer_context ninfer_replica_router
 )
 
@@ -75,7 +80,7 @@ ninfer_add_unit_test(test_weight_meta
           "${PROJECT_SOURCE_DIR}/src/models/glm5next/vision/preprocessor_config.cpp"
           "${PROJECT_SOURCE_DIR}/src/models/glm5next/vision/preprocessor.cpp"
           "${PROJECT_SOURCE_DIR}/src/models/glm5next/vision/media_cache.cpp"
-  LIBS ninfer_base ninfer_io ninfer_context ninfer_weight_meta ninfer_model_contract ninfer_media ninfer_artifact ninfer_distributed
+  LIBS ninfer_base ninfer_io ninfer_text ninfer_context ninfer_weight_meta ninfer_model_contract ninfer_media ninfer_artifact ninfer_distributed
   PRIVATE_INCLUDES "${PROJECT_SOURCE_DIR}/src/models"
 )
 
@@ -139,19 +144,12 @@ ninfer_add_unit_test(test_glm5next_foundation
           "${PROJECT_SOURCE_DIR}/src/models/glm5next/vision/preprocessor_config.cpp"
           "${PROJECT_SOURCE_DIR}/src/models/common/dflash/config.cpp"
           "${PROJECT_SOURCE_DIR}/src/models/common/memory_setup.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/sharding.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/qwen4/sharding.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/common/qwen/vision/sharding.cpp"
   LIBS ninfer_base ninfer_io ninfer_context ninfer_weight_meta ninfer_model_contract ninfer_artifact ninfer_ops_common
   PRIVATE_INCLUDES "${PROJECT_SOURCE_DIR}/src/models"
 )
-
-# The Qwen sharding plans share the vision weight registrar with the GPU encoder.
-# Link only the CPU planning functions from that translation unit.
-target_sources(test_glm5next_foundation PRIVATE
-  "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/sharding.cpp"
-  "${PROJECT_SOURCE_DIR}/src/models/qwen4/sharding.cpp"
-  "${PROJECT_SOURCE_DIR}/src/models/common/qwen/vision/encoder.cpp")
-set_source_files_properties("${PROJECT_SOURCE_DIR}/src/models/common/qwen/vision/encoder.cpp"
-  PROPERTIES COMPILE_OPTIONS "-ffunction-sections")
-target_link_options(test_glm5next_foundation PRIVATE "-Wl,--gc-sections")
 
 ninfer_add_unit_test(test_deepseek_frontend
   SOURCES test_deepseek_frontend.cpp

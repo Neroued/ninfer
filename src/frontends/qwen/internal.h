@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ninfer/frontend/frontend.h"
-#include "common/qwen/tokenizer.h"
+#include "ninfer/text/qwen_protocol.h"
 #include "ninfer/frontend/tool_contract.h"
 #include "ninfer/media_placeholder.h"
 #include "ninfer/text/jinja.h"
@@ -18,7 +18,7 @@ namespace ninfer::frontend::qwen_detail {
 enum class QwenChatProtocol { Qwen3, Qwen4 };
 
 inline QwenChatProtocol detect_qwen_chat_protocol(std::string_view config) {
-    return models::qwen::is_qwen4_protocol(config) ? QwenChatProtocol::Qwen4 : QwenChatProtocol::Qwen3;
+    return text::qwen::is_qwen4_protocol(config) ? QwenChatProtocol::Qwen4 : QwenChatProtocol::Qwen3;
 }
 
 enum class Codec { BufferedNormalize, RawString, JsonValue };
@@ -35,15 +35,15 @@ std::shared_ptr<const ToolCallOutputContract>
 prepare_tools(const protocol::CanonicalRequest& request, protocol::ToolStrictLevel level);
 
 
-using models::qwen::kToolOpen;
-using models::qwen::kToolClose;
+using text::qwen::kToolOpen;
+using text::qwen::kToolClose;
 inline constexpr std::string_view kFunctionOpen   = "<function=";
 inline constexpr std::string_view kFunctionClose  = "</function>";
 inline constexpr std::string_view kParamOpen      = "<parameter=";
 inline constexpr std::string_view kParamClose     = "</parameter>";
 inline constexpr std::string_view kParameterEnd   = "\n</parameter>";
 inline constexpr std::string_view kThinkOpen      = "<think>";
-using models::qwen::kThinkClose;
+using text::qwen::kThinkClose;
 inline constexpr std::string_view kCanonicalReasoningCloseSerialization = "\n</think>\n\n";
 
 inline constexpr std::string_view kControlSegment = "ninfer_control_segment";

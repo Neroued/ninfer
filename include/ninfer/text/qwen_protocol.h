@@ -5,7 +5,7 @@
 #include <array>
 #include <string_view>
 
-namespace ninfer::models::qwen {
+namespace ninfer::text::qwen {
 
 inline constexpr std::string_view kThinkClose = "</think>";
 inline constexpr std::string_view kToolOpen   = "<tool_call>";
@@ -41,4 +41,4 @@ inline bool is_qwen4_protocol(std::string_view tokenizer_config_json) {
     } catch (const json::JsonError&) { return false; }
 }
 
-} // namespace ninfer::models::qwen
+} // namespace ninfer::text::qwen

@@ -4,11 +4,8 @@
 #include "ninfer/artifact/reader.h"
 #include "ninfer/core/buffer.h"
 #include "ninfer/core/cpu_topology.h"
+#include "ninfer/core/device.h"
 #include "ninfer/core/transfer.h"
-
-#if NINFER_HAS_GPU
-#include "cuda_bridge.h"
-#endif
 
 #include <algorithm>
 #include <bit>
@@ -88,11 +85,10 @@ public:
             const auto padding = (alignment - address % alignment) % alignment;
             data_              = pinned_.data() + padding;
             pinned_backing_    = true;
-            DeviceScope scope(execution->device_id());
-            const auto err = cudaEventCreateWithFlags(&event_, cudaEventDisableTiming);
-            if (err != cudaSuccess) {
-                throw ArtifactError(std::string("create weight staging event: ") +
-                                    cudaGetErrorString(err));
+            try {
+                event_ = CompletionEvent(execution->device_id(), /*enable_timing=*/false);
+            } catch (const std::exception& e) {
+                throw ArtifactError(std::string("create weight staging event: ") + e.what());
             }
             return;
         }
@@ -105,18 +101,21 @@ public:
 
     ~Slot() {
 #if NINFER_HAS_GPU
-        if (pending_ && event_) { (void)cudaEventSynchronize(event_); }
-        if (event_) { (void)cudaEventDestroy(event_); }
+        if (pending_ && event_) {
+            try {
+                event_.synchronize();
+            } catch (...) {}
+        }
 #endif
     }
 
     void wait() {
 #if NINFER_HAS_GPU
         if (pending_ && event_) {
-            const auto err = cudaEventSynchronize(event_);
-            if (err != cudaSuccess) {
-                throw ArtifactError(std::string("wait for weight staging transfer: ") +
-                                    cudaGetErrorString(err));
+            try {
+                event_.synchronize();
+            } catch (const std::exception& e) {
+                throw ArtifactError(std::string("wait for weight staging transfer: ") + e.what());
             }
             pending_ = false;
         }
@@ -125,10 +124,10 @@ public:
 
     void record([[maybe_unused]] const ExecutionView& execution) {
 #if NINFER_HAS_GPU
-        const auto err = cudaEventRecord(event_, cuda_stream_of(execution));
-        if (err != cudaSuccess) {
-            throw ArtifactError(std::string("record weight staging completion: ") +
-                                cudaGetErrorString(err));
+        try {
+            event_.record(execution);
+        } catch (const std::exception& e) {
+            throw ArtifactError(std::string("record weight staging completion: ") + e.what());
         }
         pending_ = true;
 #endif
@@ -144,8 +143,8 @@ private:
     HostBuffer host_;
 #if NINFER_HAS_GPU
     PinnedHostBuffer pinned_;
-    cudaEvent_t event_ = nullptr;
-    bool pending_      = false;
+    CompletionEvent event_;
+    bool pending_ = false;
 #endif
     std::byte* data_     = nullptr;
     std::size_t bytes_   = 0;
@@ -154,18 +153,23 @@ private:
 
 #if NINFER_HAS_GPU
 struct TransferCompletion {
-    cudaStream_t stream = nullptr;
-    bool pending        = false;
+    ExecutionView execution{};
+    bool pending = false;
 
     ~TransferCompletion() {
-        if (pending && stream) { (void)cudaStreamSynchronize(stream); }
+        if (pending && execution.valid()) {
+            try {
+                synchronize_execution(execution);
+            } catch (...) {}
+        }
     }
 
     void finish() {
-        if (!pending || !stream) { return; }
-        const auto err = cudaStreamSynchronize(stream);
-        if (err != cudaSuccess) {
-            throw ArtifactError(std::string("complete weight upload: ") + cudaGetErrorString(err));
+        if (!pending || !execution.valid()) { return; }
+        try {
+            synchronize_execution(execution);
+        } catch (const std::exception& e) {
+            throw ArtifactError(std::string("complete weight upload: ") + e.what());
         }
         pending = false;
     }
@@ -511,6 +515,15 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         storage = std::move(resource.data);
     }
 
+    // Declare staging buffers and transient scratch before the drain guard so
+    // exception unwind always drains the GPU stream before freeing any buffer.
+    std::vector<std::unique_ptr<Slot>> slots;
+#if NINFER_HAS_GPU
+    PinnedHostBuffer ones;
+    DeviceBuffer prep_scratch;
+    TransferCompletion completion{use_gpu ? *execution : ExecutionView{}, false};
+#endif
+
     const auto place = [&](const std::vector<TensorPlacement>& placements, MemorySpan backing,
                            bool on_device, std::size_t alignment = 1) {
         LayoutBuilder layout;
@@ -564,6 +577,7 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
           false);
 #if NINFER_HAS_GPU
     if (use_gpu) {
+        completion.pending = true;
         auto device_backing = out.device_state_->device_storage.span();
         if (plan.device_alignment > 256) {
             const auto align = plan.device_alignment;
@@ -643,7 +657,6 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         slot_count = static_cast<std::size_t>(
             std::min<std::uint64_t>(kMaximumSlotCount, 1 + (staged_bytes - 1) / slot_bytes));
     }
-    std::vector<std::unique_ptr<Slot>> slots;
     out.stats_.peak_staging_bytes = checked_mul(
         Slot::allocation_bytes(slot_bytes, slot_alignment, use_gpu), slot_count, "staging backing");
     for (std::size_t i = 0; i < slot_count; ++i) {
@@ -658,13 +671,11 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
             max_extra_scales = std::max(max_extra_scales, full->matrix_scale_count - count);
         }
     }
-    PinnedHostBuffer ones;
     if (max_extra_scales) {
         ones = PinnedHostBuffer(max_extra_scales * sizeof(float));
         std::fill_n(reinterpret_cast<float*>(ones.data()), max_extra_scales, 1.0F);
         out.stats_.peak_staging_bytes += ones.size();
     }
-    TransferCompletion completion{use_gpu ? cuda_stream_of(*execution) : nullptr, use_gpu};
 #endif
 
     std::size_t next_slot        = 0;
@@ -854,7 +865,6 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
 
 #if NINFER_HAS_GPU
     if (use_gpu) {
-        DeviceBuffer prep_scratch;
         if (plan.max_prep_scratch_bytes > 0U) {
             prep_scratch = DeviceBuffer(plan.device_id, plan.max_prep_scratch_bytes);
         }

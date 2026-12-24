@@ -514,7 +514,8 @@ void GpuExecutionBackend::submit_envelope(const model::CollectiveEnvelope& envel
 
     // Even a page-table patch must follow every earlier suffix on the compute stream.
     for (const auto& f : flights_) {
-        if (f.active && f.submit_seq < flight.submit_seq && f.submission_open()) {
+        if (f.active && f.submit_seq < flight.submit_seq &&
+            (f.submission_open() || f.pending_readback)) {
             flight.pending_submit = true;
             return;
         }
@@ -564,6 +565,8 @@ void GpuExecutionBackend::dispatch_flight(FlightState& flight) {
 
     {
         auto ws_scope = workspace_.scope();
+        if (config_.lifecycle)
+            config_.lifecycle->on_step_begin(cmd.step_id, flight.envelope, compute_view);
         handle_submit_status(flight, executor_.execute_step(step_context(flight)));
     }
     if (timing) {
@@ -606,6 +609,10 @@ void GpuExecutionBackend::handle_submit_status(FlightState& flight, StepSubmitSt
         return;
     }
 
+    if (config_.lifecycle && !flight.is_empty_step) {
+        flight.pending_readback = config_.lifecycle->on_step_end(
+            flight.command.step_id, compute_view, &flight.eplb_ack);
+    }
     if (status == StepSubmitStatus::Completed) { flight.tokens_event.record(compute_view); }
     if (flight.timing_active) {
         if (!flight.timing_end_recorded) {
@@ -780,6 +787,9 @@ std::vector<model::StepOutcome> GpuExecutionBackend::poll_outcomes(std::uint64_t
             continue;
         }
 
+        // Keep the observation buffers in use until the window's D2H has retired.
+        // Never block the host here: a peer may still need a decision from this thread.
+        if (flight.pending_readback) earlier_stream_open = true;
         // Stage 1: tokens_ready (host-visible output_staging ready for SSE & Overlap=1 next launch).
         if (!flight.tokens_emitted) {
             if (!flight.tokens_event.ready()) {
@@ -812,6 +822,15 @@ std::vector<model::StepOutcome> GpuExecutionBackend::poll_outcomes(std::uint64_t
                 if (reader_failed()) { return outcomes; }
                 prefix_retired = false;
                 continue;
+            }
+            if (flight.pending_readback) {
+                try {
+                    config_.lifecycle->finish_readback(flight.eplb_ack);
+                    flight.pending_readback = false;
+                } catch (const std::exception& ex) {
+                    report_error(flight, ex.what());
+                    return outcomes;
+                }
             }
             last_retired_compute_epoch_ =
                 std::max(last_retired_compute_epoch_, flight.command.step_id);

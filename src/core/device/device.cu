@@ -144,6 +144,7 @@ DeviceContext::DeviceContext(std::int32_t device_id)
     properties_.multiprocessor_count     = raw_props.multiProcessorCount;
     properties_.warp_size                = raw_props.warpSize;
     properties_.total_global_mem         = raw_props.totalGlobalMem;
+    properties_.l2_cache_bytes           = raw_props.l2CacheSize;
     properties_.memory_profile           = probe_device_memory_profile(device_id);
     apply_target_device_properties(device_id, properties_);
 

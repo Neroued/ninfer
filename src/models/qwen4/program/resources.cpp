@@ -89,7 +89,7 @@ estimate_non_ple_weight_bytes(const artifact::Reader& reader, const Qwen4Config&
             reader, rp, mk, dev,
             mk == MemoryKind::Device ? artifact::HostAccess::CpuOnly
                                      : artifact::HostAccess::DeviceTransfer,
-            &comps);
+            &comps, nullptr, probe.eplb ? probe.eplb->extra_slots : 0U);
         const auto mp = artifact::plan_materialization(
             reader, rt.requests, {}, mk == MemoryKind::Device ? dev_preparer.get() : nullptr);
         return mk == MemoryKind::Device ? mp.device_capacity_bytes : mp.host_capacity_bytes;
@@ -262,6 +262,8 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
             std::string(model::kv_quant_kind_name(effective_index_quant)) + "'");
     }
 
+    const bool enable_eplb = common::EplbModelHost::resolve_enabled(
+        config, rid, config.memory.offload_moe_requested());
     if (config.memory.offload_moe_requested()) {
         if (!model_cfg.text.is_moe) {
             throw std::invalid_argument("Qwen4Instance: --expert-cache is only valid for MoE models");
@@ -372,6 +374,10 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     lopts.load_proposal       = (enable_mtp || enable_dflash) &&
                                 config.proposal_head == model::ProposalHeadMode::Dedicated &&
                                 model_cfg.text.has_proposal_head;
+    common::EplbLoadPlan eplb_plan{
+        eplb_host, common::EplbModelHost::resolve_extra_slots(config, enable_eplb),
+        model_cfg.text.num_experts_per_tok};
+    lopts.eplb = enable_eplb ? &eplb_plan : nullptr;
     lopts.offload_moe_experts = offload_moe;
     lopts.load_device_ple     = false;
 
@@ -652,6 +658,12 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     }
 
     // 7. Build executors & compute exact Zone 2 workspace + VisionOutputPool + backend staging.
+    if (!eplb_plan.layers.empty()) {
+        const auto* backend = comm_bindings.moe_backend;
+        eplb_host.initialize(config, topo, config.rank, dev_ctx, comm_bindings.ep_group,
+                             backend ? backend->name() : config.moe_backend,
+                             std::move(eplb_plan.layers), &*mem_planner);
+    }
     text_exec = std::make_unique<Qwen4TextExecutor>(model_cfg, ctx_layout, weights, topo,
                                                     config.rank, comm_bindings, max_tok,
                                                     max_graph_batch, dflash_relay);
@@ -892,6 +904,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     gcfg.state_image_bytes         = ctx_layout.compiled.device_state_bytes;
     gcfg.local_replica_id          = rid.dp.rank;
     gcfg.local_cp_rank             = rid.kv_cp.rank;
+    gcfg.lifecycle                 = eplb_host.enabled() ? &eplb_host : nullptr;
     gcfg.execute_zero_source       = (topo.world_size() > 1U);
 
     gpu_backend = std::make_unique<GpuExecutionBackend>(

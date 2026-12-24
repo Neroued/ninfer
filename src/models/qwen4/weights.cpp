@@ -234,7 +234,8 @@ DenseMlpWeights bind_dense_ffn(artifact::Binder& binder, const common::ParallelW
 }
 
 MoeFfnWeights bind_moe_ffn(artifact::Binder& binder, Qwen4Weights& weights, const std::string& p,
-                           bool offload_experts, std::uint32_t experts, const ExecutionView& exec) {
+                           bool offload_experts, std::uint32_t experts, const ExecutionView& exec,
+                           common::EplbLoadPlan* eplb) {
     auto& dev_loader  = weights.device_loader;
     auto& host_loader = weights.host_expert_loader;
     const auto input = p + "moe_input", shared = p + "moe/shared/", bank = p + "moe/experts/";
@@ -276,8 +277,8 @@ MoeFfnWeights bind_moe_ffn(artifact::Binder& binder, Qwen4Weights& weights, cons
     bind_scales(dn, cal.down_scalar, cal.down_scales, cal.down_count);
 
     if (!offload_experts) {
-        m.device_experts = dev_loader.bind_expert_bank(p + "moe/experts/gate_up",
-                                                       p + "moe/experts/down");
+        m.device_experts = m.eplb.bind(eplb, dev_loader, bank + "gate_up", bank + "down",
+                                       m.gate_up_policy, m.down_policy, m.calibration);
     } else {
         const auto& gu_p   = host_loader.parent(p + "moe/experts/gate_up");
         const auto& dn_p   = host_loader.parent(p + "moe/experts/down");
@@ -356,7 +357,7 @@ Qwen4Weights load_weights(const artifact::Reader& reader, const Qwen4Config& cfg
 
     out.device_loader.load(reader, topo, rank, plan.device_specs, MemoryKind::Device, device_id,
                            &upload_exec, artifact::HostAccess::CpuOnly, mat_opts,
-                           &plan.device_composites);
+                           &plan.device_composites, opts.eplb ? opts.eplb->extra_slots : 0U);
 
     if (opts.load_device_ple && opts.ple_device_shards.owns_ple_layer) {
         const artifact::Reader& effective_ngram_reader = ngram_reader ? *ngram_reader : reader;
@@ -535,7 +536,7 @@ Qwen4Weights load_weights(const artifact::Reader& reader, const Qwen4Config& cfg
             lw.dense = bind_dense_ffn(binder, out.device_loader, p);
         } else {
             lw.moe =
-                bind_moe_ffn(binder, out, p, opts.offload_moe_experts, tc.num_experts, upload_exec);
+                bind_moe_ffn(binder, out, p, opts.offload_moe_experts, tc.num_experts, upload_exec, opts.eplb);
         }
     }
 
@@ -575,7 +576,7 @@ Qwen4Weights load_weights(const artifact::Reader& reader, const Qwen4Config& cfg
             m.dense = bind_dense_ffn(binder, out.device_loader, mp);
         } else {
             m.moe = bind_moe_ffn(binder, out, mp, /*offload_experts=*/false, tc.num_experts,
-                                 upload_exec);
+                                 upload_exec, opts.eplb);
         }
         m.final_hc = bind_final_hc(binder, out.device_loader, "mtp/final_hc/");
     }

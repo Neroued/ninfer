@@ -20,6 +20,8 @@ class ExecutionView;
 
 namespace ninfer::models::glm5next {
 
+[[nodiscard]] ops::MoeActivationSpec glm5next_activation(const TextConfig& tc) noexcept;
+
 // Builds the authoritative MoE topology & math contract for main MoE layers and MTP MoE.
 // Shared expert sharding follows ETP so shared + routed reductions fuse into a single ETP AllReduce.
 [[nodiscard]] comm::MoeTopologySpec make_glm5next_moe_topology_spec(

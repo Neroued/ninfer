@@ -19,6 +19,17 @@
 
 namespace ninfer::runtime {
 
+inline constexpr char kEplbHelp[] =
+    "\nExpert parallel load balancing (EP > 1)\n"
+    "  --eplb <off|auto|on>                     Default off, incompatible with --expert-cache\n"
+    "  --eplb-pool <auto|unified|prefill|decode> Default follows serving role\n"
+    "  --eplb-extra-slots <auto|N>              Extra expert slots per rank and layer\n"
+    "  --eplb-window <N> --eplb-fast-window <N> Observation windows in steps (128 and 64)\n"
+    "  --eplb-max-moves <N>                     Transfer slot budget per layer (8)\n"
+    "  --eplb-roi <factor>                      Migration ROI multiplier (0 for automatic)\n"
+    "  --eplb-calib-cache <dir>                 Calibration cache directory\n"
+    "  --eplb-no-calib                          Use supplied cache only, observe on miss\n";
+
 // Idempotently registers all compiled-in L2 model factories into model::ModelRegistry.
 void register_builtin_models();
 

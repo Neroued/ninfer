@@ -21,6 +21,9 @@
 #include <array>
 #include <sstream>
 #include <cctype>
+#include <charconv>
+#include <cmath>
+#include <limits>
 #include <cstdlib>
 #include <mutex>
 #include <stdexcept>
@@ -407,6 +410,28 @@ void populate_model_boot_report(obs::BootReport& boot, const model::ModelRuntime
     boot.warmup_graphs_captured          = startup.warmup.graphs_captured;
 }
 
+namespace {
+
+ServingRole parse_serving_role_str(std::string_view r);
+
+template <typename T>
+T parse_eplb_number(std::string_view flag, std::string_view value) {
+    T result{};
+    const auto end      = value.data() + value.size();
+    const auto [p, err] = std::from_chars(value.data(), end, result);
+    if (err != std::errc{} || p != end || !std::isfinite(result) || result < 0) {
+        throw std::invalid_argument("invalid value for " + std::string(flag));
+    }
+    return result;
+}
+
+std::uint32_t eplb_window(std::uint32_t steps) {
+    if (!steps) throw std::invalid_argument("EPLB observation windows must be positive");
+    return steps;
+}
+
+} // namespace
+
 bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOptions& opt,
                               distributed::DeploymentConfig* deployment) {
     const std::string_view arg = argv[i];
@@ -433,6 +458,34 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
     auto is_auto_tok = [](std::string_view v) {
         return v == "auto" || v == "AUTO" || v == "Auto";
     };
+    if (arg == "--role") {
+        opt.serving_role = parse_serving_role_str(next());
+        return true;
+    }
+    if (arg.starts_with("--eplb")) {
+        auto& e = opt.eplb;
+        if (arg == "--eplb") e.mode = model::parse_eplb_mode(next());
+        else if (arg == "--eplb-pool") e.pool_mode = model::parse_eplb_pool(next());
+        else if (arg == "--eplb-extra-slots") {
+            const auto v = next();
+            e.extra_slots_per_rank = is_auto_tok(v) ? -1 : parse_eplb_number<std::int32_t>(arg, v);
+        } else if (arg == "--eplb-window") {
+            e.slow_window_steps = eplb_window(parse_eplb_number<std::uint32_t>(arg, next()));
+        } else if (arg == "--eplb-fast-window") {
+            e.fast_window_steps = eplb_window(parse_eplb_number<std::uint32_t>(arg, next()));
+        } else if (arg == "--eplb-max-moves") {
+            e.max_moves_per_layer = parse_eplb_number<std::uint32_t>(arg, next());
+        } else if (arg == "--eplb-roi") {
+            e.roi_factor = parse_eplb_number<double>(arg, next());
+        } else if (arg == "--eplb-calib-cache") {
+            e.calib_cache_dir = next();
+        } else if (arg == "--eplb-no-calib") {
+            e.enable_calibration = false;
+        } else {
+            return false;
+        }
+        return true;
+    }
     if (arg == "--kv-quant") {
         opt.kv_quant = model::parse_kv_quant_kind(next());
         return true;
@@ -723,13 +776,13 @@ protocol::ToolStrictLevel parse_tool_strict_str(std::string_view lvl) {
 
 void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
                       const std::filesystem::path& base_dir) {
-    constexpr std::array<std::string_view, 23> kAllowedRoot = {
+    constexpr std::array<std::string_view, 24> kAllowedRoot = {
         "topology_file", "log_level",           "log_format",     "family",
         "instance_id",   "numeric_instance_id", "model_id",       "frontend_threads",
         "artifact",      "ngram_artifact",      "role",           "server",
         "model",         "memory",              "engine",         "frontend",
         "parallel",      "cluster",             "node_defaults",  "nodes",
-        "comm_backend",  "pd",                  "observability",
+        "comm_backend",  "pd",                  "observability",  "eplb",
     };
     root.reject_unknown_keys(kAllowedRoot);
 
@@ -812,6 +865,35 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
         if (tbl.contains("family")) {
             out.family_override = tbl.string_or("family", out.family_override);
         }
+    }
+
+    out.driver.rank0_options.serving_role = out.engine_overrides.initial_role;
+    if (const auto tbl = root.table("eplb"); tbl.valid()) {
+        constexpr std::array<std::string_view, 9> keys = {
+            "mode", "pool_mode", "extra_slots_per_rank", "slow_window_steps", "fast_window_steps",
+            "max_moves_per_layer", "roi_factor", "calib_cache_dir", "enable_calibration"};
+        tbl.reject_unknown_keys(keys);
+        auto& e = out.driver.rank0_options.eplb;
+        if (const auto v = tbl.try_string("mode")) e.mode = model::parse_eplb_mode(*v);
+        if (const auto v = tbl.try_string("pool_mode")) e.pool_mode = model::parse_eplb_pool(*v);
+        if (tbl.contains("extra_slots_per_rank")) {
+            if (tbl.is_auto("extra_slots_per_rank")) {
+                e.extra_slots_per_rank = -1;
+            } else {
+                const auto n = tbl.u32_or("extra_slots_per_rank", 0);
+                if (n > std::numeric_limits<std::int32_t>::max())
+                    throw ConfigError("extra slot count too large", "eplb.extra_slots_per_rank");
+                e.extra_slots_per_rank = static_cast<std::int32_t>(n);
+            }
+        }
+        e.slow_window_steps   = eplb_window(tbl.u32_or("slow_window_steps", e.slow_window_steps));
+        e.fast_window_steps   = eplb_window(tbl.u32_or("fast_window_steps", e.fast_window_steps));
+        e.max_moves_per_layer = tbl.u32_or("max_moves_per_layer", e.max_moves_per_layer);
+        e.roi_factor          = tbl.f64_or("roi_factor", e.roi_factor);
+        if (!std::isfinite(e.roi_factor) || e.roi_factor < 0)
+            throw ConfigError("expected a nonnegative ROI factor", "eplb.roi_factor");
+        e.calib_cache_dir    = tbl.string_or("calib_cache_dir", e.calib_cache_dir);
+        e.enable_calibration = tbl.bool_or("enable_calibration", e.enable_calibration);
     }
 
     // [model]
@@ -1219,6 +1301,12 @@ std::string format_effective_config_summary(const ServeLaunchConfig& cfg,
         << "  warmup=" << (o.enable_warmup ? "on" : "off")
         << "  overlap=" << (o.enable_decode_overlap ? "on" : "off")
         << "  prefix_cache=" << (o.enable_prefix_cache ? "on" : "off") << "\n";
+    if (o.eplb.mode != eplb::EplbMode::Off) {
+        oss << "  eplb=" << model::eplb_mode_name(o.eplb.mode)
+            << "  pool=" << model::eplb_pool_name(o.eplb.resolve_pool_mode(o.serving_role))
+            << "  extra_slots_per_rank=" << o.eplb.resolved_extra_slots(o.serving_role)
+            << "  calibration=" << (o.eplb.enable_calibration ? "on" : "off") << "\n";
+    }
     const auto& m = o.memory;
     const auto format_optional = [](std::optional<std::size_t> bytes) {
         if (!bytes) return std::string("auto");

@@ -11,6 +11,10 @@
 #include <string>
 #include <vector>
 
+namespace ninfer::models::common {
+struct EplbLoadPlan;
+}
+
 namespace ninfer::models::qwen4 {
 
 enum class QsaProjPacking : std::uint8_t {
@@ -35,6 +39,7 @@ struct Qwen4LoadOptions {
     bool load_mtp            = true;
     bool load_dflash         = true;
     bool load_proposal       = true;
+    common::EplbLoadPlan* eplb = nullptr;
     bool offload_moe_experts = false; // Keep MoE experts host-resident for local_offload
     bool load_device_ple     = false; // Materialize local PLE table shards onto Device VRAM
     ple::PleDeviceShardAssignment ple_device_shards{};

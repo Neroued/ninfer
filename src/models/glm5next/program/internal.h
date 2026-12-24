@@ -238,6 +238,7 @@ struct Glm5NextInstanceState {
     std::optional<ExecutionView> pipeline_exec_storage;
 
     std::vector<std::unique_ptr<comm::MoeBackend>> moe_pool;
+    common::EplbModelHost eplb_host;
     ParallelCommBindings comm_bindings{};
 
     std::unique_ptr<Glm5NextTextExecutor> text_exec;

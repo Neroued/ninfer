@@ -57,7 +57,8 @@ model::ModelWarmupReport run_graph_warmup(State& st, const model::ModelWarmupOpt
     const auto& ledger  = planner.report();
     const auto& cfg     = st.config;
     const auto initial  = st.zone3_device_arena.size();
-    auto report         = st.warmup_once(opts, graphs);
+    st.eplb_host.begin_warmup();
+    auto report = st.warmup_once(opts, graphs);
     auto snap           = device_memory_snapshot(cfg.device_id);
     const auto headroom = ledger.device_headroom_bytes;
     const auto deficit = headroom > snap.available_bytes() ? headroom - snap.available_bytes() : 0U;
@@ -91,6 +92,7 @@ model::ModelWarmupReport run_graph_warmup(State& st, const model::ModelWarmupOpt
         report = retry;
         snap   = device_memory_snapshot(cfg.device_id);
     }
+    st.eplb_host.reset_after_warmup(st.dev_ctx.compute_view());
     planner.reconcile_post_warmup(st.post_zone3_snap, snap, initial - size);
     st.runtime_desc.memory_report          = ledger;
     report.warmup_driver_growth_bytes      = ledger.warmup_driver_growth_dev;

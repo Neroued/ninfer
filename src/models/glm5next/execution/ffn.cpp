@@ -9,7 +9,6 @@
 #include <string>
 
 namespace ninfer::models::glm5next {
-namespace {
 
 ops::MoeActivationSpec glm5next_activation(const TextConfig& tc) noexcept {
     return ops::MoeActivationSpec{
@@ -17,6 +16,8 @@ ops::MoeActivationSpec glm5next_activation(const TextConfig& tc) noexcept {
         .clamp_limit = tc.swiglu_limit,
     };
 }
+
+namespace {
 
 ops::FusedMoeSpec build_fused_moe_spec(const TextConfig& tc, const MoeFfnWeights& mw,
                                        const model::RankIdentity& rank) {
@@ -221,6 +222,7 @@ void run_moe_ffn(const TextConfig& cfg, const MoeFfnWeights& mw, const MoeDispat
     din.routing_weights       = routing;
     din.shared_weights        = shared;
     din.calibration           = mw.calibration;
+    mw.eplb.apply(din);
     din.epilogue              = ops::MoeEpilogue::Write;
     din.exec_options.validity = dispatch.zero_source ? ops::TokenValidity{} : validity;
     din.active_tokens         = static_cast<std::uint32_t>(local_tokens);

@@ -339,6 +339,7 @@ struct Qwen35InstanceState {
 
     std::optional<StageExpertCache> expert_cache;
     std::vector<std::unique_ptr<comm::MoeBackend>> moe_pool;
+    common::EplbModelHost eplb_host;
     ParallelCommBindings comm_bindings{};
 
     std::unique_ptr<Qwen35TextExecutor> text_exec;

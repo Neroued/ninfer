@@ -22,6 +22,8 @@ void Qwen4InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     const auto& rid = topo.rank(config.rank);
 
     runtime_desc                 = model::ModelRuntimeDescriptor{};
+    runtime_desc.eplb_enabled     = eplb_host.enabled();
+    runtime_desc.eplb_extra_slots = common::EplbModelHost::resolve_extra_slots(config, eplb_host.enabled());
     runtime_desc.architecture    = "qwen4";
     runtime_desc.frontend_family = "qwen";
     runtime_desc.model_id        = config.model_id;
@@ -476,6 +478,9 @@ public:
         }
     }
 
+    eplb::EplbRuntimeStats eplb_stats() const noexcept override {
+        return state_->eplb_host.stats();
+    }
     std::uint64_t graph_body_hits() const noexcept override {
         return state_->graph_suite.body_hits();
     }

@@ -414,7 +414,8 @@ DenseMlpWeights bind_dense_mlp(artifact::Binder& binder, const common::ParallelW
 }
 
 MoeFfnWeights bind_moe_ffn(artifact::Binder& binder, Glm5NextWeights& weights, const std::string& p,
-                           std::uint32_t experts, const ExecutionView& exec) {
+                           std::uint32_t experts, const ExecutionView& exec,
+                           common::EplbLoadPlan* eplb) {
     auto& dev_loader  = weights.device_loader;
     const auto input  = p + "moe_input";
     const auto shared = p + "moe/shared/";
@@ -462,7 +463,8 @@ MoeFfnWeights bind_moe_ffn(artifact::Binder& binder, Glm5NextWeights& weights, c
         (cal.gate_up_scales != nullptr) ||
         (cal.gate_up_scalar != 0.0F && cal.gate_up_scalar != 1.0F);
 
-    m.device_experts = dev_loader.bind_expert_bank(bank + "gate_up", bank + "down");
+    m.device_experts = m.eplb.bind(eplb, dev_loader, bank + "gate_up", bank + "down",
+                                   m.gate_up_policy, m.down_policy, m.calibration);
     return m;
 }
 
@@ -559,7 +561,7 @@ Glm5NextWeights load_weights(const artifact::Reader& reader, const Glm5NextConfi
 
     out.device_loader.load(reader, topo, rank, plan.device_specs, MemoryKind::Device, device_id,
                            &upload_exec, artifact::HostAccess::CpuOnly, mat_opts,
-                           &plan.device_composites);
+                           &plan.device_composites, opts.eplb ? opts.eplb->extra_slots : 0U);
 
     artifact::Binder binder(reader);
 
@@ -611,7 +613,7 @@ Glm5NextWeights load_weights(const artifact::Reader& reader, const Glm5NextConfi
         if (lw.ffn_kind == FfnKind::Dense) {
             lw.dense = bind_dense_mlp(binder, out.device_loader, p);
         } else {
-            lw.moe = bind_moe_ffn(binder, out, p, tc.moe.experts, upload_exec);
+            lw.moe = bind_moe_ffn(binder, out, p, tc.moe.experts, upload_exec, opts.eplb);
         }
     }
 
@@ -648,7 +650,7 @@ Glm5NextWeights load_weights(const artifact::Reader& reader, const Glm5NextConfi
         m.input_norm          = out.device_loader.bind_tensor(mp + "input_norm");
         m.post_attention_norm = out.device_loader.bind_tensor(mp + "post_attention_norm");
         m.mla = bind_mla(binder, out.device_loader, tc, topo, mp, plan.mtp_mla_layout);
-        m.moe = bind_moe_ffn(binder, out, mp, tc.moe.experts, upload_exec);
+        m.moe = bind_moe_ffn(binder, out, mp, tc.moe.experts, upload_exec, opts.eplb);
     }
 
     // 5. Optional DFlash2

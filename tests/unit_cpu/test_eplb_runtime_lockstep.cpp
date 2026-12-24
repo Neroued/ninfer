@@ -326,7 +326,7 @@ TEST_CASE(
     std::array<int, 2> calls{};
     std::array<EplbAckState, 2> acks{};
     std::array<CalibratedCurve, 2> curves{};
-    auto run = [&](U32 r) {
+    auto run = [&](U32 r, bool calibrate) {
         EplbRuntimeConfig cfg;
         cfg.ep_rank                    = r;
         cfg.ep_size                    = 2;
@@ -335,6 +335,7 @@ TEST_CASE(
         cfg.config.slow_window_steps   = 3;
         cfg.config.max_moves_per_layer = 1;
         cfg.config.calib_cache_dir     = dir;
+        cfg.config.enable_calibration = calibrate;
         PairGroup group(peers, r);
         EplbRuntime rt(cfg, &group, std::make_unique<Channel>(),
                        std::make_unique<Backend>(calls[r]));
@@ -352,19 +353,31 @@ TEST_CASE(
             else
                 for (auto& v : hits[0]) v = 1;
             rt.inject_observed_step_for_test(hits, std::array{r ? 48U : 16U}, 64);
-            acks[r] = rt.on_step_end(step);
+            bool pending = false;
+            acks[r] = rt.on_step_end(step, nullptr, &pending);
+            CHECK_FALSE(acks[r].has_proposed_plan);
+            if (pending) rt.finish_window(acks[r]);
         }
     };
-    std::jthread peer(run, 1);
-    run(0);
-    peer.join();
+    // Empty cache, first cold probe, then cache-only reuse with no further probe.
+    for (const auto& [calibrate, expected_probes] :
+         {std::pair{false, 0}, std::pair{true, 1}, std::pair{false, 1}}) {
+        std::jthread peer(run, 1, calibrate);
+        run(0, calibrate);
+        peer.join();
+        CHECK(calls[1] == 0);
+        CHECK(curves[0].t_hat == curves[1].t_hat);
+        CHECK_FALSE(acks[1].has_proposed_plan);
+        CHECK(calls[0] == expected_probes);
+        if (expected_probes == 0) {
+            CHECK_FALSE(curves[0].valid());
+            CHECK_FALSE(acks[0].has_proposed_plan);
+            continue;
+        }
+        REQUIRE(acks[0].has_proposed_plan);
+        CHECK(acks[0].proposed_plan.next_expert_owners[3].size() == 2);
+        CHECK(acks[0].proposed_plan.next_expert_t_wake[3] == 16);
+    }
     std::filesystem::remove_all(dir);
-    CHECK(calls[0] == 1);
-    CHECK(calls[1] == 0);
-    CHECK(curves[0].t_hat == curves[1].t_hat);
-    CHECK_FALSE(acks[1].has_proposed_plan);
-    REQUIRE(acks[0].has_proposed_plan);
-    CHECK(acks[0].proposed_plan.next_expert_owners[3].size() == 2);
-    CHECK(acks[0].proposed_plan.next_expert_t_wake[3] == 16);
 }
 } // namespace

@@ -11,6 +11,10 @@
 #include <string>
 #include <vector>
 
+namespace ninfer::models::common {
+struct EplbLoadPlan;
+}
+
 namespace ninfer::models::qwen3_5 {
 
 struct LayerProjectionLayout {
@@ -26,6 +30,7 @@ struct Qwen35LoadOptions {
     bool load_mtp            = true;
     bool load_dflash         = true;
     bool load_proposal       = true;
+    common::EplbLoadPlan* eplb = nullptr;
     bool offload_moe_experts = false; // True => keep MoE experts host-resident for local_offload
 };
 

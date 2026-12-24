@@ -128,6 +128,7 @@ struct DeviceProperties {
     int multiprocessor_count     = 0;
     int warp_size                = 32;
     std::size_t total_global_mem = 0;
+    std::size_t l2_cache_bytes   = 0;
     DeviceMemoryProfile memory_profile{};
     // Maximum concurrently instantiated execution graphs per process (0 = unbounded).
     std::uint32_t max_graph_executables    = 0;

@@ -53,6 +53,23 @@ build/rtx5090-release/apps/ninfer-serve --artifact "$MODEL_PATH" --dry-run \
 | `--device-memory-budget`、`--vision-memory-budget` | `[memory]` 下的 `device_memory_budget`、`vision_memory_budget` | 进程设备内存上限与视觉内存预算 |
 | `--rdma-hcas` | `[pd].rdma_hcas` | 命令行用逗号分隔设备名，PD 配置使用字符串数组 |
 
+### MoE 专家并行负载均衡
+
+`ninfer-serve` 和 `ninfer-bench` 默认关闭 EPLB。使用 `--eplb auto` 时，模型在 EP 组大于 1 且未启用 CPU 专家卸载时启动均衡。显式 `--eplb on` 与 `--expert-cache` 卸载互斥，EP 为 1 时仍不启动。每层在各 rank 的主专家权重之外预留副本槽，所有层共享一组传输暂存区。
+
+| 命令行 | TOML `[eplb]` 键 | 取值与默认行为 |
+| --- | --- | --- |
+| `--eplb` | `mode` | `off`、`auto`、`on` |
+| `--eplb-pool` | `pool_mode` | `auto` 跟随启动时的服务角色，也可指定 `unified`、`prefill` 或 `decode` |
+| `--eplb-extra-slots` | `extra_slots_per_rank` | 非负整数或 `"auto"`，默认共池和预填充池每层每 rank 预留 2 槽，解码池 0 槽 |
+| `--eplb-window`、`--eplb-fast-window` | `slow_window_steps`、`fast_window_steps` | 正整数，默认慢窗 128 步、快窗 64 步 |
+| `--eplb-max-moves` | `max_moves_per_layer` | 单层传输预算，默认 8 槽，主专家互换消耗 2 槽，复制消耗 1 槽 |
+| `--eplb-roi` | `roi_factor` | 非负迁移收益门槛系数，0 表示自动选择，节点内 2，跨节点 3 |
+| `--eplb-calib-cache` | `calib_cache_dir` | 启动标定缓存目录，默认 `~/.cache/ninfer/eplb_calib` |
+| `--eplb-no-calib` | `enable_calibration = false` | 跳过启动探测，仅使用显式指定目录内的匹配曲线，缺少曲线的层只观测路由 |
+
+### 部署与基准
+
 部署配置中 `[node_defaults]` 和 `[[nodes]]` 的 `rdma_hcas` 是逗号分隔的字符串。节点显式 `env` 中的 `NINFER_RDMA_HCAS` 优先于该字符串。PD 传输优先使用显式设备列表。
 
 `ninfer-bench` 的 `--warmup-rounds` 设置每个测量点的未计时轮数，`--warmup` 控制模型启动预热。详见[基准工具与统计口径](tools/bench/README.md)。

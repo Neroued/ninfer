@@ -206,7 +206,11 @@ struct CalibratedCurve {
     double k_metro    = 0.0; // Probe B equal-token METRO slope floor (us/token)
     double n_split    = 128.0;
 
-    [[nodiscard]] bool valid() const noexcept { return t_hat[0] > 0.0 && n_split >= 1.0; }
+    // Adjacent latency differences can be zero at low occupancy. A monotone curve
+    // with a positive tail still supplies a measured marginal cost at larger loads.
+    [[nodiscard]] bool valid() const noexcept {
+        return t_hat.front() >= 0.0 && t_hat.back() > 0.0 && n_split >= 1.0;
+    }
 
     [[nodiscard]] double eval_expert(double n) const noexcept {
         if (n <= 0.0) { return 0.0; }
@@ -315,6 +319,8 @@ struct EplbRuntimeStats {
     std::uint64_t plans_committed     = 0;
     std::uint64_t plans_aborted       = 0;
     std::uint64_t slots_transferred   = 0;
+    std::uint64_t primary_swaps        = 0;
+    std::uint64_t replicas_created     = 0;
     std::uint64_t replicas_evicted    = 0;
     std::uint64_t calib_cache_hits    = 0;
     std::uint64_t calib_cache_misses  = 0;

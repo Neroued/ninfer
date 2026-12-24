@@ -10,6 +10,8 @@
 #include "ninfer/net/mux.h"
 
 #include <algorithm>
+#include <bit>
+#include <charconv>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -186,7 +188,7 @@ struct StepReplicaKeyHash {
 } // namespace
 
 constexpr std::uint32_t kWorkerSpecMagic   = 0x4E495753U; // "NIWS"
-constexpr std::uint32_t kWorkerSpecVersion = 11U;
+constexpr std::uint32_t kWorkerSpecVersion = 12U;
 
 std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec) {
     const auto& o = spec.model_options;
@@ -234,6 +236,23 @@ std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec)
     append_str(buf, o.moe_decode_backend);
     append_str(buf, o.moe_prefill_backend);
     append_str(buf, o.ep_wire_format);
+    append_u8(buf, static_cast<std::uint8_t>(o.serving_role));
+    const auto& e = o.eplb;
+    append_u8(buf, static_cast<std::uint8_t>(e.mode));
+    append_u8(buf, static_cast<std::uint8_t>(e.pool_mode));
+    append_u32(buf, std::bit_cast<std::uint32_t>(e.extra_slots_per_rank));
+    append_u32(buf, e.slow_window_steps);
+    append_u32(buf, e.fast_window_steps);
+    append_f64(buf, e.drift_cosine_threshold);
+    append_f64(buf, e.ema_alpha_slow);
+    append_f64(buf, e.ema_alpha_drift);
+    append_u32(buf, e.max_moves_per_layer);
+    append_f64(buf, e.roi_factor);
+    append_u32(buf, e.amort_horizon_steps);
+    append_u64(buf, e.step_chunk_bytes);
+    append_str(buf, e.calib_cache_dir);
+    append_u8(buf, e.enable_calibration ? 1U : 0U);
+    append_f64(buf, e.slot_tax_us_override);
 
     append_u32(buf, q.dp_size);
     append_u32(buf, q.pp_size);
@@ -365,6 +384,28 @@ WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes) {
     o.moe_decode_backend       = read_str(bytes, pos);
     o.moe_prefill_backend      = read_str(bytes, pos);
     o.ep_wire_format           = read_str(bytes, pos);
+    o.serving_role             = static_cast<ServingRole>(read_u8(bytes, pos));
+    auto& e                    = o.eplb;
+    e.mode                     = static_cast<eplb::EplbMode>(read_u8(bytes, pos));
+    e.pool_mode                = static_cast<eplb::EplbPoolMode>(read_u8(bytes, pos));
+    e.extra_slots_per_rank     = std::bit_cast<std::int32_t>(read_u32(bytes, pos));
+    e.slow_window_steps        = read_u32(bytes, pos);
+    e.fast_window_steps        = read_u32(bytes, pos);
+    e.drift_cosine_threshold   = read_f64(bytes, pos);
+    e.ema_alpha_slow           = read_f64(bytes, pos);
+    e.ema_alpha_drift          = read_f64(bytes, pos);
+    e.max_moves_per_layer      = read_u32(bytes, pos);
+    e.roi_factor               = read_f64(bytes, pos);
+    e.amort_horizon_steps      = read_u32(bytes, pos);
+    e.step_chunk_bytes         = read_u64(bytes, pos);
+    e.calib_cache_dir          = read_str(bytes, pos);
+    e.enable_calibration       = read_flag();
+    e.slot_tax_us_override     = read_f64(bytes, pos);
+    if (o.serving_role > ServingRole::DecodeOnly || e.mode > eplb::EplbMode::On ||
+        e.pool_mode > eplb::EplbPoolMode::PdDecode || e.extra_slots_per_rank < -1 ||
+        !e.slow_window_steps || !e.fast_window_steps || !e.step_chunk_bytes) {
+        throw std::invalid_argument("WorkerRuntimeSpec: invalid serving role or EPLB options");
+    }
 
     q.dp_size          = read_u32(bytes, pos);
     q.pp_size          = read_u32(bytes, pos);
@@ -509,6 +550,29 @@ std::vector<std::string> build_worker_model_args(const model::ModelLoadOptions& 
         push("--moe-prefill-backend", opt.moe_prefill_backend);
     }
     if (!opt.ep_wire_format.empty()) { push("--ep-wire", opt.ep_wire_format); }
+
+    if (opt.serving_role != ServingRole::Unified)
+        push("--role", opt.serving_role == ServingRole::PrefillOnly ? "prefill" : "decode");
+    const auto& e = opt.eplb;
+    const eplb::EplbConfig defaults;
+    if (e.mode != defaults.mode) push("--eplb", std::string(model::eplb_mode_name(e.mode)));
+    if (e.pool_mode != defaults.pool_mode)
+        push("--eplb-pool", std::string(model::eplb_pool_name(e.pool_mode)));
+    if (e.extra_slots_per_rank >= 0)
+        push("--eplb-extra-slots", std::to_string(e.extra_slots_per_rank));
+    if (!e.calib_cache_dir.empty()) push("--eplb-calib-cache", e.calib_cache_dir);
+    if (e.slow_window_steps != defaults.slow_window_steps)
+        push("--eplb-window", std::to_string(e.slow_window_steps));
+    if (e.fast_window_steps != defaults.fast_window_steps)
+        push("--eplb-fast-window", std::to_string(e.fast_window_steps));
+    if (e.max_moves_per_layer != defaults.max_moves_per_layer)
+        push("--eplb-max-moves", std::to_string(e.max_moves_per_layer));
+    if (e.roi_factor != defaults.roi_factor) {
+        char buf[64];
+        const auto result = std::to_chars(buf, buf + sizeof(buf), e.roi_factor);
+        push("--eplb-roi", std::string(buf, result.ptr));
+    }
+    if (!e.enable_calibration) args.emplace_back("--eplb-no-calib");
 
     const auto& p = opt.parallel;
     push("--dp", std::to_string(p.dp_size));

@@ -66,6 +66,7 @@ void moe_ffn(const TextConfig& c, const MoeFfnWeights& w, const FfnDispatch& d, 
     in.routing_weights       = routing;
     in.shared_weights        = shared;
     in.calibration           = w.calibration;
+    w.eplb.apply(in);
     in.epilogue              = ops::MoeEpilogue::Write;
     in.exec_options.validity = valid;
     in.active_tokens         = d.zero_source ? 0U : std::uint32_t(x.ne[1]);

@@ -223,13 +223,16 @@ struct EplbRuntime::Impl {
                     curve = *cached;
                 } else {
                     ++stats.calib_cache_misses;
+                    if (cfg.config.enable_calibration) {
 #if NINFER_HAS_GPU
-                    if (!calibrator && ctx) calibrator = make_gpu_layer_curve_calibrator(*ctx);
+                        if (!calibrator && ctx) calibrator = make_gpu_layer_curve_calibrator(*ctx);
 #endif
-                    if (!calibrator) throw std::runtime_error("EPLB cache miss without calibrator");
-                    curve = calibrator->calibrate(reg, cfg.ep_size);
-                    if (!curve.valid()) throw std::runtime_error("Invalid EPLB calibration");
-                    (void)save_calibrated_curve(dir, key, curve);
+                        if (!calibrator)
+                            throw std::runtime_error("EPLB cache miss without calibrator");
+                        curve = calibrator->calibrate(reg, cfg.ep_size);
+                        if (!curve.valid()) throw std::runtime_error("Invalid EPLB calibration");
+                        (void)save_calibrated_curve(dir, key, curve);
+                    }
                 }
             } catch (...) {
                 failure = std::current_exception();
@@ -250,7 +253,8 @@ struct EplbRuntime::Impl {
             std::memcpy(&curve, stage.span.data, sizeof(curve));
         }
         if (failure) std::rethrow_exception(failure);
-        if (!curve.valid()) throw std::runtime_error("EP leader failed EPLB calibration");
+        if (!curve.valid() && cfg.config.enable_calibration)
+            throw std::runtime_error("EP leader failed EPLB calibration");
         return curve;
     }
 
@@ -298,7 +302,9 @@ struct EplbRuntime::Impl {
         }
         clear(inactive, exec);
         clear(valid.span, exec);
-        retire(exec);
+    }
+
+    void read_window() {
         if (!cfg.ep_rank) {
             const auto* counts   = counts_host.data();
             const auto* observed = counts + experts;
@@ -419,8 +425,13 @@ struct EplbRuntime::Impl {
             p.rank_slot_to_expert = std::move(pending->next_rank_slot_to_expert);
             l.publish(cfg.ep_rank, exec);
             stats.slots_transferred += pending->transfer_slots;
-            for (const auto& m : pending->moves)
-                if (m.kind == EplbMoveKind::EvictReplica) ++stats.replicas_evicted;
+            for (const auto& m : pending->moves) {
+                switch (m.kind) {
+                case EplbMoveKind::SwapPrimary: ++stats.primary_swaps; break;
+                case EplbMoveKind::Replicate: ++stats.replicas_created; break;
+                case EplbMoveKind::EvictReplica: ++stats.replicas_evicted; break;
+                }
+            }
             pending.reset();
             ++stats.plans_committed;
         }
@@ -505,7 +516,9 @@ void EplbRuntime::finalize_and_calibrate(const ExecutionView* init) {
                   capacity,
                   0,
                   s.cfg.device_id};
-        if (config.enable_calibration) {
+        // Cache-only mode skips probes. A missing curve leaves observation and incoming
+        // directives functional, but cannot authorize migrations for this signature.
+        if (config.enable_calibration || !config.calib_cache_dir.empty()) {
             auto match = std::find_if(s.layers.begin(), it, [&](const Layer& other) {
                 return other.reg.signature == sig;
             });
@@ -546,7 +559,8 @@ void EplbRuntime::on_step_begin(std::uint64_t, U32 tokens,
     for (const auto& d : directives) s.directive(d, exec);
 }
 
-EplbAckState EplbRuntime::on_step_end(std::uint64_t, const ExecutionView* compute) {
+EplbAckState EplbRuntime::on_step_end(std::uint64_t, const ExecutionView* compute,
+                                      bool* window_pending) {
     auto& s = *impl_;
     EplbAckState ack;
     ack.active      = true;
@@ -576,14 +590,26 @@ EplbAckState EplbRuntime::on_step_end(std::uint64_t, const ExecutionView* comput
     s.slow.tokens += s.step_tokens;
     const bool is_fast = ++s.fast.steps == s.cfg.config.fast_window_steps;
     const bool is_slow = ++s.slow.steps == s.cfg.config.slow_window_steps;
+    if (window_pending) *window_pending = is_fast || is_slow;
     if (is_fast || is_slow) {
         s.collect(exec);
-        if (is_slow) ++s.stats.slow_windows;
-        if (!s.cfg.ep_rank) s.propose(ack, is_fast, is_slow);
-        if (is_fast) s.fast.reset(s.experts, layer_count());
-        if (is_slow) s.slow.reset(s.experts, layer_count());
+        if (!window_pending) {
+            s.retire(exec);
+            finish_window(ack);
+        }
     }
     return ack;
+}
+
+void EplbRuntime::finish_window(EplbAckState& ack) {
+    auto& s = *impl_;
+    s.read_window();
+    const bool is_fast = s.fast.steps == s.cfg.config.fast_window_steps;
+    const bool is_slow = s.slow.steps == s.cfg.config.slow_window_steps;
+    if (is_slow) ++s.stats.slow_windows;
+    if (!s.cfg.ep_rank) s.propose(ack, is_fast, is_slow);
+    if (is_fast) s.fast.reset(s.experts, layer_count());
+    if (is_slow) s.slow.reset(s.experts, layer_count());
 }
 
 void EplbRuntime::reset_observations_after_warmup(const ExecutionView* exec) {

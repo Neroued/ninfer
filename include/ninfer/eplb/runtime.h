@@ -107,8 +107,13 @@ public:
     //   3. On window boundary, runs ep_group AllReduce(SUM) on inactive ping-pong bank and
     //      (on ep_rank == 0) runs fast/slow drift check + bounded incremental planner.
     //   Returns EplbAckState to piggyback onto StepOutcome.
+    // A host driving multiple ranks can defer window readback to avoid blocking delivery
+    // of a peer's outstanding Phase 2 decision. When *window_pending is true, call
+    // finish_window after the stream retires and before the next on_step_begin.
     [[nodiscard]] EplbAckState on_step_end(std::uint64_t step_id,
-                                           const ExecutionView* compute_exec = nullptr);
+                                           const ExecutionView* compute_exec = nullptr,
+                                           bool* window_pending = nullptr);
+    void finish_window(EplbAckState& ack);
 
     // Clears hit histograms, valid token counts, and co-activation buffers after startup warmup
     // so synthetic warmup traffic never pollutes production placement.

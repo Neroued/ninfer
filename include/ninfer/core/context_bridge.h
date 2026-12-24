@@ -214,6 +214,19 @@ private:
     const GpuStepFailure* failure_;
 };
 
+// Step-wide work must bracket the entire submission, including host continuations and
+// two-phase decisions. Both hooks run outside executor-owned graph captures.
+class GpuStepLifecycle {
+public:
+    virtual ~GpuStepLifecycle() = default;
+    virtual void on_step_begin(model::StepId id, const model::CollectiveEnvelope& envelope,
+                               const ExecutionView& compute) = 0;
+    // Return true to defer host processing until this flight's retirement event.
+    virtual bool on_step_end(model::StepId id, const ExecutionView& compute,
+                             eplb::EplbAckState* ack) = 0;
+    virtual void finish_readback(eplb::EplbAckState& ack) = 0;
+};
+
 struct GpuExecutionBackendConfig {
     std::uint32_t max_flight_slots        = 4;
     std::size_t output_staging_bytes      = std::size_t{64} * 1024;
@@ -223,6 +236,7 @@ struct GpuExecutionBackendConfig {
     std::uint32_t local_cp_rank           = 0;
     bool execute_zero_source              = false;
     bool enable_step_timing               = false;
+    GpuStepLifecycle* lifecycle             = nullptr; // Borrowed from the model instance.
 };
 
 struct GpuBackendStats {
@@ -323,6 +337,7 @@ private:
         bool pending_submit           = false;
         bool in_progress              = false;
         bool awaiting_decision        = false;
+        bool pending_readback         = false;
         bool tokens_emitted           = false;
         bool retired_emitted          = false;
         bool decision_emitted         = false;

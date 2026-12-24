@@ -439,6 +439,7 @@ void Qwen4MtpExecutor::feed_forward(const Tensor& x, const Tensor& valid, Tensor
     input.shared_weights      = shared;
     input.calibration         = moe.calibration;
     input.exec_options        = opts;
+    moe.eplb.apply(input);
     input.active_tokens       = b;
     input.slot_tokens         = b;
     input.ep_input_replicated = replicated_;

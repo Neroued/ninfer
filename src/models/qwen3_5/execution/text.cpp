@@ -239,6 +239,7 @@ void MoeTokenLayout::forward(const MoeFfnWeights& weights, ExpertBankId bank, co
     din.shared_weights =
         ops::SharedExpertWeights{weights.shared_gate_up.weight, weights.shared_down.weight};
     din.calibration = weights.calibration;
+    weights.eplb.apply(din);
     din.epilogue    = ops::MoeEpilogue::AddResidual;
     if (active) {
         if (!gather_sp_ && sp_active && !validity.empty()) {
@@ -1299,6 +1300,7 @@ void Qwen35TextExecutor::run_layer_ffn(std::size_t local_idx, Tensor& residual, 
                 din.shared_weights      = ops::SharedExpertWeights{lw.moe.shared_gate_up.weight,
                                                                    lw.moe.shared_down.weight};
                 din.calibration         = lw.moe.calibration;
+                lw.moe.eplb.apply(din);
                 din.epilogue            = ops::MoeEpilogue::Write;
                 if (!validity.empty()) {
                     din.exec_options.validity = ops::slice_token_validity(
@@ -1322,6 +1324,7 @@ void Qwen35TextExecutor::run_layer_ffn(std::size_t local_idx, Tensor& residual, 
                 din.shared_weights      = ops::SharedExpertWeights{lw.moe.shared_gate_up.weight,
                                                                    lw.moe.shared_down.weight};
                 din.calibration         = lw.moe.calibration;
+                lw.moe.eplb.apply(din);
                 din.epilogue            = ops::MoeEpilogue::Write;
                 din.active_tokens       = 0U;
                 din.host_experts        = lw.moe.host_experts;
@@ -1671,6 +1674,7 @@ void Qwen35TextExecutor::forward_batched_offload_segmented(
         din.shared_weights =
             ops::SharedExpertWeights{lw.moe.shared_gate_up.weight, lw.moe.shared_down.weight};
         din.calibration = lw.moe.calibration;
+        lw.moe.eplb.apply(din);
         din.epilogue    = ops::MoeEpilogue::AddResidual;
         if (in.valid_columns.data != nullptr) {
             din.exec_options.validity.valid_columns  = in.valid_columns;

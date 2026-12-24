@@ -29,14 +29,6 @@ namespace {
 volatile std::sig_atomic_t g_stop = 0;
 void on_signal(int) { g_stop = 1; }
 
-ninfer::ServingRole parse_role(std::string_view r) {
-    if (r == "prefill" || r == "PrefillOnly") return ninfer::ServingRole::PrefillOnly;
-    if (r == "decode" || r == "DecodeOnly") return ninfer::ServingRole::DecodeOnly;
-    if (r == "unified" || r == "Unified") return ninfer::ServingRole::Unified;
-    throw std::invalid_argument("invalid --role (expected unified | prefill | decode): " +
-                                std::string(r));
-}
-
 std::uint32_t parse_u32(std::string_view flag, std::string_view value, std::uint32_t minimum) {
     std::uint32_t parsed = 0U;
     const auto* end      = value.data() + value.size();
@@ -179,6 +171,7 @@ void print_usage() {
         "  --log-requests <0|1>         Log per-request summary at INFO level (default: 0)\n"
         "  --always-return-metrics <0|1>  Include ninfer_metrics in all responses (default: 0)\n"
         "  --step-timing [0|1|true|false]  Enable per-step host/GPU timing breakdown (default: off)\n");
+    std::fputs(ninfer::runtime::kEplbHelp, stdout);
 }
 
 } // namespace
@@ -259,6 +252,7 @@ int main(int argc, char** argv) {
             if (ninfer::runtime::parse_model_load_cli_arg(
                     i, argc, argv, dcfg.rank0_options, dcfg.deployment ? &*dcfg.deployment : nullptr)) {
                 if (arg == "--device") cli_device = true;
+                if (arg == "--role") eng_overrides.initial_role = dcfg.rank0_options.serving_role;
                 continue;
             }
             auto next = [&]() -> std::string_view {
@@ -281,8 +275,6 @@ int main(int argc, char** argv) {
                 cfg.model_id = std::string(next());
             } else if (arg == "--family") {
                 launch.family_override = std::string(next());
-            } else if (arg == "--role") {
-                eng_overrides.initial_role = parse_role(next());
             } else if (arg == "--instance-id") {
                 cfg.instance_id = std::string(next());
                 cli_instance_id = true;

@@ -12,6 +12,78 @@
 
 namespace ninfer::runtime {
 
+TEST_CASE("EPLB serving pools and all migration options survive worker launch") {
+    ServeLaunchConfig cfg;
+    auto& opt = cfg.driver.rank0_options;
+    CHECK(opt.eplb.mode == eplb::EplbMode::Off);
+    parse_serve_toml(R"(
+[server]
+role = "decode"
+[eplb]
+mode = "auto"
+pool_mode = "auto"
+extra_slots_per_rank = "auto"
+slow_window_steps = 8
+fast_window_steps = 4
+max_moves_per_layer = 6
+roi_factor = 0.123456789
+calib_cache_dir = "/tmp/cache dir"
+enable_calibration = true
+)", cfg);
+    CHECK(opt.serving_role == ServingRole::DecodeOnly);
+    CHECK(opt.eplb.resolved_extra_slots(opt.serving_role) == 0);
+    CHECK(opt.eplb.mode == eplb::EplbMode::Auto);
+    CHECK(opt.eplb.slow_window_steps == 8);
+    CHECK(opt.eplb.fast_window_steps == 4);
+    CHECK(opt.eplb.max_moves_per_layer == 6);
+    CHECK(opt.eplb.roi_factor == 0.123456789);
+    CHECK(opt.eplb.calib_cache_dir == "/tmp/cache dir");
+
+    const auto apply = [&](std::string flag, std::string value) {
+        char* argv[] = {flag.data(), value.data()};
+        int i        = 0;
+        return parse_model_load_cli_arg(i, 2, argv, opt);
+    };
+    REQUIRE(apply("--eplb", "on"));
+    REQUIRE(apply("--eplb-pool", "prefill"));
+    REQUIRE(apply("--eplb-extra-slots", "1"));
+    REQUIRE(apply("--eplb-no-calib", ""));
+    CHECK(opt.eplb.mode == eplb::EplbMode::On);
+    CHECK(opt.eplb.pool_mode == eplb::EplbPoolMode::PdPrefill);
+    CHECK(opt.eplb.extra_slots_per_rank == 1);
+    CHECK_FALSE(opt.eplb.enable_calibration);
+    auto args = distributed::build_worker_model_args(opt, "localhost", 1, 5000);
+    std::vector<char*> argv;
+    for (auto& arg : args) argv.push_back(arg.data());
+    model::ModelLoadOptions worker;
+    for (int i = 0; i < static_cast<int>(args.size()); ++i) {
+        if (args[i].starts_with("--eplb") || args[i] == "--role")
+            REQUIRE(parse_model_load_cli_arg(i, args.size(), argv.data(), worker));
+    }
+    CHECK(worker.serving_role == opt.serving_role);
+    CHECK(worker.eplb == opt.eplb);
+    opt.eplb.drift_cosine_threshold = 0.63;
+    opt.eplb.ema_alpha_slow         = 0.32;
+    opt.eplb.ema_alpha_drift        = 0.95;
+    opt.eplb.amort_horizon_steps    = 512;
+    opt.eplb.step_chunk_bytes       = 4096;
+    opt.eplb.slot_tax_us_override   = 1.5;
+    distributed::WorkerRuntimeSpec spec;
+    spec.model_options = opt;
+    const auto decoded = distributed::decode_worker_runtime_spec(
+        distributed::encode_worker_runtime_spec(spec));
+    CHECK(decoded.model_options.serving_role == opt.serving_role);
+    CHECK(decoded.model_options.eplb == opt.eplb);
+    REQUIRE(apply("--eplb-extra-slots", "auto"));
+    CHECK(opt.eplb.resolved_extra_slots(opt.serving_role) == 2);
+    CHECK_THROWS_AS(apply("--eplb-window", "0"), std::invalid_argument);
+    CHECK_THROWS_AS(apply("--eplb-extra-slots", "-1"), std::invalid_argument);
+    CHECK_THROWS_AS(apply("--eplb-roi", "nan"), std::invalid_argument);
+    CHECK_THROWS_AS(apply("--eplb-fast-window", "3x"), std::invalid_argument);
+    CHECK_THROWS_AS(apply("--eplb-pool", "bad"), std::invalid_argument);
+    CHECK_THROWS_AS(parse_serve_toml("[eplb]\nenabled=true", cfg), ConfigError);
+}
+
 TEST_CASE("Launch model flags override TOML and reject malformed input") {
     ServeLaunchConfig cfg;
     CHECK(cfg.driver.rank0_options.kv_quant == model::KvQuantKind::Fp8G128);

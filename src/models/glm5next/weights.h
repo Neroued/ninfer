@@ -1,6 +1,7 @@
 #pragma once
 
 #include "common/dflash/weights.h"
+#include "common/eplb_host.h"
 #include "common/parallel_weights.h"
 #include "common/proposal_head.h"
 #include "glm5next/config.h"
@@ -103,6 +104,7 @@ struct MoeFfnWeights {
     Weight router{};                                 // [E, H] BF16
     Tensor correction_bias;                          // [E] FP32
     DenseMlpWeights shared;                          // gate_up [2*local_Is, H], down [H, local_Is]
+    common::EplbLayerBinding eplb;
     ExpertBankDeviceView device_experts{};           // [local_E, ...]
     ops::ExpertActivationCalibration calibration{};  // Logical expert activation scales
     ops::ActivationPolicy gate_up_policy = ops::ActivationPolicy::A16Only;

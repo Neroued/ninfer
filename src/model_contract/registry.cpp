@@ -3,6 +3,7 @@
 #include "ninfer/json/json.h"
 
 #include <algorithm>
+#include <array>
 #include <mutex>
 #include <stdexcept>
 #include <unordered_map>
@@ -20,7 +21,30 @@ RegistryState& state() {
     return s;
 }
 
+constexpr std::array<std::string_view, 3> eplb_modes{"off", "auto", "on"};
+constexpr std::array<std::string_view, 4> eplb_pools{"auto", "unified", "prefill", "decode"};
+
 } // namespace
+
+eplb::EplbMode parse_eplb_mode(std::string_view text) {
+    const auto it = std::ranges::find(eplb_modes, text);
+    if (it == eplb_modes.end()) throw std::invalid_argument("unknown EPLB mode: " + std::string(text));
+    return static_cast<eplb::EplbMode>(it - eplb_modes.begin());
+}
+
+eplb::EplbPoolMode parse_eplb_pool(std::string_view text) {
+    const auto it = std::ranges::find(eplb_pools, text);
+    if (it == eplb_pools.end()) throw std::invalid_argument("unknown EPLB pool: " + std::string(text));
+    return static_cast<eplb::EplbPoolMode>(it - eplb_pools.begin());
+}
+
+std::string_view eplb_mode_name(eplb::EplbMode mode) {
+    return eplb_modes.at(static_cast<std::size_t>(mode));
+}
+
+std::string_view eplb_pool_name(eplb::EplbPoolMode pool) {
+    return eplb_pools.at(static_cast<std::size_t>(pool));
+}
 
 KvQuantKind parse_kv_quant_kind(std::string_view s) {
     if (s == "bf16" || s == "BF16") return KvQuantKind::Bf16;

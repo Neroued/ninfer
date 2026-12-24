@@ -256,6 +256,7 @@ void print_usage() {
                  "  --max-prefill-wait-steps <N> Max decode steps before forcing waiting prefill (>= 1, default: 1)\n"
                  "  --max-consecutive-prefill-steps <N>  Max consecutive prefill steps when decode waits (>= 1, default: 4)\n"
                  "  (All standard ninfer-serve model/kv/speculative/graph/memory/parallel flags are supported.)\n");
+    std::fputs(ninfer::runtime::kEplbHelp, stdout);
 }
 
 void write_json_report(const std::string& path, const ninfer::obs::BootReport& boot,

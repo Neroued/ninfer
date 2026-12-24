@@ -293,6 +293,7 @@ struct Qwen4InstanceState {
     std::vector<ExpertBankSource> offload_sources;
     std::unique_ptr<ExpertCache> expert_cache;
     std::vector<std::unique_ptr<comm::MoeBackend>> moe_pool;
+    common::EplbModelHost eplb_host;
     ParallelCommBindings comm_bindings{};
 
     std::unique_ptr<Qwen4TextExecutor> text_exec;

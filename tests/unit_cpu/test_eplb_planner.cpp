@@ -139,6 +139,25 @@ TEST_CASE("Probe grid, continuous split and joint nonnegative fit") {
     CHECK_THROWS_AS((void)fit_three_probe_curve(m), std::invalid_argument);
 }
 
+TEST_CASE("A zero marginal cost at low occupancy preserves a measured rising tail") {
+    ThreeProbeMeasurements m;
+    m.probe_a.e_grid = {1, 2, 3, 4};
+    for (const auto experts : m.probe_a.e_grid) {
+        for (const auto n : kProbeAnchors) {
+            const auto marginal = n > 8 ? (n - 8) * 0.01 : 0.0;
+            m.probe_a.latency_us.push_back(12.0 + experts * marginal);
+        }
+    }
+    const auto curve = fit_three_probe_curve(m);
+    CHECK(curve.valid());
+    CHECK(curve.eval_expert(1) == 0.0);
+    CHECK(curve.eval_expert(8) == 0.0);
+    CHECK(curve.eval_expert(128) == doctest::Approx(1.2));
+    CHECK(curve.expected_expert_cost(1) == 0.0);
+    std::ranges::fill(m.probe_a.latency_us, 12.0);
+    CHECK_FALSE(fit_three_probe_curve(m).valid());
+}
+
 CalibratedCurve linear() {
     CalibratedCurve c;
     for (std::size_t i = 0; i < c.xs.size(); ++i) c.t_hat[i] = 10 + c.xs[i];

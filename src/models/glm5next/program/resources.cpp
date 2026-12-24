@@ -1,4 +1,5 @@
 #include "glm5next/program/internal.h"
+#include "glm5next/execution/ffn.h"
 #include "common/graph_warmup.h"
 
 #include "ninfer/artifact/reader.h"
@@ -171,6 +172,8 @@ Glm5NextInstanceState::Glm5NextInstanceState(model::ModelLoadOptions opt)
         throw std::invalid_argument(
             "Glm5NextInstance: --ngram-artifact is unsupported on GLM5Next (no PLE/n-gram tables)");
     }
+    const bool enable_eplb = common::EplbModelHost::resolve_enabled(
+        config, rid, config.memory.offload_moe_requested());
     if (config.memory.offload_moe_requested()) {
         throw std::invalid_argument(
             "Glm5NextInstance: --expert-cache (CPU MoE offload) is unsupported on GLM5Next");
@@ -226,6 +229,10 @@ Glm5NextInstanceState::Glm5NextInstanceState(model::ModelLoadOptions opt)
     lopts.load_mtp            = enable_mtp;
     lopts.load_dflash         = enable_dflash;
     lopts.load_proposal       = dedicated;
+    common::EplbLoadPlan eplb_plan{
+        eplb_host, common::EplbModelHost::resolve_extra_slots(config, enable_eplb),
+        model_cfg.text.moe.top_k, glm5next_activation(model_cfg.text)};
+    lopts.eplb = enable_eplb ? &eplb_plan : nullptr;
     lopts.offload_moe_experts = false;
 
     auto upload_exec = dev_ctx.compute_view();
@@ -395,6 +402,12 @@ Glm5NextInstanceState::Glm5NextInstanceState(model::ModelLoadOptions opt)
     init_moe_backends(max_tok);
 
     // 6. Build executors & compute exact Zone 2 workspace + VisionOutputPool + backend staging.
+    if (!eplb_plan.layers.empty()) {
+        const auto* backend = comm_bindings.moe_backend;
+        eplb_host.initialize(config, topo, config.rank, dev_ctx, comm_bindings.ep_group,
+                             backend ? backend->name() : config.moe_backend,
+                             std::move(eplb_plan.layers), &*mem_planner);
+    }
     text_exec = std::make_unique<Glm5NextTextExecutor>(model_cfg, ctx_layout, weights, topo,
                                                        config.rank, comm_bindings, max_tok,
                                                        max_graph_batch, dflash_relay);
@@ -634,6 +647,7 @@ Glm5NextInstanceState::Glm5NextInstanceState(model::ModelLoadOptions opt)
     gcfg.state_image_bytes         = ctx_layout.compiled.device_state_bytes;
     gcfg.local_replica_id          = rid.dp.rank;
     gcfg.local_cp_rank             = rid.kv_cp.rank;
+    gcfg.lifecycle                 = eplb_host.enabled() ? &eplb_host : nullptr;
     gcfg.execute_zero_source       = (topo.world_size() > 1U);
 
     gpu_backend = std::make_unique<GpuExecutionBackend>(

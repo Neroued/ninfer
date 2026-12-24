@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/core/memory_planner.h"
+#include "ninfer/eplb/types.h"
 #include "ninfer/model/contract.h"
 #include "ninfer/model/multimodal.h"
 #include "ninfer/model/pd_transfer.h"
@@ -53,6 +54,11 @@ enum class ProposalHeadMode : std::uint8_t { Dedicated = 0, Main = 1 };
 [[nodiscard]] ProposalHeadMode parse_proposal_head_mode(std::string_view text);
 [[nodiscard]] std::string_view proposal_head_mode_name(ProposalHeadMode mode) noexcept;
 
+[[nodiscard]] eplb::EplbMode parse_eplb_mode(std::string_view text);
+[[nodiscard]] eplb::EplbPoolMode parse_eplb_pool(std::string_view text);
+[[nodiscard]] std::string_view eplb_mode_name(eplb::EplbMode mode);
+[[nodiscard]] std::string_view eplb_pool_name(eplb::EplbPoolMode pool);
+
 // Model-agnostic load configuration passed from thin runtime assembly into L2 ModelRegistry.
 struct ModelLoadOptions {
     std::string artifact_path;
@@ -84,6 +90,8 @@ struct ModelLoadOptions {
     std::string moe_decode_backend     = "inherit";
     std::string moe_prefill_backend    = "inherit";
     std::string ep_wire_format         = "bf16";
+    eplb::EplbConfig eplb{};
+    ServingRole serving_role          = ServingRole::Unified;
     PdTransferConfig pd_transfer{};
     // Optional rendezvous callback (group_id, group_size, local_rank, local_endpoint, timeout_ms)
     // returning ordered peer endpoints [0..group_size-1]. Required when world_size > 1.
@@ -141,6 +149,8 @@ struct ModelRuntimeDescriptor {
     std::size_t ngram_table_bytes         = 0;
     std::string speculative_mode_name   = "none";
     std::string proposal_head_name      = "none";
+    bool eplb_enabled                   = false;
+    std::uint32_t eplb_extra_slots      = 0;
     bool offload_moe_enabled            = false;
     bool vision_enabled                 = false;
     std::string device_name{};
@@ -208,6 +218,7 @@ public:
         return {};
     }
 
+    [[nodiscard]] virtual eplb::EplbRuntimeStats eplb_stats() const noexcept { return {}; }
     [[nodiscard]] virtual std::uint64_t graph_body_hits() const noexcept { return 0; }
     [[nodiscard]] virtual std::uint64_t graph_body_misses() const noexcept { return 0; }
 };

@@ -2,6 +2,7 @@
 
 #include "common/dflash/weights.h"
 #include "common/proposal_head.h"
+#include "common/eplb_host.h"
 #include "common/parallel_weights.h"
 #include "common/qwen/vision/encoder.h"
 #include "qwen3_5/config.h"
@@ -62,6 +63,7 @@ struct MoeFfnWeights {
     Weight control;       // [E+1, H] BF16 (router[0..E-1] + shared_score[E])
     ProjWeight shared_gate_up;
     ProjWeight shared_down;
+    common::EplbLayerBinding eplb;
     ExpertBankDeviceView device_experts{};
     // Populated only when offload_moe_experts == true
     std::optional<ops::CpuMoeExpertsView> host_experts;

@@ -51,6 +51,7 @@ void print_usage() {
                  "  --ngram-artifact <path>   Optional node-local companion n-gram .ninfer override\n"
                  "  --echo-test               Spawn shm-echo workers under node-proxy (pure-CPU tests)\n"
                  "  --log-level <lvl>         trace|debug|info|warn|error\n");
+    std::fputs(ninfer::runtime::kEplbHelp, stdout);
 }
 
 std::vector<std::uint32_t> parse_u32_csv(std::string_view s) {

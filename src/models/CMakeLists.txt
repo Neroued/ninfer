@@ -1,6 +1,7 @@
 if(TARGET ninfer_ops_base AND TARGET ninfer_ops_linear AND TARGET ninfer_ops_moe)
   add_library(ninfer_models_common STATIC
     common/parallel_weights.cpp
+    common/eplb_host.cpp
     common/decode_graph_suite.cpp
     common/coupled_vocab.cpp
     common/stage_program.cpp
@@ -22,6 +23,8 @@ if(TARGET ninfer_ops_base AND TARGET ninfer_ops_linear AND TARGET ninfer_ops_moe
       ninfer_ops_linear
       ninfer_ops_moe
       ninfer_ops_weight_preparer)
+  set_source_files_properties(common/eplb_host.cpp PROPERTIES
+    COMPILE_DEFINITIONS "NINFER_BUILD_TARGET_NAME=\"${NINFER_TARGET}\"")
   ninfer_apply_warnings(ninfer_models_common)
 
   ninfer_assert_no_compile_dependency(ninfer_models_common

@@ -12,6 +12,10 @@
 #include <string_view>
 #include <vector>
 
+namespace ninfer::models::common {
+struct EplbLoadPlan;
+}
+
 namespace ninfer::models::glm5next {
 
 enum class KdaControlSlot : std::uint8_t {
@@ -73,6 +77,7 @@ struct Glm5NextLoadOptions {
     bool load_mtp            = true;
     bool load_dflash         = true;
     bool load_proposal       = true;
+    common::EplbLoadPlan* eplb = nullptr;
     bool offload_moe_experts = false; // Unsupported on GLM5Next; throws if true
 };
 

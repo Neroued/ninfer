@@ -1,6 +1,9 @@
+#include "ninfer/eplb/types.h"
 #include "cuda_bridge.h"
 #include "../common/poison_arena.cuh"
+#include "common/moe/bucket_hash.h"
 #include "common/target_hardware.h"
+#include "decode_graph.h"
 #include "moe_test_helpers.cuh"
 #include "ninfer/comm/collective.h"
 #include "ninfer/comm/moe.h"
@@ -103,8 +106,8 @@ void run_bf16_routed_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, st
     std::vector<std::uint32_t> h_mask(E, 0U);
     if (subset_kind == ExpertSubsetKind::MaskOnes || subset_kind == ExpertSubsetKind::MaskZeros) {
         for (int e = 0; e < E; ++e) h_mask[e] = (e % 2 == 0) ? 1U : 0U;
-    } else if (subset_kind == ExpertSubsetKind::BucketMask32) {
-        for (int e = 0; e < E; ++e) h_mask[e] = (e % 2 == 0) ? 0x0000FFFFU : 0xFFFF0000U;
+    } else if (subset_kind == ExpertSubsetKind::ReplicaGated) {
+        for (int e = 0; e < E; ++e) h_mask[e] = eplb::pack_replica_meta(e % 2, 2, 0);
     }
 
     const std::uint32_t live_t = use_active_dev ? static_cast<std::uint32_t>(std::max(1, T / 2))
@@ -118,6 +121,9 @@ void run_bf16_routed_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, st
     DeviceBuffer d_active(ctx.device_id(), sizeof(std::uint32_t));
     DeviceBuffer d_hits(ctx.device_id(), static_cast<std::size_t>(E) * 2 * sizeof(std::uint32_t));
     DeviceBuffer d_bank_dev(ctx.device_id(), sizeof(std::uint32_t));
+    DeviceBuffer d_count(ctx.device_id(), 8), d_sample(ctx.device_id(), 4 * K * 4);
+    d_count.fill(0);
+    d_sample.fill(0);
     CUDA_CHECK(cudaMemcpy(d_x.data(), h_x.data(), h_x.size() * 2, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_ids.data(), h_ids.data(), h_ids.size() * 4, cudaMemcpyHostToDevice));
     CUDA_CHECK(cudaMemcpy(d_wts.data(), h_wts.data(), h_wts.size() * 4, cudaMemcpyHostToDevice));
@@ -178,7 +184,9 @@ void run_bf16_routed_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, st
     if (subset_kind != ExpertSubsetKind::None && !test_graph) {
         opts.hit_counter = {reinterpret_cast<std::uint32_t*>(d_hits.data()),
                             reinterpret_cast<const std::uint32_t*>(d_bank_dev.data()),
-                            static_cast<std::uint32_t>(E)};
+                            static_cast<std::uint32_t>(E),
+                            reinterpret_cast<std::uint32_t*>(d_count.data()),
+                            reinterpret_cast<std::int32_t*>(d_sample.data()), 4};
     }
 
     const std::size_t ws_bytes =
@@ -244,12 +252,20 @@ void run_bf16_routed_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, st
             if (got_hits[E + e] != ref_hits[e]) ++diff; // bank 1 exact match
         }
         CHECK(diff == 0);
+        std::array<unsigned, 2> count{};
+        std::vector<int> sample(4 * K), expected(4 * K, -1);
+        d_count.copy_to_host(count.data(), d_count.size());
+        d_sample.copy_to_host(sample.data(), d_sample.size());
+        std::copy_n(h_ids.begin(), std::min(4U, live_t) * K, expected.begin());
+        CHECK(count[0] == 0U);
+        CHECK(count[1] == live_t);
+        CHECK(sample == expected);
     }
 }
 
 } // namespace
 
-TEST_CASE("GPU BF16 routed_moe covers all activations, subsets, BucketMask32, TokenValidity, HitCounter, Shared, Graph") {
+TEST_CASE("GPU BF16 routed_moe covers all activations, subsets, ReplicaGated, TokenValidity, HitCounter, Shared, Graph") {
     DeviceContext ctx(0);
     // Small-T direct-route (T=1, 4) & Medium-T grouped deterministic (T=20) & Large-T atomic (T=72)
     run_bf16_routed_case(ctx, 128, 64, 16, 4, 1, {MoeActivationKind::SwiGlu},
@@ -259,7 +275,7 @@ TEST_CASE("GPU BF16 routed_moe covers all activations, subsets, BucketMask32, To
                          ExpertSubsetKind::MaskOnes, SharedExpertKind::Unscaled, DType::FP32,
                          MoeEpilogue::Write, true, true, false, true, 102);
     run_bf16_routed_case(ctx, 128, 64, 16, 4, 20, {MoeActivationKind::SoftcappedSwiGlu, 0.0F, 1.5F, 1.5F},
-                         ExpertSubsetKind::BucketMask32, SharedExpertKind::None, DType::BF16,
+                         ExpertSubsetKind::ReplicaGated, SharedExpertKind::None, DType::BF16,
                          MoeEpilogue::AddResidual, true, true, false, false, 103);
     run_bf16_routed_case(ctx, 128, 64, 16, 4, 72, {MoeActivationKind::GeGlu},
                          ExpertSubsetKind::MaskZeros, SharedExpertKind::Scaled, DType::BF16,
@@ -474,47 +490,127 @@ TEST_CASE("GPU fused_moe, MoeTokenPacket end-to-end, and LocalResidentMoeBackend
 
 namespace {
 
-// Minimal single-GPU 2-rank in-process CollectiveGroup for verifying EP backends end-to-end.
-struct TwoRankEpExchange {
+// In-process collectives on a single GPU. Each source publishes its own immutable payload.
+struct SimulatedEpExchange {
     struct Payload {
         comm::CollectiveCall call;
         std::vector<std::byte> bytes;
+        std::vector<std::uint64_t> offsets;
     };
-    std::promise<Payload> slots[2];
+
+    std::vector<std::promise<Payload>> slots;
+    std::vector<std::shared_future<Payload>> ready;
+
+    explicit SimulatedEpExchange(unsigned size) : slots(size) {
+        for (auto& slot : slots) { ready.push_back(slot.get_future().share()); }
+    }
 };
 
-struct TwoRankEpGroup final : comm::CollectiveGroup {
+struct SimulatedEpGroup final : comm::CollectiveGroup {
     model::GroupId id_;
-    std::uint32_t rank_;
+    std::uint32_t rank_, size_;
     std::shared_ptr<std::mutex> mu_;
-    std::shared_ptr<std::unordered_map<std::uint64_t, std::shared_ptr<TwoRankEpExchange>>> rounds_;
+    std::shared_ptr<std::unordered_map<std::uint64_t, std::shared_ptr<SimulatedEpExchange>>>
+        rounds_;
     std::uint64_t seq_ = 0;
+    std::vector<DeviceBuffer> windows;
     std::vector<comm::CommExecutionHint> gather_hints;
     comm::CommExecutionHint reduce_hint{};
     void* reduce_dst = nullptr;
 
-    TwoRankEpGroup(
+    SimulatedEpGroup(
         model::GroupId id, std::uint32_t rank, std::shared_ptr<std::mutex> mu,
-        std::shared_ptr<std::unordered_map<std::uint64_t, std::shared_ptr<TwoRankEpExchange>>>
-            rounds)
-        : id_(id), rank_(rank), mu_(std::move(mu)), rounds_(std::move(rounds)) {}
+        std::shared_ptr<std::unordered_map<std::uint64_t, std::shared_ptr<SimulatedEpExchange>>>
+            rounds,
+        unsigned size = 2)
+        : id_(id), rank_(rank), size_(size), mu_(std::move(mu)), rounds_(std::move(rounds)) {}
 
-    std::string_view backend_name() const noexcept override { return "test_two_rank_ep"; }
+    std::string_view backend_name() const noexcept override { return "simulated_ep"; }
+
     model::GroupId group_id() const noexcept override { return id_; }
+
     std::uint32_t rank() const noexcept override { return rank_; }
-    std::uint32_t size() const noexcept override { return 2U; }
+
+    std::uint32_t size() const noexcept override { return size_; }
+
     StreamDomain stream_domain() const noexcept override { return StreamDomain::Compute; }
+
     Locality locality() const noexcept override { return Locality{}; }
+
     model::GroupFabricProfile fabric_profile() const noexcept override { return {}; }
+
     comm::SymmetricWindowHandle register_window(MemorySpan s) override { return {1, s}; }
+
     void unregister_window(comm::SymmetricWindowHandle) noexcept override {}
+
+    comm::SymmetricWindowHandle alloc_symmetric_window(std::size_t bytes, int device) override {
+        auto& buffer = windows.emplace_back(device, bytes);
+        return {windows.size(), buffer.span(), buffer.data()};
+    }
+
     void exchange(std::span<const comm::PeerTransfer>, const ExecutionView*,
                   comm::CommExecutionHint) override {
         throw std::logic_error("unexpected exchange");
     }
-    void variable_all_to_all(const comm::DeviceVarlenAllToAll&, const ExecutionView*,
+
+    const SimulatedEpExchange& publish(SimulatedEpExchange::Payload payload) {
+        std::shared_ptr<SimulatedEpExchange> round;
+        {
+            std::lock_guard lock(*mu_);
+            auto& slot = (*rounds_)[seq_++];
+            if (!slot) { slot = std::make_shared<SimulatedEpExchange>(size_); }
+            round = slot;
+        }
+        round->slots[rank_].set_value(std::move(payload));
+        for (const auto& packet : round->ready) {
+            REQUIRE(packet.wait_for(std::chrono::seconds(30)) == std::future_status::ready);
+        }
+        return *round;
+    }
+
+    void variable_all_to_all(const comm::DeviceVarlenAllToAll& desc, const ExecutionView* exec,
                              comm::CommExecutionHint) override {
-        throw std::logic_error("unexpected variable_all_to_all");
+        const auto stream = cuda_stream_of(*exec);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<std::uint64_t> lengths(size_), offsets(size_);
+        const auto bytes = lengths.size() * sizeof(std::uint64_t);
+        CUDA_CHECK(cudaMemcpy(lengths.data(), desc.send_bytes_dev, bytes, cudaMemcpyDeviceToHost));
+        if (desc.send_offsets_dev) {
+            CUDA_CHECK(
+                cudaMemcpy(offsets.data(), desc.send_offsets_dev, bytes, cudaMemcpyDeviceToHost));
+        } else {
+            for (unsigned p = 0; p < size_; ++p) { offsets[p] = p * desc.send_peer_stride; }
+        }
+        SimulatedEpExchange::Payload payload{};
+        payload.offsets.push_back(0);
+        for (unsigned p = 0; p < size_; ++p) {
+            if (p != rank_ && lengths[p]) {
+                REQUIRE(lengths[p] <= desc.max_peer_send_bytes);
+                const auto start = payload.bytes.size();
+                payload.bytes.resize(start + lengths[p]);
+                CUDA_CHECK(cudaMemcpy(payload.bytes.data() + start,
+                                      static_cast<const std::byte*>(desc.send_base) + offsets[p],
+                                      lengths[p], cudaMemcpyDeviceToHost));
+            }
+            payload.offsets.push_back(payload.bytes.size());
+        }
+        const auto& round = publish(std::move(payload));
+        // ep_prepare_dispatch already placed the self packet in the receive window.
+        for (unsigned p = 0; p < size_; ++p) {
+            if (p == rank_) { continue; }
+            const auto& peer  = round.ready[p].get();
+            const auto offset = peer.offsets[rank_];
+            lengths[p]        = peer.offsets[rank_ + 1] - offset;
+            REQUIRE(lengths[p] <= desc.max_peer_receive_bytes);
+            if (lengths[p]) {
+                CUDA_CHECK(cudaMemcpyAsync(
+                    static_cast<std::byte*>(desc.recv_base) + p * desc.recv_peer_stride,
+                    peer.bytes.data() + offset, lengths[p], cudaMemcpyHostToDevice, stream));
+            }
+            CUDA_CHECK(cudaMemcpyAsync(desc.recv_bytes_dev + p, &lengths[p], sizeof(lengths[p]),
+                                       cudaMemcpyHostToDevice, stream));
+        }
+        CUDA_CHECK(cudaStreamSynchronize(stream));
     }
 
     void enqueue(const comm::CollectiveCall& c, ConstMemorySpan src, MemorySpan dst,
@@ -523,7 +619,7 @@ struct TwoRankEpGroup final : comm::CollectiveGroup {
             gather_hints.push_back(hint);
         } else {
             reduce_hint = hint;
-            reduce_dst = dst.data;
+            reduce_dst  = dst.data;
         }
         const auto stream = cuda_stream_of(*exec);
         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -531,52 +627,42 @@ struct TwoRankEpGroup final : comm::CollectiveGroup {
         if (src.bytes > 0U) {
             CUDA_CHECK(cudaMemcpy(local.data(), src.data, src.bytes, cudaMemcpyDeviceToHost));
         }
-        std::shared_ptr<TwoRankEpExchange> ex;
-        const std::uint64_t round_id = seq_++;
-        {
-            std::lock_guard lock(*mu_);
-            auto& slot = (*rounds_)[round_id];
-            if (!slot) { slot = std::make_shared<TwoRankEpExchange>(); }
-            ex = slot;
-        }
-        auto peer_fut = ex->slots[1U - rank_].get_future();
-        ex->slots[rank_].set_value({c, local});
-        REQUIRE(peer_fut.wait_for(std::chrono::seconds(10)) == std::future_status::ready);
-        const auto peer = peer_fut.get();
-        REQUIRE(peer.call == c);
-        REQUIRE(peer.bytes.size() == local.size());
-
-        const std::array<const std::vector<std::byte>*, 2> pkts = {
-            rank_ == 0U ? &local : &peer.bytes,
-            rank_ == 1U ? &local : &peer.bytes,
-        };
+        const auto& round = publish({c, std::move(local), {}});
         std::vector<std::byte> out(dst.bytes);
+        for (const auto& packet : round.ready) {
+            REQUIRE(packet.get().call == c);
+            REQUIRE(packet.get().bytes.size() == src.bytes);
+        }
         if (c.operation == comm::Collective::AllGather) {
-            REQUIRE(dst.bytes == local.size() * 2U);
-            std::memcpy(out.data(), pkts[0]->data(), local.size());
-            std::memcpy(out.data() + local.size(), pkts[1]->data(), local.size());
+            REQUIRE(dst.bytes == src.bytes * size_);
+            for (unsigned p = 0; p < size_; ++p) {
+                std::memcpy(out.data() + p * src.bytes, round.ready[p].get().bytes.data(),
+                            src.bytes);
+            }
         } else if (c.operation == comm::Collective::AllReduce ||
                    c.operation == comm::Collective::ReduceScatter) {
             REQUIRE(c.dtype == DType::BF16);
             const std::size_t off =
                 (c.operation == comm::Collective::AllReduce) ? 0U : rank_ * dst.bytes;
-            REQUIRE(off + dst.bytes <= local.size());
+            REQUIRE(off + dst.bytes <= src.bytes);
             for (std::size_t j = 0; j < dst.bytes; j += 2U) {
-                std::uint16_t a{}, b{};
-                std::memcpy(&a, pkts[0]->data() + off + j, 2U);
-                std::memcpy(&b, pkts[1]->data() + off + j, 2U);
-                const std::uint16_t s =
-                    float_to_bf16_bits_rn(bf16_bits_to_float(a) + bf16_bits_to_float(b));
+                float sum = 0;
+                for (const auto& packet : round.ready) {
+                    std::uint16_t value{};
+                    std::memcpy(&value, packet.get().bytes.data() + off + j, 2U);
+                    sum += bf16_bits_to_float(value);
+                }
+                const auto s = float_to_bf16_bits_rn(sum);
                 std::memcpy(out.data() + j, &s, 2U);
             }
         } else {
-            throw std::logic_error("unsupported collective in TwoRankEpGroup");
+            throw std::logic_error("unsupported collective in SimulatedEpGroup");
         }
         if (dst.bytes > 0U) {
             // The simulated collective must publish on the rank's nonblocking
             // stream before its next consumer, and retain the CPU buffer until copied.
-            CUDA_CHECK(cudaMemcpyAsync(dst.data, out.data(), dst.bytes, cudaMemcpyHostToDevice,
-                                       stream));
+            CUDA_CHECK(
+                cudaMemcpyAsync(dst.data, out.data(), dst.bytes, cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaStreamSynchronize(stream));
         }
     }
@@ -662,9 +748,9 @@ TEST_CASE("EpDenseAgRs preserves non-unit uniform and per-expert NVFP4 calibrati
             CAPTURE(static_cast<int>(mode));
             auto mu     = std::make_shared<std::mutex>();
             auto rounds = std::make_shared<
-                std::unordered_map<std::uint64_t, std::shared_ptr<TwoRankEpExchange>>>();
-            TwoRankEpGroup g0(model::GroupId{7}, 0U, mu, rounds);
-            TwoRankEpGroup g1(model::GroupId{7}, 1U, mu, rounds);
+                std::unordered_map<std::uint64_t, std::shared_ptr<SimulatedEpExchange>>>();
+            SimulatedEpGroup g0(model::GroupId{7}, 0U, mu, rounds);
+            SimulatedEpGroup g1(model::GroupId{7}, 1U, mu, rounds);
 
             auto make_topo = [&](std::uint32_t ep_rank, comm::CollectiveGroup* g) {
                 comm::MoeTopologySpec s{};
@@ -848,9 +934,9 @@ TEST_CASE("EpDenseAgRs split shared contributions survive short slots and ZeroSo
         CAPTURE(local);
         auto mu     = std::make_shared<std::mutex>();
         auto rounds = std::make_shared<
-            std::unordered_map<std::uint64_t, std::shared_ptr<TwoRankEpExchange>>>();
+            std::unordered_map<std::uint64_t, std::shared_ptr<SimulatedEpExchange>>>();
         auto run = [&](DeviceContext& device, unsigned rank, int n) {
-            TwoRankEpGroup group(model::GroupId{8}, rank, mu, rounds);
+            SimulatedEpGroup group(model::GroupId{8}, rank, mu, rounds);
             comm::MoeTopologySpec spec{};
             spec.ep_size             = 2;
             spec.ep_rank             = rank;
@@ -904,5 +990,286 @@ TEST_CASE("EpDenseAgRs split shared contributions survive short slots and ZeroSo
         auto other = std::async(std::launch::async, [&] { run(peer, 1, T); });
         run(ctx, 0, local);
         other.get();
+    }
+}
+
+TEST_CASE("ReplicaGated replays one CUDA graph with new layer metadata and token counts") {
+    DeviceContext ctx(0);
+    const auto exec = ctx.compute_view();
+    constexpr int E = 8, K = 4, H = 128, I = 64;
+    for (const int tokens : {1, 24}) {
+        const RoutedMoeSpec spec{{H, I}, E, K};
+        auto gu = DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, E, 2 * I,
+                                              H, 811);
+        auto dn =
+            DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, E, H, I, 812);
+        const ExpertBankDeviceView bank{gu.dev_matrix_view, dn.dev_matrix_view, E,
+                                        MemoryKind::Device, 0};
+        std::vector<std::uint16_t> x(H * tokens);
+        for (unsigned i = 0; i < x.size(); ++i) {
+            x[i] = float_to_bf16_bits_rn(test_util::uniform_f32(i, 813, -0.5F, 0.5F));
+        }
+        std::vector<int> ids(tokens * K);
+        std::vector<float> weights(tokens * K, 0.25F);
+        for (int i = 0; i < tokens * K; ++i) { ids[i] = (i + i / K) % E; }
+        DeviceBuffer dx(0, x.size() * 2), dy(0, x.size() * 2), dids(0, ids.size() * 4);
+        DeviceBuffer dw(0, weights.size() * 4), dmeta(0, E * 4), dtokens(0, 4);
+        dx.copy_from_host(x.data(), dx.size());
+        dids.copy_from_host(ids.data(), dids.size());
+        dw.copy_from_host(weights.data(), dw.size());
+        const ExpertRoutes routes{make_dev_tensor(dids, DType::I32, {K, tokens}),
+                                  make_dev_tensor(dw, DType::FP32, {K, tokens})};
+        const ExpertSubset subset{ExpertSubsetKind::ReplicaGated,
+                                  make_dev_tensor(dmeta, DType::U32, {E}),
+                                  reinterpret_cast<const unsigned*>(dtokens.data())};
+        DeviceBuffer scratch(0,
+                             routed_moe_workspace_capacity_bytes(spec, {}, subset.kind, DType::BF16,
+                                                                 MoeEpilogue::Write, 1, tokens));
+        WorkspaceArena arena(scratch.span());
+        Tensor y      = make_dev_tensor(dy, DType::BF16, {H, tokens});
+        const auto tx = make_dev_tensor(dx, DType::BF16, {H, tokens});
+        MoeExecOptions opts{};
+        opts.global_token_offset = 37;
+        DecodeGraphDefinition definition;
+        definition.capture(cuda_stream_of(exec), [&] {
+            routed_moe(tx, spec, {bank, {}}, routes, subset, {}, MoeEpilogue::Write, y, arena, exec,
+                       opts);
+        });
+        DecodeGraphExecutable graph;
+        graph.instantiate(definition);
+        std::vector<std::uint16_t> got(x.size());
+        for (const auto& [global, replica] : std::array<std::pair<unsigned, unsigned>, 5>{
+                 {{63, 0}, {64, 0}, {64, 1}, {63, 1}, {512, 0}}}) {
+            INFO("tokens=" << tokens << " global=" << global << " replica=" << replica);
+            std::array<unsigned, E> meta{};
+            meta.fill(eplb::pack_replica_meta(replica, 3, 64));
+            meta[1] = eplb::pack_replica_meta(0, 1, 0);
+            meta[2] = eplb::pack_replica_meta(eplb::kReplicaAbsent, 1, 0);
+            meta[3] = eplb::pack_replica_meta(1, 2, 0);
+            dmeta.copy_from_host(meta.data(), dmeta.size());
+            dtokens.copy_from_host(&global, 4);
+            graph.launch(cuda_stream_of(exec));
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+            dy.copy_to_host(got.data(), dy.size());
+            std::vector<double> ref;
+            reference_routed_moe_f64(
+                x.data(), tokens, spec, {&gu.host.parent, &dn.host.parent, nullptr, E}, ids.data(),
+                weights.data(), subset.kind, meta.data(), {}, MoeEpilogue::Write, nullptr, nullptr,
+                1, tokens, opts.global_token_offset, ref, nullptr, global);
+            const auto metrics = compare_f64_vs_bf16(ref, got);
+            CHECK(metrics.nonfinite == 0);
+            CHECK(metrics.rel_l2 < 0.015);
+        }
+    }
+}
+
+TEST_CASE(
+    "ReplicaGated DenseAgRs and VarlenA2A agree on every owner, output and source observation") {
+    constexpr unsigned P = 3, E = 6, H = 128, I = 64, K = 3, offset = 79;
+    std::array<DeviceContext, P> devices{DeviceContext(0), DeviceContext(0), DeviceContext(0)};
+    auto& ctx = devices[0];
+    auto gate =
+        DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, E, 2 * I, H, 703);
+    auto ctrl =
+        DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, 1, E, H, 704);
+    // With x[0]=1 the only active intermediate equals 1. A separate output channel
+    // for every (rank, expert) makes the executing replica observable after combine.
+    const auto one = float_to_bf16_bits_rn(1.0F);
+    std::vector<std::uint16_t> gu(E * 2 * I * H), router(E * H);
+    for (unsigned e = 0; e < E; ++e) {
+        gu[e * 2 * I * H] = gu[(e * 2 + 1) * I * H] = one;
+        router[e * H]                               = float_to_bf16_bits_rn(float(E - e));
+    }
+    gate.dev_buf.copy_from_host(gu.data(), gu.size() * 2);
+    ctrl.dev_buf.copy_from_host(router.data(), router.size() * 2);
+    std::array<DeviceSyntheticBank, P> down;
+    for (unsigned r = 0; r < P; ++r) {
+        down[r] =
+            DeviceSyntheticBank::create(ctx, QType::BF16, QuantLayout::Contiguous, E, H, I, 705);
+        std::vector<std::uint16_t> dn(E * H * I);
+        for (unsigned e = 0; e < E; ++e) { dn[(e * H + r * E + e) * I] = one; }
+        down[r].dev_buf.copy_from_host(dn.data(), dn.size() * 2);
+    }
+
+    auto verify = [&](unsigned total, unsigned replicas, bool replicated, bool packed) {
+        INFO("global=" << total << " max_r=" << replicas << " replicated=" << replicated
+                       << " router=" << packed);
+        const auto slot = replicated ? total : (total + P - 1) / P;
+        std::array<eplb::EplbA2aHeader, E> headers{};
+        std::vector<std::uint16_t> owners;
+        for (unsigned e = 0; e < E; ++e) {
+            headers[e].owner_offset = owners.size();
+            headers[e].max_r        = replicas;
+            headers[e].t_wake_div8  = eplb::encode_t_wake_div8(64);
+            for (unsigned j = 0; j < replicas; ++j) { owners.push_back((e + j) % P); }
+        }
+        DeviceBuffer dh(0, sizeof(headers)), dr(0, owners.size() * 2), dt(0, 4);
+        dh.copy_from_host(headers.data(), dh.size());
+        dr.copy_from_host(owners.data(), dr.size());
+        dt.copy_from_host(&total, 4);
+
+        for (const auto* name : {"ep_dense_agrs", "ep_varlen_a2a"}) {
+            CAPTURE(name);
+            const auto plugin = comm::MoeBackendRegistry::instance().find(name);
+            REQUIRE(plugin);
+            auto mu     = std::make_shared<std::mutex>();
+            auto rounds = std::make_shared<
+                std::unordered_map<std::uint64_t, std::shared_ptr<SimulatedEpExchange>>>();
+            struct Result {
+                std::array<unsigned, E> hits{};
+                unsigned count = 0;
+                std::array<int, 4 * K> sample{};
+                std::vector<std::uint16_t> output;
+            };
+            auto tokens = [&](unsigned r) {
+                return replicated ? total : std::min(slot, total - std::min(total, r * slot));
+            };
+            auto expert = [&](unsigned r, unsigned t, unsigned k) {
+                return packed ? k : ((replicated ? 0U : r) + t + k) % E;
+            };
+            auto run = [&](unsigned r) {
+                auto& dev = devices[r];
+                SimulatedEpGroup group(model::GroupId{10}, r, mu, rounds, P);
+                comm::MoeTopologySpec spec{};
+                spec.num_global_experts  = E;
+                spec.hidden_size         = H;
+                spec.intermediate_size   = I;
+                spec.top_k               = K;
+                spec.routing             = {H, E, K};
+                spec.activation.kind     = MoeActivationKind::Relu2;
+                spec.ep_size             = P;
+                spec.ep_rank             = r;
+                spec.ep_group            = &group;
+                spec.ep_input_replicated = replicated;
+                spec.device_context      = &dev;
+                spec.max_tokens_per_step = slot;
+                auto backend             = plugin->create(spec);
+                backend->prepare(spec);
+                DeviceBuffer ws(0, backend->workspace_bytes(spec));
+                const ExpertBankDeviceView bank{gate.dev_matrix_view, down[r].dev_matrix_view, E,
+                                                MemoryKind::Device, 0};
+                std::array<unsigned, E> meta{};
+                for (unsigned e = 0; e < E; ++e) {
+                    const auto idx = (r + P - e % P) % P;
+                    meta[e] = eplb::pack_replica_meta(idx < replicas ? idx : eplb::kReplicaAbsent,
+                                                      replicas, 64);
+                }
+                DeviceBuffer dm(0, sizeof(meta)), hits(0, E * 4), count(0, 8), sample(0, 4 * K * 4);
+                dm.copy_from_host(meta.data(), dm.size());
+                const eplb::MoeLayerEplbView view{
+                    reinterpret_cast<const unsigned*>(dm.data()),
+                    reinterpret_cast<const eplb::EplbA2aHeader*>(dh.data()),
+                    reinterpret_cast<const std::uint16_t*>(dr.data()),
+                    reinterpret_cast<const unsigned*>(dt.data()),
+                    E,
+                    static_cast<unsigned>(owners.size()),
+                    1,
+                    0};
+                hits.fill(0);
+                count.fill(0);
+                sample.fill(0);
+                comm::MoeDispatchInput input{};
+                input.eplb_view                        = &view;
+                input.ep_input_replicated              = replicated;
+                input.slot_tokens                      = slot;
+                input.exec_options.global_token_offset = offset;
+                input.exec_options.hit_counter         = {reinterpret_cast<unsigned*>(hits.data()),
+                                                          nullptr,
+                                                          E,
+                                                          reinterpret_cast<unsigned*>(count.data()),
+                                                          reinterpret_cast<int*>(sample.data()),
+                                                          4};
+                const int n                            = tokens(r);
+                DeviceBuffer dx(0, H * slot * 2), dy(0, H * slot * 2);
+                DeviceBuffer dids(0, K * slot * 4), dw(0, K * slot * 4);
+                Tensor output{};
+                if (packed) {
+                    input.routing_weights = MoeRoutingInputs{ctrl.dev_single_weight, {}};
+                }
+                if (n) {
+                    std::vector<std::uint16_t> x(n * H);
+                    std::vector<int> ids(n * K);
+                    std::vector<float> weights(n * K, 0.25F);
+                    for (int t = 0; t < n; ++t) {
+                        x[t * H] = one;
+                        for (unsigned k = 0; k < K; ++k) { ids[t * K + k] = expert(r, t, k); }
+                    }
+                    dx.copy_from_host(x.data(), x.size() * 2);
+                    input.hidden = make_dev_tensor(dx, DType::BF16, {H, n});
+                    output       = make_dev_tensor(dy, DType::BF16, {H, n});
+                    if (!packed) {
+                        dids.copy_from_host(ids.data(), ids.size() * 4);
+                        dw.copy_from_host(weights.data(), weights.size() * 4);
+                        input.topk_ids     = make_dev_tensor(dids, DType::I32, {K, n});
+                        input.topk_weights = make_dev_tensor(dw, DType::FP32, {K, n});
+                    }
+                } else {
+                    input.owned_count = 0;
+                }
+                const auto status = backend->dispatch_and_compute(input, bank, output, ws.span(),
+                                                                  dev.compute_view());
+                REQUIRE_FALSE(status.overflowed);
+                dev.synchronize();
+                Result result{};
+                hits.copy_to_host(result.hits.data(), hits.size());
+                count.copy_to_host(&result.count, 4);
+                sample.copy_to_host(result.sample.data(), sample.size());
+                result.output.resize(n * H);
+                if (n) { dy.copy_to_host(result.output.data(), result.output.size() * 2); }
+                return result;
+            };
+
+            std::array<std::future<Result>, P> ranks;
+            for (unsigned r = 0; r < P; ++r) { ranks[r] = std::async(std::launch::async, run, r); }
+            std::array<unsigned, E> actual{}, expected{};
+            unsigned observed = 0;
+            const auto active = eplb::active_replica_count(total, replicas, 64);
+            for (unsigned r = 0; r < P; ++r) {
+                CAPTURE(r);
+                const auto result = ranks[r].get();
+                observed += result.count;
+                for (unsigned e = 0; e < E; ++e) { actual[e] += result.hits[e]; }
+                if (r == 0) {
+                    std::array<int, 4 * K> want{};
+                    want.fill(-1);
+                    for (unsigned i = 0; i < std::min(4U, tokens(r)) * K; ++i) {
+                        want[i] = expert(r, i / K, i % K);
+                    }
+                    CHECK(result.sample == want);
+                }
+                unsigned ownership_errors = 0;
+                std::vector<double> reference(result.output.size());
+                for (unsigned t = 0; t < tokens(r); ++t) {
+                    const unsigned global = offset + (replicated ? 0 : r * slot) + t;
+                    for (unsigned k = 0; k < K; ++k) {
+                        const auto e = expert(r, t, k);
+                        if (!replicated || r == 0) { ++expected[e]; }
+                        const auto owner = (e + moe_bucket32(global, e) % active) % P;
+                        const auto pos   = t * H + owner * E + e;
+                        reference[pos] =
+                            packed ? std::exp(-double(k)) / (1 + std::exp(-1.) + std::exp(-2.))
+                                   : 0.25;
+                    }
+                }
+                for (std::size_t i = 0; i < reference.size(); ++i) {
+                    ownership_errors +=
+                        (reference[i] > 0) != (bf16_bits_to_float(result.output[i]) > 0);
+                }
+                CHECK(ownership_errors == 0U);
+                const auto metrics = compare_f64_vs_bf16(reference, result.output);
+                CHECK(metrics.nonfinite == 0);
+                CHECK(metrics.rel_l2 < 0.01);
+            }
+            CHECK(observed == total);
+            CHECK(actual == expected);
+        }
+    };
+    for (const bool replicated : {false, true}) {
+        for (const unsigned total : {1U, 64U, 512U, 4096U}) {
+            for (const unsigned replicas : {1U, 2U, 3U}) {
+                verify(total, replicas, replicated, false);
+            }
+        }
+        verify(64, 3, replicated, true);
     }
 }

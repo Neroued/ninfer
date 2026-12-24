@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/core/execution_arena.h"
+#include "ninfer/eplb/types.h"
 #include "ninfer/ops/moe/types.h"
 
 #include <cstddef>
@@ -164,16 +165,31 @@ bind_ep_dispatch_meta(void* device_slab, const EpDispatchMetaLayout& layout) noe
     return v;
 }
 
-// Logical-expert -> EP owner rank mapping.
-// Fast path: replica_offsets == nullptr -> primary_owner[e].
-// EPLB multi-replica path: replica_offsets[e..e+1] indexes replica_peers[] deterministically via
-// moe_bucket32(global_token_offset + t, e).
+// Use the static disjoint placement unless a layer supplies EPLB headers and owner ranks.
 struct EpOwnerMap {
-    const std::int32_t* primary_owner    = nullptr; // Device I32[E]
-    const std::uint32_t* replica_offsets = nullptr; // Optional Device U32[E + 1]
-    const std::int32_t* replica_peers    = nullptr; // Optional Device I32[total_replicas]
-    std::uint32_t global_token_offset    = 0;
+    const std::int32_t* primary_owner             = nullptr; // Device I32[E]
+    const eplb::EplbA2aHeader* a2a_headers        = nullptr; // Device [E]
+    const std::uint16_t* a2a_owner_ranks          = nullptr; // Device U16[sum(max_r)]
+    const std::uint32_t* global_active_tokens_dev = nullptr;
+    std::uint32_t global_token_offset             = 0;
 };
+
+// Observe complete source routes before EP redistribution. Empty sources only pad the sample.
+// The packet overload reads the same IDs from the opaque per-token encoding.
+struct MoeTokenPacket;
+void observe_moe_routes(const std::int32_t* route_ids, std::uint32_t tokens, std::uint32_t top_k,
+                        std::uint32_t experts, TokenValidity validity, MoeHitCounter hit_counter,
+                        const ExecutionView& exec);
+void observe_moe_routes(const MoeTokenPacket& packet, std::uint32_t tokens, std::uint32_t experts,
+                        TokenValidity validity, MoeHitCounter hit_counter, const ExecutionView& exec);
+
+// Varlen sources count only their owned range. A replicated source may sample the full
+// batch even when its dispatch partition contains fewer than four tokens.
+void observe_owned_moe_routes(const std::int32_t* route_ids, std::uint32_t tokens,
+                              std::uint32_t top_k, std::uint32_t experts, TokenValidity validity,
+                              MoeHitCounter hit_counter, const ExecutionView& exec,
+                              std::uint32_t owned_begin, std::uint32_t owned_count,
+                              bool sample_full_batch);
 
 // BF16 token rows use the MoE hidden width (a multiple of 16). Token buffers,
 // peer bases and peer strides must be 16-byte aligned throughout dispatch and combine.

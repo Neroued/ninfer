@@ -418,18 +418,35 @@ int main(int argc, char** argv) {
         if (rank == 0) { eplb_ids.push_back(8); eplb_ids.push_back(9); }
         else           { eplb_ids.push_back(0); eplb_ids.push_back(1); }
         auto eplb_bank = build_ep_sharded_bank(h_gu, h_dn, E, H, I, eplb_ids);
-        MoeEplbTable eplb_table{};
-        eplb_table.eplb_epoch                 = 1;
-        eplb_table.num_global_experts         = E;
-        eplb_table.num_local_physical_experts = static_cast<std::uint32_t>(eplb_ids.size());
-        eplb_table.logical_to_ep_ranks.resize(E);
+        std::vector<eplb::EplbA2aHeader> headers(E);
+        std::vector<std::uint16_t> owners;
+        std::vector<std::uint32_t> meta(E);
         for (std::uint32_t e = 0; e < E; ++e) {
-            if (e == 0 || e == 1 || e == 8 || e == 9) {
-                eplb_table.logical_to_ep_ranks[e] = {0, 1};
-            } else {
-                eplb_table.logical_to_ep_ranks[e] = {e / 8U};
-            }
+            const auto primary = e / 8U;
+            const bool replicated = e % 8U < 2;
+            auto& hdr = headers[e];
+            hdr.owner_offset = static_cast<std::uint32_t>(owners.size());
+            hdr.max_r = replicated ? 2 : 1;
+            owners.push_back(primary);
+            if (replicated) { owners.push_back(1U - primary); }
+            const auto idx = primary == rank ? 0 : (replicated ? 1 : eplb::kReplicaAbsent);
+            meta[e] = eplb::pack_replica_meta(idx, hdr.max_r, 0);
         }
+        DeviceBuffer d_meta(0, meta.size() * sizeof(meta[0]));
+        DeviceBuffer d_headers(0, headers.size() * sizeof(headers[0]));
+        DeviceBuffer d_owners(0, owners.size() * sizeof(owners[0]));
+        DeviceBuffer d_tokens(0, sizeof(std::uint32_t));
+        const std::uint32_t global_tokens = 2U * T;
+        d_meta.copy_from_host(meta.data(), d_meta.size());
+        d_headers.copy_from_host(headers.data(), d_headers.size());
+        d_owners.copy_from_host(owners.data(), d_owners.size());
+        d_tokens.copy_from_host(&global_tokens, d_tokens.size());
+        const eplb::MoeLayerEplbView layer{
+            reinterpret_cast<const std::uint32_t*>(d_meta.data()),
+            reinterpret_cast<const eplb::EplbA2aHeader*>(d_headers.data()),
+            reinterpret_cast<const std::uint16_t*>(d_owners.data()),
+            reinterpret_cast<const std::uint32_t*>(d_tokens.data()),
+            E, static_cast<std::uint32_t>(owners.size()), 1, 0};
 
         // Base topology spec
         MoeTopologySpec base_spec{};
@@ -599,8 +616,8 @@ int main(int argc, char** argv) {
 
             // ---- Test 5: EPLB multi-replica hot experts ----
             {
-                be->update_eplb(eplb_table, exec);
                 MoeDispatchInput eplb_in{};
+                eplb_in.eplb_view                 = &layer;
                 eplb_in.hidden                    = t_x;
                 eplb_in.routing_weights           = ops::MoeRoutingInputs{w_rt, {}};
                 eplb_in.shared_weights            = ops::SharedExpertWeights{w_sh_gu, w_sh_dn};
@@ -658,7 +675,7 @@ int main(int argc, char** argv) {
             }
         }
 
-        // ---- Test 6: ep_dense_agrs (partitioned AG+RS, replicated 1-AR, EPLB BucketMask32, Graph) ----
+        // ---- Test 6: ep_dense_agrs (partitioned AG+RS, replicated 1-AR, EPLB ReplicaGated, Graph) ----
         {
             MoeTopologySpec ag_spec = base_spec;
             ag_spec.ep_rank         = rank;
@@ -712,14 +729,14 @@ int main(int argc, char** argv) {
             check_bf16_close(h_ref_rep, h_got, 3.0e-2F, 0.9998F, "ep_dense_agrs_replicated_1AR",
                              rank);
 
-            // 6c: EPLB BucketMask32
-            be->update_eplb(eplb_table, exec);
+            // 6c: EPLB ReplicaGated
+            din.eplb_view = &layer;
             din.graph_capture_mode = false;
             d_out_got.fill(0);
             be->dispatch_and_compute(din, eplb_bank.view, t_out_got, ws.span(), exec);
             CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             d_out_got.copy_to_host(h_got.data(), d_out_got.size());
-            check_bf16_close(h_ref, h_got, 3.0e-2F, 0.9998F, "ep_dense_agrs_eplb_bucketmask32",
+            check_bf16_close(h_ref, h_got, 3.0e-2F, 0.9998F, "ep_dense_agrs_eplb_replica_gated",
                              rank);
         }
 

@@ -4,6 +4,7 @@
 #include "ninfer/ops/moe/types.h"
 #include "common/moe/bucket_hash.h"
 #if defined(__CUDACC__)
+#include "pdl.cuh"
 #include "shared/cuda/primitives/quant/csf32.cuh"
 #endif
 
@@ -60,10 +61,13 @@ inline DeviceValidity make_device_validity(const MoeExecOptions& opts) noexcept 
 }
 
 struct DeviceSubset {
-    ExpertSubsetKind kind       = ExpertSubsetKind::All;
-    const std::uint32_t* mask   = nullptr;
-    std::uint32_t token_offset  = 0;
-    std::uint32_t experts       = 0;
+    ExpertSubsetKind kind                         = ExpertSubsetKind::All;
+    const std::uint32_t* mask                     = nullptr;
+    std::uint32_t token_offset                    = 0;
+    std::uint32_t experts                         = 0;
+    const std::uint32_t* global_active_tokens_dev = nullptr;
+    std::uint32_t token_block_size                = 0;
+    std::uint32_t token_block_gap                 = 0;
 
 #if defined(__CUDACC__)
     // Only consumers of raw route IDs need the logical domain check. Grouped tiles
@@ -88,11 +92,19 @@ struct DeviceSubset {
             return mask[expert_id] != 0U;
         case ExpertSubsetKind::MaskZeros:
             return mask[expert_id] == 0U;
-        case ExpertSubsetKind::BucketMask32: {
-            const std::uint32_t b =
-                common::moe_bucket32(token_offset + static_cast<std::uint32_t>(token_idx),
-                                     static_cast<std::uint32_t>(expert_id));
-            return ((mask[expert_id] >> b) & 1U) != 0U;
+        case ExpertSubsetKind::ReplicaGated: {
+            const auto meta = mask[expert_id];
+            const auto idx  = meta & 0xffU;
+            if (idx == 0xffU) { return false; }
+            const auto replicas = (meta >> 8) & 0xffU;
+            if (replicas <= 1U) { return true; }
+            const auto wake   = (meta >> 16) << 3;
+            const auto tokens = global_active_tokens_dev ? *global_active_tokens_dev : 0U;
+            const auto active = wake ? min(replicas, 1U + tokens / wake) : replicas;
+            if (active <= 1U) { return idx == 0U; }
+            auto token = token_offset + token_idx;
+            if (token_block_gap) { token += (token_idx / token_block_size) * token_block_gap; }
+            return common::moe_bucket32(token, expert_id) % active == idx;
         }
         }
         return false;
@@ -107,10 +119,53 @@ inline DeviceSubset make_device_subset(const ExpertSubset& subset,
         subset.mask.data ? static_cast<const std::uint32_t*>(subset.mask.data) : nullptr,
         global_token_offset,
         static_cast<std::uint32_t>(experts),
+        subset.global_active_tokens_dev,
+        subset.token_block_size,
+        subset.token_block_gap,
     };
 }
 
 #if defined(__CUDACC__)
+// One warp observes the token domain before any route, subset or physical-slot filter.
+// The normal contiguous prefix needs no scan. Ballots compact holes in token order.
+// Grouping and direct decode share this path, including entirely inactive graph replays.
+__device__ __forceinline__ void observe_route_tokens(const std::int32_t* ids, int tokens, int top_k,
+                                                     DeviceValidity validity, MoeHitCounter counter,
+                                                     bool wait_route_pdl = false) {
+    if ((!counter.valid_token_count && !counter.coact_sample_dev) || blockIdx.x || blockIdx.y ||
+        blockIdx.z || threadIdx.x >= 32) {
+        return;
+    }
+    const auto live = validity.live_tokens(tokens);
+    const auto lane = threadIdx.x;
+    const auto cap  = counter.coact_sample_dev ? counter.coact_sample_tokens : 0U;
+    if (cap && wait_route_pdl) { pdl::wait_for_dependencies(); }
+    unsigned count  = 0;
+    unsigned sample = 0;
+    for (int base = 0; base < live; base += 32) {
+        if (sample >= cap && (!counter.valid_token_count || !validity.valid_columns)) { break; }
+        const int t = base + static_cast<int>(lane);
+        auto mask   = __ballot_sync(0xffffffffU, t < live && validity.column_valid(t));
+        count += __popc(mask);
+        while (mask && sample < cap) {
+            const int src = base + __ffs(mask) - 1;
+            for (int k = lane; k < top_k; k += 32) {
+                counter.coact_sample_dev[sample * top_k + k] = ids[src * top_k + k];
+            }
+            ++sample;
+            mask &= mask - 1U;
+        }
+    }
+    for (unsigned a = sample * top_k + lane; a < cap * top_k; a += 32) {
+        counter.coact_sample_dev[a] = -1;
+    }
+    if (counter.valid_token_count && lane == 0) {
+        const auto bank = counter.bank_dev ? (*counter.bank_dev & 1U) : 0U;
+        atomicAdd(counter.valid_token_count + bank,
+                  validity.valid_columns ? count : unsigned(live));
+    }
+}
+
 __device__ __forceinline__ std::uint32_t resolve_physical_slot(const ExpertMatrixDeviceView& bank,
                                                                std::int32_t expert) noexcept {
     if (expert < 0) { return bank.physical_count; }

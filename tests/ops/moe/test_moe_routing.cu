@@ -1,3 +1,4 @@
+#include "ninfer/eplb/types.h"
 #include "cuda_bridge.h"
 #include "../common/poison_arena.cuh"
 #include "moe_test_helpers.cuh"
@@ -364,7 +365,7 @@ TEST_CASE("Sqrt-softplus routes feed EP dispatch, packed and fused experts with 
     const auto stream = cuda_stream_of(exec);
     constexpr int H = 256, I = 128, E = 128, K = 3, T = 12;
     constexpr int active = 10, offset = 7, bad_token = 4;
-    constexpr auto subset_kind = ExpertSubsetKind::BucketMask32;
+    constexpr auto subset_kind = ExpertSubsetKind::ReplicaGated;
     const MoeRoutingSpec spec{
         H, E, K, MoeRoutingKind::TopKSqrtSoftplus, false, true, 1.5F, 1e-20F, 1, 1, 1.25F};
     auto ctrl =
@@ -375,11 +376,11 @@ TEST_CASE("Sqrt-softplus routes feed EP dispatch, packed and fused experts with 
     }
     std::vector<float> text(E), vl(E);
     std::vector<std::uint8_t> image(T);
-    std::vector<std::uint32_t> buckets(E);
+    std::vector<std::uint32_t> replica_meta(E);
     for (int e = 0; e < E; ++e) {
         text[e]    = e < K ? 2.F : 0.F;
         vl[e]      = e >= E - K ? 2.F : 0.F;
-        buckets[e] = e % 2 == 0 ? 0xffff0000U : 0x0000ffffU;
+        replica_meta[e] = eplb::pack_replica_meta(e % 2, 2, 0);
     }
     for (int t = 0; t < T; ++t) { image[t] = t % 2; }
     const int columns[] = {3, 4, 4};
@@ -401,7 +402,7 @@ TEST_CASE("Sqrt-softplus routes feed EP dispatch, packed and fused experts with 
     dt.copy_from_host(text.data(), dt.size());
     dv.copy_from_host(vl.data(), dv.size());
     dm.copy_from_host(image.data(), dm.size());
-    db.copy_from_host(buckets.data(), db.size());
+    db.copy_from_host(replica_meta.data(), db.size());
     dc.copy_from_host(columns, dc.size());
     dl.copy_from_host(&limit, dl.size());
     const auto x = make_dev_tensor(dx, DType::BF16, {H, T});
@@ -414,7 +415,10 @@ TEST_CASE("Sqrt-softplus routes feed EP dispatch, packed and fused experts with 
     opts.validity = {make_dev_tensor(dc, DType::I32, {3}), 4, make_dev_tensor(dl, DType::I32, {1}),
                      offset};
     opts.global_token_offset = 311;
-    opts.hit_counter.base    = reinterpret_cast<std::uint32_t*>(hits.data());
+    DeviceBuffer observed(0, 8), sample(0, 4 * K * 4);
+    opts.hit_counter = {reinterpret_cast<unsigned*>(hits.data()), nullptr, E,
+                        reinterpret_cast<unsigned*>(observed.data()),
+                        reinterpret_cast<int*>(sample.data()), 4};
 
     // Force text and image experts to different EP peers and verify the dispatch counts.
     {
@@ -476,8 +480,33 @@ TEST_CASE("Sqrt-softplus routes feed EP dispatch, packed and fused experts with 
         reference_routed_moe_f64(hx.data(), T, consumer,
                                  {&gu.host.parent, &dn.host.parent, nullptr, E},
                                  expected_ids.data(), expected_weights.data(), subset_kind,
-                                 buckets.data(), {}, MoeEpilogue::Write, nullptr, columns, 4,
+                                 replica_meta.data(), {}, MoeEpilogue::Write, nullptr, columns, 4,
                                  active, opts.global_token_offset, expected, &expected_hits);
+        // Direct decode consumes the router on a dependency edge for INT and NVFP4.
+        // Token counts and padded samples remain independently usable without a histogram.
+        for (const int n : {1, 2}) {
+            auto decode_weights = fw;
+            decode_weights.routing.image_token_mask = make_dev_tensor(dm, DType::BOOL, {n});
+            auto decode_opts = opts;
+            decode_opts.validity = {};
+            decode_opts.hit_counter.base = nullptr;
+            auto out = make_dev_tensor(dy, DType::BF16, {H, n});
+            DeviceBuffer scratch(0, fused_moe_workspace_capacity_bytes(
+                fused, subset_kind, DType::BF16, MoeEpilogue::Write, n, n));
+            WorkspaceArena ws(scratch.span());
+            observed.fill(0);
+            sample.fill(0);
+            fused_moe(make_dev_tensor(dx, DType::BF16, {H, n}), fused, decode_weights, subset,
+                      MoeEpilogue::Write, out, ws, exec, decode_opts);
+            ctx.synchronize();
+            int count = 0;
+            std::vector<int> tuples(4 * K), want(4 * K, -1);
+            observed.copy_to_host(&count, 4);
+            sample.copy_to_host(tuples.data(), sample.size());
+            std::copy_n(expected_ids.begin(), n * K, want.begin());
+            CHECK(count == n);
+            CHECK(tuples == want);
+        }
         const auto plan        = plan_moe_token_packet(spec, consumer, T, T);
         const auto fused_bytes = fused_moe_workspace_capacity_bytes(fused, subset_kind, DType::BF16,
                                                                     MoeEpilogue::Write, T, T);
@@ -494,6 +523,7 @@ TEST_CASE("Sqrt-softplus routes feed EP dispatch, packed and fused experts with 
             cudaGraphExec_t instance{};
             CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeRelaxed));
             CUDA_CHECK(cudaMemsetAsync(hits.data(), 0, hits.size(), stream));
+            CUDA_CHECK(cudaMemsetAsync(observed.data(), 0, observed.size(), stream));
             if (packed) {
                 route_and_pack_tokens(x, spec, inputs, plan, packet, nullptr, ws, exec, opts);
                 routed_moe(packet, consumer, fw.routed, subset, {}, MoeEpilogue::Write, y, ws, exec,
@@ -511,6 +541,14 @@ TEST_CASE("Sqrt-softplus routes feed EP dispatch, packed and fused experts with 
                 dy.copy_to_host(got.data(), dy.size());
                 const auto m = compare_f64_vs_bf16(expected, got);
                 CHECK(got_hits == expected_hits);
+                unsigned count = 0;
+                std::vector<int> tuples(4 * K);
+                observed.copy_to_host(&count, 4);
+                sample.copy_to_host(tuples.data(), sample.size());
+                CHECK(count == 9U); // One masked hole, the live NaN row has zero assignments.
+                std::vector<int> expected_sample(expected_ids.begin(), expected_ids.begin() + 3 * K);
+                expected_sample.resize(4 * K, -1);
+                CHECK(tuples == expected_sample);
                 CHECK(m.nonfinite == 0);
                 CHECK(m.rel_l2 < max_rel_l2);
             }

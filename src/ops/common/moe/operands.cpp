@@ -360,7 +360,7 @@ void validate_moe_subset_kind(ExpertSubsetKind kind) {
     case ExpertSubsetKind::None:
     case ExpertSubsetKind::MaskOnes:
     case ExpertSubsetKind::MaskZeros:
-    case ExpertSubsetKind::BucketMask32:
+    case ExpertSubsetKind::ReplicaGated:
         return;
     }
     throw std::invalid_argument("moe: unsupported ExpertSubsetKind");
@@ -395,7 +395,13 @@ void validate_moe_subset(const ExpertSubset& subset, std::int32_t experts,
                          bool require_device, std::int32_t device_id) {
     validate_moe_subset_kind(subset.kind);
     if (subset.kind == ExpertSubsetKind::All || subset.kind == ExpertSubsetKind::None) { return; }
-    const bool valid_dtype = (subset.mask.dtype == DType::I32 || subset.mask.dtype == DType::U32);
+    if (subset.token_block_gap && !subset.token_block_size) {
+        throw std::invalid_argument("moe subset: token block gap requires a nonzero block size");
+    }
+    if (subset.kind == ExpertSubsetKind::ReplicaGated && subset.mask.dtype != DType::U32) {
+        throw std::invalid_argument("moe subset: ReplicaGated requires a U32 [E] mask");
+    }
+    const bool valid_dtype = subset.mask.dtype == DType::I32 || subset.mask.dtype == DType::U32;
     if (!subset.mask.data || !valid_dtype || subset.mask.ne[0] != experts ||
         subset.mask.ne[1] != 1 || subset.mask.ne[2] != 1 || subset.mask.ne[3] != 1 ||
         !subset.mask.is_contiguous()) {

@@ -1,6 +1,7 @@
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/task_pool.h"
 #include "ninfer/core/weight_view.h"
+#include "ninfer/eplb/types.h"
 #include "ninfer/ops/moe/moe.h"
 #include "common/moe/bucket_hash.h"
 #include "common/moe/operands.h"
@@ -82,11 +83,20 @@ bool host_subset_selects(const ExpertSubset& subset, std::int32_t e, std::int32_
         return static_cast<const std::uint32_t*>(subset.mask.data)[e] != 0U;
     case ExpertSubsetKind::MaskZeros:
         return static_cast<const std::uint32_t*>(subset.mask.data)[e] == 0U;
-    case ExpertSubsetKind::BucketMask32: {
-        const auto m = static_cast<const std::uint32_t*>(subset.mask.data)[e];
-        const auto b =
-            common::moe_bucket32(static_cast<std::uint32_t>(t), static_cast<std::uint32_t>(e));
-        return (m & (1U << b)) != 0U;
+    case ExpertSubsetKind::ReplicaGated: {
+        const auto meta = static_cast<const std::uint32_t*>(subset.mask.data)[e];
+        const auto idx  = meta & 0xffU;
+        if (idx == eplb::kReplicaAbsent) { return false; }
+        const auto replicas = (meta >> 8) & 0xffU;
+        if (replicas <= 1U) { return true; }
+        const auto tokens = subset.global_active_tokens_dev ? *subset.global_active_tokens_dev : 0U;
+        const auto active = eplb::active_replica_count(tokens, replicas, (meta >> 16) << 3);
+        if (active <= 1U) { return idx == 0U; }
+        auto token = static_cast<std::uint32_t>(t);
+        if (subset.token_block_gap) {
+            token += (token / subset.token_block_size) * subset.token_block_gap;
+        }
+        return common::moe_bucket32(token, e) % active == idx;
     }
     }
     return false;

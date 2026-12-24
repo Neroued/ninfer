@@ -114,6 +114,7 @@ __global__ __launch_bounds__(Paths * 32, (Paths >= 9) ? 5 : ((Paths >= 8) ? 6 : 
     const int tid         = threadIdx.x;
     const int warp        = tid >> 5;
     const int lane        = tid & 31;
+    observe_route_tokens(route_ids, tokens, top_k, validity, hit_counter, wait_route_pdl);
     if (t >= tokens || i >= intermediate) { return; }
     if (!validity.is_valid(t, tokens)) { return; }
 

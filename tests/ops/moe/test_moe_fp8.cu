@@ -1,3 +1,4 @@
+#include "ninfer/eplb/types.h"
 #include "cuda_bridge.h"
 #include "../common/poison_arena.cuh"
 #include "../common/test_support.h"
@@ -82,8 +83,8 @@ void run_fp8_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::int32
     }
 
     std::vector<std::uint32_t> h_mask(E, 0U);
-    if (subset_kind == ExpertSubsetKind::BucketMask32) {
-        for (std::int32_t e = 0; e < E; ++e) { h_mask[e] = (e % 2 == 0) ? 0x0000FFFFU : 0xFFFF0000U; }
+    if (subset_kind == ExpertSubsetKind::ReplicaGated) {
+        for (std::int32_t e = 0; e < E; ++e) { h_mask[e] = eplb::pack_replica_meta(e % 2, 2, 0); }
     } else {
         for (std::int32_t e = 0; e < E; ++e) { h_mask[e] = (e % 3 == 0) ? 1U : 0U; }
     }
@@ -167,7 +168,7 @@ void run_fp8_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::int32
     ExpertSubset subset{subset_kind,
                         (subset_kind == ExpertSubsetKind::MaskOnes ||
                          subset_kind == ExpertSubsetKind::MaskZeros ||
-                         subset_kind == ExpertSubsetKind::BucketMask32)
+                         subset_kind == ExpertSubsetKind::ReplicaGated)
                             ? make_dev_tensor(d_mask, DType::U32, {E})
                             : Tensor{}};
 
@@ -296,7 +297,7 @@ TEST_CASE("FP8 (Block128 BF16/FP32, Block64 BF16, Row BF16) and MXFP8 MoE") {
     // Paired and unpaired ranks, selected independently for each token.
     for (const auto& [experts, k, subset, dtype] :
          {std::tuple{8, 8, ExpertSubsetKind::All, DType::BF16},
-          {19, 16, ExpertSubsetKind::BucketMask32, DType::FP32},
+          {19, 16, ExpertSubsetKind::ReplicaGated, DType::FP32},
           {17, 5, ExpertSubsetKind::MaskZeros, DType::BF16}}) {
         CAPTURE(experts);
         CAPTURE(k);
@@ -310,7 +311,7 @@ TEST_CASE("FP8 (Block128 BF16/FP32, Block64 BF16, Row BF16) and MXFP8 MoE") {
                  true, 102);
     run_fp8_case(ctx, 256, 128, 8, 2, 72, QType::FP8_E4M3FN_BLOCK128X128_BF16,
                  QuantLayout::BlockScaleM128K128, {MoeActivationKind::SoftcappedSwiGlu, 0.0F, 15.0F, 15.0F},
-                 ExpertSubsetKind::BucketMask32, MoeEpilogue::Write, DType::FP32, false, true,
+                 ExpertSubsetKind::ReplicaGated, MoeEpilogue::Write, DType::FP32, false, true,
                  false, 103);
 
     // 2. Block128_FP32: Decode T=4 + Grouped T=32
@@ -353,7 +354,7 @@ TEST_CASE("FP8 (Block128 BF16/FP32, Block64 BF16, Row BF16) and MXFP8 MoE") {
                  {MoeActivationKind::SwiGlu}, ExpertSubsetKind::All, MoeEpilogue::AddResidual,
                  DType::BF16, true, false, true, 502);
     run_fp8_case(ctx, 256, 128, 8, 2, 72, QType::MXFP8, QuantLayout::RowGroupScale,
-                 {MoeActivationKind::ClampedSwiGlu, 7.0F}, ExpertSubsetKind::BucketMask32,
+                 {MoeActivationKind::ClampedSwiGlu, 7.0F}, ExpertSubsetKind::ReplicaGated,
                  MoeEpilogue::Write, DType::FP32, false, true, false, 503);
 
     // 6. High-load Warp-Specialized TMA paths (avg_load = 64*2/4 = 32 >= 24)

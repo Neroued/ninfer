@@ -27,6 +27,7 @@ __global__ void count_routes_kernel(const std::int32_t* __restrict__ route_ids,
                                     std::int32_t tokens, std::int32_t top_k,
                                     DeviceSubset subset, DeviceValidity validity,
                                     MoeHitCounter hit_counter, std::int32_t* __restrict__ counts) {
+    observe_route_tokens(route_ids, tokens, top_k, validity, hit_counter);
     const std::int32_t live = validity.live_tokens(tokens);
     const std::int32_t total = live * top_k;
     std::uint32_t* hits = nullptr;
@@ -240,6 +241,7 @@ __global__ void moe_group_single_block_kernel(const std::int32_t* route_ids,
     __syncthreads();
     if (pdl_wait) { pdl::wait_for_dependencies(); }
 
+    observe_route_tokens(route_ids, tokens, top_k, validity, hit_counter);
     const std::int32_t live  = validity.live_tokens(tokens);
     const std::int32_t total = live * top_k;
     std::uint32_t* hits      = nullptr;

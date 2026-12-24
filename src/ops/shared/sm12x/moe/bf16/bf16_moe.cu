@@ -54,6 +54,7 @@ __global__ void bf16_direct_gate_up_kernel(const __nv_bfloat16* __restrict__ x,
     const int warp       = threadIdx.x >> 5;
     const int lane       = threadIdx.x & 31;
     const std::int32_t i = blockIdx.x * 4 + warp;
+    observe_route_tokens(route_ids, tokens, top_k, validity, hit_counter);
     if (t >= tokens || i >= intermediate) { return; }
     if (!validity.is_valid(t, tokens)) { return; }
 

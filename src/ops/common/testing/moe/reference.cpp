@@ -1,5 +1,6 @@
 #include "common/testing/moe/reference.h"
 
+#include "ninfer/eplb/types.h"
 #include "common/moe/bucket_hash.h"
 #include "common/quant/csf32.h"
 #include "common/quant/nvfp4.h"
@@ -27,7 +28,8 @@ bool is_token_valid_host(std::int32_t t, const std::int32_t* valid_columns,
 }
 
 bool is_expert_selected_host(ExpertSubsetKind kind, const std::uint32_t* mask,
-                             std::uint32_t global_token, std::int32_t expert_id) noexcept {
+                             std::uint32_t global_token, std::int32_t expert_id,
+                             std::uint32_t global_active_tokens) noexcept {
     if (expert_id < 0) { return false; }
     switch (kind) {
     case ExpertSubsetKind::All:
@@ -38,9 +40,15 @@ bool is_expert_selected_host(ExpertSubsetKind kind, const std::uint32_t* mask,
         return mask[expert_id] != 0U;
     case ExpertSubsetKind::MaskZeros:
         return mask[expert_id] == 0U;
-    case ExpertSubsetKind::BucketMask32: {
-        const std::uint32_t b = moe_bucket32(global_token, static_cast<std::uint32_t>(expert_id));
-        return ((mask[expert_id] >> b) & 1U) != 0U;
+    case ExpertSubsetKind::ReplicaGated: {
+        const auto meta = mask[expert_id];
+        const auto idx  = static_cast<std::uint8_t>(meta);
+        if (idx == eplb::kReplicaAbsent) { return false; }
+        const auto replicas = static_cast<std::uint8_t>(meta >> 8);
+        if (replicas <= 1U) { return true; }
+        const auto wake   = eplb::decode_t_wake(static_cast<std::uint16_t>(meta >> 16));
+        const auto active = eplb::active_replica_count(global_active_tokens, replicas, wake);
+        return idx == (active == 1U ? 0U : moe_bucket32(global_token, expert_id) % active);
     }
     }
     return false;
@@ -325,7 +333,8 @@ void reference_routed_moe_f64(const std::uint16_t* x_bf16, std::int32_t tokens,
                               const double* residual_f64, const std::int32_t* valid_columns,
                               std::int32_t tokens_per_row, std::uint32_t active_tokens,
                               std::uint32_t global_token_offset, std::vector<double>& out_f64,
-                              std::vector<std::uint32_t>* out_hits) {
+                              std::vector<std::uint32_t>* out_hits,
+                              std::uint32_t global_active_tokens) {
     const std::int32_t H = spec.ffn.hidden;
     const std::int32_t I = spec.ffn.intermediate;
     const std::int32_t K = spec.top_k;
@@ -371,7 +380,7 @@ void reference_routed_moe_f64(const std::uint16_t* x_bf16, std::int32_t tokens,
                 if (out_hits) { (*out_hits)[e] += 1U; }
                 if (!is_expert_selected_host(subset_kind, subset_mask,
                                              global_token_offset + static_cast<std::uint32_t>(t),
-                                             e)) {
+                                             e, global_active_tokens)) {
                     continue;
                 }
                 const std::uint32_t phys =

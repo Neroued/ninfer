@@ -2,6 +2,7 @@
 #include "ninfer/ops/moe/ep_wire.h"
 #include "common/moe/bucket_hash.h"
 #include "common/moe/operands.h"
+#include "common/moe/planner.h"
 #include "shared/cuda/primitives/convert.cuh"
 #include "shared/cuda/primitives/memory.cuh"
 
@@ -19,23 +20,21 @@ __device__ __forceinline__ std::size_t align16_dev(std::size_t n) {
     return (n + 15U) & ~std::size_t(15U);
 }
 
-__device__ __forceinline__ std::uint32_t resolve_owner_peer(const EpOwnerMap& map,
-                                                            std::int32_t expert,
-                                                            std::uint32_t token_idx) {
-    if (map.replica_offsets != nullptr && map.replica_peers != nullptr) {
-        const std::uint32_t begin = map.replica_offsets[expert];
-        const std::uint32_t end   = map.replica_offsets[expert + 1];
-        const std::uint32_t count = end - begin;
-        if (count > 1U) {
-            const std::uint32_t h = common::moe_bucket32(
-                map.global_token_offset + token_idx, static_cast<std::uint32_t>(expert));
-            return static_cast<std::uint32_t>(map.replica_peers[begin + (h % count)]);
-        }
-        if (count == 1U) {
-            return static_cast<std::uint32_t>(map.replica_peers[begin]);
+__device__ __forceinline__ std::uint32_t
+resolve_owner_peer(const EpOwnerMap& map, std::int32_t expert, std::uint32_t token_idx) {
+    if (!map.a2a_headers) { return static_cast<std::uint32_t>(map.primary_owner[expert]); }
+    const auto header = map.a2a_headers[expert];
+    unsigned idx      = 0;
+    if (header.max_r > 1U) {
+        const auto wake         = static_cast<std::uint32_t>(header.t_wake_div8) << 3;
+        const auto tokens       = map.global_active_tokens_dev ? *map.global_active_tokens_dev : 0U;
+        const unsigned replicas = header.max_r;
+        const auto active       = wake ? min(replicas, 1U + tokens / wake) : replicas;
+        if (active > 1U) {
+            idx = common::moe_bucket32(map.global_token_offset + token_idx, expert) % active;
         }
     }
-    return static_cast<std::uint32_t>(map.primary_owner[expert]);
+    return map.a2a_owner_ranks[header.owner_offset + idx];
 }
 
 // Fast ZeroSource / general meta init kernel (scales to arbitrary ep_size).
@@ -607,7 +606,226 @@ __global__ void add_shared_and_epilogue_bf16_kernel(
     }
 }
 
+// Contiguous routes need no token division. For long prefixes, aggregate in shared
+// memory and issue at most one coalesced update per expert and block.
+template <unsigned Items>
+__global__ void observe_flat_routes_kernel(const int* ids, unsigned top_k, unsigned experts,
+                                           unsigned begin, unsigned count, const int* limit,
+                                           unsigned offset, MoeHitCounter counter,
+                                           unsigned sample_begin, unsigned sample_count) {
+    extern __shared__ unsigned bins[];
+    const auto bank  = counter.bank_dev ? *counter.bank_dev & 1U : 0U;
+    const unsigned a = blockIdx.x * blockDim.x + threadIdx.x;
+    if (limit && count) {
+        const auto last = static_cast<unsigned>(max(*limit, 0));
+        const auto live = last > offset ? last - offset : 0U;
+        count           = live > begin ? min(count, live - begin) : 0U;
+        sample_count    = live > sample_begin ? min(sample_count, live - sample_begin) : 0U;
+    }
+    // Load the block's whole stripe before issuing any dependent increments.
+    unsigned ids_in_lane[Items];
+#pragma unroll
+    for (unsigned i = 0; i < Items; ++i) {
+        const auto j   = a + i * gridDim.x * blockDim.x;
+        ids_in_lane[i] = j < count * top_k ? static_cast<unsigned>(ids[begin * top_k + j]) : ~0U;
+    }
+    if constexpr (Items > 1) {
+        for (unsigned e = threadIdx.x; e < experts; e += blockDim.x) { bins[e] = 0; }
+        __syncthreads();
+    }
+    if (!a && counter.valid_token_count && count) {
+        atomicAdd(counter.valid_token_count + bank, count);
+    }
+    if (counter.coact_sample_dev) {
+        const unsigned slots = counter.coact_sample_tokens * top_k;
+        if (a < slots) {
+            int e = -1;
+            if (a < sample_count * top_k) {
+                e = sample_begin == begin && a < count * top_k ? static_cast<int>(ids_in_lane[0])
+                                                               : ids[sample_begin * top_k + a];
+            }
+            counter.coact_sample_dev[a] = e;
+        }
+        for (unsigned j = a + gridDim.x * blockDim.x; j < slots; j += gridDim.x * blockDim.x) {
+            counter.coact_sample_dev[j] =
+                j < sample_count * top_k ? ids[sample_begin * top_k + j] : -1;
+        }
+    }
+    if (!counter.base) { return; }
+    auto* hits = counter.base + std::size_t(bank) * counter.bank_stride;
+#pragma unroll
+    for (unsigned i = 0; i < Items; ++i) {
+        const auto e = ids_in_lane[i];
+        if (e < experts) {
+            if constexpr (Items == 1) {
+                atomicAdd(hits + e, 1U);
+            } else {
+                atomicAdd(bins + e, 1U);
+            }
+        }
+    }
+    if constexpr (Items > 1) {
+        __syncthreads();
+        for (unsigned e = threadIdx.x; e < experts; e += blockDim.x) {
+            if (bins[e]) { atomicAdd(hits + e, bins[e]); }
+        }
+    }
+}
+
+// The IDs in a token packet are contiguous within each token but separated by a
+// packet stride. Read them in place while they still belong to the source rank.
+__global__ void observe_routes_kernel(const std::int32_t* ids, std::uint32_t stride,
+                                      std::uint32_t top_k, std::uint32_t experts,
+                                      std::uint32_t begin, std::uint32_t count,
+                                      const std::int32_t* columns, std::uint32_t width,
+                                      const std::int32_t* limit, std::uint32_t offset,
+                                      MoeHitCounter counter, std::uint32_t sample_begin,
+                                      std::uint32_t sample_count) {
+    const unsigned bank = counter.bank_dev ? *counter.bank_dev & 1U : 0U;
+    const unsigned a    = blockIdx.x * blockDim.x + threadIdx.x;
+    const unsigned t    = begin + a / top_k;
+    const unsigned k    = a % top_k;
+    unsigned end        = begin + count;
+    unsigned sample_end = sample_begin + sample_count;
+    if (limit && count) {
+        const auto last = static_cast<unsigned>(max(*limit, 0));
+        const auto live = last > offset ? last - offset : 0U;
+        end             = min(end, live);
+        sample_end      = min(sample_end, live);
+    }
+    const bool valid = t < end && is_token_valid_ep(t, columns, width, nullptr, 0);
+    if (valid && counter.base) {
+        const auto e = static_cast<unsigned>(ids[std::size_t(t) * stride + k]);
+        if (e < experts) {
+            atomicAdd(counter.base + std::size_t(bank) * counter.bank_stride + e, 1U);
+        }
+    }
+
+    // A contiguous prefix has a known length. Publish the count once, and let each
+    // route lane copy its own sample element, including padding for short sources.
+    if (!columns) {
+        if (a == 0 && counter.valid_token_count && end > begin) {
+            atomicAdd(counter.valid_token_count + bank, end - begin);
+        }
+        if (counter.coact_sample_dev) {
+            for (unsigned j = a; j < counter.coact_sample_tokens * top_k;
+                 j += gridDim.x * blockDim.x) {
+                const auto src = sample_begin + j / top_k;
+                counter.coact_sample_dev[j] =
+                    src < sample_end ? ids[std::size_t(src) * stride + j % top_k] : -1;
+            }
+        }
+        return;
+    }
+    if (counter.valid_token_count) {
+        const auto mask = __ballot_sync(0xffffffffU, valid && k == 0);
+        if (mask && (threadIdx.x & 31U) == 0) {
+            atomicAdd(counter.valid_token_count + bank, __popc(mask));
+        }
+    }
+    if (!counter.coact_sample_dev || a >= 32) { return; }
+
+    // The first warp compacts holes in source order without contending on an atomic cursor.
+    unsigned dst       = 0;
+    const unsigned cap = counter.coact_sample_tokens;
+    for (unsigned i = sample_begin; i < sample_end && dst < cap; i += 32) {
+        const auto src = i + a;
+        auto mask      = __ballot_sync(
+            0xffffffffU, src < sample_end && is_token_valid_ep(src, columns, width, nullptr, 0));
+        while (mask && dst < cap) {
+            const auto token = i + __ffs(mask) - 1;
+            for (unsigned k = a; k < top_k; k += 32) {
+                counter.coact_sample_dev[dst * top_k + k] = ids[std::size_t(token) * stride + k];
+            }
+            ++dst;
+            mask &= mask - 1U;
+        }
+    }
+    for (unsigned j = dst * top_k + a; j < cap * top_k; j += 32) {
+        counter.coact_sample_dev[j] = -1;
+    }
+}
+
+bool observing(const MoeHitCounter& counter) {
+    return counter.base || counter.valid_token_count || counter.coact_sample_dev;
+}
+
+void launch_observer(const std::int32_t* ids, std::uint32_t stride, std::uint32_t tokens,
+                     std::uint32_t top_k, std::uint32_t experts, const TokenValidity& validity,
+                     MoeHitCounter counter, const ExecutionView& exec, std::uint32_t begin,
+                     std::uint32_t count, bool sample_full_batch) {
+    if (!observing(counter) || (!count && !counter.coact_sample_dev)) { return; }
+    if (!exec.valid() || !top_k || !experts || (count && !ids) ||
+        (count && (begin >= tokens || count > tokens - begin))) {
+        throw std::invalid_argument("observe_moe_routes: invalid route domain");
+    }
+    common::validate_moe_hit_counter(counter, experts);
+    if (count) { common::validate_token_validity(validity, tokens, true, exec.device_id()); }
+    const auto* limit = static_cast<const int*>(validity.active_limit.data);
+    const auto sample_begin = sample_full_batch ? 0U : begin;
+    const auto sample_count = sample_full_batch && count ? tokens : count;
+    if (!validity.valid_columns.data && stride == top_k) {
+        const unsigned assignments = count * top_k;
+        constexpr unsigned threads = 256;
+        constexpr unsigned items   = 8;
+        if (counter.base && assignments >= 8192 && experts <= 1024) {
+            const unsigned blocks = (assignments + threads * items - 1) / (threads * items);
+            observe_flat_routes_kernel<items>
+                <<<blocks, threads, experts * 4, cuda_stream_of(exec)>>>(
+                    ids, top_k, experts, begin, count, limit, validity.active_offset, counter,
+                    sample_begin, sample_count);
+        } else {
+            const unsigned blocks =
+                (counter.base && assignments) ? (assignments + 127U) / 128U : 1U;
+            observe_flat_routes_kernel<1><<<blocks, 128, 0, cuda_stream_of(exec)>>>(
+                ids, top_k, experts, begin, count, limit, validity.active_offset, counter,
+                sample_begin, sample_count);
+        }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    const auto blocks = count ? (count * top_k + 127U) / 128U : 1U;
+    observe_routes_kernel<<<blocks, 128, 0, cuda_stream_of(exec)>>>(
+        ids, stride, top_k, experts, begin, count,
+        static_cast<const std::int32_t*>(validity.valid_columns.data), validity.stride_per_row,
+        limit, validity.active_offset, counter, sample_begin, sample_count);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace
+
+void observe_moe_routes(const std::int32_t* route_ids, std::uint32_t tokens, std::uint32_t top_k,
+                        std::uint32_t experts, TokenValidity validity, MoeHitCounter hit_counter,
+                        const ExecutionView& exec) {
+    launch_observer(route_ids, top_k, tokens, top_k, experts, validity, hit_counter, exec, 0U,
+                    tokens, false);
+}
+
+void observe_moe_routes(const MoeTokenPacket& packet, std::uint32_t tokens, std::uint32_t experts,
+                        TokenValidity validity, MoeHitCounter hit_counter,
+                        const ExecutionView& exec) {
+    if (!observing(hit_counter)) { return; }
+    const auto layout = common::compute_moe_token_packet_layout(packet.hidden, packet.top_k,
+                                                                packet.opaque_encoding_tag);
+    if (layout.bytes_per_token != packet.bytes_per_token || !packet.opaque_storage.data ||
+        tokens > static_cast<std::uint32_t>(packet.tokens) ||
+        tokens * layout.bytes_per_token > packet.opaque_storage.bytes) {
+        throw std::invalid_argument("observe_moe_routes: invalid token packet");
+    }
+    const auto* ids =
+        reinterpret_cast<const std::int32_t*>(packet.opaque_storage.data + layout.id_offset);
+    launch_observer(ids, layout.bytes_per_token / sizeof(*ids), tokens, packet.top_k, experts,
+                    validity, hit_counter, exec, 0U, tokens, false);
+}
+
+void observe_owned_moe_routes(const std::int32_t* route_ids, std::uint32_t tokens,
+                              std::uint32_t top_k, std::uint32_t experts, TokenValidity validity,
+                              MoeHitCounter hit_counter, const ExecutionView& exec,
+                              std::uint32_t owned_begin, std::uint32_t owned_count,
+                              bool sample_full_batch) {
+    launch_observer(route_ids, top_k, tokens, top_k, experts, validity, hit_counter, exec,
+                    owned_begin, owned_count, sample_full_batch);
+}
 
 void ep_prepare_dispatch(const void* x_bf16, const std::int32_t* route_ids,
                          const float* route_weights, const EpOwnerMap& owner_map,
@@ -629,7 +847,8 @@ void ep_prepare_dispatch(const void* x_bf16, const std::int32_t* route_ids,
         return;
     }
     if (x_bf16 == nullptr || route_ids == nullptr || route_weights == nullptr ||
-        owner_map.primary_owner == nullptr || peer_token_index == nullptr ||
+        (owner_map.a2a_headers ? !owner_map.a2a_owner_ranks : !owner_map.primary_owner) ||
+        peer_token_index == nullptr ||
         unique_to_token == nullptr || send_buf == nullptr || recv_buf == nullptr ||
         hidden == 0U || top_k == 0U) {
         throw std::invalid_argument("ep_prepare_dispatch: null pointer or zero dimension");

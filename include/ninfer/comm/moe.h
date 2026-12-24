@@ -1,9 +1,9 @@
 #pragma once
 
 #include "ninfer/comm/collective.h"
-#include "ninfer/context/types.h"
 #include "ninfer/core/tensor.h"
 #include "ninfer/core/weight_bank.h"
+#include "ninfer/eplb/types.h"
 #include "ninfer/ops/moe/ep_wire.h"
 #include "ninfer/ops/moe/routing.h"
 #include "ninfer/ops/moe/types.h"
@@ -102,7 +102,9 @@ struct MoeDispatchInput {
     ops::MoeEpilogue epilogue              = ops::MoeEpilogue::Write;
     ops::MoeExecOptions exec_options{};
     std::uint32_t active_tokens            = 0;
-    std::uint64_t eplb_epoch               = 0;
+    // Borrowed layer metadata. Device addresses stay fixed across graph replays.
+    // Null uses the contiguous disjoint expert placement prepared for the topology.
+    const eplb::MoeLayerEplbView* eplb_view = nullptr;
     // Host-offload inputs (consumed only by LocalOffloadMoeBackend).
     ExpertBankId offload_bank{};
     std::optional<ops::CpuMoeExpertsView> host_experts;
@@ -122,18 +124,6 @@ struct MoeDispatchInput {
     // Both destinations are disjoint BF16 [H, local_tokens]. Only live columns are defined.
     // ZeroSource participates in collectives but writes neither output.
     Tensor* split_shared_output = nullptr;
-};
-
-// Dynamic EPLB placement update table (no fixed peer/expert upper bound).
-struct MoeEplbTable {
-    std::uint64_t eplb_epoch                 = 0;
-    std::uint32_t num_global_experts         = 0;
-    std::uint32_t num_local_physical_experts = 0;
-    // Per logical expert: ordered list of owning EP ranks (supports hot-expert replication).
-    std::vector<std::vector<std::uint32_t>> logical_to_ep_ranks;
-    // Per local physical expert slot: corresponding logical expert id.
-    std::vector<std::uint32_t> physical_to_logical;
-    context::RetirementFence retirement_fence{};
 };
 
 // An additive consumer accepts either a single result or a pair of BF16 terms.
@@ -163,8 +153,6 @@ public:
                                                    const ExpertBankDeviceView& layer_experts,
                                                    Tensor output, MemorySpan workspace,
                                                    const ExecutionView& exec) = 0;
-
-    virtual void update_eplb(const MoeEplbTable& table, const ExecutionView& exec) = 0;
 
     // Non-capturing post-step overflow query (useful after CUDA Graph replay).
     [[nodiscard]] virtual MoeOverflowResult

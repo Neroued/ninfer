@@ -1,3 +1,4 @@
+#include "ninfer/eplb/types.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/task_pool.h"
 #include "ninfer/core/weight_bank.h"
@@ -197,7 +198,7 @@ TEST_CASE("CPU offload cpu_routed_moe covers BF16, NVFP4, NVFP4_MUL Csf32, Q4-Q8
     auto run_cpu = [](std::int32_t H, std::int32_t I, std::int32_t E, std::int32_t K,
                       std::int32_t T, QType gu_q, QuantLayout gu_l, QType dn_q, QuantLayout dn_l,
                       MoeActivationSpec act, ExpertSubsetKind sk, std::uint32_t workers,
-                      std::uint64_t seed) {
+                      std::uint64_t seed, std::uint32_t global_tokens = 0) {
         auto gu = make_synthetic_moe_bank(gu_q, gu_l, E, 2 * I, H, seed + 1, 0.25F);
         auto dn = make_synthetic_moe_bank(dn_q, dn_l, E, H, I, seed + 2, 0.25F);
 
@@ -218,8 +219,12 @@ TEST_CASE("CPU offload cpu_routed_moe covers BF16, NVFP4, NVFP4_MUL Csf32, Q4-Q8
             for (std::int32_t j = 0; j < K; ++j) { h_wts[t * K + j] /= sum; }
         }
         std::vector<std::uint32_t> h_mask(E, 0U);
-        if (sk == ExpertSubsetKind::BucketMask32) {
-            for (std::int32_t e = 0; e < E; ++e) { h_mask[e] = (e % 2 == 0) ? 0x0000FFFFU : 0xFFFF0000U; }
+        if (sk == ExpertSubsetKind::ReplicaGated) {
+            for (std::int32_t e = 0; e < E; ++e) {
+                h_mask[e] = eplb::pack_replica_meta(e % 2, 2, e < 4 ? 64 : 0);
+            }
+            h_mask[2] = eplb::pack_replica_meta(eplb::kReplicaAbsent, 2, 0);
+            h_mask[3] = eplb::pack_replica_meta(0, 1, 0);
         } else {
             for (std::int32_t e = 0; e < E; ++e) { h_mask[e] = (e % 2 == 0) ? 1U : 0U; }
         }
@@ -256,13 +261,20 @@ TEST_CASE("CPU offload cpu_routed_moe covers BF16, NVFP4, NVFP4_MUL Csf32, Q4-Q8
         ExpertSubset subset{
             sk,
             (sk == ExpertSubsetKind::MaskOnes || sk == ExpertSubsetKind::MaskZeros ||
-             sk == ExpertSubsetKind::BucketMask32)
+             sk == ExpertSubsetKind::ReplicaGated)
                 ? Tensor(MemorySpan{reinterpret_cast<std::byte*>(h_mask.data()), h_mask.size() * 4,
                                     MemoryKind::Cpu, -1},
                          DType::U32, {E})
                 : Tensor{},
         };
 
+        if (sk == ExpertSubsetKind::ReplicaGated) {
+            if (global_tokens) { subset.global_active_tokens_dev = &global_tokens; }
+            auto bad = subset;
+            bad.mask.dtype = DType::I32;
+            CHECK_THROWS_AS(cpu_routed_moe(tx, spec, {gu.bank_view, dn.bank_view}, routes, bad,
+                                           tout, ws), std::invalid_argument);
+        }
         CpuMoeExpertsView exp{gu.bank_view, dn.bank_view};
         if (workers > 1) {
             TaskPoolOptions tp_opts{};
@@ -281,7 +293,7 @@ TEST_CASE("CPU offload cpu_routed_moe covers BF16, NVFP4, NVFP4_MUL Csf32, Q4-Q8
         std::vector<double> ref_out;
         reference_routed_moe_f64(h_x.data(), T, spec, hbank, h_ids.data(), h_wts.data(), sk,
                                  h_mask.data(), hsh, MoeEpilogue::Write, nullptr, nullptr, 1,
-                                 static_cast<std::uint32_t>(T), 0U, ref_out, nullptr);
+                                 static_cast<std::uint32_t>(T), 0U, ref_out, nullptr, global_tokens);
 
         double err2 = 0.0, ref2 = 0.0;
         int nonfinite = 0;
@@ -305,7 +317,7 @@ TEST_CASE("CPU offload cpu_routed_moe covers BF16, NVFP4, NVFP4_MUL Csf32, Q4-Q8
             ExpertSubsetKind::MaskOnes, 4, 902);
     run_cpu(256, 128, 8, 2, 5, QType::NVFP4_MUL, QuantLayout::Csf32, QType::NVFP4_MUL,
             QuantLayout::Csf32, {MoeActivationKind::ClampedSwiGlu, 7.0F},
-            ExpertSubsetKind::BucketMask32, 4, 903);
+            ExpertSubsetKind::ReplicaGated, 4, 903);
     run_cpu(256, 128, 8, 2, 5, QType::Q4_G64_FP16, QuantLayout::RowSplit, QType::Q5_G64_FP16,
             QuantLayout::RowSplit, {MoeActivationKind::SoftcappedSwiGlu, 0.0F, 15.0F, 15.0F},
             ExpertSubsetKind::MaskZeros, 4, 904);
@@ -331,7 +343,7 @@ TEST_CASE("CPU offload cpu_routed_moe covers BF16, NVFP4, NVFP4_MUL Csf32, Q4-Q8
             ExpertSubsetKind::All, 2, 910);
     run_cpu(256, 128, 8, 2, 4, QType::FP8_E4M3FN_BLOCK64X64_BF16, QuantLayout::BlockScaleM64K64,
             QType::FP8_E4M3FN_BLOCK64X64_BF16, QuantLayout::BlockScaleM64K64,
-            {MoeActivationKind::SwiGlu}, ExpertSubsetKind::BucketMask32, 4, 911);
+            {MoeActivationKind::SwiGlu}, ExpertSubsetKind::ReplicaGated, 4, 911, 64);
     run_cpu(256, 128, 8, 2, 4, QType::MXFP8, QuantLayout::RowGroupScale, QType::MXFP8,
             QuantLayout::RowGroupScale, {MoeActivationKind::SwiGlu}, ExpertSubsetKind::MaskZeros,
             4, 913);

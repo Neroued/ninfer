@@ -252,6 +252,39 @@ TEST_CASE("Heterogeneous Target/Draft, signature deduplication, warmup reset and
     CHECK(rt.stats().last_drift_cosine == doctest::Approx(0.));
 }
 
+TEST_CASE("Poisson-unbiased fast drift ignores under-sampled single-hit noise on 512 experts") {
+    EplbRuntimeConfig cfg;
+    cfg.config.mode              = EplbMode::On;
+    cfg.ep_size                  = 2;
+    cfg.ep_rank                  = 0;
+    cfg.config.fast_window_steps = 1;
+    cfg.config.slow_window_steps = 2;
+    cfg.config.enable_calibration = false;
+    EplbRuntime rt(cfg, nullptr, std::make_unique<Channel>());
+    EplbLayerRegistration reg;
+    reg.layer_id                 = 0;
+    reg.signature.global_experts = 512;
+    reg.signature.top_k          = 8;
+    (void)rt.register_layer(reg);
+    rt.finalize_and_calibrate();
+    // Establish slow EMA across uniform 512 experts (2 steps).
+    std::vector<U32> base(512, 4);
+    for (U32 step = 1; step <= 2; ++step) {
+        rt.on_step_begin(step, 256, {});
+        rt.inject_observed_step_for_test(std::array{base}, std::array{256U}, 256);
+        (void)rt.on_step_end(step);
+    }
+    CHECK(rt.stats().slow_windows == 1);
+    // Inject a sparse single-hit fast window (8 tokens hitting 64 distinct experts once each):
+    // raw cosine is ~0.35 (< 0.72), yet bb == sum_b/N (pure shot noise), so fast drift must not fire.
+    std::vector<U32> sparse(512, 0);
+    for (U32 e = 0; e < 64; ++e) sparse[e] = 1;
+    rt.on_step_begin(3, 8, {});
+    rt.inject_observed_step_for_test(std::array{sparse}, std::array{8U}, 8);
+    (void)rt.on_step_end(3);
+    CHECK(rt.stats().fast_drifts == 0);
+}
+
 // Two independent runtime instances rendezvous in the same sequence as a blocking CPU collective.
 struct Rendezvous {
     std::barrier<> barrier{2};

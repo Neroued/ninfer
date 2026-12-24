@@ -350,6 +350,36 @@ TEST_CASE("Incremental transfer budget, exact wake, pure ROI and free stale evic
     CHECK_FALSE(plan_incremental_bounded(p, c, prob, 128, opts, table).accepted);
 }
 
+TEST_CASE("Incremental planner picks max-net-ROI prefix and scales cleanly to 512 experts") {
+    auto p = make_initial_placement(0, 512, 2, 0);
+    CalibratedCurve c;
+    for (std::size_t i = 0; i < c.xs.size(); ++i) c.t_hat[i] = 10.0 + 0.08 * c.xs[i];
+    c.n_split = 128.0;
+    c.tail_slope = 0.08;
+    c.beta_tail = 0.0;
+    std::vector<double> prob(512, 0.005);
+    // Single hot primary on rank 0 plus tiny noise imbalance on other experts:
+    // 1 swap (2 slots) captures almost the entire imbalance; swaps 2..4 should be pruned by ROI.
+    prob[0] = 0.90;
+    for (std::size_t e = 1; e < 256; ++e) prob[e] = 0.0055;
+    IncrementalPlanOptions opts;
+    opts.max_moves         = 8;
+    opts.allow_replication = false;
+    opts.roi_factor        = 3.0;
+    opts.slot_tax_us       = 500.0;
+    opts.amort_horizon     = 256;
+    const auto r           = plan_incremental_bounded(p, c, prob, 256.0, opts);
+    REQUIRE(r.accepted);
+    CHECK(r.plan.transfer_slots == 2);
+    CHECK(r.plan.moves.size() == 1);
+    p.expert_owners       = r.plan.next_expert_owners;
+    p.expert_t_wake       = r.plan.next_expert_t_wake;
+    p.rank_slot_to_expert = r.plan.next_rank_slot_to_expert;
+    CHECK(validate_placement_invariants(p));
+    CHECK(r.proposed_makespan_us ==
+          doctest::Approx(evaluate_placement_makespan_us(p, c, prob, 256.0)));
+}
+
 TEST_CASE("Minimum conflict-free transfer rounds keep both swap partners together") {
     EplbMigrationPlan p;
     using Kind        = EplbMoveKind;

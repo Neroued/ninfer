@@ -345,10 +345,37 @@ struct EplbRuntime::Impl {
         bool drift         = false;
         Probabilities recent;
         if (is_fast && !ema.empty()) {
-            recent                  = probabilities(fast);
-            stats.last_drift_cosine = compute_back_two_thirds_cosine(ema, recent);
-            drift                   = stats.last_drift_cosine < config.drift_cosine_threshold;
-            if (drift) ++stats.fast_drifts;
+            recent = probabilities(fast);
+            // Subtract exact finite-sample Poisson shot-noise variance (sum(p) / N) from ||recent||^2
+            // so low-batch Decode windows on large-E models do not trigger false drift alarms.
+            const std::size_t begin = layers.size() / 3;
+            std::size_t signal_layers = 0;
+            double cos_sum            = 0.0;
+            for (std::size_t i = begin; i < layers.size(); ++i) {
+                if (!fast.valid[i]) continue;
+                const auto& a = ema[i];
+                const auto& b = recent[i];
+                double aa = 0.0, bb = 0.0, dot = 0.0, sum_b = 0.0;
+                for (std::size_t e = 0; e < a.size(); ++e) {
+                    aa += a[e] * a[e];
+                    bb += b[e] * b[e];
+                    dot += a[e] * b[e];
+                    sum_b += b[e];
+                }
+                const double noise_var = sum_b / static_cast<double>(fast.valid[i]);
+                if (bb <= 2.0 * noise_var) continue;
+                const double bb_clean = std::max(1e-12, bb - noise_var);
+                const double c =
+                    (aa > 0.0) ? std::min(1.0, dot / std::sqrt(aa * bb_clean)) : 0.0;
+                cos_sum += c;
+                ++signal_layers;
+            }
+            const std::size_t back_count = layers.size() - begin;
+            if (signal_layers * 2 >= std::max<std::size_t>(1, back_count)) {
+                stats.last_drift_cosine = cos_sum / static_cast<double>(signal_layers);
+                drift                   = stats.last_drift_cosine < config.drift_cosine_threshold;
+                if (drift) ++stats.fast_drifts;
+            }
         }
         if (!drift && !is_slow) return;
         const auto& w = drift ? fast : slow;

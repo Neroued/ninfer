@@ -458,4 +458,77 @@ TEST_CASE("Back two thirds mean cosine handles short and heterogeneous models") 
     b.resize(1);
     CHECK(compute_back_two_thirds_cosine(a, b) == 0);
 }
+
+CalibratedCurve make_synthetic_curve(double n_split, double t0, double slope, double beta) {
+    CalibratedCurve c;
+    c.n_split    = n_split;
+    c.n_knee     = n_split;
+    c.tail_slope = slope;
+    c.beta_tail  = beta;
+    for (std::size_t i = 0; i < c.xs.size(); ++i) {
+        c.t_hat[i] = t0 + slope * std::max(0.0, c.xs[i] - n_split);
+    }
+    return c;
+}
+
+TEST_CASE("Unified dual-regime incremental planning scores both Decode and Prefill") {
+    const auto curve = make_synthetic_curve(64.0, 2.0, 0.04, 0.0);
+    const auto init  = make_initial_placement(0, 16, 4, 2);
+    // Expert 0 alone dominates rank 0 at Prefill (must replicate), while rank 1 holds two
+    // medium-hot experts (4 and 5) that can be balanced via Swap for both Decode and Prefill.
+    std::vector<double> probs(16, 0.01);
+    probs[0] = 0.50;
+    probs[4] = 0.20;
+    probs[5] = 0.18;
+
+    IncrementalPlanOptions opts;
+    opts.pool_mode         = EplbPoolMode::Unified;
+    opts.allow_replication = true;
+    opts.max_moves         = 6;
+    opts.amort_horizon     = 256;
+    opts.slot_tax_us       = 20.0;
+    opts.roi_factor        = 1.5;
+    opts.secondary_tokens  = 2048.0;
+    opts.secondary_weight  = 0.20;
+
+    const auto res = plan_incremental_bounded(init, curve, probs, 16.0, opts);
+    REQUIRE(res.accepted);
+    CHECK(res.pure_gain_us > 0.0);
+    const bool has_replica = std::ranges::any_of(res.plan.moves, [](const EplbSlotMove& m) {
+        return m.kind == EplbMoveKind::Replicate;
+    });
+    CHECK(has_replica);
+    const double dec_before = evaluate_placement_makespan_us(init, curve, probs, 16.0);
+    auto next               = init;
+    next.expert_owners      = res.plan.next_expert_owners;
+    next.expert_t_wake      = res.plan.next_expert_t_wake;
+    next.rank_slot_to_expert = res.plan.next_rank_slot_to_expert;
+    const double dec_after  = evaluate_placement_makespan_us(next, curve, probs, 16.0);
+    const double pre_before = evaluate_placement_makespan_us(init, curve, probs, 2048.0);
+    const double pre_after  = evaluate_placement_makespan_us(next, curve, probs, 2048.0);
+    CHECK(dec_after <= dec_before + 1e-6);
+    CHECK(pre_after < pre_before);
+}
+
+TEST_CASE("PdPrefill incremental planning leverages SplitFirst targets within bounded budget") {
+    const auto curve = make_synthetic_curve(64.0, 2.0, 0.04, 0.0);
+    const auto init  = make_initial_placement(0, 16, 4, 2);
+    std::vector<double> probs(16, 0.01);
+    probs[0] = 0.55;
+    probs[1] = 0.30;
+
+    IncrementalPlanOptions opts;
+    opts.pool_mode         = EplbPoolMode::PdPrefill;
+    opts.allow_replication = true;
+    opts.max_moves         = 4;
+    opts.amort_horizon     = 256;
+    opts.slot_tax_us       = 20.0;
+    opts.roi_factor        = 1.5;
+
+    const auto res = plan_incremental_bounded(init, curve, probs, 2048.0, opts);
+    REQUIRE(res.accepted);
+    CHECK(res.plan.transfer_slots <= opts.max_moves);
+    CHECK(res.pure_gain_us > 0.0);
+    CHECK(res.plan.next_expert_owners[0].size() >= 2U);
+}
 } // namespace

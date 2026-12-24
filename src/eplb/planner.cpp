@@ -12,7 +12,82 @@ using Rank          = std::uint16_t;
 using Placement     = EplbLayerPlacement;
 using Probabilities = std::span<const double>;
 
-Id primary_count(const Placement& p, Id r) {
+struct FlatPlacement {
+    Id layer_id             = 0;
+    Id ep_size              = 1;
+    Id num_global_experts   = 0;
+    Id extra_slots_per_rank = 0;
+    std::uint64_t epoch     = 0;
+    // Inline storage for up to 8 owners per expert avoids 512 tiny heap allocations per layer.
+    static constexpr Id kInlineOwners = 8;
+    struct Owners {
+        std::array<Rank, kInlineOwners> inline_buf{};
+        std::uint8_t inline_n = 0;
+        std::vector<Rank> spill;
+
+        bool empty() const noexcept { return inline_n == 0 && spill.empty(); }
+        std::size_t size() const noexcept { return spill.empty() ? inline_n : spill.size(); }
+        Rank front() const noexcept { return spill.empty() ? inline_buf[0] : spill.front(); }
+        Rank& front() noexcept { return spill.empty() ? inline_buf[0] : spill.front(); }
+        Rank back() const noexcept {
+            return spill.empty() ? inline_buf[inline_n - 1] : spill.back();
+        }
+        Rank operator[](std::size_t i) const noexcept {
+            return spill.empty() ? inline_buf[i] : spill[i];
+        }
+        void push_back(Rank r) {
+            if (!spill.empty()) {
+                spill.push_back(r);
+            } else if (inline_n < kInlineOwners) {
+                inline_buf[inline_n++] = r;
+            } else {
+                spill.assign(inline_buf.begin(), inline_buf.end());
+                spill.push_back(r);
+                inline_n = 0;
+            }
+        }
+        void pop_back() noexcept {
+            if (!spill.empty())
+                spill.pop_back();
+            else if (inline_n > 0)
+                --inline_n;
+        }
+        bool contains(Rank r) const noexcept {
+            const std::size_t n = size();
+            const Rank* ptr     = spill.empty() ? inline_buf.data() : spill.data();
+            for (std::size_t i = 0; i < n; ++i)
+                if (ptr[i] == r) return true;
+            return false;
+        }
+    };
+    std::vector<Owners> expert_owners;
+    std::vector<Id> expert_t_wake;
+    std::vector<std::vector<Id>> rank_slot_to_expert;
+
+    explicit FlatPlacement(const Placement& src)
+        : layer_id(src.layer_id), ep_size(src.ep_size),
+          num_global_experts(src.num_global_experts),
+          extra_slots_per_rank(src.extra_slots_per_rank), epoch(src.epoch),
+          expert_owners(src.num_global_experts), expert_t_wake(src.expert_t_wake),
+          rank_slot_to_expert(src.rank_slot_to_expert) {
+        for (Id e = 0; e < num_global_experts; ++e) {
+            for (Rank r : src.expert_owners[e]) expert_owners[e].push_back(r);
+        }
+    }
+
+    std::vector<std::vector<Rank>> export_owners() const {
+        std::vector<std::vector<Rank>> out(num_global_experts);
+        for (Id e = 0; e < num_global_experts; ++e) {
+            const auto& ow = expert_owners[e];
+            out[e].resize(ow.size());
+            for (std::size_t i = 0; i < ow.size(); ++i) out[e][i] = ow[i];
+        }
+        return out;
+    }
+};
+
+template <class P>
+Id primary_count(const P& p, Id r) {
     return p.num_global_experts / p.ep_size + (r < p.num_global_experts % p.ep_size);
 }
 
@@ -21,7 +96,12 @@ bool owns(const Placement& p, Id e, Id r) {
     return std::ranges::find(owners, r) != owners.end();
 }
 
-Id slot_of(const Placement& p, Id r, Id e) {
+bool owns(const FlatPlacement& p, Id e, Id r) {
+    return p.expert_owners[e].contains(static_cast<Rank>(r));
+}
+
+template <class P>
+Id slot_of(const P& p, Id r, Id e) {
     const auto& slots = p.rank_slot_to_expert[r];
     const auto it     = std::ranges::find(slots, e);
     return it == slots.end() ? kInvalidSlot : static_cast<Id>(it - slots.begin());
@@ -53,7 +133,8 @@ struct Objective {
     std::vector<Id> active;
     std::vector<Id> order;
 
-    Objective(const Placement& p, const CalibratedCurve& c, Probabilities probs, double tokens)
+    template <class P>
+    Objective(const P& p, const CalibratedCurve& c, Probabilities probs, double tokens)
         : load(p.ep_size), cost(p.num_global_experts), active(cost.size()), order(p.ep_size) {
         for (Id e = 0; e < cost.size(); ++e) {
             const auto& owners = p.expert_owners[e];
@@ -70,6 +151,27 @@ struct Objective {
 
     double makespan(double beta) const { return load[order.back()].cost(beta); }
 };
+
+template <class P>
+double eval_makespan_fast(const P& p, const CalibratedCurve& c, Probabilities probs, double tokens) {
+    std::array<Load, 64> stack_loads{};
+    std::vector<Load> heap_loads;
+    Load* loads = stack_loads.data();
+    if (p.ep_size > stack_loads.size()) {
+        heap_loads.resize(p.ep_size);
+        loads = heap_loads.data();
+    }
+    const auto tok_id = static_cast<Id>(tokens);
+    for (Id e = 0; e < p.num_global_experts; ++e) {
+        const auto& owners = p.expert_owners[e];
+        const Id act       = active_replica_count(tok_id, owners.size(), p.expert_t_wake[e]);
+        const double ce    = c.expected_expert_cost(probs[e] * tokens / act);
+        for (Id j = 0; j < act; ++j) loads[owners[j]].add(ce);
+    }
+    double best = 0.0;
+    for (Id r = 0; r < p.ep_size; ++r) best = std::max(best, loads[r].cost(c.beta_tail));
+    return best;
+}
 
 struct Affinity {
     const CoactivationTable& table;
@@ -101,7 +203,8 @@ struct Candidate {
     bool found = false;
 };
 
-void choose_swap(Candidate& best, const Placement& p, const Objective& obj, double beta,
+template <class P>
+void choose_swap(Candidate& best, const P& p, const Objective& obj, double beta,
                  const Affinity& affinity, const std::vector<bool>& reserved) {
     struct Entry {
         Id slot;
@@ -110,6 +213,35 @@ void choose_swap(Candidate& best, const Placement& p, const Objective& obj, doub
     };
     const Rank a    = obj.order.back();
     const Id prim_a = primary_count(p, a);
+    const std::size_t top_n = affinity.table.top_experts.size();
+    std::vector<Id> top_on_a;
+    std::vector<double> sum_a(top_n, 0.0);
+    std::vector<double> sum_b(top_n, 0.0);
+    if (top_n > 0) {
+        top_on_a.reserve(top_n);
+        for (auto other : p.rank_slot_to_expert[a]) {
+            if (other != kInvalidSlot && affinity.index[other] != kInvalidSlot)
+                top_on_a.push_back(affinity.index[other]);
+        }
+        for (std::size_t row = 0; row < top_n; ++row) {
+            double acc = 0.0;
+            const std::size_t base = row * top_n;
+            for (Id j : top_on_a) acc += affinity.table.pair_weights[base + j];
+            sum_a[row] = acc;
+        }
+    }
+    auto pen_fast = [&](const std::vector<double>& sr, Id e_id, Id ex_id) -> double {
+        if (!top_n) return 0.0;
+        const Id ie = affinity.index[e_id];
+        if (ie == kInvalidSlot) return 0.0;
+        double w = sr[ie];
+        if (ex_id != kInvalidSlot) {
+            const Id iex = affinity.index[ex_id];
+            if (iex != kInvalidSlot) w -= affinity.table.pair_weights[ie * top_n + iex];
+        }
+        return std::min(std::max(0.0, w), 1.0);
+    };
+    std::vector<Id> top_on_b;
     std::vector<Entry> cand_b;
     for (Id i = 0; i < std::min(3U, p.ep_size - 1); ++i) {
         const Rank b = obj.order[i];
@@ -131,15 +263,30 @@ void choose_swap(Candidate& best, const Placement& p, const Objective& obj, doub
         std::stable_sort(cand_b.begin(), cand_b.end(),
                          [](const Entry& u, const Entry& v) { return u.cost < v.cost; });
 
+        if (top_n > 0) {
+            top_on_b.clear();
+            top_on_b.reserve(top_n);
+            for (auto oth : p.rank_slot_to_expert[b]) {
+                if (oth != kInvalidSlot && affinity.index[oth] != kInvalidSlot)
+                    top_on_b.push_back(affinity.index[oth]);
+            }
+            for (std::size_t row = 0; row < top_n; ++row) {
+                double acc = 0.0;
+                const std::size_t base = row * top_n;
+                for (Id j : top_on_b) acc += affinity.table.pair_weights[base + j];
+                sum_b[row] = acc;
+            }
+        }
+
         auto try_pair = [&](Id x, Id e, const Entry& eb) {
             if (obj.cost[e] <= eb.cost) return;
             const double next =
                 std::max({other, obj.load[a].cost(beta, obj.cost[e], eb.cost),
                           obj.load[b].cost(beta, eb.cost, obj.cost[e])});
             if (next > best.makespan || (!best.found && next == best.makespan)) return;
-            const auto tie = affinity.penalty(p, a, eb.expert, e) +
-                             affinity.penalty(p, b, e, eb.expert) - affinity.penalty(p, a, e) -
-                             affinity.penalty(p, b, eb.expert);
+            const auto tie = pen_fast(sum_a, eb.expert, e) + pen_fast(sum_b, e, eb.expert) -
+                             pen_fast(sum_a, e, kInvalidSlot) -
+                             pen_fast(sum_b, eb.expert, kInvalidSlot);
             if (next < best.makespan || tie < best.tie)
                 best = {next, tie, {EplbMoveKind::SwapPrimary, e, a, x, eb.expert, b, eb.slot}, 0,
                         true};
@@ -204,7 +351,8 @@ void choose_swap(Candidate& best, const Placement& p, const Objective& obj, doub
     }
 }
 
-void choose_replica(Candidate& best, const Placement& p, const Objective& obj,
+template <class P>
+void choose_replica(Candidate& best, const P& p, const Objective& obj,
                     const CalibratedCurve& c, Probabilities probs, double tokens, double threshold,
                     const std::vector<bool>& swapped) {
     // A strict improvement must relieve a current bottleneck.
@@ -247,7 +395,8 @@ void choose_replica(Candidate& best, const Placement& p, const Objective& obj,
     }
 }
 
-void apply(Placement& p, const Candidate& best) {
+template <class P>
+void apply(P& p, const Candidate& best) {
     const auto& [kind, e, a, x, f, b, y] = best.move;
     if (kind == EplbMoveKind::SwapPrimary) {
         std::swap(p.rank_slot_to_expert[a][x], p.rank_slot_to_expert[b][y]);
@@ -256,6 +405,19 @@ void apply(Placement& p, const Candidate& best) {
         p.rank_slot_to_expert[b][y] = e;
         p.expert_owners[e].push_back(b);
         p.expert_t_wake[e] = best.wake;
+    }
+}
+
+template <class P>
+void unapply(P& p, const EplbSlotMove& move, Id prev_wake) {
+    const auto& [kind, e, a, x, f, b, y] = move;
+    if (kind == EplbMoveKind::SwapPrimary) {
+        std::swap(p.rank_slot_to_expert[a][x], p.rank_slot_to_expert[b][y]);
+        std::swap(p.expert_owners[e].front(), p.expert_owners[f].front());
+    } else if (kind == EplbMoveKind::Replicate) {
+        p.rank_slot_to_expert[b][y] = kInvalidSlot;
+        p.expert_owners[e].pop_back();
+        p.expert_t_wake[e] = prev_wake;
     }
 }
 
@@ -440,27 +602,40 @@ IncrementalPlanResult plan_incremental_bounded(const Placement& current, const C
                                                const CoactivationTable& table,
                                                std::uint64_t plan_id, Id group) {
     IncrementalPlanResult result;
-    auto p                     = current;
-    auto& plan                 = result.plan;
-    result.current_makespan_us = evaluate_placement_makespan_us(current, c, probs, tokens);
+    FlatPlacement p(current);
+    auto& plan   = result.plan;
+    const bool has_secondary =
+        opts.secondary_weight > 1e-6 && opts.secondary_weight < 1.0 - 1e-6 &&
+        opts.secondary_tokens > 0.0;
+    const double w2 = has_secondary ? opts.secondary_weight : 0.0;
+    const double w1 = 1.0 - w2;
+    const double t2 = has_secondary ? opts.secondary_tokens : 0.0;
+    auto eval_weighted = [&](const FlatPlacement& state) -> double {
+        const double m1 = eval_makespan_fast(state, c, probs, tokens);
+        if (!has_secondary) return m1;
+        return w1 * m1 + w2 * eval_makespan_fast(state, c, probs, t2);
+    };
+
+    result.current_makespan_us = eval_weighted(p);
     // In Unified pool mode, dormant Prefill replicas must not be evicted merely because the
     // recent window happened to be low-batch Decode; only evict if cold even at peak load.
+    const double max_window_tokens = has_secondary ? std::max(tokens, t2) : tokens;
     const double evict_tokens = opts.pool_mode == EplbPoolMode::Unified
-                                    ? std::max(tokens, opts.peak_tokens_for_unified)
-                                    : tokens;
+                                    ? std::max(max_window_tokens, opts.peak_tokens_for_unified)
+                                    : max_window_tokens;
     double post_evict_makespan = result.current_makespan_us;
     for (Id e = 0; e < p.num_global_experts; ++e) {
         auto& owners = p.expert_owners[e];
         while (owners.size() > 1 && probs[e] * evict_tokens / (owners.size() - 1) < .65 * c.n_split) {
-            const Rank b           = owners.back();
-            const Id y             = slot_of(p, b, e);
-            const auto prev_wake   = p.expert_t_wake[e];
+            const Rank b         = owners.back();
+            const Id y           = slot_of(p, b, e);
+            const auto prev_wake = p.expert_t_wake[e];
             p.rank_slot_to_expert[b][y] = kInvalidSlot;
             owners.pop_back();
             if (owners.size() == 1) p.expert_t_wake[e] = 0;
-            const double next_makespan = evaluate_placement_makespan_us(p, c, probs, tokens);
+            const double next_makespan = eval_weighted(p);
             if (next_makespan > post_evict_makespan + 1e-9) {
-                // Keep active helpful replicas whose old T_wake still reduces makespan at tokens.
+                // Keep active helpful replicas whose old T_wake still reduces makespan.
                 owners.push_back(b);
                 p.rank_slot_to_expert[b][y] = e;
                 p.expert_t_wake[e]          = prev_wake;
@@ -473,25 +648,118 @@ IncrementalPlanResult plan_incremental_bounded(const Placement& current, const C
         }
     }
 
+    // In PD-Prefill mode at high token load, consult the verified SplitFirst planner once
+    // to guide bounded incremental replication toward proven high-yield splits.
+    std::vector<Id> prefill_target_copies;
+    if (opts.pool_mode == EplbPoolMode::PdPrefill && opts.allow_replication &&
+        p.extra_slots_per_rank && max_window_tokens >= c.n_split) {
+        const auto target = plan_pd_prefill_verified(current, c, probs, max_window_tokens, table);
+        prefill_target_copies.resize(p.num_global_experts, 1U);
+        for (Id e = 0; e < p.num_global_experts; ++e)
+            prefill_target_copies[e] = static_cast<Id>(target.expert_owners[e].size());
+    }
+
     // Every source must still name its pre-commit payload. Never read a staged RX slot.
     // Pick the move prefix maximizing net ROI so low-yield tail moves never waste transfer slots.
     const Affinity affinity(table, p.num_global_experts);
     std::vector<bool> reserved(p.num_global_experts), swapped(p.num_global_experts);
-    auto best_p             = p;
-    auto best_moves         = plan.moves;
-    Id best_transfer_slots  = 0;
-    double best_makespan    = evaluate_placement_makespan_us(p, c, probs, tokens);
-    double best_net_roi     = -std::numeric_limits<double>::infinity();
-    bool has_accepted_moves = false;
+    std::vector<Id> applied_prev_wakes;
+    applied_prev_wakes.reserve(opts.max_moves);
+    std::size_t best_move_count = plan.moves.size();
+    Id best_transfer_slots      = 0;
+    double best_makespan        = post_evict_makespan;
+    double best_net_roi         = -std::numeric_limits<double>::infinity();
+    bool has_accepted_moves     = false;
+    double cur_makespan         = post_evict_makespan;
+
+    auto try_split_first_replica = [&](Candidate& out, const Objective& rep_obj,
+                                       double rep_tokens) {
+        if (prefill_target_copies.empty()) return;
+        for (Id e = 0; e < p.num_global_experts; ++e) {
+            if (swapped[e]) continue;
+            const auto& owners = p.expert_owners[e];
+            const Id m         = static_cast<Id>(owners.size());
+            if (m >= prefill_target_copies[e] || m >= std::min(p.ep_size, 255U)) continue;
+            const double hits    = probs[e] * rep_tokens;
+            const auto next_wake = wake(c, probs[e]);
+            const auto ak        = active_replica_count(static_cast<Id>(rep_tokens), m + 1, next_wake);
+            if (ak <= m) continue;
+            const auto shard = c.expected_expert_cost(hits / ak);
+            double fixed     = 0;
+            for (Id j = 0; j < m; ++j) {
+                const auto old = j < rep_obj.active[e] ? rep_obj.cost[e] : 0.;
+                fixed = std::max(fixed, rep_obj.load[owners[j]].cost(c.beta_tail, old, shard));
+            }
+            for (auto it = rep_obj.order.rbegin(); it != rep_obj.order.rend(); ++it) {
+                if (!owns(p, e, *it)) {
+                    fixed = std::max(fixed, rep_obj.load[*it].cost(c.beta_tail));
+                    break;
+                }
+            }
+            if (fixed >= out.makespan) continue;
+            for (Rank b : rep_obj.order) {
+                if (owns(p, e, b)) continue;
+                const auto y = slot_of(p, b, kInvalidSlot);
+                if (y == kInvalidSlot) continue;
+                const double next = std::max(fixed, rep_obj.load[b].cost(c.beta_tail, 0, shard));
+                const auto a      = owners.front();
+                if (next < out.makespan)
+                    out = {next,
+                           0,
+                           {EplbMoveKind::Replicate, e, a, slot_of(p, a, e), 0, b, y},
+                           next_wake,
+                           true};
+                break;
+            }
+        }
+    };
+
     while (plan.transfer_slots < opts.max_moves) {
-        const Objective obj(p, c, probs, tokens);
-        Candidate best{obj.makespan(c.beta_tail)};
-        if (opts.max_moves - plan.transfer_slots >= 2)
-            choose_swap(best, p, obj, c.beta_tail, affinity, reserved);
-        if (opts.allow_replication && p.extra_slots_per_rank)
-            choose_replica(best, p, obj, c, probs, tokens, 1., swapped);
+        Candidate best{cur_makespan};
+        if (!has_secondary) {
+            const Objective obj(p, c, probs, tokens);
+            if (opts.max_moves - plan.transfer_slots >= 2)
+                choose_swap(best, p, obj, c.beta_tail, affinity, reserved);
+            if (opts.allow_replication && p.extra_slots_per_rank) {
+                choose_replica(best, p, obj, c, probs, tokens, 1., swapped);
+                try_split_first_replica(best, obj, tokens);
+            }
+        } else {
+            const Objective obj1(p, c, probs, tokens);
+            const Objective obj2(p, c, probs, t2);
+            auto score_candidate = [&](const Candidate& cand) {
+                if (!cand.found) return;
+                const Id prev_wake = p.expert_t_wake[cand.move.logical_expert_a];
+                apply(p, cand);
+                const double wm = eval_weighted(p);
+                unapply(p, cand.move, prev_wake);
+                if (wm + 1e-12 < best.makespan ||
+                    (std::abs(wm - best.makespan) <= 1e-12 && best.found && cand.tie < best.tie)) {
+                    best          = cand;
+                    best.makespan = wm;
+                }
+            };
+            if (opts.max_moves - plan.transfer_slots >= 2) {
+                Candidate s1{obj1.makespan(c.beta_tail)};
+                choose_swap(s1, p, obj1, c.beta_tail, affinity, reserved);
+                score_candidate(s1);
+                Candidate s2{obj2.makespan(c.beta_tail)};
+                choose_swap(s2, p, obj2, c.beta_tail, affinity, reserved);
+                score_candidate(s2);
+            }
+            if (opts.allow_replication && p.extra_slots_per_rank) {
+                const bool t2_is_peak    = t2 >= tokens;
+                const Objective& rep_obj = t2_is_peak ? obj2 : obj1;
+                const double rep_tokens  = t2_is_peak ? t2 : tokens;
+                Candidate rep{rep_obj.makespan(c.beta_tail)};
+                choose_replica(rep, p, rep_obj, c, probs, rep_tokens, .85, swapped);
+                score_candidate(rep);
+            }
+        }
         if (!best.found) break;
+        applied_prev_wakes.push_back(p.expert_t_wake[best.move.logical_expert_a]);
         apply(p, best);
+        cur_makespan                 = best.makespan;
         const auto& m                = best.move;
         reserved[m.logical_expert_a] = true;
         if (m.kind == EplbMoveKind::SwapPrimary) {
@@ -501,7 +769,7 @@ IncrementalPlanResult plan_incremental_bounded(const Placement& current, const C
         } else
             ++plan.transfer_slots;
         plan.moves.push_back(m);
-        const double step_makespan = best.makespan;
+        const double step_makespan = cur_makespan;
         const double step_gain     = result.current_makespan_us - step_makespan;
         const double step_net =
             step_gain * opts.amort_horizon - opts.roi_factor * plan.transfer_slots * opts.slot_tax_us;
@@ -511,27 +779,33 @@ IncrementalPlanResult plan_incremental_bounded(const Placement& current, const C
             best_net_roi        = step_net;
             best_makespan       = step_makespan;
             best_transfer_slots = plan.transfer_slots;
-            best_moves          = plan.moves;
-            best_p              = p;
+            best_move_count     = plan.moves.size();
             has_accepted_moves  = true;
         }
     }
+    auto rewind_to = [&](std::size_t target_moves) {
+        while (plan.moves.size() > target_moves) {
+            const auto mv   = plan.moves.back();
+            const auto wake = applied_prev_wakes.back();
+            plan.moves.pop_back();
+            applied_prev_wakes.pop_back();
+            unapply(p, mv, wake);
+        }
+    };
     if (has_accepted_moves) {
-        p                   = std::move(best_p);
-        plan.moves          = std::move(best_moves);
-        plan.transfer_slots = best_transfer_slots;
+        rewind_to(best_move_count);
+        plan.transfer_slots         = best_transfer_slots;
         result.proposed_makespan_us = best_makespan;
         result.pure_gain_us         = result.current_makespan_us - best_makespan;
         result.accepted             = true;
     } else if (result.evicted_count != 0) {
-        plan.moves.resize(result.evicted_count);
+        rewind_to(result.evicted_count);
         plan.transfer_slots         = 0;
-        p                           = std::move(best_p);
-        result.proposed_makespan_us = evaluate_placement_makespan_us(p, c, probs, tokens);
+        result.proposed_makespan_us = eval_weighted(p);
         result.pure_gain_us         = result.current_makespan_us - result.proposed_makespan_us;
         result.accepted             = result.pure_gain_us >= -1e-9;
     } else {
-        result.proposed_makespan_us = evaluate_placement_makespan_us(p, c, probs, tokens);
+        result.proposed_makespan_us = eval_weighted(p);
         result.pure_gain_us         = result.current_makespan_us - result.proposed_makespan_us;
         result.accepted             = false;
     }
@@ -541,7 +815,7 @@ IncrementalPlanResult plan_incremental_bounded(const Placement& current, const C
     plan.layer_id                 = p.layer_id;
     plan.target_epoch             = p.epoch + 1;
     plan.expected_gain_us         = result.pure_gain_us;
-    plan.next_expert_owners       = std::move(p.expert_owners);
+    plan.next_expert_owners       = p.export_owners();
     plan.next_expert_t_wake       = std::move(p.expert_t_wake);
     plan.next_rank_slot_to_expert = std::move(p.rank_slot_to_expert);
     return result;

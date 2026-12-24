@@ -230,7 +230,7 @@ TEST_CASE("Heterogeneous Target/Draft, signature deduplication, warmup reset and
     CHECK(c.ranks[1]->stats().calib_cache_hits == 2);
     CHECK(rt.layer_view(1)->num_global_experts == 128);
     CHECK(rt.layer_view(0)->num_global_experts == 384);
-    CHECK(rt.hit_counter(1).bank_stride == 896);
+    CHECK(rt.hit_counter(1).bank_stride == 899); // 896 experts + 3 packed per-layer valid counts
     CHECK(rt.hit_counter(1).base - rt.hit_counter(0).base == 384);
     CHECK(rt.hit_counter(2).base - rt.hit_counter(1).base == 128);
     c.advance(23);
@@ -329,6 +329,17 @@ struct PairGroup final : comm::CollectiveGroup {
 
     void enqueue(const comm::CollectiveCall& call, ConstMemorySpan source, MemorySpan destination,
                  const ExecutionView*, comm::CommExecutionHint) override {
+        if (call.operation == comm::Collective::AllGather) {
+            CHECK(call.dtype == DType::U32);
+            CHECK(destination.bytes == 2 * source.bytes);
+            peers.buffers[me] = {const_cast<std::byte*>(source.data), source.bytes, source.kind,
+                                 source.device_id};
+            peers.barrier.arrive_and_wait();
+            std::memcpy(destination.data, peers.buffers[0].data, source.bytes);
+            std::memcpy(destination.data + source.bytes, peers.buffers[1].data, source.bytes);
+            peers.barrier.arrive_and_wait();
+            return;
+        }
         if (source.data != destination.data)
             std::memcpy(destination.data, source.data, source.bytes);
         peers.buffers[me] = destination;
@@ -375,6 +386,7 @@ TEST_CASE(
         EplbLayerRegistration reg;
         reg.signature.global_experts = 16;
         reg.signature.top_k          = 1;
+        reg.signature.slot_bytes     = 4096;
         (void)rt.register_layer(reg);
         rt.finalize_and_calibrate();
         curves[r] = rt.curve(0);

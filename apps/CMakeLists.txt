@@ -61,13 +61,20 @@ ninfer_assert_no_link_dependency(ninfer-router
   ninfer_device
   ninfer_artifact
   ninfer_comm
+  ninfer_eplb
+  ninfer_eplb_core
   ninfer_distributed
   ninfer_models_common
+  ninfer_models_dflash
   ninfer_media
   ninfer_qwen_vision
   ninfer_qwen3_5
   ninfer_qwen4
   ninfer_glm5next
+  ninfer_gpu_driver
   ninfer_gpu_runtime
   ninfer_gpu_internal
+)
+ninfer_assert_no_link_prefix(ninfer-router
+  ninfer_ops_
 )

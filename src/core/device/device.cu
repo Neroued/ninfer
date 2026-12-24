@@ -319,6 +319,15 @@ void DeviceContext::synchronize(StreamDomain domain) const {
     CUDA_CHECK(cudaStreamSynchronize(static_cast<cudaStream_t>(native_stream(domain))));
 }
 
+void synchronize_execution(ExecutionView view) {
+    if (!view.valid()) { throw std::invalid_argument("ExecutionView is invalid"); }
+    DeviceScope scope(view.device_id());
+    const auto status = cudaStreamSynchronize(cuda_stream_of(view));
+    if (status != cudaSuccess) {
+        throw std::runtime_error(cuda_error_message("cudaStreamSynchronize failed", status));
+    }
+}
+
 DeviceScope::DeviceScope(std::int32_t device_id) {
     if (device_id < 0) { throw std::invalid_argument("DeviceScope requires non-negative device_id"); }
     auto error = cudaGetDevice(&previous_);
@@ -450,6 +459,11 @@ float EventTimer::stop_ms() {
     record_stop();
     CUDA_CHECK(cudaEventSynchronize(static_cast<cudaEvent_t>(stop_)));
     return elapsed_ms();
+}
+
+CompletionEvent::CompletionEvent(std::int32_t device_id, bool enable_timing) {
+    DeviceScope scope(device_id);
+    event_ = create_completion_event(enable_timing);
 }
 
 CompletionEvent::CompletionEvent(const DeviceContext& ctx, bool enable_timing) {

@@ -1,6 +1,6 @@
 #include "qwen3_5/sharding.h"
 
-#include "common/qwen/vision/encoder.h"
+#include "common/qwen/vision/sharding.h"
 
 #include <array>
 #include <stdexcept>

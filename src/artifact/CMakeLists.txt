@@ -14,7 +14,7 @@ add_library(ninfer_artifact STATIC
 
 target_link_libraries(ninfer_artifact
   PUBLIC ninfer_base ninfer_io ninfer_weight_meta ninfer_model_contract
-  PRIVATE $<$<BOOL:${NINFER_HAS_GPU}>:ninfer_device> $<$<BOOL:${NINFER_HAS_GPU}>:ninfer_gpu_internal>)
+  PRIVATE $<$<BOOL:${NINFER_HAS_GPU}>:ninfer_device>)
 
 target_compile_definitions(ninfer_artifact PRIVATE NINFER_HAS_GPU=${NINFER_HAS_GPU})
 ninfer_apply_warnings(ninfer_artifact)

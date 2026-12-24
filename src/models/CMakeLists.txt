@@ -44,6 +44,7 @@ if(TARGET ninfer_ops_base AND TARGET ninfer_ops_linear AND TARGET ninfer_ops_moe
     add_library(ninfer_qwen_vision STATIC
       common/qwen/vision/preprocessor.cpp
       common/qwen/vision/media_cache.cpp
+      common/qwen/vision/sharding.cpp
       common/qwen/vision/encoder.cpp)
     target_include_directories(ninfer_qwen_vision
       PUBLIC "${PROJECT_SOURCE_DIR}/src/models")

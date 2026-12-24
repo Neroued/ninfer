@@ -50,7 +50,6 @@ target_include_directories(ninfer_frontends PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}"
   "${CMAKE_CURRENT_BINARY_DIR}"
   "${PROJECT_SOURCE_DIR}/src/text"
-  "${PROJECT_SOURCE_DIR}/src/models"
 )
 target_link_libraries(ninfer_frontends PUBLIC
   ninfer_base
@@ -75,7 +74,6 @@ target_include_directories(ninfer_frontend_grammar
   PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${PROJECT_SOURCE_DIR}/src/text"
-    "${PROJECT_SOURCE_DIR}/src/models"
 )
 target_include_directories(ninfer_frontend_grammar SYSTEM PRIVATE
   "${PROJECT_SOURCE_DIR}/third_party/xgrammar/cpp"

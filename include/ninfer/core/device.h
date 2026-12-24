@@ -178,6 +178,9 @@ private:
     void* aux_join_event_     = nullptr;
 };
 
+// Synchronizes the stream associated with a borrowed ExecutionView, throwing on device failure.
+void synchronize_execution(ExecutionView view);
+
 // Owns per-GPU runtime context and domain-isolated nonblocking streams.
 struct DeviceContext {
     explicit DeviceContext(std::int32_t device_id = 0);
@@ -294,6 +297,7 @@ private:
 class CompletionEvent {
 public:
     CompletionEvent() noexcept = default;
+    explicit CompletionEvent(std::int32_t device_id, bool enable_timing = false);
     explicit CompletionEvent(const DeviceContext& ctx, bool enable_timing = false);
     ~CompletionEvent();
 

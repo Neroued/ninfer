@@ -30,7 +30,15 @@ from tools.artifact.tensor_output import TensorOutput
 from tools.convert.model import Model, Parameter
 from tools.convert.pipeline import convert
 from tools.convert.recipe import Recipe
-from tools.convert.sources.logical import EncodedRows, LogicalSource, array_source, bank_source
+from tools.convert.sources.logical import (
+    EncodedPlanes,
+    EncodedRows,
+    LogicalSource,
+    array_source,
+    bank_source,
+    select_rows,
+    transpose_source,
+)
 
 
 def _make_model(params: list[Parameter]) -> Model:
@@ -886,6 +894,92 @@ class ConvertMethodsTest(unittest.TestCase):
         ):
             with self.subTest(check=check.__name__):
                 check(device)
+
+    def test_source_transforms_and_layout_edge_cases(self):
+        # 1. transpose_source and select_rows on mixed flattened bank preserve 4-bit precision.
+        codes = torch.full((128, 64), 0x22, dtype=torch.uint8)
+        scales = torch.full((128, 8), 0x38, dtype=torch.uint8)
+        nv_a = _encoded_only("nvfp4", codes, scales, scalar=2.0)
+        nv_b = _encoded_only("nvfp4", codes, scales, scalar=4.0)
+        nv_vals = (
+            _e2m1(codes).reshape(128, 8, 16)
+            * scales.view(torch.float8_e4m3fn).float().unsqueeze(-1)
+            / 2.0
+        ).reshape(-1)
+        nv_with_vals = LogicalSource(
+            (128, 128),
+            "nv_with_vals",
+            lambda a, b: nv_vals[a:b],
+            nv_a.read_encoded,
+            nv_a.weight_scale,
+            encoded_format="nvfp4",
+        )
+        transposed = transpose_source(nv_with_vals, (1, 0), (128, 128))
+        for bad_fmt in (INT8, "q6_g64_fp16", "q5_g64_fp16"):
+            with self.assertRaisesRegex(ValueError, "refusing to up-quantize"):
+                self.run_formats(transposed, [bad_fmt], 13, "cpu")
+        mixed_flat = bank_source(
+            [array_source(torch.ones(128, 128, dtype=torch.bfloat16), "bf16"), nv_with_vals],
+            (2, 128, 128),
+        ).reshape((256, 128))
+        with self.assertRaisesRegex(ValueError, "refusing to up-quantize"):
+            self.run_formats(select_rows(mixed_flat, ((128, 256),)), [INT8], 13, "cpu")
+
+        # 2. Reshaped 3D->2D NVFP4 bank splits encoded reads by child matrix height.
+        nv_bank_flat = bank_source([nv_a, nv_b], (2, 128, 128)).reshape((256, 128))
+        res_flat = self.run_formats(nv_bank_flat, ["bf16", INT4], 64, "cpu")
+        self.assertEqual(res_flat["bf16"][1], (256, 128))
+        self.assertEqual(res_flat[INT4][1], (256, 128))
+
+        # 3. Unaligned row slice on block FP8 falls back cleanly to logical values.
+        blk_codes = torch.full((256, 128), 0x38, dtype=torch.uint8)
+        blk_scales = torch.tensor([[0.5], [1.0]], dtype=torch.bfloat16)
+        blk_src = _block_fp8_logical(blk_codes, blk_scales, "blk256")
+        unaligned = select_rows(blk_src, ((64, 192),))
+        self.assertFalse(unaligned.has_encoded())
+        res_unaligned = self.run_formats(unaligned, ["bf16", Q4, INT4], 64, "cpu")
+        self.assertEqual(res_unaligned["bf16"][1], (128, 128))
+        self.assertEqual(res_unaligned[INT4][1], (128, 128))
+
+        # 4. CSF native_planes only inherited for import_encoded, not re-encoding.
+        csf_src = LogicalSource(
+            (128, 64),
+            "csf_nvfp4_mul",
+            lambda a, b: nv_vals[: 128 * 64][a:b],
+            lambda a, b: EncodedRows("nvfp4_mul", codes[a:b, :32], scales[a:b, :4], struct.pack("<f", 0.5)),
+            lambda: struct.pack("<f", 0.5),
+            encoded_format="nvfp4_mul",
+            native_planes=EncodedPlanes(
+                "csf_32x2_v1",
+                {"codes": 128 * 32},
+                lambda plane, a, b: torch.zeros(b - a, dtype=torch.uint8),
+                0,
+            ),
+        )
+        res_csf = self.run_formats(csf_src, ["bf16", INT4, "nvfp4_mul"], 64, "cpu")
+        self.assertEqual(res_csf["bf16"][1], (128, 64))
+        self.assertEqual(res_csf[INT4][1], (128, 64))
+        self.assertEqual(res_csf["nvfp4_mul"][1], (128, 64))
+
+        # 5. Grouping two NVFP4 matrices with different scalars into one 2D target re-encodes
+        #    under quantize_stored_scale while import_encoded still rejects scalar mismatch.
+        model = _make_model(
+            [Parameter("p/a", (128, 128), nv_a), Parameter("p/b", (128, 128), nv_b)]
+        )
+        recipe = Recipe(model)
+        recipe.group(("p/a", "p/b"), shape=(256, 128))
+        recipe.assign(("p/a", "p/b"), format="nvfp4", method="quantize_stored_scale")
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "grouped_nvfp4.ninfer"
+            convert(model, recipe, out_path, device="cpu", rows_per_chunk=64)
+            with Artifact(out_path) as artifact:
+                self.assertEqual(artifact.directory.objects[0].shape, (256, 128))
+        bad_recipe = Recipe(model)
+        bad_recipe.group(("p/a", "p/b"), shape=(256, 128))
+        bad_recipe.assign(("p/a", "p/b"), format="nvfp4", method="import_encoded")
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(ValueError, "weight scales differ"):
+                convert(model, bad_recipe, Path(tmp) / "bad.ninfer", device="cpu")
 
     def test_cpu_end_to_end(self):
         self._run_case("cpu")

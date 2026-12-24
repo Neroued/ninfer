@@ -87,6 +87,7 @@ class LogicalSource:
     encoded_format: str | Callable[[], str | None] | None = None
     native_planes: EncodedPlanes | None = None
     matrix_sources: tuple[LogicalSource, ...] = ()
+    precision_encodings: tuple[str | None, ...] = ()
 
     def encoding(self) -> str | None:
         """Describe encoded input without reading its weight rows."""
@@ -95,6 +96,19 @@ class LogicalSource:
             if callable(self.encoded_format)
             else self.encoded_format
         )
+
+    def source_encodings(self) -> tuple[str | None, ...]:
+        """Return underlying source precision encodings, even when encoded reads are unavailable."""
+        if self.precision_encodings:
+            return self.precision_encodings
+        if self.matrix_sources:
+            seen: list[str | None] = []
+            for child in self.matrix_sources:
+                for enc in child.source_encodings():
+                    if enc not in seen:
+                        seen.append(enc)
+            return tuple(seen)
+        return (self.encoding(),)
 
     def has_encoded(self) -> bool:
         """True when encoded rows can be read directly or across matrix_sources."""
@@ -128,7 +142,7 @@ class LogicalSource:
             return part
         if not self.matrix_sources:
             raise ValueError(f"{self.label}: encoded rows are unavailable")
-        rows_per_matrix = self.shape[-2]
+        rows_per_matrix = self.matrix_sources[0].shape[-2]
         pieces: list[EncodedRows] = []
         pos = begin
         while pos < end:
@@ -170,7 +184,7 @@ class LogicalSource:
     def reshape(self, shape: tuple[int, ...]) -> LogicalSource:
         if prod(shape) != prod(self.shape):
             raise ValueError(f"{self.label}: reshape changes the logical element count")
-        if self.encoding() is not None and shape[-1:] != self.shape[-1:]:
+        if self.has_encoded() and shape[-1:] != self.shape[-1:]:
             raise ValueError(
                 f"{self.label}: encoded reshape must preserve matrix columns"
             )
@@ -252,7 +266,12 @@ def transpose_source(
             .reshape(-1)[begin:end]
         )
 
-    return LogicalSource(shape, f"transpose({source.label},{axes})", read)
+    return LogicalSource(
+        shape,
+        f"transpose({source.label},{axes})",
+        read,
+        precision_encodings=source.source_encodings(),
+    )
 
 
 def select_rows(
@@ -295,14 +314,32 @@ def select_rows(
         ]
         return concat_encoded_rows(pieces)
 
+    if source.matrix_sources:
+        mat_rows = source.matrix_sources[0].shape[-2]
+        selected_encs: list[str | None] = []
+        for first, last in ranges:
+            for mat_idx in range(first // mat_rows, (last - 1) // mat_rows + 1):
+                for enc in source.matrix_sources[mat_idx].source_encodings():
+                    if enc not in selected_encs:
+                        selected_encs.append(enc)
+        precision_encodings = tuple(selected_encs)
+    else:
+        precision_encodings = source.source_encodings()
+    is_block_fp8 = any(enc in BLOCK_FP8_FORMATS for enc in precision_encodings)
+    block_aligned = not is_block_fp8 or all(
+        first % 128 == 0 and last % 128 == 0 for first, last in ranges
+    )
+    expose_encoded = source.has_encoded() and block_aligned
+
     return LogicalSource(
         (rows, k),
         f"rows({source.label}, {len(ranges)} spans, {rows} rows)",
         read,
-        encoded if source.has_encoded() else None,
+        encoded if expose_encoded else None,
         source.weight_scale,
         source.activation_scale,
-        encoded_format=source.encoded_format,
+        encoded_format=source.encoded_format if expose_encoded else None,
+        precision_encodings=precision_encodings,
     )
 
 

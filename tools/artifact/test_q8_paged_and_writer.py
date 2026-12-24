@@ -28,7 +28,7 @@ from tools.artifact.writer import (
     DEFAULT_MAX_FILE_BYTES,
     layout_directory,
 )
-from tools.convert.quantization.groupwise import quantize_matrix
+from tools.convert.quantization.grouped import quantize_matrix
 
 
 class Q8PagedCodecTest(unittest.TestCase):

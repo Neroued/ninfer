@@ -11,7 +11,7 @@ import torch
 from .dflash import add_draft, draft_config
 from .model import Model, Parameter
 from .resources import TEXT_RESOURCES, load_resources
-from .sources.logical import EncodedRows, LogicalSource, select_rows
+from .sources.logical import EncodedRows, LogicalSource, bank_source, select_rows
 from .sources.modelopt_nvfp4 import ModelOptNvfp4
 from .sources.modelopt import ModelOptSource
 from .sources.safetensors import tensor_source
@@ -196,31 +196,6 @@ def _nvfp4_source(store, prefix, shape):
         lambda: source().weight_scale(),
         lambda: source().activation_scale(),
         encoded_format="nvfp4",
-    )
-
-
-def bank_source(sources, shape):
-    width = prod(shape[1:])
-
-    def read(begin, end):
-        parts = []
-        while begin < end:
-            expert, local = divmod(begin, width)
-            stop = min(end, (expert + 1) * width)
-            parts.append(sources[expert].values(local, local + stop - begin))
-            begin = stop
-        return (
-            parts[0]
-            if len(parts) == 1
-            else torch.cat(parts) if parts else sources[0].values(0, 0)
-        )
-
-    return LogicalSource(
-        shape,
-        f"bank({sources[0].label}, {len(sources)} experts)",
-        read,
-        encoded_format=sources[0].encoded_format,
-        matrix_sources=tuple(sources),
     )
 
 

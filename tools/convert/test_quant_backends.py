@@ -73,10 +73,16 @@ class QuantizationTest(unittest.TestCase):
     def compare(self, fn, x, **kwargs):
         with patch.object(backend, "get_backend", return_value=None):
             ref = fn(x, **kwargs)
+        continuous_irls = fn in (quantize_fp4_g256, quantize_int4_row) and not kwargs.get(
+            "maxabs_only", False
+        )
         for device in DEVICES:
             with self.subTest(fn=fn.__name__, shape=x.shape, dtype=x.dtype, device=device):
                 result = fn(x.to(device), **kwargs)
-                self.assert_words(result, ref, device)
+                if continuous_irls:
+                    self.assert_continuous_words(fn, x, result, ref, device, **kwargs)
+                else:
+                    self.assert_words(result, ref, device)
         return ref
 
     def assert_words(self, result, reference, device):
@@ -89,19 +95,69 @@ class QuantizationTest(unittest.TestCase):
                 actual.cpu().view(torch.uint8), expected.view(torch.uint8), atol=0, rtol=0
             )
 
+    def assert_continuous_words(self, fn, x, result, reference, device, **kwargs):
+        # Continuous FP32 IRLS reductions across distinct SIMD/warp widths may differ
+        # by a few ULPs; verify scale contract and Lp objective equivalence instead of
+        # demanding cross-architecture bit-exactness on floating-point reductions.
+        self.assertEqual(result.codes.device.type, device)
+        self.assertEqual(result.scales.device.type, device)
+        self.assertEqual(result.codes.dtype, reference.codes.dtype)
+        self.assertEqual(result.scales.dtype, reference.scales.dtype)
+        actual_scales = result.scales.cpu()
+        expected_scales = reference.scales
+        torch.testing.assert_close(actual_scales, expected_scales, rtol=2e-6, atol=1e-7)
+        zero_mask = expected_scales == 0
+        if bool(zero_mask.any()):
+            self.assertTrue(bool((actual_scales[zero_mask] == 0).all()))
+        if torch.equal(actual_scales.view(torch.uint8), expected_scales.view(torch.uint8)):
+            torch.testing.assert_close(
+                result.codes.cpu().view(torch.uint8),
+                reference.codes.view(torch.uint8),
+                atol=0,
+                rtol=0,
+            )
+            return
+        kind = "fp4" if fn is quantize_fp4_g256 else "int4"
+        y_act = _decode(kind, result).cpu()
+        y_ref = _decode(kind, reference).cpu()
+        v = x.float().double().view_as(y_ref)
+        p = kwargs.get("lp", 3.0 if kind == "fp4" else 0.0)
+        if p <= 0:
+            k = x.shape[-1]
+            p_base = 3.0 if k <= 2048 else 3.5 if k <= 8192 else 4.0
+            std = v.std(-1, correction=0)
+            peak = v.abs().amax(-1)
+            eta = torch.where(std > 0, peak / (std * math.sqrt(2 * math.log(k))), 0.0)
+            bump = kwargs.get("heavy_tail_bump", True)
+            p_vec = torch.where(
+                eta > 2.2, min(4.0, p_base + 0.5), p_base
+            )[:, None] if bump else p_base
+        else:
+            p_vec = p
+        h = kwargs.get("channel_weights")
+        w = h.double().view(-1, y_ref.shape[-1]).repeat(len(y_ref) // (x.shape[-1] // y_ref.shape[-1]), 1) if h is not None else 1.0
+        loss_act = ((v - y_act).abs().pow(p_vec) * w).sum(-1)
+        loss_ref = ((v - y_ref).abs().pow(p_vec) * w).sum(-1)
+        torch.testing.assert_close(loss_act, loss_ref, rtol=1e-5, atol=1e-7)
+
     def test_abi(self):
+        has_plugin = any((backend._ROOT / "plugins").glob("*/plugin.py"))
         for device in DEVICES:
-            backend = get_backend(device)
-            self.assertEqual(backend.ninfer_quant_memory_space(), int(device == "cuda"))
-            name = backend.ninfer_quant_backend_name()
+            lib = get_backend(device)
+            self.assertEqual(lib.ninfer_quant_memory_space(), int(device == "cuda"))
+            name = lib.ninfer_quant_backend_name()
             if device == "cpu":
                 self.assertEqual(name, b"cpu_openmp")
             else:
-                if torch.version.cuda and not os.getenv("NINFER_QUANT_BACKEND_LIB"):
+                if (
+                    torch.version.cuda
+                    and not os.getenv("NINFER_QUANT_BACKEND_LIB")
+                    and not has_plugin
+                ):
                     self.assertEqual(name, b"cuda")
                 self.assertIsInstance(name, bytes)
-                self.assertTrue(name and name != b"cpu_openmp")
-            caps = backend.ninfer_quant_capabilities()
+                self.assertTrue(name and name.isascii() and name != b"cpu_openmp")
+            caps = lib.ninfer_quant_capabilities()
             if name in (b"cpu_openmp", b"cuda"):
                 self.assertEqual(caps, 255)
             else:

@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 from tools.artifact.formats import valid_positive_fp32_word
-from .logical import EncodedRows, LogicalSource
+from .logical import EncodedRows, LogicalSource, bank_source
 from .safetensors import SafetensorsSource
 
 _E2M1_TABLE = torch.tensor(
@@ -307,24 +307,8 @@ class InklingExpertBankSource:
     def role_bank(self, role: str) -> LogicalSource:
         matrices = tuple(self.expert_matrix(role, e) for e in range(self.experts))
         n, k = matrices[0].shape
-        shape = (self.experts, n, k)
-        width = n * k
-
-        def read_values(begin: int, end: int) -> torch.Tensor:
-            parts = []
-            while begin < end:
-                expert, local = divmod(begin, width)
-                stop = min(end, (expert + 1) * width)
-                parts.append(matrices[expert].values(local, local + stop - begin))
-                begin = stop
-            if not parts:
-                return matrices[0].values(0, 0)
-            return parts[0] if len(parts) == 1 else torch.cat(parts)
-
-        return LogicalSource(
-            shape,
-            f"inkling2_bank({self.prefix}{role}, {self.experts} experts, {self.format})",
-            read_values,
-            encoded_format=None if self.format == "bf16" else self.format,
-            matrix_sources=matrices,
+        return bank_source(
+            matrices,
+            (self.experts, n, k),
+            label=f"inkling2_bank({self.prefix}{role}, {self.experts} experts, {self.format})",
         )

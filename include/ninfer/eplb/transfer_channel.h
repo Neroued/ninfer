@@ -76,6 +76,17 @@ public:
     // keeping this rank's exported arena alive until EP peers acknowledge their own quiesce.
     virtual void quiesce_imports() noexcept {}
 
+    // Warms up the transport (paging in staging rings / RDMA QPs) and physically measures
+    // single-slot migration tax in microseconds (concurrent memory-bus contention + wire floor).
+    // Returns <= 0 if no measurement was performed (e.g. ep_size == 1 or CPU mock).
+    [[nodiscard]] virtual double
+    warmup_and_measure_slot_tax_us(std::size_t slot_bytes,
+                                   const ExecutionView* compute_exec = nullptr) {
+        (void)slot_bytes;
+        (void)compute_exec;
+        return 0.0;
+    }
+
     [[nodiscard]] virtual bool has_cross_node_peers() const noexcept = 0;
     [[nodiscard]] virtual std::size_t staging_device_bytes() const noexcept = 0;
     [[nodiscard]] virtual std::string last_error() const = 0;

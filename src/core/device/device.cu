@@ -145,6 +145,20 @@ DeviceContext::DeviceContext(std::int32_t device_id)
     properties_.warp_size                = raw_props.warpSize;
     properties_.total_global_mem         = raw_props.totalGlobalMem;
     properties_.l2_cache_bytes           = raw_props.l2CacheSize;
+    int clk_khz = 0, mem_clk_khz = 0;
+    if (cudaDeviceGetAttribute(&clk_khz, cudaDevAttrClockRate, device_id) == cudaSuccess &&
+        clk_khz > 0) {
+        properties_.gpu_clock_khz = clk_khz;
+    } else {
+        (void)cudaGetLastError();
+    }
+    if (cudaDeviceGetAttribute(&mem_clk_khz, cudaDevAttrMemoryClockRate, device_id) ==
+            cudaSuccess &&
+        mem_clk_khz > 0) {
+        properties_.mem_clock_khz = mem_clk_khz;
+    } else {
+        (void)cudaGetLastError();
+    }
     properties_.memory_profile           = probe_device_memory_profile(device_id);
     apply_target_device_properties(device_id, properties_);
 

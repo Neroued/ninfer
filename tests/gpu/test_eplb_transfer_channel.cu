@@ -188,6 +188,11 @@ void run_rank(std::uint32_t rank, const std::string& address, std::uint16_t port
     auto ch = make_expert_transfer_channel(cfg, ctx);
     CHECK(ch->has_cross_node_peers() == remote);
     ch->register_layer(3, slots.payload);
+    bootstrap.barrier(9);
+    const auto compute        = ctx.compute_view();
+    const double measured_tax = ch->warmup_and_measure_slot_tax_us(slots.payload.slot_bytes, &compute);
+    CHECK(measured_tax >= 10.0);
+    bootstrap.barrier(90);
     EplbMigrationPlan plan;
     plan.plan_id  = 11;
     plan.layer_id = 3;

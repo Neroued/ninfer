@@ -6,11 +6,14 @@
 #include "ninfer/core/transfer.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <map>
 #include <optional>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace ninfer::eplb {
@@ -138,7 +141,7 @@ std::size_t slot_stride(const TransferChannelConfig& cfg, const DeviceContext& c
 class Channel final : public ExpertTransferChannel {
 public:
     Channel(const TransferChannelConfig& cfg, DeviceContext& ctx)
-        : cfg_(cfg), exec_(ctx.transfer_view()), stride_(slot_stride(cfg, ctx)),
+        : cfg_(cfg), ctx_(&ctx), exec_(ctx.transfer_view()), stride_(slot_stride(cfg, ctx)),
           control_(stride_ * (1ULL + cfg.max_rx_slots)), arena_(cfg.device_id, control_ + kControl),
           signals_(2 * kWord), fence_(ctx), compute_done_(ctx),
           cross_node_(!cfg.all_peers_same_node) {
@@ -274,6 +277,186 @@ public:
     }
 
     bool has_cross_node_peers() const noexcept override { return cross_node_; }
+
+    double warmup_and_measure_slot_tax_us(std::size_t slot_bytes,
+                                          const ExecutionView* compute_exec) override {
+        if (quiesced_ || !hub_ || cfg_.ep_size <= 1U || !slot_bytes || !stride_) return 0.0;
+        const std::uint32_t peer = select_probe_peer();
+        const std::size_t probe  = std::min(slot_bytes, stride_);
+        const std::size_t chunk  = std::max<std::size_t>(1U, std::min(cfg_.step_chunk_bytes, probe));
+        const double scale       = static_cast<double>(slot_bytes) / static_cast<double>(probe);
+
+        auto read_blocking = [&](std::size_t total_bytes) -> bool {
+            for (std::size_t off = 0; off < total_bytes;) {
+                const std::size_t n = std::min(chunk, total_bytes - off);
+                submit_read(peer, {off, stride_ + off, n});
+                const auto deadline = Clock::now() + std::chrono::seconds(5);
+                while (!retired()) {
+                    if (Clock::now() > deadline) {
+                        if (ticket_) {
+                            hub_->abort_ticket(*ticket_);
+                            const auto drain_until = Clock::now() + std::chrono::milliseconds(500);
+                            while (!retired(true) && Clock::now() < drain_until)
+                                std::this_thread::yield();
+                            if (ticket_) {
+                                poisoned_ = true;
+                                ticket_.reset();
+                            }
+                        }
+                        return false;
+                    }
+                    std::this_thread::yield();
+                }
+                off += n;
+            }
+            fence_.record(exec_);
+            fence_.synchronize();
+            return true;
+        };
+
+        // Pure host-side entry barrier via bootstrap exchange: avoids GPU-stream
+        // collective callbacks blocking peer DMA completion on the same device.
+        if (cfg_.endpoint_exchange) {
+            try {
+                (void)cfg_.endpoint_exchange(cfg_.transfer_group_id, cfg_.ep_size, cfg_.ep_rank,
+                                             {}, 30000);
+            } catch (...) {
+                return 0.0;
+            }
+        }
+
+        double local_tax = 0.0;
+        try {
+            // 1. Cold transport warmup: fault in staged rings, pinned pages, and RDMA QPs.
+            if (read_blocking(probe) && read_blocking(probe)) {
+                // 2. Measure pure single-slot transfer wire time (median of 3).
+                std::array<double, 3> xfer_samples{};
+                bool xfer_ok = true;
+                for (double& s : xfer_samples) {
+                    const auto t0 = Clock::now();
+                    if (!read_blocking(probe)) {
+                        xfer_ok = false;
+                        break;
+                    }
+                    s = std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
+                }
+                if (xfer_ok) {
+                    std::ranges::sort(xfer_samples);
+                    const double t_probe_us = xfer_samples[1];
+                    const double t_xfer_us  = t_probe_us * scale;
+
+                    // 3. Measure concurrent memory-bus contention on compute_exec (when available).
+                    double t_interf_us = 0.0;
+                    double t_unpack_us = 0.0;
+                    bool probe_ok      = true;
+                    if (ctx_ && compute_exec && compute_exec->valid()) {
+                        const auto avail     = device_memory_snapshot(cfg_.device_id).available_bytes();
+                        const std::size_t l2 = ctx_->properties().l2_cache_bytes;
+                        const std::size_t want_bw =
+                            std::clamp(std::max<std::size_t>(std::size_t{32} << 20, std::size_t{2} * l2),
+                                       std::size_t{32} << 20, std::size_t{128} << 20);
+                        const std::size_t bw_bytes = std::min<std::size_t>(
+                            want_bw, static_cast<std::size_t>(avail / 8ULL) & ~std::size_t{4095});
+                        if (bw_bytes >= (std::size_t{8} << 20)) {
+                            DeviceBuffer bw_buf(cfg_.device_id, bw_bytes);
+                            bw_buf.fill(0x5a);
+                            const int sm = std::max(1, ctx_->multiprocessor_count());
+                            DeviceBuffer sink_buf(
+                                cfg_.device_id,
+                                static_cast<std::size_t>(sm) * 8U * 256U * sizeof(std::uint32_t));
+                            auto* sink_ptr = reinterpret_cast<std::uint32_t*>(sink_buf.data());
+
+                            // Warm up compute stream probe kernel.
+                            for (int i = 0; i < 2; ++i)
+                                launch_memory_bandwidth_probe_async(bw_buf.data(), bw_bytes,
+                                                                    sink_ptr, sm, *compute_exec);
+                            compute_done_.record(*compute_exec);
+                            compute_done_.synchronize();
+
+                            EventTimer timer(*ctx_, *compute_exec);
+                            constexpr int kBasePasses = 8;
+                            timer.start();
+                            for (int i = 0; i < kBasePasses; ++i)
+                                launch_memory_bandwidth_probe_async(bw_buf.data(), bw_bytes,
+                                                                    sink_ptr, sm, *compute_exec);
+                            const double t_one_pass_us =
+                                (static_cast<double>(timer.stop_ms()) * 1000.0) / kBasePasses;
+
+                            // Unpack directly reads+writes slot_bytes on compute/transfer boundary.
+                            t_unpack_us = 2.0 * (static_cast<double>(slot_bytes) /
+                                                 static_cast<double>(bw_bytes)) *
+                                          t_one_pass_us;
+
+                            const int xfer_reps =
+                                (t_probe_us < 800.0) ? 4 : ((t_probe_us < 2000.0) ? 2 : 1);
+                            const int n_passes = std::clamp(
+                                static_cast<int>(std::ceil(1.6 * xfer_reps * t_probe_us /
+                                                           std::max(10.0, t_one_pass_us))),
+                                8, 96);
+
+                            double best_interf_probe = 0.0;
+                            for (int trial = 0; trial < 2; ++trial) {
+                                timer.start();
+                                for (int i = 0; i < n_passes; ++i)
+                                    launch_memory_bandwidth_probe_async(bw_buf.data(), bw_bytes,
+                                                                        sink_ptr, sm, *compute_exec);
+                                timer.record_stop();
+                                bool read_ok = true;
+                                for (int r = 0; r < xfer_reps; ++r) {
+                                    if (!read_blocking(probe)) {
+                                        read_ok = false;
+                                        break;
+                                    }
+                                }
+                                compute_done_.record(*compute_exec);
+                                compute_done_.synchronize();
+                                if (!read_ok) {
+                                    probe_ok = false;
+                                    break;
+                                }
+                                const double conc_us =
+                                    static_cast<double>(timer.elapsed_ms()) * 1000.0;
+                                const double delta_us = std::max(
+                                    0.0, conc_us - static_cast<double>(n_passes) * t_one_pass_us);
+                                best_interf_probe = std::max(
+                                    best_interf_probe, delta_us / static_cast<double>(xfer_reps));
+                            }
+                            t_interf_us = best_interf_probe * scale;
+                        }
+                    }
+
+                    if (probe_ok) {
+                        const double wire_floor = (cross_node_ ? 1.0 : 0.25) * t_xfer_us;
+                        local_tax = std::max({t_interf_us + t_unpack_us, wire_floor, 10.0});
+                    }
+                }
+            }
+        } catch (...) {
+            local_tax = 0.0;
+        }
+
+        // Pure host-side exit barrier + uniform EP-wide max aggregation.
+        if (cfg_.endpoint_exchange) {
+            try {
+                std::array<std::byte, sizeof(double)> payload{};
+                std::memcpy(payload.data(), &local_tax, sizeof(double));
+                const auto all = cfg_.endpoint_exchange(cfg_.transfer_group_id, cfg_.ep_size,
+                                                        cfg_.ep_rank, payload, 30000);
+                double max_tax = local_tax;
+                for (const auto& blob : all) {
+                    if (blob.size() == sizeof(double)) {
+                        double v = 0.0;
+                        std::memcpy(&v, blob.data(), sizeof(double));
+                        if (std::isfinite(v) && v > max_tax) max_tax = v;
+                    }
+                }
+                return max_tax;
+            } catch (...) {
+                return local_tax;
+            }
+        }
+        return local_tax;
+    }
 
     std::size_t staging_device_bytes() const noexcept override { return arena_.size(); }
 
@@ -430,7 +613,27 @@ private:
         }
     }
 
+    std::uint32_t select_probe_peer() const noexcept {
+        std::uint32_t best_peer = (cfg_.ep_rank + 1U) % cfg_.ep_size;
+        int best_tier           = -1;
+        if (cfg_.ep_peer_localities.size() == cfg_.ep_size) {
+            const auto& me = cfg_.ep_peer_localities[cfg_.ep_rank];
+            for (std::uint32_t i = 0; i < cfg_.ep_size; ++i) {
+                if (i == cfg_.ep_rank) continue;
+                const auto& p = cfg_.ep_peer_localities[i];
+                const int tier =
+                    (p.node_id != me.node_id) ? 2 : ((p.clique_id != me.clique_id) ? 1 : 0);
+                if (tier > best_tier) {
+                    best_tier = tier;
+                    best_peer = i;
+                }
+            }
+        }
+        return best_peer;
+    }
+
     TransferChannelConfig cfg_;
+    DeviceContext* ctx_ = nullptr;
     ExecutionView exec_;
     std::size_t stride_, control_;
     DeviceBuffer arena_;

@@ -61,8 +61,7 @@ public:
         ops::ExpertSubset subset{ops::ExpertSubsetKind::MaskOnes,
                                  Tensor(subset_mask.span(), DType::U32, {spec.experts})};
 
-        int l2 = 0;
-        CUDA_CHECK(cudaDeviceGetAttribute(&l2, cudaDevAttrL2CacheSize, dev));
+        const std::size_t l2  = ctx_.properties().l2_cache_bytes;
         const auto blocks     = ctx_.multiprocessor_count() * 8;
         constexpr int threads = 256;
         const auto bytes      = std::max<std::size_t>(32ULL << 20, 3ULL * l2);

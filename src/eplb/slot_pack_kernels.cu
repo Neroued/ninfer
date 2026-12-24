@@ -71,4 +71,29 @@ void unpack_expert_slot_async(const std::byte* src_packet, const ExpertSlotPaylo
                                                                              src_packet, nullptr);
     CUDA_CHECK(cudaGetLastError());
 }
+
+namespace {
+__global__ void memory_bw_probe_kernel(const uint4* data, std::size_t count,
+                                       std::uint32_t* sink) {
+    const std::size_t tid    = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    unsigned acc             = 0U;
+    for (std::size_t i = tid; i < count; i += stride) {
+        const uint4 v = data[i];
+        acc ^= v.x ^ v.y ^ v.z ^ v.w;
+    }
+    sink[tid] = acc;
+}
+} // namespace
+
+void launch_memory_bandwidth_probe_async(const std::byte* buf, std::size_t bytes,
+                                         std::uint32_t* sink_dev, int sm_count,
+                                         const ExecutionView& compute_exec) {
+    const std::size_t count = bytes / sizeof(uint4);
+    if (!buf || !sink_dev || !count) return;
+    const unsigned blocks = static_cast<unsigned>(sm_count > 0 ? sm_count * 8 : 32);
+    memory_bw_probe_kernel<<<blocks, kThreads, 0, cuda_stream_of(compute_exec)>>>(
+        reinterpret_cast<const uint4*>(buf), count, sink_dev);
+    CUDA_CHECK(cudaGetLastError());
+}
 } // namespace ninfer::eplb

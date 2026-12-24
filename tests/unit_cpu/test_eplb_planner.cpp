@@ -1,0 +1,352 @@
+#include "ninfer/eplb/planner.h"
+
+#include <doctest.h>
+
+#include <fstream>
+#include <numeric>
+#include <set>
+#include <unistd.h>
+
+namespace {
+using namespace ninfer::eplb;
+
+TEST_CASE("Synthetic Probe A curves, PAVA, NNLS, and Poisson rank cost") {
+    // Synthetic 5x16 Probe A fixtures exercising PAVA isotonic merging, interior and
+    // zero-boundary NNLS faces, tail extrapolation, split point, and Poisson rank cost.
+    struct Golden {
+        const char* format;
+        std::vector<double> latency;
+        std::array<double, 16> fitted;
+        double fixed, alpha, beta, slope, split, full_beta, rank_cost;
+    };
+
+    const Golden fixtures[] = {
+        {"synthetic_active_tail",
+         {83.12, 84.33, 85.36, 87.85, 90.34, 91.98, 103.75, 101.32,
+          107.5, 121.58, 153.38, 178.13, 234.32, 286.01, 399.48, 513.8,
+          125.36, 126.67, 129.36, 133.31, 138.68, 141.85, 162.44, 158.82,
+          169.23, 195.74, 254.0, 298.31, 401.72, 495.23, 703.24, 912.2,
+          167.6, 169.61, 172.88, 179.36, 186.37, 191.72, 221.72, 215.72,
+          231.56, 269.3, 354.62, 419.09, 568.52, 705.05, 1006.4, 1310.6,
+          209.24, 212.55, 217.05, 224.81, 234.7, 240.99, 281.01, 273.22,
+          293.29, 343.46, 454.64, 539.87, 735.92, 914.27, 1310.16, 1708.4,
+          251.7, 255.18, 261.66, 271.84, 283.85, 292.8, 342.61, 334.61,
+          361.45, 424.8, 566.92, 675.6, 926.65, 1155.19, 1659.98, 2169.01},
+         {6.034285714285714, 6.112142857142857, 6.297857142857145, 6.536428571428573,
+          6.904999999999999, 7.124285714285714, 8.341785714285715, 8.341785714285715,
+          8.861428571428574, 10.594285714285713, 14.374285714285715, 17.254285714285714,
+          23.914285714285715, 29.93142857142857, 43.39428571428572, 56.91428571428571},
+         32.82427950616935,
+         0.011594398704247713,
+         0.30850195103549033,
+         0.10063203160532826,
+         55.32596867271228,
+         0.52,
+         104.2340472612239},
+        {"synthetic_zero_beta_plateau",
+         {146.9, 148.63, 150.36, 152.09, 158.76, 155.99, 157.33, 155.51,
+          158.04, 167.68, 206.6, 239.95, 298.6, 361.2, 498.1, 614.5,
+          230.9, 234.03, 237.16, 240.64, 253.11, 248.39, 250.78, 247.21,
+          251.84, 269.88, 343.8, 406.55, 517.0, 634.9, 892.9, 1112.9,
+          314.9, 319.43, 324.11, 329.19, 347.41, 340.79, 344.23, 338.91,
+          345.64, 372.08, 481.0, 573.15, 735.4, 908.6, 1287.7, 1611.3,
+          398.9, 404.83, 411.11, 417.74, 441.76, 433.19, 437.68, 430.61,
+          439.44, 474.28, 618.2, 739.75, 953.8, 1182.3, 1682.5, 2109.7,
+          483.38, 490.82, 499.14, 508.45, 539.3, 529.91, 537.61, 530.95,
+          546.2, 593.76, 781.32, 940.91, 1224.04, 1525.12, 2180.98, 2746.34},
+         {12.0, 12.200000000000001, 12.425, 12.650000000000002,
+          13.282142857142858, 13.282142857142858, 13.282142857142858, 13.282142857142858,
+          13.400000000000002, 14.599999999999998, 19.6, 23.800000000000004,
+          31.199999999999996, 39.10000000000001, 56.400000000000006, 71.19999999999999},
+         50.40245494419027,
+         0.008949799139927033,
+         0.0,
+         0.1260066923774954,
+         93.44000000000001,
+         0.48,
+         129.0960333565224},
+    };
+    for (const auto& g : fixtures) {
+        CAPTURE(g.format);
+        ThreeProbeMeasurements m;
+        m.probe_a  = {{8, 15, 22, 29, 36}, g.latency};
+        auto c     = fit_three_probe_curve(m);
+        auto match = [](double got, double expected) {
+            if (expected == 0)
+                CHECK(std::abs(got) < 1e-8);
+            else
+                CHECK(std::abs(got / expected - 1) < 1e-4);
+        };
+        for (std::size_t i = 0; i < g.fitted.size(); ++i) match(c.t_hat[i], g.fitted[i]);
+        match(c.t_fixed_0, g.fixed);
+        match(c.alpha_T, g.alpha);
+        match(c.beta_tail, g.beta);
+        match(c.tail_slope, g.slope);
+        match(c.n_split, g.split);
+        // Exercise an independent Poisson rank objective with an explicit full-fit beta_tail.
+        c.beta_tail = g.full_beta;
+        match(evaluate_placement_makespan_us(make_initial_placement(0, 4, 2, 0), c,
+                                             std::array{.0006, .61, .05, .15}, 1000),
+              g.rank_cost);
+    }
+}
+
+TEST_CASE("Exp-3 RTX 5090 NVFP4 raw measurements, PAVA and extrapolation") {
+    // exp3_5090_v2/exp3_glm5next_ep2_nvfp4.json uses 13 anchors. Interpolate the missing
+    // 12 point and extend the plateau AFTER PAVA to preserve the 13 measured weights.
+    ThreeProbeMeasurements m;
+    m.probe_a = {{16, 32},
+                 {
+                     158.75, 158.88, 158.75, 158.98, 158.85, 158.72, 162.56, 162.34,
+                     183.52, 191.23, 250.66, 314.37, 470.18, 420.86, 420.86, 420.86,
+                     281.98, 281.63, 285.7,  285.47, 285.29, 285.82, 287.78, 290.21,
+                     324.86, 332.93, 451.26, 580.86, 869.31, 754.69, 787.34, 787.34,
+                 }};
+    const std::array reported{7.687, 7.687, 7.902,  7.902,  7.902,  7.902, 7.992,
+                              8.834, 8.856, 12.537, 16.656, 22.905, 22.905};
+    const auto c = fit_three_probe_curve(m);
+    for (std::size_t j = 0; j < reported.size(); ++j)
+        CHECK(std::abs(c.t_hat[j + (j >= 4)] - reported[j]) <= .00051);
+    CHECK(c.n_knee == 64);
+    CHECK(std::ceil(c.n_split) == 94);
+    CHECK(c.tail_slope > 0);
+}
+
+TEST_CASE("Probe grid, continuous split and joint nonnegative fit") {
+    CHECK(build_probe_a_expert_grid(36, 8) == std::vector<std::uint32_t>{8, 15, 22, 29, 36});
+    for (unsigned e = 1; e < 48; ++e) {
+        auto grid = build_probe_a_expert_grid(e, 8);
+        CHECK(grid.size() == std::min(5U, e));
+        CHECK(grid.back() == e);
+        CHECK(std::adjacent_find(grid.begin(), grid.end(), std::greater_equal<>()) == grid.end());
+    }
+    ThreeProbeMeasurements m;
+    m.probe_a.e_grid = {8, 15, 22, 29, 36};
+    // An exactly identifiable model. T_step-only overhead is zero so the marginal
+    // slope of the synthetic data is independent of the number of active experts.
+    for (auto e : m.probe_a.e_grid)
+        for (auto n : kProbeAnchors)
+            m.probe_a.latency_us.push_back(11 + (e + 1.5) * (10 + .01 * n));
+    m.probe_b = {{16, 4, 11 + 5.5 * 10.04}, {32, 8, 11 + 9.5 * 10.04}};
+    m.probe_c = {{35, 4, 512, 11 + 35 * 10.04 + 2.5 * 15.12}};
+    auto c    = fit_three_probe_curve(m);
+    CHECK(c.beta_tail == doctest::Approx(1.5));
+    CHECK(c.t_fixed_0 == doctest::Approx(11));
+    CHECK(c.alpha_T == doctest::Approx(0));
+    CHECK(c.n_split > 512);
+    CHECK(c.eval_expert(c.n_split) == doctest::Approx(16.016));
+    m.probe_a.e_grid[2] = 15;
+    CHECK_THROWS_AS((void)fit_three_probe_curve(m), std::invalid_argument);
+}
+
+CalibratedCurve linear() {
+    CalibratedCurve c;
+    for (std::size_t i = 0; i < c.xs.size(); ++i) c.t_hat[i] = 10 + c.xs[i];
+    c.n_split    = 7.6;
+    c.tail_slope = 1;
+    c.beta_tail  = .75;
+    return c;
+}
+
+TEST_CASE("Cache key covers hardware, parallelism, backend, signature and build") {
+    const auto dir =
+        std::filesystem::temp_directory_path() / ("ninfer-eplb-" + std::to_string(getpid()));
+    CalibCacheKey k{"accelerator", 4, 2, "dense", {}, "build"};
+    const auto hash = compute_calib_cache_hash(k);
+    CHECK(hash == "5eec6e70b811b964aa27a2f652e3e444c2ebe575a90fbc75b55f4b8a05ee8894");
+    REQUIRE(save_calibrated_curve(dir, k, linear()));
+    auto loaded = load_calibrated_curve(dir, k);
+    REQUIRE(loaded.has_value());
+    CHECK(loaded->t_hat == linear().t_hat);
+    CHECK(loaded->beta_tail == linear().beta_tail);
+    CHECK(loaded->n_split == linear().n_split);
+    for (int field = 0; field < 10; ++field) {
+        auto other = k;
+        switch (field) {
+        case 0:
+            other.ep_size++;
+            break;
+        case 1:
+            other.etp_size++;
+            break;
+        case 2:
+            other.moe_backend_name = "a2a";
+            break;
+        case 3:
+            other.kernel_build_fingerprint += "a";
+            break;
+        case 4:
+            other.gpu_sku_fingerprint += "b";
+            break;
+        case 5:
+            other.signature.split_gate_up = true;
+            break;
+        case 6:
+            other.signature.prepared_storage_tag = 7;
+            break;
+        case 7:
+            other.signature.slot_bytes = 777;
+            break;
+        case 8:
+            other.signature.has_matrix_scales = true;
+            break;
+        case 9:
+            other.signature.top_k = 4;
+            break;
+        }
+        CHECK(compute_calib_cache_hash(other) != hash);
+        CHECK_FALSE(load_calibrated_curve(dir, other).has_value());
+    }
+    std::ofstream(dir / (hash + ".json")) << "{";
+    CHECK_FALSE(load_calibrated_curve(dir, k).has_value());
+    std::filesystem::remove_all(dir);
+}
+
+TEST_CASE("Unified primary balance, dormant equivalence and rank-local table bijection") {
+    const auto c = linear();
+    for (auto n : {13U, 16U, 384U}) {
+        const auto shape = make_initial_placement(8, n, 4, 2);
+        auto broken      = shape;
+        std::swap(broken.rank_slot_to_expert[0][0], broken.rank_slot_to_expert[0].back());
+        CHECK_FALSE(validate_placement_invariants(broken));
+        std::vector<double> p(n, .0001);
+        p[0] = .8;
+        const auto r0 =
+            plan_unified_two_stage(make_initial_placement(8, n, 4, 0), c, p, 4, p, 1024);
+        const auto gated = plan_unified_two_stage(shape, c, p, 4, p, 1024);
+        REQUIRE(validate_placement_invariants(gated));
+        CHECK(gated.expert_owners[0].size() == 4);
+        CHECK(gated.expert_t_wake[0] == 16);
+        CHECK(evaluate_placement_makespan_us(gated, c, p, 4) ==
+              doctest::Approx(evaluate_placement_makespan_us(r0, c, p, 4)));
+        CHECK(evaluate_placement_makespan_us(gated, c, p, 1024) <
+              evaluate_placement_makespan_us(r0, c, p, 1024));
+        for (unsigned r = 0; r < 4; ++r) {
+            const auto t = pack_layer_routing_tables(gated, r);
+            for (unsigned e = 0; e < n; ++e) {
+                const auto& h      = t.a2a_headers[e];
+                const auto& owners = gated.expert_owners[e];
+                REQUIRE(h.max_r == owners.size());
+                CHECK(h.t_wake_div8 == (e == 0 ? 2 : 0));
+                unsigned idx = 255;
+                for (unsigned j = 0; j < owners.size(); ++j) {
+                    CHECK(t.a2a_owner_ranks[h.owner_offset + j] == owners[j]);
+                    if (owners[j] == r) idx = j;
+                }
+                CHECK(t.local_replica_meta[e] ==
+                      (idx | (h.max_r << 8) | (unsigned(h.t_wake_div8) << 16)));
+                if (idx == 255)
+                    CHECK(t.logical_to_physical[e] == kInvalidSlot);
+                else
+                    CHECK(gated.rank_slot_to_expert[r].at(t.logical_to_physical[e]) == e);
+            }
+        }
+    }
+}
+
+TEST_CASE("PD prefill verifies split makespan and keeps CostR0 on a wide plateau") {
+    const auto shape = make_initial_placement(1, 20, 4, 2);
+    std::vector<double> p(20, .01);
+    p[0] = .95;
+    for (const bool plateau : {true, false}) {
+        auto c = linear();
+        if (plateau) {
+            c.t_hat.fill(10);
+            c.tail_slope = 0;
+            c.n_split    = 2048;
+        }
+        const auto base =
+            plan_unified_two_stage(make_initial_placement(1, 20, 4, 0), c, p, 1024, p, 1024);
+        const auto pd = plan_pd_prefill_verified(shape, c, p, 1024);
+        CHECK(validate_placement_invariants(pd));
+        if (plateau)
+            CHECK(pd.expert_owners == base.expert_owners);
+        else
+            CHECK(evaluate_placement_makespan_us(pd, c, p, 1024) <
+                  evaluate_placement_makespan_us(base, c, p, 1024));
+    }
+}
+
+TEST_CASE("Equal-cost primaries separate correlated experts and reject locally profitable splits") {
+    const auto shape = make_initial_placement(3, 4, 2, 1);
+    const auto c     = linear();
+    const std::array p{.25, .25, .25, .25};
+    const CoactivationTable pairs{{0, 2}, {0, 1, 1, 0}};
+    auto placed = plan_unified_two_stage(shape, c, p, 8, p, 8, pairs);
+    CHECK(placed.expert_owners[0].front() != placed.expert_owners[2].front());
+    // Each 64 -> 32 split beats the single-expert threshold, but both ranks are
+    // already balanced and each additional active expert incurs the plateau cost.
+    const auto verified = plan_pd_prefill_verified(shape, c, p, 256);
+    for (const auto& owners : verified.expert_owners) CHECK(owners.size() == 1);
+}
+
+TEST_CASE("Incremental transfer budget, exact wake, pure ROI and free stale eviction") {
+    auto p = make_initial_placement(1, 12, 4, 1);
+    auto c = linear();
+    IncrementalPlanOptions opts;
+    opts.max_moves = 1;
+    std::vector<double> prob(12, .001);
+    prob[0] = .8;
+    CHECK_FALSE(plan_incremental_bounded(p, c, prob, 15, opts).accepted);
+    auto r = plan_incremental_bounded(p, c, prob, 256, opts);
+    REQUIRE(r.accepted);
+    CHECK(r.plan.transfer_slots == 1);
+    CHECK(r.plan.next_expert_t_wake[0] == 16);
+    p.expert_owners       = r.plan.next_expert_owners;
+    p.expert_t_wake       = r.plan.next_expert_t_wake;
+    p.rank_slot_to_expert = r.plan.next_rank_slot_to_expert;
+    CHECK(validate_placement_invariants(p));
+    CHECK(r.proposed_makespan_us ==
+          doctest::Approx(evaluate_placement_makespan_us(p, c, prob, 256)));
+    opts.max_moves = 0;
+    r              = plan_incremental_bounded(p, c, prob, 1, opts);
+    REQUIRE(r.accepted);
+    CHECK(r.plan.transfer_slots == 0);
+    CHECK(r.evicted_count == 1);
+    CHECK(build_transfer_rounds(r.plan).empty());
+    CHECK(r.plan.next_expert_owners[0].size() == 1);
+    opts.max_moves         = 2;
+    opts.allow_replication = false;
+    prob[1]                = .65;
+    p                      = make_initial_placement(1, 12, 4, 0);
+    const CoactivationTable table{{0, 1}, {0, 1, 1, 0}};
+    auto swap = plan_incremental_bounded(p, c, prob, 128, opts, table);
+    REQUIRE(swap.accepted);
+    CHECK(swap.plan.transfer_slots == 2);
+    opts.slot_tax_us = (swap.pure_gain_us + .01) * opts.amort_horizon / (2 * opts.roi_factor);
+    CHECK_FALSE(plan_incremental_bounded(p, c, prob, 128, opts, table).accepted);
+}
+
+TEST_CASE("Minimum conflict-free transfer rounds keep both swap partners together") {
+    EplbMigrationPlan p;
+    using Kind        = EplbMoveKind;
+    p.moves           = {{Kind::SwapPrimary, 0, 0, 0, 1, 1, 0},
+                         {Kind::Replicate, 2, 2, 0, 0, 3, 4},
+                         {Kind::Replicate, 4, 4, 0, 0, 3, 5},
+                         {Kind::Replicate, 2, 2, 0, 0, 1, 4}};
+    const auto rounds = build_transfer_rounds(p);
+    REQUIRE(rounds.size() == 2);
+    std::size_t total = 0;
+    for (const auto& r : rounds) {
+        std::set<unsigned> src, dst;
+        for (auto a : r.actions) {
+            ++total;
+            CHECK(src.insert(a.src_rank).second);
+            CHECK(dst.insert(a.dst_rank).second);
+            if (a.is_swap_partner) CHECK(src.contains(a.dst_rank));
+        }
+    }
+    CHECK(total == 5);
+}
+
+TEST_CASE("Back two thirds mean cosine handles short and heterogeneous models") {
+    std::vector<std::vector<double>> a{{1, 0}, {1, 1, 0}, {1, 0}}, b{{0, 1}, {0, 1, 1}, {1, 0}};
+    CHECK(compute_back_two_thirds_cosine(a, b) == doctest::Approx(.75));
+    a.resize(2);
+    b.resize(2);
+    CHECK(compute_back_two_thirds_cosine(a, b) == doctest::Approx(.25));
+    a.resize(1);
+    b.resize(1);
+    CHECK(compute_back_two_thirds_cosine(a, b) == 0);
+}
+} // namespace

@@ -1,5 +1,6 @@
 #include "ninfer/engine/control_bus.h"
 
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -21,6 +22,14 @@ struct WireWriter {
     std::vector<std::byte> buf;
 
     void u8(std::uint8_t v) { buf.push_back(static_cast<std::byte>(v)); }
+    void u16(std::uint16_t v) {
+        u8(static_cast<std::uint8_t>(v));
+        u8(static_cast<std::uint8_t>(v >> 8));
+    }
+    void count(std::size_t size) {
+        if (size > UINT32_MAX) throw std::length_error("ControlBus EPLB vector too large");
+        u32(static_cast<std::uint32_t>(size));
+    }
     void u32(std::uint32_t v) {
         for (int i = 0; i < 4; ++i) buf.push_back(static_cast<std::byte>((v >> (i * 8)) & 0xFFU));
     }
@@ -52,6 +61,22 @@ struct WireReader {
     std::uint8_t u8() {
         require(1);
         return static_cast<std::uint8_t>(data[off++]);
+    }
+    bool flag() {
+        const auto value = u8();
+        if (value > 1) throw std::runtime_error("ControlBus invalid flag");
+        return value != 0;
+    }
+    std::uint16_t u16() {
+        const auto lo = u8();
+        return lo | (u8() << 8);
+    }
+    std::size_t count(std::size_t min_bytes) {
+        const auto size = u32();
+        if (size > (data.size() - off) / min_bytes) {
+            throw std::runtime_error("ControlBus truncated EPLB vector");
+        }
+        return size;
     }
     std::uint32_t u32() {
         require(4);
@@ -85,6 +110,71 @@ struct WireReader {
     }
 };
 
+void write_plan(WireWriter& w, const eplb::EplbMigrationPlan& p) {
+    w.u64(p.plan_id);
+    w.u32(p.ep_group_id);
+    w.u32(p.layer_id);
+    w.u64(p.target_epoch);
+    w.u32(p.transfer_slots);
+    w.u64(std::bit_cast<std::uint64_t>(p.expected_gain_us));
+    w.count(p.moves.size());
+    for (const auto& m : p.moves) {
+        w.u8(static_cast<std::uint8_t>(m.kind));
+        w.u32(m.logical_expert_a);
+        w.u16(m.rank_a);
+        w.u32(m.slot_a);
+        w.u32(m.logical_expert_b);
+        w.u16(m.rank_b);
+        w.u32(m.slot_b);
+    }
+    w.count(p.next_expert_owners.size());
+    for (const auto& owners : p.next_expert_owners) {
+        w.count(owners.size());
+        for (auto rank : owners) w.u16(rank);
+    }
+    w.count(p.next_expert_t_wake.size());
+    for (auto wake : p.next_expert_t_wake) w.u32(wake);
+    w.count(p.next_rank_slot_to_expert.size());
+    for (const auto& slots : p.next_rank_slot_to_expert) {
+        w.count(slots.size());
+        for (auto e : slots) w.u32(e);
+    }
+}
+
+void read_plan(WireReader& r, eplb::EplbMigrationPlan& p) {
+    p.plan_id = r.u64();
+    p.ep_group_id = r.u32();
+    p.layer_id = r.u32();
+    p.target_epoch = r.u64();
+    p.transfer_slots = r.u32();
+    p.expected_gain_us = std::bit_cast<double>(r.u64());
+    p.moves.resize(r.count(21));
+    for (auto& m : p.moves) {
+        m.kind = static_cast<eplb::EplbMoveKind>(r.u8());
+        if (m.kind > eplb::EplbMoveKind::EvictReplica) {
+            throw std::runtime_error("ControlBus invalid EPLB move");
+        }
+        m.logical_expert_a = r.u32();
+        m.rank_a = r.u16();
+        m.slot_a = r.u32();
+        m.logical_expert_b = r.u32();
+        m.rank_b = r.u16();
+        m.slot_b = r.u32();
+    }
+    p.next_expert_owners.resize(r.count(4));
+    for (auto& owners : p.next_expert_owners) {
+        owners.resize(r.count(2));
+        for (auto& rank : owners) rank = r.u16();
+    }
+    p.next_expert_t_wake.resize(r.count(4));
+    for (auto& wake : p.next_expert_t_wake) wake = r.u32();
+    p.next_rank_slot_to_expert.resize(r.count(4));
+    for (auto& slots : p.next_rank_slot_to_expert) {
+        slots.resize(r.count(4));
+        for (auto& e : slots) e = r.u32();
+    }
+}
+
 } // namespace
 
 std::vector<std::byte> encode_collective_envelope(const model::CollectiveEnvelope& env) {
@@ -93,6 +183,16 @@ std::vector<std::byte> encode_collective_envelope(const model::CollectiveEnvelop
     w.u64(env.step_id);
     w.u32(env.flight_slot);
     w.u8(env.is_hybrid_step ? 1U : 0U);
+    w.u32(env.global_active_tokens);
+    w.count(env.eplb_directives.size());
+    for (const auto& d : env.eplb_directives) {
+        w.u32(d.ep_group_id);
+        w.u64(d.launch_plan_id);
+        w.u64(d.commit_plan_id);
+        w.u64(d.abort_plan_id);
+        w.u8(d.has_launch_plan);
+        if (d.has_launch_plan) write_plan(w, d.launch_plan);
+    }
     w.u32(static_cast<std::uint32_t>(env.replica_commands.size()));
     for (const auto& cmd : env.replica_commands) {
         w.u64(cmd.step_id);
@@ -238,6 +338,16 @@ model::CollectiveEnvelope decode_collective_envelope(std::span<const std::byte> 
     env.step_id        = r.u64();
     env.flight_slot    = r.u32();
     env.is_hybrid_step = r.u8() != 0;
+    env.global_active_tokens = r.u32();
+    env.eplb_directives.resize(r.count(29));
+    for (auto& d : env.eplb_directives) {
+        d.ep_group_id = r.u32();
+        d.launch_plan_id = r.u64();
+        d.commit_plan_id = r.u64();
+        d.abort_plan_id = r.u64();
+        d.has_launch_plan = r.flag();
+        if (d.has_launch_plan) read_plan(r, d.launch_plan);
+    }
     const std::uint32_t n_cmds = r.u32();
     r.require(n_cmds); // Lower bound sanity before reserve
     env.replica_commands.reserve(n_cmds);
@@ -462,6 +572,15 @@ std::vector<std::byte> encode_step_outcome(const model::StepOutcome& outcome) {
         w.u64(outcome.timing.stage_launch_ns);
         w.u64(outcome.timing.gpu_active_ns);
     }
+    const auto& ack = outcome.eplb_ack;
+    w.u8(ack.active);
+    if (ack.active) {
+        w.u32(ack.ep_group_id);
+        w.u64(ack.ready_plan_id);
+        w.u64(ack.failed_plan_id);
+        w.u8(ack.has_proposed_plan);
+        if (ack.has_proposed_plan) write_plan(w, ack.proposed_plan);
+    }
     return std::move(w.buf);
 }
 
@@ -514,15 +633,22 @@ model::StepOutcome decode_step_outcome(std::span<const std::byte> bytes) {
         }
         out.outputs.push_back(std::move(so));
     }
-    if (r.off < r.data.size()) {
-        if (r.u8() != 0U) {
-            out.timing.present          = true;
-            out.timing.poll_commit_ns   = r.u64();
-            out.timing.schedule_prep_ns = r.u64();
-            out.timing.control_wire_ns  = r.u64();
-            out.timing.stage_launch_ns  = r.u64();
-            out.timing.gpu_active_ns    = r.u64();
-        }
+    if (r.flag()) {
+        out.timing.present          = true;
+        out.timing.poll_commit_ns   = r.u64();
+        out.timing.schedule_prep_ns = r.u64();
+        out.timing.control_wire_ns  = r.u64();
+        out.timing.stage_launch_ns  = r.u64();
+        out.timing.gpu_active_ns    = r.u64();
+    }
+    auto& ack = out.eplb_ack;
+    ack.active = r.flag();
+    if (ack.active) {
+        ack.ep_group_id = r.u32();
+        ack.ready_plan_id = r.u64();
+        ack.failed_plan_id = r.u64();
+        ack.has_proposed_plan = r.flag();
+        if (ack.has_proposed_plan) read_plan(r, ack.proposed_plan);
     }
     return out;
 }

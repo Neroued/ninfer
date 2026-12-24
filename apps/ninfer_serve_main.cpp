@@ -753,6 +753,34 @@ int main(int argc, char** argv) {
         ninfer::log::emit_summary(ninfer::log::Level::Info, "boot", "shutdown_summary",
                                   ninfer::obs::format_shutdown_summary_pretty(ssum),
                                   ninfer::obs::encode_shutdown_summary_json(ssum));
+        if (local_inst != nullptr) {
+            char gbuf[128];
+            std::snprintf(gbuf, sizeof(gbuf), "graph_body_hits=%llu graph_body_misses=%llu",
+                          static_cast<unsigned long long>(local_inst->graph_body_hits()),
+                          static_cast<unsigned long long>(local_inst->graph_body_misses()));
+            ninfer::log::info("serve", gbuf);
+            const auto est = local_inst->eplb_stats();
+            if (dcfg.rank0_options.eplb.mode != ninfer::eplb::EplbMode::Off ||
+                est.steps_observed > 0U || est.calib_cache_hits > 0U ||
+                est.calib_cache_misses > 0U) {
+                char ebuf[256];
+                std::snprintf(
+                    ebuf, sizeof(ebuf),
+                    "eplb_shutdown steps=%llu slow_windows=%llu fast_drifts=%llu proposed=%llu "
+                    "committed=%llu aborted=%llu swaps=%llu replicas=%llu evicts=%llu slots=%llu",
+                    static_cast<unsigned long long>(est.steps_observed),
+                    static_cast<unsigned long long>(est.slow_windows),
+                    static_cast<unsigned long long>(est.fast_drifts),
+                    static_cast<unsigned long long>(est.plans_proposed),
+                    static_cast<unsigned long long>(est.plans_committed),
+                    static_cast<unsigned long long>(est.plans_aborted),
+                    static_cast<unsigned long long>(est.primary_swaps),
+                    static_cast<unsigned long long>(est.replicas_created),
+                    static_cast<unsigned long long>(est.replicas_evicted),
+                    static_cast<unsigned long long>(est.slots_transferred));
+                ninfer::log::info("eplb", ebuf);
+            }
+        }
         return 0;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "ninfer-serve fatal error: %s\n", ex.what());

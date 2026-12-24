@@ -3,6 +3,8 @@
 #include "ninfer/core/log.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <link.h>
 #include <stdexcept>
@@ -137,9 +139,9 @@ void EplbModelHost::initialize(const model::ModelLoadOptions& opt,
         transfer.all_peers_same_node &= peer.locality.node_id == rid.locality.node_id;
     }
     auto channel = eplb::make_expert_transfer_channel(transfer, dev_ctx);
+    const std::size_t staging_bytes = channel->staging_device_bytes();
     if (planner)
-        planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
-                                     channel->staging_device_bytes());
+        planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta, staging_bytes);
     const auto key = calibration_key(dev_ctx.properties(), rid, backend, layers.front().signature);
     eplb::EplbRuntimeConfig cfg;
     cfg.config                   = opt.eplb;
@@ -156,13 +158,31 @@ void EplbModelHost::initialize(const model::ModelLoadOptions& opt,
     runtime_ = std::make_unique<eplb::EplbRuntime>(std::move(cfg), ep_group, std::move(channel),
                                                    nullptr, &dev_ctx);
     for (auto& layer : layers) (void)runtime_->register_layer(std::move(layer));
-    const auto exec = dev_ctx.compute_view();
+    const auto exec   = dev_ctx.compute_view();
+    const auto t_cal0 = std::chrono::steady_clock::now();
     runtime_->finalize_and_calibrate(&exec);
-    if (!rid.ep.rank && !opt.eplb.enable_calibration &&
-        (opt.eplb.calib_cache_dir.empty() || runtime_->stats().calib_cache_misses)) {
-        log::warn(
-            "eplb",
-            "Calibration disabled. Layers without explicit cached curves will only observe routes");
+    const double calib_ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_cal0).count();
+    if (!rid.ep.rank) {
+        const auto st     = runtime_->stats();
+        const auto& c0    = runtime_->curve(0);
+        const auto extra  = opt.eplb.resolved_extra_slots(opt.serving_role);
+        char sbuf[256];
+        std::snprintf(
+            sbuf, sizeof(sbuf),
+            "eplb_startup layers=%u extra_slots=%u calib_ms=%.2f cache_hits=%llu cache_misses=%llu "
+            "t1_us=%.2f n_split=%.1f beta_tail=%.3f staging_mib=%.2f",
+            runtime_->layer_count(), extra, calib_ms,
+            static_cast<unsigned long long>(st.calib_cache_hits),
+            static_cast<unsigned long long>(st.calib_cache_misses), c0.t_hat[0], c0.n_split,
+            c0.beta_tail, static_cast<double>(staging_bytes) / (1024.0 * 1024.0));
+        log::info("eplb", sbuf);
+        if (!opt.eplb.enable_calibration &&
+            (opt.eplb.calib_cache_dir.empty() || st.calib_cache_misses)) {
+            log::warn(
+                "eplb",
+                "Calibration disabled. Layers without explicit cached curves will only observe routes");
+        }
     }
 }
 

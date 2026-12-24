@@ -2,7 +2,7 @@
 #include "compressor_common.cuh"
 #include "shared/sm12x/primitives/mma.cuh"
 
-namespace ninfer::ops::sm12x_attn::csa {
+namespace ninfer::ops::sm12x_attn::csa2 {
 constexpr Format mx  = Format::Mxfp4Group32Ue8m0;
 constexpr Format fp8 = Format::Fp8Group128Ue8m0;
 constexpr Format bf  = Format::None;
@@ -171,4 +171,4 @@ struct Tile {
         }
     }
 };
-} // namespace ninfer::ops::sm12x_attn::csa
+} // namespace ninfer::ops::sm12x_attn::csa2

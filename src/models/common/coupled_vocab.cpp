@@ -199,7 +199,7 @@ Tensor CoupledVocabExecutor::collect(const Tensor& hidden, const Weight& head, s
 void CoupledVocabExecutor::sample_step(
     const Tensor& hidden, const Weight& lm_head, const ops::SamplingConfig* configs_dev,
     const Tensor& logical_positions, const Tensor& live_rows, const Tensor& valid_columns,
-    const Tensor& drafts, bool use_fast_greedy_path, std::int32_t purpose, Tensor& out_tokens,
+    const Tensor& drafts, bool use_fast_greedy_path, ops::SamplePurpose purpose, Tensor& out_tokens,
     Tensor top1_probabilities, WorkspaceArena& workspace, const ExecutionView& exec,
     const ops::LogprobOutputs* logprobs, SamplingConfigScope config_scope) const {
     const std::int32_t B = hidden.ne[1];
@@ -230,7 +230,7 @@ void CoupledVocabExecutor::propose_top1(const Tensor& hidden, const Weight& lm_h
                                         Tensor& out_tokens, WorkspaceArena& workspace,
                                         const ExecutionView& exec) const {
     sample_step(hidden, lm_head, nullptr, logical_positions, live_rows, Tensor{}, Tensor{}, true,
-                ops::kSamplePurposeDecode, out_tokens, Tensor{}, workspace, exec, nullptr);
+                ops::SamplePurpose::Decode, out_tokens, Tensor{}, workspace, exec, nullptr);
 }
 
 void CoupledVocabExecutor::verify_and_accept(

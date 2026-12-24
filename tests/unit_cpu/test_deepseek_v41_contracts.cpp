@@ -1,8 +1,8 @@
-#include "common/attention/csa_operands.h"
+#include "common/attention/csa2_operands.h"
 #include "common/moe/operands.h"
 #include "common/residual/engram_operands.h"
 #include "common/residual/mhc_operands.h"
-#include "common/testing/attention/csa_reference.h"
+#include "common/testing/attention/csa2_reference.h"
 #include "common/testing/base/reference.h"
 #include "common/testing/linear/reference.h"
 #include "common/testing/moe/reference.h"
@@ -10,7 +10,7 @@
 #include "common/testing/residual/mhc_reference.h"
 #include "ninfer/artifact/formats.h"
 #include "ninfer/context/schema.h"
-#include "ninfer/ops/attention/csa.h"
+#include "ninfer/ops/attention/csa2.h"
 #include "ninfer/ops/moe/routing.h"
 #include "ninfer/ops/residual/engram.h"
 #include "ninfer/ops/residual/mhc.h"
@@ -698,18 +698,18 @@ TEST_CASE("dsv41: DSpark Markov logits, pre-norm confidence_head & exact lossles
     std::vector<std::uint16_t> m_emb(static_cast<std::size_t>(B * R), float_to_bf16_bits_rn(0.5F));
     std::vector<std::uint16_t> m_head(static_cast<std::size_t>(V * R), float_to_bf16_bits_rn(0.25F));
     std::vector<double> m_out;
-    reference_dspark_markov_logits_f64(base_logits, m_emb, m_head, V, R, B, m_out);
+    reference_markov_logits_f64(base_logits, m_emb, m_head, V, R, B, m_out);
     CHECK(m_out[0] == doctest::Approx(1.0 + 8 * 0.5 * 0.25).epsilon(1e-12));
 
     std::vector<std::uint16_t> pre_norm_h(static_cast<std::size_t>(B * H), float_to_bf16_bits_rn(2.0F));
     std::vector<double> proj(static_cast<std::size_t>(H + R), 0.1);
     std::vector<double> conf;
-    reference_dspark_confidence_head_f64(pre_norm_h, m_emb, proj, H, R, B, conf);
+    reference_markov_confidence_head_f64(pre_norm_h, m_emb, proj, H, R, B, conf);
     CHECK(conf[0] == doctest::Approx(H * 2.0 * 0.1 + R * 0.5 * 0.1).epsilon(1e-12));
 
     // 2. Exact speculative rejection sampling: RNG step_nonce decoupling + exact target distribution preservation!
-    const double u_a = reference_dspark_uniform_f64(12345ULL, 77, kSamplePurposeSpeculativeAccept, 0);
-    const double u_b = reference_dspark_uniform_f64(12345ULL, 77, kSamplePurposeSpeculativeAccept, 1);
+    const double u_a = reference_exact_uniform_f64(12345ULL, 77, SamplePurpose::SpeculativeAccept, 0);
+    const double u_b = reference_exact_uniform_f64(12345ULL, 77, SamplePurpose::SpeculativeAccept, 1);
     CHECK(u_a != u_b);
 
     // 1-step Monte Carlo unbiasedness check: P = [0.10, 0.20, 0.30, 0.40], Q = [0.40, 0.30, 0.20, 0.10]
@@ -718,7 +718,7 @@ TEST_CASE("dsv41: DSpark Markov logits, pre-norm confidence_head & exact lossles
     std::array<std::int64_t, 4> counts     = {0, 0, 0, 0};
     constexpr int kTrials                  = 40000;
     for (int trial = 0; trial < kTrials; ++trial) {
-        const double uq = reference_dspark_uniform_f64(999ULL, 0, kSamplePurposeDSparkProposal,
+        const double uq = reference_exact_uniform_f64(999ULL, 0, SamplePurpose::MarkovProposal,
                                                        static_cast<std::uint64_t>(trial));
         std::int32_t draft = 3;
         double cdf         = 0.0;
@@ -730,7 +730,7 @@ TEST_CASE("dsv41: DSpark Markov logits, pre-norm confidence_head & exact lossles
             }
         }
         const std::array<std::int32_t, 1> drafts = {draft};
-        const auto res = reference_dspark_accept_exact_f64(
+        const auto res = reference_accept_exact_f64(
             target_p, proposal_q, drafts, 4, 1, 10, 7777ULL, static_cast<std::uint64_t>(trial), false);
         counts[static_cast<std::size_t>(res.licensed_tokens[0])] += 1;
     }

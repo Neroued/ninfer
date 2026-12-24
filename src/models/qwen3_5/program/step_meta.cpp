@@ -381,7 +381,7 @@ void Qwen35StepExecutor::execute_zero_source_non_spec(const GpuStepContext& ctx,
         const auto lp = make_batched_logprob_outputs(si.max_samp, 1, si.domain_any_lp);
         st.vocab_exec->sample_step(zh, st.weights.output_head.weight,
                                    si.domain_any_ms ? sc_dev : nullptr, zpos, zlive, Tensor{},
-                                   Tensor{}, !si.domain_any_ms, ops::kSamplePurposePrefill, zout,
+                                   Tensor{}, !si.domain_any_ms, ops::SamplePurpose::Prefill, zout,
                                    Tensor{}, ws, exec, lp.enabled() ? &lp : nullptr);
     }
 }

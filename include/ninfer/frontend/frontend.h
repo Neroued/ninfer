@@ -56,7 +56,7 @@ struct PreparedPrompt {
     std::optional<std::uint32_t> rewrite_recovery_frontier{};
     std::shared_ptr<const ToolCallOutputContract> tool_contract{};
     std::uint64_t namespace_id = 0;
-    std::optional<OutputConstraint> constraint{};
+    std::optional<text::OutputConstraint> constraint{};
     std::string reasoning_close;
     std::string continuation;
     bool starts_in_reasoning       = false;

@@ -19,14 +19,14 @@ inline constexpr std::int32_t kSamplerCandidateCap         = 20;
 inline constexpr std::int32_t kSparseSpeculativeCandidates = 16;
 
 // Counter-based RNG subkey. Distinct purposes keep draws at the same logical position separate.
-enum SamplePurpose : std::int32_t {
-    kSamplePurposePrefill               = 0,
-    kSamplePurposeDecode                = 1,
-    kSamplePurposeSpeculativeAccept     = 2,
-    kSamplePurposeSpeculativeCorrection = 3,
-    kSamplePurposeSpeculativeBonus      = 4,
-    kSamplePurposeDFlash2Proposal       = 5,
-    kSamplePurposeDSparkProposal        = 6,
+enum class SamplePurpose : std::int32_t {
+    Prefill               = 0,
+    Decode                = 1,
+    SpeculativeAccept     = 2,
+    SpeculativeCorrection = 3,
+    SpeculativeBonus      = 4,
+    DFlashProposal        = 5,
+    MarkovProposal        = 6,
 };
 
 // Bit-packed vocabulary grammar mask (1 bit = allowed, 0 = masked out).
@@ -116,12 +116,12 @@ void vocabulary_candidates(const Tensor& logits, std::int32_t token_begin,
 // top1_probabilities: optional Device FP32 [B] (requires KeysWithLse input when non-empty).
 // live_rows: optional Device I32 [B] (0/1). Inactive rows write 0 without reading inputs.
 void sample_vocabulary_candidates(const Tensor& candidates, const SamplingConfig* configs,
-                                  const Tensor& logical_positions, std::int32_t purpose,
+                                  const Tensor& logical_positions, SamplePurpose purpose,
                                   Tensor& output, Tensor top1_probabilities,
                                   const Tensor& live_rows, const ExecutionView& exec);
 
 void sample_vocabulary_candidates(const Tensor& candidates, const SamplingConfig* configs,
-                                  const Tensor& logical_positions, std::int32_t purpose,
+                                  const Tensor& logical_positions, SamplePurpose purpose,
                                   Tensor& output, const LogprobOutputs& logprobs,
                                   const Tensor& live_rows, const ExecutionView& exec);
 
@@ -215,11 +215,11 @@ void increment_token_counts_batch(const Tensor& token_ids, const Tensor& valid_c
                                   const ExecutionView& exec);
 
 // ============================================================================
-// DSpark Draft Head & Exact Speculative Rejection Sampling
+// Markov Draft Head & Exact Speculative Rejection Sampling
 // ============================================================================
 
-// Workspace sizing for dspark_markov_candidates over [1, max_batch] rows.
-[[nodiscard]] std::size_t dspark_markov_candidates_workspace_capacity_bytes(
+// Workspace sizing for markov_logits_candidates over [1, max_batch] rows.
+[[nodiscard]] std::size_t markov_logits_candidates_workspace_capacity_bytes(
     std::int32_t physical_rows, std::int32_t max_batch, std::int32_t candidates,
     CandidateFormat format = CandidateFormat::Keys);
 
@@ -233,21 +233,21 @@ void increment_token_counts_batch(const Tensor& token_ids, const Tensor& valid_c
 //   step_index:    current draft step in [0, D] for penalty overlay (0 when drafts empty)
 //   live_rows:     optional Device I32 [B] (0/1); inactive rows emit empty sentinel keys
 //   out:           contiguous Device I64 [K + (has_lse ? 1 : 0), 1, B], K in {1, 20}
-void dspark_markov_candidates(const Tensor& base_logits, const Tensor& markov_embed,
+void markov_logits_candidates(const Tensor& base_logits, const Tensor& markov_embed,
                               const Weight& markov_head, std::int32_t token_begin,
                               std::int32_t token_domain, const SamplingConfig* configs,
                               const Tensor& drafts, std::int32_t step_index,
                               const Tensor& live_rows, CandidateFormat format, Tensor& out,
                               WorkspaceArena& workspace, const ExecutionView& exec);
 
-// DSpark pre-norm confidence head (zero workspace, Graph-safe):
+// Markov pre-norm confidence head (zero workspace, Graph-safe):
 //   out_confidence[c] = sum_i FP32(proj[i]) * FP32(hidden[i, c])
 //                     + sum_j FP32(proj[H + j]) * FP32(markov_embeds[j, c])
 //   hidden:         contiguous Device BF16 [H, K, B] (or [H, N]) — MUST be pre-post_norm collapsed state
 //   markov_embeds:  contiguous Device BF16 [rank, K, B] (or [rank, N]) matching outer shape of hidden
 //   proj:           contiguous Device FP32 or BF16 [H + rank]
 //   out_confidence: contiguous Device FP32 [K, B] (or [N])
-void dspark_confidence_head(const Tensor& hidden, const Tensor& markov_embeds, const Tensor& proj,
+void markov_confidence_head(const Tensor& hidden, const Tensor& markov_embeds, const Tensor& proj,
                             Tensor& out_confidence, const ExecutionView& exec);
 
 // Exact lossless speculative rejection sampling for arbitrary proposal distribution Q with

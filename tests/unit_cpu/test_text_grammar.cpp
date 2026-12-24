@@ -12,9 +12,9 @@
 #include <vector>
 
 namespace {
-using ninfer::ConstraintCacheAccess;
-using ninfer::ConstraintOutputBranch;
-using ninfer::OutputConstraint;
+using ninfer::text::ConstraintCacheAccess;
+using ninfer::text::ConstraintOutputBranch;
+using ninfer::text::OutputConstraint;
 using ninfer::RequestError;
 using ninfer::RequestErrorKind;
 using namespace ninfer::text;
@@ -502,8 +502,8 @@ TEST_CASE("fill_grammar_masks_batch fills multiple sessions in parallel and repo
     vocab.emplace_back(""); // EOS=128
     ninfer::text::GrammarCompiler compiler(vocab, {128}, 1024 * 1024, /*compiler_threads=*/2);
 
-    ninfer::OutputConstraint c1{ninfer::OutputConstraintKind::Choice, "", {"yes", "no"}};
-    ninfer::OutputConstraint c2{ninfer::OutputConstraintKind::Choice, "", {"ok", "err"}};
+    ninfer::text::OutputConstraint c1{ninfer::text::OutputConstraintKind::Choice, "", {"yes", "no"}};
+    ninfer::text::OutputConstraint c2{ninfer::text::OutputConstraintKind::Choice, "", {"ok", "err"}};
     auto s1 = compiler.compile(c1, "", "");
     auto s2 = compiler.compile(c2, "", "");
     const std::size_t w = s1->mask_words();

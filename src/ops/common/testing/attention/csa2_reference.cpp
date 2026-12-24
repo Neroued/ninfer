@@ -1,4 +1,4 @@
-#include "common/testing/attention/csa_reference.h"
+#include "common/testing/attention/csa2_reference.h"
 #include "common/testing/linear/reference.h"
 
 #include <algorithm>

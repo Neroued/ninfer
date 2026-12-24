@@ -263,7 +263,7 @@ TEST_CASE("Cross-replica VTP exchanges one list of keys per column for all sampl
                 ops::LogprobOutputs lp{.sampled_logprobs = p};
                 CoupledVocabExecutor(cfg).sample_step(
                     hidden.slice(1, rank * B, B), reference ? full : heads[rank],
-                    dev_cfg + rank * B, pos, {}, valid, drafts, false, ops::kSamplePurposeDecode,
+                    dev_cfg + rank * B, pos, {}, valid, drafts, false, ops::SamplePurpose::Decode,
                     out, format == KeysWithLse ? p : Tensor{}, reference ? ref_ws : ws, f.exec,
                     format == KeysWithLogprobLse ? &lp : nullptr, SamplingConfigScope::Portable);
             };
@@ -518,7 +518,7 @@ TEST_CASE(
                 out = out.view({W * B}).slice(0, 0, B);
                 executor.sample_step(hidden.slice(1, 0, B), heads[r],
                                      raw ? nullptr : configs + B * r, pos, {}, {}, {}, false,
-                                     ops::kSamplePurposeDecode, out,
+                                     ops::SamplePurpose::Decode, out,
                                      raw ? prob.slice(1, r, 1) : Tensor{}, ws, f.exec);
             }
         });

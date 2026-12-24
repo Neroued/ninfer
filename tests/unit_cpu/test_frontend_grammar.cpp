@@ -254,7 +254,7 @@ TEST_CASE("T-01: Qwen XGrammar tool constraints (none/required/specific/strict/p
 
         engine::RequestSpec rspec;
         rspec.prompt_tokens   = {1, 2, 3};
-        rspec.constraint      = OutputConstraint::json_object();
+        rspec.constraint      = text::OutputConstraint::json_object();
         rspec.grammar_session = std::move(sess);
         // Must succeed WITHOUT throwing "GrammarCompiler is null" because pre-compiled session is moved in!
         CHECK_NOTHROW((void)core.submit(std::move(rspec)));
@@ -435,11 +435,11 @@ TEST_CASE("Qwen4 grammar exposes framing IDs and separates parallel call dialect
         const auto& dialect = prompt == &qwen4 ? grammar : qwen3_grammar;
         auto tight = dialect->compile(*prompt);
         REQUIRE(tight != nullptr);
-        CHECK(tight->observation().cache == ConstraintCacheAccess::Built);
+        CHECK(tight->observation().cache == text::ConstraintCacheAccess::Built);
         CHECK(accepts(*tight, call + call) == (prompt == &qwen4));
         auto spaced = dialect->compile(*prompt);
         REQUIRE(spaced != nullptr);
-        CHECK(spaced->observation().cache == ConstraintCacheAccess::Hit);
+        CHECK(spaced->observation().cache == text::ConstraintCacheAccess::Hit);
         CHECK(accepts(*spaced, call + "\n" + call));
     }
 
@@ -494,7 +494,7 @@ TEST_CASE("Eight simultaneous cold GLM tool schemas produce independent cached m
         auto session = tasks[i].get();
         REQUIRE(session);
         session->wait_ready();
-        CHECK(session->observation().cache == ConstraintCacheAccess::Built);
+        CHECK(session->observation().cache == text::ConstraintCacheAccess::Built);
         const auto call = [](std::size_t value) {
             return "<tool_call>calc<arg_key>x</arg_key><arg_value>" + std::to_string(value) +
                    "</arg_value></tool_call>";
@@ -502,7 +502,7 @@ TEST_CASE("Eight simultaneous cold GLM tool schemas produce independent cached m
         CHECK(accepts_sequence(*session, call(i)));
         auto cached = grammar->compile_async(prompts[i]);
         REQUIRE(cached->is_ready());
-        CHECK(cached->observation().cache == ConstraintCacheAccess::Hit);
+        CHECK(cached->observation().cache == text::ConstraintCacheAccess::Hit);
         CHECK_FALSE(accepts_sequence(*cached, call((i + 1) % prompts.size())));
     }
 }
@@ -638,7 +638,7 @@ TEST_CASE("T-04: GLM XGrammar tool constraints (kGlmXML, StringDispatch, GlmTool
             auto s2 = grammar->compile(pp_none);
             CHECK_FALSE(accepts_sequence(*s2, "<tool_call>", false));
         }
-        req.constraint = OutputConstraint::choice({"yes", "no"});
+        req.constraint = text::OutputConstraint::choice({"yes", "no"});
         {
             auto sc = grammar->compile(fe->prepare_prompt(req));
             REQUIRE(sc != nullptr);
@@ -648,7 +648,7 @@ TEST_CASE("T-04: GLM XGrammar tool constraints (kGlmXML, StringDispatch, GlmTool
         }
 
         // Combined json_object + auto tools -> Union(json, tools); required -> tools only.
-        req.constraint       = OutputConstraint::json_object();
+        req.constraint       = text::OutputConstraint::json_object();
         req.tool_choice.mode = ToolChoiceMode::Auto;
         {
             const auto pp_u = fe->prepare_prompt(req);

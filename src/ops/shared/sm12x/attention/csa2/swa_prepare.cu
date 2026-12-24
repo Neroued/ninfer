@@ -1,6 +1,6 @@
 #include "shared/sm12x/attention/csa2/swa_launch.h"
 
-#include "common/attention/csa_operands.h"
+#include "common/attention/csa2_operands.h"
 #include "common/base/operands.h"
 #include "cuda_bridge.h"
 #include "shared/cuda/primitives/convert.cuh"
@@ -22,7 +22,7 @@ namespace {
 
 using BF = __nv_bfloat16;
 
-constexpr float kCsa2Fp8MinAmax = 1e-4F; // Matches inference/kernel.py:76 & csa_reference.cpp:70
+constexpr float kCsa2Fp8MinAmax = 1e-4F; // Matches inference/kernel.py:76 & csa2_reference.cpp:70
 constexpr int kMaxHostFreqPairs = 64;    // Covers rotary_dim <= 128 (DeepSeek-V4.1 uses 64 => 32 pairs)
 constexpr float kTwoPiF         = 6.2831853071795864769F;
 constexpr double kInvTwoPiD     = 0.15915494309189533577;

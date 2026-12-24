@@ -449,7 +449,7 @@ public:
         // output constraints combined with active tools).
         if (pp.constraint.has_value() && pp.tool_contract && !pp.tool_contract->tools.empty()) {
             const auto k = pp.constraint->kind;
-            if (k != OutputConstraintKind::JsonObject && k != OutputConstraintKind::JsonSchema) {
+            if (k != text::OutputConstraintKind::JsonObject && k != text::OutputConstraintKind::JsonSchema) {
                 throw RequestError(RequestErrorKind::UnsupportedOutputCombination,
                                    "active tools can only be combined with json_object or "
                                    "json_schema response_format");
@@ -885,8 +885,8 @@ private:
             if (qwen4) {
                 const auto effort = rdoc.root().find("reasoning_effort").try_string();
                 if (request.reasoning_effort && effort &&
-                    protocol::detail::canonical_effort(*request.reasoning_effort) !=
-                        protocol::detail::canonical_effort(*effort))
+                    protocol::canonical_effort(*request.reasoning_effort) !=
+                        protocol::canonical_effort(*effort))
                     throw RequestError(RequestErrorKind::ConflictingPromptOptions,
                                        "conflicting reasoning_effort values");
                 const auto check_bool = [&](std::string_view key, std::optional<bool> option) {

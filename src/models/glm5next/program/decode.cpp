@@ -494,13 +494,13 @@ void Glm5NextStepExecutor::run_decode_split_head(const EnvelopeSyncInfo& si,
                 st.vocab_exec->sample_step(z_norm, st.weights.output_head.weight,
                                            fast_g ? nullptr : b.view.sampling_configs, z_pos,
                                            z_live, Tensor{}, Tensor{}, fast_g,
-                                           ops::kSamplePurposeDecode, z_out, Tensor{}, ws, exec,
+                                           ops::SamplePurpose::Decode, z_out, Tensor{}, ws, exec,
                                            lp.enabled() ? &lp : nullptr, b.config_scope);
             } else {
                 st.vocab_exec->sample_step(
                     z_norm, st.weights.output_head.weight,
                     fast_g ? nullptr : b.view.sampling_configs, b.view.base_positions,
-                    b.view.live_rows, Tensor{}, Tensor{}, fast_g, ops::kSamplePurposeDecode, z_out,
+                    b.view.live_rows, Tensor{}, Tensor{}, fast_g, ops::SamplePurpose::Decode, z_out,
                     Tensor{}, ws, exec, lp.enabled() ? &lp : nullptr, b.config_scope);
             }
             return;
@@ -527,7 +527,7 @@ void Glm5NextStepExecutor::run_decode_split_head(const EnvelopeSyncInfo& si,
             const auto lp_pad = make_batched_logprob_outputs(Bs, 1, b.any_lp);
             st.vocab_exec->sample_step(
                 nh_pad, st.weights.output_head.weight, fast_g ? nullptr : b.view.sampling_configs,
-                pos_pad, liv_pad, Tensor{}, Tensor{}, fast_g, ops::kSamplePurposeDecode, out_pad,
+                pos_pad, liv_pad, Tensor{}, Tensor{}, fast_g, ops::SamplePurpose::Decode, out_pad,
                 Tensor{}, ws, exec, lp_pad.enabled() ? &lp_pad : nullptr, b.config_scope);
             copy_bytes_async(out_b.memory_span(),
                              out_pad.const_memory_span().subspan(0, out_b.bytes()), exec);
@@ -535,7 +535,7 @@ void Glm5NextStepExecutor::run_decode_split_head(const EnvelopeSyncInfo& si,
             st.vocab_exec->sample_step(norm_b, st.weights.output_head.weight,
                                        fast_g ? nullptr : b.view.sampling_configs,
                                        b.view.base_positions, b.view.live_rows, Tensor{}, Tensor{},
-                                       fast_g, ops::kSamplePurposeDecode, out_b, Tensor{}, ws, exec,
+                                       fast_g, ops::SamplePurpose::Decode, out_b, Tensor{}, ws, exec,
                                        lp.enabled() ? &lp : nullptr, b.config_scope);
         }
         Tensor ltok_mut = b.ltok_t;

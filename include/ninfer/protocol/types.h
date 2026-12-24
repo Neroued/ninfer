@@ -131,14 +131,10 @@ struct ResponseInputItem {
     std::string json_utf8;
 };
 
-namespace detail {
-
 // Only template kwargs accept the model-native spelling. Public effort fields stay strict.
 constexpr std::string_view canonical_effort(std::string_view value) noexcept {
     return value == "off" ? "none" : value;
 }
-
-} // namespace detail
 
 struct CanonicalRequest {
     ApiFormat api = ApiFormat::OpenAiChat;
@@ -159,7 +155,7 @@ struct CanonicalRequest {
     std::vector<ToolDefinition> tools{};
     ToolChoice tool_choice{};
     std::optional<ToolStrictLevel> tool_constraints{};
-    std::optional<OutputConstraint> constraint{};
+    std::optional<text::OutputConstraint> constraint{};
     SamplingParams sampling{};
     std::optional<std::string> previous_response_id{};
     std::vector<ResponseInputItem> input_items{};

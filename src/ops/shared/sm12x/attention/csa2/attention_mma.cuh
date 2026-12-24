@@ -291,7 +291,7 @@ __device__ __forceinline__ CompSlotPtrs comp_ptrs_from_table(const Csa2AttnArgs&
 }
 
 // Overflow-safe, NaN-free online softmax update for arbitrary (possibly empty) tiles.
-__device__ __forceinline__ float update_csa_softmax(OnlineSoftmaxRow& state, float tile_max,
+__device__ __forceinline__ float update_csa2_softmax(OnlineSoftmaxRow& state, float tile_max,
                                                     float scale_log2) {
     if (tile_max == kNegInf) { return 1.0F; }
     const float prev = state.maximum;
@@ -965,8 +965,8 @@ __global__ __launch_bounds__(32 * Parts * HeadGroups, MinBlocks) void csa2_atten
             }
 
             const float alpha[2] = {
-                update_csa_softmax(state[0], common::warp_max<4>(maximum[0]), scale_log2),
-                update_csa_softmax(state[1], common::warp_max<4>(maximum[1]), scale_log2),
+                update_csa2_softmax(state[0], common::warp_max<4>(maximum[0]), scale_log2),
+                update_csa2_softmax(state[1], common::warp_max<4>(maximum[1]), scale_log2),
             };
             __syncwarp();
 
@@ -1797,7 +1797,7 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_fp
                 maximum     = fmaxf(maximum, fmaxf(v0, v1));
             }
             const float alpha =
-                update_csa_softmax(my_state, common::warp_max<4>(maximum), scale_log2);
+                update_csa2_softmax(my_state, common::warp_max<4>(maximum), scale_log2);
             __syncwarp();
             float sum = 0.0F;
 #pragma unroll
@@ -2491,7 +2491,7 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_hy
                 maximum     = fmaxf(maximum, fmaxf(v0, v1));
             }
             const float alpha =
-                update_csa_softmax(my_state, common::warp_max<4>(maximum), scale_log2);
+                update_csa2_softmax(my_state, common::warp_max<4>(maximum), scale_log2);
             __syncwarp();
             float sum = 0.0F;
 #pragma unroll

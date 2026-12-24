@@ -25,4 +25,11 @@ make_nccl_comm_plugin(std::string_view label = "nccl");
 [[nodiscard]] std::shared_ptr<TransferBackendPlugin> make_rdma_gdr_transfer_plugin();
 [[nodiscard]] std::shared_ptr<TransferBackendPlugin> make_rdma_staged_transfer_plugin();
 
+[[nodiscard]] std::shared_ptr<MoeBackendPlugin> make_local_resident_moe_plugin();
+[[nodiscard]] std::shared_ptr<MoeBackendPlugin> make_local_offload_moe_plugin();
+[[nodiscard]] std::shared_ptr<MoeBackendPlugin>
+make_ep_varlen_a2a_moe_plugin(int default_priority = 150);
+[[nodiscard]] std::shared_ptr<MoeBackendPlugin>
+make_ep_dense_agrs_moe_plugin(int default_priority = 100);
+
 } // namespace ninfer::comm::detail

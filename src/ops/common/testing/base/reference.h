@@ -4,6 +4,7 @@
 #include "ninfer/ops/normalization.h"
 #include "ninfer/ops/rope.h"
 #include "ninfer/ops/sampling.h"
+#include "ninfer/ops/sampling.h"
 #include "common/testing/linear/reference.h"
 
 #include <cstdint>
@@ -51,33 +52,33 @@ void reference_rope_1d_f64(std::span<const std::uint16_t> x_bf16,
                            std::int32_t heads, const RopeSpec& spec,
                            std::span<const float> inv_freq, std::vector<double>& out_f64);
 
-// Pure FP64 DSpark Markov logits: out[v, b] = base_logits[v, b] + dot(markov_head[v,:], markov_embed[:,b]).
-void reference_dspark_markov_logits_f64(std::span<const double> base_logits,
+// Pure FP64 Markov logits: out[v, b] = base_logits[v, b] + dot(markov_head[v,:], markov_embed[:,b]).
+void reference_markov_logits_f64(std::span<const double> base_logits,
                                         std::span<const std::uint16_t> markov_embed_bf16,
                                         std::span<const std::uint16_t> markov_head_bf16,
                                         std::int32_t vocab_size, std::int32_t rank,
                                         std::int32_t batch_size, std::vector<double>& out_f64);
 
-// Pure FP64 DSpark pre-norm confidence head: dot(proj, concat(pre_norm_hidden, markov_embed)).
-void reference_dspark_confidence_head_f64(std::span<const std::uint16_t> hidden_bf16,
+// Pure FP64 Markov pre-norm confidence head: dot(proj, concat(pre_norm_hidden, markov_embed)).
+void reference_markov_confidence_head_f64(std::span<const std::uint16_t> hidden_bf16,
                                           std::span<const std::uint16_t> markov_embeds_bf16,
                                           std::span<const double> proj_f64, std::int32_t hidden,
                                           std::int32_t rank, std::int32_t columns,
                                           std::vector<double>& out_f64);
 
 // Deterministic counter-based uniform draw in [0, 1) keyed by (seed, pos, purpose, step_nonce).
-[[nodiscard]] double reference_dspark_uniform_f64(std::uint64_t seed, std::int32_t pos,
-                                                  std::int32_t purpose,
-                                                  std::uint64_t step_nonce) noexcept;
+[[nodiscard]] double reference_exact_uniform_f64(std::uint64_t seed, std::int32_t pos,
+                                                 SamplePurpose purpose,
+                                                 std::uint64_t step_nonce) noexcept;
 
 // Pure FP64 exact lossless speculative rejection sampling reference (min(1, P/Q) + normalized (P-Q)+).
-struct DSparkAcceptResult {
+struct ExactAcceptResult {
     std::vector<std::int32_t> licensed_tokens; // [count]
     std::int32_t licensed_count = 0;           // in [1, D + 1]
     bool rejected               = false;
 };
 
-DSparkAcceptResult reference_dspark_accept_exact_f64(
+ExactAcceptResult reference_accept_exact_f64(
     std::span<const double> target_probs, std::span<const double> proposal_probs,
     std::span<const std::int32_t> drafts, std::int32_t vocab_size, std::int32_t current_extent,
     std::int32_t base_position, std::uint64_t seed, std::uint64_t step_nonce, bool greedy);

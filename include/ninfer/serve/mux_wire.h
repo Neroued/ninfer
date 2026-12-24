@@ -36,7 +36,7 @@ struct MuxPrefillRequest {
     std::uint32_t max_output_tokens = 1;
     std::string traceparent;
     model::SamplingConfig sampling{};
-    std::optional<OutputConstraint> constraint{};
+    std::optional<text::OutputConstraint> constraint{};
     std::vector<context::MultimodalTag> mm_tags{};
     std::string reasoning_close;
     std::string continuation;
@@ -97,7 +97,7 @@ struct MuxDecodeRequest {
     std::string traceparent;
     bool is_unified_direct = false;
     model::SamplingConfig sampling{};
-    std::optional<OutputConstraint> constraint{};
+    std::optional<text::OutputConstraint> constraint{};
     std::vector<context::MultimodalTag> mm_tags{};
     std::string reasoning_close;
     std::string continuation;

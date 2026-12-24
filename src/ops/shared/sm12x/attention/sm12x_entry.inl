@@ -1,7 +1,7 @@
 #include "ninfer/ops/attention/indexer.h"
 #include "ninfer/ops/attention/kpool_mla.h"
-#include "ninfer/ops/attention/csa.h"
-#include "common/attention/csa_operands.h"
+#include "ninfer/ops/attention/csa2.h"
+#include "common/attention/csa2_operands.h"
 #include "shared/sm12x/attention/csa2/indexer_plan.cuh"
 #include "shared/sm12x/attention/csa2/attention_launch.h"
 #include "shared/sm12x/attention/csa2/swa_launch.h"
@@ -1018,7 +1018,7 @@ std::size_t csa2_sparse_indexer_workspace_capacity_bytes(Csa2IndexerGeometry geo
     auto bytes = common::compute_csa2_indexer_workspace_bytes(
         geometry, index_k_quant, batch_size, min_tokens, max_tokens, sms);
     if (geometry.top_k == 512 && index_k_quant != context::KvQuantFormat::None) {
-        bytes += sm12x_attn::csa::pipeline_bytes(std::size_t(batch_size) * max_tokens, sms);
+        bytes += sm12x_attn::csa2::pipeline_bytes(std::size_t(batch_size) * max_tokens, sms);
     }
     return bytes;
 }

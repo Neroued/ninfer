@@ -10,7 +10,7 @@
 #include <string>
 #include <string_view>
 
-namespace ninfer::router_service {
+namespace ninfer::router {
 
 enum class RouterHaRole : std::uint8_t {
     Active,
@@ -86,4 +86,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-} // namespace ninfer::router_service
+} // namespace ninfer::router

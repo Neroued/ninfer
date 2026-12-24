@@ -1,3 +1,4 @@
+#include "comm/internal_plugins.h"
 #include "comm/moe/moe_spec_helpers.h"
 #include "ninfer/comm/moe.h"
 #include "ninfer/core/context_bridge.h"
@@ -259,8 +260,12 @@ public:
 
 } // namespace
 
+namespace detail {
+
 std::shared_ptr<MoeBackendPlugin> make_local_resident_moe_plugin() {
     return std::make_shared<LocalResidentMoePlugin>();
 }
+
+} // namespace detail
 
 } // namespace ninfer::comm

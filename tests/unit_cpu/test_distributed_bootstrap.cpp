@@ -292,7 +292,7 @@ TEST_CASE("ProcessLauncher + ShmControlBus + NodeProxy SIGKILL fault injection &
     }
     REQUIRE(sess != nullptr);
 
-    net::MuxRemoteControlTransport remote_tx;
+    distributed::MuxRemoteControlTransport remote_tx;
     remote_tx.attach_node_session(1, sess);
     engine::HierarchicalControlBus hbus(2, &local_shm, {0}, &remote_tx, {{1, {1}}});
 
@@ -562,7 +562,7 @@ TEST_CASE("DistributedExecutionDriver two-tier control plane: split outcomes, re
             s->send_response(net::HttpResponse{404, "text/plain", {}, "nope"});
         },
         [&](std::shared_ptr<net::MuxSession> s) {
-            net::MuxRemoteControlTransport::bind_proxy_session(proxy, s);
+            distributed::MuxRemoteControlTransport::bind_proxy_session(proxy, s);
             srv_sess = std::move(s);
         });
     srv.start();
@@ -576,7 +576,7 @@ TEST_CASE("DistributedExecutionDriver two-tier control plane: split outcomes, re
 
     net::MuxClient mux_client(1);
     auto cli_sess = mux_client.connect("127.0.0.1", srv.port(), "/internal/mux", {}, 2000);
-    net::MuxRemoteControlTransport remote_tx;
+    distributed::MuxRemoteControlTransport remote_tx;
     remote_tx.attach_node_session(1, cli_sess);
     engine::HierarchicalControlBus hbus(2, nullptr, {}, &remote_tx, {{1, {1}}});
 

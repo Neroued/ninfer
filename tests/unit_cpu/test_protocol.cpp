@@ -260,7 +260,7 @@ TEST_CASE("Anthropic format constrains generation and leaves counting prompt-onl
 }
 
 TEST_CASE("Structured output controls are exclusive and validated on all generation APIs") {
-    using ninfer::OutputConstraint;
+    using ninfer::text::OutputConstraint;
     const auto chat = [](const std::string& extra) {
         return parse_openai_chat_request(R"({"messages":[{"role":"user","content":"x"}],)" + extra +
                                          "}");
@@ -903,7 +903,7 @@ TEST_CASE("Protocol parsers handle OpenAI Chat, Completions, Responses chaining,
         REQUIRE(req.tools.size() == 1);
         CHECK(req.tools[0].name == "get_weather");
         REQUIRE(req.constraint.has_value());
-        CHECK(req.constraint->kind == ninfer::OutputConstraintKind::JsonSchema);
+        CHECK(req.constraint->kind == ninfer::text::OutputConstraintKind::JsonSchema);
     }
 
     // 2. OpenAI Legacy Completions (both string and raw token array).

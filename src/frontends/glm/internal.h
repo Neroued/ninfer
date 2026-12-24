@@ -67,7 +67,7 @@ struct PromptLayout {
                                                  std::span<const std::size_t> media_order = {});
 
 [[nodiscard]] inline bool
-combined_json_tools(const std::optional<OutputConstraint>& body,
+combined_json_tools(const std::optional<text::OutputConstraint>& body,
                     const std::shared_ptr<const ToolCallOutputContract>& contract) noexcept {
     return body && contract && !contract->tools.empty() && !contract->required;
 }

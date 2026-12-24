@@ -1494,7 +1494,7 @@ TEST_CASE("GlmOutputDecoder: strict </think>, streaming GLM XML -> JSON, embedde
     // 3. Combined json_object + auto tools: JSON containing literal <tool_call> stays content.
     {
         auto req_comb       = req;
-        req_comb.constraint = ninfer::OutputConstraint::json_object();
+        req_comb.constraint = ninfer::text::OutputConstraint::json_object();
         const auto pp_comb  = fe->prepare_prompt(req_comb);
         auto dec            = fe->create_output_decoder(req_comb, &pp_comb);
         (void)dec->feed_text(R"(r</think>  {"s":"<tool_call>noop</tool_call>"})");

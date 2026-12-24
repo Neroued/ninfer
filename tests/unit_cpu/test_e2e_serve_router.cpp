@@ -4,7 +4,7 @@
 #include "ninfer/model/pd_transfer.h"
 #include "ninfer/net/mux.h"
 #include "ninfer/protocol/codec.h"
-#include "ninfer/serve/router_server.h"
+#include "ninfer/router/router_server.h"
 #include "ninfer/serve/mux_wire.h"
 #include "ninfer/serve/server.h"
 #include "ninfer/text/grammar.h"
@@ -494,7 +494,7 @@ TEST_CASE("Engine overlaps prefill with compilation and resumes only the validat
         for (int i = 0; i < 256; ++i) vocab.emplace_back(1, static_cast<char>(i));
         vocab.emplace_back();
         text::GrammarCompiler compiler(std::move(vocab), {256}, 4 * 1024 * 1024);
-        const auto build = [&] { return compiler.build_constraint(OutputConstraint::choice({"YB"})); };
+        const auto build = [&] { return compiler.build_constraint(text::OutputConstraint::choice({"YB"})); };
         // Hold a same-key cache fill at its public factory. The async caller must
         // validate immediately, then wait on the worker regardless of host speed.
         std::promise<void> started, release;
@@ -660,7 +660,7 @@ TEST_CASE("Mux rejects an invalid body schema and accepts a fresh stream on the 
         }, [](std::string) {});
         session->start();
         auto send = [&](std::uint32_t id) {
-            const auto invalid = OutputConstraint::json_schema(R"({"type":"unknown"})");
+            const auto invalid = text::OutputConstraint::json_schema(R"({"type":"unknown"})");
             if (role == ServingRole::PrefillOnly) {
                 serve::MuxPrefillRequest request;
                 request.tokens = {1, 2, 3};
@@ -671,7 +671,7 @@ TEST_CASE("Mux rejects an invalid body schema and accepts a fresh stream on the 
             serve::MuxDecodeRequest request;
             request.is_unified_direct = true;
             request.prompt_tokens = {1, 2, 3};
-            request.constraint = id == bad ? invalid : OutputConstraint::choice({"ok"});
+            request.constraint = id == bad ? invalid : text::OutputConstraint::choice({"ok"});
             request.reasoning_close = "!";
             return session->send_frame(id, net::MuxTag::UnifiedRequest,
                                        serve::encode_mux_decode_req(request));
@@ -712,7 +712,7 @@ TEST_CASE("E2E: Disaggregated PD (Router -> 12B Mux -> Prefill -> AfterImport De
     prefill_worker.start();
     decode_worker.start();
 
-    router_service::RouterServerConfig rcfg;
+    router::RouterServerConfig rcfg;
     rcfg.model_id                 = "qwen3-pd";
     rcfg.http.bind_host           = "127.0.0.1";
     rcfg.http.port                = 0;
@@ -720,7 +720,7 @@ TEST_CASE("E2E: Disaggregated PD (Router -> 12B Mux -> Prefill -> AfterImport De
     rcfg.mux_connections_per_peer = 1;
     rcfg.upstream_timeout_ms      = 3000;
 
-    router_service::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
+    router::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
     router.start();
 
     // Not ready before workers register.
@@ -826,7 +826,7 @@ TEST_CASE("E2E Fault Injection: Mid-stream Cancel (TAG_CANCEL keeps Mux alive), 
             slow_decode, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
         worker.start();
 
-        router_service::RouterServerConfig rcfg;
+        router::RouterServerConfig rcfg;
         rcfg.model_id                 = "qwen3-fault";
         rcfg.http.bind_host           = "127.0.0.1";
         rcfg.http.port                = 0;
@@ -834,7 +834,7 @@ TEST_CASE("E2E Fault Injection: Mid-stream Cancel (TAG_CANCEL keeps Mux alive), 
         rcfg.mux_connections_per_peer = 1;
         rcfg.upstream_timeout_ms      = 3000;
 
-        router_service::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
+        router::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
         router.start();
 
         router::DiscoveredEndpoint ep;
@@ -891,7 +891,7 @@ TEST_CASE("E2E Fault Injection: Mid-stream Cancel (TAG_CANCEL keeps Mux alive), 
         prefill_worker->start();
         decode_worker.start();
 
-        router_service::RouterServerConfig rcfg;
+        router::RouterServerConfig rcfg;
         rcfg.model_id                 = "qwen3-fault";
         rcfg.http.bind_host           = "127.0.0.1";
         rcfg.http.port                = 0;
@@ -899,7 +899,7 @@ TEST_CASE("E2E Fault Injection: Mid-stream Cancel (TAG_CANCEL keeps Mux alive), 
         rcfg.mux_connections_per_peer = 1;
         rcfg.upstream_timeout_ms      = 3000;
 
-        router_service::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
+        router::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
         router.start();
 
         router::ReplicaTelemetry tel;
@@ -955,7 +955,7 @@ TEST_CASE("E2E Fault Injection: Mid-stream Cancel (TAG_CANCEL keeps Mux alive), 
             stalled_backend, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
         worker.start();
 
-        router_service::RouterServerConfig rcfg;
+        router::RouterServerConfig rcfg;
         rcfg.model_id                 = "qwen3-fault";
         rcfg.http.bind_host           = "127.0.0.1";
         rcfg.http.port                = 0;
@@ -963,7 +963,7 @@ TEST_CASE("E2E Fault Injection: Mid-stream Cancel (TAG_CANCEL keeps Mux alive), 
         rcfg.mux_connections_per_peer = 1;
         rcfg.upstream_timeout_ms      = 150;
 
-        router_service::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
+        router::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
         router.start();
 
         router::DiscoveredEndpoint ep;
@@ -1177,7 +1177,7 @@ TEST_CASE("E2E Stress: 16 concurrent streams (frontend_threads=2), 4-conn MuxPoo
     serve::ServingRuntime worker(scfg, worker_be, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
     worker.start();
 
-    router_service::RouterServerConfig rcfg;
+    router::RouterServerConfig rcfg;
     rcfg.model_id                 = "qwen3-stress";
     rcfg.frontend_threads         = 2; // Strictly 2 frontend threads serving 24 concurrent streams!
     rcfg.http.bind_host           = "127.0.0.1";
@@ -1187,7 +1187,7 @@ TEST_CASE("E2E Stress: 16 concurrent streams (frontend_threads=2), 4-conn MuxPoo
     rcfg.upstream_timeout_ms      = 8000;
     rcfg.stream_write_timeout_ms  = 2000;
 
-    router_service::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
+    router::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
     router.start();
 
     router::DiscoveredEndpoint ep;
@@ -1443,7 +1443,7 @@ TEST_CASE("E2E: Real ByteLevel BPE UTF-8 CJK/emoji streaming, HTTP 400/500, real
         p0_worker.start();
         d_worker->start();
 
-        router_service::RouterServerConfig rcfg;
+        router::RouterServerConfig rcfg;
         rcfg.model_id                 = "qwen3-pd-ctrl";
         rcfg.http.bind_host           = "127.0.0.1";
         rcfg.http.port                = 0;
@@ -1451,7 +1451,7 @@ TEST_CASE("E2E: Real ByteLevel BPE UTF-8 CJK/emoji streaming, HTTP 400/500, real
         rcfg.mux_connections_per_peer = 1;
         rcfg.upstream_timeout_ms      = 3000;
 
-        router_service::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
+        router::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
         router.start();
 
         // Attach via StaticDiscoveryProvider (verifying DiscoveryProvider seam end-to-end!).
@@ -1522,7 +1522,7 @@ TEST_CASE("E2E: Disaggregated PD max_tokens=1 finishes directly on Prefill & wor
     prefill_worker.start();
     decode_worker.start();
 
-    router_service::RouterServerConfig rcfg;
+    router::RouterServerConfig rcfg;
     rcfg.model_id                 = "qwen3-pd-edge";
     rcfg.http.bind_host           = "127.0.0.1";
     rcfg.http.port                = 0;
@@ -1530,7 +1530,7 @@ TEST_CASE("E2E: Disaggregated PD max_tokens=1 finishes directly on Prefill & wor
     rcfg.mux_connections_per_peer = 1;
     rcfg.upstream_timeout_ms      = 3000;
 
-    router_service::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
+    router::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
     router.start();
 
     router::ReplicaTelemetry tel;
@@ -1658,13 +1658,13 @@ TEST_CASE("Video expansion and history anchors agree for direct, routed and spli
             worker.start();
             auto port = worker.port();
             std::unique_ptr<serve::ServingRuntime> decoder;
-            router_service::RouterServerConfig rcfg;
+            router::RouterServerConfig rcfg;
             rcfg.model_id                 = cfg.model_id;
             rcfg.http.bind_host           = "127.0.0.1";
             rcfg.http.io_threads          = 1;
             rcfg.http.port                = 0;
             rcfg.mux_connections_per_peer = 1;
-            router_service::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(cfg));
+            router::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(cfg));
             if (route != Route::Direct) {
                 router.start();
                 router::ReplicaTelemetry tel;
@@ -1876,14 +1876,14 @@ TEST_CASE("Qwen4 MuxHello bootstrap forwards prompt cuts to unified and prefill 
         worker.start();
         ScriptedCpuBackend decode_backend("unused");
         std::unique_ptr<serve::ServingRuntime> decoder;
-        router_service::RouterServerConfig rcfg;
+        router::RouterServerConfig rcfg;
         rcfg.model_id                   = cfg.model_id;
         rcfg.http.bind_host             = "127.0.0.1";
         rcfg.http.port                  = 0;
         rcfg.http.io_threads            = 1;
         rcfg.mux_connections_per_peer   = 1;
         rcfg.require_frontend_bootstrap = true;
-        router_service::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create({}));
+        router::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create({}));
         router.start();
         router::ReplicaTelemetry healthy;
         healthy.healthy            = true;
@@ -1975,13 +1975,13 @@ TEST_CASE("MuxTokenChunk and Router forward OpenAI logprobs in Unified and PD mo
             frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
         worker.start();
 
-        router_service::RouterServerConfig rcfg;
+        router::RouterServerConfig rcfg;
         rcfg.model_id                 = fcfg.model_id;
         rcfg.http.bind_host           = "127.0.0.1";
         rcfg.http.port                = 0;
         rcfg.http.io_threads          = 1;
         rcfg.mux_connections_per_peer = 1;
-        router_service::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
+        router::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
         router.start();
         router.register_worker(
             {"u-lp", 1, "127.0.0.1", worker.port(), ServingRole::Unified, fcfg.model_id, {}, {}, 0, ""},
@@ -2025,13 +2025,13 @@ TEST_CASE("MuxTokenChunk and Router forward OpenAI logprobs in Unified and PD mo
         prefill_w.start();
         decode_w.start();
 
-        router_service::RouterServerConfig rcfg;
+        router::RouterServerConfig rcfg;
         rcfg.model_id                 = fcfg.model_id;
         rcfg.http.bind_host           = "127.0.0.1";
         rcfg.http.port                = 0;
         rcfg.http.io_threads          = 1;
         rcfg.mux_connections_per_peer = 1;
-        router_service::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
+        router::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
         router.start();
         router.register_worker(
             {"p-lp", 1, "127.0.0.1", prefill_w.port(), ServingRole::PrefillOnly, fcfg.model_id, {}, {}, 0, ""},
@@ -2093,13 +2093,13 @@ TEST_CASE("Responses replays raw reasoning and stores mixed streams on serve and
     serve::ServingRuntime server(make_serve_cfg("u", 19, ServingRole::Unified), backend,
                                  frontend::FrontendRegistry::instance().get("qwen").create(cfg));
     server.start();
-    router_service::RouterServerConfig rcfg;
+    router::RouterServerConfig rcfg;
     rcfg.model_id                 = cfg.model_id;
     rcfg.http.bind_host           = "127.0.0.1";
     rcfg.http.port                = 0;
     rcfg.http.io_threads          = 1;
     rcfg.mux_connections_per_peer = 1;
-    router_service::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(cfg));
+    router::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(cfg));
     router.start();
     router::ReplicaTelemetry healthy;
     healthy.healthy            = true;
@@ -2251,13 +2251,13 @@ TEST_CASE("HTTP input items, counting, sampling defaults and constraints on both
         };
         serve::ServingRuntime server(scfg, backend, frontend::FrontendRegistry::instance().get("qwen").create(cfg));
         server.start();
-        router_service::RouterServerConfig rcfg;
+        router::RouterServerConfig rcfg;
         rcfg.model_id                 = cfg.model_id;
         rcfg.http.bind_host           = "127.0.0.1";
         rcfg.http.port                = 0;
         rcfg.http.io_threads          = 1;
         rcfg.mux_connections_per_peer = 1;
-        router_service::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(cfg));
+        router::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(cfg));
         router.start();
         router::ReplicaTelemetry healthy;
         healthy.healthy            = true;
@@ -2539,13 +2539,13 @@ TEST_CASE("E2E: v2 Observability API (/stats, /v1/system/info, X-NInfer-Metrics,
     CHECK(sdoc.root().ptr("/memory/arena_usable_bytes").as_u64() > 0U);
 
     // 5. Router GET /stats returns cluster snapshot with registered worker.
-    router_service::RouterServerConfig rcfg;
+    router::RouterServerConfig rcfg;
     rcfg.model_id                 = "qwen-obs";
     rcfg.http.bind_host           = "127.0.0.1";
     rcfg.http.port                = 0;
     rcfg.http.io_threads          = 1;
     rcfg.mux_connections_per_peer = 1;
-    router_service::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
+    router::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
     router.start();
     router.register_worker({"obs-0", 1, "127.0.0.1", port, ServingRole::Unified, "qwen-obs",
                             {}, {}, 0, ""},
@@ -2582,15 +2582,15 @@ TEST_CASE("E2E: v2 Observability API (/stats, /v1/system/info, X-NInfer-Metrics,
 
 namespace {
 
-router_service::RouterServerConfig test_router_config() {
-    router_service::RouterServerConfig cfg;
+router::RouterServerConfig test_router_config() {
+    router::RouterServerConfig cfg;
     cfg.http.io_threads          = 1;
     cfg.mux_connections_per_peer = 1;
     cfg.upstream_timeout_ms      = 3000;
     return cfg;
 }
 
-void add_worker(router_service::RouterRuntime& router, std::string id, std::uint16_t port,
+void add_worker(router::RouterRuntime& router, std::string id, std::uint16_t port,
                 ServingRole role, std::string model) {
     router::ReplicaTelemetry telemetry;
     telemetry.device_avail_bytes = 256ULL * 1024 * 1024;
@@ -2639,7 +2639,7 @@ TEST_CASE("Router binds prompt, input count, output codec and defaults to each l
     auto first       = worker("u1", 1, "first", "one", false, first_backend);
     auto second      = worker("u2", 2, "second", "longer", true, second_backend);
     auto replacement = worker("u3", 3, "first", "replacement", false, replacement_backend);
-    router_service::RouterRuntime router(cfg, frontend::FrontendRegistry::instance().get("qwen").create({}));
+    router::RouterRuntime router(cfg, frontend::FrontendRegistry::instance().get("qwen").create({}));
     router.start();
     add_worker(router, "u1", first->port(), ServingRole::Unified, "first");
     REQUIRE(wait_until([&] { return router.ready(); }));
@@ -2823,7 +2823,7 @@ TEST_CASE("A fresh worker sample with one active prefill leaves the second slot 
                             frontend::FrontendRegistry::instance().get("qwen").create({}));
     p.start();
     d.start();
-    router_service::RouterRuntime router(cfg, frontend::FrontendRegistry::instance().get("qwen").create({}));
+    router::RouterRuntime router(cfg, frontend::FrontendRegistry::instance().get("qwen").create({}));
     router.start();
     add_worker(router, "p", p.port(), ServingRole::PrefillOnly, pcfg.model_id);
     add_worker(router, "d", d.port(), ServingRole::DecodeOnly, pcfg.model_id);
@@ -2889,7 +2889,7 @@ public:
         server_.start();
     }
 
-    void connect(router_service::RouterRuntime& router) const {
+    void connect(router::RouterRuntime& router) const {
         add_worker(router, hello_.instance_id, server_.port(), hello_.role, hello_.model_id);
     }
 
@@ -2935,7 +2935,7 @@ private:
     net::HttpServer server_;
 };
 
-int start_import(router_service::RouterRuntime& router) {
+int start_import(router::RouterRuntime& router) {
     const int fd           = connect_tcp(router.port());
     const std::string body = R"({"prompt":"abc","max_tokens":8,"model":"m"})";
     write_all(fd, "POST /v1/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: " +
@@ -2960,7 +2960,7 @@ TEST_CASE("Router selects each model family and rejects incompatible worker hand
     ControlledPeer unknown("unknown", 4, ServingRole::Unified, "c", "unregistered");
     auto cfg = test_router_config();
     SUBCASE("Each model uses its own template") {
-        router_service::RouterRuntime router(cfg);
+        router::RouterRuntime router(cfg);
         router.start();
         first.connect(router);
         other.connect(router);
@@ -2985,7 +2985,7 @@ TEST_CASE("Router selects each model family and rejects incompatible worker hand
             cfg.required_frontend_family = "qwen";
             rejected = &other;
         }
-        router_service::RouterRuntime router(cfg);
+        router::RouterRuntime router(cfg);
         router.start();
         first.connect(router);
         REQUIRE(wait_until([&] { return router.ready(); }));
@@ -3004,7 +3004,7 @@ TEST_CASE("Router disconnect groups colliding leases by exporter and retains can
     ControlledPeer p2("p2", 12, ServingRole::PrefillOnly, "m");
     ControlledPeer d1("d1", 21, ServingRole::DecodeOnly, "m");
     ControlledPeer d2("d2", 22, ServingRole::DecodeOnly, "m");
-    router_service::RouterRuntime router(test_router_config(),
+    router::RouterRuntime router(test_router_config(),
                                          frontend::FrontendRegistry::instance().get("qwen").create({}));
     router.start();
     for (auto peer : {&p1, &d1, &p2, &d2}) peer->connect(router);
@@ -3058,7 +3058,7 @@ TEST_CASE(
     ControlledPeer d("d", 32, ServingRole::DecodeOnly, "m");
     auto cfg                = test_router_config();
     cfg.max_tracked_imports = 1;
-    router_service::RouterRuntime router(cfg, frontend::FrontendRegistry::instance().get("qwen").create({}));
+    router::RouterRuntime router(cfg, frontend::FrontendRegistry::instance().get("qwen").create({}));
     router.start();
     p.connect(router);
     d.connect(router);
@@ -3102,7 +3102,7 @@ TEST_CASE("Decode retry consumes the original lease budget and refuses expired e
     ControlledPeer p("p", 41, ServingRole::PrefillOnly, "m");
     ControlledPeer d1("d1", 42, ServingRole::DecodeOnly, "m");
     ControlledPeer d2("d2", 43, ServingRole::DecodeOnly, "m");
-    router_service::RouterRuntime router(test_router_config(),
+    router::RouterRuntime router(test_router_config(),
                                          frontend::FrontendRegistry::instance().get("qwen").create({}));
     router.start();
     for (auto peer : {&p, &d1, &d2}) peer->connect(router);
@@ -3222,7 +3222,7 @@ TEST_CASE(
         serve::ServingRuntime worker(cfg, backend, frontend::FrontendRegistry::instance().get("qwen").create(fe));
         serve::ServingRuntime d(dcfg, decode, frontend::FrontendRegistry::instance().get("qwen").create(fe));
         worker.start();
-        router_service::RouterRuntime router(test_router_config(),
+        router::RouterRuntime router(test_router_config(),
                                              frontend::FrontendRegistry::instance().get("qwen").create(fe));
         if (route != Route::Direct) {
             router.start();
@@ -3334,7 +3334,7 @@ TEST_CASE(
         backend.fail_decode = true;
         serve::ServingRuntime worker(cfg, backend, frontend::FrontendRegistry::instance().get("qwen").create({}));
         worker.start();
-        router_service::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create({}));
+        router::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create({}));
         if (routed) {
             router.start();
             add_worker(router, "u", worker.port(), ServingRole::Unified, cfg.model_id);
@@ -3429,7 +3429,7 @@ TEST_CASE(
         serve::ServingRuntime d(make_serve_cfg("d", 701, ServingRole::DecodeOnly), decode,
                                 frontend::FrontendRegistry::instance().get("qwen").create({}));
         worker.start();
-        router_service::RouterRuntime router(test_router_config(),
+        router::RouterRuntime router(test_router_config(),
                                              frontend::FrontendRegistry::instance().get("qwen").create({}));
         router.start();
         std::vector<std::uint16_t> ports{router.port()};
@@ -3517,7 +3517,7 @@ TEST_CASE(
     ScriptedCpuBackend backend("X");
     serve::ServingRuntime worker(cfg, backend, std::make_unique<BudgetFrontend>());
     worker.start();
-    router_service::RouterRuntime router(test_router_config(), std::make_unique<BudgetFrontend>());
+    router::RouterRuntime router(test_router_config(), std::make_unique<BudgetFrontend>());
     router.start();
     add_worker(router, "u", worker.port(), ServingRole::Unified, "model");
     REQUIRE(wait_until([&] { return router.ready(); }));
@@ -3564,7 +3564,7 @@ TEST_CASE("Thinking budget forces reasoning closure across direct, unified, and 
                                      &compiler);
         serve::ServingRuntime dec(dcfg, decode, frontend::FrontendRegistry::instance().get("qwen").create(fcfg), &compiler);
         worker.start();
-        router_service::RouterRuntime router(test_router_config(),
+        router::RouterRuntime router(test_router_config(),
                                              frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
         if (route != Route::Direct) {
             router.start();
@@ -3623,7 +3623,7 @@ TEST_CASE("Router admission queue absorbs 1P2D prefill burst without 503 and enf
     rcfg.upstream_timeout_ms        = 5000;
     rcfg.max_pending_admissions     = 2;
     rcfg.admission_queue_timeout_ms = 5000;
-    router_service::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
+    router::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
     router.start();
     add_worker(router, "p0-q", p_w.port(), ServingRole::PrefillOnly, "qwen3-q");
     add_worker(router, "d0-q", d0_w.port(), ServingRole::DecodeOnly, "qwen3-q");
@@ -3659,7 +3659,7 @@ TEST_CASE("Router admission queue absorbs 1P2D prefill burst without 503 and enf
     p_be.set_stall(true);
     rcfg.max_pending_admissions     = 2;
     rcfg.admission_queue_timeout_ms = 150;
-    router_service::RouterRuntime router2(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
+    router::RouterRuntime router2(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
     router2.start();
     add_worker(router2, "p0-q", p_w.port(), ServingRole::PrefillOnly, "qwen3-q");
     add_worker(router2, "d0-q", d0_w.port(), ServingRole::DecodeOnly, "qwen3-q");
@@ -3788,7 +3788,7 @@ TEST_CASE("Router auto-discovers worker model IDs when model_id is omitted and r
     rcfg.reconnect_base_ms          = 100;
     rcfg.reconnect_max_ms           = 200;
 
-    router_service::RouterRuntime router(rcfg);
+    router::RouterRuntime router(rcfg);
     router.start();
 
     // Register an unreachable auto-model worker first: router must stay not-ready and return 503 (not 404).

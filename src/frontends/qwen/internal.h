@@ -73,7 +73,7 @@ struct PromptLayout {
 [[nodiscard]] std::vector<std::size_t> extract_segment_boundaries(text::TemplateOutput& output);
 
 [[nodiscard]] inline bool
-combined_json_tools(const std::optional<OutputConstraint>& body,
+combined_json_tools(const std::optional<text::OutputConstraint>& body,
                     const std::shared_ptr<const ToolCallOutputContract>& contract) noexcept {
     return body && contract && !contract->tools.empty() && !contract->required;
 }

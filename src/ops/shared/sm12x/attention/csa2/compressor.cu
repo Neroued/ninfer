@@ -2,7 +2,7 @@
 #include <cmath>
 
 namespace ninfer::ops {
-namespace sm12x_attn::csa {
+namespace sm12x_attn::csa2 {
 namespace {
 struct State {
     Byte *kv, *gate;
@@ -369,14 +369,14 @@ void compress(const Csa2CompressPrepareInput& in, const RopeSpec& r, Batch b,
     CUDA_CHECK(cudaGetLastError());
 }
 } // namespace
-} // namespace sm12x_attn::csa
+} // namespace sm12x_attn::csa2
 
 void csa2_compress_prepare(const Csa2CompressPrepareInput& in, const RopeSpec& r, const Tensor& p,
                            const Tensor& valid, const Tensor& rows, const Csa2CaStateView& prev,
                            const Csa2CaStateView& next, const Csa2CompressedTrackBinding& track,
                            const Csa2KvFormat& f, Csa2CompressPrepareOutput& out,
                            const ExecutionView& exec) {
-    using namespace sm12x_attn::csa;
+    using namespace sm12x_attn::csa2;
     compress(in, r, batch_view(p, valid, rows, nullptr, exec.device_id()), prev, next, track, f,
              out, exec);
 }
@@ -386,7 +386,7 @@ void csa2_compress_prepare(const Csa2CompressPrepareInput& in, const RopeSpec& r
                            const Csa2CaStateView& next, const Csa2CompressedTrackBinding& track,
                            const Csa2KvFormat& f, Csa2CompressPrepareOutput& out,
                            const ExecutionView& exec) {
-    using namespace sm12x_attn::csa;
+    using namespace sm12x_attn::csa2;
     compress(in, r, batch_view(b.positions, {}, b.table_rows, &b, exec.device_id()), prev, next,
              track, f, out, exec);
 }
@@ -395,7 +395,7 @@ void csa2_index_key_prepare(const Tensor& raw, const Tensor& norm, float eps, co
                             const Tensor& pos, const Tensor& rows, const Tensor& count, int ratio,
                             bool readonly, const Csa2CompressedTrackBinding& track,
                             const Csa2KvFormat& f, const ExecutionView& exec) {
-    using namespace sm12x_attn::csa;
+    using namespace sm12x_attn::csa2;
     int dev = exec.device_id(), n = pos.numel();
     auto kv = pages(track, f, ratio, dev, true);
     auto gn = norm_view(norm, eps, r, 128, dev);

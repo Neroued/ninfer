@@ -111,8 +111,8 @@ ninfer_add_unit_test(test_moe_common SOURCES test_moe_common.cpp LIBS ninfer_ops
 
 ninfer_add_unit_test(test_residual_common SOURCES test_residual_common.cpp LIBS ninfer_ops_test_support)
 
-ninfer_add_unit_test(test_dsv41_contracts
-  SOURCES test_dsv41_contracts.cpp
+ninfer_add_unit_test(test_deepseek_v41_contracts
+  SOURCES test_deepseek_v41_contracts.cpp
   LIBS ninfer_base ninfer_context ninfer_artifact ninfer_ops_test_support
 )
 

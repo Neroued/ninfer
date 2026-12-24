@@ -25,7 +25,7 @@
 
 namespace {
 
-using ninfer::OutputConstraint;
+using ninfer::text::OutputConstraint;
 using ninfer::TokenId;
 using namespace ninfer::context;
 using namespace ninfer::model;

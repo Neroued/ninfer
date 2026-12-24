@@ -462,14 +462,14 @@ TEST_CASE("MuxRemoteControlTransport async ProxyRelay handles slow steps without
             s->send_response(HttpResponse{404, "text/plain", {}, ""});
         },
         [&](std::shared_ptr<MuxSession> sess) {
-            MuxRemoteControlTransport::bind_proxy_session(proxy, sess);
+            ninfer::distributed::MuxRemoteControlTransport::bind_proxy_session(proxy, sess);
             std::lock_guard lk(proxy_mu);
             proxy_sessions.push_back(std::move(sess));
         });
     node_server.start();
 
     MuxClient client(1);
-    MuxRemoteControlTransport transport;
+    ninfer::distributed::MuxRemoteControlTransport transport;
     transport.attach_node_session(1, client.connect("127.0.0.1", node_server.port()));
 
     HierarchicalControlBus hbus(2, nullptr, {}, &transport, {{1, {0, 1}}});

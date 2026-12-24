@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common/attention/csa_operands.h"
+#include "common/attention/csa2_operands.h"
 #include "common/base/operands.h"
 #include "cuda_bridge.h"
 #include "shared/cuda/primitives/quant/fp8.cuh"
@@ -9,7 +9,7 @@
 #include <bit>
 #include <stdexcept>
 
-namespace ninfer::ops::sm12x_attn::csa {
+namespace ninfer::ops::sm12x_attn::csa2 {
 using BF     = __nv_bfloat16;
 using Format = context::KvQuantFormat;
 using Byte   = std::uint8_t;
@@ -123,4 +123,4 @@ __device__ inline unsigned fp4_pair(float a, float b, float inv) {
 __device__ inline unsigned short fp4_four(const float (&v)[4], float inv) {
     return fp4_pair(v[0], v[1], inv) | (fp4_pair(v[2], v[3], inv) << 8);
 }
-} // namespace ninfer::ops::sm12x_attn::csa
+} // namespace ninfer::ops::sm12x_attn::csa2

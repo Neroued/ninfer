@@ -76,7 +76,7 @@ void check_markov(const DeviceContext& dev, int v, int begin, int rank, int batc
     std::vector<double> raw(logits.size());
     parallel_for_range(batch, raw.size() * rank, [&](std::size_t lo, std::size_t hi) {
         std::vector<double> result;
-        reference_dspark_markov_logits_f64(std::span(logits).subspan(lo * v),
+        reference_markov_logits_f64(std::span(logits).subspan(lo * v),
                                            std::span(emb).subspan(lo * rank), weights, v, rank,
                                            static_cast<int>(hi - lo), result);
         std::copy(result.begin(), result.end(), raw.begin() + lo * v);
@@ -109,8 +109,8 @@ void check_markov(const DeviceContext& dev, int v, int begin, int rank, int batc
     auto db = fp32 ? upload(fbase) : upload(base), de = upload(emb), dd = upload(drafts),
          dl = upload(live), configs = upload(cfg);
     const bool plain = !overlay && cap == 1;
-    const auto size  = dspark_markov_candidates_workspace_capacity_bytes(v, batch, cap, fmt);
-    REQUIRE(size <= dspark_markov_candidates_workspace_capacity_bytes(v, 64, cap, fmt));
+    const auto size  = markov_logits_candidates_workspace_capacity_bytes(v, batch, cap, fmt);
+    REQUIRE(size <= markov_logits_candidates_workspace_capacity_bytes(v, 64, cap, fmt));
     DeviceBuffer scratch(0, std::max<std::size_t>(256, size)), out(0, 8 * width * batch);
     Tensor base_t(db.span(), fp32 ? DType::FP32 : DType::BF16, {v, batch}),
         emb_t(de.span(), DType::BF16, {rank, batch});
@@ -120,7 +120,7 @@ void check_markov(const DeviceContext& dev, int v, int begin, int rank, int batc
     replay(
         exec,
         [&] {
-            dspark_markov_candidates(
+            markov_logits_candidates(
                 base_t, emb_t, head.weight, begin, domain,
                 plain ? nullptr : reinterpret_cast<const SamplingConfig*>(configs.data()),
                 overlay ? Tensor(dd.span(), DType::I32, {3, batch}) : Tensor{}, step,
@@ -206,7 +206,7 @@ TEST_CASE("DSpark pre-norm confidence matches FP64 for flat and grouped columns"
                     std::vector<double> ref, proj(h + r);
                     for (int i = 0; i < h + r; ++i)
                         proj[i] = fp32 ? f[i] : bf16_bits_to_float(w[i]);
-                    reference_dspark_confidence_head_f64(hidden, embed, proj, h, r, n, ref);
+                    reference_markov_confidence_head_f64(hidden, embed, proj, h, r, n, ref);
                     auto x = upload(hidden), e = upload(embed), p = fp32 ? upload(f) : upload(w);
                     DeviceBuffer o(0, n * 4);
                     Tensor ht(x.span(), DType::BF16, {h, k, b}),
@@ -218,7 +218,7 @@ TEST_CASE("DSpark pre-norm confidence matches FP64 for flat and grouped columns"
                         replay(
                             exec,
                             [&] {
-                                dspark_confidence_head(flat ? ht.view({h, n}) : ht,
+                                markov_confidence_head(flat ? ht.view({h, n}) : ht,
                                                        flat ? et.view({r, n}) : et, pt, y, exec);
                             },
                             o);
@@ -252,7 +252,7 @@ TEST_CASE("DSpark exact verify uses filtered P, unit-temperature logprobs and fu
                 ids(kq * d * batch, -1);
             std::vector<float> probs(ids.size());
             std::vector<SamplingConfig> configs(batch);
-            std::vector<DSparkAcceptResult> refs(batch);
+            std::vector<ExactAcceptResult> refs(batch);
             live.back() = 0;
             for (int b = 0; b < batch; ++b) {
                 auto& c            = configs[b];
@@ -292,7 +292,7 @@ TEST_CASE("DSpark exact verify uses filtered P, unit-temperature logprobs and fu
                         proposal[t * v + i] = q[i];
                     }
                 }
-                refs[b] = reference_dspark_accept_exact_f64(
+                refs[b] = reference_accept_exact_f64(
                     target, proposal, std::span(drafts).subspan(b * d, d), v, ext[b], pos[b],
                     c.seed, nonces[b], mode == 0);
             }
@@ -389,7 +389,7 @@ TEST_CASE("DSpark exact verify restores the target marginal over 200000 independ
         cfg[b].seed        = 7777;
         nonces[b]          = static_cast<std::uint64_t>(b) << 32;
         const double u =
-            reference_dspark_uniform_f64(999, 0, kSamplePurposeDSparkProposal, nonces[b]);
+            reference_exact_uniform_f64(999, 0, SamplePurpose::MarkovProposal, nonces[b]);
         double cdf = 0;
         for (int i = 0; i < v; ++i) {
             const auto key                = pack_candidate_order_key(std::log(p[i]), i);

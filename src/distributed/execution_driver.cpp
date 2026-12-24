@@ -629,7 +629,7 @@ struct DistributedExecutionDriver::Impl {
     ProcessLauncher launcher;
     std::unique_ptr<engine::ShmControlBus> owned_local_shm;
     std::unique_ptr<net::MuxClient> owned_mux_client;
-    std::unique_ptr<net::MuxRemoteControlTransport> owned_remote_tx;
+    std::unique_ptr<MuxRemoteControlTransport> owned_remote_tx;
     std::unique_ptr<engine::HierarchicalControlBus> owned_hbus;
     Rank0StartupReport startup;
     std::unique_ptr<model::ModelInstance> owned_local_instance;
@@ -1171,7 +1171,7 @@ struct DistributedExecutionDriver::Impl {
                 }
 
                 owned_mux_client = std::make_unique<net::MuxClient>(1);
-                owned_remote_tx  = std::make_unique<net::MuxRemoteControlTransport>();
+                owned_remote_tx  = std::make_unique<MuxRemoteControlTransport>();
                 for (const auto& rp : remote_plans) {
                     std::shared_ptr<net::MuxSession> sess;
                     while (true) {

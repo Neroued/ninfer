@@ -594,7 +594,7 @@ void Qwen35MtpExecutor::propose_top1(const Tensor& norm_hidden,
         }
     }
     ops::sample_vocabulary_candidates(gathered_4d, nullptr, logical_positions,
-                                      ops::kSamplePurposeDecode, out_tokens, Tensor{}, live_rows,
+                                      ops::SamplePurpose::Decode, out_tokens, Tensor{}, live_rows,
                                       exec);
 }
 

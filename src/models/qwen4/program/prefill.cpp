@@ -58,7 +58,7 @@ void Qwen4StepExecutor::execute_zero_source_non_spec(const GpuStepContext& ctx,
         const auto lp = make_batched_logprob_outputs(si.max_samp, 1, si.domain_any_lp);
         st.vocab_exec->sample_step(zh, st.weights.output_head.weight,
                                    si.domain_any_ms ? sc_dev : nullptr, zpos, zlive, Tensor{},
-                                   Tensor{}, !si.domain_any_ms, ops::kSamplePurposePrefill, zout,
+                                   Tensor{}, !si.domain_any_ms, ops::SamplePurpose::Prefill, zout,
                                    Tensor{}, ws, exec, lp.enabled() ? &lp : nullptr);
     }
     slot_had_output[cmd.flight_slot]    = false;
@@ -492,7 +492,7 @@ StepSubmitStatus Qwen4StepExecutor::finish_ragged_after_trunk(
     const auto lp = make_batched_logprob_outputs(B_eff, 1, any_lp, eff_top_lp);
     st.vocab_exec->sample_step(samp_h, st.weights.output_head.weight,
                                (any_ms || any_lp) ? sc_ptr : nullptr, d_spos, d_slive, Tensor{},
-                               Tensor{}, !(any_ms || any_lp), ops::kSamplePurposePrefill, sout_t,
+                               Tensor{}, !(any_ms || any_lp), ops::SamplePurpose::Prefill, sout_t,
                                Tensor{}, ws, exec, lp.enabled() ? &lp : nullptr);
 
     if (B_samp > 0) {

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "../workload_builder.cuh"
-#include "ninfer/ops/attention/csa.h"
+#include "ninfer/ops/attention/csa2.h"
 
 #include <algorithm>
 #include <cstdint>

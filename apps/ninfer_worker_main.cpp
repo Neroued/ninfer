@@ -218,7 +218,7 @@ int run_node_proxy(std::uint32_t node_id, const std::string& bind_host, std::uin
             leader_ever_connected = true;
             sessions.push_back(sess);
             if (active_proxy != nullptr) {
-                ninfer::net::MuxRemoteControlTransport::bind_proxy_session(*active_proxy,
+                ninfer::distributed::MuxRemoteControlTransport::bind_proxy_session(*active_proxy,
                                                                            std::move(sess));
             } else {
                 pending_sessions.push_back(std::move(sess));
@@ -337,7 +337,7 @@ int run_node_proxy(std::uint32_t node_id, const std::string& bind_host, std::uin
         std::lock_guard<std::mutex> lk(sess_mu);
         active_proxy = &proxy;
         for (auto& s : pending_sessions) {
-            ninfer::net::MuxRemoteControlTransport::bind_proxy_session(proxy, std::move(s));
+            ninfer::distributed::MuxRemoteControlTransport::bind_proxy_session(proxy, std::move(s));
         }
         pending_sessions.clear();
     }

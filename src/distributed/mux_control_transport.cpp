@@ -13,7 +13,7 @@
 #include <thread>
 #include <utility>
 
-namespace ninfer::net {
+namespace ninfer::distributed {
 namespace {
 
 std::uint32_t read_u32_le(const std::byte* p) noexcept {
@@ -59,7 +59,7 @@ void drain_efd(int efd) noexcept {
 // ---------- MuxRemoteControlTransport (Two-Tier Node-level Mux bridge) ----------
 
 struct MuxRemoteControlTransport::NodeLink {
-    std::shared_ptr<MuxSession> session;
+    std::shared_ptr<net::MuxSession> session;
     std::mutex ack_mu;
     std::vector<engine::WorkerAck> acks;
 };
@@ -73,7 +73,7 @@ MuxRemoteControlTransport::~MuxRemoteControlTransport() {
 }
 
 void MuxRemoteControlTransport::attach_node_session(std::uint32_t node_id,
-                                                    std::shared_ptr<MuxSession> session) {
+                                                    std::shared_ptr<net::MuxSession> session) {
     if (!session) throw std::invalid_argument("MuxRemoteControlTransport null session");
     if (node_id >= nodes_.size()) nodes_.resize(node_id + 1);
     auto link       = std::make_shared<NodeLink>();
@@ -81,8 +81,8 @@ void MuxRemoteControlTransport::attach_node_session(std::uint32_t node_id,
     nodes_[node_id] = link;
 
     session->set_callbacks(
-        [link](MuxFrame frame) {
-            if (frame.header.tag != MuxTag::ControlAck || frame.payload.size() < 20) return;
+        [link](net::MuxFrame frame) {
+            if (frame.header.tag != net::MuxTag::ControlAck || frame.payload.size() < 20) return;
             const std::byte* p = frame.payload.data();
             engine::WorkerAck ack;
             ack.rank               = read_u32_le(p + 0);
@@ -100,7 +100,7 @@ void MuxRemoteControlTransport::attach_node_session(std::uint32_t node_id,
 }
 
 void MuxRemoteControlTransport::bind_proxy_session(engine::NodeProxy& proxy,
-                                                   std::shared_ptr<MuxSession> session) {
+                                                   std::shared_ptr<net::MuxSession> session) {
     if (!session) throw std::invalid_argument("bind_proxy_session null session");
 
     // Eventfd-driven asynchronous relay decouples SHM fan-out and arbitrary multi-ACK collection
@@ -108,14 +108,14 @@ void MuxRemoteControlTransport::bind_proxy_session(engine::NodeProxy& proxy,
     // with <5 us wakeup latency and zero busy-spin.
     struct ProxyRelay {
         engine::NodeProxy& proxy;
-        std::weak_ptr<MuxSession> weak_sess;
+        std::weak_ptr<net::MuxSession> weak_sess;
         std::atomic<bool> stop{false};
         int wake_efd = -1;
         std::mutex mu;
         std::deque<engine::NodeEnvelope> pending_envelopes;
         std::thread relay_thread;
 
-        ProxyRelay(engine::NodeProxy& p, std::weak_ptr<MuxSession> ws)
+        ProxyRelay(engine::NodeProxy& p, std::weak_ptr<net::MuxSession> ws)
             : proxy(p), weak_sess(std::move(ws)) {
             wake_efd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
             if (wake_efd < 0) throw std::runtime_error("ProxyRelay: eventfd() failed");
@@ -172,7 +172,7 @@ void MuxRemoteControlTransport::bind_proxy_session(engine::NodeProxy& proxy,
                         append_u64(out, ack.step_seq);
                         append_u32(out, static_cast<std::uint32_t>(ack.payload.size()));
                         append_bytes(out, ack.payload);
-                        if (!s->send_frame(0, MuxTag::ControlAck, out)) {
+                        if (!s->send_frame(0, net::MuxTag::ControlAck, out)) {
                             s->close();
                             stop.store(true, std::memory_order_release);
                             break;
@@ -195,10 +195,10 @@ void MuxRemoteControlTransport::bind_proxy_session(engine::NodeProxy& proxy,
         }
     };
 
-    auto relay = std::make_shared<ProxyRelay>(proxy, std::weak_ptr<MuxSession>(session));
+    auto relay = std::make_shared<ProxyRelay>(proxy, std::weak_ptr<net::MuxSession>(session));
     session->set_callbacks(
-        [relay](MuxFrame frame) {
-            if (frame.header.tag != MuxTag::ControlBroadcast || frame.payload.size() < 20) return;
+        [relay](net::MuxFrame frame) {
+            if (frame.header.tag != net::MuxTag::ControlBroadcast || frame.payload.size() < 20) return;
             const std::byte* p = frame.payload.data();
             std::size_t off    = 0;
             engine::NodeEnvelope env;
@@ -254,7 +254,7 @@ void MuxRemoteControlTransport::send_to_node(std::uint32_t node_id, std::uint64_
         append_u32(wire, static_cast<std::uint32_t>(rd.payload.size()));
         append_bytes(wire, rd.payload);
     }
-    if (!nodes_[node_id]->session->send_frame(0, MuxTag::ControlBroadcast, wire)) {
+    if (!nodes_[node_id]->session->send_frame(0, net::MuxTag::ControlBroadcast, wire)) {
         nodes_[node_id]->session->close();
     }
 }
@@ -276,4 +276,4 @@ bool MuxRemoteControlTransport::node_alive(std::uint32_t node_id) const noexcept
     return nodes_[node_id]->session->alive();
 }
 
-} // namespace ninfer::net
+} // namespace ninfer::distributed

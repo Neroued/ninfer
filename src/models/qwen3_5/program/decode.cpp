@@ -476,13 +476,13 @@ void Qwen35StepExecutor::run_decode_split_head(const EnvelopeSyncInfo& si,
                 zero_device_bytes_kernel_async(z_live.memory_span(), exec);
                 st.vocab_exec->sample_step(z_norm, st.weights.output_head.weight,
                                            fast_g ? nullptr : b.d_scfg, z_pos, z_live, Tensor{},
-                                           Tensor{}, fast_g, ops::kSamplePurposeDecode, z_out,
+                                           Tensor{}, fast_g, ops::SamplePurpose::Decode, z_out,
                                            Tensor{}, ws, exec, lp.enabled() ? &lp : nullptr,
                                            b.config_scope);
             } else {
                 st.vocab_exec->sample_step(z_norm, st.weights.output_head.weight,
                                            fast_g ? nullptr : b.d_scfg, b.d_pos, b.d_live, Tensor{},
-                                           Tensor{}, fast_g, ops::kSamplePurposeDecode, z_out,
+                                           Tensor{}, fast_g, ops::SamplePurpose::Decode, z_out,
                                            Tensor{}, ws, exec, lp.enabled() ? &lp : nullptr,
                                            b.config_scope);
             }
@@ -510,7 +510,7 @@ void Qwen35StepExecutor::run_decode_split_head(const EnvelopeSyncInfo& si,
             const auto lp_pad = make_batched_logprob_outputs(Bs, 1, b.any_lp);
             st.vocab_exec->sample_step(nh_pad, st.weights.output_head.weight,
                                        fast_g ? nullptr : b.d_scfg, pos_pad, liv_pad, Tensor{},
-                                       Tensor{}, fast_g, ops::kSamplePurposeDecode, out_pad,
+                                       Tensor{}, fast_g, ops::SamplePurpose::Decode, out_pad,
                                        Tensor{}, ws, exec, lp_pad.enabled() ? &lp_pad : nullptr,
                                        b.config_scope);
             copy_bytes_async(out_b.memory_span(),
@@ -518,7 +518,7 @@ void Qwen35StepExecutor::run_decode_split_head(const EnvelopeSyncInfo& si,
         } else {
             st.vocab_exec->sample_step(norm_b, st.weights.output_head.weight,
                                        fast_g ? nullptr : b.d_scfg, b.d_pos, b.d_live, Tensor{},
-                                       Tensor{}, fast_g, ops::kSamplePurposeDecode, out_b,
+                                       Tensor{}, fast_g, ops::SamplePurpose::Decode, out_b,
                                        Tensor{}, ws, exec, lp.enabled() ? &lp : nullptr,
                                        b.config_scope);
         }

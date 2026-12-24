@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ninfer/core/execution_arena.h"
-#include "ninfer/ops/attention/csa.h"
+#include "ninfer/ops/attention/csa2.h"
 
 namespace ninfer::ops::sm12x_attn::csa2 {
 

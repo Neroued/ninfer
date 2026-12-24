@@ -143,7 +143,7 @@ struct RequestSpec {
     std::uint32_t max_output_tokens = 128;
     model::SamplingConfig sampling{};
     std::uint64_t lora_id = 0;
-    std::optional<OutputConstraint> constraint{};
+    std::optional<text::OutputConstraint> constraint{};
     std::string reasoning_close{};
     std::string continuation{};
     // Optional pre-compiled GrammarSession from frontend_pool (zero duplicate compilation).

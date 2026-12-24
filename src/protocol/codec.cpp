@@ -51,7 +51,7 @@ void parse_stop_strings(Val v, std::vector<std::string>& out) {
     }
 }
 
-void parse_response_format(Val rf, std::optional<OutputConstraint>& out,
+void parse_response_format(Val rf, std::optional<text::OutputConstraint>& out,
                            std::string_view raw_body, std::string_view rf_ptr) {
     if (!rf.valid() || rf.is_null()) return;
     if (!rf.is_object()) bad_request("response_format must be an object", "/response_format");
@@ -63,7 +63,7 @@ void parse_response_format(Val rf, std::optional<OutputConstraint>& out,
         return;
     }
     if (kind == "json_object") {
-        out = OutputConstraint::json_object();
+        out = text::OutputConstraint::json_object();
         return;
     }
     if (kind == "json_schema") {
@@ -87,7 +87,7 @@ void parse_response_format(Val rf, std::optional<OutputConstraint>& out,
             } catch (...) {}
         }
         if (schema_src.empty()) schema_src = sc.dump();
-        out = OutputConstraint::json_schema(std::move(schema_src));
+        out = text::OutputConstraint::json_schema(std::move(schema_src));
         return;
     }
     bad_request("unsupported response_format.type: " + std::string(kind));
@@ -117,7 +117,7 @@ void parse_output_controls(Val root, std::string_view body, CanonicalRequest& re
                 if (!item.is_string()) bad_request("choice entries must be strings", path);
                 choices.emplace_back(item.as_string());
             }
-            req.constraint = OutputConstraint::choice(std::move(choices));
+            req.constraint = text::OutputConstraint::choice(std::move(choices));
         } else if (kind == "json") {
             if (value.is_string()) {
                 try {
@@ -125,9 +125,9 @@ void parse_output_controls(Val root, std::string_view body, CanonicalRequest& re
                     if (!schema.root().is_object() && !schema.root().is_bool())
                         bad_request("expected JSON Schema object or boolean", path);
                 } catch (const JsonError&) { bad_request("invalid JSON Schema text", path); }
-                req.constraint = OutputConstraint::json_schema(std::string(value.as_string()));
+                req.constraint = text::OutputConstraint::json_schema(std::string(value.as_string()));
             } else if (value.is_object() || value.is_bool()) {
-                req.constraint = OutputConstraint::json_schema(
+                req.constraint = text::OutputConstraint::json_schema(
                     Doc::parse(body, {.raw_numbers = true}).ptr(path).dump());
             } else {
                 bad_request("expected JSON Schema object or boolean", path);
@@ -136,8 +136,8 @@ void parse_output_controls(Val root, std::string_view body, CanonicalRequest& re
             if (!value.is_string() || (kind == "grammar" && value.as_string().empty()))
                 bad_request("invalid " + std::string(kind) + " constraint", path);
             std::string source(value.as_string());
-            req.constraint = kind == "regex" ? OutputConstraint::regex(std::move(source))
-                                             : OutputConstraint::grammar(std::move(source));
+            req.constraint = kind == "regex" ? text::OutputConstraint::regex(std::move(source))
+                                             : text::OutputConstraint::grammar(std::move(source));
         } else {
             bad_request("unknown structured_outputs option: " + std::string(kind), path);
         }
@@ -200,7 +200,7 @@ void append_media_part(ChatMessage& msg, std::string kind, std::string uri) {
 std::string parse_effort(Val value, std::string_view path, bool template_kwarg = false) {
     if (value.is_string()) {
         const auto raw  = value.as_string();
-        const auto name = template_kwarg ? detail::canonical_effort(raw) : raw;
+        const auto name = template_kwarg ? canonical_effort(raw) : raw;
         if (name == "none" || name == "minimal" || name == "low" || name == "medium" ||
             name == "high" || name == "xhigh" || name == "max")
             return std::string(name);
@@ -1290,7 +1290,7 @@ CanonicalRequest parse_anthropic_messages_request(std::string_view body, bool co
             }
             const auto schema = format.find("schema");
             if (schema.is_bool()) {
-                req.constraint = OutputConstraint::json_schema(schema.dump());
+                req.constraint = text::OutputConstraint::json_schema(schema.dump());
             } else {
                 parse_response_format(format, req.constraint, body, "/output_config/format");
             }

@@ -35,12 +35,12 @@ unsigned long long cpu_splitmix64(unsigned long long x) {
     return x ^ (x >> 31);
 }
 
-float cpu_sampling_uniform(unsigned long long seed, int position, int purpose, unsigned int sub = 0U) {
+float cpu_sampling_uniform(unsigned long long seed, int position, SamplePurpose purpose, unsigned int sub = 0U) {
     unsigned long long key = seed;
     key = cpu_splitmix64(key ^ (static_cast<unsigned long long>(static_cast<unsigned int>(position)) *
                                 0xD1B54A32D192ED03ULL));
     key = cpu_splitmix64(
-        key ^ (static_cast<unsigned long long>(static_cast<unsigned int>(purpose)) << 21) ^
+        key ^ (static_cast<unsigned long long>(static_cast<unsigned int>(static_cast<std::int32_t>(purpose))) << 21) ^
         (static_cast<unsigned long long>(sub) * 0x2545F4914F6CDD1DULL));
     const unsigned int bits = static_cast<unsigned int>(key >> 40);
     return static_cast<float>(bits) * (1.0F / 16777216.0F);
@@ -457,7 +457,7 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
             sample_vocabulary_candidates(t_all,
                                          reinterpret_cast<const SamplingConfig*>(d_cfgs0.data()),
                                          Tensor(d_lpos.span(), DType::I32, {batch}),
-                                         kSamplePurposeDecode, t_sampled, t_top1p,
+                                         SamplePurpose::Decode, t_sampled, t_top1p,
                                          Tensor(d_live.span(), DType::I32, {batch}), exec);
         });
         CHECK(d_sampled.verify_guards());
@@ -496,7 +496,7 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
             if (b == 1) {
                 const auto sup = cpu_build_support(all_keys, h_cfgs0[1]);
                 const int exp_tok =
-                    cpu_pick(sup, -1, cpu_sampling_uniform(h_cfgs0[1].seed, h_lpos[1], kSamplePurposeDecode));
+                    cpu_pick(sup, -1, cpu_sampling_uniform(h_cfgs0[1].seed, h_lpos[1], SamplePurpose::Decode));
                 CHECK(got_ids[1] == exp_tok);
             }
         }
@@ -742,7 +742,7 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
                         CHECK(std::abs(confidence[col] - (live[b] ? 1.0 / mass : 0.0)) < 2e-6);
                     }
                     double u = cpu_sampling_uniform(cfgs[b].seed, positions[b] + s,
-                                                    kSamplePurposeDFlash2Proposal);
+                                                    SamplePurpose::DFlashProposal);
                     for (int c = 0; c < 16; ++c) {
                         const double prob = sample ? scores[c] / mass : double(c == chosen);
                         CHECK(std::abs(q[col * 16 + c] - (live[b] ? prob : 0.0)) < 2e-6);
@@ -1385,10 +1385,10 @@ TEST_CASE("sampling: KeysWithLogprobLse + LogprobOutputs (greedy/stochastic/top_
             wrap_dev(d_tlps.data(), (static_cast<std::size_t>(k_lp) * (B) * (1) * (1)) * dtype_size(DType::FP32), DType::FP32, {k_lp, B, 1, 1}, dev0),
         };
         sample_vocabulary_candidates(t_all, reinterpret_cast<const SamplingConfig*>(d_cfgs0.data()),
-                                     t_pos, kSamplePurposeDecode, t_tok, lp_out, {}, exec);
+                                     t_pos, SamplePurpose::Decode, t_tok, lp_out, {}, exec);
         sample_vocabulary_candidates(t_all_ref,
                                      reinterpret_cast<const SamplingConfig*>(d_cfgs0.data()), t_pos,
-                                     kSamplePurposeDecode, t_tok_ref, Tensor{}, {}, exec);
+                                     SamplePurpose::Decode, t_tok_ref, Tensor{}, {}, exec);
         CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
         std::vector<std::int32_t> h_tok(B), h_tok_ref(B), h_tids(k_lp * B);
@@ -1652,7 +1652,7 @@ TEST_CASE("all-zero grammar mask degrades safely without device trap") {
     vocabulary_candidates(t_logits_1, 0, V, cfg_p, Tensor{}, Tensor{}, CandidateFormat::Keys,
                           t_cands_1, ws, exec);
     sample_vocabulary_candidates(t_cands_1.reshape({kSamplerCandidateCap, 1, B, 1}), cfg_p, t_pos,
-                                 kSamplePurposeDecode, t_out, Tensor{}, t_live, exec);
+                                 SamplePurpose::Decode, t_out, Tensor{}, t_live, exec);
     int got_tok = 999;
     CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
     CUDA_CHECK(cudaMemcpy(&got_tok, d_out.data(), 4, cudaMemcpyDeviceToHost));

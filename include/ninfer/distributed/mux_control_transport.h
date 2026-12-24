@@ -8,7 +8,7 @@
 #include <span>
 #include <vector>
 
-namespace ninfer::net {
+namespace ninfer::distributed {
 
 // Bridge wiring L4 cross-node HierarchicalControlBus over 12B MuxSession frames.
 // Lives in ninfer_distributed (NOT ninfer_net) so pure-CPU ninfer-router never links ninfer_engine.
@@ -17,10 +17,10 @@ public:
     MuxRemoteControlTransport();
     ~MuxRemoteControlTransport() override;
 
-    void attach_node_session(std::uint32_t node_id, std::shared_ptr<MuxSession> session);
+    void attach_node_session(std::uint32_t node_id, std::shared_ptr<net::MuxSession> session);
 
     // Server-side helper: binds a NodeProxy to an incoming MuxSession from the Leader.
-    static void bind_proxy_session(engine::NodeProxy& proxy, std::shared_ptr<MuxSession> session);
+    static void bind_proxy_session(engine::NodeProxy& proxy, std::shared_ptr<net::MuxSession> session);
 
     void send_to_node(std::uint32_t node_id, std::uint64_t step_seq,
                       std::span<const std::byte> shared_payload,
@@ -33,4 +33,4 @@ private:
     std::vector<std::shared_ptr<NodeLink>> nodes_;
 };
 
-} // namespace ninfer::net
+} // namespace ninfer::distributed

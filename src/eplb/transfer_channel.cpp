@@ -173,9 +173,18 @@ public:
             if (i != cfg.ep_rank) hub_->connect_peer(me, peers_[i], kDevice, answers[i]);
     }
 
-    ~Channel() override {
+    ~Channel() override { quiesce_imports(); }
+
+    void quiesce_imports() noexcept override {
+        if (quiesced_) return;
+        quiesced_ = true;
         try {
-            if (ticket_) hub_->abort_ticket(*ticket_);
+            if (ticket_) {
+                hub_->abort_ticket(*ticket_);
+                ticket_.reset();
+            }
+            status_ = Status::Idle;
+            job_    = {};
             if (hub_) {
                 const auto deadline = Clock::now() + std::chrono::seconds(3);
                 for (std::size_t i = 0; i < peers_.size(); ++i)
@@ -203,7 +212,7 @@ public:
     }
 
     bool submit_plan(const EplbMigrationPlan& plan) override {
-        if (status_ != Status::Idle) return false;
+        if (quiesced_ || status_ != Status::Idle) return false;
         if (!plan.plan_id || plan.empty() || !layers_.contains(plan.layer_id) || poisoned_) {
             error_ =
                 poisoned_ ? "EPLB transport did not retire remote access" : "invalid EPLB plan";
@@ -441,6 +450,7 @@ private:
     std::optional<Reader> reader_;
     std::optional<comm::TransferTicket> ticket_;
     bool poisoned_ = false;
+    bool quiesced_ = false;
     std::string error_;
 };
 } // namespace

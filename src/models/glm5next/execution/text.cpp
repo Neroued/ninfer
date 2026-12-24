@@ -36,30 +36,6 @@ bool full_sp(const model::RankIdentity& r) noexcept {
     return r.sp.size > 1U && r.sp.size == r.tp.size;
 }
 
-model::EpInputSharing compute_ep_input_sharing_no_sp(const model::ExecutionTopology& topo,
-                                                     model::RankId rank) {
-    model::EpInputSharing out{};
-    const auto& self = topo.rank(rank);
-    if (self.ep.size <= 1U) { return out; }
-    const auto ep_gid = topo.role_group("ep", rank);
-    if (!ep_gid.has_value()) { return out; }
-    const auto& members = topo.group(*ep_gid).members;
-    std::uint32_t count = 0U;
-    std::uint32_t my_ix = 0U;
-    for (const model::RankId m : members) {
-        const auto& mr = topo.rank(m);
-        if (mr.dp.rank == self.dp.rank && mr.pcp.rank == self.pcp.rank) {
-            if (m == rank) { my_ix = count; }
-            ++count;
-        }
-    }
-    out.shared_lanes         = (count > 1U) ? count : 1U;
-    out.my_shared_lane       = my_ix;
-    out.fully_replicated     = (out.shared_lanes == self.ep.size);
-    out.partially_replicated = (out.shared_lanes > 1U && out.shared_lanes < self.ep.size);
-    return out;
-}
-
 ops::MhcGeometry make_mhc_geometry(const TextConfig& tc) noexcept {
     return ops::MhcGeometry{
         .hidden  = static_cast<std::int32_t>(tc.hidden_size),
@@ -296,7 +272,7 @@ Glm5NextTextExecutor::Glm5NextTextExecutor(const Glm5NextConfig& cfg,
                                            common::dflash::DFlashPpRelayPlan dflash_relay)
     : cfg_(cfg), ctx_(ctx), w_(weights), rank_(topo.rank(rank)),
       sharing_(model::compute_ep_input_sharing(topo, rank)),
-      no_sp_sharing_(compute_ep_input_sharing_no_sp(topo, rank)), comm_(std::move(comm)),
+      no_sp_sharing_(model::compute_ep_input_sharing_unsplit(topo, rank, true, true)), comm_(std::move(comm)),
       feature_slot_for_layer_(cfg.text.num_hidden_layers(), UINT32_MAX),
       dflash_relay_(std::move(dflash_relay)), moe_workspace_(w_.layers.size(), 0U),
       moe_outputs_(w_.layers.size()) {
@@ -553,7 +529,7 @@ void Glm5NextTextExecutor::run(const Step& in, Tensor& hidden_out, WorkspaceAren
                     .slot_tokens         = z_slot,
                     .owned_begin         = 0U,
                     .owned_count         = 0U,
-                    .ep_input_replicated = sharing_.fully_replicated,
+                    .ep_input_replicated = false,
                     .graph_capture_mode  = in.graph_capture_mode,
                     .zero_source         = true,
                 };
@@ -778,7 +754,7 @@ void Glm5NextTextExecutor::run(const Step& in, Tensor& hidden_out, WorkspaceAren
                 .slot_tokens         = slots,
                 .owned_begin         = 0U,
                 .owned_count         = UINT32_MAX,
-                .ep_input_replicated = sharing_.fully_replicated,
+                .ep_input_replicated = no_sp_sharing_.fully_replicated,
                 .graph_capture_mode  = in.graph_capture_mode,
                 .zero_source         = false,
                 .skip_etp_all_reduce = use_sp_rs,

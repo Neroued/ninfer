@@ -274,7 +274,8 @@ struct EpInputSharing {
 };
 
 [[nodiscard]] inline EpInputSharing
-compute_ep_input_sharing(const ExecutionTopology& topo, RankId rank) {
+compute_ep_input_sharing_unsplit(const ExecutionTopology& topo, RankId rank,
+                                 bool ignore_sp = true, bool ignore_pcp = false) {
     EpInputSharing out{};
     const auto& self = topo.rank(rank);
     if (self.ep.size <= 1U) { return out; }
@@ -285,8 +286,9 @@ compute_ep_input_sharing(const ExecutionTopology& topo, RankId rank) {
     std::uint32_t my_ix = 0U;
     for (const RankId m : members) {
         const auto& mr = topo.rank(m);
-        if (mr.dp.rank == self.dp.rank && mr.pcp.rank == self.pcp.rank &&
-            mr.sp.rank == self.sp.rank) {
+        if (mr.dp.rank == self.dp.rank &&
+            (ignore_pcp || mr.pcp.rank == self.pcp.rank) &&
+            (ignore_sp || mr.sp.rank == self.sp.rank)) {
             if (m == rank) { my_ix = count; }
             ++count;
         }
@@ -296,6 +298,11 @@ compute_ep_input_sharing(const ExecutionTopology& topo, RankId rank) {
     out.fully_replicated     = (out.shared_lanes == self.ep.size);
     out.partially_replicated = (out.shared_lanes > 1U && out.shared_lanes < self.ep.size);
     return out;
+}
+
+[[nodiscard]] inline EpInputSharing
+compute_ep_input_sharing(const ExecutionTopology& topo, RankId rank) {
+    return compute_ep_input_sharing_unsplit(topo, rank, /*ignore_sp=*/false, /*ignore_pcp=*/false);
 }
 
 } // namespace ninfer::model

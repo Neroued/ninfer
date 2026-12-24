@@ -1310,6 +1310,34 @@ struct DistributedExecutionDriver::Impl {
     }
 
     ~Impl() {
+        // Two-phase EPLB shutdown: retire outbound transfer reads and close all imported IPC
+        // mappings across every EP rank BEFORE any rank destroys its exported transfer arena.
+        try {
+            if (bus != nullptr && world_size > 1U && fatal_error.empty()) {
+                const auto qseq = next_ctrl_seq++;
+                const std::vector<std::byte> qmsg{static_cast<std::byte>(ControlOp::EplbQuiesce)};
+                bus->broadcast_step(qseq, qmsg, {});
+                if (local_backend != nullptr) { local_backend->quiesce_eplb_transfers(); }
+                std::unordered_set<std::uint32_t> quiesced_ranks;
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+                while (quiesced_ranks.size() + 1U < world_size &&
+                       std::chrono::steady_clock::now() < deadline) {
+                    const auto acks = bus->poll_acks();
+                    for (const auto& ack : acks) {
+                        if (!ack.payload.empty() &&
+                            static_cast<WorkerAckOp>(static_cast<std::uint8_t>(ack.payload[0])) ==
+                                WorkerAckOp::EplbQuiesced) {
+                            quiesced_ranks.insert(ack.rank);
+                        }
+                    }
+                    if (quiesced_ranks.size() + 1U < world_size) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                }
+            } else if (local_backend != nullptr) {
+                local_backend->quiesce_eplb_transfers();
+            }
+        } catch (...) {}
         try {
             if (bus != nullptr) {
                 const std::vector<std::byte> bye{static_cast<std::byte>(ControlOp::Shutdown)};
@@ -1503,6 +1531,8 @@ struct DistributedExecutionDriver::Impl {
                         }
                         break;
                     }
+                    case WorkerAckOp::EplbQuiesced:
+                        break;
                 }
             } catch (const std::exception& ex) {
                 record_fatal("decode ack from rank " + std::to_string(ack.rank) +
@@ -1649,7 +1679,12 @@ void DistributedExecutionDriver::submit_envelope(const model::CollectiveEnvelope
     auto tokens = input.global_active_tokens;
     if (!tokens) {
         for (const auto& cmd : input.replica_commands) {
-            for (const auto& work : cmd.work) tokens += work.token_count;
+            if (cmd.mode == model::StepMode::ZeroSource) { continue; }
+            for (const auto& work : cmd.work) {
+                tokens += (work.kind == model::SequenceWorkKind::SpecVerify)
+                              ? (work.token_count + work.draft_budget)
+                              : work.token_count;
+            }
         }
     }
     std::optional<model::CollectiveEnvelope> updated;
@@ -2581,6 +2616,12 @@ int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionB
                 std::size_t pos = 0;
                 const bool enabled = (read_u8(body, pos) != 0U);
                 backend.set_step_timing_enabled(enabled);
+                break;
+            }
+            case ControlOp::EplbQuiesce: {
+                backend.quiesce_eplb_transfers();
+                const std::vector<std::byte> ack{static_cast<std::byte>(WorkerAckOp::EplbQuiesced)};
+                shm_worker.send_ack(msg.step_seq, 0, ack);
                 break;
             }
             case ControlOp::Shutdown:

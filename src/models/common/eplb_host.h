@@ -46,6 +46,9 @@ public:
                      eplb::EplbAckState* ack) override;
 
     void finish_readback(eplb::EplbAckState& ack) override { runtime_->finish_window(ack); }
+    void quiesce_transfers() noexcept override {
+        if (runtime_) runtime_->quiesce_transfers();
+    }
 
     void begin_warmup() noexcept { warming_up_ = true; }
 

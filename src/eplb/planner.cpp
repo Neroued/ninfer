@@ -448,16 +448,27 @@ IncrementalPlanResult plan_incremental_bounded(const Placement& current, const C
     const double evict_tokens = opts.pool_mode == EplbPoolMode::Unified
                                     ? std::max(tokens, opts.peak_tokens_for_unified)
                                     : tokens;
+    double post_evict_makespan = result.current_makespan_us;
     for (Id e = 0; e < p.num_global_experts; ++e) {
         auto& owners = p.expert_owners[e];
         while (owners.size() > 1 && probs[e] * evict_tokens / (owners.size() - 1) < .65 * c.n_split) {
-            const Rank b = owners.back();
-            const Id y   = slot_of(p, b, e);
-            plan.moves.push_back({EplbMoveKind::EvictReplica, e, owners.front(),
-                                  slot_of(p, owners.front(), e), 0, b, y});
+            const Rank b           = owners.back();
+            const Id y             = slot_of(p, b, e);
+            const auto prev_wake   = p.expert_t_wake[e];
             p.rank_slot_to_expert[b][y] = kInvalidSlot;
             owners.pop_back();
             if (owners.size() == 1) p.expert_t_wake[e] = 0;
+            const double next_makespan = evaluate_placement_makespan_us(p, c, probs, tokens);
+            if (next_makespan > post_evict_makespan + 1e-9) {
+                // Keep active helpful replicas whose old T_wake still reduces makespan at tokens.
+                owners.push_back(b);
+                p.rank_slot_to_expert[b][y] = e;
+                p.expert_t_wake[e]          = prev_wake;
+                break;
+            }
+            post_evict_makespan = next_makespan;
+            plan.moves.push_back({EplbMoveKind::EvictReplica, e, owners.front(),
+                                  slot_of(p, owners.front(), e), 0, b, y});
             ++result.evicted_count;
         }
     }
@@ -518,7 +529,7 @@ IncrementalPlanResult plan_incremental_bounded(const Placement& current, const C
         p                           = std::move(best_p);
         result.proposed_makespan_us = evaluate_placement_makespan_us(p, c, probs, tokens);
         result.pure_gain_us         = result.current_makespan_us - result.proposed_makespan_us;
-        result.accepted             = true;
+        result.accepted             = result.pure_gain_us >= -1e-9;
     } else {
         result.proposed_makespan_us = evaluate_placement_makespan_us(p, c, probs, tokens);
         result.pure_gain_us         = result.current_makespan_us - result.proposed_makespan_us;

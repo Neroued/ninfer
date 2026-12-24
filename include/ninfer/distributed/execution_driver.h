@@ -35,6 +35,7 @@ enum class ControlOp : std::uint8_t {
     PdDisconnectInbound = 0x0C,
     PdAbortOffer        = 0x0D,
     SetStepTiming       = 0x0E,
+    EplbQuiesce         = 0x0F,
     Shutdown            = 0xFF,
 };
 
@@ -47,6 +48,7 @@ enum class WorkerAckOp : std::uint8_t {
     PdReply        = 0x06,
     PdTransferDone = 0x07,
     InboundDrain   = 0x08,
+    EplbQuiesced   = 0x09,
 };
 
 struct ExternalNodeProxySpec {

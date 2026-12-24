@@ -1226,7 +1226,7 @@ void Qwen4InstanceState::init_expert_cache(std::size_t capacity_bytes) {
 
 void Qwen4InstanceState::init_moe_backends(std::int32_t max_tok, bool offload_moe_flag) {
     const auto& rid        = topo.rank(config.rank);
-    const auto ep_sharing  = model::compute_ep_input_sharing(topo, config.rank);
+    const auto ep_sharing  = model::compute_ep_input_sharing_unsplit(topo, config.rank, true, true);
     const auto resolve_req = [&](const std::string& specific) -> std::string {
         const auto& requested =
             (specific.empty() || specific == "inherit") ? config.moe_backend : specific;

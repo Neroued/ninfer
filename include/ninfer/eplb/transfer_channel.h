@@ -72,6 +72,10 @@ public:
     // Aborts and cleans up any pending/failed plan state.
     virtual void abort_plan(std::uint64_t plan_id) = 0;
 
+    // Stops new submissions, drains outbound DMA reads, and closes remote peer imports while
+    // keeping this rank's exported arena alive until EP peers acknowledge their own quiesce.
+    virtual void quiesce_imports() noexcept {}
+
     [[nodiscard]] virtual bool has_cross_node_peers() const noexcept = 0;
     [[nodiscard]] virtual std::size_t staging_device_bytes() const noexcept = 0;
     [[nodiscard]] virtual std::string last_error() const = 0;

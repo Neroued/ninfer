@@ -119,6 +119,9 @@ public:
     // so synthetic warmup traffic never pollutes production placement.
     void reset_observations_after_warmup(const ExecutionView* exec = nullptr);
 
+    // Retires outbound transfer reads and closes peer imports before shutdown frees exported arenas.
+    void quiesce_transfers() noexcept;
+
     // Pure-CPU test helper: injects host-observed hits and tokens directly without GPU readback.
     void inject_observed_step_for_test(std::span<const std::vector<std::uint32_t>> layer_hits,
                                        std::span<const std::uint32_t> layer_valid_tokens,

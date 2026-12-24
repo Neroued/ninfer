@@ -128,7 +128,7 @@ Glm5NextMtpExecutor::Glm5NextMtpExecutor(const Glm5NextConfig& cfg,
 
     // Create an independent MoE backend for MTP so any weight/quant difference from main MoE
     // is handled cleanly without sharing main's MoeBackend instance.
-    replicated_     = model::compute_ep_input_sharing(topo, rank).fully_replicated;
+    replicated_     = model::compute_ep_input_sharing_unsplit(topo, rank, true, true).fully_replicated;
     const auto spec = make_glm5next_moe_topology_spec(
         cfg_, w_.mtp.moe, rank_, parallel_comm_, max_batch, comm_.device_context,
         comm_.ep_wire_format, replicated_, comm::MoeRegime::Decode);

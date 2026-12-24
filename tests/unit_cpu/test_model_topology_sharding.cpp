@@ -847,6 +847,36 @@ TEST_CASE("compute_ep_input_sharing classifies full, partial, and disjoint EP re
         CHECK_FALSE(s0.fully_replicated);
         CHECK(s0.partially_replicated);
     }
+
+    // 5. Unsplit / post-SP-gather helper: TP2 x SP2 x EP2 is split under SP, but fully
+    //    replicated once SP is bypassed or gathered before MoE dispatch.
+    {
+        ParallelConfig cfg;
+        cfg.tp_size = 2;
+        cfg.sp_size = 2;
+        cfg.ep_size = 2;
+        const auto topo   = build_topology(cfg);
+        const auto split  = compute_ep_input_sharing(topo, 0);
+        const auto unsplit = compute_ep_input_sharing_unsplit(topo, 0, true, true);
+        CHECK_FALSE(split.fully_replicated);
+        CHECK(unsplit.shared_lanes == 2U);
+        CHECK(unsplit.fully_replicated);
+        CHECK_FALSE(unsplit.partially_replicated);
+    }
+
+    // 6. Coupled DP2 x TP2 x SP2 x EP4 remains partially replicated (not full) when unsplit.
+    {
+        ParallelConfig cfg;
+        cfg.dp_size = 2;
+        cfg.tp_size = 2;
+        cfg.sp_size = 2;
+        cfg.ep_size = 4;
+        const auto topo    = build_topology(cfg);
+        const auto unsplit = compute_ep_input_sharing_unsplit(topo, 0, true, true);
+        CHECK(unsplit.shared_lanes == 2U);
+        CHECK_FALSE(unsplit.fully_replicated);
+        CHECK(unsplit.partially_replicated);
+    }
 }
 
 namespace {

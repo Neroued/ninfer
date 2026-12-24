@@ -184,3 +184,6 @@ ninfer_add_unit_test(test_engram_storage
   LIBS ninfer_io ninfer_artifact ninfer_internal_containers ninfer_model_contract ninfer_ops_common
   PRIVATE_INCLUDES "${PROJECT_SOURCE_DIR}/src/models"
 )
+
+include(eplb_data_tests.cmake OPTIONAL)
+include(eplb_ctrl_tests.cmake OPTIONAL)

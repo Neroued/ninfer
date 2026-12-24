@@ -101,3 +101,5 @@ endif()
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/targets/${NINFER_TARGET}.cmake")
   include("${CMAKE_CURRENT_SOURCE_DIR}/targets/${NINFER_TARGET}.cmake")
 endif()
+
+include(eplb_ctrl_tests.cmake OPTIONAL)

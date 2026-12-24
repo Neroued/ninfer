@@ -151,21 +151,28 @@ struct ExpertRoutes {
 };
 
 // Expert subset filter supporting resident single-GPU, host offload (MaskOnes/MaskZeros),
-// EP disjoint sharding (MaskOnes), and EPLB replicated hot-expert bucket routing (BucketMask32).
+// EP disjoint sharding (MaskOnes), and EPLB token-dependent replica selection (ReplicaGated).
 enum class ExpertSubsetKind : std::uint8_t {
     All          = 0,
     None         = 1,
     MaskOnes     = 2, // Execute logical expert e iff mask[e] != 0
     MaskZeros    = 3, // Execute logical expert e iff mask[e] == 0
-    BucketMask32 = 4, // Execute (t, e) iff (uint32(mask[e]) & (1u << bucket32_of(global_token_offset + t, e))) != 0
+    ReplicaGated = 4, // U32 [E] packed by eplb::pack_replica_meta (0xff = absent replica index)
 };
 
 struct ExpertSubset {
     ExpertSubsetKind kind = ExpertSubsetKind::All;
-    Tensor mask; // I32 or U32 [E] on execution memory space; unused by All and None
+    Tensor mask; // I32/U32 [E] for MaskOnes/MaskZeros, U32 [E] for ReplicaGated.
+    // Device scalar (host for CPU). Null means zero tokens. A zero wake threshold always
+    // enables every replica, otherwise only the primary is active below the threshold.
+    const std::uint32_t* global_active_tokens_dev = nullptr;
+    // Chunked AllGather packs one block per source. Restore rank-major global indices
+    // by skipping token_block_gap columns after every token_block_size columns.
+    std::uint32_t token_block_size = 0;
+    std::uint32_t token_block_gap  = 0;
 };
 
-// Optional device-side logical expert hit histogram updated atomically during grouping.
+// Logical routes before subset filtering. EP observes once at the source before dispatch.
 // When bank_dev != nullptr, writes target base + ((*bank_dev & 1u) * bank_stride) for zero-stall
 // ping-pong double buffering across CUDA Graph replays.
 struct MoeHitCounter {
@@ -174,7 +181,7 @@ struct MoeHitCounter {
     std::uint32_t bank_stride          = 0;
     // Optional per-layer valid-token counter (device U32[2] ping-pong by bank_dev & 1).
     std::uint32_t* valid_token_count   = nullptr;
-    // Optional 4-token co-activation route sample buffer (device I32[coact_sample_tokens * top_k]).
+    // First valid local routes, padded with -1 (device I32[coact_sample_tokens * top_k]).
     std::int32_t* coact_sample_dev     = nullptr;
     std::uint32_t coact_sample_tokens  = 0;
 };
@@ -190,7 +197,7 @@ struct MoeExecOptions {
     // Inactive tokens publish route ids = -1, weights = 0, shared_coeff = 0, skip EPLB hits,
     // and write exact 0 (Write) or preserve residual (AddResidual).
     TokenValidity validity{};
-    // Global token base offset for BucketMask32 hashing (ensures cross-rank / chunked-batch consistency).
+    // Global token base offset for ReplicaGated hashing (ensures cross-rank / chunked-batch consistency).
     std::uint32_t global_token_offset      = 0;
     // Optional out-of-place residual input for MoeEpilogue::AddResidual (Class III fusion).
     const Tensor* aux_residual             = nullptr;

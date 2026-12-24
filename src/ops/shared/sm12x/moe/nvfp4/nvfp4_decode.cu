@@ -115,6 +115,7 @@ __global__ __launch_bounds__(128, 8) void nvfp4_swizzled_direct_gate_up_kernel(
     bool wait_route_pdl) {
     const std::int32_t t = blockIdx.z;
     const std::int32_t j = blockIdx.y;
+    observe_route_tokens(route_ids, tokens, top_k, validity, hit_counter, wait_route_pdl);
     if (t >= tokens || !validity.is_valid(t, tokens)) { return; }
 
     if (wait_route_pdl) { pdl::wait_for_dependencies(); }
@@ -223,6 +224,7 @@ __global__ __launch_bounds__(128, 4) void nvfp4_csf32_direct_gate_up_kernel(
 
     const std::int32_t t = blockIdx.z;
     const std::int32_t j = blockIdx.y;
+    observe_route_tokens(route_ids, tokens, top_k, validity, hit_counter, wait_route_pdl);
     if (t >= tokens || !validity.is_valid(t, tokens)) { return; }
 
     if (wait_route_pdl) { pdl::wait_for_dependencies(); }

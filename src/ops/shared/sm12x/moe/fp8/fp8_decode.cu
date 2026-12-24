@@ -160,6 +160,7 @@ __global__ __launch_bounds__(128, 10) void fp8_direct_gate_up_direct_kernel(
     const int warp       = threadIdx.x >> 5;
     const int lane       = threadIdx.x & 31;
     const std::int32_t i = static_cast<std::int32_t>(blockIdx.x) * 4 + warp;
+    observe_route_tokens(route_ids, tokens, top_k, validity, hit_counter);
     if (t >= tokens || j >= top_k || i >= intermediate) { return; }
     if (!validity.is_valid(t, tokens)) { return; }
 
@@ -693,6 +694,7 @@ __global__ __launch_bounds__(128) void pair_gate(const __nv_bfloat16* x,
                                                  MoeHitCounter hits, Act act, float* mid, int h,
                                                  int i, int k) {
     __shared__ PairRoutes routes;
+    observe_route_tokens(ids, 2, k, valid, hits);
     routes.collect(ids, k, subset, valid, hits);
     __syncthreads();
     const int tiles = i / 4;

@@ -1,3 +1,4 @@
+#include "ninfer/eplb/types.h"
 #include "cuda_bridge.h"
 #include "../common/poison_arena.cuh"
 #include "../common/test_support.h"
@@ -176,9 +177,9 @@ Exl3CaseResult run_exl3_case(DeviceContext& ctx, std::int32_t H, std::int32_t I,
     }
 
     std::vector<std::uint32_t> h_mask(E, 0U);
-    if (subset_kind == ExpertSubsetKind::BucketMask32) {
+    if (subset_kind == ExpertSubsetKind::ReplicaGated) {
         for (std::int32_t e = 0; e < E; ++e) {
-            h_mask[e] = (e % 2 == 0) ? 0x0000FFFFU : 0xFFFF0000U;
+            h_mask[e] = eplb::pack_replica_meta(e % 2, 2, 0);
         }
     } else {
         for (std::int32_t e = 0; e < E; ++e) { h_mask[e] = (e % 2 == 0) ? 1U : 0U; }
@@ -275,7 +276,7 @@ Exl3CaseResult run_exl3_case(DeviceContext& ctx, std::int32_t H, std::int32_t I,
     ExpertSubset subset{subset_kind,
                         (subset_kind == ExpertSubsetKind::MaskOnes ||
                          subset_kind == ExpertSubsetKind::MaskZeros ||
-                         subset_kind == ExpertSubsetKind::BucketMask32)
+                         subset_kind == ExpertSubsetKind::ReplicaGated)
                             ? make_dev_tensor(d_mask, DType::U32, {E})
                             : Tensor{}};
 
@@ -592,9 +593,9 @@ TEST_CASE("EXL3 MoE subsets, expert_indices, shared MXFP8/BF16, activations, epi
     DeviceContext ctx(0);
     const MoeActivationSpec clamped{MoeActivationKind::ClampedSwiGlu, 10.0F, 0.0F, 0.0F};
 
-    // Subsets: All, None, MaskOnes, MaskZeros, BucketMask32 (with global_token_offset)
+    // Subsets: All, None, MaskOnes, MaskZeros, ReplicaGated (with global_token_offset)
     for (const auto sk : {ExpertSubsetKind::All, ExpertSubsetKind::None, ExpertSubsetKind::MaskOnes,
-                          ExpertSubsetKind::MaskZeros, ExpertSubsetKind::BucketMask32}) {
+                          ExpertSubsetKind::MaskZeros, ExpertSubsetKind::ReplicaGated}) {
         CAPTURE(static_cast<int>(sk));
         for (const int T : {4, 32, 96}) {
             const auto r = run_exl3_case(

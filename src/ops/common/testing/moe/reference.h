@@ -47,7 +47,7 @@ void decode_exl3_matrix_f64(const std::uint16_t* trellis, const std::uint16_t* s
                             const std::uint16_t* svh_fp16, std::int32_t k_dim, std::int32_t n_dim,
                             int bits, QuantLayout layout, std::vector<double>& out_kn_f64);
 
-// Pure FP64 reference for routed_moe (supports All/None/MaskOnes/MaskZeros/BucketMask32,
+// Pure FP64 reference for routed_moe (supports All/None/MaskOnes/MaskZeros/ReplicaGated,
 // active_tokens, global_token_offset, expert_indices, Indexed offsets, Csf32, optional shared,
 // optional residual, and logical hit counter).
 struct HostMoeBankRef {
@@ -74,6 +74,7 @@ void reference_routed_moe_f64(const std::uint16_t* x_bf16, std::int32_t tokens,
                               const double* residual_f64, const std::int32_t* valid_columns,
                               std::int32_t tokens_per_row, std::uint32_t active_tokens,
                               std::uint32_t global_token_offset, std::vector<double>& out_f64,
-                              std::vector<std::uint32_t>* out_hits = nullptr);
+                              std::vector<std::uint32_t>* out_hits = nullptr,
+                              std::uint32_t global_active_tokens = 0);
 
 } // namespace ninfer::ops::common

@@ -1,3 +1,4 @@
+#include "ninfer/eplb/types.h"
 #include "cuda_bridge.h"
 #include "../common/poison_arena.cuh"
 #include "../common/test_support.h"
@@ -86,8 +87,8 @@ void run_nvfp4_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::int
     }
 
     std::vector<std::uint32_t> h_mask(E, 0U);
-    if (subset_kind == ExpertSubsetKind::BucketMask32) {
-        for (std::int32_t e = 0; e < E; ++e) { h_mask[e] = (e % 2 == 0) ? 0x0000FFFFU : 0xFFFF0000U; }
+    if (subset_kind == ExpertSubsetKind::ReplicaGated) {
+        for (std::int32_t e = 0; e < E; ++e) { h_mask[e] = eplb::pack_replica_meta(e % 2, 2, 0); }
     } else {
         for (std::int32_t e = 0; e < E; ++e) { h_mask[e] = (e % 3 == 0) ? 1U : 0U; }
     }
@@ -188,7 +189,7 @@ void run_nvfp4_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::int
     ExpertSubset subset{subset_kind,
                         (subset_kind == ExpertSubsetKind::MaskOnes ||
                          subset_kind == ExpertSubsetKind::MaskZeros ||
-                         subset_kind == ExpertSubsetKind::BucketMask32)
+                         subset_kind == ExpertSubsetKind::ReplicaGated)
                             ? make_dev_tensor(d_mask, DType::U32, {E})
                             : Tensor{}};
 
@@ -373,7 +374,7 @@ TEST_CASE("NVFP4 & NVFP4_MUL MoE (Swizzled & Csf32, Decode & Grouped MMA, All Ac
                    MoeActivationSpec{MoeActivationKind::SwiGlu}, ExpertSubsetKind::All,
                    MoeEpilogue::Write, DType::BF16, true, true, false, false, 103);
     run_nvfp4_case(ctx, 256, 128, 8, 2, 72, QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4,
-                   MoeActivationSpec{MoeActivationKind::GeGlu}, ExpertSubsetKind::BucketMask32,
+                   MoeActivationSpec{MoeActivationKind::GeGlu}, ExpertSubsetKind::ReplicaGated,
                    MoeEpilogue::AddResidual, DType::FP32, false, true, false, false, 104);
     // Each expert receives 24 assignments. The fifth row tile ends a partial window.
     run_nvfp4_case(ctx, 640, 128, 64, 8, 192, QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4,

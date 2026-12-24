@@ -137,14 +137,7 @@ public:
             static_cast<std::size_t>(spec_.num_global_experts) * sizeof(std::int32_t);
         d_primary_owner_ = DeviceBuffer(dev_id, align_up(owner_bytes, 256U));
         d_primary_owner_.copy_from_host(default_owners.data(), owner_bytes);
-        const auto offset_bytes = owner_bytes + sizeof(std::uint32_t);
-        const auto peer_bytes = owner_bytes * spec_.ep_size;
-        d_replica_offsets_ = DeviceBuffer(dev_id, offset_bytes);
-        d_replica_peers_ = DeviceBuffer(dev_id, peer_bytes);
-        h_eplb_stage_ = PinnedHostBuffer(align_up(owner_bytes, 64U) + align_up(offset_bytes, 64U) +
-                                         align_up(peer_bytes, 64U));
         h_overflow_host_ = PinnedHostBuffer(256U);
-        has_multi_replica_ = false;
 
         shared_ws_bytes_ = 0U;
         if (spec_.shared.kind != ops::SharedExpertKind::None) {
@@ -159,8 +152,6 @@ public:
 
         const auto& ctx = spec_.device_context ? *spec_.device_context : owned_dev_ctx_.emplace(dev_id);
         overflow_event_ = CompletionEvent(ctx);
-        eplb_uploaded_ = CompletionEvent(ctx);
-        eplb_in_use_ = false;
         if (spec_.device_context && spec_.shared.kind != ops::SharedExpertKind::None) {
             shared_stream_.emplace(ctx);
             shared_view_.emplace(ctx.borrowed_view(*shared_stream_, StreamDomain::Compute));
@@ -255,7 +246,8 @@ public:
             shared_out = alloc_2d(arena, DType::BF16, spec_.hidden_size, local_tokens);
             const ops::SharedExpertTerm sh = make_shared_expert_term(spec_, input, shared_coeff);
             auto sh_opts                   = input.exec_options;
-            sh_opts.aux_residual = nullptr;
+            sh_opts.aux_residual           = nullptr;
+            sh_opts.hit_counter            = {};
 
             MemorySpan sh_ws_span = arena.alloc_bytes(shared_ws_bytes_);
             WorkspaceArena sh_arena(sh_ws_span);
@@ -285,15 +277,24 @@ public:
         }
 
         ops::EpOwnerMap owner_map{};
-        owner_map.primary_owner = reinterpret_cast<const std::int32_t*>(d_primary_owner_.data());
-        if (has_multi_replica_) {
-            owner_map.replica_offsets =
-                reinterpret_cast<const std::uint32_t*>(d_replica_offsets_.data());
-            owner_map.replica_peers =
-                reinterpret_cast<const std::int32_t*>(d_replica_peers_.data());
-        }
         owner_map.global_token_offset = input.exec_options.global_token_offset;
+        if (const auto* view = input.eplb_view) {
+            owner_map.a2a_headers              = view->a2a_route_header_dev;
+            owner_map.a2a_owner_ranks          = view->a2a_owner_ranks_dev;
+            owner_map.global_active_tokens_dev = view->global_active_tokens_dev;
+            if (!input.ep_input_replicated) {
+                // Match the rank-major order of DenseAgRs, including short padded slots.
+                owner_map.global_token_offset +=
+                    spec_.ep_rank * std::max(local_tokens, input.slot_tokens);
+            }
+        } else {
+            owner_map.primary_owner = reinterpret_cast<const std::int32_t*>(d_primary_owner_.data());
+        }
 
+        ops::observe_owned_moe_routes(
+            static_cast<const std::int32_t*>(routes.ids.data), local_tokens, spec_.top_k,
+            spec_.num_global_experts, input.exec_options.validity, input.exec_options.hit_counter,
+            exec, owned_begin, owned_count, input.ep_input_replicated && spec_.ep_rank == 0U);
         ops::ep_prepare_dispatch(
             owned_count > 0U ? input.hidden.data : nullptr,
             owned_count > 0U ? static_cast<const std::int32_t*>(routes.ids.data) : nullptr,
@@ -332,7 +333,6 @@ public:
         ops::MoeExecOptions routed_opts{};
         routed_opts.validity.active_limit = meta_view_.live_recv_tokens_tensor(exec.device_id());
         routed_opts.global_token_offset   = input.exec_options.global_token_offset;
-        routed_opts.hit_counter           = input.exec_options.hit_counter;
 
         ops::routed_moe(x_recv, rspec, exp_view, ops::ExpertRoutes{recv_ids, recv_wts},
                         ops::ExpertSubset{ops::ExpertSubsetKind::All, {}}, ops::SharedExpertTerm{},
@@ -430,64 +430,6 @@ public:
 #endif
     }
 
-    void update_eplb(const MoeEplbTable& table, const ExecutionView& exec) override {
-#if NINFER_HAS_GPU
-        if (!prepared_) {
-            throw std::logic_error("EpVarlenA2aMoeBackend::update_eplb before prepare()");
-        }
-        if (table.num_global_experts != spec_.num_global_experts ||
-            table.logical_to_ep_ranks.size() != spec_.num_global_experts) {
-            throw std::invalid_argument("EpVarlenA2aMoeBackend::update_eplb expert count mismatch");
-        }
-        const std::uint32_t E = spec_.num_global_experts;
-        const std::size_t primary_bytes = E * sizeof(std::int32_t);
-        const auto off_pos = align_up(primary_bytes, 64U);
-        const auto peer_pos = off_pos + align_up(d_replica_offsets_.size(), 64U);
-        if (eplb_in_use_) { eplb_uploaded_.synchronize(); }
-        auto* primary = reinterpret_cast<std::int32_t*>(h_eplb_stage_.data());
-        auto* offsets = reinterpret_cast<std::uint32_t*>(h_eplb_stage_.data() + off_pos);
-        auto* peers = reinterpret_cast<std::int32_t*>(h_eplb_stage_.data() + peer_pos);
-        std::uint32_t peer_count = 0;
-        offsets[0] = 0;
-        bool multi = false;
-
-        for (std::uint32_t e = 0; e < E; ++e) {
-            const auto& r = table.logical_to_ep_ranks[e];
-            if (r.empty()) {
-                throw std::invalid_argument("EpVarlenA2aMoeBackend::update_eplb empty owner list");
-            }
-            if (r.size() > spec_.ep_size) {
-                throw std::invalid_argument("EPLB replica count exceeds group size");
-            }
-            if (r.size() > 1U) { multi = true; }
-            for (std::uint32_t p : r) {
-                if (p >= spec_.ep_size) {
-                    throw std::invalid_argument("EpVarlenA2aMoeBackend::update_eplb rank out of range");
-                }
-                peers[peer_count++] = static_cast<std::int32_t>(p);
-            }
-            primary[e]     = static_cast<std::int32_t>(r[0]);
-            offsets[e + 1] = peer_count;
-        }
-
-        auto stage = h_eplb_stage_.span();
-        copy_bytes_async(d_primary_owner_.span().subspan(0, primary_bytes),
-                         stage.subspan(0, primary_bytes), exec);
-        if (multi) {
-            const auto peer_bytes = peer_count * sizeof(std::int32_t);
-            copy_bytes_async(d_replica_offsets_.span(),
-                             stage.subspan(off_pos, d_replica_offsets_.size()), exec);
-            copy_bytes_async(d_replica_peers_.span().subspan(0, peer_bytes),
-                             stage.subspan(peer_pos, peer_bytes), exec);
-        }
-        eplb_uploaded_.record(exec);
-        eplb_in_use_ = true;
-        has_multi_replica_ = multi;
-#else
-        (void)table; (void)exec;
-#endif
-    }
-
     [[nodiscard]] MoeOverflowResult check_last_overflow(const ExecutionView& exec) const override {
 #if NINFER_HAS_GPU
         if (!prepared_) { return {}; }
@@ -524,7 +466,6 @@ private:
     std::uint32_t recv_cap_   = 1U;
     std::size_t peer_stride_  = 0U;
     std::size_t shared_ws_bytes_ = 0U;
-    bool has_multi_replica_   = false;
 #if NINFER_HAS_GPU
     ops::EpDispatchMetaLayout meta_layout_{};
     ops::EpDispatchMetaView meta_view_{};
@@ -532,13 +473,8 @@ private:
     OwnedSymmetricWindow recv_win_;
     DeviceBuffer meta_buf_;
     DeviceBuffer d_primary_owner_;
-    DeviceBuffer d_replica_offsets_;
-    DeviceBuffer d_replica_peers_;
-    PinnedHostBuffer h_eplb_stage_;
     mutable PinnedHostBuffer h_overflow_host_;
     std::optional<DeviceContext> owned_dev_ctx_;
-    CompletionEvent eplb_uploaded_;
-    bool eplb_in_use_ = false;
     mutable CompletionEvent overflow_event_;
     std::optional<DeviceStream> shared_stream_;
     std::optional<ExecutionView> shared_view_;

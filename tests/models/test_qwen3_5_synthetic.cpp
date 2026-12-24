@@ -3213,9 +3213,6 @@ struct PolicyObserver final : comm::MoeBackendPlugin {
             return impl->dispatch_and_compute(input, experts, out, workspace, exec);
         }
 
-        void update_eplb(const comm::MoeEplbTable& table, const ExecutionView& exec) override {
-            impl->update_eplb(table, exec);
-        }
     };
 
     std::string_view name() const noexcept override { return "observed"; }
@@ -4305,9 +4302,6 @@ TEST_CASE("Qwen3.5 cross-replica EP aligns SP and TP slots across four ranks") {
                                                              const ExecutionView& exec) override {
                     observed->push_back(regime);
                     return impl->dispatch_and_compute(in, exp, out, ws, exec);
-                }
-                void update_eplb(const comm::MoeEplbTable& t, const ExecutionView& e) override {
-                    impl->update_eplb(t, e);
                 }
             };
             std::string_view name() const noexcept override { return "ep_regime_spy"; }

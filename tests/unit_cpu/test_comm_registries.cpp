@@ -37,13 +37,8 @@ public:
                                                          const ninfer::ExecutionView&) override {
         return {false, 0};
     }
-    void update_eplb(const ninfer::comm::MoeEplbTable& table,
-                     const ninfer::ExecutionView&) override {
-        last_epoch_ = table.eplb_epoch;
-    }
 
     std::uint32_t prepared_ep_ = 0;
-    std::uint64_t last_epoch_  = 0;
 };
 
 class DummyMoePlugin final : public ninfer::comm::MoeBackendPlugin {
@@ -115,14 +110,6 @@ TEST_CASE("MoeBackendRegistry scales to 144-rank supernode without kEpMaxPeers c
     auto backend = plugin->create(spec);
     backend->prepare(spec);
     CHECK(backend->workspace_bytes(spec) == 64u * 7168u * 2u);
-
-    ninfer::comm::MoeEplbTable eplb;
-    eplb.eplb_epoch                 = 42;
-    eplb.num_global_experts         = 256;
-    eplb.num_local_physical_experts = 3;
-    eplb.logical_to_ep_ranks.resize(256);
-    eplb.logical_to_ep_ranks[0] = {0, 72, 143};
-    CHECK(eplb.logical_to_ep_ranks[0].size() == 3);
 }
 
 TEST_CASE("TransferPeerKey incarnation epoch and CompletedTransfer quarantine semantics") {

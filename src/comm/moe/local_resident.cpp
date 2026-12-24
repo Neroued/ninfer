@@ -158,8 +158,6 @@ public:
 #endif
     }
 
-    void update_eplb(const MoeEplbTable& /*table*/, const ExecutionView& /*exec*/) override {}
-
 private:
     static bool can_split(const MoeTopologySpec& spec) noexcept {
         return spec.ep_size == 1U && spec.etp_size == 1U &&

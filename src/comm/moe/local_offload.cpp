@@ -166,6 +166,10 @@ public:
                 stage.shared_coeff = *input.shared_coefficients;
             }
         }
+        // Observe while the full routes are available, even on an all-CPU cache miss.
+        ops::observe_moe_routes(static_cast<const std::int32_t*>(stage.routes.ids.data), local_tokens,
+                                spec_.top_k, spec_.num_global_experts, input.exec_options.validity,
+                                input.exec_options.hit_counter, exec);
         stage.workspace_used_bytes = align_up(arena.used_bytes(), 256U);
 
         // Pure stream-capturable async D2H of routing IDs (+ weights & hidden in hybrid CPU mode).
@@ -273,6 +277,7 @@ public:
         const bool etp_reduce = (spec_.etp_size > 1 && spec_.etp_group != nullptr);
         const auto inner_ep   = etp_reduce ? ops::MoeEpilogue::Write : input.epilogue;
         auto inner_opts       = input.exec_options;
+        inner_opts.hit_counter = {};
         if (etp_reduce) { inner_opts.aux_residual = nullptr; }
 
         Tensor target_out = output;
@@ -406,8 +411,6 @@ public:
         const auto stage = enqueue_route_and_stage(input, workspace, exec);
         return execute_routed_after_sync(input, stage, output, workspace, exec);
     }
-
-    void update_eplb(const MoeEplbTable& /*table*/, const ExecutionView& /*exec*/) override {}
 
 private:
     MoeTopologySpec spec_;

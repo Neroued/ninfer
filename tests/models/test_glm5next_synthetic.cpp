@@ -3385,10 +3385,6 @@ struct SharedDispatchProbe final : comm::MoeBackend {
 
     void prepare(const comm::MoeTopologySpec& spec) override { backend.prepare(spec); }
 
-    void update_eplb(const comm::MoeEplbTable& table, const ExecutionView& exec) override {
-        backend.update_eplb(table, exec);
-    }
-
     comm::MoeOverflowResult dispatch_and_compute(const comm::MoeDispatchInput& in,
                                                  const ExpertBankDeviceView& experts, Tensor out,
                                                  MemorySpan scratch,

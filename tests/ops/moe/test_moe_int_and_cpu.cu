@@ -1,3 +1,4 @@
+#include "ninfer/eplb/types.h"
 #include "cuda_bridge.h"
 #include "../common/poison_arena.cuh"
 #include "moe_test_helpers.cuh"
@@ -77,8 +78,8 @@ void run_int_gpu_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::i
     }
 
     std::vector<std::uint32_t> h_mask(E, 0U);
-    if (subset_kind == ExpertSubsetKind::BucketMask32) {
-        for (std::int32_t e = 0; e < E; ++e) { h_mask[e] = (e % 2 == 0) ? 0x0000FFFFU : 0xFFFF0000U; }
+    if (subset_kind == ExpertSubsetKind::ReplicaGated) {
+        for (std::int32_t e = 0; e < E; ++e) { h_mask[e] = eplb::pack_replica_meta(e % 2, 2, 0); }
     } else {
         for (std::int32_t e = 0; e < E; ++e) { h_mask[e] = (e % 3 == 0) ? 1U : 0U; }
     }
@@ -159,7 +160,7 @@ void run_int_gpu_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::i
     ExpertSubset subset{subset_kind,
                         (subset_kind == ExpertSubsetKind::MaskOnes ||
                          subset_kind == ExpertSubsetKind::MaskZeros ||
-                         subset_kind == ExpertSubsetKind::BucketMask32)
+                         subset_kind == ExpertSubsetKind::ReplicaGated)
                             ? make_dev_tensor(d_mask, DType::U32, {E})
                             : Tensor{}};
 
@@ -248,7 +249,7 @@ void run_int_gpu_case(DeviceContext& ctx, std::int32_t H, std::int32_t I, std::i
         ExpertSubset cs{
             subset_kind,
             (subset_kind == ExpertSubsetKind::MaskOnes || subset_kind == ExpertSubsetKind::MaskZeros ||
-             subset_kind == ExpertSubsetKind::BucketMask32)
+             subset_kind == ExpertSubsetKind::ReplicaGated)
                 ? Tensor(MemorySpan{reinterpret_cast<std::byte*>(h_mask.data()), h_mask.size() * 4, MemoryKind::Cpu, -1},
                          DType::U32, {E})
                 : Tensor{},
@@ -300,7 +301,7 @@ TEST_CASE("GPU Groupwise-Int (Q4/Q5/Q6/Q8 & Mixed) MoE and GPU-vs-CPU Offload cr
                      MoeEpilogue::Write, DType::BF16, false, false, false, true, 1031);
     run_int_gpu_case(ctx, 256, 128, 8, 2, 72, QType::Q5_G64_FP16, QType::Q5_G64_FP16,
                      {MoeActivationKind::SoftcappedSwiGlu, 0.0F, 15.0F, 15.0F},
-                     ExpertSubsetKind::BucketMask32, MoeEpilogue::AddResidual, DType::FP32, false,
+                     ExpertSubsetKind::ReplicaGated, MoeEpilogue::AddResidual, DType::FP32, false,
                      true, false, false, 104);
     run_int_gpu_case(ctx, 256, 128, 8, 2, 20, QType::Q6_G64_FP16, QType::Q8_G32_FP16,
                      {MoeActivationKind::GeGlu}, ExpertSubsetKind::MaskZeros, MoeEpilogue::Write,

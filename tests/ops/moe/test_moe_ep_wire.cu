@@ -44,45 +44,34 @@ void verify_ep_roundtrip(DeviceContext& ctx, std::uint32_t ep_size, std::uint32_
 
     // Build owner map: default primary_owner[e] = e % ep_size; optional 2-way replicas for even experts.
     std::vector<std::int32_t> h_primary(experts);
-    std::vector<std::uint32_t> h_rep_off;
-    std::vector<std::int32_t> h_rep_peers;
-    if (use_replicas) { h_rep_off.push_back(0U); }
+    std::vector<eplb::EplbA2aHeader> headers(experts);
+    std::vector<std::uint16_t> owners;
     for (std::uint32_t e = 0; e < experts; ++e) {
         h_primary[e] = static_cast<std::int32_t>(e % ep_size);
         if (use_replicas) {
-            if ((e % 2U) == 0U && ep_size >= 2U) {
-                h_rep_peers.push_back(static_cast<std::int32_t>(e % ep_size));
-                h_rep_peers.push_back(static_cast<std::int32_t>((e + 1U) % ep_size));
-            } else {
-                h_rep_peers.push_back(static_cast<std::int32_t>(e % ep_size));
+            headers[e].owner_offset = static_cast<std::uint32_t>(owners.size());
+            owners.push_back(e % ep_size);
+            if (e % 2U == 0U && ep_size >= 2U) {
+                headers[e].max_r = 2;
+                owners.push_back((e + 1U) % ep_size);
             }
-            h_rep_off.push_back(static_cast<std::uint32_t>(h_rep_peers.size()));
         }
     }
 
     auto resolve_owner_cpu = [&](std::int32_t e, std::uint32_t t,
                                  std::uint32_t global_tok_off) -> std::uint32_t {
-        if (use_replicas) {
-            const std::uint32_t b = h_rep_off[e];
-            const std::uint32_t c = h_rep_off[e + 1] - b;
-            if (c > 1U) {
-                const std::uint32_t h =
-                    moe_bucket32(global_tok_off + t, static_cast<std::uint32_t>(e));
-                return static_cast<std::uint32_t>(h_rep_peers[b + (h % c)]);
-            }
-            return static_cast<std::uint32_t>(h_rep_peers[b]);
-        }
-        return static_cast<std::uint32_t>(h_primary[e]);
+        const auto replica = use_replicas && e % 2 == 0 ? moe_bucket32(global_tok_off + t, e) % 2U : 0U;
+        return (e + replica) % ep_size;
     };
 
     DeviceBuffer d_primary(ctx.device_id(), h_primary.size() * sizeof(std::int32_t));
     h2d(d_primary.data(), h_primary.data(), d_primary.size());
-    DeviceBuffer d_rep_off, d_rep_peers;
+    DeviceBuffer d_headers, d_owners;
     if (use_replicas) {
-        d_rep_off   = DeviceBuffer(ctx.device_id(), h_rep_off.size() * sizeof(std::uint32_t));
-        d_rep_peers = DeviceBuffer(ctx.device_id(), h_rep_peers.size() * sizeof(std::int32_t));
-        h2d(d_rep_off.data(), h_rep_off.data(), d_rep_off.size());
-        h2d(d_rep_peers.data(), h_rep_peers.data(), d_rep_peers.size());
+        d_headers = DeviceBuffer(ctx.device_id(), headers.size() * sizeof(headers[0]));
+        d_owners  = DeviceBuffer(ctx.device_id(), owners.size() * sizeof(owners[0]));
+        h2d(d_headers.data(), headers.data(), d_headers.size());
+        h2d(d_owners.data(), owners.data(), d_owners.size());
     }
 
     // Per-expert deterministic linear scale factor f(e) so routed output = sum_{k owned by p} w_k * scale(e_k) * x.
@@ -204,9 +193,12 @@ void verify_ep_roundtrip(DeviceContext& ctx, std::uint32_t ep_size, std::uint32_
     for (std::uint32_t r = 0; r < ep_size; ++r) {
         auto& rs = ranks[r];
         EpOwnerMap omap{};
-        omap.primary_owner       = reinterpret_cast<const std::int32_t*>(d_primary.data());
-        omap.replica_offsets     = use_replicas ? reinterpret_cast<const std::uint32_t*>(d_rep_off.data()) : nullptr;
-        omap.replica_peers       = use_replicas ? reinterpret_cast<const std::int32_t*>(d_rep_peers.data()) : nullptr;
+        if (use_replicas) {
+            omap.a2a_headers = reinterpret_cast<const eplb::EplbA2aHeader*>(d_headers.data());
+            omap.a2a_owner_ranks = reinterpret_cast<const std::uint16_t*>(d_owners.data());
+        } else {
+            omap.primary_owner = reinterpret_cast<const std::int32_t*>(d_primary.data());
+        }
         omap.global_token_offset = r * 100U;
 
         auto launch_prep = [&]() {
@@ -482,7 +474,7 @@ TEST_CASE("ep_wire: trap-free recv_cap overflow clamping and ep_add_shared_and_e
     h2d(d_wts.data(), h_wts.data(), d_wts.size());
     h2d(d_x.data(), h_x.data(), d_x.size());
 
-    EpOwnerMap omap{reinterpret_cast<const std::int32_t*>(d_owner.data()), nullptr, nullptr, 0U};
+    EpOwnerMap omap{reinterpret_cast<const std::int32_t*>(d_owner.data())};
     ep_prepare_dispatch(d_x.data(), reinterpret_cast<const std::int32_t*>(d_ids.data()),
                         reinterpret_cast<const float*>(d_wts.data()), omap,
                         reinterpret_cast<std::int32_t*>(d_pti.data()),
@@ -602,5 +594,147 @@ TEST_CASE("ep_wire poisoned combined validity slices and exact inactive epilogue
                 }
             }
         }
+    }
+}
+
+TEST_CASE("ep_wire: route observation compacts valid tuples and switches banks on graph replay") {
+    DeviceContext ctx(0);
+    auto exec       = ctx.compute_view();
+    constexpr int T = 12, K = 3, E = 8;
+    const int columns[] = {0, 2, 4};
+    std::vector<int> ids(T * K);
+    for (int t = 0; t < T; ++t) {
+        for (int k = 0; k < K; ++k) { ids[t * K + k] = (t + k) % E; }
+    }
+    DeviceBuffer routes(0, ids.size() * 4), vc(0, sizeof(columns)), end(0, 4), bank(0, 4);
+    DeviceBuffer hits(0, 2 * E * 4), counts(0, 8), sample(0, 4 * K * 4);
+    routes.copy_from_host(ids.data(), routes.size());
+    vc.copy_from_host(columns, vc.size());
+    hits.fill(0);
+    counts.fill(0);
+    sample.fill(0);
+    TokenValidity validity{Tensor(vc.span(), DType::I32, {3}), 4,
+                           Tensor(end.span(), DType::I32, {1}), 5};
+    const auto* src = reinterpret_cast<const int*>(routes.data());
+    MoeHitCounter obs{reinterpret_cast<unsigned*>(hits.data()),
+                      reinterpret_cast<const unsigned*>(bank.data()),
+                      E,
+                      reinterpret_cast<unsigned*>(counts.data()),
+                      reinterpret_cast<int*>(sample.data()),
+                      4};
+    DecodeGraphDefinition def;
+    def.capture(cuda_stream_of(exec),
+                [&] { observe_moe_routes(src, T, K, E, validity, obs, exec); });
+    DecodeGraphExecutable graph;
+    graph.instantiate(def);
+    std::vector<unsigned> expected(2 * E);
+    for (unsigned b : {2U, 3U}) {
+        const int limit = b == 2 ? 17 : 14;
+        bank.copy_from_host(&b, 4);
+        end.copy_from_host(&limit, 4);
+        graph.launch(cuda_stream_of(exec));
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+        std::vector<int> want(4 * K, -1), got(want.size());
+        int n = 0;
+        for (int t : {4, 5, 8, 9, 10, 11}) {
+            if (t + 5 >= limit) { continue; }
+            for (int k = 0; k < K; ++k) {
+                const int e = ids[t * K + k];
+                ++expected[(b & 1U) * E + e];
+                if (n < 4) { want[n * K + k] = e; }
+            }
+            ++n;
+        }
+        sample.copy_to_host(got.data(), sample.size());
+        CHECK(got == want);
+    }
+    std::vector<unsigned> actual(expected.size()), valid(2);
+    hits.copy_to_host(actual.data(), hits.size());
+    counts.copy_to_host(valid.data(), counts.size());
+    CHECK(actual == expected);
+    CHECK(valid[0] == 6U);
+    CHECK(valid[1] == 3U);
+
+    // ZeroSource must discard stale graph samples even with no histogram or counter.
+    obs.base              = nullptr;
+    obs.valid_token_count = nullptr;
+    observe_moe_routes(nullptr, 0, K, E, {}, obs, exec);
+    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+    std::vector<int> pad(4 * K);
+    sample.copy_to_host(pad.data(), sample.size());
+    CHECK(std::all_of(pad.begin(), pad.end(), [](int e) { return e == -1; }));
+}
+
+TEST_CASE("ep_wire: ReplicaGated dispatch addresses the final peer of a 65535-rank group") {
+    DeviceContext ctx(0);
+    const auto exec          = ctx.compute_view();
+    constexpr unsigned peers = 65535, hidden = 16, stride = 64;
+    const auto layout = plan_ep_dispatch_meta(peers);
+    DeviceBuffer slab(0, layout.total_bytes), indices(0, peers * 4), unique(0, peers * 4);
+    DeviceBuffer send(0, peers * stride), recv(0, peers * stride), x(0, hidden * 2);
+    DeviceBuffer ids(0, 4), weights(0, 4), headers(0, sizeof(eplb::EplbA2aHeader)), ranks(0, 2);
+    const eplb::EplbA2aHeader header{};
+    const std::uint16_t rank = peers - 1;
+    headers.copy_from_host(&header, sizeof(header));
+    ranks.copy_from_host(&rank, sizeof(rank));
+    x.fill(0);
+    ids.fill(0);
+    weights.fill(0);
+    const auto meta = bind_ep_dispatch_meta(slab.data(), layout);
+    EpOwnerMap map{};
+    map.a2a_headers     = reinterpret_cast<const eplb::EplbA2aHeader*>(headers.data());
+    map.a2a_owner_ranks = reinterpret_cast<const std::uint16_t*>(ranks.data());
+    ep_prepare_dispatch(x.data(), reinterpret_cast<const int*>(ids.data()),
+                        reinterpret_cast<const float*>(weights.data()), map,
+                        reinterpret_cast<int*>(indices.data()),
+                        reinterpret_cast<int*>(unique.data()), send.data(), recv.data(), stride,
+                        meta, hidden, 0, 1, 1, 0, exec);
+    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+    std::vector<unsigned> routes(peers);
+    d2h(routes.data(), meta.send_routes, peers * 4);
+    CHECK(routes.back() == 1U);
+    CHECK(std::accumulate(routes.begin(), routes.end(), 0U) == 1U);
+}
+
+TEST_CASE("ep_wire: short and long source partitions observe only their live routes") {
+    DeviceContext ctx(0);
+    const auto exec = ctx.compute_view();
+    constexpr unsigned E = 512, K = 10, begin = 5;
+    for (const unsigned tokens : {1U, 64U, 512U, 4096U}) {
+        CAPTURE(tokens);
+        const auto total = begin + tokens + 3U;
+        const auto live = tokens - tokens / 4;
+        const int limit = begin + live + 7;
+        std::vector<int> ids(total * K);
+        for (unsigned i = 0; i < ids.size(); ++i) {
+            ids[i] = i % 31 ? static_cast<int>((i * 17U) % E) : -1;
+        }
+        DeviceBuffer routes(0, ids.size() * 4), end(0, 4);
+        DeviceBuffer hits(0, E * 4), count(0, 8), sample(0, 4 * K * 4);
+        routes.copy_from_host(ids.data(), routes.size());
+        end.copy_from_host(&limit, 4);
+        hits.fill(0);
+        count.fill(0);
+        sample.fill(0);
+        const TokenValidity validity{{}, 1, Tensor(end.span(), DType::I32, {1}), 7};
+        const MoeHitCounter counter{reinterpret_cast<unsigned*>(hits.data()), nullptr, E,
+                                    reinterpret_cast<unsigned*>(count.data()),
+                                    reinterpret_cast<int*>(sample.data()), 4};
+        observe_owned_moe_routes(reinterpret_cast<const int*>(routes.data()), total, K, E, validity,
+                                 counter, exec, begin, tokens, false);
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+        std::vector<unsigned> expected(E), got(E);
+        for (unsigned j = begin * K; j < (begin + live) * K; ++j) {
+            if (ids[j] >= 0) { ++expected[ids[j]]; }
+        }
+        std::vector<int> want(4 * K, -1), tuples(4 * K);
+        std::copy_n(ids.begin() + begin * K, std::min(live, 4U) * K, want.begin());
+        unsigned observed = 0;
+        hits.copy_to_host(got.data(), hits.size());
+        count.copy_to_host(&observed, 4);
+        sample.copy_to_host(tuples.data(), sample.size());
+        CHECK(got == expected);
+        CHECK(observed == live);
+        CHECK(tuples == want);
     }
 }

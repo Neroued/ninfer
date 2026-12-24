@@ -13,7 +13,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstring>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -128,7 +127,7 @@ public:
         total += shared_workspace_bytes(spec, min_t, max_c);
 
         const std::size_t routed_ws = ops::routed_moe_workspace_capacity_bytes(
-            rspec, ops::SharedExpertSpec{}, ops::ExpertSubsetKind::BucketMask32, DType::BF16,
+            rspec, ops::SharedExpertSpec{}, ops::ExpertSubsetKind::ReplicaGated, DType::BF16,
             ops::MoeEpilogue::Write, min_t, max_g);
         const std::size_t route_ws =
             ops::route_tokens_workspace_capacity_bytes(rtspec, min_t, max_c);
@@ -182,8 +181,6 @@ public:
             static_cast<std::size_t>(spec_.num_global_experts) * sizeof(std::uint32_t);
         d_subset_mask_ = DeviceBuffer(dev_id, align_up(mask_bytes, 256U));
         d_subset_mask_.copy_from_host(mask.data(), mask_bytes);
-        h_mask_stage_ = PinnedHostBuffer(align_up(mask_bytes, 256U));
-        subset_kind_  = ops::ExpertSubsetKind::MaskOnes;
 
         // Pre-populated zero buffers & [0..chunk_cap_] count table for zero-memset ZeroSource/padding.
         const std::size_t zero_x_bytes =
@@ -282,7 +279,8 @@ public:
             const std::uint32_t chunk_slot = std::min(chunk_cap_, slot_total - off);
             const std::uint32_t take_local =
                 (off < local_tokens) ? std::min(chunk_slot, local_tokens - off) : 0U;
-            run_chunk(input, layer_experts, output, workspace, exec, off, chunk_slot, take_local);
+            run_chunk(input, layer_experts, output, workspace, exec, off, slot_total, chunk_slot,
+                      take_local);
         }
         return MoeOverflowResult{false, 0};
 #else
@@ -291,52 +289,12 @@ public:
 #endif
     }
 
-    void update_eplb(const MoeEplbTable& table, const ExecutionView& exec) override {
-#if NINFER_HAS_GPU
-        if (!prepared_) {
-            throw std::logic_error("EpDenseAgRsMoeBackend::update_eplb before prepare()");
-        }
-        if (table.num_global_experts != spec_.num_global_experts ||
-            table.logical_to_ep_ranks.size() != spec_.num_global_experts) {
-            throw std::invalid_argument("EpDenseAgRsMoeBackend::update_eplb expert count mismatch");
-        }
-        bool multi = false;
-        for (const auto& r : table.logical_to_ep_ranks) {
-            if (r.empty()) {
-                throw std::invalid_argument("EpDenseAgRsMoeBackend::update_eplb empty owner list");
-            }
-            if (r.size() > 1U) { multi = true; }
-        }
-        std::vector<std::uint32_t> mask(spec_.num_global_experts, 0U);
-        for (std::uint32_t e = 0; e < spec_.num_global_experts; ++e) {
-            const auto& r = table.logical_to_ep_ranks[e];
-            if (!multi) {
-                mask[e] = (r[0] == spec_.ep_rank) ? 1U : 0U;
-            } else {
-                std::uint32_t bits = 0U;
-                for (std::uint32_t b = 0; b < 32U; ++b) {
-                    if (r[b % r.size()] == spec_.ep_rank) { bits |= (1U << b); }
-                }
-                mask[e] = bits;
-            }
-        }
-        const std::size_t mask_bytes =
-            static_cast<std::size_t>(spec_.num_global_experts) * sizeof(std::uint32_t);
-        std::memcpy(h_mask_stage_.data(), mask.data(), mask_bytes);
-        copy_bytes_async(
-            MemorySpan{d_subset_mask_.data(), mask_bytes, MemoryKind::Device, exec.device_id()},
-            ConstMemorySpan{h_mask_stage_.data(), mask_bytes, MemoryKind::HostPinned, -1}, exec);
-        subset_kind_ = multi ? ops::ExpertSubsetKind::BucketMask32 : ops::ExpertSubsetKind::MaskOnes;
-#else
-        (void)table; (void)exec;
-#endif
-    }
-
 private:
 #if NINFER_HAS_GPU
     void run_chunk(const MoeDispatchInput& input, const ExpertBankDeviceView& layer_experts,
                    Tensor& output, MemorySpan workspace, const ExecutionView& exec,
-                   std::uint32_t off, std::uint32_t chunk_slot, std::uint32_t take_local) {
+                   std::uint32_t off, std::uint32_t slot_total, std::uint32_t chunk_slot,
+                   std::uint32_t take_local) {
         const auto& packet_plan = packet_plan_;
         WorkspaceArena arena(workspace);
         const auto rtspec = make_routing_spec(spec_);
@@ -344,10 +302,15 @@ private:
         const ops::MoeExpertsView exp_view{layer_experts, input.calibration};
         const std::size_t col_bytes = static_cast<std::size_t>(spec_.hidden_size) * sizeof(std::uint16_t);
 
-        Tensor d_mask_t = make_1d_tensor(d_subset_mask_.data(), DType::U32,
-                                         spec_.num_global_experts, MemoryKind::Device,
-                                         exec.device_id());
-        const ops::ExpertSubset local_subset{subset_kind_, d_mask_t};
+        const auto* view = input.eplb_view;
+        void* mask = view ? static_cast<void*>(const_cast<std::uint32_t*>(view->local_replica_meta_dev))
+                          : d_subset_mask_.data();
+        const ops::ExpertSubset local_subset{
+            view ? ops::ExpertSubsetKind::ReplicaGated : ops::ExpertSubsetKind::MaskOnes,
+            make_1d_tensor(mask, DType::U32, spec_.num_global_experts, MemoryKind::Device,
+                           exec.device_id()),
+            view ? view->global_active_tokens_dev : nullptr,
+            chunk_slot, input.ep_input_replicated ? 0U : slot_total - chunk_slot};
 
         // Slice chunk views for active tokens [off, off + take_local).
         Tensor x_live{};
@@ -383,7 +346,16 @@ private:
         Tensor x_slot{};
         ops::MoeExecOptions route_opts{};
         route_opts.global_token_offset = input.exec_options.global_token_offset + off;
-        route_opts.hit_counter         = input.exec_options.hit_counter;
+        // Observe intact top-k tuples once at the source. Every later consumer sees
+        // empty counters, including the replicated compute and shared expert paths.
+        auto counter = input.exec_options.hit_counter;
+        if (off != 0U) { counter.coact_sample_dev = nullptr; }
+        if (input.ep_input_replicated && spec_.ep_rank != 0U) { counter = {}; }
+        auto observe = [&](const ops::ExpertRoutes& routes) {
+            ops::observe_moe_routes(static_cast<const std::int32_t*>(routes.ids.data), take_local,
+                                    spec_.top_k, spec_.num_global_experts, live_val, counter, exec);
+        };
+
         auto count_limit_tensor = [&](std::uint32_t count) {
             return Tensor(d_count_table_.span().subspan(
                               static_cast<std::size_t>(count) * sizeof(std::int32_t),
@@ -560,10 +532,6 @@ private:
 
         // Helper to build slot-padded precomputed routes when routing_weights is absent.
         auto make_padded_pre_routes = [&]() -> ops::ExpertRoutes {
-            if (!input.topk_ids.has_value() || !input.topk_weights.has_value()) {
-                throw std::invalid_argument(
-                    "EpDenseAgRsMoeBackend requires routing_weights or topk_ids/topk_weights");
-            }
             const std::size_t id_col_b = static_cast<std::size_t>(spec_.top_k) * sizeof(std::int32_t);
             const std::size_t wt_col_b = static_cast<std::size_t>(spec_.top_k) * sizeof(float);
             if (take_local == 0U) {
@@ -573,6 +541,10 @@ private:
                     make_2d_tensor(d_zero_wts_.data(), DType::FP32, spec_.top_k, chunk_slot,
                                    MemoryKind::Device, exec.device_id()),
                 };
+            }
+            if (!input.topk_ids.has_value() || !input.topk_weights.has_value()) {
+                throw std::invalid_argument(
+                    "EpDenseAgRsMoeBackend requires routing_weights or topk_ids/topk_weights");
             }
             const Tensor ids_live(
                 input.topk_ids->memory_span().subspan(static_cast<std::size_t>(off) * id_col_b,
@@ -621,6 +593,7 @@ private:
                     ops::route_tokens(x_slot, rtspec, *input.routing_weights, routes, sh_ptr, arena,
                                       exec, route_opts);
                 }
+                observe(routes);
                 launch_shared_expert();
                 {
                     auto moe_scope = arena.scope();
@@ -630,6 +603,7 @@ private:
                 }
             } else {
                 const auto pre_routes = make_padded_pre_routes();
+                observe(pre_routes);
                 launch_shared_expert();
                 ops::routed_moe(x_slot, rspec, exp_view, pre_routes, local_subset,
                                 ops::SharedExpertTerm{}, ops::MoeEpilogue::Write, local_routed,
@@ -650,7 +624,6 @@ private:
                 alloc_2d(arena, DType::BF16, spec_.hidden_size, global_tokens);
             ops::MoeExecOptions global_opts{};
             global_opts.global_token_offset = input.exec_options.global_token_offset + off;
-            global_opts.hit_counter         = input.exec_options.hit_counter;
 
             if (input.routing_weights.has_value()) {
                 const std::size_t local_pkt_bytes =
@@ -673,6 +646,8 @@ private:
                 if (early_shared) { launch_shared_expert(); }
                 ops::route_and_pack_tokens(x_slot, rtspec, *input.routing_weights, packet_plan,
                                            local_pkt, sh_ptr, arena, exec, route_opts);
+                ops::observe_moe_routes(local_pkt, take_local, spec_.num_global_experts, live_val,
+                                        counter, exec);
                 if (!early_shared) { launch_shared_expert(); }
 
                 ops::MoeTokenPacket global_pkt{};
@@ -691,6 +666,7 @@ private:
                                 ops::MoeEpilogue::Write, global_partial, arena, exec, global_opts);
             } else {
                 const auto pre_routes = make_padded_pre_routes();
+                observe(pre_routes);
                 launch_shared_expert();
 
                 Tensor global_x   = alloc_2d(arena, DType::BF16, spec_.hidden_size, global_tokens);
@@ -787,12 +763,10 @@ private:
     std::uint32_t max_tokens_          = 1U;
     std::uint32_t chunk_cap_           = 1U;
     std::size_t shared_ws_bytes_       = 0U;
-    ops::ExpertSubsetKind subset_kind_ = ops::ExpertSubsetKind::MaskOnes;
 #if NINFER_HAS_GPU
     ops::MoeTokenPacketPlan packet_plan_{};
     bool uses_compressed_packet_ = false;
     DeviceBuffer d_subset_mask_;
-    PinnedHostBuffer h_mask_stage_;
     DeviceBuffer d_zero_x_;
     DeviceBuffer d_zero_vcol_;
     DeviceBuffer d_ones_vcol_;

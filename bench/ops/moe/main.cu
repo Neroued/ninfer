@@ -1,3 +1,4 @@
+#include "ninfer/eplb/types.h"
 #include "../common/bench_harness.h"
 #include "ninfer/core/buffer.h"
 #include "cuda_bridge.h"
@@ -7,6 +8,7 @@
 #include "ninfer/core/tensor.h"
 #include "ninfer/core/weight_bank.h"
 #include "ninfer/core/weight_view.h"
+#include "ninfer/ops/moe/ep_wire.h"
 #include "ninfer/ops/moe/moe.h"
 #include "ninfer/ops/moe/routing.h"
 #include "ninfer/ops/moe/types.h"
@@ -633,6 +635,7 @@ Options parse_args(int argc, char** argv) {
         else if (a == "--help" || a == "-h") {
             std::puts(
                 "ninfer_bench_moe --suite all|routing|qwen4|qwen35|glm|glm5next|inkling|exl3|ep|cpu\n"
+                "  --suite ep --case observe --tokens 1,64,512,4096\n"
                 "  --suite exl3 --case main_etp2|main_full|dspark_etp2|dspark_full\n"
                 "               --format exl3_b3|exl3_b3_a16|exl3_b2_b3|exl3_b2_b3_a16|exl3_b3_b2|exl3_b2|exl3_b2_a16|exl3_b4|exl3_b4_a16\n"
                 "  --suite glm5next --case tp2|ep2 --format "
@@ -1213,8 +1216,52 @@ void run_moe_config(const DeviceContext& dev, const MoeHwRoofline& hw,
 }
 
 // ---------------------------------------------------------------------------
-// Suite 5: Multi-GPU EP / TokenValidity / BucketMask32 / HitCounter / TokenPacket
+// Suite 5: Multi-GPU EP / TokenValidity / ReplicaGated / HitCounter / TokenPacket
 // ---------------------------------------------------------------------------
+void run_route_observation(const DeviceContext& dev, const MoeHwRoofline& hw,
+                           const HardwareRoofline& bench_hw, AuditSummary& audit,
+                           const Options& opt, const L2FlushContext& flush) {
+    constexpr int E = 512, K = 10;
+    const auto exec   = dev.compute_view();
+    const auto stream = cuda_stream_of(exec);
+    DeviceBuffer hits(dev.device_id(), 2 * E * 4), bank(dev.device_id(), 4),
+        count(dev.device_id(), 8);
+    DeviceBuffer sample(dev.device_id(), eplb::kCoactSampleTokens * K * 4);
+    // The harness primes once before invoking the per-sample restore callback.
+    hits.fill(0);
+    count.fill(0);
+    bank.fill(0);
+    const MoeHitCounter counter{reinterpret_cast<unsigned*>(hits.data()),
+                                reinterpret_cast<unsigned*>(bank.data()),
+                                E,
+                                reinterpret_cast<unsigned*>(count.data()),
+                                reinterpret_cast<int*>(sample.data()),
+                                eplb::kCoactSampleTokens};
+    for (const auto tokens : opt.tokens) {
+        const auto routes = make_routes(tokens, E, K, "independent", E);
+        DeviceBuffer ids(dev.device_id(), routes.ids.size() * 4);
+        ids.copy_from_host(routes.ids.data(), ids.size());
+        for (bool cold : {true, false}) {
+            if (opt.cache != "both" && opt.cache != (cold ? "cold" : "warm")) { continue; }
+            const auto stats = measure_op(
+                dev, make_moe_measure_cfg(opt, cold, 1), flush,
+                [&] {
+                    observe_moe_routes(reinterpret_cast<const int*>(ids.data()), tokens, K, E, {},
+                                       counter, exec);
+                },
+                [&] {
+                    CUDA_CHECK(cudaMemsetAsync(hits.data(), 0, hits.size(), stream));
+                    CUDA_CHECK(cudaMemsetAsync(count.data(), 0, count.size(), stream));
+                });
+            const double counters = (routes.unique_experts + 1) * 4.0;
+            const double writes   = counters + sample.size();
+            print_row(hw, bench_hw, audit, "ep", "observe", "i32", "E512_K10", "independent",
+                      tokens, routes.unique_experts, cold, stats,
+                      ids.size() + bank.size() + counters + writes, 0, QType::BF16, false, writes);
+        }
+    }
+}
+
 void run_suite_ep(const DeviceContext& dev, const MoeHwRoofline& hw,
                   const HardwareRoofline& bench_hw, AuditSummary& audit, const Options& opt,
                   const L2FlushContext& flush) {
@@ -1243,7 +1290,7 @@ void run_suite_ep(const DeviceContext& dev, const MoeHwRoofline& hw,
     DeviceBuffer d_ids(dev.device_id(), static_cast<std::size_t>(T_cap) * K * 4);
     DeviceBuffer d_wts(dev.device_id(), static_cast<std::size_t>(T_cap) * K * 4);
     DeviceBuffer d_mask(dev.device_id(), static_cast<std::size_t>(E) * 4);
-    DeviceBuffer d_bmask(dev.device_id(), static_cast<std::size_t>(E) * 4);
+    DeviceBuffer d_replica_meta(dev.device_id(), static_cast<std::size_t>(E) * 4);
     DeviceBuffer d_active(dev.device_id(), 4);
     DeviceBuffer d_hits(dev.device_id(), static_cast<std::size_t>(E) * 2 * 4);
 
@@ -1254,10 +1301,10 @@ void run_suite_ep(const DeviceContext& dev, const MoeHwRoofline& hw,
     CUDA_CHECK(cudaMemcpy(d_wts.data(), rd.weights.data(), rd.weights.size() * 4,
                           cudaMemcpyHostToDevice));
     {
-        std::vector<std::uint32_t> hm(E, 0U), hb(E, 0x0000FFFFU);
+        std::vector<std::uint32_t> hm(E, 0U), hb(E, eplb::pack_replica_meta(0, 2, 0));
         for (int e = 0; e < E / 4; ++e) { hm[e] = 1U; }
         CUDA_CHECK(cudaMemcpy(d_mask.data(), hm.data(), hm.size() * 4, cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpy(d_bmask.data(), hb.data(), hb.size() * 4, cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_replica_meta.data(), hb.data(), hb.size() * 4, cudaMemcpyHostToDevice));
     }
     CUDA_CHECK(cudaMemset(d_hits.data(), 0, d_hits.size()));
     CUDA_CHECK(cudaDeviceSynchronize());
@@ -1265,7 +1312,7 @@ void run_suite_ep(const DeviceContext& dev, const MoeHwRoofline& hw,
     const SharedExpertSpec no_sh{};
     const SharedExpertTerm no_sh_term{};
     const std::size_t ws_cap = routed_moe_workspace_capacity_bytes(
-        rspec, no_sh, ExpertSubsetKind::BucketMask32, DType::FP32, MoeEpilogue::Write, 1, T_cap);
+        rspec, no_sh, ExpertSubsetKind::ReplicaGated, DType::FP32, MoeEpilogue::Write, 1, T_cap);
     DeviceBuffer d_ws(dev.device_id(), std::max<std::size_t>(ws_cap, 4096));
     WorkspaceArena ws(MemorySpan{d_ws.data(), d_ws.size(), MemoryKind::Device, dev.device_id()});
 
@@ -1320,17 +1367,17 @@ void run_suite_ep(const DeviceContext& dev, const MoeHwRoofline& hw,
                   (E / 4) * per_e + T_cap * (H * 6.0 + K * 8.0),
                   2.0 * T_cap * (K * 0.25) * 3.0 * H * I, QType::NVFP4);
 
-        ExpertSubset s_bkt{
-            ExpertSubsetKind::BucketMask32,
-            Tensor(MemorySpan{d_bmask.data(), d_bmask.size(), MemoryKind::Device, dev.device_id()},
+        ExpertSubset s_replica{
+            ExpertSubsetKind::ReplicaGated,
+            Tensor(MemorySpan{d_replica_meta.data(), d_replica_meta.size(), MemoryKind::Device, dev.device_id()},
                    DType::U32, {E})};
-        const auto st_bkt = measure_op(dev, ep_cfg, flush, [&]() {
+        const auto st_replica = measure_op(dev, ep_cfg, flush, [&]() {
             ws.reset();
-            routed_moe(tx, rspec, experts_view, routes, s_bkt, no_sh_term, MoeEpilogue::Write,
+            routed_moe(tx, rspec, experts_view, routes, s_replica, no_sh_term, MoeEpilogue::Write,
                        tout, ws, dev.compute_view());
         });
-        print_row(hw, bench_hw, audit, "ep", "bucket32_50pct", "nvfp4", "H2560_I640_E512_K10",
-                  "independent", T_cap, rd.unique_experts, true, st_bkt,
+        print_row(hw, bench_hw, audit, "ep", "replica_gated_50pct", "nvfp4", "H2560_I640_E512_K10",
+                  "independent", T_cap, rd.unique_experts, true, st_replica,
                   rd.unique_experts * per_e + T_cap * (H * 6.0 + K * 8.0),
                   2.0 * T_cap * (K * 0.5) * 3.0 * H * I, QType::NVFP4);
     }
@@ -1817,7 +1864,8 @@ int main(int argc, char** argv) {
     }
 
     if (want_suite(opt, "ep")) {
-        if (caps.supports_moe(QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4)) {
+        if (want_case(opt, "observe")) { run_route_observation(dev, hw, bench_hw, audit, opt, flush); }
+        if (opt.case_name != "observe" && caps.supports_moe(QType::NVFP4, QuantLayout::BatchedBlockScaleK16M128x4)) {
             run_suite_ep(dev, hw, bench_hw, audit, opt, flush);
         }
     }

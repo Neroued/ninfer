@@ -169,9 +169,14 @@ struct ExpertSubset {
 // When bank_dev != nullptr, writes target base + ((*bank_dev & 1u) * bank_stride) for zero-stall
 // ping-pong double buffering across CUDA Graph replays.
 struct MoeHitCounter {
-    std::uint32_t* base           = nullptr;
-    const std::uint32_t* bank_dev = nullptr;
-    std::uint32_t bank_stride     = 0;
+    std::uint32_t* base                = nullptr;
+    const std::uint32_t* bank_dev      = nullptr;
+    std::uint32_t bank_stride          = 0;
+    // Optional per-layer valid-token counter (device U32[2] ping-pong by bank_dev & 1).
+    std::uint32_t* valid_token_count   = nullptr;
+    // Optional 4-token co-activation route sample buffer (device I32[coact_sample_tokens * top_k]).
+    std::int32_t* coact_sample_dev     = nullptr;
+    std::uint32_t coact_sample_tokens  = 0;
 };
 
 enum class MoeEpilogue : std::uint8_t {

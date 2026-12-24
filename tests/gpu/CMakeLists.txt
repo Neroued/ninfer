@@ -73,3 +73,6 @@ if(TARGET ninfer_models_dflash)
     TIMEOUT 180
   )
 endif()
+
+include(eplb_data_tests.cmake OPTIONAL)
+include(eplb_ctrl_tests.cmake OPTIONAL)

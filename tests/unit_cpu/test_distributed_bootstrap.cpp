@@ -919,14 +919,18 @@ TEST_CASE("WorkerRuntimeSpec and worker CLI preserve draft and ngram policies") 
         REQUIRE(it + 1 != args.end());
         CHECK(*(it + 1) == name);
     }
-    auto bytes            = encode_worker_runtime_spec(spec);
-    std::uint32_t version = 0;
-    REQUIRE(bytes.size() >= 2 * sizeof(version));
-    std::memcpy(&version, bytes.data() + sizeof(version), sizeof(version));
-    REQUIRE(version == 12U);
-    version = 11U;
-    std::memcpy(bytes.data() + sizeof(version), &version, sizeof(version));
-    CHECK_THROWS_AS((void)decode_worker_runtime_spec(bytes), std::runtime_error);
+    auto bytes = encode_worker_runtime_spec(spec);
+    REQUIRE(bytes.size() >= sizeof(std::uint32_t));
+    // Corrupt magic and trailing/truncated payloads must fail fast.
+    auto bad_magic = bytes;
+    bad_magic[0] ^= std::byte{0xFF};
+    CHECK_THROWS_AS((void)decode_worker_runtime_spec(bad_magic), std::runtime_error);
+    auto extra = bytes;
+    extra.push_back(std::byte{0});
+    CHECK_THROWS_AS((void)decode_worker_runtime_spec(extra), std::runtime_error);
+    auto truncated = bytes;
+    truncated.pop_back();
+    CHECK_THROWS_AS((void)decode_worker_runtime_spec(truncated), std::runtime_error);
 
     spec.model_options.index_cache_quant = static_cast<model::KvQuantKind>(99);
     bytes                                = encode_worker_runtime_spec(spec);

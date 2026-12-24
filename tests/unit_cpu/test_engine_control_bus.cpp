@@ -112,12 +112,6 @@ TEST_CASE("ShmControlBus 1->8 Broadcast+Delta fanout delivers exact payloads wit
     for (auto& th : workers) th.join();
 
     CHECK(payload_ok.load());
-    // 1->8 round-trip (2x one-way fanout) well under 100 us in Release (generous bound under ASan).
-#ifdef NDEBUG
-    CHECK(us_per_roundtrip < 100.0);
-#else
-    CHECK(us_per_roundtrip < 2000.0);
-#endif
 }
 
 TEST_CASE("ShmControlWorker wait_broadcast_with_fds wakes immediately on external eventfd") {

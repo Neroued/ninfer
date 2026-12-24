@@ -3,6 +3,7 @@
 #include "ninfer/context/schema.h"
 #include "ninfer/context/types.h"
 #include "ninfer/core/telemetry.h"
+#include "ninfer/eplb/types.h"
 #include "ninfer/model/pd_transfer.h"
 #include "ninfer/model/remap.h"
 #include "ninfer/core/small_vector.h"
@@ -203,6 +204,8 @@ struct CollectiveEnvelope {
     std::uint32_t flight_slot = 0;
     bool is_hybrid_step       = false;
     std::vector<StepCommand> replica_commands;
+    std::uint32_t global_active_tokens = 0;
+    std::vector<eplb::EplbStepDirective> eplb_directives{};
 };
 
 // Async two-phase decision handshake between GPU backend and CPU scheduler/grammar engine.
@@ -279,6 +282,7 @@ struct StepOutcome {
     std::vector<SequenceStepOutput> outputs;
     std::string error;
     obs::StepTimingBreakdown timing{};
+    eplb::EplbAckState eplb_ack{};
 
     [[nodiscard]] bool ok() const noexcept { return error.empty(); }
 };
@@ -313,13 +317,6 @@ public:
 
     // Called during pause_drain() -> refit_weights() -> resume() while no flights are in progress.
     virtual void on_refit_weights(std::uint64_t new_weight_epoch) { (void)new_weight_epoch; }
-
-    // Called when EPLB updates logical-expert -> EP-rank replica placements.
-    virtual void on_eplb_update(std::uint64_t new_eplb_epoch,
-                                std::span<const std::vector<std::uint32_t>> expert_to_ranks) {
-        (void)new_eplb_epoch;
-        (void)expert_to_ranks;
-    }
 
     // Called once a sequence is permanently retired and its GPU-side auxiliary state can be freed.
     virtual void on_release_sequence(std::uint32_t replica_id, context::SequenceId seq_id) {

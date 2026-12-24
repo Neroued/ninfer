@@ -132,6 +132,8 @@ struct GpuStepContext {
     CompletionEvent* tokens_event = nullptr;
     // Full collective envelope across coupled replicas.
     const model::CollectiveEnvelope* envelope = nullptr;
+    // Flight-owned output for EplbRuntime::on_step_end, delivered once at retirement.
+    eplb::EplbAckState* eplb_ack = nullptr;
 };
 
 // Context handed to GpuStepExecutor::on_decision_batch for Phase 2 completion (SplitHead / SpecDecision).
@@ -147,6 +149,8 @@ struct GpuDecisionContext {
     MemorySpan output_staging;
     CompletionEvent* tokens_event             = nullptr;
     const model::CollectiveEnvelope* envelope = nullptr;
+    // Flight-owned output for EplbRuntime::on_step_end, delivered once at retirement.
+    eplb::EplbAckState* eplb_ack = nullptr;
 };
 
 // Set once when the executor cannot establish a safe retirement boundary.
@@ -190,7 +194,7 @@ public:
     virtual std::vector<model::SequenceStepOutput>
     decode_outputs(const model::StepCommand& command, ConstMemorySpan output_staging) = 0;
 
-    // Optional hooks for two-phase decisions, weight refit, EPLB table swap, and sequence cleanup.
+    // Optional hooks for two-phase decisions, weight refit, and sequence cleanup.
     [[nodiscard]] virtual std::optional<model::DecisionNeeded>
     poll_decision(const model::StepCommand& /*command*/, std::uint64_t /*now_ns*/) {
         return std::nullopt;
@@ -199,8 +203,6 @@ public:
         return StepSubmitStatus::Completed;
     }
     virtual void on_refit_weights(std::uint64_t /*new_weight_epoch*/) {}
-    virtual void on_eplb_update(std::uint64_t /*new_eplb_epoch*/,
-                                std::span<const std::vector<std::uint32_t>> /*expert_to_ranks*/) {}
     virtual void on_release_sequence(std::uint32_t /*replica_id*/, context::SequenceId /*seq_id*/) {}
 
 protected:
@@ -229,7 +231,6 @@ struct GpuBackendStats {
     std::uint64_t token_outcomes_sent  = 0;
     std::uint64_t retire_outcomes_sent = 0;
     std::uint64_t refit_calls          = 0;
-    std::uint64_t eplb_updates         = 0;
     std::uint64_t sequences_released   = 0;
 };
 
@@ -260,8 +261,6 @@ public:
     [[nodiscard]] std::vector<model::StepOutcome> poll_outcomes(std::uint64_t now_ns) override;
 
     void on_refit_weights(std::uint64_t new_weight_epoch) override;
-    void on_eplb_update(std::uint64_t new_eplb_epoch,
-                        std::span<const std::vector<std::uint32_t>> expert_to_ranks) override;
     void on_release_sequence(std::uint32_t replica_id, context::SequenceId seq_id) override;
     [[nodiscard]] bool submit_arena_transfer(std::uint64_t transfer_id,
                                              std::span<const context::TransferCopy> copies,
@@ -315,6 +314,7 @@ private:
         std::vector<ResolvedStateBinding> resolved_states;
         model::StepCommand command{};
         model::CollectiveEnvelope envelope{};
+        eplb::EplbAckState eplb_ack{};
         std::deque<model::DecisionBatch> queued_decisions;
         std::uint64_t submit_seq      = 0;
         std::uint64_t stage_launch_ns = 0;

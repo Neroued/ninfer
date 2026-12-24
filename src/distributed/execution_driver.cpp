@@ -5,6 +5,7 @@
 #include "ninfer/distributed/launcher.h"
 #include "ninfer/distributed/media_transfer.h"
 #include "ninfer/distributed/mux_control_transport.h"
+#include "ninfer/eplb/lockstep.h"
 #include "ninfer/model/pd_transfer.h"
 #include "ninfer/net/mux.h"
 
@@ -554,6 +555,7 @@ std::vector<std::string> build_worker_model_args(const model::ModelLoadOptions& 
 
 struct DistributedExecutionDriver::Impl {
     model::ExecutionTopology topo;
+    std::optional<eplb::EplbLockstepCoordinator> lockstep;
     std::uint32_t world_size = 1;
     std::vector<std::uint32_t> worker_ranks; // Ranks managed via ControlBus (excluding Rank 0)
 
@@ -690,6 +692,7 @@ struct DistributedExecutionDriver::Impl {
             throw std::invalid_argument("DistributedExecutionDriver requires world_size > 1");
         }
         init_replica_counts();
+        lockstep.emplace(topo);
     }
 
     // Production constructor (Modes A, B, C).
@@ -739,6 +742,7 @@ struct DistributedExecutionDriver::Impl {
             throw std::invalid_argument("DistributedExecutionDriver requires world_size > 1");
         }
         init_replica_counts();
+        lockstep.emplace(topo);
 
         const std::string worker_bin =
             cfg.worker_binary.empty() ? default_worker_binary() : cfg.worker_binary;
@@ -1490,6 +1494,7 @@ struct DistributedExecutionDriver::Impl {
 
     void process_outcome(std::uint32_t rank, model::StepOutcome&& o,
                          std::vector<model::StepOutcome>& emit) {
+        lockstep->observe_ack(rank, o.eplb_ack);
         if (!o.ok()) {
             std::lock_guard lk(bus_mu);
             record_fatal(o.error);
@@ -1573,9 +1578,23 @@ bool DistributedExecutionDriver::step_timing_enabled() const noexcept {
     return impl_->step_timing_enabled.load(std::memory_order_relaxed);
 }
 
-void DistributedExecutionDriver::submit_envelope(const model::CollectiveEnvelope& envelope) {
+void DistributedExecutionDriver::submit_envelope(const model::CollectiveEnvelope& input) {
     const bool timing_enabled = impl_->step_timing_enabled.load(std::memory_order_relaxed);
     const std::uint64_t wire_t0_ns = timing_enabled ? now_steady_ns() : 0ULL;
+    auto pending = impl_->lockstep->take_directives();
+    auto tokens = input.global_active_tokens;
+    if (!tokens) {
+        for (const auto& cmd : input.replica_commands) {
+            for (const auto& work : cmd.work) tokens += work.token_count;
+        }
+    }
+    std::optional<model::CollectiveEnvelope> updated;
+    if (tokens != input.global_active_tokens || !pending.empty()) {
+        updated = input;
+        updated->global_active_tokens = tokens;
+        for (auto& d : pending) updated->eplb_directives.push_back(std::move(d));
+    }
+    const auto& envelope = updated ? *updated : input;
     bool any_mask = false;
     for (const auto& rc : envelope.replica_commands) {
         for (const auto& w : rc.work) {
@@ -1806,20 +1825,6 @@ void DistributedExecutionDriver::on_refit_weights(std::uint64_t new_weight_epoch
     append_u64(frame, new_weight_epoch);
     if (!impl_->try_broadcast_control(frame)) { return; }
     impl_->local_backend->on_refit_weights(new_weight_epoch);
-}
-
-void DistributedExecutionDriver::on_eplb_update(
-    std::uint64_t new_eplb_epoch, std::span<const std::vector<std::uint32_t>> expert_to_ranks) {
-    std::vector<std::byte> frame;
-    append_u8(frame, static_cast<std::uint8_t>(ControlOp::EplbUpdate));
-    append_u64(frame, new_eplb_epoch);
-    append_u32(frame, static_cast<std::uint32_t>(expert_to_ranks.size()));
-    for (const auto& v : expert_to_ranks) {
-        append_u32(frame, static_cast<std::uint32_t>(v.size()));
-        for (auto r : v) { append_u32(frame, r); }
-    }
-    if (!impl_->try_broadcast_control(frame)) { return; }
-    impl_->local_backend->on_eplb_update(new_eplb_epoch, expert_to_ranks);
 }
 
 void DistributedExecutionDriver::on_release_sequence(std::uint32_t replica_id,
@@ -2373,19 +2378,6 @@ int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionB
             case ControlOp::RefitWeights: {
                 std::size_t pos = 0;
                 backend.on_refit_weights(read_u64(body, pos));
-                break;
-            }
-            case ControlOp::EplbUpdate: {
-                std::size_t pos   = 0;
-                const auto epoch  = read_u64(body, pos);
-                const auto num_ex = read_u32(body, pos);
-                std::vector<std::vector<std::uint32_t>> table(num_ex);
-                for (std::uint32_t e = 0; e < num_ex; ++e) {
-                    const auto cnt = read_u32(body, pos);
-                    table[e].resize(cnt);
-                    for (std::uint32_t j = 0; j < cnt; ++j) { table[e][j] = read_u32(body, pos); }
-                }
-                backend.on_eplb_update(epoch, table);
                 break;
             }
             case ControlOp::ArenaTransfer: {

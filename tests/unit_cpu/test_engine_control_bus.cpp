@@ -1,3 +1,4 @@
+#include "ninfer/distributed/execution_driver.h"
 #include "ninfer/engine/control_bus.h"
 #include "ninfer/distributed/mux_control_transport.h"
 #include "ninfer/net/http.h"
@@ -664,3 +665,135 @@ TEST_CASE("ShmControlBus recommended_shm_control_config & grammar_mask_word_begi
 }
 
 } // namespace
+
+TEST_CASE("ControlBus carries EPLB lockstep directives and worker proposals") {
+    using namespace ninfer;
+    model::CollectiveEnvelope env;
+    model::StepOutcome out;
+    const auto idle = engine::encode_collective_envelope(env);
+    CHECK(idle.size() == 29);
+    CHECK(engine::decode_collective_envelope(idle).eplb_directives.empty());
+    const auto inactive = engine::encode_step_outcome(out);
+    CHECK(inactive.size() == 64);
+    CHECK_FALSE(engine::decode_step_outcome(inactive).eplb_ack.active);
+    eplb::EplbMigrationPlan p{0x100000034ULL, 17, 2, 0x200000001ULL, 3, 2.125, {}, {}, {}, {}};
+    p.moves                    = {{eplb::EplbMoveKind::SwapPrimary, 0, 0, 0, 1, 1, 0},
+                                  {eplb::EplbMoveKind::Replicate, 2, 1, 1, 0, 0, 2}};
+    p.next_expert_owners       = {{1}, {0}, {1, 0}, {0}};
+    p.next_expert_t_wake       = {0, 0, 456, 0};
+    p.next_rank_slot_to_expert = {{1, 3, 2}, {0, 2, eplb::kInvalidSlot}};
+    auto check_plan            = [&](const auto& plan) {
+        CHECK(plan.plan_id == p.plan_id);
+        CHECK(plan.ep_group_id == p.ep_group_id);
+        CHECK(plan.layer_id == p.layer_id);
+        CHECK(plan.target_epoch == p.target_epoch);
+        CHECK(plan.transfer_slots == p.transfer_slots);
+        CHECK(plan.expected_gain_us == p.expected_gain_us);
+        CHECK(plan.moves == p.moves);
+        CHECK(plan.next_expert_owners == p.next_expert_owners);
+        CHECK(plan.next_expert_t_wake == p.next_expert_t_wake);
+        CHECK(plan.next_rank_slot_to_expert == p.next_rank_slot_to_expert);
+    };
+    env.global_active_tokens = 8192;
+    env.eplb_directives      = {{17, p.plan_id, 0, 0, true, p}, {18, 0, 8}, {19, 0, 0, 9}};
+    auto wire                = engine::encode_collective_envelope(env);
+    auto decoded             = engine::decode_collective_envelope(wire);
+    CHECK(decoded.global_active_tokens == 8192);
+    const auto& ds = decoded.eplb_directives;
+    REQUIRE(ds.size() == 3);
+    CHECK(ds[0].has_launch_plan);
+    CHECK(ds[0].launch_plan_id == p.plan_id);
+    check_plan(ds[0].launch_plan);
+    CHECK(ds[1].commit_plan_id == 8);
+    CHECK(ds[2].abort_plan_id == 9);
+    out.eplb_ack   = {true, 17, 0, 0, true, p};
+    auto ack_wire  = engine::encode_step_outcome(out);
+    const auto ack = engine::decode_step_outcome(ack_wire).eplb_ack;
+    REQUIRE(ack.active);
+    REQUIRE(ack.has_proposed_plan);
+    CHECK(ack.ep_group_id == 17);
+    check_plan(ack.proposed_plan);
+    for (std::size_t i = inactive.size() - 1; i < ack_wire.size(); ++i) {
+        CHECK_THROWS_AS((void)engine::decode_step_outcome(std::span(ack_wire).first(i)),
+                        std::runtime_error);
+    }
+    for (auto& b : std::span(wire).subspan(idle.size() - 8, 4)) b = std::byte{0xff};
+    CHECK_THROWS_AS((void)engine::decode_collective_envelope(wire), std::runtime_error);
+}
+
+TEST_CASE("Distributed driver broadcasts the same global count and EPLB barrier to local and "
+          "remote ranks") {
+    using namespace ninfer;
+
+    struct Backend final : model::ExecutionBackend {
+        model::CollectiveEnvelope last;
+        std::vector<model::StepOutcome> results;
+
+        void submit_envelope(const model::CollectiveEnvelope& e) override { last = e; }
+
+        std::vector<model::StepOutcome> poll_outcomes(std::uint64_t) override {
+            return std::exchange(results, {});
+        }
+    } local;
+
+    model::ParallelConfig config;
+    config.dp_size = config.ep_size = 2;
+    const auto topology             = model::build_topology(config);
+    const auto id                   = topology.role_group("ep", 0).value();
+    engine::ShmControlConfig scfg;
+    scfg.broadcast_slots     = 4;
+    scfg.max_broadcast_bytes = 8192;
+    engine::ShmControlBus shm(scfg);
+    engine::HierarchicalControlBus bus(2, &shm, {1}, nullptr, {});
+    engine::ShmControlWorker worker(shm.take_worker_fds(0));
+    distributed::DistributedExecutionDriver driver(topology, local, bus, {1});
+    model::CollectiveEnvelope env;
+    env.replica_commands.resize(2);
+    env.replica_commands[0].work.emplace_back().token_count = 7;
+    env.replica_commands[1].work.emplace_back().token_count = 13;
+    env.replica_commands[1].replica_id                      = 1;
+    auto submit                                             = [&]() {
+        ++env.step_id;
+        for (auto& cmd : env.replica_commands) cmd.step_id = env.step_id;
+        driver.submit_envelope(env);
+        const auto msg = worker.wait_broadcast(500);
+        REQUIRE(msg.has_value());
+        REQUIRE_FALSE(msg->shared_payload.empty());
+        const auto bytes  = std::span(msg->shared_payload).subspan(1);
+        const auto remote = engine::decode_collective_envelope(bytes);
+        CHECK(remote.global_active_tokens == local.last.global_active_tokens);
+        CHECK(engine::encode_collective_envelope(local.last) ==
+                                                          engine::encode_collective_envelope(remote));
+    };
+    submit();
+    CHECK(local.last.global_active_tokens == 20);
+    model::StepOutcome proposal;
+    proposal.step_id  = env.step_id;
+    proposal.eplb_ack = {true, id, 0, 0, true, {}};
+    auto& plan        = proposal.eplb_ack.proposed_plan;
+    plan.ep_group_id  = id;
+    plan.plan_id      = 9;
+    plan.moves.push_back({eplb::EplbMoveKind::SwapPrimary, 0, 0, 0, 1, 1, 0});
+    local.results.push_back(proposal);
+    (void)driver.poll_outcomes(0);
+    env.global_active_tokens = 42;
+    submit();
+    CHECK(local.last.global_active_tokens == 42);
+    REQUIRE(local.last.eplb_directives.size() == 1);
+    CHECK(local.last.eplb_directives[0].launch_plan_id == 9);
+    model::StepOutcome ready;
+    ready.eplb_ack = {true, id, 9};
+    ready.step_id  = env.step_id;
+    local.results.push_back(ready);
+    (void)driver.poll_outcomes(0);
+    submit();
+    CHECK(local.last.eplb_directives.empty());
+    ready.replica_id = 1;
+    auto ack         = engine::encode_step_outcome(ready);
+    ack.insert(ack.begin(), static_cast<std::byte>(distributed::WorkerAckOp::StepOutcome));
+    worker.send_ack(ready.step_id, 0, ack);
+    (void)driver.poll_outcomes(0);
+    submit();
+    REQUIRE(local.last.eplb_directives.size() == 1);
+    CHECK(local.last.eplb_directives[0].commit_plan_id == 9);
+}

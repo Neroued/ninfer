@@ -13,5 +13,6 @@ target_link_libraries(ninfer_distributed
     ninfer_model_contract
     ninfer_comm
     ninfer_engine
-    ninfer_net)
+    ninfer_net
+  PRIVATE ninfer_eplb_core)
 ninfer_apply_warnings(ninfer_distributed)

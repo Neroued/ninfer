@@ -25,7 +25,6 @@ enum class ControlOp : std::uint8_t {
     Envelope        = 0x01,
     DecisionBatch   = 0x02,
     RefitWeights    = 0x03,
-    EplbUpdate      = 0x04,
     ReleaseSequence = 0x05,
     ArenaTransfer       = 0x06,
     PdPrepareOffer      = 0x07,
@@ -125,8 +124,6 @@ public:
     void submit_decisions(const model::DecisionBatch& batch) override;
     [[nodiscard]] std::vector<model::StepOutcome> poll_outcomes(std::uint64_t now_ns) override;
     void on_refit_weights(std::uint64_t new_weight_epoch) override;
-    void on_eplb_update(std::uint64_t new_eplb_epoch,
-                        std::span<const std::vector<std::uint32_t>> expert_to_ranks) override;
     void on_release_sequence(std::uint32_t replica_id, context::SequenceId seq_id) override;
     [[nodiscard]] bool submit_arena_transfer(std::uint64_t transfer_id,
                                              std::span<const context::TransferCopy> copies,

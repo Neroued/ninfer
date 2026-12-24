@@ -491,6 +491,7 @@ void GpuExecutionBackend::submit_envelope(const model::CollectiveEnvelope& envel
     }
     flight.command           = cmd;
     flight.envelope          = envelope;
+    flight.eplb_ack          = {};
     flight.queued_decisions.clear();
     flight.submit_seq          = next_submit_seq_++;
     flight.stage_launch_ns     = 0;
@@ -587,6 +588,7 @@ GpuStepContext GpuExecutionBackend::step_context(FlightState& flight) {
         flight.output_staging.span(),
         &flight.tokens_event,
         &flight.envelope,
+        &flight.eplb_ack,
     };
 }
 
@@ -638,6 +640,7 @@ void GpuExecutionBackend::apply_decision(FlightState& flight, const model::Decis
         flight.output_staging.span(),
         &flight.tokens_event,
         &flight.envelope,
+        &flight.eplb_ack,
     };
     handle_submit_status(flight, executor_.on_decision_batch(dctx));
     if (timing) {
@@ -819,6 +822,7 @@ std::vector<model::StepOutcome> GpuExecutionBackend::poll_outcomes(std::uint64_t
             ret_out.completed_ns                   = now_ns;
             ret_out.tokens_ready                   = false;
             ret_out.device_retired                 = true;
+            ret_out.eplb_ack                       = std::move(flight.eplb_ack);
             ret_out.completed_epochs.compute_epoch = last_retired_compute_epoch_;
             if (flight.timing_active) {
                 ret_out.timing.present         = true;
@@ -846,12 +850,6 @@ std::vector<model::StepOutcome> GpuExecutionBackend::poll_outcomes(std::uint64_t
 void GpuExecutionBackend::on_refit_weights(std::uint64_t new_weight_epoch) {
     ++stats_.refit_calls;
     executor_.on_refit_weights(new_weight_epoch);
-}
-
-void GpuExecutionBackend::on_eplb_update(
-    std::uint64_t new_eplb_epoch, std::span<const std::vector<std::uint32_t>> expert_to_ranks) {
-    ++stats_.eplb_updates;
-    executor_.on_eplb_update(new_eplb_epoch, expert_to_ranks);
 }
 
 void GpuExecutionBackend::on_release_sequence(std::uint32_t replica_id, context::SequenceId seq_id) {

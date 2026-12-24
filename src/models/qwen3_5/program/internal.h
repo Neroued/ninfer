@@ -67,13 +67,15 @@ using common::StepMetaLayout;
 struct MoeTokenLayout {
     explicit MoeTokenLayout(const model::RankIdentity& rank, const ParallelCommBindings& comm);
 
+    [[nodiscard]] bool gathers_sp() const noexcept { return gather_sp_; }
     [[nodiscard]] int capacity(int max_tokens) const;
     [[nodiscard]] std::size_t workspace_bytes(int hidden, int max_tokens,
                                               std::size_t backend_bytes) const;
     void forward(const MoeFfnWeights& weights, ExpertBankId bank, const Tensor& norm, float epsilon,
                  comm::MoeBackend& backend, std::size_t backend_bytes, Tensor residual, int tokens,
                  int slot_tokens, ops::TokenValidity validity, bool sp_active, bool replicated,
-                 bool graph_capture, WorkspaceArena& ws, const ExecutionView& exec) const;
+                 bool graph_capture, WorkspaceArena& ws, const ExecutionView& exec,
+                 int sp_live_total = -1) const;
 
 private:
     const model::RankIdentity& rank_;

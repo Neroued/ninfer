@@ -390,6 +390,7 @@ struct EplbRuntime::Impl {
 
         IncrementalPlanOptions opts;
         opts.pool_mode               = config.resolve_pool_mode(cfg.serving_role);
+        opts.allow_replication       = opts.pool_mode != EplbPoolMode::PdDecode;
         opts.peak_tokens_for_unified = std::max(4096., static_cast<double>(peak_tokens_seen));
         opts.max_moves               = config.max_moves_per_layer;
         opts.amort_horizon = config.amort_horizon_steps;
@@ -657,6 +658,10 @@ void EplbRuntime::finish_window(EplbAckState& ack) {
 
 void EplbRuntime::reset_observations_after_warmup(const ExecutionView* exec) {
     impl_->reset(impl_->execution(exec));
+}
+
+void EplbRuntime::quiesce_transfers() noexcept {
+    if (impl_ && impl_->channel) impl_->channel->quiesce_imports();
 }
 
 void EplbRuntime::inject_observed_step_for_test(

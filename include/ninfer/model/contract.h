@@ -324,6 +324,10 @@ public:
         (void)seq_id;
     }
 
+    // Two-phase shutdown hook: retire outbound EPLB reads and close peer IPC imports before
+    // any rank destroys its exported weight transfer arena.
+    virtual void quiesce_eplb_transfers() noexcept {}
+
     // Non-blocking Device <-> HostPinned arena DMA on an independent transfer stream.
     // Multi-GPU drivers fan out symmetrically to all ranks and report completion only
     // once every rank finishes DMA. Returns false if no host arena / DMA lane is available.

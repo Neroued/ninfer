@@ -191,8 +191,14 @@ void EplbModelHost::on_step_begin(model::StepId id, const model::CollectiveEnvel
     if (warming_up_) return;
     auto tokens = envelope.global_active_tokens;
     if (!tokens) {
-        for (const auto& cmd : envelope.replica_commands)
-            for (const auto& row : cmd.work) tokens += row.token_count;
+        for (const auto& cmd : envelope.replica_commands) {
+            if (cmd.mode == model::StepMode::ZeroSource) continue;
+            for (const auto& row : cmd.work) {
+                tokens += (row.kind == model::SequenceWorkKind::SpecVerify)
+                              ? (row.token_count + row.draft_budget)
+                              : row.token_count;
+            }
+        }
     }
     runtime_->on_step_begin(id, tokens, envelope.eplb_directives, &compute);
 }

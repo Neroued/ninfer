@@ -216,7 +216,7 @@ Qwen4MtpExecutor::Qwen4MtpExecutor(const Qwen4Config& cfg, const Qwen4ContextLay
         proposal_vocab_ = make_vocab(w_.mtp.proposal.head);
     }
     if (!text_.is_moe) return;
-    replicated_     = model::compute_ep_input_sharing(topo, rank).fully_replicated;
+    replicated_     = model::compute_ep_input_sharing_unsplit(topo, rank, true, true).fully_replicated;
     const auto spec = make_moe_spec(text_, w_.mtp.moe, rank_, comm_, max_batch, replicated_);
     if (spec.ep_size == 1 && spec.etp_size == 1 && !spec.host_offload_enabled) {
         moe_.routing = spec.routing;

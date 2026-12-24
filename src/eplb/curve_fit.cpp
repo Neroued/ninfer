@@ -182,7 +182,8 @@ CalibratedCurve fit_three_probe_curve(const ThreeProbeMeasurements& data, std::u
 }
 
 CalibratedCurve fit_three_probe_curve(const ThreeProbeMeasurements& data) {
-    return fit_three_probe_curve(data,
-                                 data.probe_a.e_grid.empty() ? 0 : data.probe_a.e_grid.front());
+    const auto inferred_k =
+        data.top_k ? data.top_k : (data.probe_a.e_grid.empty() ? 0U : data.probe_a.e_grid.front());
+    return fit_three_probe_curve(data, inferred_k);
 }
 } // namespace ninfer::eplb

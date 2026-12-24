@@ -202,14 +202,17 @@ void MoeTokenLayout::forward(const MoeFfnWeights& weights, ExpertBankId bank, co
                              float epsilon, comm::MoeBackend& backend, std::size_t backend_bytes,
                              Tensor residual, int tokens, int slot_tokens,
                              ops::TokenValidity validity, bool sp_active, bool replicated,
-                             bool graph_capture, WorkspaceArena& ws,
-                             const ExecutionView& exec) const {
-    if (!tokens && rank_.ep.size == 1) return;
+                             bool graph_capture, WorkspaceArena& ws, const ExecutionView& exec,
+                             int sp_live_total) const {
+    if (!tokens && !(gather_sp_ && sp_active) && rank_.ep.size == 1) return;
     auto scope       = ws.scope();
     const int hidden = norm.ne[0];
     int slots        = std::max({1, tokens, slot_tokens});
     int active       = tokens;
     int offset       = 0;
+    int gather_n_loc = 0;
+    int gathered_cap = 0;
+    Tensor gathered{};
     if (gather_sp_ && rank_.ep.size > 1U) {
         // Every EP peer (active SP, short non-SP, or ZeroSource) must derive the same
         // aligned communication width from the domain slot count.
@@ -217,13 +220,19 @@ void MoeTokenLayout::forward(const MoeFfnWeights& weights, ExpertBankId bank, co
     }
     Tensor output = residual;
     if (gather_sp_ && sp_active) {
-        offset = tokens * static_cast<int>(rank_.sp.rank);
-        active = tokens * static_cast<int>(rank_.sp.size);
-        slots  = std::max(slots, active);
-        output = ws.alloc_tensor(DType::BF16, {hidden, active});
-        common::TokenPartition::all_gather_uniform(residual, output, *comm_.sp_group, exec);
+        gather_n_loc = residual.ne[1];
+        offset       = gather_n_loc * static_cast<int>(rank_.sp.rank);
+        gathered_cap = gather_n_loc * static_cast<int>(rank_.sp.size);
+        active       = (sp_live_total >= 0) ? std::min(sp_live_total, gathered_cap) : gathered_cap;
+        slots        = std::max(slots, gathered_cap);
+        if (rank_.ep.size > 1U) { slots = align_up_i32(slots, rank_.sp.size); }
+        gathered = ws.alloc_tensor(DType::BF16, {hidden, gathered_cap});
+        common::TokenPartition::all_gather_uniform(residual, gathered, *comm_.sp_group, exec);
+        output = (active > 0 && active < gathered_cap) ? gathered.slice(1, 0, active) : gathered;
     } else if (!tokens) {
         output = ws.alloc_tensor(DType::BF16, {hidden, slots});
+    } else if (tokens < residual.ne[1]) {
+        output = residual.slice(1, 0, tokens);
     }
 
     auto hnorm = ws.alloc_tensor(DType::BF16, {hidden, active ? active : slots});
@@ -244,8 +253,8 @@ void MoeTokenLayout::forward(const MoeFfnWeights& weights, ExpertBankId bank, co
     if (active) {
         if (!gather_sp_ && sp_active && !validity.empty()) {
             din.exec_options.validity = ops::slice_token_validity(
-                validity, static_cast<std::uint32_t>(tokens * static_cast<int>(rank_.sp.rank)),
-                static_cast<std::uint32_t>(tokens), ws, exec);
+                validity, static_cast<std::uint32_t>(residual.ne[1] * static_cast<int>(rank_.sp.rank)),
+                static_cast<std::uint32_t>(active), ws, exec);
         } else {
             din.exec_options.validity = validity;
         }
@@ -259,9 +268,10 @@ void MoeTokenLayout::forward(const MoeFfnWeights& weights, ExpertBankId bank, co
     din.graph_capture_mode  = graph_capture;
     auto scratch            = ws.alloc_bytes(std::max<std::size_t>(256, backend_bytes));
     (void)backend.dispatch_and_compute(din, weights.device_experts, output, scratch, exec);
-    if (tokens && gather_sp_ && sp_active) {
-        copy_bytes_async(residual.memory_span(), output.slice(1, offset, tokens).const_memory_span(),
-                         exec);
+    if (gather_sp_ && sp_active) {
+        zero_tail_cols(gathered, active, gathered_cap, exec);
+        copy_bytes_async(residual.memory_span(),
+                         gathered.slice(1, offset, gather_n_loc).const_memory_span(), exec);
     }
 }
 
@@ -285,7 +295,8 @@ Qwen35TextExecutor::Qwen35TextExecutor(const Qwen35Config& cfg,
     sp_rank_        = rid.sp.rank;
     ep_size_        = rid.ep.size;
     etp_size_       = rid.etp.size;
-    ep_sharing_     = compute_ep_input_sharing(topo, rank);
+    ep_sharing_         = compute_ep_input_sharing(topo, rank);
+    ep_sharing_unsplit_ = model::compute_ep_input_sharing_unsplit(topo, rank, true, true);
     if (cfg_.text.is_moe && ep_sharing_.partially_replicated &&
         (etp_size_ > 1U || comm_.tp_group == nullptr || ep_sharing_.shared_lanes != tp_size_)) {
         throw std::invalid_argument(
@@ -337,7 +348,12 @@ Qwen35TextExecutor::Qwen35TextExecutor(const Qwen35Config& cfg,
                 mspec.regime = regime;
                 auto* mb = comm_.moe_backend_for_layer(i, regime);
                 if (mb != nullptr) {
+                    mspec.ep_input_replicated = ep_sharing_.fully_replicated;
                     moe_ws_bytes_ = std::max(moe_ws_bytes_, mb->workspace_bytes(mspec));
+                    if (ep_sharing_unsplit_.fully_replicated != ep_sharing_.fully_replicated) {
+                        mspec.ep_input_replicated = ep_sharing_unsplit_.fully_replicated;
+                        moe_ws_bytes_ = std::max(moe_ws_bytes_, mb->workspace_bytes(mspec));
+                    }
                 }
             }
         }
@@ -1210,9 +1226,10 @@ void Qwen35TextExecutor::run_layer_attn_batched(std::size_t local_idx, std::uint
 
 void Qwen35TextExecutor::run_layer_ffn(std::size_t local_idx, Tensor& residual, std::int32_t tokens,
                                        std::int32_t slot_tokens, ops::TokenValidity validity,
-                                       bool sp_active, bool graph_capture, bool zero_source,
-                                       comm::MoeRegime regime, WorkspaceArena& ws,
-                                       const ExecutionView& exec) const {
+                                       bool sp_active, bool pcp_split_active, bool graph_capture,
+                                       bool zero_source, comm::MoeRegime regime, WorkspaceArena& ws,
+                                       const ExecutionView& exec,
+                                       std::int32_t sp_live_total) const {
     const auto& tc       = cfg_.text;
     const auto& lw       = w_.layers[local_idx];
     const std::int32_t H = static_cast<std::int32_t>(tc.hidden_size);
@@ -1238,7 +1255,8 @@ void Qwen35TextExecutor::run_layer_ffn(std::size_t local_idx, Tensor& residual, 
 
         if (zero_source) { return; }
 
-        const std::int32_t T_ffn = sp_active ? (residual.ne[1] * static_cast<std::int32_t>(sp_size_)) : tokens;
+        const std::int32_t T_ffn =
+            sp_active ? (residual.ne[1] * static_cast<std::int32_t>(sp_size_)) : residual.ne[1];
         Tensor x_in = residual;
         if (sp_active) {
             x_in = ws.alloc_tensor(DType::BF16, {H, T_ffn});
@@ -1264,11 +1282,11 @@ void Qwen35TextExecutor::run_layer_ffn(std::size_t local_idx, Tensor& residual, 
             throw std::logic_error("Qwen35TextExecutor: MoE model requires comm::MoeBackend");
         }
 
-        const std::int32_t T_loc = sp_active ? residual.ne[1] : tokens;
+        const std::int32_t T_loc = zero_source ? 0 : tokens;
         const std::int32_t T_slot_eff =
-            std::max<std::int32_t>(1, slot_tokens > 0 ? slot_tokens : T_loc);
+            std::max<std::int32_t>(1, slot_tokens > 0 ? slot_tokens : std::max(T_loc, residual.ne[1]));
         auto* mb = comm_.moe_backend_for_layer(local_idx, regime);
-        if (ep_sharing_.partially_replicated && !sp_active) {
+        if (ep_sharing_.partially_replicated && !sp_active && !pcp_split_active) {
             const auto moe_ws         = ws.alloc_bytes(std::max<std::size_t>(256, moe_ws_bytes_));
             const std::uint32_t lanes = ep_sharing_.shared_lanes;
             const std::uint32_t lane  = ep_sharing_.my_shared_lane;
@@ -1349,11 +1367,16 @@ void Qwen35TextExecutor::run_layer_ffn(std::size_t local_idx, Tensor& residual, 
             return;
         }
 
-        MoeTokenLayout(topo_.rank(rank_), comm_)
-            .forward(lw.moe, lw.moe.offload_bank, lw.post_attention_norm, tc.rms_norm_eps, *mb,
-                     moe_ws_bytes_, residual, zero_source ? 0 : T_loc, T_slot_eff,
-                     zero_source ? ops::TokenValidity{} : validity, sp_active,
-                     ep_sharing_.fully_replicated, graph_capture, ws, exec);
+        const MoeTokenLayout layout(topo_.rank(rank_), comm_);
+        const bool unsplit = !sp_active && !pcp_split_active;
+        const bool actual_replicated =
+            !zero_source && ((unsplit || (layout.gathers_sp() && sp_active))
+                                 ? ep_sharing_unsplit_.fully_replicated
+                                 : ep_sharing_.fully_replicated);
+        layout.forward(lw.moe, lw.moe.offload_bank, lw.post_attention_norm, tc.rms_norm_eps, *mb,
+                       moe_ws_bytes_, residual, T_loc, T_slot_eff,
+                       zero_source ? ops::TokenValidity{} : validity, sp_active,
+                       actual_replicated, graph_capture, ws, exec, sp_live_total);
     }
 }
 
@@ -1372,7 +1395,7 @@ void Qwen35TextExecutor::forward_ragged(const RaggedTextStepInput& in, Tensor& n
         const std::int32_t pad = std::max(1, T_slot);
         Tensor dummy_res = workspace.alloc_tensor(DType::BF16, {H, pad});
         for (std::size_t i = 0; i < w_.layers.size(); ++i) {
-            run_layer_ffn(i, dummy_res, 0, pad, ops::TokenValidity{}, false, false, true,
+            run_layer_ffn(i, dummy_res, 0, pad, ops::TokenValidity{}, false, false, false, true,
                           in.moe_regime, workspace, exec);
         }
         return;
@@ -1425,11 +1448,12 @@ void Qwen35TextExecutor::forward_ragged(const RaggedTextStepInput& in, Tensor& n
     }
 
     // For PCP2 or SP2, maintain token-partitioned residual_loc [H, n_loc] across the layer loop!
-    Tensor active_res = residual;
+    Tensor active_res  = residual;
+    std::int32_t avail = N;
     if (pcp_split_active || sp_active) {
-        active_res              = workspace.alloc_tensor(DType::BF16, {H, n_loc});
-        const std::int32_t beg  = static_cast<std::int32_t>(part_rk) * n_loc;
-        const std::int32_t avail = std::max(0, std::min(n_loc, N - beg));
+        active_res             = workspace.alloc_tensor(DType::BF16, {H, n_loc});
+        const std::int32_t beg = static_cast<std::int32_t>(part_rk) * n_loc;
+        avail                  = std::max(0, std::min(n_loc, N - beg));
         if (avail > 0) {
             copy_bytes_async(
                 active_res.memory_span().subspan(0, static_cast<std::size_t>(H) * avail * 2U),
@@ -1450,9 +1474,11 @@ void Qwen35TextExecutor::forward_ragged(const RaggedTextStepInput& in, Tensor& n
             run_layer_attn_ragged(i, local_full_ordinals_[i], active_res, in, sp_active,
                                   pcp_split_active, n_pad, workspace, exec);
         }
-        const std::int32_t ffn_toks = (pcp_split_active || sp_active) ? n_loc : N;
-        run_layer_ffn(i, active_res, ffn_toks, T_slot, ops::TokenValidity{}, sp_active, false,
-                      false, in.moe_regime, workspace, exec);
+        const std::int32_t ffn_toks = (pcp_split_active || sp_active) ? avail : N;
+        const std::int32_t ffn_slot =
+            (pcp_split_active || sp_active) ? std::max(T_slot, n_loc) : T_slot;
+        run_layer_ffn(i, active_res, ffn_toks, ffn_slot, ops::TokenValidity{}, sp_active,
+                      pcp_split_active, false, false, in.moe_regime, workspace, exec, N);
         auto* partition =
             pcp_split_active ? comm_.pcp_group : (sp_active ? comm_.sp_group : nullptr);
         finish_layer(i, active_res, residual, in.dflash_captures, relay_buf, in.dflash_relay_window,
@@ -1518,8 +1544,8 @@ void Qwen35TextExecutor::forward_batched(const BatchedTextStepInput& in, Tensor&
         const std::int32_t pad = std::max(1, T_slot);
         Tensor dummy_res = workspace.alloc_tensor(DType::BF16, {H, pad});
         for (std::size_t i = 0; i < w_.layers.size(); ++i) {
-            run_layer_ffn(i, dummy_res, 0, pad, ops::TokenValidity{}, false, in.graph_capture_mode,
-                          true, in.moe_regime, workspace, exec);
+            run_layer_ffn(i, dummy_res, 0, pad, ops::TokenValidity{}, false, false,
+                          in.graph_capture_mode, true, in.moe_regime, workspace, exec);
         }
         return;
     }
@@ -1577,8 +1603,8 @@ void Qwen35TextExecutor::forward_batched(const BatchedTextStepInput& in, Tensor&
                                    workspace, exec);
         }
         run_layer_ffn(i, active_res, sp_active ? active_res.ne[1] : T, T_slot,
-                      ops::TokenValidity{in.valid_columns, W}, sp_active, in.graph_capture_mode,
-                      false, in.moe_regime, workspace, exec);
+                      ops::TokenValidity{in.valid_columns, W}, sp_active, false,
+                      in.graph_capture_mode, false, in.moe_regime, workspace, exec, T);
         finish_layer(i, active_res, residual, in.dflash_captures, relay_buf, nullptr, T,
                      sp_active ? comm_.sp_group : nullptr, workspace, exec);
     }

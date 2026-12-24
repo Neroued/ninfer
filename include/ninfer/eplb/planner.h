@@ -37,6 +37,8 @@ struct ThreeProbeMeasurements {
     ProbeAObservations probe_a;
     std::vector<ProbeBObservation> probe_b;
     std::vector<ProbeCObservation> probe_c;
+    // Optional explicit top_k for Probe C METRO alignment (0 => infer from probe_a.e_grid.front()).
+    std::uint32_t top_k = 0;
 };
 
 // Pure-CPU universal E_grid generator derived solely from (local_experts, top_k).

@@ -225,6 +225,7 @@ public:
     virtual bool on_step_end(model::StepId id, const ExecutionView& compute,
                              eplb::EplbAckState* ack) = 0;
     virtual void finish_readback(eplb::EplbAckState& ack) = 0;
+    virtual void quiesce_transfers() noexcept {}
 };
 
 struct GpuExecutionBackendConfig {
@@ -276,6 +277,9 @@ public:
 
     void on_refit_weights(std::uint64_t new_weight_epoch) override;
     void on_release_sequence(std::uint32_t replica_id, context::SequenceId seq_id) override;
+    void quiesce_eplb_transfers() noexcept override {
+        if (config_.lifecycle) config_.lifecycle->quiesce_transfers();
+    }
     [[nodiscard]] bool submit_arena_transfer(std::uint64_t transfer_id,
                                              std::span<const context::TransferCopy> copies,
                                              std::uint32_t replica_id = 0) override;

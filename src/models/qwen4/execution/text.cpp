@@ -210,7 +210,7 @@ Qwen4TextExecutor::Qwen4TextExecutor(const Qwen4Config& cfg, const Qwen4ContextL
                                      int max_batch,
                                      common::dflash::DFlashPpRelayPlan dflash_relay)
     : cfg_(cfg), ctx_(ctx), w_(w), rank_(topo.rank(rank)),
-      sharing_(model::compute_ep_input_sharing(topo, rank)), comm_(std::move(comm)),
+      sharing_(model::compute_ep_input_sharing_unsplit(topo, rank, true, true)), comm_(std::move(comm)),
       feature_slot_for_layer_(cfg.text.num_hidden_layers, UINT32_MAX),
       dflash_relay_(std::move(dflash_relay)),
       moe_workspace_(w.layers.size()) {
@@ -328,7 +328,7 @@ void Qwen4TextExecutor::run(const Step& in, Range range, ResidualContinuation* s
                             ExpertBankId{std::uint32_t(i)},
                             moe_workspace_[i],
                             in.slot_tokens,
-                            sharing_.fully_replicated,
+                            !in.zero_source && sharing_.fully_replicated,
                             in.graph_capture_mode,
                             in.zero_source};
         run_ffn(c, l.dense, l.moe, d, x, valid, out, ws, exec);

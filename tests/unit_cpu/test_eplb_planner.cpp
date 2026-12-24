@@ -384,6 +384,48 @@ TEST_CASE("Incremental planner picks max-net-ROI prefix and scales cleanly to 51
           doctest::Approx(evaluate_placement_makespan_us(p, c, prob, 256.0)));
 }
 
+TEST_CASE("Active helpful replica is never evicted into a negative-ROI makespan regression") {
+    ThreeProbeMeasurements m;
+    m.probe_a = {{16, 32},
+                 {
+                     158.75, 158.88, 158.75, 158.98, 158.85, 158.72, 162.56, 162.34,
+                     183.52, 191.23, 250.66, 314.37, 470.18, 420.86, 420.86, 420.86,
+                     281.98, 281.63, 285.7,  285.47, 285.29, 285.82, 287.78, 290.21,
+                     324.86, 332.93, 451.26, 580.86, 869.31, 754.69, 787.34, 787.34,
+                 }};
+    m.top_k       = 8;
+    const auto c  = fit_three_probe_curve(m);
+    auto p        = make_initial_placement(0, 288, 16, 2);
+    std::vector<double> p_hot(288, 0.0);
+    p_hot[0] = 0.40;
+    p_hot[1] = 0.14;
+    for (std::size_t e = 2; e <= 17; ++e) p_hot[e] = 0.04;
+    for (std::size_t e = 18; e <= 35; ++e) p_hot[e] = 0.006;
+    const double rem_hot = (8.0 - 0.40 - 0.14 - 16 * 0.04 - 18 * 0.006) / (288 - 36);
+    for (std::size_t e = 36; e < 288; ++e) p_hot[e] = rem_hot;
+    IncrementalPlanOptions opts;
+    opts.pool_mode         = EplbPoolMode::PdPrefill;
+    opts.max_moves         = 8;
+    opts.roi_factor        = 3.0;
+    opts.slot_tax_us       = 500.0;
+    opts.amort_horizon     = 256;
+    const auto create = plan_incremental_bounded(p, c, p_hot, 512.0, opts);
+    REQUIRE(create.accepted);
+    p.expert_owners       = create.plan.next_expert_owners;
+    p.expert_t_wake       = create.plan.next_expert_t_wake;
+    p.rank_slot_to_expert = create.plan.next_rank_slot_to_expert;
+    REQUIRE(p.expert_owners[0].size() > 1);
+    auto p_cool = p_hot;
+    p_cool[0]   = 0.10;
+    const auto res = plan_incremental_bounded(p, c, p_cool, 512.0, opts);
+    if (res.accepted) {
+        CHECK(res.pure_gain_us >= -1e-9);
+        CHECK(res.proposed_makespan_us <= res.current_makespan_us + 1e-9);
+    } else {
+        CHECK(res.evicted_count == 0);
+    }
+}
+
 TEST_CASE("Minimum conflict-free transfer rounds keep both swap partners together") {
     EplbMigrationPlan p;
     using Kind        = EplbMoveKind;

@@ -288,8 +288,9 @@ private:
                                 const ExecutionView& exec) const;
     void run_layer_ffn(std::size_t local_idx, Tensor& residual, std::int32_t tokens,
                        std::int32_t slot_tokens, ops::TokenValidity validity, bool sp_active,
-                       bool graph_capture, bool zero_source, comm::MoeRegime regime,
-                       WorkspaceArena& ws, const ExecutionView& exec) const;
+                       bool pcp_split_active, bool graph_capture, bool zero_source,
+                       comm::MoeRegime regime, WorkspaceArena& ws, const ExecutionView& exec,
+                       std::int32_t sp_live_total = -1) const;
     void finish_layer(std::size_t local_idx, const Tensor& active, Tensor& residual,
                       const Tensor& captures, Tensor& relay_buf,
                       const common::dflash::DFlashRaggedRelayDeviceWindow* relay_window,
@@ -317,6 +318,7 @@ private:
     std::uint32_t sp_rank_      = 0;
     std::uint32_t ep_size_      = 1;
     EpInputSharing ep_sharing_{};
+    EpInputSharing ep_sharing_unsplit_{};
     std::uint32_t etp_size_     = 1;
     std::uint32_t gdn_shard_sz_ = 1;
     comm::CollectiveGroup* gdn_group_ = nullptr;

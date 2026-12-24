@@ -127,7 +127,7 @@ Qwen35MtpExecutor::Qwen35MtpExecutor(const Qwen35Config& cfg, const Qwen35Contex
     kv_cp_          = rid.kv_cp.size;
     ep_size_        = rid.ep.size;
     etp_size_       = rid.etp.size;
-    ep_sharing_     = compute_ep_input_sharing(topo, rank);
+    ep_sharing_     = model::compute_ep_input_sharing_unsplit(topo, rank, true, true);
     sp_size_        = rid.sp.size;
 
     const std::uint32_t rep_stage = std::max(1U, tp_size_ * rid.pcp.size);
@@ -286,8 +286,8 @@ void Qwen35MtpExecutor::run_mtp_core(const Tensor& token_ids_flat, const Tensor&
         MoeTokenLayout(topo_.rank(rank_), comm_)
             .forward(m.moe, ExpertBankId{tc.num_hidden_layers}, m.post_attention_norm,
                      tc.rms_norm_eps, *comm_.mtp_backend(regime), moe_ws_bytes_, residual, T,
-                     T_slot, {valid_columns, W}, false, ep_sharing_.fully_replicated, graph_capture,
-                     ws, exec);
+                     T_slot, {valid_columns, W}, false, !zero_source && ep_sharing_.fully_replicated,
+                     graph_capture, ws, exec);
     };
 
     // ZeroSource under coupled DP2: participate in EP MoE during proposal.

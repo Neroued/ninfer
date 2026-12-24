@@ -1,3 +1,8 @@
+# Linear cost model fitting (tools/bench/calibrate_linear.py).
+# Note: tools.bench.serve, gen_linear_suites.py, and check_linear_cost_abi.py use the Python stdlib only.
+numpy>=1.26
+scipy>=1.11
+
 # Corpus-baker dependencies (tools/bench/make_bench_corpus.py). Loads a local Hugging Face
 # tokenizer only: run with --tokenizer-path or NINFER_TOKENIZER_PATH; never downloads from the network.
 transformers>=4.40

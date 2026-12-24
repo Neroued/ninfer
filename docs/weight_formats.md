@@ -20,7 +20,7 @@
 
 v3 `.ninfer` 只保存硬件无关的编码与布局。`QType` 定义数值解释，`QuantLayout` 定义码字、缩放平面和排列。已分配的编号保持稳定，移除的编号留空。转换器按这两个字段的公开合同写盘。
 
-加载器将权重上传到设备后，在上传流同步前调用 L1 的 [WeightStoragePreparer](../include/ninfer/artifact/materializer.h)。目标实现按算子需要原地重排位、列或面板。重排只作用于设备副本，文件、主机源数据和跨平台接口保持原有布局语义。
+加载器将权重上传到设备后，在上传流同步前调用 L1 的 [WeightStoragePreparer](../include/ninfer/artifact/placement.h)。目标实现按算子需要原地重排位、列或面板。重排只作用于设备副本，文件、主机源数据和跨平台接口保持原有布局语义。
 
 ## 支持范围
 

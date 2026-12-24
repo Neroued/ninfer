@@ -17,9 +17,11 @@ __device__ __forceinline__ float2 decode_nvfp4_e2m1x2(std::uint8_t storage) {
 }
 
 __device__ __forceinline__ unsigned nvfp4_pair_bf16_scaled(std::uint8_t code, unsigned scale_bits) {
-#if __CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2)
-    // PTX 9.2 exposes native pair widening. E2M1 times a finite E4M3 scale needs
-    // at most six significand bits, so the BF16 multiplication is exact.
+#if defined(__CUDA_ARCH__) && defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && \
+    __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1000 && __CUDA_ARCH_FAMILY_SPECIFIC__ < 1300 && \
+    (__CUDACC_VER_MAJOR__ > 13 || (__CUDACC_VER_MAJOR__ == 13 && __CUDACC_VER_MINOR__ >= 2))
+    // PTX 9.2 exposes native pair widening on Blackwell family-specific targets. E2M1 times a
+    // finite E4M3 scale needs at most six significand bits, so the BF16 multiplication is exact.
     unsigned values, result;
     asm("{\n"
         ".reg .b8 packed;\n"
@@ -60,6 +62,8 @@ static_assert(alignof(Nvfp4QuantizedK16) == 8);
 
 __device__ __forceinline__ void
 pack_nvfp4_e2m1x16(const float2 (&values)[8], std::uint32_t& codes_lo, std::uint32_t& codes_hi) {
+#if defined(__CUDA_ARCH__) && defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && \
+    __CUDA_ARCH_FAMILY_SPECIFIC__ >= 1000 && __CUDA_ARCH_FAMILY_SPECIFIC__ < 1300
     asm volatile("{\n"
                  ".reg .b8 b0;\n"
                  ".reg .b8 b1;\n"
@@ -85,6 +89,20 @@ pack_nvfp4_e2m1x16(const float2 (&values)[8], std::uint32_t& codes_lo, std::uint
                    "f"(values[2].x), "f"(values[2].y), "f"(values[3].x), "f"(values[3].y),
                    "f"(values[4].x), "f"(values[4].y), "f"(values[5].x), "f"(values[5].y),
                    "f"(values[6].x), "f"(values[6].y), "f"(values[7].x), "f"(values[7].y));
+#else
+    auto pack4 = [&](int base) -> std::uint32_t {
+        std::uint32_t word = 0U;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const auto b = static_cast<std::uint32_t>(
+                __nv_cvt_float2_to_fp4x2(values[base + i], __NV_E2M1, cudaRoundNearest));
+            word |= (b & 0xFFU) << (i * 8);
+        }
+        return word;
+    };
+    codes_lo = pack4(0);
+    codes_hi = pack4(4);
+#endif
 }
 
 // Calibrated activation profile, shared by BF16 inputs and FP32 MMA epilogues.

@@ -17,6 +17,18 @@ if(TARGET ninfer_ops_linear)
   ninfer_apply_warnings(ninfer_bench_linear)
 endif()
 
+if(TARGET ninfer_ops_base)
+  add_executable(ninfer_bench_normalization_stem
+    ops/base/bench_normalization_stem.cu)
+  target_link_libraries(ninfer_bench_normalization_stem PRIVATE
+    ninfer_ops_base
+    ninfer_ops_test_support
+    ninfer_device
+    ninfer_gpu_internal)
+  ninfer_gpu_library(ninfer_bench_normalization_stem)
+  ninfer_apply_warnings(ninfer_bench_normalization_stem)
+endif()
+
 if(TARGET ninfer_ops_base AND TARGET ninfer_ops_linear)
   add_executable(ninfer_bench_base
     ops/base/main.cu)

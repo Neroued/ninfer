@@ -1,5 +1,4 @@
 #include "../common/test_support.h"
-#include "bench_harness.h"
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/normalization.h"
 
@@ -136,24 +135,34 @@ TEST_CASE("Gathered paired RMSNorm preserves both halves across masks and vocabu
     std::printf("paired RMSNorm max_abs=%g\n", max_abs);
 }
 
-TEST_CASE("Gathered paired RMSNorm cold graph latency against the two-kernel chain") {
+TEST_CASE("Gathered paired RMSNorm fuses the two-kernel chain into one CUDA Graph kernel node") {
     DeviceContext dev(0);
     const auto exec = dev.compute_view();
     Stem s(dev.device_id(), 4096, false);
-    bench::L2FlushContext flush(dev);
-    const bench::MeasureConfig cfg{};
-    const double read = flush.wake_clocks(dev);
-    std::printf("flush=%zu l2=%zu read_GBs=%.3f warmup=%d repeat=%d\n", flush.bytes(),
-                flush.plan().device_l2_bytes, read, cfg.warmup, cfg.repeat);
-    for (int t = 1; t <= kMaxTokens; ++t) {
+    auto count_kernel_nodes = [&](auto&& fn) -> std::size_t {
+        const auto stream = cuda_stream_of(exec);
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        fn();
+        cudaGraph_t graph = nullptr;
+        CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+        std::size_t n = 0;
+        CUDA_CHECK(cudaGraphGetNodes(graph, nullptr, &n));
+        std::vector<cudaGraphNode_t> nodes(n);
+        if (n > 0) { CUDA_CHECK(cudaGraphGetNodes(graph, nodes.data(), &n)); }
+        std::size_t kernels = 0;
+        for (const auto node : nodes) {
+            cudaGraphNodeType type = cudaGraphNodeTypeEmpty;
+            CUDA_CHECK(cudaGraphNodeGetType(node, &type));
+            if (type == cudaGraphNodeTypeKernel) { ++kernels; }
+        }
+        CUDA_CHECK(cudaGraphDestroy(graph));
+        return kernels;
+    };
+    for (int t : {1, 16, kMaxTokens}) {
+        CAPTURE(t);
         s.bind(t);
-        auto a = bench::CapturedGraphRunner::capture(dev, cfg, [&] { s.separate(exec, false); });
-        auto b = bench::CapturedGraphRunner::capture(dev, cfg, [&] { s.combined(exec, false); });
-        REQUIRE(a.kernel_node_count() == 2);
-        REQUIRE(b.kernel_node_count() == 1);
-        auto [base, fused] = bench::measure_paired_interleaved(a, b, flush, cfg.warmup, cfg.repeat);
-        std::printf("stem %d %.6f %.6f %.6f %.6f %.6f %.6f\n", t, base.min_us, base.median_us,
-                    base.p95_us, fused.min_us, fused.median_us, fused.p95_us);
+        CHECK(count_kernel_nodes([&] { s.separate(exec, false); }) == 2U);
+        CHECK(count_kernel_nodes([&] { s.combined(exec, false); }) == 1U);
     }
 }
 

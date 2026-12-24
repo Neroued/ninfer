@@ -106,7 +106,7 @@ public:
     [[nodiscard]] std::optional<model::PdInstanceLayout>
     remote_pd_layout(context::PeerId peer) const;
 
-    // Legacy pure-CPU / unit-test import overload.
+    // Direct transfer-copy PD import used when copy descriptors are already resolved.
     [[nodiscard]] model::RequestId
     start_pd_import(RequestSpec spec, context::PeerId prefill_peer,
                     std::uint64_t remote_export_lease_id,

@@ -3,7 +3,6 @@ add_library(ninfer_artifact STATIC
   layouts.cpp
   schema.cpp
   reader.cpp
-  backing.cpp
   encoded_slice.cpp
   csf_selection.cpp
   placement.cpp

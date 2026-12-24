@@ -1,6 +1,5 @@
 #pragma once
 
-#include "ninfer/ops/residual/dynamic_grouped_conv.h"
 #include "ninfer/ops/residual/gated_residual.h"
 #include "ninfer/ops/residual/mhc.h"
 #include "ninfer/core/execution_arena.h"

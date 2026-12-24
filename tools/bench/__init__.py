@@ -1,1 +1,1 @@
-"""Offline helpers for the ninfer_bench throughput tool (corpus baking)."""
+"""Offline benchmark, linear cost calibration, serving harness, and corpus helpers."""

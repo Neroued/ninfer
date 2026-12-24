@@ -1,6 +1,5 @@
 #include <doctest.h>
 
-#include "ninfer/artifact/backing.h"
 #include "ninfer/artifact/binder.h"
 #include "ninfer/artifact/materializer.h"
 #include "ninfer/artifact/reader.h"

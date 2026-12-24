@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import torch
 
-from .lp_quant import QuantDiagnostics, quantize
+from .backend import QuantDiagnostics, quantize
 
 
 @dataclass(frozen=True, slots=True)

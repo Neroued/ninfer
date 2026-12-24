@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import torch
 
-from .lp_quant import ALLOW_NEG_SCALE, MAXABS_ONLY, SYMMETRIC, QuantDiagnostics, quantize
+from .backend import ALLOW_NEG_SCALE, MAXABS_ONLY, SYMMETRIC, QuantDiagnostics, quantize
 
 
 @dataclass(frozen=True, slots=True)

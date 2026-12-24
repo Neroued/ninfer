@@ -1,141 +1,7 @@
-#include "lp_quant_abi.h"
-#include <cuda_bf16.h>
-#include <cuda_fp8.h>
-#include <cuda_runtime.h>
+#include "quant_cuda.cuh"
 #include <mutex>
 
 namespace {
-using Moments         = NinferQuantMoments;
-using Diag            = NinferQuantDiagBuffers;
-constexpr int threads = 256;
-constexpr int warps   = threads / 32;
-
-struct Params {
-    const void* input;
-    int dtype;
-    int64_t n, k;
-    void* codes;
-    void* scales;
-    int flags;
-    const float* src     = nullptr;
-    const float* weights = nullptr;
-    float lp = 0, alpha = 0;
-    int grid = 0, refine = -1;
-    int mode = 0, block_rows = 0, count = 0;
-    int* invalid     = nullptr;
-    Moments* moments = nullptr;
-    float* eta       = nullptr;
-    float* chop      = nullptr;
-    float threshold  = -1;
-};
-
-template <typename T, bool maximum = false>
-__device__ __forceinline__ T warp(T x) {
-#pragma unroll
-    for (int i = 16; i; i >>= 1) {
-        T y = __shfl_xor_sync(0xffffffff, x, i);
-        x   = maximum ? (x > y ? x : y) : x + y;
-    }
-    return x;
-}
-
-template <bool block, bool maximum = false, class T>
-__device__ __forceinline__ T reduce(T x) {
-    x = warp<T, maximum>(x);
-    if constexpr (block) {
-        __shared__ T tmp[warps];
-        if (!(threadIdx.x % 32)) tmp[threadIdx.x / 32] = x;
-        __syncthreads();
-        x = tmp[threadIdx.x % warps];
-        __syncthreads(); // Every reader must finish before the next reduction reuses tmp.
-#pragma unroll
-        for (int i = warps / 2; i; i >>= 1) {
-            T y = __shfl_xor_sync(0xffffffff, x, i);
-            x   = maximum ? (x > y ? x : y) : x + y;
-        }
-    }
-    return x;
-}
-
-__device__ float load(const void* ptr, int dtype, int64_t i) {
-    return dtype ? __uint_as_float(uint32_t(static_cast<const uint16_t*>(ptr)[i]) << 16)
-                 : static_cast<const float*>(ptr)[i];
-}
-
-__device__ float eta(double sum, double sq, float peak, int64_t size) {
-    const double var = (sq - sum * (sum / size)) / size;
-    return var > 0 && size > 1 ? float(peak / sqrt(var * 2 * log(double(size)))) : 0;
-}
-
-struct Stats {
-    Moments m{};
-    double sum         = 0;
-    int64_t peak_index = INT64_MAX;
-    float chop         = 0;
-
-    __device__ void add(float x, float y, int64_t j, float peak, float threshold) {
-        double a = x, b = y, d = a - b, relative = a ? fabs(d / a) : 0;
-        sum += a;
-        m.signal += a * a;
-        m.noise += d * d;
-        m.reconstructed += b * b;
-        m.dot += a * b;
-        m.max_relative = fmax(m.max_relative, relative);
-        if (threshold >= 0 && fabsf(x) >= threshold) {
-            m.top01_ref_sq += a * a;
-            m.top01_err_sq += d * d;
-        }
-        if (fabsf(x) == peak && j < peak_index) {
-            peak_index = j;
-            chop       = relative;
-        }
-    }
-
-    template <bool block>
-    __device__ void store(const Params& a, int64_t idx, int64_t size, float peak) {
-        const bool writer   = block ? !threadIdx.x : !(threadIdx.x % 32);
-        const int64_t first = -reduce<block, true>(-peak_index);
-        if (a.chop && peak_index == first) a.chop[idx] = chop;
-        double sq = reduce<block>(m.signal);
-        if (a.eta) {
-            double total = reduce<block>(sum);
-            if (writer) a.eta[idx] = eta(total, sq, peak, size);
-        }
-        if (a.moments) {
-            Moments result{sq,
-                           reduce<block>(m.noise),
-                           reduce<block>(m.reconstructed),
-                           reduce<block>(m.dot),
-                           reduce<block, true>(m.max_relative),
-                           reduce<block>(m.top01_ref_sq),
-                           reduce<block>(m.top01_err_sq)};
-            if (writer) a.moments[idx] = result;
-        }
-    }
-};
-
-__global__ void finish(const Moments* units, int64_t count, Moments* out) {
-    Moments m{};
-    for (int64_t i = threadIdx.x; i < count; i += threads) {
-        const Moments x = units[i];
-        m.signal += x.signal;
-        m.noise += x.noise;
-        m.reconstructed += x.reconstructed;
-        m.dot += x.dot;
-        m.max_relative = fmax(m.max_relative, x.max_relative);
-        m.top01_ref_sq += x.top01_ref_sq;
-        m.top01_err_sq += x.top01_err_sq;
-    }
-    Moments total{reduce<true>(m.signal),
-                  reduce<true>(m.noise),
-                  reduce<true>(m.reconstructed),
-                  reduce<true>(m.dot),
-                  reduce<true, true>(m.max_relative),
-                  reduce<true>(m.top01_ref_sq),
-                  reduce<true>(m.top01_err_sq)};
-    if (!threadIdx.x) *out = total;
-}
-
 __device__ double power(double x, float p) {
     if (p == 0) return 1;
     if (p == .5f) return sqrt(x);
@@ -193,7 +59,7 @@ struct Group {
 
 __global__ void fp4(Params a) {
     const int lane  = threadIdx.x % 32;
-    const int64_t g = int64_t(blockIdx.x) * warps + threadIdx.x / 32;
+    const int64_t g = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) / 32;
     if (g >= a.n * (a.k / 256)) return;
     const bool fast     = a.flags & NINFER_FP4_FLAG_MAXABS_ONLY;
     const bool peaks    = !a.src && (a.flags & NINFER_FP4_FLAG_AUTO_G32_PEAKS);
@@ -209,7 +75,8 @@ __global__ void fp4(Params a) {
         bad |= !isfinite(x);
         group.x[i] = x;
         group.h[i] = a.weights ? a.weights[start % a.k + 32 * i] : 1;
-        maximum    = fmaxf(maximum, fabsf(x));
+        if (a.weights && (!isfinite(group.h[i]) || group.h[i] <= 0)) atomicExch(a.invalid, 2);
+        maximum = fmaxf(maximum, fabsf(x));
         if (peaks) {
             float v = warp<float, true>(fabsf(x));
             if (lane == i) extra = __fdiv_rn(v, 6);
@@ -222,7 +89,10 @@ __global__ void fp4(Params a) {
         }
         return;
     }
-    if (a.src && lane < 8) extra = a.src[g * 8 + lane];
+    if (a.src && lane < 8) {
+        extra = a.src[g * 8 + lane];
+        if (!isfinite(extra) || extra < 0) atomicExch(a.invalid, 2);
+    }
     maximum    = warp<float, true>(maximum);
     float base = __fdiv_rn(maximum, 6);
     float best = !maximum ? 1 : base ? base : 1e-30f;
@@ -240,13 +110,15 @@ __global__ void fp4(Params a) {
             if (!i)
                 s = best;
             else if (i < steps) {
-                double ratio = i == steps - 1 ? alpha : 1. - i * ((1. - alpha) / (steps - 1));
-                s            = fmaxf(floor, float(base * ratio));
+                double ratio =
+                    i == steps - 1 ? alpha : 1. - __dmul_rn(i, (1. - alpha) / (steps - 1));
+                s = fmaxf(floor, float(base * ratio));
             } else if (i < steps + retain)
                 s = fmaxf(floor, base * ((31 + steps - i) / 32.f));
             else
                 s = __shfl_sync(0xffffffff, extra, i - steps - retain);
-            if (!s) continue;
+            // The largest G32 peak repeats the G256 anchor.
+            if (!s || (i && (s == base || s == best))) continue;
             double cost = cubic ? group.cubic(s) : group.loss(s, p);
             bool better = cost < loss;
             if (cubic && i && s != best && fabs(cost - loss) <= 1.e-6 * loss)
@@ -332,6 +204,7 @@ struct Row {
 
     __device__ float peak() const { return fmaxf(pos, neg); }
 
+    template <bool weighted>
     __device__ bool init(const Params& a, bool stage) {
         extern __shared__ uint32_t storage[];
         dtype = a.dtype;
@@ -342,6 +215,8 @@ struct Row {
         for (int64_t j = threadIdx.x; j < size; j += threads) {
             float x = (*this)[j];
             bad |= !isfinite(x);
+            if (weighted && a.weights && (!isfinite(a.weights[j]) || a.weights[j] <= 0))
+                atomicExch(a.invalid, 2);
             pos = fmaxf(pos, x);
             neg = fmaxf(neg, -x);
             if (stage) {
@@ -410,7 +285,7 @@ __device__ float tier(const Row& row, Integer q, int refine) {
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         int index = (w % 4) * 4 + i;
-        scale[i]  = float((w < 4 ? pos : -neg) * (1. - index * (.5 / 15)));
+        scale[i]  = float((w < 4 ? pos : -neg) * (1. - __dmul_rn(index, .5 / 15)));
         inv[i]    = __frcp_rn(scale[i]);
     }
 #pragma unroll 4
@@ -504,12 +379,26 @@ __device__ float tier(const Row& row, Integer q, int refine) {
             float candidate    = float(trial);
             const float ulp =
                 __uint_as_float(__float_as_uint(fabsf(candidate)) + 1) - fabsf(candidate);
-            if (fabs(trial - candidate) > .46 * ulp) {
+            // The centered update loses precision when residual energy approaches
+            // the fitted signal. Long reductions also widen the rounding window.
+            const double window = row.size > 8192 ? .35 : .42;
+            if (fabs(trial - candidate) > window * ulp || sum > .10f * den * s * s ||
+                fabsf(candidate - s) > .015625f * fabsf(s)) {
                 double numerator = 0, denominator = 0;
                 for (int j = threadIdx.x; j < row.size; j += threads) {
-                    float x = row[j], code = q.code(__fdiv_rn(x, s));
-                    double d      = fabs(x - double(s) * code);
-                    double weight = twice_p == 6 ? d : twice_p == 8 ? d * d : d * sqrt(d);
+                    const float x = row[j];
+                    float z       = x * reciprocal;
+                    if (fabsf(z - (floorf(z) + .5f)) < 2e-6f) z = __fdiv_rn(x, s);
+                    const float code = q.code(z);
+                    const double d   = fabs(x - double(s) * code);
+                    double weight    = twice_p == 6 ? d : d * d;
+                    if constexpr (twice_p == 7) {
+                        // One Newton step from a reciprocal square root gives
+                        // more than 40 significant bits for the FP32 update.
+                        const double t    = rsqrtf(fmaxf(float(d), 0x1p-126f));
+                        const double root = d * t;
+                        weight            = d * (root + (.5 * root) * (1. - root * t));
+                    }
                     numerator += x * (code * weight);
                     denominator += code * (code * weight);
                 }
@@ -521,9 +410,18 @@ __device__ float tier(const Row& row, Integer q, int refine) {
             if (s == accepted) break;
         }
         bool better = prev < loss;
-        if (sign && fabsf(prev - loss) <= loss * 2.e-6f)
-            better = q.loss(row, nullptr, accepted, .5f * twice_p) <
-                     q.loss(row, nullptr, chosen, .5f * twice_p);
+        if (sign && fabsf(prev - loss) <= loss * 2.e-6f) {
+            // Cancel identical terms before reduction so swapping the two
+            // extreme values on an otherwise symmetric grid preserves ties.
+            double diff = 0;
+            for (int j = threadIdx.x; j < row.size; j += threads) {
+                const float x  = row[j];
+                const double u = fabs(x - double(accepted) * q.code(__fdiv_rn(x, accepted)));
+                const double v = fabs(x - double(chosen) * q.code(__fdiv_rn(x, chosen)));
+                diff += __dsub_rn(power(u, .5f * twice_p), power(v, .5f * twice_p));
+            }
+            better = reduce<true>(diff) < 0;
+        }
         if (better) {
             chosen = accepted;
             loss   = prev;
@@ -560,7 +458,7 @@ __device__ float select_integer(const Params& a, const Row& row, Integer quant, 
             for (int i = 0; i < steps; ++i) {
                 double ratio = !i               ? 1.
                                : i == steps - 1 ? alpha
-                                                : 1. - i * ((1. - alpha) / (steps - 1));
+                                                : 1. - __dmul_rn(i, (1. - alpha) / (steps - 1));
                 float cand   = copysignf(fmaxf(floor, float(base * ratio)), s);
                 double cost  = quant.loss(row, a.weights, cand, p);
                 if (cost < loss) {
@@ -597,16 +495,40 @@ __device__ float select_integer(const Params& a, const Row& row, Integer quant, 
     return chosen;
 }
 
+// Compare both orientations in one read of the row. Both losses use
+// the same FP64 residuals and reduction order as the general search.
+__device__ float int8_scale(const Params& a, const Row& row, Integer quant) {
+    const float pos =
+        fmaxf(0x1p-149f, fmaxf(__fdiv_rn(row.pos, quant.hi), __fdiv_rn(row.neg, -quant.lo)));
+    if (quant.lo == -quant.hi || !(a.flags & NINFER_INT_FLAG_ALLOW_NEG_SCALE)) return pos;
+    const float neg =
+        -fmaxf(0x1p-149f, fmaxf(__fdiv_rn(row.neg, quant.hi), __fdiv_rn(row.pos, -quant.lo)));
+    double plus = 0, minus = 0;
+#pragma unroll 4
+    for (int64_t j = threadIdx.x; j < row.size; j += threads) {
+        const float x  = row[j];
+        const double d = x - double(pos) * quant.code(__fdiv_rn(x, pos));
+        const double e = x - double(neg) * quant.code(__fdiv_rn(x, neg));
+        plus += d * d;
+        minus += e * e;
+    }
+    return reduce<true>(minus) < reduce<true>(plus) ? neg : pos;
+}
+
 template <bool packed>
-__global__ void integer(Params a, bool stage) {
+__global__ __launch_bounds__(threads, 3) void integer(Params a, bool stage) {
     Row row;
-    if (!row.init(a, stage)) return;
+    if (!row.init<packed>(a, stage)) return;
     bool sym = a.flags & NINFER_INT_FLAG_SYMMETRIC;
     float hi = packed ? 7 : 127;
     Integer quant{-hi - float(!sym), hi};
-    float s = row.peak() ? select_integer(a, row, quant,
-                                          !packed || (a.flags & NINFER_INT_FLAG_MAXABS_ONLY), sym)
-                         : 0;
+    float s = 0;
+    if (row.peak()) {
+        if constexpr (packed)
+            s = select_integer(a, row, quant, a.flags & NINFER_INT_FLAG_MAXABS_ONLY, sym);
+        else
+            s = int8_scale(a, row, quant);
+    }
     if (!threadIdx.x) static_cast<float*>(a.scales)[blockIdx.x] = s;
     Stats stats;
     for (int64_t j = threadIdx.x; j < a.k; j += threads) {
@@ -642,6 +564,11 @@ __device__ unsigned pair_codes(float x, float y, float s) {
 }
 
 __device__ unsigned phase(const Params& a, const Row& row) {
+    if (a.mode == 2 && !row.peak()) {
+        const float* src = a.src + int64_t(blockIdx.x / a.block_rows) * a.count;
+        for (int i = threadIdx.x; i < a.count; i += threads)
+            if (!isfinite(src[i]) || src[i] < 0) atomicExch(a.invalid, 2);
+    }
     if (!row.peak()) return 0;
     const double floor = double(row.peak()) / 448;
     if (!a.mode) {
@@ -662,6 +589,10 @@ __device__ unsigned phase(const Params& a, const Row& row) {
     for (int i = -2; i < a.count; ++i) {
         unsigned word = i == -2 ? minimum : pow2;
         if (i >= 0) {
+            if (!isfinite(src[i]) || src[i] < 0) {
+                if (!threadIdx.x) atomicExch(a.invalid, 2);
+                continue;
+            }
             if (!src[i]) continue;
             double s = ldexp(double(src[i]), ilogb(floor) - ilogb(double(src[i])));
             word     = ceil_bf16(s < floor ? 2 * s : s);
@@ -690,9 +621,11 @@ __device__ unsigned phase(const Params& a, const Row& row) {
     return best;
 }
 
+template <bool Search>
 __global__ void fp8(Params a, bool stage) {
     Row row;
-    if (!row.init(a, stage)) return;
+    if (!row.init<false>(a, Search && stage)) return;
+    if constexpr (!Search) a.mode = 0;
     unsigned word = phase(a, row);
     if (!threadIdx.x) static_cast<uint16_t*>(a.scales)[blockIdx.x] = word;
     float s = __uint_as_float(word << 16);
@@ -713,36 +646,9 @@ __global__ void fp8(Params a, bool stage) {
 
 enum class Format { FP4, INT4, INT8, FP8 };
 
-// Calls synchronize before returning, so each host thread can reuse one
-// mapped error flag across calls and streams. Only invalid inputs write it.
-struct ErrorFlag {
-    int* host = nullptr;
-
-    ~ErrorFlag() {
-        if (host) cudaFreeHost(host);
-    }
-
-    bool reset(int** device) {
-        if (!host && cudaHostAlloc(&host, sizeof(int),
-                                   cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess)
-            return false;
-        *host = 0;
-        return cudaHostGetDevicePointer(device, host, 0) == cudaSuccess;
-    }
-};
-
-struct Scratch {
-    cudaStream_t stream;
-    void* ptr = nullptr;
-
-    ~Scratch() {
-        if (ptr) cudaFreeAsync(ptr, stream);
-    }
-};
-
 struct DynamicSmemConfig {
-    int max_dynamic = 0;
-    int static_smem = 0;
+    int max_dynamic  = 0;
+    int static_smem  = 0;
     bool initialized = false;
 };
 
@@ -774,81 +680,64 @@ int configure_dynamic_smem(const void* kernel, int slot, int64_t requested_bytes
     return requested_bytes <= cfg.max_dynamic ? static_cast<int>(requested_bytes) : 0;
 }
 
-int run(Params a, Format fmt, Diag* diag, void* handle) {
+int run_row(Params a, Format fmt, Diag* diag, void* handle) {
     if (!a.input || !a.codes || !a.scales || a.n <= 0 || a.k <= 0 ||
         (a.dtype != 0 && a.dtype != 1) || (fmt == Format::FP4 && a.k % 256) ||
         (fmt == Format::INT4 && a.k % 2) || a.mode < 0 || a.mode > 2 ||
         (a.mode == 2 && (!a.src || a.block_rows <= 0 || a.count <= 0)))
         return NINFER_QUANT_ERR_INVALID_ARG;
-    auto stream = static_cast<cudaStream_t>(handle);
-    Scratch scratch{stream};
     const int64_t count = fmt == Format::FP4 ? a.n * (a.k / 256) : a.n;
-    const bool moments  = diag && diag->moments_out;
-    static thread_local ErrorFlag invalid;
-    if (!invalid.reset(&a.invalid)) return NINFER_QUANT_ERR_RUNTIME;
-    if (moments &&
-        cudaMallocAsync(&scratch.ptr, (count + 1) * sizeof(Moments), stream) != cudaSuccess)
-        return NINFER_QUANT_ERR_RUNTIME;
-    if (diag) {
-        a.eta       = diag->unit_eta_out;
-        a.chop      = diag->unit_peak_chop_out;
-        a.threshold = diag->top01_threshold;
-        if (moments) a.moments = static_cast<Moments*>(scratch.ptr);
-    }
-    if (fmt == Format::FP4)
-        fp4<<<(count + warps - 1) / warps, threads, 0, stream>>>(a);
-    else {
-        const int64_t bytes = a.k * (a.dtype ? 2 : 4);
-        int smem            = 0;
-        if (fmt == Format::INT4 || a.mode == 2) {
-            const void* fn = fmt == Format::INT4 ? reinterpret_cast<const void*>(integer<true>)
-                                                 : reinterpret_cast<const void*>(fp8);
-            smem           = configure_dynamic_smem(fn, fmt == Format::INT4 ? 0 : 1, bytes);
-            if (smem < 0) return NINFER_QUANT_ERR_RUNTIME;
+    return run(a, count, diag, handle, [=](Params a, cudaStream_t stream) {
+        if (fmt == Format::FP4)
+            fp4<<<(count + 3) / 4, 128, 0, stream>>>(a);
+        else {
+            const int64_t bytes = a.k * (a.dtype ? 2 : 4);
+            int smem            = 0;
+            if (fmt == Format::INT4 || a.mode == 2) {
+                const void* fn = fmt == Format::INT4 ? reinterpret_cast<const void*>(integer<true>)
+                                                     : reinterpret_cast<const void*>(fp8<true>);
+                smem           = configure_dynamic_smem(fn, fmt == Format::INT4 ? 0 : 1, bytes);
+                if (smem < 0) return false;
+            }
+            if (fmt == Format::INT4)
+                integer<true><<<count, threads, smem, stream>>>(a, smem != 0);
+            else if (fmt == Format::INT8)
+                integer<false><<<count, threads, 0, stream>>>(a, false);
+            else if (!a.mode)
+                fp8<false><<<count, threads, 0, stream>>>(a, false);
+            else
+                fp8<true><<<count, threads, smem, stream>>>(a, smem != 0);
         }
-        if (fmt == Format::INT4)
-            integer<true><<<count, threads, smem, stream>>>(a, smem != 0);
-        else if (fmt == Format::INT8)
-            integer<false><<<count, threads, 0, stream>>>(a, false);
-        else
-            fp8<<<count, threads, smem, stream>>>(a, smem != 0);
-    }
-    if (cudaGetLastError() != cudaSuccess) return NINFER_QUANT_ERR_RUNTIME;
-    if (moments) {
-        finish<<<1, threads, 0, stream>>>(a.moments, count, a.moments + count);
-        if (cudaMemcpyAsync(diag->moments_out, a.moments + count, sizeof(Moments),
-                            cudaMemcpyDeviceToHost, stream) != cudaSuccess)
-            return NINFER_QUANT_ERR_RUNTIME;
-    }
-    if (cudaStreamSynchronize(stream) != cudaSuccess) return NINFER_QUANT_ERR_RUNTIME;
-    return *invalid.host ? NINFER_QUANT_ERR_NONFINITE : NINFER_QUANT_OK;
+
+        return true;
+    });
 }
 } // namespace
 
 extern "C" {
-uint32_t ninfer_lp_quant_abi_version() { return NINFER_LP_QUANT_ABI_VERSION; }
+uint64_t ninfer_quant_capabilities() { return capabilities; }
 
-int32_t ninfer_lp_quant_memory_space() { return NINFER_QUANT_MEM_DEVICE; }
+int32_t ninfer_quant_memory_space() { return NINFER_QUANT_MEM_DEVICE; }
 
-const char* ninfer_lp_quant_backend_name() { return "cuda_sm12x"; }
+const char* ninfer_quant_backend_name() { return "cuda"; }
 
 int32_t ninfer_quant_fp4_g256(const void* w, int d, int64_t n, int64_t k, const float* src,
                               const float* h, float p, float alpha, int grid, int refine, int flags,
                               uint8_t* codes, float* scales, Diag* diag, void* stream) {
-    return run({w, d, n, k, codes, scales, flags, src, h, p, alpha, grid, refine}, Format::FP4,
-               diag, stream);
+    return run_row({w, d, n, k, codes, scales, flags, src, h, p, alpha, grid, refine}, Format::FP4,
+                   diag, stream);
 }
 
 int32_t ninfer_quant_int4_row(const void* w, int d, int64_t n, int64_t k, const float* h, float p,
                               float alpha, int grid, int refine, int flags, uint8_t* codes,
                               float* scales, Diag* diag, void* stream) {
-    return run({w, d, n, k, codes, scales, flags, nullptr, h, p, alpha, grid, refine}, Format::INT4,
-               diag, stream);
+    return run_row({w, d, n, k, codes, scales, flags, nullptr, h, p, alpha, grid, refine},
+                   Format::INT4, diag, stream);
 }
 
 int32_t ninfer_quant_int8_row(const void* w, int d, int64_t n, int64_t k, int flags, int8_t* codes,
                               float* scales, Diag* diag, void* stream) {
-    return run({w, d, n, k, codes, scales, flags}, Format::INT8, diag, stream);
+    return run_row({w, d, n, k, codes, scales, flags}, Format::INT8, diag, stream);
 }
 
 int32_t ninfer_quant_fp8_row(const void* w, int d, int64_t n, int64_t k, int mode, const float* src,
@@ -858,6 +747,129 @@ int32_t ninfer_quant_fp8_row(const void* w, int d, int64_t n, int64_t k, int mod
     a.mode       = mode;
     a.block_rows = rows;
     a.count      = count;
-    return run(a, Format::FP8, diag, stream);
+    return run_row(a, Format::FP8, diag, stream);
 }
+}
+
+namespace {
+__device__ int covering_exponent(float peak, int minimum) {
+    // 448 = 1.75 * 2^8. Widening normalizes even FP32 subnormals. Compare
+    // the FP64 significand directly to avoid rounding a value just above 448.
+    const double v        = peak;
+    const int exp         = (__double2hiint(v) >> 20) - 1023;
+    const double boundary = __hiloint2double(((exp + 1023) << 20) | 0xc0000, 0);
+    return max(minimum, exp - 8 + (v > boundary));
+}
+
+template <bool Diagnostics>
+__global__ void block128(Params a, int scale_dtype) {
+    constexpr int size    = 128 * 128;
+    const int64_t columns = a.k / 128;
+    const int64_t start   = blockIdx.x / columns * (128 * a.k) + blockIdx.x % columns * 128;
+    float peak            = 0;
+    bool bad              = false;
+#pragma unroll 4
+    for (int j = threadIdx.x; j < size; j += threads) {
+        const float x = load(a.input, a.dtype, start + (j / 128) * a.k + j % 128);
+        bad |= !isfinite(x);
+        peak = fmaxf(peak, fabsf(x));
+    }
+    if (__syncthreads_or(bad)) {
+        if (!threadIdx.x) {
+            if (a.moments) a.moments[blockIdx.x] = {};
+            atomicExch(a.invalid, 1);
+        }
+        return;
+    }
+    peak    = reduce<true, true>(peak);
+    float s = 0;
+    if (peak) {
+        if (a.mode)
+            s = __uint_as_float((covering_exponent(peak, -126) + 127) << 23);
+        else if (!scale_dtype)
+            s = fmaxf(0x1p-149f, __fdiv_rn(peak, 448.f));
+        else {
+            const unsigned u = __float_as_uint(float(double(peak) / 448.));
+            s = __uint_as_float(max(1u, (u + 0x7fffu + ((u >> 16) & 1u)) >> 16) << 16);
+        }
+    }
+    if (!threadIdx.x) {
+        if (scale_dtype)
+            static_cast<uint16_t*>(a.scales)[blockIdx.x] = __float_as_uint(s) >> 16;
+        else
+            static_cast<float*>(a.scales)[blockIdx.x] = s;
+    }
+    Stats stats;
+#pragma unroll 4
+    for (int j = threadIdx.x; j < size; j += threads) {
+        const int64_t index = start + (j / 128) * a.k + j % 128;
+        const float x       = load(a.input, a.dtype, index);
+        const uint8_t b = s ? __nv_cvt_float_to_fp8(__fdiv_rn(x, s), __NV_SATFINITE, __NV_E4M3) : 0;
+        static_cast<uint8_t*>(a.codes)[index] = b;
+        if constexpr (Diagnostics) stats.add(x, fp8_value(b) * s, j, peak, a.threshold);
+    }
+    if constexpr (Diagnostics) stats.store<true>(a, blockIdx.x, size, peak);
+}
+
+template <bool Diagnostics>
+__global__ void mx(Params a, int64_t groups) {
+    const int64_t index = int64_t(blockIdx.x) * threads + threadIdx.x;
+    const int64_t g     = index / 32;
+    if (g >= groups) return;
+    const int lane = threadIdx.x % 32;
+    const float x  = load(a.input, a.dtype, index);
+    if (__any_sync(0xffffffff, !isfinite(x))) {
+        if (!lane) {
+            if (a.moments) a.moments[g] = {};
+            atomicExch(a.invalid, 1);
+        }
+        return;
+    }
+    const float peak = warp<float, true>(fabsf(x));
+    const int e      = peak ? covering_exponent(peak, -127) : -127;
+    if (!lane) static_cast<uint8_t*>(a.scales)[g] = e + 127;
+    // The inverse is exactly representable for every reachable input exponent.
+    const float inv = __uint_as_float((127 - e) << 23);
+    const uint8_t b =
+        peak ? __nv_cvt_float_to_fp8(__fmul_rn(x, inv), __NV_SATFINITE, __NV_E4M3) : 0;
+    static_cast<uint8_t*>(a.codes)[index] = b;
+    if constexpr (Diagnostics) {
+        Stats stats;
+        const float s = e == -127 ? 0x1p-127f : __uint_as_float((e + 127) << 23);
+        stats.add(x, fp8_value(b) * s, lane, peak, a.threshold);
+        stats.store<false>(a, g, 32, peak);
+    }
+}
+} // namespace
+
+extern "C" int32_t ninfer_quant_fp8_block128(const void* w, int dtype, int64_t n, int64_t k, int sd,
+                                             int mode, int flags, uint8_t* codes, void* scales,
+                                             Diag* diag, void* stream) {
+    if (n % 128 || k % 128 || unsigned(mode) > 1 || unsigned(sd) > 1)
+        return NINFER_QUANT_ERR_INVALID_ARG;
+    Params a{w, dtype, n, k, codes, scales, flags};
+    a.mode              = mode;
+    const int64_t count = n / 128 * (k / 128);
+    return run(a, count, diag, stream, [=](Params a, cudaStream_t st) {
+        if (diag)
+            block128<true><<<count, threads, 0, st>>>(a, sd);
+        else
+            block128<false><<<count, threads, 0, st>>>(a, sd);
+        return true;
+    });
+}
+
+extern "C" int32_t ninfer_quant_mxfp8(const void* w, int dtype, int64_t n, int64_t k, int flags,
+                                      uint8_t* codes, uint8_t* scales, Diag* diag, void* stream) {
+    if (k % 32) return NINFER_QUANT_ERR_INVALID_ARG;
+    const int64_t count = n * (k / 32);
+    return run({w, dtype, n, k, codes, scales, flags}, count, diag, stream,
+               [=](Params a, cudaStream_t st) {
+                   const int64_t blocks = (count + warps - 1) / warps;
+                   if (diag)
+                       mx<true><<<blocks, threads, 0, st>>>(a, count);
+                   else
+                       mx<false><<<blocks, threads, 0, st>>>(a, count);
+                   return true;
+               });
 }

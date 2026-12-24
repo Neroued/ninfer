@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import torch
 
-from .lp_quant import (
+from .backend import (
     ALLOW_NEG_SCALE,
     AUTO_HEAVY_TAIL_BUMP,
     MAXABS_ONLY,

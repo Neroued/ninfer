@@ -325,6 +325,7 @@ struct EplbRuntimeStats {
     std::uint64_t calib_cache_hits    = 0;
     std::uint64_t calib_cache_misses  = 0;
     double last_drift_cosine          = 1.0;
+    double calibrated_slot_tax_us     = 0.0;
 };
 
 } // namespace ninfer::eplb

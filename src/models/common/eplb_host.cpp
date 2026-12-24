@@ -48,7 +48,7 @@ std::string build_fingerprint() {
         },
         &id);
     if (id.empty()) id = __DATE__ " " __TIME__;
-    return NINFER_BUILD_TARGET_NAME "|" + id;
+    return id;
 }
 
 } // namespace
@@ -104,7 +104,9 @@ eplb::CalibCacheKey EplbModelHost::calibration_key(const DeviceProperties& props
     key.gpu_sku_fingerprint = props.name + "|sm=" + std::to_string(props.compute_capability_major) +
                               std::to_string(props.compute_capability_minor) +
                               "|mp=" + std::to_string(props.multiprocessor_count) +
-                              "|l2=" + std::to_string(props.l2_cache_bytes);
+                              "|l2=" + std::to_string(props.l2_cache_bytes) +
+                              "|clk=" + std::to_string(props.gpu_clock_khz) +
+                              "|mclk=" + std::to_string(props.mem_clock_khz);
     key.kernel_build_fingerprint = build_fingerprint();
     return key;
 }
@@ -171,11 +173,12 @@ void EplbModelHost::initialize(const model::ModelLoadOptions& opt,
         std::snprintf(
             sbuf, sizeof(sbuf),
             "eplb_startup layers=%u extra_slots=%u calib_ms=%.2f cache_hits=%llu cache_misses=%llu "
-            "t1_us=%.2f n_split=%.1f beta_tail=%.3f staging_mib=%.2f",
+            "t1_us=%.2f n_split=%.1f beta_tail=%.3f slot_tax_us=%.1f staging_mib=%.2f",
             runtime_->layer_count(), extra, calib_ms,
             static_cast<unsigned long long>(st.calib_cache_hits),
             static_cast<unsigned long long>(st.calib_cache_misses), c0.t_hat[0], c0.n_split,
-            c0.beta_tail, static_cast<double>(staging_bytes) / (1024.0 * 1024.0));
+            c0.beta_tail, st.calibrated_slot_tax_us,
+            static_cast<double>(staging_bytes) / (1024.0 * 1024.0));
         log::info("eplb", sbuf);
         if (!opt.eplb.enable_calibration &&
             (opt.eplb.calib_cache_dir.empty() || st.calib_cache_misses)) {

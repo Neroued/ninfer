@@ -112,7 +112,7 @@ struct EplbBoundBank {
     return result;
 }
 
-// Platform-agnostic L2 parallel weight loader shared across all models (Qwen3.5/Qwen4/GLM/Inkling2).
+// Platform-agnostic L2 parallel weight loader shared across all models (Qwen3.5/Qwen4/GLM/DeepSeek).
 // Chains: plan_rank_weights -> build_rank_tensor_requests (skipping Omitted) ->
 //         plan_materialization -> materialize (+ target WeightStoragePreparer).
 // Auto-detects logical parameters sharing a physical artifact object_id (e.g. 1-parent / 2-parent

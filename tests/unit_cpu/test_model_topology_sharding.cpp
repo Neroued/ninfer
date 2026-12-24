@@ -680,7 +680,7 @@ TEST_CASE("Two-Tier 8-Axis Parallelism (PCP vs DCP, ETP) and D9 4/8/16-rank comp
         CHECK(topo.group(*topo.role_group("kv_cp", 0)).members == std::vector<RankId>{0, 1});
     }
 
-    // 3. 16-chip TG-V300 MLA 1M: PCP2 x TP8 + DCP8 -> world=16 (NOT 128!), kv_cp = 16!
+    // 3. 16-GPU MLA 1M: PCP2 x TP8 + DCP8 -> world=16 (NOT 128!), kv_cp = 16!
     {
         ParallelConfig cfg;
         cfg.pcp_size      = 2;

@@ -118,7 +118,7 @@ void print_usage() {
         "  --prefill-decode-credit-tokens <N>  Prefill tokens per decode step (0=fixed cadence, default: 1024)\n"
         "  --max-prefill-decode-credit-steps <N>  Cap on token-based decode steps (>= 1, default: 4)\n"
         "  --max-consecutive-prefill-steps <N>  Max consecutive prefill steps when decode waits (>= 1, default: 4)\n"
-        "  --graph <0|1>                Enable CUDA/CoreX Graph decode/verify (default: 1)\n"
+        "  --graph <0|1>                Enable CUDA Graph decode/verify (default: 1)\n"
         "  --warmup <0|1|true|false>    Enable startup Prefill/Graph/Vision warmup (default: 1)\n"
         "  --prefix-cache <0|1>         Enable Radix prefix cache reuse (default: 1)\n"
         "  --overlap <0|1>              Enable non-speculative Decode Overlap=1 (default: 1)\n"

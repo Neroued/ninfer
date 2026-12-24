@@ -5,7 +5,7 @@ Example: calibrate_linear.py --lib build/libninfer_linear_cost.so
   --profile 5090=probe.json --samples 5090=bf16.csv --manifest suites
   --emit-header generated --report diagnostics.json
 
-Use repeated --profile/--samples for joint OAM/PCIe fits. Profiles are the
+Use repeated --samples for multi-file fits. Profiles are the
 Step 0 JSON objects. Optional CSV fields baseline_us and retained specify the
 external baseline and the final pool membership for pointwise attribution.
 Only Train/Val manifests are read. Held-Out is deliberately inaccessible.
@@ -89,7 +89,9 @@ def sample(sku, hw, row, lib=None):
         raise ValueError('insufficient eviction')
     s = Sample()
     fill(s.hw, hw)
-    s.hw.version, s.hw.arch = ABI_VERSION, 1 if sku in SKUS['sm12x'] else 2
+    if sku not in SKUS['sm12x']:
+        raise ValueError(f'unsupported SKU: {sku}')
+    s.hw.version, s.hw.arch = ABI_VERSION, 1
     s.hw.bw_sat_points = len(hw.get('bw_sat_curve', []))
     s.hw.bw_sat_wide_points = len(hw.get('bw_sat_curve_wide', []))
     live = float(row['clock_mhz']) / 1000

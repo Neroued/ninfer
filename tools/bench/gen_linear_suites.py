@@ -16,10 +16,8 @@ SUITES = Path(__file__).resolve().parents[2] / 'bench/ops/linear/suites'
 CHIPS = {
     '5090': (170, 96, 255491.548816/1787.85341648, 1018472.74923/1787.85341648, 2026572.81881/1787.85341648),
     'spark': (48, 24, 122871.719082/269.301537342, 245417.347201/269.301537342, 490937.572518/269.301537342),
-    'oam': (20, 16, 20 * 1.5 * 4096 / 1540, 20 * 1.5 * 8192 / 1540, 0),
-    'pcie': (18, 16, 18 * 1.1 * 4096 / 1540, 18 * 1.1 * 8192 / 1540, 0),
 }
-SKUS = {'sm12x': ('5090', 'spark'), 'ivcore30': ('oam', 'pcie')}
+SKUS = {'sm12x': ('5090', 'spark')}
 # QType, layout, bytes per weight, primary activation, K alignment.
 FORMATS = {
     'bf16': (4, 1, 2, 'a16', 8),
@@ -143,8 +141,7 @@ def generate(arch, prod):
     prod_geom = {(n, k) for _, _, _, n, k, _ in prod}
     for sku in SKUS[arch]:
         for dtype, (qt, layout, _, primary, align) in FORMATS.items():
-            if (arch == 'sm12x' and qt in (15, 18)) or (
-                    arch == 'ivcore30' and qt not in (4, 8, 10, 14, 15, 18)):
+            if arch == 'sm12x' and qt in (15, 18):
                 continue
             contexts = [('a16', 0)]
             if primary != 'a16':

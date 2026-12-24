@@ -277,8 +277,8 @@ artifact = "/models/base.ninfer"
 [pd]
 enabled = true
 transfer_backends = ["rdma_gdr", "tcp"]
-data_bind_host = "192.168.100.50"
-advertised_host = "192.168.100.50"
+data_bind_host = "198.51.100.50"
+advertised_host = "198.51.100.50"
 rdma_hcas = ["rocep1s0f0"]
 staging_ring_mb = 64
 )",
@@ -291,8 +291,8 @@ staging_ring_mb = 64
     CHECK(summary.find("enabled=on") != std::string::npos);
     CHECK(summary.find("pool_role=prefill") != std::string::npos);
     CHECK(summary.find("backends=rdma_gdr,tcp") != std::string::npos);
-    CHECK(summary.find("data_host=192.168.100.50") != std::string::npos);
-    CHECK(summary.find("advertise_host=192.168.100.50") != std::string::npos);
+    CHECK(summary.find("data_host=198.51.100.50") != std::string::npos);
+    CHECK(summary.find("advertise_host=198.51.100.50") != std::string::npos);
     CHECK(summary.find("staging=64MiB") != std::string::npos);
 
     obs::BootReport boot;
@@ -300,18 +300,18 @@ staging_ring_mb = 64
     boot.pd_enabled           = true;
     boot.pd_pool_role         = "prefill";
     boot.pd_transfer_backends = {"rdma_gdr", "tcp"};
-    boot.pd_data_bind_host    = "192.168.100.50";
-    boot.pd_advertised_host   = "192.168.100.50";
+    boot.pd_data_bind_host    = "198.51.100.50";
+    boot.pd_advertised_host   = "198.51.100.50";
     boot.pd_staging_ring_mb   = 64;
     const auto pretty         = obs::format_boot_summary_pretty(boot);
     CHECK(pretty.find("PD          Role: prefill") != std::string::npos);
     CHECK(pretty.find("Backends: rdma_gdr,tcp") != std::string::npos);
-    CHECK(pretty.find("Bind: 192.168.100.50") != std::string::npos);
+    CHECK(pretty.find("Bind: 198.51.100.50") != std::string::npos);
     CHECK(pretty.find("Staging: 64 MiB") != std::string::npos);
     const auto doc = json::Doc::parse(obs::encode_boot_report_json(boot));
     CHECK(doc.root().ptr("/pd/enabled").as_bool());
     CHECK(doc.root().ptr("/pd/pool_role").as_string() == "prefill");
-    CHECK(doc.root().ptr("/pd/data_bind_host").as_string() == "192.168.100.50");
+    CHECK(doc.root().ptr("/pd/data_bind_host").as_string() == "198.51.100.50");
     CHECK(doc.root().ptr("/pd/staging_ring_mb").as_u64() == 64U);
 }
 

@@ -96,7 +96,7 @@ struct ModelSpec {
     std::uint32_t max_context_tokens = 4096;
     std::uint32_t max_batch_size     = 64;
     std::uint32_t max_draft_tokens   = 0;
-    // Sorted ascending CUDA/CoreX graph batch buckets (empty = eager only).
+    // Sorted ascending device graph batch buckets (empty = eager only).
     std::vector<std::uint32_t> graph_buckets;
     // Single-unit activation limit (0 = text-only / unbounded).
     std::uint32_t max_vision_unit_tokens = 0;

@@ -142,7 +142,7 @@ double percentile(std::vector<double> values, double p) {
 
 struct Options {
     std::uint32_t rank   = 0;
-    std::string master   = "192.168.100.50";
+    std::string master   = "127.0.0.1";
     std::uint16_t port   = 29550;
     std::string backend  = "auto"; // auto | roce_verbs | nccl
     std::string op       = "sum";  // sum | gather | scatter | broadcast | peer | send | varlen | pplink

@@ -68,7 +68,9 @@ if(NINFER_HAS_GPU)
 endif()
 
 # The offline optimizer loads only C++ host scheduling and arithmetic.
-add_library(ninfer_linear_cost_capi SHARED shared/sm12x/linear/core/cost_capi.cpp)
+set(NINFER_LINEAR_COST_CAPI_SOURCE "shared/sm12x/linear/core/cost_capi.cpp"
+    CACHE STRING "Source file implementing the linear cost C ABI")
+add_library(ninfer_linear_cost_capi SHARED "${NINFER_LINEAR_COST_CAPI_SOURCE}")
 target_include_directories(ninfer_linear_cost_capi PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(ninfer_linear_cost_capi PUBLIC ninfer_headers)
 set_target_properties(ninfer_linear_cost_capi PROPERTIES

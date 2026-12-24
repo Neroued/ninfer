@@ -132,7 +132,7 @@ struct MoeAdditiveOutputPlan {
     std::uint32_t shared_width = 0;
 };
 
-// Unified semantic MoE execution backend consumed by all model layers (Qwen3.5/Qwen4/Inkling2/GLM).
+// Unified semantic MoE execution backend consumed by all model layers (Qwen3.5/Qwen4/GLM/DeepSeek).
 // Implementations:
 //   - LocalResidentMoeBackend  (EP=1 resident, or EP=1 & ETP>1 + AllReduce)
 //   - LocalOffloadMoeBackend   (EP=1 + ExpertCache + HostTransferPacer + cpu_routed_moe)

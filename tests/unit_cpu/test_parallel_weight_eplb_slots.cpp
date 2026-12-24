@@ -150,6 +150,8 @@ TEST_CASE("EPLB complete matrix payloads include every fixed-stride plane") {
         {QType::MXFP8, QuantLayout::RowGroupScale, 2, 3 * n * 33 / 32},
         {QType::FP4_E2M1_G256_FP32, QuantLayout::RowGroupScale, 2, 3 * n / 2 + 3 * n / 64},
         {QType::INT4_ROW_FP32, QuantLayout::RowScale, 2, 3 * n / 2 + 4 * (2 * i + h)},
+        {QType::Q4_G64_FP16, QuantLayout::RowSplit, 2, 3 * n / 2 + 3 * n / 32},
+        {QType::Q5_G64_FP16, QuantLayout::RowSplit, 3, 3 * n / 2 + 3 * n / 8 + 3 * n / 32},
         {QType::EXL3_MUL1_B2, QuantLayout::Exl3TileNMajor, 3, 3 * (n / 4 + 2 * (h + i)), true},
         {QType::EXL3_MUL1_B3, QuantLayout::Exl3TileKMajor, 3, 3 * (3 * n / 8 + 2 * (h + i)), true},
         {QType::EXL3_MUL1_B4, QuantLayout::Exl3TileNMajor, 3, 3 * (n / 2 + 2 * (h + i)), true},

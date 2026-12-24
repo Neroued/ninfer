@@ -110,8 +110,11 @@ MaterializationPlan plan_materialization(const Reader& reader,
         const auto& primary = request.tensor.geometry;
         std::optional<WeightGeometry> expanded;
         if (request.extra_leading_slices) {
+            if (primary.layout == QuantLayout::Csf32) {
+                throw std::invalid_argument(
+                    "EPLB extra slots require fixed-stride experts, got Csf32");
+            }
             if (request.memory_kind != MemoryKind::Device || primary.shape.size() != 3 ||
-                primary.layout == QuantLayout::Csf32 ||
                 primary.shape[0] > UINT32_MAX - request.extra_leading_slices) {
                 throw std::invalid_argument("extra slots require a fixed-stride 3D device bank");
             }

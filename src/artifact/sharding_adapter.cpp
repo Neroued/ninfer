@@ -71,6 +71,7 @@ bool layout_supports_3d_bank_shape(const WeightGeometry& src, const Shape& local
     if (local_shape.size() != 3U) { return false; }
     switch (src.layout) {
     case QuantLayout::Contiguous:
+    case QuantLayout::RowSplit:
     case QuantLayout::RowScale:
     case QuantLayout::RowGroupScale:
         return true;

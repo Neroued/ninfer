@@ -23,7 +23,7 @@ if(TARGET ninfer_ops_base)
     LIBS ninfer_ops_base ninfer_ops_weight_preparer)
   ninfer_add_ops_test(test_ops_base_decode base/test_base_decode.cu
     LIBS ninfer_ops_base)
-  ninfer_add_ops_test(test_ops_base_dspark base/test_base_dspark.cu
+  ninfer_add_ops_test(test_ops_base_markov base/test_base_markov.cu
     LIBS ninfer_ops_base)
 endif()
 

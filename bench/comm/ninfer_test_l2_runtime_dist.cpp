@@ -133,7 +133,7 @@ int main(int argc, char** argv) {
             }
             if (!sess) { throw std::runtime_error("failed to connect to remote NodeProxy"); }
 
-            net::MuxRemoteControlTransport remote_tx;
+            distributed::MuxRemoteControlTransport remote_tx;
             remote_tx.attach_node_session(1, sess);
             engine::HierarchicalControlBus hbus(2, &local_shm, {0}, &remote_tx, {{1, {1}}});
 
@@ -398,7 +398,7 @@ int main(int argc, char** argv) {
             // 1b. Masked + Penalized + Stochastic + ZeroSource + KeysWithLse + DecodeGraphSuite (Body+Head split!)
             ref_exec.sample_step(t_h1, w_lm_full,
                                  reinterpret_cast<const ops::SamplingConfig*>(d_cfg_full.data()),
-                                 t_pos, t_live, t_val1, Tensor{}, false, ops::kSamplePurposeDecode,
+                                 t_pos, t_live, t_val1, Tensor{}, false, ops::SamplePurpose::Decode,
                                  t_tok_ref, t_prob_ref, ws_ref, compute_exec);
 
             DecodeGraphSuite suite;
@@ -413,7 +413,7 @@ int main(int argc, char** argv) {
                 dist_exec.sample_step(
                     t_h1, w_lm_shard,
                     reinterpret_cast<const ops::SamplingConfig*>(d_cfg_shard.data()), t_pos,
-                    t_live, t_val1, Tensor{}, false, ops::kSamplePurposeDecode, t_tok_dist,
+                    t_live, t_val1, Tensor{}, false, ops::SamplePurpose::Decode, t_tok_dist,
                     t_prob_dist, ws_dist, compute_exec);
             };
             for (unsigned r = 0; r < graph_rounds; ++r) {
@@ -451,7 +451,7 @@ int main(int argc, char** argv) {
             }
             ref_exec.sample_step(t_h1, w_lm_full,
                                  reinterpret_cast<const ops::SamplingConfig*>(d_cfg_full.data()),
-                                 t_pos, t_live, t_val1, Tensor{}, false, ops::kSamplePurposeDecode,
+                                 t_pos, t_live, t_val1, Tensor{}, false, ops::SamplePurpose::Decode,
                                  t_tok_ref, t_prob_ref, ws_ref, compute_exec);
             // Replay existing cached HeadDecisionGraph with mutated mask (ZERO recapture!)
             const auto misses_before = suite.head_misses();

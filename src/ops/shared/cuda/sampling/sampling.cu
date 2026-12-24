@@ -49,13 +49,13 @@ __device__ __forceinline__ unsigned long long sampling_splitmix64(unsigned long 
 }
 
 __device__ __forceinline__ float sampling_uniform(unsigned long long seed, int position,
-                                                  int purpose, unsigned int sub = 0U) {
+                                                  SamplePurpose purpose, unsigned int sub = 0U) {
     unsigned long long key = seed;
     key = sampling_splitmix64(
         key ^ (static_cast<unsigned long long>(static_cast<unsigned int>(position)) *
                0xD1B54A32D192ED03ULL));
     key = sampling_splitmix64(
-        key ^ (static_cast<unsigned long long>(static_cast<unsigned int>(purpose)) << 21) ^
+        key ^ (static_cast<unsigned long long>(static_cast<unsigned int>(static_cast<std::int32_t>(purpose))) << 21) ^
         (static_cast<unsigned long long>(sub) * 0x2545F4914F6CDD1DULL));
     const unsigned int bits = static_cast<unsigned int>(key >> 40);
     return static_cast<float>(bits) * (1.0F / 16777216.0F);
@@ -1813,7 +1813,7 @@ __device__ void build_distribution(const unsigned long long* input, int cap, int
 // LseMode: 0 = Keys, 1 = KeysWithLse (top1_probabilities), 2 = KeysWithLogprobLse (DeviceLogprobView)
 template <int LseMode>
 __global__ void sample_kernel(const unsigned long long* keys, int cap, int batch, int ranks,
-                              const SamplingConfig* configs, const int* positions, int purpose,
+                              const SamplingConfig* configs, const int* positions, SamplePurpose purpose,
                               int* output, const int* live, float* probabilities,
                               DeviceLogprobView lp) {
     constexpr bool RelativeLse = (LseMode != 0);
@@ -1960,18 +1960,18 @@ __global__ void accept_kernel(const unsigned long long* keys, int cap, int draft
                         if (s.ids[j] == draft) { prob = s.probabilities[j]; }
                     }
                     const float u = sampling_uniform(cfg.seed, old_length + col + 1,
-                                                     kSamplePurposeSpeculativeAccept, 0U);
+                                                     SamplePurpose::SpeculativeAccept, 0U);
                     if (!(u < prob)) {
                         terminal = sampling_pick_from_support(
                             s.ids, s.probabilities, s.size, draft,
                             sampling_uniform(cfg.seed, old_length + col + 1,
-                                             kSamplePurposeSpeculativeCorrection, 0U));
+                                             SamplePurpose::SpeculativeCorrection, 0U));
                     }
                 } else {
                     terminal = sampling_pick_from_support(
                         s.ids, s.probabilities, s.size, -1,
                         sampling_uniform(cfg.seed, old_length + col + 1,
-                                         kSamplePurposeSpeculativeBonus, 0U));
+                                         SamplePurpose::SpeculativeBonus, 0U));
                 }
             }
             terminals[col] = terminal;
@@ -2010,12 +2010,12 @@ __global__ void accept_kernel(const unsigned long long* keys, int cap, int draft
 }
 
 // The exact verifier has its own full-width counter domain. Keep the mapping in
-// sync with reference_dspark_uniform_f64, including the 53 random mantissa bits.
+// sync with reference_exact_uniform_f64, including the 53 random mantissa bits.
 __device__ double exact_uniform(unsigned long long seed, unsigned long long nonce, int pos,
                                 SamplePurpose purpose) {
     auto key = sampling_splitmix64(seed ^ (nonce * 0xD6E8FEB86659FD93ULL));
     key      = sampling_splitmix64(key ^ static_cast<unsigned>(pos));
-    key      = sampling_splitmix64(key ^ (static_cast<unsigned long long>(purpose) << 32));
+    key      = sampling_splitmix64(key ^ (static_cast<unsigned long long>(static_cast<unsigned int>(static_cast<std::int32_t>(purpose))) << 32));
     return static_cast<double>(key >> 11) * 0x1p-53;
 }
 
@@ -2120,7 +2120,7 @@ __global__ void accept_sparse_kernel(const unsigned long long* keys, int cap, in
                 if (col < extent) {
                     const float q  = exact_proposal_mass(proposal, row, col, proposal_width, token);
                     const double u = exact_uniform(cfg.seed, nonce, position + col,
-                                                   kSamplePurposeSpeculativeAccept);
+                                                   SamplePurpose::SpeculativeAccept);
                     // A draft outside the filtered target support cannot be accepted.
                     const bool accept = token == draft && p > 0.0F && (p >= q || u * q < p);
                     reject            = !__any_sync(0xffffffffU, accept);
@@ -2128,8 +2128,8 @@ __global__ void accept_sparse_kernel(const unsigned long long* keys, int cap, in
                     if (!__any_sync(0xffffffffU, weight > 0.0F)) { weight = p; }
                 }
                 if (reject || col == extent) {
-                    const auto purpose = reject ? kSamplePurposeSpeculativeCorrection
-                                                : kSamplePurposeSpeculativeBonus;
+                    const auto purpose = reject ? SamplePurpose::SpeculativeCorrection
+                                                : SamplePurpose::SpeculativeBonus;
                     selected           = exact_draw(token, weight,
                                                     exact_uniform(cfg.seed, nonce, position + col, purpose));
                 }
@@ -2144,7 +2144,7 @@ __global__ void accept_sparse_kernel(const unsigned long long* keys, int cap, in
                     const float pd    = warp_sum(token == draft ? weight : 0.0F);
                     const float qd    = warp_sum(own_id == draft ? own_q : 0.0F);
                     const float u     = sampling_uniform(cfg.seed, position + col + 1,
-                                                         kSamplePurposeSpeculativeAccept, 0U);
+                                                         SamplePurpose::SpeculativeAccept, 0U);
                     reject            = col == extent || !(pd >= qd || u * qd < pd);
                     if (reject) {
                         float qt = 0.0F;
@@ -2165,8 +2165,8 @@ __global__ void accept_sparse_kernel(const unsigned long long* keys, int cap, in
                         cdf    = warp_inclusive_scan(weight);
                         mass   = __shfl_sync(0xffffffffU, cdf, 31);
                     }
-                    const int purpose =
-                        reject ? kSamplePurposeSpeculativeCorrection : kSamplePurposeSpeculativeBonus;
+                    const SamplePurpose purpose =
+                        reject ? SamplePurpose::SpeculativeCorrection : SamplePurpose::SpeculativeBonus;
                     const float goal =
                         sampling_uniform(cfg.seed, position + col + 1, purpose, 0U) * mass;
                     const unsigned positive = __ballot_sync(0xffffffffU, weight > 0.0F);
@@ -2321,7 +2321,7 @@ __device__ int path_draw_rank(float edge, float temperature, float u, float* q, 
 
 __device__ int path_draw_rank(float edge, float temperature, unsigned long long seed, int position,
                               float* q, float* confidence) {
-    const float u = sampling_uniform(seed, position, kSamplePurposeDFlash2Proposal);
+    const float u = sampling_uniform(seed, position, SamplePurpose::DFlashProposal);
     return path_draw_rank(edge, temperature, u, q, confidence);
 }
 
@@ -2563,7 +2563,7 @@ __global__ __launch_bounds__(kPathCands * 32, 1) void candidate_selector_walk_ke
 #pragma unroll 1
     for (int s = 0; s < steps; ++s) {
         if (warp == 0 && (s & 31) == 0 && temperature > 0.0F) {
-            random = sampling_uniform(seed, position + s + lane, kSamplePurposeDFlash2Proposal);
+            random = sampling_uniform(seed, position + s + lane, SamplePurpose::DFlashProposal);
         }
         const auto col      = first + s;
         const int* ids_ptr  = nullptr;
@@ -3193,7 +3193,7 @@ void vocabulary_candidates(const Tensor& logits, std::int32_t token_begin,
 }
 
 void sample_vocabulary_candidates(const Tensor& candidates, const SamplingConfig* configs,
-                                  const Tensor& logical_positions, std::int32_t purpose,
+                                  const Tensor& logical_positions, SamplePurpose purpose,
                                   Tensor& output, Tensor top1_probabilities,
                                   const Tensor& live_rows, const ExecutionView& exec) {
     constexpr const char* kOp = "sample_vocabulary_candidates";
@@ -3245,7 +3245,7 @@ void sample_vocabulary_candidates(const Tensor& candidates, const SamplingConfig
 }
 
 void sample_vocabulary_candidates(const Tensor& candidates, const SamplingConfig* configs,
-                                  const Tensor& logical_positions, std::int32_t purpose,
+                                  const Tensor& logical_positions, SamplePurpose purpose,
                                   Tensor& output, const LogprobOutputs& logprobs,
                                   const Tensor& live_rows, const ExecutionView& exec) {
     if (!logprobs.enabled()) {
@@ -3594,7 +3594,7 @@ SelectPlan markov_plan(int rows, int batch, int cap, CandidateFormat format) {
     if (rows <= 0 || batch <= 0 || (cap != 1 && cap != kSamplerCandidateCap) ||
         (format != CandidateFormat::Keys && format != CandidateFormat::KeysWithLse &&
          format != CandidateFormat::KeysWithLogprobLse)) {
-        throw std::invalid_argument("dspark_markov_candidates: invalid profile");
+        throw std::invalid_argument("markov_logits_candidates: invalid profile");
     }
     const int parts = 1 + (rows - 1) / kMarkovTile;
     const int width = cap + (format != CandidateFormat::Keys);
@@ -3943,19 +3943,19 @@ void merge_markov(const MarkovArgs& a, int lists, int offset, int batch, KeyWord
 
 } // namespace
 
-std::size_t dspark_markov_candidates_workspace_capacity_bytes(std::int32_t rows, std::int32_t batch,
+std::size_t markov_logits_candidates_workspace_capacity_bytes(std::int32_t rows, std::int32_t batch,
                                                               std::int32_t cap,
                                                               CandidateFormat format) {
     return markov_plan(rows, batch, cap, format).bytes();
 }
 
-void dspark_markov_candidates(const Tensor& base, const Tensor& embed, const Weight& head,
+void markov_logits_candidates(const Tensor& base, const Tensor& embed, const Weight& head,
                               std::int32_t begin, std::int32_t domain,
                               const SamplingConfig* configs, const Tensor& drafts,
                               std::int32_t step, const Tensor& live, CandidateFormat format,
                               Tensor& out, WorkspaceArena& workspace, const ExecutionView& exec) {
-    constexpr const char* op = "dspark_markov_candidates";
-    if (!exec.valid()) { throw std::invalid_argument("dspark_markov_candidates: invalid exec"); }
+    constexpr const char* op = "markov_logits_candidates";
+    if (!exec.valid()) { throw std::invalid_argument("markov_logits_candidates: invalid exec"); }
     const int dev = exec.device_id(), rows = base.ne[0], batch = base.ne[1], rank = embed.ne[0];
     check_contiguous_dtype(base, base.dtype, "base_logits", dev, op, false);
     check_contiguous_dtype(embed, DType::BF16, "markov_embed", dev, op, false);
@@ -3969,23 +3969,23 @@ void dspark_markov_candidates(const Tensor& base, const Tensor& embed, const Wei
         out.ne[3] != 1 || (!configs && cap != 1) ||
         (configs && !is_aligned_ptr(configs, alignof(SamplingConfig)))) {
         throw std::invalid_argument(
-            "dspark_markov_candidates: invalid logits, embedding or selection");
+            "markov_logits_candidates: invalid logits, embedding or selection");
     }
     if (!is_device_memory(head.memory_kind) || head.device_id != dev || !head.qdata ||
         head.qtype != QType::BF16 || head.layout != QuantLayout::Contiguous || head.ndim != 2 ||
         head.n != rows || head.k != rank || head.shape[0] != rows || head.shape[1] != rank ||
         head.padded_shape[0] != rows || head.padded_shape[1] != rank) {
-        throw std::invalid_argument("dspark_markov_candidates: invalid Markov head");
+        throw std::invalid_argument("markov_logits_candidates: invalid Markov head");
     }
     if (drafts.data) {
         check_device_tensor(drafts, "drafts", dev, op, false);
         if (drafts.dtype != DType::I32 || drafts.ne[1] != batch || drafts.ne[2] != 1 ||
             drafts.ne[3] != 1 || drafts.nb[0] % 4 || drafts.nb[1] % 4) {
-            throw std::invalid_argument("dspark_markov_candidates: invalid drafts");
+            throw std::invalid_argument("markov_logits_candidates: invalid drafts");
         }
     }
     if (step < 0 || step > (drafts.data ? drafts.ne[0] : 0)) {
-        throw std::invalid_argument("dspark_markov_candidates: invalid step");
+        throw std::invalid_argument("markov_logits_candidates: invalid step");
     }
     check_disjoint(out, base, "out and logits", op);
     check_disjoint(out, embed, "out and embedding", op);
@@ -3994,7 +3994,7 @@ void dspark_markov_candidates(const Tensor& base, const Tensor& embed, const Wei
     if (plan.bytes()) {
         const auto scratch = workspace.alloc_bytes(plan.bytes());
         if (!is_device_memory(scratch.kind) || scratch.device_id != dev) {
-            throw std::invalid_argument("dspark_markov_candidates: invalid workspace");
+            throw std::invalid_argument("markov_logits_candidates: invalid workspace");
         }
         first  = reinterpret_cast<KeyWord*>(scratch.data);
         second = first + plan.first_bytes / 8;
@@ -4136,10 +4136,10 @@ __global__ void confidence_kernel(const Bf* hidden, const Bf* embed, const P* pr
 
 } // namespace
 
-void dspark_confidence_head(const Tensor& hidden, const Tensor& embed, const Tensor& proj,
+void markov_confidence_head(const Tensor& hidden, const Tensor& embed, const Tensor& proj,
                             Tensor& out, const ExecutionView& exec) {
-    constexpr const char* op = "dspark_confidence_head";
-    if (!exec.valid()) { throw std::invalid_argument("dspark_confidence_head: invalid exec"); }
+    constexpr const char* op = "markov_confidence_head";
+    if (!exec.valid()) { throw std::invalid_argument("markov_confidence_head: invalid exec"); }
     const int dev = exec.device_id();
     check_contiguous_dtype(hidden, DType::BF16, "hidden", dev, op, false);
     check_contiguous_dtype(embed, DType::BF16, "markov_embeds", dev, op, false);
@@ -4151,7 +4151,7 @@ void dspark_confidence_head(const Tensor& hidden, const Tensor& embed, const Ten
         hidden.ne[3] != 1 || embed.ne[3] != 1 || hidden.ne[1] != embed.ne[1] ||
         hidden.ne[2] != embed.ne[2] || out.ne[0] != hidden.ne[1] || out.ne[1] != hidden.ne[2] ||
         out.ne[2] != 1 || out.ne[3] != 1) {
-        throw std::invalid_argument("dspark_confidence_head: invalid shapes or projection type");
+        throw std::invalid_argument("markov_confidence_head: invalid shapes or projection type");
     }
     check_disjoint(out, hidden, "out and hidden", op);
     check_disjoint(out, embed, "out and embedding", op);

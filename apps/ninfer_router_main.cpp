@@ -1,7 +1,7 @@
 #include "ninfer/core/config.h"
 #include "ninfer/core/log.h"
 #include "ninfer/frontend/frontend.h"
-#include "ninfer/serve/router_server.h"
+#include "ninfer/router/router_server.h"
 
 #include <array>
 #include <charconv>
@@ -131,7 +131,7 @@ void print_usage() {
 int main(int argc, char** argv) {
     std::signal(SIGPIPE, SIG_IGN);
 
-    ninfer::router_service::RouterServerConfig cfg;
+    ninfer::router::RouterServerConfig cfg;
     cfg.http.bind_host = "0.0.0.0";
     cfg.http.port      = 8080;
     cfg.model_id.clear(); // Empty = auto-discover model_id from each worker's MuxHello.
@@ -192,7 +192,7 @@ int main(int argc, char** argv) {
             cfg.reconnect_max_ms =
                 root.u32_or("reconnect_max_ms", cfg.reconnect_max_ms);
             if (root.bool_or("standby", false)) {
-                cfg.initial_ha_role = ninfer::router_service::RouterHaRole::Standby;
+                cfg.initial_ha_role = ninfer::router::RouterHaRole::Standby;
             }
             if (const auto tbl = root.table("server"); tbl.valid()) {
                 constexpr std::array<std::string_view, 3> kAllowedServer = {
@@ -269,7 +269,7 @@ int main(int argc, char** argv) {
                     throw std::invalid_argument("--mux-conns must be >= 1");
                 }
             } else if (arg == "--standby") {
-                cfg.initial_ha_role = ninfer::router_service::RouterHaRole::Standby;
+                cfg.initial_ha_role = ninfer::router::RouterHaRole::Standby;
             } else if (arg == "--log-level" && i + 1 < argc) {
                 log_level = argv[++i];
             } else if (arg == "--log-format" && i + 1 < argc) {
@@ -311,7 +311,7 @@ int main(int argc, char** argv) {
                          cfg.mux_connections_per_peer,
                          cfg.model_id.empty() ? "auto-discover" : cfg.model_id.c_str(),
                          family.empty() ? "per-model" : family.c_str(),
-                         cfg.initial_ha_role == ninfer::router_service::RouterHaRole::Standby
+                         cfg.initial_ha_role == ninfer::router::RouterHaRole::Standby
                              ? "standby"
                              : "active",
                          workers.size());
@@ -332,7 +332,7 @@ int main(int argc, char** argv) {
 
     const std::size_t worker_count = workers.size();
     cfg.require_frontend_bootstrap = true;
-    ninfer::router_service::RouterRuntime router(cfg);
+    ninfer::router::RouterRuntime router(cfg);
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);
 

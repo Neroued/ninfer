@@ -8,7 +8,7 @@
 #include <cmath>
 
 namespace ninfer::ops {
-namespace sm12x_attn::csa {
+namespace sm12x_attn::csa2 {
 namespace {
 struct Index {
     Query q;
@@ -515,13 +515,13 @@ void index(const Tensor& q, const Tensor& weights, const Csa2CompressedTrackBind
     }
 }
 } // namespace
-} // namespace sm12x_attn::csa
+} // namespace sm12x_attn::csa2
 
 void csa2_sparse_indexer(const Tensor& q, const Tensor& w,
                          const Csa2CompressedTrackBinding& binding, const Tensor& p,
                          const Tensor& valid, const Tensor& rows, Csa2IndexerGeometry g,
                          WorkspaceArena& ws, Csa2IndexerSelection& out, const ExecutionView& exec) {
-    using namespace sm12x_attn::csa;
+    using namespace sm12x_attn::csa2;
     index(q, w, binding, batch_view(p, valid, rows, nullptr, exec.device_id()), g, ws, out, exec);
 }
 
@@ -529,7 +529,7 @@ void csa2_sparse_indexer(const Tensor& q, const Tensor& w,
                          const Csa2CompressedTrackBinding& binding, const RaggedBatchView& b,
                          Csa2IndexerGeometry g, WorkspaceArena& ws, Csa2IndexerSelection& out,
                          const ExecutionView& exec) {
-    using namespace sm12x_attn::csa;
+    using namespace sm12x_attn::csa2;
     index(q, w, binding, batch_view(b.positions, {}, b.table_rows, &b, exec.device_id()), g, ws,
           out, exec);
 }

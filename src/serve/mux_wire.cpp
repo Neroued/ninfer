@@ -103,7 +103,7 @@ public:
         u8(s.return_logprobs ? 1U : 0U);
         u32(s.top_logprobs);
     }
-    void constraint(const std::optional<OutputConstraint>& c) {
+    void constraint(const std::optional<text::OutputConstraint>& c) {
         u8(c.has_value() ? 1U : 0U);
         if (!c.has_value()) return;
         u8(static_cast<std::uint8_t>(c->kind));
@@ -366,10 +366,10 @@ public:
         s.top_logprobs      = u32();
         return s;
     }
-    std::optional<OutputConstraint> constraint() {
+    std::optional<text::OutputConstraint> constraint() {
         if (u8() == 0) return std::nullopt;
-        OutputConstraint c;
-        c.kind   = static_cast<OutputConstraintKind>(u8());
+        text::OutputConstraint c;
+        c.kind   = static_cast<text::OutputConstraintKind>(u8());
         c.source = str();
         const std::uint32_t nc = u32();
         require_array(nc, 4);

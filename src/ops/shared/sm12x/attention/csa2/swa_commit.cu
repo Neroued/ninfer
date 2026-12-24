@@ -1,6 +1,6 @@
 #include "shared/sm12x/attention/csa2/swa_launch.h"
 
-#include "common/attention/csa_operands.h"
+#include "common/attention/csa2_operands.h"
 #include "common/base/operands.h"
 #include "cuda_bridge.h"
 #include "ninfer/context/types.h"

@@ -7,7 +7,7 @@
 #include <utility>
 #include <vector>
 
-namespace ninfer {
+namespace ninfer::text {
 
 enum class OutputConstraintKind : std::uint8_t { Grammar, JsonObject, JsonSchema, Choice, Regex };
 
@@ -60,4 +60,4 @@ struct ConstraintObservation {
     std::uint64_t mask_upload_bytes = 0;
 };
 
-} // namespace ninfer
+} // namespace ninfer::text

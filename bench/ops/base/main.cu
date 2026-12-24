@@ -179,7 +179,7 @@ void bench_dspark(const DeviceContext& dev, const MeasureConfig& cfg, L2FlushCon
         auto x = bf16(v * 64, 262), e = bf16(rank * 64, 263);
         DeviceBuffer o(id, 64 * (k + 1) * 8);
         constexpr auto fmt = CandidateFormat::KeysWithLse;
-        DeviceBuffer buf(id, dspark_markov_candidates_workspace_capacity_bytes(v, 64, k, fmt));
+        DeviceBuffer buf(id, markov_logits_candidates_workspace_capacity_bytes(v, 64, k, fmt));
         WorkspaceArena ws(buf.span());
         for (int b : {1, 2, 4, 8, 16, 32, 64}) {
             if (batch && b != batch) continue;
@@ -188,8 +188,8 @@ void bench_dspark(const DeviceContext& dev, const MeasureConfig& cfg, L2FlushCon
             run("markov", v, b,
                 {2. * (v * rank + (v + rank) * b) + b * sizeof(SamplingConfig), 8. * (k + 1) * b,
                  2. * b * v * rank, rf.bf16_f32_tflops},
-                dspark_markov_candidates_workspace_capacity_bytes(v, b, k, fmt), [&] {
-                    dspark_markov_candidates(base, emb, head.weight, 0, 129280, params, {}, 0, {},
+                markov_logits_candidates_workspace_capacity_bytes(v, b, k, fmt), [&] {
+                    markov_logits_candidates(base, emb, head.weight, 0, 129280, params, {}, 0, {},
                                              fmt, out, ws, exec);
                 });
         }
@@ -206,7 +206,7 @@ void bench_dspark(const DeviceContext& dev, const MeasureConfig& cfg, L2FlushCon
         Tensor hidden(x.span(), DType::BF16, {h, d, b}), emb(e.span(), DType::BF16, {rank, d, b});
         Tensor weights(p.span(), DType::FP32, {h + rank}), out(o.span(), DType::FP32, {d, b});
         run("confidence", 0, b, {(2. * n + 4) * (h + rank), 4. * n, 2. * n * (h + rank)}, 0,
-            [&] { dspark_confidence_head(hidden, emb, weights, out, exec); });
+            [&] { markov_confidence_head(hidden, emb, weights, out, exec); });
     }
     for (int b : {1, 8, 32, 64}) {
         if (batch && b != batch) continue;

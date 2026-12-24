@@ -814,7 +814,7 @@ void run_fullstack_exercise(bool is_moe, bool dflash_v2, model::KvQuantKind kv_k
         std::int32_t one = 1;
         copy_bytes(live1.memory_span(), ConstMemorySpan(reinterpret_cast<const std::byte*>(&one), 4, MemoryKind::Cpu), exec);
         vocab_exec.sample_step(last_h, weights.output_head.weight, nullptr, Tensor{}, live1,
-                               Tensor{}, Tensor{}, true, ops::kSamplePurposePrefill, out_tok,
+                               Tensor{}, Tensor{}, true, ops::SamplePurpose::Prefill, out_tok,
                                Tensor{}, ws, exec);
         std::int32_t tok0 = -1;
         copy_bytes(MemorySpan(reinterpret_cast<std::byte*>(&tok0), 4, MemoryKind::Cpu),
@@ -3210,7 +3210,11 @@ void on_pair(Qwen35InstanceState& a, Qwen35InstanceState& b, F fn) {
 using PolicyCall = std::pair<comm::MoeRegime, ops::ActivationPolicy>;
 
 struct PolicyObserver final : comm::MoeBackendPlugin {
-    std::shared_ptr<comm::MoeBackendPlugin> resident = comm::make_local_resident_moe_plugin();
+    std::shared_ptr<comm::MoeBackendPlugin> resident = [] {
+        auto plugin = comm::MoeBackendRegistry::instance().find("local_resident");
+        if (!plugin) { throw std::runtime_error("missing local_resident MoE plugin"); }
+        return plugin;
+    }();
     mutable std::vector<PolicyCall> calls;
 
     struct Backend final : comm::MoeBackend {

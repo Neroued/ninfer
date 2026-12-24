@@ -1470,8 +1470,8 @@ void exercise_text(bool moe, bool fused6, bool offload) {
         auto spec =
             make_qwen4_moe_topology_spec(cfg, weights.layers.front().moe, topo.rank(0), groups,
                                          exec_tokens, offload, &device, cache.get());
-        auto plugin = offload ? comm::make_local_offload_moe_plugin()
-                              : comm::make_local_resident_moe_plugin();
+        auto plugin = comm::MoeBackendRegistry::instance().resolve(
+            spec, offload ? "local_offload" : "local_resident");
         backend     = plugin->create(spec);
         backend->prepare(spec);
         groups.moe_backend = backend.get();
@@ -3839,7 +3839,7 @@ struct CacheConsumer final : comm::MoeBackendPlugin {
         cache.release(*use, stream);
         spec.device_context->synchronize();
         observed = true;
-        return comm::make_local_offload_moe_plugin()->create(spec);
+        return comm::MoeBackendRegistry::instance().resolve(spec, "local_offload")->create(spec);
     }
 };
 

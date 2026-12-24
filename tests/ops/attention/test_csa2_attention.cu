@@ -1,9 +1,9 @@
 #include "../common/test_support.h"
-#include "common/testing/attention/csa_reference.h"
+#include "common/testing/attention/csa2_reference.h"
 #include "common/testing/base/reference.h"
 #include "ninfer/context/schema.h"
 #include "ninfer/core/execution_arena.h"
-#include "ninfer/ops/attention/csa.h"
+#include "ninfer/ops/attention/csa2.h"
 #include "ninfer/ops/attention/dense.h"
 
 #include <algorithm>

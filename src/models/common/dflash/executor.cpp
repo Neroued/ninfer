@@ -817,7 +817,7 @@ void DFlashExecutor::propose_block(const DFlashProposeInput& in,
     if (!df.is_v2) {
         Tensor out_flat = out.drafts.view({g_tok * B});
         ops::sample_vocabulary_candidates(all_keys.view({1, 1, g_tok * B, ranks}), nullptr, {},
-                                          ops::kSamplePurposeDecode, out_flat, Tensor{}, {}, exec);
+                                          ops::SamplePurpose::Decode, out_flat, Tensor{}, {}, exec);
         return;
     }
 

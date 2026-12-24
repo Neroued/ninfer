@@ -74,7 +74,7 @@ std::int32_t basic_arguments(xgrammar::GrammarBuilder& builder, const Contract::
 }
 
 xgrammar::Grammar build_qwen_tool_xgrammar(const Contract& contract,
-                                           const std::optional<OutputConstraint>& body,
+                                           const std::optional<text::OutputConstraint>& body,
                                            QwenChatProtocol protocol) {
     std::optional<xgrammar::Grammar> json_gram;
     if (body.has_value()) {
@@ -148,7 +148,7 @@ xgrammar::Grammar build_qwen_tool_xgrammar(const Contract& contract,
 }
 
 std::string build_cache_identity(const Contract& contract,
-                                 const std::optional<OutputConstraint>& body,
+                                 const std::optional<text::OutputConstraint>& body,
                                  QwenChatProtocol protocol) {
     std::string out;
     out.reserve(256);
@@ -239,8 +239,8 @@ QwenGrammar::compile_impl(const PreparedPrompt& prepared, bool async) const {
             throw RequestError(RequestErrorKind::InvalidJsonSchema,
                                "JSON constraints do not accept literal alternatives");
         }
-        if (active_tools && body->kind != OutputConstraintKind::JsonObject &&
-            body->kind != OutputConstraintKind::JsonSchema) {
+        if (active_tools && body->kind != text::OutputConstraintKind::JsonObject &&
+            body->kind != text::OutputConstraintKind::JsonSchema) {
             throw RequestError(RequestErrorKind::UnsupportedOutputCombination,
                                "active tools can only be combined with json_object or json_schema");
         }

@@ -1,3 +1,4 @@
+#include "comm/internal_plugins.h"
 #include "comm/moe/moe_spec_helpers.h"
 #include "ninfer/comm/moe.h"
 #include "ninfer/core/buffer.h"
@@ -515,8 +516,12 @@ private:
 
 } // namespace
 
+namespace detail {
+
 std::shared_ptr<MoeBackendPlugin> make_ep_varlen_a2a_moe_plugin(int default_priority) {
     return std::make_shared<EpVarlenA2aMoePlugin>(default_priority);
 }
+
+} // namespace detail
 
 } // namespace ninfer::comm

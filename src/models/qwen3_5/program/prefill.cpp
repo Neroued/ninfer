@@ -464,7 +464,7 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
         st.vocab_exec->sample_step(samp_h, st.weights.output_head.weight,
                                    (any_ms || any_lp) ? sc_dev : nullptr, spos_t, slive_t,
                                    Tensor{}, Tensor{}, !(any_ms || any_lp),
-                                   ops::kSamplePurposePrefill, sout_t, Tensor{}, ws, exec,
+                                   ops::SamplePurpose::Prefill, sout_t, Tensor{}, ws, exec,
                                    lp.enabled() ? &lp : nullptr);
         if (B_out > 0) {
             Tensor tcnt_t = any_pen ? Tensor(st.token_counts_dev.span(), DType::I32,

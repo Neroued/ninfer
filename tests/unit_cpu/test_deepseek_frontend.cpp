@@ -494,7 +494,7 @@ TEST_CASE("DSML grammar enforces choices, newlines, typed parameters and transac
     CHECK_FALSE(ok(block(valid)));
     req.enable_thinking  = false;
     req.tool_choice.mode = ToolChoiceMode::Auto;
-    req.constraint       = OutputConstraint::json_object();
+    req.constraint       = text::OutputConstraint::json_object();
     CHECK(ok("{\"x\":1}"));
     CHECK_FALSE(ok("unstructured"));
     CHECK(ok(block(valid)));

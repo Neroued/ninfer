@@ -78,7 +78,7 @@ public:
     void sample_step(const Tensor& hidden, const Weight& lm_head,
                      const ops::SamplingConfig* configs_dev, const Tensor& logical_positions,
                      const Tensor& live_rows, const Tensor& valid_columns, const Tensor& drafts,
-                     bool use_fast_greedy_path, std::int32_t purpose, Tensor& out_tokens,
+                     bool use_fast_greedy_path, ops::SamplePurpose purpose, Tensor& out_tokens,
                      Tensor top1_probabilities, WorkspaceArena& workspace,
                      const ExecutionView& exec, const ops::LogprobOutputs* logprobs = nullptr,
                      SamplingConfigScope scope = SamplingConfigScope::RankLocal) const;

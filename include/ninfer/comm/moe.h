@@ -218,12 +218,5 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-// Built-in MoE plugin factories (wired per-target in src/comm/targets/${NINFER_TARGET}/register.cpp).
-[[nodiscard]] std::shared_ptr<MoeBackendPlugin> make_local_resident_moe_plugin();
-[[nodiscard]] std::shared_ptr<MoeBackendPlugin> make_local_offload_moe_plugin();
-[[nodiscard]] std::shared_ptr<MoeBackendPlugin>
-make_ep_varlen_a2a_moe_plugin(int default_priority = 150);
-[[nodiscard]] std::shared_ptr<MoeBackendPlugin>
-make_ep_dense_agrs_moe_plugin(int default_priority = 100);
 
 } // namespace ninfer::comm

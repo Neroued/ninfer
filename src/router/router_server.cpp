@@ -1,4 +1,4 @@
-#include "ninfer/serve/router_server.h"
+#include "ninfer/router/router_server.h"
 #include "flat_map.h"
 
 #include "ninfer/core/log.h"
@@ -30,7 +30,7 @@
 #include <utility>
 #include <vector>
 
-namespace ninfer::router_service {
+namespace ninfer::router {
 namespace {
 
 struct HttpApi {
@@ -2648,4 +2648,4 @@ std::uint16_t RouterRuntime::port() const noexcept { return impl_->http->port();
 bool RouterRuntime::ready() const noexcept { return impl_->is_ready(); }
 router::ReplicaRouter& RouterRuntime::replica_router() noexcept { return impl_->replica_router; }
 
-} // namespace ninfer::router_service
+} // namespace ninfer::router

@@ -1,7 +1,7 @@
 #include "indexer_select.cuh"
 
 namespace ninfer::ops {
-namespace sm12x_attn::csa {
+namespace sm12x_attn::csa2 {
 namespace {
 // Gathered streams are consumed once. Give dirty ID lines priority in L2.
 __device__ ulonglong2 load_pair(const Key* p, std::uint64_t policy) {
@@ -133,11 +133,11 @@ __global__ void merge_kernel(const Key* gathered, Selection result, unsigned ran
     publish_selection(keys, out, page, rank, Candidates ? 1 : ranks, ranks > 1);
 }
 } // namespace
-} // namespace sm12x_attn::csa
+} // namespace sm12x_attn::csa2
 
 void csa2_candidate_block_merge(const Tensor& gathered, Csa2CandidateBlockSelection& out,
                                 const ExecutionView& exec) {
-    using namespace sm12x_attn::csa;
+    using namespace sm12x_attn::csa2;
     int dev = exec.device_id(), n = out.block_counts.numel(), k = out.block_ids.ne[0];
     auto result = output(out.block_ids, out.block_counts, out.block_keys, k, n, dev, false);
     int ranks   = gathered.numel() / (std::int64_t(n) * k);
@@ -150,7 +150,7 @@ void csa2_candidate_block_merge(const Tensor& gathered, Csa2CandidateBlockSelect
 
 void csa2_index_topk_merge(const Tensor& gathered, unsigned page, unsigned rank, unsigned cp,
                            Csa2IndexerSelection& out, const ExecutionView& exec) {
-    using namespace sm12x_attn::csa;
+    using namespace sm12x_attn::csa2;
     int dev = exec.device_id(), n = out.slot_counts.numel(), k = out.slot_ids.ne[0];
     auto result = output(out.slot_ids, out.slot_counts, out.slot_keys, k, n, dev, false);
     require(rank < cp && page > 0, "csa2: invalid CP geometry");

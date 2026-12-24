@@ -1,7 +1,7 @@
 #include "shared/sm12x/attention/csa2/attention_launch.h"
 #include "shared/sm12x/attention/csa2/attention_mma.cuh"
 
-#include "common/attention/csa_operands.h"
+#include "common/attention/csa2_operands.h"
 #include "common/base/operands.h"
 #include "cuda_bridge.h"
 #include "shared/cuda/primitives/launch.h"

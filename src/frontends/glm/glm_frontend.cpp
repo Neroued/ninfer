@@ -216,7 +216,7 @@ public:
 
         if (pp.constraint.has_value() && pp.tool_contract && !pp.tool_contract->tools.empty()) {
             const auto k = pp.constraint->kind;
-            if (k != OutputConstraintKind::JsonObject && k != OutputConstraintKind::JsonSchema) {
+            if (k != text::OutputConstraintKind::JsonObject && k != text::OutputConstraintKind::JsonSchema) {
                 throw RequestError(RequestErrorKind::UnsupportedOutputCombination,
                                    "active tools can only be combined with json_object or "
                                    "json_schema response_format");
@@ -590,7 +590,7 @@ public:
                 starts_in_reasoning = *request.enable_thinking;
             } else if (request.reasoning_effort.has_value()) {
                 starts_in_reasoning =
-                    (protocol::detail::canonical_effort(*request.reasoning_effort) != "none");
+                    (protocol::canonical_effort(*request.reasoning_effort) != "none");
             } else {
                 starts_in_reasoning = true;
             }
@@ -718,8 +718,8 @@ private:
                                        "invalid reasoning_effort template parameter");
                 }
                 if (request.reasoning_effort &&
-                    protocol::detail::canonical_effort(*request.reasoning_effort) !=
-                        protocol::detail::canonical_effort(*v)) {
+                    protocol::canonical_effort(*request.reasoning_effort) !=
+                        protocol::canonical_effort(*v)) {
                     throw RequestError(RequestErrorKind::ConflictingPromptOptions,
                                        "conflicting reasoning_effort values");
                 }
@@ -810,7 +810,7 @@ private:
                                    "invalid reasoning_effort template parameter");
             }
             const auto raw_effort = value.as_string();
-            const auto canonical  = protocol::detail::canonical_effort(raw_effort);
+            const auto canonical  = protocol::canonical_effort(raw_effort);
             if (canonical == "none") {
                 if (const auto enabled = root.find("enable_thinking").try_bool();
                     enabled && *enabled) {

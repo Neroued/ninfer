@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace ninfer::ops::sm12x_attn::csa {
+namespace ninfer::ops::sm12x_attn::csa2 {
 // Bounded by the machine and query batch, never by the context. A leaf
 // holds up to 864 pending slot keys and an optional 2048 block frontier plus staging.
 constexpr int leaf_slots    = 864;
@@ -23,4 +23,4 @@ inline std::size_t pipeline_bytes(std::size_t rows, int sms) {
     const auto parents = 2 * budget;
     return (leaves * leaf_stride + parents * parent_stride) * sizeof(std::uint64_t);
 }
-} // namespace ninfer::ops::sm12x_attn::csa
+} // namespace ninfer::ops::sm12x_attn::csa2

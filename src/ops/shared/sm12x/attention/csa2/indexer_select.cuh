@@ -2,7 +2,7 @@
 #include "compressor_common.cuh"
 #include <cub/block/block_radix_sort.cuh>
 
-namespace ninfer::ops::sm12x_attn::csa {
+namespace ninfer::ops::sm12x_attn::csa2 {
 constexpr int threads = 256;
 constexpr int max_k   = 2048;
 
@@ -140,4 +140,4 @@ __device__ inline void publish_selection(Key* keys, Selection out, unsigned page
     else
         publish_ids<8, false, Narrow>(keys, out);
 }
-} // namespace ninfer::ops::sm12x_attn::csa
+} // namespace ninfer::ops::sm12x_attn::csa2

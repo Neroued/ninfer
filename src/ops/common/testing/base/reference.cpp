@@ -219,7 +219,7 @@ void reference_rope_1d_f64(std::span<const std::uint16_t> x_bf16,
     }
 }
 
-void reference_dspark_markov_logits_f64(std::span<const double> base_logits,
+void reference_markov_logits_f64(std::span<const double> base_logits,
                                         std::span<const std::uint16_t> markov_embed_bf16,
                                         std::span<const std::uint16_t> markov_head_bf16,
                                         std::int32_t vocab_size, std::int32_t rank,
@@ -240,7 +240,7 @@ void reference_dspark_markov_logits_f64(std::span<const double> base_logits,
     }
 }
 
-void reference_dspark_confidence_head_f64(std::span<const std::uint16_t> hidden_bf16,
+void reference_markov_confidence_head_f64(std::span<const std::uint16_t> hidden_bf16,
                                           std::span<const std::uint16_t> markov_embeds_bf16,
                                           std::span<const double> proj_f64, std::int32_t hidden,
                                           std::int32_t rank, std::int32_t columns,
@@ -262,7 +262,7 @@ void reference_dspark_confidence_head_f64(std::span<const std::uint16_t> hidden_
     }
 }
 
-double reference_dspark_uniform_f64(std::uint64_t seed, std::int32_t pos, std::int32_t purpose,
+double reference_exact_uniform_f64(std::uint64_t seed, std::int32_t pos, SamplePurpose purpose,
                                     std::uint64_t step_nonce) noexcept {
     // SplitMix64 counter-based hash decoupling (seed, pos, purpose, step_nonce).
     auto mix = [](std::uint64_t z) noexcept {
@@ -273,15 +273,15 @@ double reference_dspark_uniform_f64(std::uint64_t seed, std::int32_t pos, std::i
     };
     std::uint64_t h = mix(seed ^ (step_nonce * 0xD6E8FEB86659FD93ULL));
     h               = mix(h ^ static_cast<std::uint64_t>(static_cast<std::uint32_t>(pos)));
-    h               = mix(h ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(purpose)) << 32));
+    h               = mix(h ^ (static_cast<std::uint64_t>(static_cast<std::uint32_t>(static_cast<std::int32_t>(purpose))) << 32));
     return static_cast<double>(h >> 11) * (1.0 / 9007199254740992.0); // [0, 1) with 53-bit precision
 }
 
-DSparkAcceptResult reference_dspark_accept_exact_f64(
+ExactAcceptResult reference_accept_exact_f64(
     std::span<const double> target_probs, std::span<const double> proposal_probs,
     std::span<const std::int32_t> drafts, std::int32_t vocab_size, std::int32_t current_extent,
     std::int32_t base_position, std::uint64_t seed, std::uint64_t step_nonce, bool greedy) {
-    DSparkAcceptResult res;
+    ExactAcceptResult res;
     const auto V = static_cast<std::size_t>(vocab_size);
     auto argmax_dist = [&](std::span<const double> dist) -> std::int32_t {
         std::int32_t best = 0;
@@ -320,8 +320,8 @@ DSparkAcceptResult reference_dspark_accept_exact_f64(
         const double pd = p_row[static_cast<std::size_t>(d)];
         const double qd = q_row[static_cast<std::size_t>(d)];
         const double accept_prob = qd <= 0.0 ? 0.0 : std::min(1.0, pd / qd);
-        const double u_acc = reference_dspark_uniform_f64(
-            seed, base_position + step, kSamplePurposeSpeculativeAccept, step_nonce);
+        const double u_acc = reference_exact_uniform_f64(
+            seed, base_position + step, SamplePurpose::SpeculativeAccept, step_nonce);
         if (u_acc < accept_prob) {
             res.licensed_tokens.push_back(d);
         } else {
@@ -336,8 +336,8 @@ DSparkAcceptResult reference_dspark_accept_exact_f64(
             } else {
                 residual.assign(p_row.begin(), p_row.end());
             }
-            const double u_cor = reference_dspark_uniform_f64(
-                seed, base_position + step, kSamplePurposeSpeculativeCorrection, step_nonce);
+            const double u_cor = reference_exact_uniform_f64(
+                seed, base_position + step, SamplePurpose::SpeculativeCorrection, step_nonce);
             res.licensed_tokens.push_back(sample_dist(residual, u_cor));
             res.licensed_count = static_cast<std::int32_t>(res.licensed_tokens.size());
             res.rejected       = true;
@@ -350,8 +350,8 @@ DSparkAcceptResult reference_dspark_accept_exact_f64(
     if (greedy) {
         res.licensed_tokens.push_back(argmax_dist(bonus_row));
     } else {
-        const double u_bon = reference_dspark_uniform_f64(
-            seed, base_position + current_extent, kSamplePurposeSpeculativeBonus, step_nonce);
+        const double u_bon = reference_exact_uniform_f64(
+            seed, base_position + current_extent, SamplePurpose::SpeculativeBonus, step_nonce);
         res.licensed_tokens.push_back(sample_dist(bonus_row, u_bon));
     }
     res.licensed_count = static_cast<std::int32_t>(res.licensed_tokens.size());

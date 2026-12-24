@@ -75,7 +75,7 @@ struct Settings {
                     if (!value.is_string() && !value.is_int()) invalid("invalid reasoning_effort");
                     auto normalized =
                         value.is_string()
-                            ? std::string(protocol::detail::canonical_effort(value.as_string()))
+                            ? std::string(protocol::canonical_effort(value.as_string()))
                             : value.dump();
                     if (normalized.empty() ||
                         (!current.effort.empty() && current.effort != normalized))
@@ -283,8 +283,8 @@ public:
                                       r.tool_constraints.value_or(ToolStrictLevel::Function)));
         validate_output_stops(r, pp.tool_contract && pp.tool_contract->constrained);
         if (r.constraint && pp.tool_contract && !pp.tool_contract->tools.empty() &&
-            r.constraint->kind != OutputConstraintKind::JsonObject &&
-            r.constraint->kind != OutputConstraintKind::JsonSchema)
+            r.constraint->kind != text::OutputConstraintKind::JsonObject &&
+            r.constraint->kind != text::OutputConstraintKind::JsonSchema)
             throw RequestError(RequestErrorKind::UnsupportedOutputCombination,
                                "tools require a JSON response format when constrained");
 
@@ -364,7 +364,7 @@ private:
         const auto tasks     = root.find("message_tasks");
         if (tasks && !tasks.is_object())
             invalid("message_tasks must map message indices to task names");
-        const auto schema = r.constraint && r.constraint->kind == OutputConstraintKind::JsonSchema;
+        const auto schema = r.constraint && r.constraint->kind == text::OutputConstraintKind::JsonSchema;
         const auto& first = r.messages.front();
         if (r.instructions) check_image(*r.instructions);
         if ((r.instructions && !r.instructions->empty()) ||

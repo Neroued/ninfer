@@ -109,7 +109,7 @@ private:
     xgrammar::StringDispatch names_;
 };
 
-xgrammar::Grammar build_tools(const Contract& tc, const std::optional<OutputConstraint>& body) {
+xgrammar::Grammar build_tools(const Contract& tc, const std::optional<text::OutputConstraint>& body) {
     Builder b;
     if (tc.tools.empty())
         return b.Get(
@@ -143,7 +143,7 @@ xgrammar::Grammar build_tools(const Contract& tc, const std::optional<OutputCons
     return calls;
 }
 
-std::string cache_key(const Contract& tc, const std::optional<OutputConstraint>& body) {
+std::string cache_key(const Contract& tc, const std::optional<text::OutputConstraint>& body) {
     std::string key;
     json::Writer w(key);
     w.begin_arr();

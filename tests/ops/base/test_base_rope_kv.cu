@@ -16,7 +16,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 using namespace ninfer;
@@ -65,7 +68,10 @@ void reference_rope_f64(const std::vector<std::uint16_t>& in_bf16,
                                           : std::exp(-log_th * (static_cast<double>(lp) / hp));
                 } else {
                     int axis = pair % 3;
-                    if (sectioned) {
+                    if (sectioned && spec.mrope_interleaved) {
+                        const int candidate = pair % 3;
+                        axis = pair / 3 < spec.mrope_sections[candidate] ? candidate : 0;
+                    } else if (sectioned) {
                         if (pair < spec.mrope_sections[0]) axis = 0;
                         else if (pair < spec.mrope_sections[0] + spec.mrope_sections[1]) axis = 1;
                         else axis = 2;
@@ -142,7 +148,10 @@ void reference_rmsnorm_rope_f64(const std::vector<std::uint16_t>& in_bf16,
                                           : std::exp(-log_th * (static_cast<double>(lp) / hp));
                 } else {
                     int axis = pair % 3;
-                    if (sectioned) {
+                    if (sectioned && spec.mrope_interleaved) {
+                        const int candidate = pair % 3;
+                        axis = pair / 3 < spec.mrope_sections[candidate] ? candidate : 0;
+                    } else if (sectioned) {
                         if (pair < spec.mrope_sections[0]) axis = 0;
                         else if (pair < spec.mrope_sections[0] + spec.mrope_sections[1]) axis = 1;
                         else axis = 2;
@@ -610,6 +619,227 @@ TEST_CASE("rope: 1D (SplitHalf/Interleaved/partial/inv_freq/YaRN), 2D Vision, 3D
         spec.theta = 0.0F;
         Tensor good(d_bad.span().subspan(0, 128), DType::BF16, {64, 1, 1});
         CHECK_THROWS_AS(rope(pos, spec, good, exec), std::invalid_argument);
+    }
+}
+
+TEST_CASE("rmsnorm_rope: vectorized D256/R64 and D128/R128 WarpLocal, Shared, M-RoPE, and extreme precision") {
+    DeviceContext dev(0);
+    auto exec      = dev.compute_view();
+    const int dev0 = dev.device_id();
+
+    auto run_pair_check = [&](int d, int rotary_dim, int hq, int hk, int t, int pos_dims,
+                              float eps, const RopeSpec& spec, bool unit_offset,
+                              const std::vector<float>* inv_freq_host, int base_pos,
+                              bool use_graph, std::uint64_t seed, int q_pad_elems = 0,
+                              double rel_limit = 2.5e-3) {
+        CAPTURE(d);
+        CAPTURE(rotary_dim);
+        CAPTURE(hq);
+        CAPTURE(hk);
+        CAPTURE(t);
+        CAPTURE(pos_dims);
+        CAPTURE(eps);
+        CAPTURE(spec.theta);
+        CAPTURE(unit_offset);
+        CAPTURE(use_graph);
+        const int q_stride_elems = d * hq + q_pad_elems;
+        auto h_q_pad             = make_host_bf16(static_cast<std::size_t>(q_stride_elems) * t, seed, 2.0F);
+        auto h_k                 = make_host_bf16(static_cast<std::size_t>(d) * hk * t, seed + 1, 2.0F);
+        auto h_qw                = make_host_bf16(d, seed + 2, 0.75F);
+        auto h_kw                = make_host_bf16(d, seed + 3, 0.75F);
+        std::vector<std::uint16_t> h_q(static_cast<std::size_t>(d) * hq * t);
+        for (int ti = 0; ti < t; ++ti) {
+            std::memcpy(h_q.data() + static_cast<std::size_t>(ti) * d * hq,
+                        h_q_pad.data() + static_cast<std::size_t>(ti) * q_stride_elems,
+                        static_cast<std::size_t>(d) * hq * 2);
+        }
+        std::vector<std::int32_t> h_pos(static_cast<std::size_t>(t) * pos_dims);
+        for (int a = 0; a < pos_dims; ++a) {
+            for (int ti = 0; ti < t; ++ti) {
+                h_pos[static_cast<std::size_t>(a) * t + ti] = base_pos + ti * (a + 1) + a * 17;
+            }
+        }
+        CanaryDeviceBuffer d_q(dev0, h_q_pad.size() * 2);
+        CanaryDeviceBuffer d_k(dev0, h_k.size() * 2);
+        DeviceBuffer d_qw(dev0, static_cast<std::size_t>(d) * 2);
+        DeviceBuffer d_kw(dev0, static_cast<std::size_t>(d) * 2);
+        DeviceBuffer d_pos(dev0, h_pos.size() * 4);
+        h2d_sync(d_q.span().data, h_q_pad.data(), h_q_pad.size() * 2);
+        h2d_sync(d_k.span().data, h_k.data(), h_k.size() * 2);
+        h2d_sync(d_qw.data(), h_qw.data(), static_cast<std::size_t>(d) * 2);
+        h2d_sync(d_kw.data(), h_kw.data(), static_cast<std::size_t>(d) * 2);
+        h2d_sync(d_pos.data(), h_pos.data(), h_pos.size() * 4);
+
+        DeviceBuffer d_inv(dev0, inv_freq_host ? inv_freq_host->size() * 4 : 4);
+        Tensor tinv(d_inv.span(), DType::FP32, {inv_freq_host ? static_cast<int>(inv_freq_host->size()) : 1});
+        if (inv_freq_host) {
+            h2d_sync(d_inv.data(), inv_freq_host->data(), inv_freq_host->size() * 4);
+        }
+
+        RopeSpec run_spec    = spec;
+        run_spec.rotary_dim  = rotary_dim;
+        run_spec.inv_freq    = inv_freq_host ? &tinv : nullptr;
+        Tensor tq(d_q.span(), DType::BF16, {d, hq, t});
+        tq.nb[2] = static_cast<std::int64_t>(q_stride_elems) * 2;
+        tq.nb[3] = tq.nb[2] * t;
+        Tensor tk(d_k.span(), DType::BF16, {d, hk, t});
+        Tensor tqw(d_qw.span(), DType::BF16, {d});
+        Tensor tkw(d_kw.span(), DType::BF16, {d});
+        Tensor tpos = (pos_dims == 1) ? Tensor(d_pos.span(), DType::I32, {t})
+                                      : Tensor(d_pos.span(), DType::I32, {t, pos_dims});
+
+        if (use_graph) {
+            capture_and_replay_graph(cuda_stream_of(exec), [&]() {
+                rmsnorm_rope(tpos, tqw, tkw, eps, run_spec, tq, tk, exec, unit_offset);
+            });
+        } else {
+            rmsnorm_rope(tpos, tqw, tkw, eps, run_spec, tq, tk, exec, unit_offset);
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+        }
+        CHECK(d_q.verify_guards());
+        CHECK(d_k.verify_guards());
+
+        std::vector<std::uint16_t> got_q_pad(h_q_pad.size()), got_q(h_q.size()), got_k(h_k.size());
+        CUDA_CHECK(cudaMemcpy(got_q_pad.data(), d_q.span().data, got_q_pad.size() * 2, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(got_k.data(), d_k.span().data, got_k.size() * 2, cudaMemcpyDeviceToHost));
+        for (int ti = 0; ti < t; ++ti) {
+            std::memcpy(got_q.data() + static_cast<std::size_t>(ti) * d * hq,
+                        got_q_pad.data() + static_cast<std::size_t>(ti) * q_stride_elems,
+                        static_cast<std::size_t>(d) * hq * 2);
+            // Token padding must stay bit-exact.
+            for (int p = d * hq; p < q_stride_elems; ++p) {
+                CHECK(got_q_pad[static_cast<std::size_t>(ti) * q_stride_elems + p] ==
+                      h_q_pad[static_cast<std::size_t>(ti) * q_stride_elems + p]);
+            }
+        }
+        std::vector<double> qw_f64(d), kw_f64(d), ref_q, ref_k;
+        for (int i = 0; i < d; ++i) {
+            qw_f64[i] = static_cast<double>(bf16_bits_to_float(h_qw[i]));
+            kw_f64[i] = static_cast<double>(bf16_bits_to_float(h_kw[i]));
+        }
+        reference_rmsnorm_rope_f64(h_q, qw_f64, unit_offset, eps, h_pos, pos_dims, d, hq, t,
+                                   run_spec, inv_freq_host, ref_q);
+        reference_rmsnorm_rope_f64(h_k, kw_f64, unit_offset, eps, h_pos, pos_dims, d, hk, t,
+                                   run_spec, inv_freq_host, ref_k);
+        CHECK(compare_bf16_vs_f64(got_q, ref_q).rel_l2 < rel_limit);
+        CHECK(compare_bf16_vs_f64(got_k, ref_k).rel_l2 < rel_limit);
+    };
+
+    // 1. Qwen3.5/3.8 D=256, R=64: both WarpLocal (tokens * heads <= SMs) and Shared<8> regimes
+    {
+        RopeSpec qwen_spec{.layout = RopeLayout::SplitHalf, .rotary_dim = 64, .theta = 1.0e7F};
+        run_pair_check(256, 64, 24, 4, 1, 1, 1e-6F, qwen_spec, true, nullptr, 0, true, 5101ULL);
+        run_pair_check(256, 64, 24, 4, 4, 1, 1e-6F, qwen_spec, true, nullptr, 262000, true, 5102ULL);
+        run_pair_check(256, 64, 24, 4, 8, 1, 1e-6F, qwen_spec, true, nullptr, 262000, true, 5103ULL);
+        run_pair_check(256, 64, 24, 4, 160, 1, 1e-6F, qwen_spec, true, nullptr, 262000, false, 5106ULL);
+
+        // Non-default eps, non-default theta, YaRN attention_scale, padded token stride (16B aligned)
+        // T=8 on (16,2) exercises WarpLocal (144 <= 170); T=192 exercises Shared<8>.
+        RopeSpec custom_spec{.layout          = RopeLayout::SplitHalf,
+                             .rotary_dim      = 64,
+                             .theta           = 12345.0F,
+                             .attention_scale = 1.15F};
+        run_pair_check(256, 64, 16, 2, 8, 1, 3e-4F, custom_spec, true, nullptr, 131072, true, 5104ULL, 16);
+        run_pair_check(256, 64, 16, 2, 192, 1, 3e-4F, custom_spec, false, nullptr, 131072, false, 5105ULL, 16);
+
+        // 3D M-RoPE (contiguous sections and bounded interleaved sections) across both regimes
+        for (bool interleaved : {false, true}) {
+            RopeSpec mrope_spec{.layout            = RopeLayout::SplitHalf,
+                                .rotary_dim        = 64,
+                                .theta             = 1.0e7F,
+                                .mrope_sections    = {16, 8, 8},
+                                .mrope_interleaved = interleaved};
+            run_pair_check(256, 64, 24, 4, 4, 3, 1e-6F, mrope_spec, true, nullptr, 4096, false,
+                           5110ULL + interleaved);
+            run_pair_check(256, 64, 16, 2, 192, 3, 1e-6F, mrope_spec, true, nullptr, 4096, false,
+                           5120ULL + interleaved);
+        }
+    }
+
+    // 2. D=128, R=128: WarpLocal (T=1, 8) and Shared 8-head (T=160), odd total heads, wide angles, custom inv_freq
+    {
+        RopeSpec dflash_spec{.layout = RopeLayout::SplitHalf, .rotary_dim = 128, .theta = 1.0e7F};
+        run_pair_check(128, 128, 32, 8, 1, 1, 1e-6F, dflash_spec, false, nullptr, 0, true, 5201ULL);
+        run_pair_check(128, 128, 24, 8, 8, 1, 1e-6F,
+                       RopeSpec{.layout = RopeLayout::SplitHalf, .rotary_dim = 128, .theta = 1.0e6F},
+                       false, nullptr, 1048560, true, 5202ULL);
+        // Odd total head count (5 + 2 = 7) exercises partial half-warp masking in both regimes.
+        run_pair_check(128, 128, 5, 2, 7, 1, 1e-5F, dflash_spec, true, nullptr, 50000, false, 5203ULL);
+        run_pair_check(128, 128, 5, 2, 360, 1, 1e-5F, dflash_spec, false, nullptr, 50000, false, 5204ULL);
+
+        // Wide angles (theta < 1 => |angle| > 2^31) and custom inv_freq
+        RopeSpec wide_spec{.layout = RopeLayout::SplitHalf, .rotary_dim = 128, .theta = 1.0e-4F};
+        run_pair_check(128, 128, 16, 4, 5, 1, 1e-5F, wide_spec, false, nullptr, 1048560, false, 5205ULL);
+        std::vector<float> inv_freq(64);
+        for (int i = 0; i < 64; ++i) {
+            inv_freq[i] = static_cast<float>(std::pow(500000.0, -2.0 * i / 128.0) * 0.9);
+        }
+        run_pair_check(128, 128, 16, 2, 160, 1, 1e-6F,
+                       RopeSpec{.layout = RopeLayout::SplitHalf, .rotary_dim = 128, .attention_scale = 1.1F},
+                       false, &inv_freq, 65536, false, 5206ULL);
+    }
+
+    // 3. Single-tensor MTP K path (D=256/R=64 and D=128/R=128, including odd head count)
+    for (auto [d, r, hk] : std::vector<std::tuple<int, int, int>>{{256, 64, 4}, {256, 64, 3}, {128, 128, 8}, {128, 128, 3}}) {
+        const int t = 13;
+        auto h_k    = make_host_bf16(static_cast<std::size_t>(d) * hk * t, 5300ULL ^ (d + hk), 1.5F);
+        auto h_kw   = make_host_bf16(d, 5350ULL ^ d, 0.75F);
+        std::vector<std::int32_t> h_pos(t);
+        for (int i = 0; i < t; ++i) h_pos[i] = 100000 + i * 7;
+        CanaryDeviceBuffer d_k(dev0, h_k.size() * 2);
+        DeviceBuffer d_kw(dev0, static_cast<std::size_t>(d) * 2);
+        DeviceBuffer d_pos(dev0, h_pos.size() * 4);
+        h2d_sync(d_k.span().data, h_k.data(), h_k.size() * 2);
+        h2d_sync(d_kw.data(), h_kw.data(), static_cast<std::size_t>(d) * 2);
+        h2d_sync(d_pos.data(), h_pos.data(), h_pos.size() * 4);
+        Tensor tk(d_k.span(), DType::BF16, {d, hk, t}), tkw(d_kw.span(), DType::BF16, {d}),
+            tpos(d_pos.span(), DType::I32, {t});
+        RopeSpec spec{.layout = RopeLayout::SplitHalf, .rotary_dim = r, .theta = 1.0e7F};
+        rmsnorm_rope(tpos, tkw, 1e-6F, spec, tk, exec, true);
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+        CHECK(d_k.verify_guards());
+        std::vector<std::uint16_t> got_k(h_k.size());
+        CUDA_CHECK(cudaMemcpy(got_k.data(), d_k.span().data, got_k.size() * 2, cudaMemcpyDeviceToHost));
+        std::vector<double> kw_f64(d), ref_k;
+        for (int i = 0; i < d; ++i) kw_f64[i] = static_cast<double>(bf16_bits_to_float(h_kw[i]));
+        reference_rmsnorm_rope_f64(h_k, kw_f64, true, 1e-6, h_pos, 1, d, hk, t, spec, nullptr, ref_k);
+        CHECK(compare_bf16_vs_f64(got_k, ref_k).rel_l2 < 2.5e-3);
+    }
+
+    // 4. Extreme exponent range (FP32 x^2 overflow/underflow) & large gain (> 2^14) fallback
+    for (auto [d, r] : std::vector<std::pair<int, int>>{{256, 64}, {128, 128}}) {
+        CAPTURE(d);
+        CAPTURE(r);
+        const int h = 2, t = 2;
+        const std::size_t count = static_cast<std::size_t>(d) * h * t;
+        auto run_extreme = [&](float fill_x, float w0_override, float eps) {
+            std::vector<std::uint16_t> h_x(count, float_to_bf16_bits_rn(fill_x));
+            for (std::size_t i = 0; i < count; i += d) {
+                h_x[i] = float_to_bf16_bits_rn(fill_x * 1.25F);
+            }
+            std::vector<std::uint16_t> h_w(d, float_to_bf16_bits_rn(1.0F));
+            if (w0_override != 0.0F) { h_w[0] = float_to_bf16_bits_rn(w0_override); }
+            std::vector<std::int32_t> h_pos(t, 1);
+            DeviceBuffer d_x(dev0, count * 2), d_w(dev0, static_cast<std::size_t>(d) * 2),
+                d_pos(dev0, t * 4);
+            h2d_sync(d_x.data(), h_x.data(), count * 2);
+            h2d_sync(d_w.data(), h_w.data(), static_cast<std::size_t>(d) * 2);
+            h2d_sync(d_pos.data(), h_pos.data(), t * 4);
+            Tensor tx(d_x.span(), DType::BF16, {d, h, t}), tw(d_w.span(), DType::BF16, {d}),
+                tpos(d_pos.span(), DType::I32, {t});
+            RopeSpec spec{.layout = RopeLayout::SplitHalf, .rotary_dim = r, .theta = 1.0e6F};
+            rmsnorm_rope(tpos, tw, eps, spec, tx, exec, false);
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+            std::vector<std::uint16_t> got(count);
+            CUDA_CHECK(cudaMemcpy(got.data(), d_x.data(), count * 2, cudaMemcpyDeviceToHost));
+            std::vector<double> w_f64(d), ref;
+            for (int i = 0; i < d; ++i) w_f64[i] = static_cast<double>(bf16_bits_to_float(h_w[i]));
+            reference_rmsnorm_rope_f64(h_x, w_f64, false, eps, h_pos, 1, d, h, t, spec, nullptr, ref);
+            CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 5e-3);
+        };
+        run_extreme(1.0e30F, 0.0F, 1e-6F);
+        run_extreme(1.0e-22F, 0.0F, std::numeric_limits<float>::denorm_min());
+        run_extreme(1.0F, 3.0e38F, 1e-6F);
     }
 }
 

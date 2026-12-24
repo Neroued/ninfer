@@ -185,5 +185,18 @@ ninfer_add_unit_test(test_engram_storage
   PRIVATE_INCLUDES "${PROJECT_SOURCE_DIR}/src/models"
 )
 
-include(eplb_data_tests.cmake OPTIONAL)
-include(eplb_ctrl_tests.cmake OPTIONAL)
+ninfer_add_unit_test(test_parallel_weight_eplb_slots
+  SOURCES test_parallel_weight_eplb_slots.cpp
+  PRIVATE_INCLUDES "${PROJECT_SOURCE_DIR}/src/models"
+  LIBS ninfer_artifact ninfer_weight_meta ninfer_model_contract
+)
+
+ninfer_add_unit_test(test_eplb_planner
+  SOURCES test_eplb_planner.cpp
+  LIBS ninfer_eplb_core
+)
+
+ninfer_add_unit_test(test_eplb_runtime_lockstep
+  SOURCES test_eplb_runtime_lockstep.cpp
+  LIBS ninfer_eplb
+)

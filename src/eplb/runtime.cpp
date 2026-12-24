@@ -158,7 +158,7 @@ struct EplbRuntime::Impl {
     std::unique_ptr<LayerCurveCalibrator> calibrator;
     DeviceContext* ctx;
     std::vector<Layer> layers;
-    U32 experts = 0, sample_width = 0, bank = 0, batch = 0, step_tokens = 0;
+    U32 experts = 0, sample_width = 0, bank = 0, batch = 0, step_tokens = 0, peak_tokens_seen = 0;
     Storage global, selector, hits, valid, retired_valid, sample, counts_host, tokens_host,
         samples_host;
     Window fast, slow;
@@ -354,8 +354,9 @@ struct EplbRuntime::Impl {
                     ema[i][e] += alpha * (recent[i][e] - ema[i][e]);
 
         IncrementalPlanOptions opts;
-        opts.pool_mode     = config.resolve_pool_mode(cfg.serving_role);
-        opts.max_moves     = config.max_moves_per_layer;
+        opts.pool_mode               = config.resolve_pool_mode(cfg.serving_role);
+        opts.peak_tokens_for_unified = std::max(4096., static_cast<double>(peak_tokens_seen));
+        opts.max_moves               = config.max_moves_per_layer;
         opts.amort_horizon = config.amort_horizon_steps;
         const bool remote =
             cfg.has_cross_node_peers || (channel && channel->has_cross_node_peers());
@@ -539,6 +540,7 @@ void EplbRuntime::on_step_begin(std::uint64_t, U32 tokens,
     auto& s                       = *impl_;
     const auto exec               = s.execution(compute);
     s.step_tokens                 = tokens;
+    s.peak_tokens_seen            = std::max(s.peak_tokens_seen, tokens);
     s.tokens_host.data()[s.batch] = tokens;
     copy(s.global.span, s.tokens_host.span.subspan(4 * s.batch, 4), exec);
     for (const auto& d : directives) s.directive(d, exec);

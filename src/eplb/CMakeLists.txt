@@ -1,16 +1,18 @@
-include("${CMAKE_CURRENT_SOURCE_DIR}/ctrl_sources.cmake")
-include("${CMAKE_CURRENT_SOURCE_DIR}/data_sources.cmake")
-
 add_library(ninfer_eplb_core STATIC
-  ${NINFER_EPLB_CORE_SOURCES})
+  curve_fit.cpp
+  calib_cache.cpp
+  planner.cpp
+  lockstep.cpp)
 target_include_directories(ninfer_eplb_core PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(ninfer_eplb_core
   PUBLIC ninfer_base ninfer_weight_meta ninfer_model_contract)
 ninfer_apply_warnings(ninfer_eplb_core)
 
 add_library(ninfer_eplb STATIC
-  ${NINFER_EPLB_RUNTIME_SOURCES}
-  $<$<BOOL:${NINFER_HAS_GPU}>:${NINFER_EPLB_GPU_SOURCES}>)
+  runtime.cpp
+  $<$<BOOL:${NINFER_HAS_GPU}>:calibrator.cu>
+  $<$<BOOL:${NINFER_HAS_GPU}>:transfer_channel.cpp>
+  $<$<BOOL:${NINFER_HAS_GPU}>:slot_pack_kernels.cu>)
 target_include_directories(ninfer_eplb PRIVATE "${PROJECT_SOURCE_DIR}/src")
 target_link_libraries(ninfer_eplb
   PUBLIC

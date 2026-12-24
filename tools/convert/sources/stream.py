@@ -43,16 +43,16 @@ _FORMAT_BITS: dict[str, int] = {
     "fp8_e4m3fn_block128x128_fp32": 8,
     "mxfp8": 8,
     "int8_row_fp32": 8,
-    "q8_g32": 8,
-    "q6_g64": 6,
-    "q5_g64": 5,
+    "q8_g32_fp16": 8,
+    "q6_g64_fp16": 6,
+    "q5_g64_fp16": 5,
     "mxfp4": 4,
     "nvfp4": 4,
     "nvfp4_mul": 4,
     "fp4_e2m1_g256_fp32": 4,
     "int4_row_fp32": 4,
     "nf4_g16_e4m3fn": 4,
-    "q4_g64": 4,
+    "q4_g64_fp16": 4,
 }
 
 _E2M1_TABLE = (
@@ -220,7 +220,7 @@ def read_request_encoded_rows(
     )
 
 
-def _decode_encoded_rows(
+def decode_encoded_rows(
     words: EncodedRows,
     source_kind: SourceKind,
     device: str,
@@ -258,10 +258,13 @@ def _decode_encoded_rows(
         )
         packed = words.codes.to(device=device)
         nibbles = torch.stack((packed & 15, packed >> 4), dim=-1)
-        scales = torch.exp2(words.scales.to(device=device, dtype=torch.float32) - 127.0)
+        scale_words = words.scales.to(device=device)
+        scales = torch.exp2(scale_words.float() - 127.0)
         values = levels[nibbles.long()].reshape(-1, k // 32, 32)
         values = (values * scales.unsqueeze(-1)).reshape(-1, k)
-        return DecodedChunk(values, source_kind, source_scales=scales, raw_encoded=words)
+        # Retain device words for lossless scale rebasing without a second upload.
+        raw = EncodedRows(words.format, packed, scale_words)
+        return DecodedChunk(values, source_kind, source_scales=scales, raw_encoded=raw)
 
     if source_kind in ("nvfp4", "nvfp4_mul"):
         if words.weight_scale is None:
@@ -338,11 +341,11 @@ def read_and_decode_rows(
         spans = _nvfp4_matrix_row_spans(request, begin, end)
         if len(spans) == 1:
             words = read_request_encoded_rows(request, begin, end, expected)
-            return _decode_encoded_rows(
+            return decode_encoded_rows(
                 words, source_kind, device, k, e2m1_levels=e2m1_levels
             )
         decoded_parts = [
-            _decode_encoded_rows(
+            decode_encoded_rows(
                 read_request_encoded_rows(request, a, b, expected),
                 source_kind,
                 device,
@@ -354,7 +357,7 @@ def read_and_decode_rows(
         return DecodedChunk(torch.cat(decoded_parts, dim=0), source_kind)
 
     words = read_request_encoded_rows(request, begin, end, expected)
-    return _decode_encoded_rows(
+    return decode_encoded_rows(
         words, source_kind, device, k, e2m1_levels=e2m1_levels
     )
 
@@ -427,6 +430,7 @@ def iter_source_chunks(
     device: str,
     *,
     prefer_bf16: bool = False,
+    preserve_matrix_rows: int | None = None,
 ) -> Iterator[tuple[int, int, DecodedChunk]]:
     """Prefetch compact source chunks on I/O thread and decode on target device."""
     levels = (
@@ -440,6 +444,8 @@ def iter_source_chunks(
             return request.values(begin * k, end * k).reshape(end - begin, k)
 
         for begin, end, raw in request.read_chunks(read_raw, total_rows, chunk_rows):
+            if not raw.dtype.is_floating_point:
+                raise TypeError("quantization source must provide floating-point values")
             if prefer_bf16 and raw.dtype == torch.bfloat16:
                 values = raw.to(device=device).contiguous()
             else:
@@ -451,20 +457,31 @@ def iter_source_chunks(
 
     if source_kind in ("nvfp4", "nvfp4_mul"):
         def read_nvfp4(begin: int, end: int) -> list[EncodedRows]:
+            if preserve_matrix_rows is not None:
+                # Passthrough has a single validated weight scalar per output matrix.
+                parts = []
+                while begin < end:
+                    stop = min(end, (begin // preserve_matrix_rows + 1) * preserve_matrix_rows)
+                    parts.append(read_request_encoded_rows(request, begin, stop, expected))
+                    begin = stop
+                return parts
             return [
                 read_request_encoded_rows(request, a, b, expected)
                 for a, b in _nvfp4_matrix_row_spans(request, begin, end)
             ]
 
         for begin, end, parts in request.read_chunks(read_nvfp4, total_rows, chunk_rows):
-            if len(parts) == 1:
-                yield begin, end, _decode_encoded_rows(
-                    parts[0], source_kind, device, k, e2m1_levels=levels
-                )
+            if len(parts) == 1 or preserve_matrix_rows is not None:
+                for part in parts:
+                    stop = begin + len(part.codes)
+                    yield begin, stop, decode_encoded_rows(
+                        part, source_kind, device, k, e2m1_levels=levels
+                    )
+                    begin = stop
             else:
                 vals = torch.cat(
                     [
-                        _decode_encoded_rows(
+                        decode_encoded_rows(
                             part, source_kind, device, k, e2m1_levels=levels
                         ).values
                         for part in parts
@@ -478,6 +495,6 @@ def iter_source_chunks(
         return read_request_encoded_rows(request, begin, end, expected)
 
     for begin, end, words in request.read_chunks(read_enc, total_rows, chunk_rows):
-        yield begin, end, _decode_encoded_rows(
+        yield begin, end, decode_encoded_rows(
             words, source_kind, device, k, e2m1_levels=levels
         )

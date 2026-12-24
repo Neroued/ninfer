@@ -1,6 +1,6 @@
 """G16 MSE search over every positive finite stored E4M3FN scale.
 
-The object divisor is already rounded to FP32. Compare scaled reconstruction
+The object scalar is already rounded to FP32. Compare scaled reconstruction
 errors in FP64, so the common 1/divisor**2 factor need not be evaluated.
 """
 
@@ -14,6 +14,10 @@ from tools.artifact.formats import valid_positive_fp32_word
 
 from .backend import NF4, QuantDiagnostics, quantize
 from .grouped import QuantizedMatrix
+
+
+class ScaleSpanError(ValueError):
+    """The matrix is valid but its active scales need a wider exponent range."""
 
 
 def _values(weight, device):
@@ -31,15 +35,20 @@ def quantize_stored_scale(
     top01_threshold: float | None = None,
     compute_percentiles: bool = True,
 ) -> QuantizedMatrix | tuple[QuantizedMatrix, QuantDiagnostics]:
-    if format not in ("nf4_g16_e4m3fn", "nvfp4"):
+    """Use the stored FP32 scalar word (a multiplier for nvfp4_mul) as the search grid."""
+    if format not in ("nf4_g16_e4m3fn", "nvfp4", "nvfp4_mul"):
         raise ValueError("stored-scale MSE supports NF4 and NVFP4")
     if weight.ndim != 2 or weight.shape[1] % 16 or not weight.dtype.is_floating_point:
         raise ValueError(
             "stored-scale MSE requires a floating [N,K] matrix with K divisible by 16"
         )
     if len(divisor) != 4 or not valid_positive_fp32_word(struct.unpack("<I", divisor)[0]):
-        raise ValueError("object divisor must be positive finite FP32")
+        raise ValueError("object scalar must be positive finite FP32")
     d = struct.unpack("<f", divisor)[0]
+    if format == "nvfp4_mul":
+        # The ABI takes an FP64 divisor. Invert the actual stored multiplier
+        # without an extra FP32 rounding that would change the search grid.
+        d = 1.0 / d
 
     codes, scales, diag = quantize(
         "stored_scale",
@@ -115,7 +124,7 @@ def mxfp4_to_nvfp4_aligned(
     lo, hi = torch.aminmax(scales_u8[active])
     maximum = int(hi) - 127
     if maximum - (int(lo) - 127) > 17:
-        raise ValueError("MXFP4 scale span exceeds 17 octaves for lossless NVFP4")
+        raise ScaleSpanError("MXFP4 scale span exceeds 17 octaves for lossless NVFP4")
     if 8 - maximum > 127:
         raise ValueError("aligned NVFP4 divisor exceeds finite FP32 range")
     divisor = struct.pack("<f", 2.0 ** (8 - maximum))

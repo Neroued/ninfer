@@ -28,20 +28,49 @@ v3 `.ninfer` 只保存硬件无关的编码与布局。`QType` 定义数值解�
 
 ## 离线权重量化策略与后端契约
 
-数据无关离线权重量化位于 `tools/convert/quantization/`，通过 `tools/convert/methods.py` 接入统一转换流水线，遵循三条经跨模型实证的数值原则：
+[转换方法](../tools/convert/methods.py)把配方的目标格式、输入和数值参数绑定到同一条 `SourceStream`。模型适配器提供惰性 `LogicalSource`。每个专家是一张二维矩阵，`bank_source` 把它们组成 `[E,N,K]`，按逻辑行序跨专家读取，并保留各自的尺度。分组整数格式的磁盘布局使用 `[E*N,K]`，NVFP4 专家则按矩阵独立保存标量。
 
-1. **浮点源网格相位保持（禁止盲目截断或破坏相位）**：
-   - `FP8_ROW` 必须直接在解码后的 FP32（或原始 BF16）值上量化，禁止先截断为 BF16 再量化。
-   - UE8M0 块缩放源（`MXFP8` / `FP8 Block32 UE8M0`）转 `FP8_ROW` 或 `FP8_BLOCK128` 时默认启用 `pow2_zero_clip`（行/块尺度向上取 2 的整次幂），在常规指数范围内逐元素无损保真（仅当单行动态范围跨 14 个以上八度迫使极小元素落入 E4M3FN 次正规区间时产生约 $10^{-7}$ 级极微小舍入）。
-   - `FP8_BLOCK128` 源转 `FP8_ROW` 时默认启用 `src_block_zero_clip`（在源行带各块的 2 的幂倍尺度及纯 2 的幂尺度中零截断选优）。
-   - `MXFP4` 转 `NVFP4` 优先走 `mxfp4_to_nvfp4_aligned` 常数时间无损尺度重基（跨度超过 17 个八度时自动回退至 `stored_scale_mse` 穷举搜索）；`BF16` 转 `MXFP8` 默认采用 `ceil_pow2` 零截断编码。
-2. **4-bit / 8-bit 截断与离散化平衡（$L_p$ 与非对称符号翻转）**：
-   - `FP4_E2M1_G256_FP32`（固定组宽 $m=256$）默认采用 `fp4_g256_lp`（$p=3.0$，并注入源 G32 尺度或局部 8 段 G32 峰值候选），避免 $L_2$ 过度削平分布长尾导致端到端 KL 退化。
-   - `INT4_ROW_FP32` 默认采用 `int4_row_lp`：利用 `[-8, 7]` 非对称整型码本与有符号 FP32 行尺度的符号翻转（`asym_flip`），并按行宽 $K$ 自动映射离散三档 $L_p$（$K \le 2048 \to 3.0$、$2048 < K \le 8192 \to 3.5$、$K > 8192 \to 4.0$；若行超额峰均比 $\eta > 2.2$ 自动上调半档封顶 `4.0`）。
-   - `INT8_ROW_FP32` 默认采用 `int8_row_maxabs`（零截断 `asym_flip_maxabs`）。
-   - `fp4_g256_lp` / `fp4_g256_mse` / `int4_row_lp` 均预留了 `channel_weights` 与 `calibration`（`calibration.json`）参数扩展槽，供后续按需接入激活二阶矩加权。
-3. **无 PPL 转换期体检指标**：
-   - `lp_quant` 单趟同步汇总每张量的 4 项诊断指标并写入 `.conversion.json`：`eta_p95`（红线 `> 2.2`）、`top01_rel`（黄 `> 0.15` / 红 `> 0.22`）、`top01_mse_share`（黄 `> 0.04` / 红 `> 0.08`）、`peak_chop_p95`（黄 `> 0.35` / 红 `> 0.45`），顶层同时汇总 `quantization_diagnostics`。
-4. **跨平台硬件中立纯 C ABI 与插件发现**：
-   - `tools/convert/quantization/lp_quant_abi.h` 定义唯一 `extern "C"` ABI（v1），主线内置平台无关 SIMD C++17 OpenMP（`lp_quant.cpp`）与标准 CUDA（`lp_quant.cu`）两个独立 `.so` 后端，经 `ctypes` 加载以隔离 PyTorch C++ ABI 差异。
-   - `lp_quant.py` 通过 `tools/convert/quantization/plugins/*/plugin.py`（或环境变量 `NINFER_QUANT_BACKEND_LIB`）自动发现目标平台专用加速插件，保持主线零平台专有代码与符号泄漏。
+### 精度与流式转换
+
+[源格式层](../tools/convert/sources/stream.py)在准备阶段逐个检查输入矩阵。所有 `quantize_*` 方法都要求 `target_bits <= source_bits`，比较的是码字位宽。MXFP4 或 NVFP4 转任意 8 位格式、Q6、Q5 都会在写文件前报错。显式 `cast_direct` 可以反量化到 BF16 或 FP32。EXL3 只能原样导入原生平面，不能参与反量化或再量化。
+
+读取线程预取紧凑码字与尺度，计算设备按块解码为 FP32，原始 BF16 输入可直接交给原生算子。写线程按顺序验证和写入输出平面。CUDA 默认按 256 MiB 的 FP32 工作量分块，块格式对齐到 128 行，需要整张矩阵的分支按完整专家分批。二维存储尺度量化先确定全矩阵标量，再复用缓存的块或重新流式读取。
+
+| 配方方法 | 目标与默认行为 |
+| --- | --- |
+| `cast_direct` | 按指定的 BF16、FP32 或 INT32 格式写入直接值 |
+| `import_encoded` | 严格匹配源格式和目标格式，保留码字、尺度及每矩阵标量 |
+| `quantize_fp8_row` | E4M3FN 码字和 BF16 行尺度，`phase_mode="auto"` |
+| `quantize_fp8_block` | 128×128 E4M3FN 块，按目标保存 BF16 或 FP32 尺度，`phase_mode="auto"` |
+| `quantize_mxfp8` | 每 32 个 E4M3FN 码字配一个 UE8M0 尺度，向上取覆盖峰值的 2 的整次幂 |
+| `quantize_fp4_g256` | 每 256 个 E2M1 码字配一个 FP32 乘数，默认 `lp=3.0`，`lp=2.0` 选择均方误差目标 |
+| `quantize_int4_row` | 有符号四位行量化，默认 `lp=0.0` 自动选择指数 |
+| `quantize_int8_row` | 有符号八位行量化，按峰值覆盖全行 |
+| `quantize_stored_scale` | NVFP4、NVFP4_MUL 或 NF4，每 16 列搜索可存储的 E4M3FN 尺度，按实际 FP32 除数或乘数计误差 |
+| `quantize_grouped` | Q4/Q5/Q6 的 G64 或 Q8 的 G32，搜索有符号 FP16 尺度以最小化均方误差 |
+
+生产转换保留四类源结构。
+
+1. 同格式的 FP8 行、FP8 块、MXFP8 和 NVFP4 两种标量约定可直接复制。FP8 块还允许 BF16 尺度无损扩展到 FP32。FP8 的显式相位设置会强制重新编码。
+2. MXFP8 转行或块 FP8 时使用 `pow2_zero_clip`。128 行对齐的块 FP8 转行 FP8 时使用 `src_block_zero_clip`，在原始块尺度的 2 的幂倍及纯 2 的幂尺度中选优。其他输入默认使用 `maxabs`。显式 `src_block` 要求输入由完整的 128×128 块组成。
+3. MXFP4 转 FP4 G256 时直接把八个 G32 源尺度加入候选集。其他输入使用八段局部峰值生成候选集。
+4. MXFP4 转 NVFP4 时，`mxfp4_to_nvfp4_aligned` 按专家保留 E2M1 码字，以每尺度常数次操作把 G32 重基为 G16。有非零码字的组若跨越超过 17 个八度，仅该矩阵改用原生分支定界搜索。
+
+两种整数行量化默认 `symmetric=False`、`allow_neg_scale=True`，允许选择有符号 FP32 行尺度的方向。INT4 自动模式按行宽 K 选择指数，K 不超过 2048 时取 3.0，2049 至 8192 取 3.5，超过 8192 取 4.0。默认 `heavy_tail_bump=True`，行峰值指标 η 大于 2.2 时上调 0.5，上限为 4.0。FP4 G256 与 INT4 默认 `maxabs_only=False`，可传入 `channel_weights` 或 `calibration` 文件指定每列的正权重。
+
+### 诊断与后端
+
+每个量化张量使用统一的前 0.1% 幅值阈值。原生算子返回重建误差矩和逐单元指标，转换器跨块汇总，计算百分位后释放逐单元数组。`.conversion.json` 按张量保存以下指标，顶层 `quantization_diagnostics` 汇总状态。无损路径的误差为零，信噪比为无穷或未定义时 `sqnr_db` 写为 `null`。
+
+| 指标 | 含义 | 警告阈值 | 告警阈值 |
+| --- | --- | --- | --- |
+| `eta_p95` | 单元峰值相对分布宽度的比值的第 95 百分位 | 无 | > 2.2 |
+| `top01_rel` | 大幅值元素的相对 L2 误差 | > 0.15 | > 0.22 |
+| `top01_mse_share` | 大幅值元素占总平方误差的比例 | > 0.04 | > 0.08 |
+| `peak_chop_p95` | 单元峰值相对误差的第 95 百分位 | > 0.35 | > 0.45 |
+
+[quant_abi.h](../tools/convert/quantization/quant_abi.h) 定义无版本号的 C ABI。`backend.py` 通过 `ctypes` 加载独立共享库，校验内存空间并按 `ninfer_quant_capabilities()` 位图绑定算子，无需构建 PyTorch C++ 扩展。可通过 `NINFER_QUANT_BACKEND_LIB` 指定库，也可按 `plugins/*/plugin.py` 发现设备插件。
+
+- `quant_cpu.cpp` 使用 C++17 和 OpenMP 实现全部八个原生算子。
+- `quant_cuda_lp.cu` 实现 `fp4_g256`、`int4_row`、`int8_row`、`fp8_row`、`fp8_block128`、`mxfp8`。`quant_cuda_bb.cu` 实现 `stored_scale` 与 `grouped_fp16`，两者链接成同一个 CUDA 后端。
+- 外部加速器插件通过 `plugins/*/plugin.py` 发现与加载，按 `ninfer_quant_capabilities()` 位图声明本设备原生实现的算子子集；设备库未声明的算子由主机 OpenMP 后端透明回退处理。

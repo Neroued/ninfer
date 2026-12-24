@@ -151,10 +151,9 @@ def convert(
                     ) from error
                 report["methods"][index]["seconds"] = time.perf_counter() - job_start
                 if job.prepared.statistics is not None:
-                    report["methods"][index]["quantization"] = (
-                        job.prepared.statistics.report()
-                    )
-                    job.prepared.statistics.release_buffers()
+                    stats = job.prepared.statistics
+                    report["methods"][index]["quantization"] = stats.report()
+                    stats.release_unit_arrays()
             report["artifact_id"] = writer.artifact_id.hex()
             report["files"] = [
                 {

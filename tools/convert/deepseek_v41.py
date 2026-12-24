@@ -17,14 +17,13 @@ from math import prod
 
 import torch
 
-from .methods import QuantizationStats, fp8_row_maxabs, import_encoded
+from .methods import import_encoded, quantize_fp4_g256, quantize_fp8_row
 from .model import Model, Parameter
-from .quantization.fp4_g256 import quantize_fp4_g256
-from .quantization.lp_quant import estimate_top01_threshold
 from .resources import TOKENIZER_RESOURCES, load_resources
 from .engram_resources import bake_engram_resources
 from .sources.exl3 import expert_banks
-from .sources.logical import EncodedRows, LogicalSource
+from .sources.logical import EncodedRows, LogicalSource, bank_source
+from .sources.stream import decode_encoded_rows
 from .sources.safetensors import tensor_source
 
 ARCH = "DeepseekV41ForCausalLM"
@@ -256,9 +255,8 @@ def _mxfp8_source(store, field):
 
     def read(begin, end):
         words = encoded(begin // k, (end + k - 1) // k)
-        codes = words.codes.view(torch.float8_e4m3fn).float().reshape(-1, k // 32, 32)
-        values = codes * torch.exp2(words.scales.float() - 127).unsqueeze(-1)
-        return values.flatten()[begin % k : begin % k + end - begin]
+        chunk = decode_encoded_rows(words, "mxfp8", "cpu", k)
+        return chunk.values.flatten()[begin % k : begin % k + end - begin]
 
     return LogicalSource(
         field.shape, f"{store.path}:{field.key}", read, encoded, encoded_format="mxfp8"
@@ -266,26 +264,29 @@ def _mxfp8_source(store, field):
 
 
 def _expert_source(store, field):
-    _, n, k = field.shape
+    count, n, k = field.shape
 
-    def encoded(begin, end):
-        expert, row = divmod(begin, n)
-        stop = row + end - begin
-        if stop > n:
-            raise ValueError("MXFP4 source read crosses an expert boundary")
-        key = field.key.format(expert)
-        codes = store.read_flat(key + ".weight", row * (k // 2), stop * (k // 2))
-        scales = store.read_flat(key + ".scale", row * (k // 32), stop * (k // 32))
-        return EncodedRows(
-            "mxfp4", codes.view(torch.uint8).reshape(-1, k // 2), scales.reshape(-1, k // 32)
+    def matrix(key):
+        def encoded(begin, end):
+            codes = store.read_flat(key + ".weight", begin * (k // 2), end * (k // 2))
+            scales = store.read_flat(key + ".scale", begin * (k // 32), end * (k // 32))
+            return EncodedRows(
+                "mxfp4", codes.view(torch.uint8).reshape(-1, k // 2), scales.reshape(-1, k // 32)
+            )
+
+        def read(begin, end):
+            if begin == end:
+                return torch.empty(0, dtype=torch.float32)
+            words = encoded(begin // k, (end + k - 1) // k)
+            chunk = decode_encoded_rows(words, "mxfp4", "cpu", k)
+            return chunk.values.flatten()[begin % k : begin % k + end - begin]
+
+        return LogicalSource(
+            (n, k), f"{store.path}:{key}", read, encoded, encoded_format="mxfp4"
         )
 
-    def read(begin, end):
-        raise ValueError("routed MXFP4 conversion requires original group scales")
-
-    return LogicalSource(
-        field.shape, f"{store.path}:{field.key}", read, encoded, encoded_format="mxfp4"
-    )
+    experts = [matrix(field.key.format(i)) for i in range(count)]
+    return bank_source(experts, field.shape, label=f"{store.path}:{field.key}")
 
 
 def build_model(
@@ -351,59 +352,6 @@ def build_model(
     return model
 
 
-def requantize_mxfp4(request):
-    """Decode the original low-nibble-first E2M1 codes once per bounded chunk."""
-    source = request.source
-    experts, n, k = request.target.shape
-    if source.encoding() != "mxfp4" or request.target.format != FP4:
-        raise ValueError("expected MXFP4 to FP4 G256 conversion")
-    chunk = request.chunk_rows(k * 4)
-    stats = QuantizationStats()
-    levels = torch.tensor(
-        [0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6],
-        device=request.device,
-        dtype=torch.float32,
-    )
-
-    def produce(output):
-        total_rows = experts * n
-        sample_rows = min(total_rows, max(16, (16384 + k - 1) // k))
-        top01_thr = None
-        if not (experts == 1 and n <= chunk and sample_rows == total_rows):
-            parts = []
-            for i in range(sample_rows):
-                r = i * total_rows // sample_rows
-                w = source.read_encoded(r, r + 1)
-                if bool((w.scales == 255).any()):
-                    raise ValueError(f"{source.label}: invalid UE8M0 scale")
-                p_u8 = w.codes.to(request.device)
-                nibs = torch.stack((p_u8 & 15, p_u8 >> 4), dim=-1)
-                sc = torch.exp2(w.scales.to(request.device).float() - 127)
-                vals = (levels[nibs.long()].reshape(1, -1, 32) * sc.unsqueeze(-1)).reshape(1, k)
-                parts.append(vals)
-            top01_thr = estimate_top01_threshold(torch.cat(parts))
-        for matrix in range(experts):
-
-            def read(begin, end):
-                return source.read_encoded(matrix * n + begin, matrix * n + end)
-
-            for begin, end, words in request.read_chunks(read, n, chunk):
-                if bool((words.scales == 255).any()):
-                    raise ValueError(f"{source.label}: invalid UE8M0 scale")
-                packed = words.codes.to(request.device)
-                nibbles = torch.stack((packed & 15, packed >> 4), dim=-1)
-                scales = torch.exp2(words.scales.to(request.device).float() - 127)
-                values = levels[nibbles.long()].reshape(end - begin, -1, 32)
-                values = (values * scales.unsqueeze(-1)).reshape(end - begin, k)
-                result, diag = quantize_fp4_g256(
-                    values, scales, return_diagnostics=True, top01_threshold=top01_thr
-                )
-                stats.merge_diagnostics(diag)
-                output.write_codes(begin, result.codes.cpu(), result.scales.cpu(), matrix=matrix)
-
-    return request.job(produce=produce, statistics=stats)
-
-
 def _source_identity(store):
     # Record immutable metadata even for local snapshots without source-manifest.json.
     names = ["config.json", "model.safetensors.index.json", "tokenizer.json"]
@@ -432,7 +380,7 @@ def _configure(model, recipe, sources, routed):
             raise ValueError("EXL3 tokenizer differs from base")
     recipe.provenance.update(mapping="deepseek_v41", accounting=summary, source_sha256=identities)
     if routed == FP4:
-        recipe.provenance.update(fp4_g256="lp3.0", fp8_row="pow2_zero_clip")
+        recipe.provenance.update(quantize_fp4_g256="lp3.0", quantize_fp8_row="pow2_zero_clip")
     for field in fields:
         name = field.name
         if name in banks:
@@ -450,13 +398,13 @@ def _configure(model, recipe, sources, routed):
             _validate_headers(base, field)
             if field.kind == "expert":
                 recipe.assign(
-                    name, format=routed, layout="row_group_scale_v1", method=requantize_mxfp4
+                    name, format=routed, layout="row_group_scale_v1", method=quantize_fp4_g256
                 )
             elif field.kind == "block":
                 recipe.assign(
                     name,
                     format="mxfp8" if exl3 else "fp8_e4m3fn_row_bf16",
-                    method=import_encoded if exl3 else fp8_row_maxabs,
+                    method=import_encoded if exl3 else quantize_fp8_row,
                     activation_policy="AllowA8",
                 )
             elif field.kind == "table":

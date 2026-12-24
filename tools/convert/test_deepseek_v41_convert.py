@@ -1,4 +1,4 @@
-"""CPU checks. Set DSV41_REF_DIR to the folder containing official/ and exl3/
+"""Conversion checks. Set DSV41_REF_DIR to the folder containing official/ and exl3/
 to also compare the published manifests, tokenizer and inference/engram.py.
 """
 
@@ -28,6 +28,34 @@ from tools.convert.deepseek_v41 import validate_manifests
 from tools.convert.engram_resources import bake_engram_resources
 from tools.convert.quantization.fp4_g256 import quantize_fp4_g256
 from tools.convert.sources.safetensors import SafetensorsSource
+
+
+def _find_reader_test_binary() -> Path | None:
+    override = os.getenv("NINFER_TEST_READER_BIN")
+    if override:
+        path = Path(override).expanduser().resolve()
+        if path.is_file() and os.access(path, os.X_OK):
+            return path
+
+    def find(root):
+        return next(
+            (p for p in sorted(root.glob("build/*-release/tests/unit_cpu/test_exl3_slice"))
+             if p.is_file() and os.access(p, os.X_OK)),
+            None,
+        )
+
+    root = Path(__file__).resolve().parents[2]
+    local = find(root)
+    if local is not None:
+        return local
+    try:
+        common = subprocess.check_output(
+            ["git", "rev-parse", "--git-common-dir"], cwd=root, text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+    return find((root / common).resolve().parent)
 
 
 def _bytes(t):
@@ -223,7 +251,7 @@ class ConversionTest(unittest.TestCase):
             "--recipe",
             "deepseek_v41_" + name,
             "--device",
-            "cpu",
+            "cuda" if torch.cuda.is_available() else "cpu",
             "--rows-per-chunk",
             "13",
             "--out",
@@ -233,10 +261,9 @@ class ConversionTest(unittest.TestCase):
             args.extend(["--source", f"exl3={self.exl}"])
         with redirect_stdout(StringIO()):
             main(args)
-        reader = (
-            Path(__file__).resolve().parents[2]
-            / "build/cpu-only-release/tests/unit_cpu/test_exl3_slice"
-        )
+        reader = _find_reader_test_binary()
+        if reader is None:
+            self.skipTest("Build test_exl3_slice in a release build or set NINFER_TEST_READER_BIN")
         subprocess.run(
             [str(reader), "--test-case=v3 Reader*", "--no-version"],
             env=dict(os.environ, NINFER_TEST_CONVERTED_ARTIFACT=str(path)),
@@ -351,6 +378,9 @@ class ConversionTest(unittest.TestCase):
             report = json.loads((self.root / "f4f8.ninfer.conversion.json").read_text())
             self.assertIn("quantization_diagnostics", report)
             jobs = {p: j for j in report["methods"] for p in j["parameters"]}
+            self.assertEqual(jobs["text/layers/0/ffn/experts/w2"]["method"], "quantize_fp4_g256")
+            self.assertEqual(jobs["dspark/layers/0/attn/wq_a"]["method"], "quantize_fp8_row")
+            self.assertEqual(jobs["text/layers/0/engram/wkv"]["method"], "quantize_fp8_row")
             for key in ("eta_p95", "top01_rel", "top01_mse_share", "peak_chop_p95", "status"):
                 self.assertIn(key, jobs["text/layers/0/ffn/experts/w2"]["quantization"])
                 self.assertIn(key, jobs["dspark/layers/0/attn/wq_a"]["quantization"])

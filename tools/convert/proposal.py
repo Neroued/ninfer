@@ -93,7 +93,7 @@ def add_proposal(
     recipe.assign(
         "proposal/head",
         format=format,
-        method="fp8_row_maxabs" if row_fp8 else "grouped_mse",
+        method="quantize_fp8_row" if row_fp8 else "quantize_grouped",
         activation_policy="AllowA8" if row_fp8 else "A16Only",
     )
     if ids is not None:

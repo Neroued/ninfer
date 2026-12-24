@@ -29,17 +29,8 @@ from .methods import (
     PreparedMethod,
     METHODS,
     cast_direct,
-    grouped_mse,
-    fp4_g256_lp,
-    fp4_g256_maxabs,
-    fp4_g256_mse,
-    fp8_block_maxabs,
-    fp8_row_maxabs,
     import_encoded,
-    int4_row_lp,
-    int4_row_maxabs,
-    int8_row_maxabs,
-    mxfp8_quant,
+    quantize_stored_scale,
 )
 from .model import Model
 from .sources.logical import LogicalSource, select_rows
@@ -83,7 +74,7 @@ class PreparedRecipe:
     auxiliaries: tuple[tuple[TensorSpec, bytes], ...]
 
 
-def default_layout(format: str) -> str:
+def default_layout(format: str, shape: tuple[int, ...] = ()) -> str:
     if format in ("mxfp8", "fp4_e2m1_g256_fp32"):
         return "row_group_scale_v1"
     kind = get_format(format)
@@ -94,6 +85,8 @@ def default_layout(format: str) -> str:
     if isinstance(kind, Fp8BlockFormat):
         return "block_scale_m128_k128_v1"
     if isinstance(kind, Nvfp4Format):
+        if len(shape) == 3:
+            return BATCHED_BLOCK_SCALE_K16_M128X4_V1.name
         return "block_scale_k16_m128x4_v1"
     if isinstance(kind, Nf4Format):
         return "row_paged_g16_4k_v1"
@@ -446,7 +439,10 @@ class Recipe:
             selection = items[0][1]
             direct = isinstance(get_format(selection.format), DirectFormat)
             if len(sources) == 1:
-                batched = selection.layout == BATCHED_BLOCK_SCALE_K16_M128X4_V1.name
+                batched = selection.layout == BATCHED_BLOCK_SCALE_K16_M128X4_V1.name or (
+                    selection.layout is None and bool(sources[0].matrix_sources)
+                    and isinstance(get_format(selection.format), Nvfp4Format)
+                )
                 if direct or len(first) == 2 or batched:
                     return first, sources
                 return (prod(first[:-1]), first[-1]) if first else (1, 1), sources
@@ -476,7 +472,7 @@ class Recipe:
             layout = selection.layout or (
                 native[0].layout
                 if native[0] is not None
-                else default_layout(selection.format)
+                else default_layout(selection.format, dims)
             )
             layout_parameters = None
             if layout == "csf_32x2_v1":
@@ -595,20 +591,9 @@ class Recipe:
                 )
             emit([(name, self.selections[name][0]) for name in names], chosen)
             used.update(names)
-        standard = (
-            cast_direct,
-            grouped_mse,
-            fp8_row_maxabs,
-            fp8_block_maxabs,
-            fp4_g256_maxabs,
-            fp4_g256_mse,
-            fp4_g256_lp,
-            int4_row_lp,
-            int4_row_maxabs,
-            int8_row_maxabs,
-            mxfp8_quant,
-            import_encoded,
-        )
+        # Stored-scale quantization chooses a scalar per matrix. Combining
+        # independent weights would change both the search grid and the result.
+        standard = tuple(method for method in METHODS.values() if method is not quantize_stored_scale)
         for names in self.model.packing_groups:
             if any(
                 name in used or name in self.aliases or name in self.separate_parameters

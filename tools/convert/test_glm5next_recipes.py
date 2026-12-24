@@ -196,7 +196,8 @@ class Glm5NextRecipeTest(unittest.TestCase):
                     recipe = Recipe(model)
                     RECIPES[name](model, recipe, {"base": base})
                     path = root / (name + ".ninfer")
-                    convert(model, recipe, path, device="cpu", rows_per_chunk=93)
+                    device = "cuda" if torch.cuda.is_available() else "cpu"
+                    convert(model, recipe, path, device=device, rows_per_chunk=93)
                     report = json.loads(Path(str(path) + ".conversion.json").read_text())
                     jobs = {p: j for j in report["methods"] for p in j["parameters"]}
                     with Artifact(path) as artifact:
@@ -235,7 +236,7 @@ class Glm5NextRecipeTest(unittest.TestCase):
         codes = torch.stack([base.read_flat(n + ".weight").view(torch.uint8) for n in names])
         scales = torch.stack([base.read_flat(n + ".weight_scale_inv") for n in names])
         if perf:
-            self.assertEqual(bank["method"], "fp4_g256_lp")
+            self.assertEqual(bank["method"], "quantize_fp4_g256")
             self.assertEqual(bank["layout"], "row_group_scale_v1")
             original = codes.view(torch.float8_e4m3fn).float().reshape(4, 4, 128, 2, 128)
             original *= scales.reshape(4, 4, 1, 2, 1)

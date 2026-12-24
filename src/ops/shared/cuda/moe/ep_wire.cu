@@ -717,32 +717,56 @@ __global__ void observe_routes_kernel(const std::int32_t* ids, std::uint32_t str
         }
         return;
     }
-    if (counter.valid_token_count) {
-        const auto mask = __ballot_sync(0xffffffffU, valid && k == 0);
-        if (mask && (threadIdx.x & 31U) == 0) {
-            atomicAdd(counter.valid_token_count + bank, __popc(mask));
+    if (counter.valid_token_count || (blockIdx.x == 0 && counter.coact_sample_dev)) {
+        __shared__ unsigned s_valid_count;
+        if (threadIdx.x == 0) { s_valid_count = 0U; }
+        __syncthreads();
+        if (counter.valid_token_count && valid && k == 0) {
+            atomicAdd(&s_valid_count, 1U);
         }
-    }
-    if (!counter.coact_sample_dev || a >= 32) { return; }
-
-    // The first warp compacts holes in source order without contending on an atomic cursor.
-    unsigned dst       = 0;
-    const unsigned cap = counter.coact_sample_tokens;
-    for (unsigned i = sample_begin; i < sample_end && dst < cap; i += 32) {
-        const auto src = i + a;
-        auto mask      = __ballot_sync(
-            0xffffffffU, src < sample_end && is_token_valid_ep(src, columns, width, nullptr, 0));
-        while (mask && dst < cap) {
-            const auto token = i + __ffs(mask) - 1;
-            for (unsigned k = a; k < top_k; k += 32) {
-                counter.coact_sample_dev[dst * top_k + k] = ids[std::size_t(token) * stride + k];
+        __syncthreads();
+        if (counter.valid_token_count && threadIdx.x == 0 && s_valid_count) {
+            atomicAdd(counter.valid_token_count + bank, s_valid_count);
+        }
+        if (blockIdx.x == 0 && counter.coact_sample_dev) {
+            constexpr unsigned kSampleChunk = 32U;
+            __shared__ unsigned s_tok[kSampleChunk];
+            __shared__ unsigned s_got;
+            __shared__ unsigned s_cursor;
+            if (threadIdx.x == 0) { s_cursor = sample_begin; }
+            __syncthreads();
+            const unsigned cap = counter.coact_sample_tokens;
+            unsigned dst       = 0U;
+            while (dst < cap) {
+                if (threadIdx.x == 0) {
+                    unsigned got        = 0U;
+                    unsigned src        = s_cursor;
+                    const unsigned want = min(kSampleChunk, cap - dst);
+                    while (src < sample_end && got < want) {
+                        if (is_token_valid_ep(src, columns, width, nullptr, 0)) {
+                            s_tok[got++] = src;
+                        }
+                        ++src;
+                    }
+                    s_cursor = src;
+                    s_got    = got;
+                }
+                __syncthreads();
+                const unsigned got = s_got;
+                if (got == 0U) { break; }
+                const unsigned copy_elems = got * top_k;
+                for (unsigned j = threadIdx.x; j < copy_elems; j += blockDim.x) {
+                    const unsigned tok = s_tok[j / top_k];
+                    counter.coact_sample_dev[(dst + j / top_k) * top_k + (j % top_k)] =
+                        ids[std::size_t(tok) * stride + (j % top_k)];
+                }
+                dst += got;
+                __syncthreads();
             }
-            ++dst;
-            mask &= mask - 1U;
+            for (unsigned j = dst * top_k + threadIdx.x; j < cap * top_k; j += blockDim.x) {
+                counter.coact_sample_dev[j] = -1;
+            }
         }
-    }
-    for (unsigned j = dst * top_k + a; j < cap * top_k; j += 32) {
-        counter.coact_sample_dev[j] = -1;
     }
 }
 

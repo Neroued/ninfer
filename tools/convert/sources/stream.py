@@ -112,13 +112,11 @@ def validate_source_to_target(
     """Enforce EXL3 non-decodability and target_bits <= source_bits monotonicity."""
     target_bits = None if allow_upcast else format_bits(target_format)
     for source in sources:
-        children = source.matrix_sources if source.matrix_sources else (source,)
-        for child in children:
-            encoding = child.encoding()
+        for encoding in source.source_encodings():
             if encoding in _EXL3_FORMATS:
                 if encoding != target_format:
                     raise ValueError(
-                        f"{child.label}: EXL3 source ({encoding}) only supports lossless import_encoded, "
+                        f"{source.label}: EXL3 source ({encoding}) only supports lossless import_encoded, "
                         f"cannot convert to {target_format}"
                     )
                 continue
@@ -127,7 +125,7 @@ def validate_source_to_target(
             src_bits = format_bits(encoding)
             if target_bits is not None and target_bits > src_bits:
                 raise ValueError(
-                    f"{child.label}: refusing to up-quantize {encoding} ({src_bits}-bit) "
+                    f"{source.label}: refusing to up-quantize {encoding} ({src_bits}-bit) "
                     f"to {target_format} ({target_bits}-bit)"
                 )
 
@@ -303,7 +301,7 @@ def _nvfp4_matrix_row_spans(request, begin: int, end: int) -> list[tuple[int, in
         total_rows = prod(source.shape[:-1])
         item_end = min(end, cursor + total_rows)
         if source.matrix_sources:
-            mat_rows = source.shape[-2]
+            mat_rows = source.matrix_sources[0].shape[-2]
             while pos < item_end:
                 local = pos - cursor
                 stop = min(item_end, cursor + ((local // mat_rows) + 1) * mat_rows)

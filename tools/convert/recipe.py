@@ -440,7 +440,7 @@ class Recipe:
             direct = isinstance(get_format(selection.format), DirectFormat)
             if len(sources) == 1:
                 batched = selection.layout == BATCHED_BLOCK_SCALE_K16_M128X4_V1.name or (
-                    selection.layout is None and bool(sources[0].matrix_sources)
+                    selection.layout is None and len(first) == 3
                     and isinstance(get_format(selection.format), Nvfp4Format)
                 )
                 if direct or len(first) == 2 or batched:
@@ -469,9 +469,19 @@ class Recipe:
             dims, sources = parent_shape(items, chosen)
             selection = items[0][1]
             native = [source.native_planes for source in sources]
+            inherit_native = (
+                selection.method is import_encoded
+                and native[0] is not None
+                and all(
+                    plane is not None
+                    and plane.layout == native[0].layout
+                    and source.encoding() == selection.format
+                    for plane, source in zip(native, sources)
+                )
+            )
             layout = selection.layout or (
                 native[0].layout
-                if native[0] is not None
+                if inherit_native
                 else default_layout(selection.format, dims)
             )
             layout_parameters = None

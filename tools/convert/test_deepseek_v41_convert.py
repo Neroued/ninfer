@@ -262,14 +262,17 @@ class ConversionTest(unittest.TestCase):
         with redirect_stdout(StringIO()):
             main(args)
         reader = _find_reader_test_binary()
-        if reader is None:
-            self.skipTest("Build test_exl3_slice in a release build or set NINFER_TEST_READER_BIN")
-        subprocess.run(
-            [str(reader), "--test-case=v3 Reader*", "--no-version"],
-            env=dict(os.environ, NINFER_TEST_CONVERTED_ARTIFACT=str(path)),
-            check=True,
-        )
+        if reader is not None:
+            subprocess.run(
+                [str(reader), "--test-case=v3 Reader*", "--no-version"],
+                env=dict(os.environ, NINFER_TEST_CONVERTED_ARTIFACT=str(path)),
+                check=True,
+            )
         return Artifact(path)
+
+    def test_cpp_reader_binary_available(self):
+        if _find_reader_test_binary() is None:
+            self.skipTest("Build test_exl3_slice in a release build or set NINFER_TEST_READER_BIN")
 
     def tensor(self, artifact, name):
         obj = artifact.object(artifact.directory.bindings[name]["object"])

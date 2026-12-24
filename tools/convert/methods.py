@@ -939,8 +939,26 @@ def quantize_stored_scale(request: PrepareRequest) -> PreparedMethod:
     )
     if not nv and len(request.target.shape) != 2:
         raise ValueError("NF4 requires a matrix target")
-    if stream.kind == fmt:
-        return _copy_encoded(request, stream=stream)
+    if stream.kind == fmt and request.target.layout != "csf_32x2_v1":
+        n_target = request.target.shape[-2]
+        matrix_scales = {}
+        compatible_scalars = True
+        cursor = 0
+        for item in request.inputs:
+            for leaf in item.source.matrix_sources or (item.source,):
+                scale = leaf.weight_scale()
+                stop = cursor + prod(leaf.shape[:-1])
+                for matrix in range(cursor // n_target, (stop - 1) // n_target + 1):
+                    if matrix_scales.setdefault(matrix, scale) != scale:
+                        compatible_scalars = False
+                        break
+                if not compatible_scalars:
+                    break
+                cursor = stop
+            if not compatible_scalars:
+                break
+        if compatible_scalars:
+            return _copy_encoded(request, stream=stream)
     if nv:
         role = "activation_input_multiplier" if fmt == "nvfp4_mul" else "activation_input_divisor"
         for item in request.inputs:

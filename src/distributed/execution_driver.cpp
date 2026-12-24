@@ -187,8 +187,7 @@ struct StepReplicaKeyHash {
 
 } // namespace
 
-constexpr std::uint32_t kWorkerSpecMagic   = 0x4E495753U; // "NIWS"
-constexpr std::uint32_t kWorkerSpecVersion = 12U;
+constexpr std::uint32_t kWorkerSpecMagic = 0x4E495753U; // "NIWS"
 
 std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec) {
     const auto& o = spec.model_options;
@@ -196,7 +195,6 @@ std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec)
     std::vector<std::byte> buf;
     buf.reserve(512U);
     append_u32(buf, kWorkerSpecMagic);
-    append_u32(buf, kWorkerSpecVersion);
     append_str(buf, spec.log_level);
     append_u32(buf, spec.media_port);
     append_str(buf, o.artifact_path);
@@ -309,9 +307,8 @@ std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec)
 WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes) {
     std::size_t pos = 0;
     const std::uint32_t magic = read_u32(bytes, pos);
-    const std::uint32_t ver   = read_u32(bytes, pos);
-    if (magic != kWorkerSpecMagic || ver != kWorkerSpecVersion) {
-        throw std::runtime_error("WorkerRuntimeSpec: invalid magic/version");
+    if (magic != kWorkerSpecMagic) {
+        throw std::runtime_error("WorkerRuntimeSpec: invalid magic");
     }
     WorkerRuntimeSpec spec{};
     auto& o                    = spec.model_options;
@@ -462,6 +459,9 @@ WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes) {
     pt.max_inflight_ipc_transfers = read_u32(bytes, pos);
     pt.transfer_timeout_ms    = read_u32(bytes, pos);
     pt.disconnect_deadline_ms = read_u32(bytes, pos);
+    if (pos != bytes.size()) {
+        throw std::runtime_error("WorkerRuntimeSpec: trailing bytes after decode");
+    }
     return spec;
 }
 

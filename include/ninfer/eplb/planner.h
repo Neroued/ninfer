@@ -125,6 +125,11 @@ struct IncrementalPlanOptions {
     EplbPoolMode pool_mode         = EplbPoolMode::Unified;
     double peak_tokens_for_unified = 4096.0;
     double min_relative_gain       = 0.03;
+    // Optional secondary regime for Unified mixed Decode+Prefill traffic:
+    // combined makespan = (1 - secondary_weight) * makespan(step_tokens)
+    //                   + secondary_weight       * makespan(secondary_tokens).
+    double secondary_tokens        = 0.0;
+    double secondary_weight        = 0.0;
 };
 
 struct IncrementalPlanResult {

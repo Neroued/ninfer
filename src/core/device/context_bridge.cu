@@ -513,11 +513,19 @@ void GpuExecutionBackend::submit_envelope(const model::CollectiveEnvelope& envel
     ++stats_.envelopes_submitted;
 
     // Even a page-table patch must follow every earlier suffix on the compute stream.
+    // EPLB observation readbacks are double-buffered across two host slots, so a single
+    // in-flight readback overlaps cleanly with the next step without draining the pipeline.
+    std::uint32_t pending_readbacks = 0;
     for (const auto& f : flights_) {
-        if (f.active && f.submit_seq < flight.submit_seq &&
-            (f.submission_open() || f.pending_readback)) {
-            flight.pending_submit = true;
-            return;
+        if (f.active && f.submit_seq < flight.submit_seq) {
+            if (f.submission_open()) {
+                flight.pending_submit = true;
+                return;
+            }
+            if (f.pending_readback && ++pending_readbacks >= 2U) {
+                flight.pending_submit = true;
+                return;
+            }
         }
     }
     dispatch_flight(flight);
@@ -609,11 +617,11 @@ void GpuExecutionBackend::handle_submit_status(FlightState& flight, StepSubmitSt
         return;
     }
 
+    if (status == StepSubmitStatus::Completed) { flight.tokens_event.record(compute_view); }
     if (config_.lifecycle && !flight.is_empty_step) {
         flight.pending_readback = config_.lifecycle->on_step_end(
             flight.command.step_id, compute_view, &flight.eplb_ack);
     }
-    if (status == StepSubmitStatus::Completed) { flight.tokens_event.record(compute_view); }
     if (flight.timing_active) {
         if (!flight.timing_end_recorded) {
             flight.timing_end_event.record(compute_view);
@@ -753,8 +761,9 @@ std::vector<model::StepOutcome> GpuExecutionBackend::poll_outcomes(std::uint64_t
     };
     if (reader_failed()) { return outcomes; }
     // Submission order protects stream dependencies. Retirement order protects resource reuse.
-    bool earlier_stream_open = false;
-    bool prefix_retired      = true;
+    bool earlier_stream_open        = false;
+    bool prefix_retired             = true;
+    std::uint32_t pending_readbacks = 0;
     for (std::size_t idx : active_indices_) {
         auto& flight = flights_[idx];
         try {
@@ -787,9 +796,9 @@ std::vector<model::StepOutcome> GpuExecutionBackend::poll_outcomes(std::uint64_t
             continue;
         }
 
-        // Keep the observation buffers in use until the window's D2H has retired.
-        // Never block the host here: a peer may still need a decision from this thread.
-        if (flight.pending_readback) earlier_stream_open = true;
+        // EPLB readback buffers are double-buffered (2 slots), so a single in-flight window
+        // readback never stalls the overlapped next step; only a second concurrent readback waits.
+        if (flight.pending_readback && ++pending_readbacks >= 2U) earlier_stream_open = true;
         // Stage 1: tokens_ready (host-visible output_staging ready for SSE & Overlap=1 next launch).
         if (!flight.tokens_emitted) {
             if (!flight.tokens_event.ready()) {

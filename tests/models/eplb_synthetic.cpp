@@ -290,6 +290,7 @@ void check_live_eplb(const std::filesystem::path& path, std::uint32_t hidden,
         CHECK(instance.descriptor().eplb_enabled);
         CHECK(instance.descriptor().eplb_extra_slots == 0);
         CHECK(instance.eplb_stats().calib_cache_misses == 1);
+        CHECK(instance.eplb_stats().calibrated_slot_tax_us > 0.0);
         const auto measured = eplb::load_calibrated_curve(options.eplb.calib_cache_dir, key);
         REQUIRE(measured.has_value());
         MESSAGE(instance.descriptor().architecture << " cold calibration marginal us, n=1 "

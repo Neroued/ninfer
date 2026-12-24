@@ -19,6 +19,7 @@ import re
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from physical_bounds import bounds as physical_limits, blockers, monotonicity, peak_name, roofline, wave_evidence
 from gen_linear_suites import ALIASES, FORMATS, SKUS, regime
 
 # Read the fixed-width POD declarations directly so layout changes cannot
@@ -40,6 +41,7 @@ def bindings():
 
 
 TYPES, ABI_VERSION = bindings()
+CAPI_VERSION = ABI_VERSION
 Sample = TYPES['NinferCostSample']
 Calib = TYPES['NinferCostCalib']
 PARAMS = [field for field, typ in Calib._fields_ if typ == ct.c_double]
@@ -80,7 +82,7 @@ def fill(obj, data):
             setattr(obj, name, float(value) if typ == ct.c_double else int(value))
 
 
-def sample(sku, hw, row):
+def sample(sku, hw, row, lib=None):
     if row['protocol'] != 'ColdPerCall' or row['timing'] != 'GraphBody' or int(row['calls']) != 1:
         raise ValueError('expected cold single-call GraphBody measurement')
     if int(row['flush_mib']) * 2**20 < max(256 << 20, 3*hw['l2_bytes']):
@@ -91,7 +93,7 @@ def sample(sku, hw, row):
     s.hw.bw_sat_points = len(hw.get('bw_sat_curve', []))
     s.hw.bw_sat_wide_points = len(hw.get('bw_sat_curve_wide', []))
     live = float(row['clock_mhz']) / 1000
-    if live <= 0 or s.hw.sm_clock_ghz <= 0:
+    if not math.isfinite(live) or live <= 0 or s.hw.sm_clock_ghz <= 0:
         raise ValueError('missing loaded clock')
     scale = live / s.hw.sm_clock_ghz
     for f in ('bf16_tflops', 'fp8_tflops', 'fp4_tflops', 'mxfp8_tflops', 'int8_tflops', 'l2_bw_gbps'):
@@ -108,7 +110,7 @@ def sample(sku, hw, row):
         raise ValueError('sample exceeds production workspace')
     fill(s.kernel, dict(row, id=row['kernel_id'], real_occ=row['occ'], warps_per_cta=row['warps']))
     if sku in SKUS['sm12x']:
-        s.kernel.prototype = PROTOTYPES[row['archetype']]
+        s.kernel.prototype = PROTOTYPES[row['archetype'].lower()]
     s.kernel.deq_telements_per_s = hw.get('deq_telements_per_s', {}).get(dtype, 0)*scale
     aux = hw['aux']
     quant = 'quantize_' + dtype
@@ -127,6 +129,8 @@ def sample(sku, hw, row):
     # The compact tail probe fits in L2 and provides only one bandwidth.
     if 'resident_eff_bw_gbps' not in aux['tailwave_reduce']:
         s.kernel.tail_reduce.resident_eff_bw_gbps = s.kernel.tail_reduce.eff_bw_gbps
+    if 'swiglu_post' in aux and hasattr(s.kernel, 'swiglu_post'):
+        fill(s.kernel.swiglu_post, aux['swiglu_post'])
     fill(s.plan, dict(row, mode=row['sk_mode'], splits=row['sk_splits']))
     return s
 
@@ -135,7 +139,7 @@ def canonical(name):
     return ALIASES.get(name.lower(), name.lower())
 
 
-def load_rows(args):
+def load_rows(args, lib):
     manifest = {}
     splits = {}
     for fold in ('Train', 'Val'):
@@ -147,9 +151,15 @@ def load_rows(args):
                 key = (r['sku'], r['qtype'], *geom, int(r['T']), r['policy'], int(r['prequantized']), r['op'])
                 manifest[key] = fold
     hw = {sku: hardware_profile(path) for sku, path in args.profile}
-    rows = []
+    rows, chunk, full = [], [], {}
+
+    def consume():
+        choose_rows(lib, chunk)
+        rows.extend(chunk)
+        chunk.clear()
+
     for sku, path in sorted(args.samples):
-        if re.search(r'held[-_ ]?out', Path(path).name, re.IGNORECASE):
+        if re.search(r'held[-_ ]?out|production', Path(path).name, re.IGNORECASE):
             raise ValueError('held-out samples cannot be used for calibration')
         with open(path) as f:
             for r in csv.DictReader(f):
@@ -172,14 +182,14 @@ def load_rows(args):
                 if not (0 < us < math.inf):
                     raise ValueError('invalid candidate measurement')
                 minimum = float(r['min_us'])
-                if not 0 < minimum <= us:
-                    raise ValueError('invalid sample minimum')
+                if not 0 < minimum <= us <= float(r['p95_us']) < math.inf:
+                    raise ValueError('invalid timing interval')
                 burst = (sku == 'spark' and int(r['repeat']) == 3 and
                          us/minimum > args.burst_guard_ratio)
                 fit_us = minimum if fold == 'Train' and burst else us
                 noise = max(args.noise_us, args.noise_fraction*fit_us,
                             (float(r['p95_us'])-float(r['min_us']))/2)
-                rows.append(dict(key=key+(s.problem.has_bias, s.problem.has_residual,
+                chunk.append(dict(key=key+(s.problem.has_bias, s.problem.has_residual,
                                           s.problem.has_bf16_input, s.problem.packet_scale_layout),
                                  fold=fold, sku=sku, dtype={'nvfp4_mul': 'nvfp4',
                                      'fp8_block_bf16': 'fp8_block'}.get(q, q),
@@ -187,12 +197,27 @@ def load_rows(args):
                                  us=us, min_us=minimum, fit_us=fit_us, burst=burst,
                                  noise=noise, retained=bool(int(r.get('retained', 1))),
                                  baseline=float(r['baseline_us']) if r.get('baseline_us') else None))
+                if len(chunk) == 8192:
+                    consume()
+    if chunk:
+        consume()
+    if full and set(full) != {r['key'] for r in rows}:
+        raise ValueError('production raster absent from the measured pool')
     skus = {r['sku'] for r in rows}
     if not any(skus <= set(family) for family in SKUS.values()) or {'spark', '5090'} <= skus:
         raise ValueError('incompatible hardware families')
     if {r['fold'] for r in rows} != {'Train', 'Val'} or len({r['dtype'] for r in rows}) != 1:
         raise ValueError('expected one dtype with Train and Val samples')
-    return rows, hw
+    for sku in skus:
+        if {r['fold'] for r in rows if r['sku'] == sku} != {'Train', 'Val'}:
+            raise ValueError(f'missing Train or Val on {sku}')
+    for group in group_by(rows, 'key').values():
+        if not any(r['eligible'] for r in group):
+            raise ValueError(f'missing production raster for {group[0]["key"]}')
+        oracle = min(r['fit_us'] for r in group if r['retained'])
+        for row in group:
+            row['train_oracle'] = oracle
+    return rows, hw, full
 
 
 class Predictions:
@@ -240,12 +265,6 @@ def choose_rows(lib, rows):
             raise ValueError('C++ raster selection failed')
         for row, match in zip(chunk, matches):
             row['eligible'] = bool(match) and row['retained']
-    for group in group_by(rows, 'key').values():
-        if not any(r['eligible'] for r in group):
-            raise ValueError(f'missing production raster for {group[0]["key"]}')
-        oracle = min(r['fit_us'] for r in group if r['retained'])
-        for row in group:
-            row['train_oracle'] = oracle
 
 
 def weights(rows):
@@ -264,12 +283,13 @@ def huber(err, delta=.10):
 
 
 def bounds(row):
-    kernel = row['s'].kernel
-    memory = kernel.prototype == 0
-    # Bound the SIMT issue rate separately from Tensor Core throughput.
-    comp_limit = .35 if memory else 1.
-    return (np.array([.05, .003 if memory else .03, .03, .10, 0., 0.]),
-            np.array([1., comp_limit, 1., .98, 120., 25.]))
+    return tuple(map(np.asarray, physical_limits(row['s'].kernel)))
+
+
+def competitive_weights(rows, y):
+    w = weights(rows)
+    w *= (np.array([r['train_oracle'] for r in rows])/y)**2
+    return w / w.sum()
 
 
 def fit_kernel(lib, rows):
@@ -283,33 +303,27 @@ def fit_kernel(lib, rows):
     if has_deq:
         dims.append(2)
         dims.sort()
-    w = weights(rows)
     y = np.array([r['fit_us'] for r in rows])
     # A slow split with many legal variants should not set the efficiency
     # of a competitive tile. Preserve every observation and the scale of
     # the prior, weighting by squared relative throughput on Train only.
-    if rows[0]['sku'] in SKUS['sm12x']:
-        w *= (np.array([r['train_oracle'] for r in rows])/y)**2
-        w /= w.sum()
+    w = competitive_weights(rows, y)
     predict = Predictions(lib, rows)
-    prior = np.array([.85, .15 if memory else .70, .70, .55, 4., .8])
-    scale = np.array([0., .015, .015 if has_deq else 0., .015, .0005, 0.])
-    if rows[0]['sku'] in SKUS['sm12x']:
-        # Soft priors constrain the trade between serial latency and either
-        # bandwidth or issue rate when a kernel seldom exposes one roof.
-        prior[1] = .04 if memory else .76
-        scale = np.array([.06, .12, .06 if has_deq else 0., .045, .001, .01])
+    prior = np.array([.85, .04 if memory else .76, .70, .55, 4., .8])
+    scale = np.array([.06, .12, .06 if has_deq else 0., .045, .001, .01])
+    seeds = [[.65, .35, .35, .85, 16., 2.], [.97, .92, .90, .22, 36., .15]]
     value = prior.copy()
 
     def residual(v):
         value[dims] = v
         diff = np.log(predict({kid: value})/y)
-        return np.r_[np.sign(diff)*np.sqrt(w*huber(diff)), (value-prior)*scale]
+        robust = np.sign(diff)*np.sqrt(w*huber(diff))
+        return np.r_[robust, (value-prior)*scale]
 
     # Distinct starts activate the memory, compute and serial branches of the
     # smooth roof. Inactive coefficients stay at their prototype priors.
     best = None
-    for seed in (prior, [.65, .35, .35, .85, 16., 2.], [.97, .92, .90, .22, 36., .15]):
+    for seed in (prior, *seeds):
         x = np.clip(seed, low, high)[dims]
         fit = least_squares(residual, x, bounds=(low[dims], high[dims]), method='trf',
                             ftol=1e-6, max_nfev=250, x_scale='jac')
@@ -333,7 +347,7 @@ def nominal(predict, rows, profiles):
     return predict
 
 
-def refine(lib, rows, params, active, profiles):
+def refine(lib, rows, params, active, profiles, trust=1., timing=.15):
     """Refine steady-clock decisions against the measured full-raster oracle.
 
     Only one kernel changes in each coordinate step. Cache the best other
@@ -346,6 +360,7 @@ def refine(lib, rows, params, active, profiles):
     oracle = np.array([group[0]['train_oracle'] for group in groups.values()])
     w = weights(rows)
     mass = np.bincount(problem, weights=w)
+    w = competitive_weights(rows, y)
     index = np.arange(len(rows))
     ids = np.array([r['id'] for r in rows])
     prices = nominal(Predictions(lib, rows), rows, profiles)(params)
@@ -363,6 +378,8 @@ def refine(lib, rows, params, active, profiles):
     pad = np.array([0., 0., 0., 0., 1.5, .8])
     for step in (1., .5, .25):
         for kid in sorted(params):
+            if not active[kid]:
+                continue
             i = index[ids == kid]
             others = index[ids != kid]
             other_cost, other = winners(others, prices[others])
@@ -371,7 +388,7 @@ def refine(lib, rows, params, active, profiles):
             steady = nominal(Predictions(lib, subset), subset, profiles)
             lo, hi = bounds(subset[0])
             center = anchors[kid]
-            radius = fraction*center + pad
+            radius = trust * (fraction*center + pad)
             lo, hi = np.maximum(lo, center-radius), np.minimum(hi, center+radius)
             value = params[kid]
 
@@ -383,7 +400,7 @@ def refine(lib, rows, params, active, profiles):
                 selected = np.where(take, choice, other)
                 regret = y[selected]/oracle - 1.
                 error = np.log(live(params)/y[i])
-                return mass @ (regret*regret) + .15*(w[i] @ huber(error)), pred
+                return mass @ (regret*regret) + timing*(w[i] @ huber(error)), pred
 
             score, chosen = objective()
             for dim in active[kid]:
@@ -400,7 +417,29 @@ def refine(lib, rows, params, active, profiles):
             prices[i] = chosen
 
 
-def report(lib, rows, params, profiles):
+def summarize(points):
+    summary = {}
+    for fold in ('Train', 'Val'):
+        summary[fold] = {}
+        for reg in ('bandwidth', 'waves', 'serial', 'compute'):
+            group = [p for p in points if p['fold'] == fold and p['regime'] == reg]
+
+            def stats(field, quantiles=(25, 50, 75)):
+                if not group:
+                    return None
+                vals = np.percentile([p[field] for p in group], quantiles)
+                return dict(zip(('p25', 'med', 'p75') if len(vals) == 3 else ('med', 'min'),
+                                vals.tolist()))
+
+            summary[fold][reg] = dict(count=len(group), oracle_rf_pct=stats('oracle_rf_pct'),
+                                      heur_rf_pct=stats('heur_rf_pct'),
+                                      h_over_or_pct=stats('h_over_or_pct', (50, 0)),
+                                      over_3pct_count=sum(p['S_P'] > 1.03 for p in group),
+                                      mono_violations=sum(p['mono_max'] > 1.05 for p in group))
+    return summary
+
+
+def report(lib, rows, params, profiles, full, target, evidence):
     evaluate = Predictions(lib, rows)
     for r, p in zip(rows, evaluate(params)):
         r['pred'] = float(p)
@@ -411,7 +450,9 @@ def report(lib, rows, params, profiles):
         r['route_us'] = float(p)
     points = []
     for key, group in group_by(rows, 'key').items():
-        f = min(r['us'] for r in group)
+        fastest = min(group, key=lambda r: r['us'])
+        sk = fastest['s'].plan
+        f, fid, raster = full.get(key, (fastest['us'], fastest['id'], (sk.raster, sk.group_size)))
         kept = [r for r in group if r['retained']]
         p = min(r['us'] for r in kept)
         choices = [r for r in kept if r['eligible']]
@@ -421,14 +462,24 @@ def report(lib, rows, params, profiles):
         def plan(row):
             sk = row['s'].plan
             return [row['id'], sk.mode, sk.splits, sk.raster, sk.group_size]
+        kernel = selected['s'].kernel
+        metrics = roofline(key, profiles[key[0]], kernel.act_path, f, p, s,
+                           tile=(kernel.bm, kernel.bn))
         points.append(dict(key=key, fold=selected['fold'], selected=selected['id'],
+                           **metrics, pred_us=selected['route_us'], oracle_id=fid,
+                           oracle_raster=raster, retained_id=winner['id'],
+                           retained_plan={k: getattr(winner['s'].plan, k)
+                                          for k, _ in winner['s'].plan._fields_},
                            selected_plan=plan(selected), oracle_plan=plan(winner),
                            S_min=selected['min_us'], P_min=min(r['min_us'] for r in kept),
                            S_min_P_min=selected['min_us']/min(r['min_us'] for r in kept),
                            raster_floor=min(r['us'] for r in choices), B=b, F=f, P=p, S=s,
                            F_B=f/b if b else None, P_F=p/f,
-                           S_P=s/p, S_B=s/b if b else None))
-    result = dict(attribution=points, burst_adjusted_train=sum(
+                           S_P=s/p, S_F=s/f, S_B=s/b if b else None))
+    monotonicity(points)
+    for point in points:
+        point['flags'] = blockers(point, target, evidence)
+    result = dict(attribution=points, summary=summarize(points), burst_adjusted_train=sum(
         r['burst'] and r['fold'] == 'Train' and r['eligible'] for r in rows))
     for fold in ('Train', 'Val'):
         samples = [r for r in rows if r['fold'] == fold]
@@ -443,6 +494,12 @@ def report(lib, rows, params, profiles):
                 {**{k: v for k, v in r.items() if k != 's'},
                  'plan': {k: getattr(r['s'].plan, k) for k, _ in r['s'].plan._fields_}}
                 for r in errors[:20]]
+        result[fold] = dict(worst_regret=by_regret[:20],
+                            top_residuals=result[prefix+'top_residuals'],
+                            over_limit=sum(r['S_P'] > 1.03 for r in by_regret),
+                            raster_over_one=sum(r['P_F'] > 1.01 for r in by_regret),
+                            raster_max=max(r['P_F'] for r in by_regret),
+                            total_over_limit=sum(r['S_F'] > 1.03 for r in by_regret))
     return result
 
 
@@ -464,6 +521,9 @@ def emit(folder, dtype, tables):
 
 def main():
     global np, least_squares
+    import os
+    for name in ('OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', 'OMP_NUM_THREADS'):
+        os.environ[name] = '1'
     import numpy as np
     from scipy.optimize import least_squares
     ap = argparse.ArgumentParser(description=__doc__)
@@ -477,33 +537,50 @@ def main():
     ap.add_argument('--noise-fraction', type=float, default=0.01)
     ap.add_argument('--burst-guard-ratio', type=float, default=1.08,
                     help='Spark 3-repeat Train samples above this median/min ratio use min')
+    ap.add_argument('--ranking-trust', type=float)
+    ap.add_argument('--timing-weight', type=float)
+    ap.add_argument('--wave-evidence', type=Path, help=wave_evidence.__doc__)
+    ap.add_argument('--min-rf-pct', type=float, default=80.,
+                    help='screening floor for steady bandwidth and compute points')
     args = ap.parse_args()
     if args.burst_guard_ratio < 1:
         ap.error('--burst-guard-ratio must be at least 1')
-    rows, profiles = load_rows(args)
     lib = library(args.lib)
-    choose_rows(lib, rows)
-    tables = {}
-    reports = {}
+    rows, profiles, full = load_rows(args, lib)
+    trust = args.ranking_trust if args.ranking_trust is not None else 1.
+    timing = args.timing_weight if args.timing_weight is not None else .15
+    if not (0 < trust <= 1 and 0 < timing < math.inf and 0 < args.min_rf_pct <= 100):
+        ap.error('invalid ranking trust, timing weight or RF threshold')
+    evidence = wave_evidence(args.wave_evidence)
+    tables, reports = {}, {}
+    flags = defaultdict(list)
     for op, domain in group_by(rows, 'op').items():
         if {r['fold'] for r in domain} != {'Train', 'Val'}:
             raise ValueError(f'expected Train and Val for {op}')
         train = [r for r in domain if r['fold'] == 'Train' and r['eligible']]
-        kernels = group_by(train, 'id')
         params, active = {}, {}
-        for kid in sorted(kernels):
-            params[kid], active[kid] = fit_kernel(lib, kernels[kid])
-        unseen = {r['id'] for r in domain} - params.keys()
+        for kid, subset in sorted(group_by(train, 'id').items()):
+            params[kid], active[kid] = fit_kernel(lib, subset)
+        unseen = sorted({r['id'] for r in domain} - params.keys())
         if unseen:
-            raise ValueError(f'kernel absent from eligible training samples: {sorted(unseen)}')
-        refine(lib, train, params, active, profiles)
-        result = report(lib, domain, params, profiles)
+            raise ValueError(f'kernel absent from eligible training samples: {unseen}')
+        print(op, 'train plans', len(train), 'kernels', len(params))
+        refine(lib, train, params, active, profiles, trust, timing)
+        result = report(lib, domain, params, profiles, full, args.min_rf_pct, evidence)
         result['identified'] = {k: [PARAMS[i] for i in v] for k, v in active.items()}
+        for point in result['attribution']:
+            for flag in point['flags']:
+                flags[flag].append(point['key'])
         reports[op] = result
-        tables[op] = params, active
-        for name in ('top_residuals', 'top_min_residuals', 'worst_regret', 'worst_min_regret'):
-            print(op, 'Val', name, json.dumps(result[name], allow_nan=False))
+        tables[op] = {k: v for k, v in params.items() if active[k]}, active
+        print(op, json.dumps(result['summary'], allow_nan=False))
+    args.report.parent.mkdir(exist_ok=True, parents=True)
     args.report.write_text(json.dumps(reports, indent=2, allow_nan=False))
+    verdict = dict(AUTO_GATE='FAIL' if flags else 'PASS', min_rf_pct=args.min_rf_pct,
+                   summary={op: result['summary'] for op, result in reports.items()}, **flags)
+    args.report.with_name('verdict.json').write_text(json.dumps(verdict, indent=2, allow_nan=False))
+    if 'ANOMALY' in flags:
+        raise ValueError('cold measurement exceeds the supplied roofline, refusing header emission')
     if args.emit_header:
         emit(args.emit_header, rows[0]['dtype'], tables)
 

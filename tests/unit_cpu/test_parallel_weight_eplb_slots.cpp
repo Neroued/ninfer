@@ -39,9 +39,12 @@ struct BankFile {
 };
 
 struct PanelPreparer final : artifact::WeightStoragePreparer {
-    artifact::WeightPrepPlan plan_device_weight(const WeightGeometry& g,
-                                                WeightUsage usage) const override {
-        if (usage != WeightUsage::ExpertBank) throw std::invalid_argument("expected expert bank");
+    artifact::WeightPrepPlan
+    plan_device_weight(const artifact::WeightPrepRequest& req) const override {
+        const auto& g = req.geometry;
+        if (req.usage != WeightUsage::ExpertBank) {
+            throw std::invalid_argument("expected expert bank");
+        }
         PreparedWeightMeta panel{};
         panel.storage_tag  = 23;
         panel.code_stride  = 512;
@@ -53,8 +56,8 @@ struct PanelPreparer final : artifact::WeightStoragePreparer {
         return {panel.total_bytes, 256, 0, panel};
     }
 
-    void prepare_device_weight(const WeightParent&, WeightUsage, MemorySpan, MemorySpan,
-                               const ExecutionView&) const override {}
+    void prepare_device_weight(const WeightParent&, const artifact::WeightPrepRequest&, MemorySpan,
+                               MemorySpan, const ExecutionView&) const override {}
 };
 
 struct Matrix {
@@ -186,5 +189,75 @@ TEST_CASE("EPLB complete matrix payloads include every fixed-stride plane") {
         (c.split ? bank.up : bank.down).layout = QuantLayout::Csf32;
         CHECK_THROWS_AS((void)describe(), std::invalid_argument);
     }
+}
+
+TEST_CASE("PreparedWeightMeta slice topologies: Raw, RowBlocked, ColPitched, WholeMatrixOnly, and row_slice_alignment") {
+    constexpr std::uint64_t rows = 256, cols = 128;
+    const auto g = weight_geometry(QType::BF16, QuantLayout::Contiguous,
+                                   std::array<std::uint64_t, 2>{rows, cols});
+    std::vector<std::byte> buf(static_cast<std::size_t>(g.bytes + 4096U));
+
+    // 1. WholeMatrixOnly allows full bind, rejects partial row slice.
+    {
+        PreparedWeightMeta pm{};
+        pm.storage_tag  = 7U;
+        pm.slice_kind   = PreparedSliceKind::WholeMatrixOnly;
+        pm.padded_rows  = static_cast<std::uint32_t>(rows);
+        pm.padded_cols  = static_cast<std::uint32_t>(cols);
+        pm.total_bytes  = g.bytes;
+        pm.code_bytes   = g.bytes;
+        WeightParent parent{g, MemoryKind::Device, 0, buf.data(), {}, pm};
+        const auto whole = native_weight({{rows, cols}, {{&parent, 0U, rows * cols}}});
+        CHECK(whole.prepared.storage_tag == 7U);
+        CHECK(whole.prepared.leading_rows == rows);
+        CHECK_THROWS_AS((void)native_weight({{128U, cols}, {{&parent, 0U, 128U * cols}}}),
+                        std::invalid_argument);
+    }
+
+    // 2. ColPitched advances qdata/scales by block stride while preserving parent leading_rows.
+    {
+        PreparedWeightMeta pm{};
+        pm.storage_tag       = 9U;
+        pm.slice_kind        = PreparedSliceKind::ColPitched;
+        pm.slice_rows        = 32U;
+        pm.padded_rows       = static_cast<std::uint32_t>(rows);
+        pm.padded_cols       = static_cast<std::uint32_t>(cols);
+        pm.leading_rows      = static_cast<std::uint32_t>(rows);
+        pm.total_bytes       = g.bytes + 1024U;
+        pm.code_bytes        = g.bytes;
+        pm.scale_offset      = g.bytes;
+        pm.scale_bytes       = 1024U;
+        pm.block_code_bytes  = 64U;
+        pm.block_scale_bytes = 128U;
+        WeightParent parent{g, MemoryKind::Device, 0, buf.data(), {}, pm};
+        const auto slice =
+            native_weight({{64U, cols}, {{&parent, 64U * cols, 128U * cols}}});
+        CHECK(slice.qdata == buf.data() + 2U * 64U);
+        CHECK(slice.scales == buf.data() + g.bytes + 2U * 128U);
+        CHECK(slice.prepared.padded_rows == 64U);
+        CHECK(slice.prepared.leading_rows == rows);
+        CHECK(slice.prepared.code_bytes == g.bytes - 2U * 64U);
+        CHECK_THROWS_AS((void)native_weight({{32U, cols}, {{&parent, 16U * cols, 48U * cols}}}),
+                        std::invalid_argument);
+    }
+
+    // 3. row_slice_alignment flows from WeightParamSpec -> RankWeightAssignment -> TensorRequest.
+    BankFile file;
+    artifact::Reader reader(file.path);
+    model::ParallelConfig pc;
+    const auto topo = model::build_topology(pc);
+    model::WeightParamSpec spec{};
+    spec.param_id            = 0U;
+    spec.name                = "gate";
+    spec.global_shape        = {4U, 8U, 16U};
+    spec.rule.kind           = model::ShardingKind::Replicated;
+    spec.usage               = WeightUsage::LinearMatrix;
+    spec.row_slice_alignment = 4U;
+    const auto rplan = model::plan_rank_weights(std::span(&spec, 1), topo, 0);
+    REQUIRE(rplan.assignments.size() == 1U);
+    CHECK(rplan.assignments[0].row_slice_alignment == 4U);
+    const auto treqs = artifact::build_rank_tensor_requests(reader, rplan, MemoryKind::Device, 0);
+    REQUIRE(treqs.requests.size() == 1U);
+    CHECK(treqs.requests[0].row_slice_alignment == 4U);
 }
 } // namespace

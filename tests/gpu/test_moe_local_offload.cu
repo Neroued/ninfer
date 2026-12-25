@@ -122,7 +122,8 @@ TEST_CASE("LocalOffloadMoeBackend hybrid GPU+CPU, cold CPU, and pure GPU paging 
     std::vector<DeviceBuffer> prep_storage;
     const auto upload_prepared = [&](const WeightGeometry& g, const void* host_ptr,
                                      WeightUsage usage) -> WeightParent {
-        const auto plan = preparer ? preparer->plan_device_weight(g, usage)
+        const artifact::WeightPrepRequest prep_req{g, usage, 0U};
+        const auto plan = preparer ? preparer->plan_device_weight(prep_req)
                                    : artifact::WeightPrepPlan{g.bytes, 0U, {}};
         const MemorySpan dst_span =
             prep_storage
@@ -137,7 +138,7 @@ TEST_CASE("LocalOffloadMoeBackend hybrid GPU+CPU, cold CPU, and pure GPU paging 
                 scratch_span =
                     prep_storage.emplace_back(0, static_cast<std::size_t>(plan.scratch_bytes)).span();
             }
-            preparer->prepare_device_weight(parent, usage, dst_span, scratch_span, exec);
+            preparer->prepare_device_weight(parent, prep_req, dst_span, scratch_span, exec);
             parent.prepared = plan.meta;
         }
         return parent;

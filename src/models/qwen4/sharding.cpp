@@ -3,6 +3,7 @@
 #include "common/qwen/vision/sharding.h"
 
 #include <array>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -93,13 +94,15 @@ model::ShardingRule stage_gqa_head_rep(model::StageRole role, model::ParallelAxi
 
 void add_spec(std::vector<model::WeightParamSpec>& list, std::string name,
               std::vector<std::uint64_t> shape, model::ShardingRule rule,
-              WeightUsage usage = WeightUsage::DirectTensor) {
+              WeightUsage usage = WeightUsage::DirectTensor,
+              std::uint32_t row_slice_alignment = 0U) {
     model::WeightParamSpec s{};
-    s.param_id     = static_cast<std::uint32_t>(list.size());
-    s.name         = std::move(name);
-    s.global_shape = std::move(shape);
-    s.rule         = std::move(rule);
-    s.usage        = usage;
+    s.param_id            = static_cast<std::uint32_t>(list.size());
+    s.name                = std::move(name);
+    s.global_shape        = std::move(shape);
+    s.rule                = std::move(rule);
+    s.usage               = usage;
+    s.row_slice_alignment = row_slice_alignment;
     list.push_back(std::move(s));
 }
 
@@ -202,7 +205,7 @@ void register_hc_block(const artifact::Reader& reader, const TextConfig& tc,
         const std::array<std::string_view, 2> parts{d_s, i_s};
         dev_comp.emplace(di, artifact::concat_bindings(reader, parts));
         add_spec(dev_specs, di, {R + S, W}, stage_replicated(role, layer_idx),
-                 WeightUsage::LinearMatrix);
+                 WeightUsage::LinearMatrix, static_cast<std::uint32_t>(std::gcd(R, S)));
     } else {
         add_spec(dev_specs, d_s, {R, W}, stage_replicated(role, layer_idx),
                  WeightUsage::LinearMatrix);
@@ -509,10 +512,12 @@ void register_dflash_block(const artifact::Reader& reader, const TextConfig& tc,
         const std::string qkv = lp + "attention/qkv";
         const std::array<std::string_view, 3> qkv_parts{q_s, k_s, v_s};
         dev_comp.emplace(qkv, artifact::concat_bindings(reader, qkv_parts));
+        const std::uint64_t tp_div = shard_tp ? topo.config.tp_size : 1U;
         add_spec(dev_specs, qkv, {HqD + 2 * HkD, H},
                  shard_tp ? stage_fused_row_sharded(role, tp_axis, {HqD, HkD, HkD})
                           : stage_replicated(role),
-                 WeightUsage::LinearMatrix);
+                 WeightUsage::LinearMatrix,
+                 static_cast<std::uint32_t>(std::gcd(HqD / tp_div, HkD / tp_div)));
         add_spec(dev_specs, lp + "attention/query_norm", {D}, stage_replicated(role));
         add_spec(dev_specs, lp + "attention/key_norm", {D}, stage_replicated(role));
         add_spec(dev_specs, lp + "attention/output", {H, HqD},
@@ -740,7 +745,8 @@ Qwen4ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwen
                 const std::array<std::string_view, 2> parts{pk, pv};
                 plan.device_composites.emplace(pkv, artifact::concat_bindings(reader, parts));
                 add_spec(plan.device_specs, pkv, {W + H, Hple},
-                         stage_replicated(model::StageRole::Layer, l), WeightUsage::LinearMatrix);
+                         stage_replicated(model::StageRole::Layer, l), WeightUsage::LinearMatrix,
+                         static_cast<std::uint32_t>(std::gcd(W, H)));
             } else {
                 add_spec(plan.device_specs, pk, {W, Hple},
                          stage_replicated(model::StageRole::Layer, l), WeightUsage::LinearMatrix);

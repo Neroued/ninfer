@@ -58,8 +58,9 @@ struct DeviceSyntheticBank {
         const WeightUsage usage =
             (matrices == 1U) ? WeightUsage::LinearMatrix : WeightUsage::ExpertBank;
         auto preparer = ops::make_weight_preparer();
+        const artifact::WeightPrepRequest req{out.host.parent.geometry, usage, 0U};
         artifact::WeightPrepPlan prep{};
-        if (preparer) { prep = preparer->plan_device_weight(out.host.parent.geometry, usage); }
+        if (preparer) { prep = preparer->plan_device_weight(req); }
         const std::size_t alloc_bytes = std::max<std::size_t>(
             out.host.storage.size(), static_cast<std::size_t>(prep.total_bytes));
         out.dev_buf = DeviceBuffer(ctx.device_id(), alloc_bytes);
@@ -78,7 +79,7 @@ struct DeviceSyntheticBank {
                 scratch = DeviceBuffer(ctx.device_id(), static_cast<std::size_t>(prep.scratch_bytes));
             }
             preparer->prepare_device_weight(
-                out.dev_parent, usage, out.dev_buf.span(),
+                out.dev_parent, req, out.dev_buf.span(),
                 prep.scratch_bytes > 0U ? scratch.span() : MemorySpan{}, exec);
             out.dev_parent.prepared = prep.meta;
             ctx.synchronize();

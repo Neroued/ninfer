@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -82,13 +83,15 @@ model::ShardingRule stage_mixed_segments(model::StageRole role,
 
 void add_spec(std::vector<model::WeightParamSpec>& list, std::string name,
               std::vector<std::uint64_t> shape, model::ShardingRule rule,
-              WeightUsage usage = WeightUsage::DirectTensor) {
+              WeightUsage usage = WeightUsage::DirectTensor,
+              std::uint32_t row_slice_alignment = 0U) {
     model::WeightParamSpec s{};
-    s.param_id     = static_cast<std::uint32_t>(list.size());
-    s.name         = std::move(name);
-    s.global_shape = std::move(shape);
-    s.rule         = std::move(rule);
-    s.usage        = usage;
+    s.param_id            = static_cast<std::uint32_t>(list.size());
+    s.name                = std::move(name);
+    s.global_shape        = std::move(shape);
+    s.rule                = std::move(rule);
+    s.usage               = usage;
+    s.row_slice_alignment = row_slice_alignment;
     list.push_back(std::move(s));
 }
 
@@ -497,10 +500,12 @@ void register_mla_block(const artifact::Reader& reader, const TextConfig& tc,
         std::vector<model::SegmentSpec> segs =
             qb_before_iq ? std::vector<model::SegmentSpec>{qb_seg, iq_seg}
                          : std::vector<model::SegmentSpec>{iq_seg, qb_seg};
+        const std::uint64_t local_hqd = shard_tp ? (HqD / topo.config.tp_size) : HqD;
         add_spec(dev_specs, qi_s, {HqD + HiDi, Rq},
                  shard_tp ? stage_mixed_segments(role, std::move(segs), layer_idx)
                           : stage_replicated(role, layer_idx),
-                 WeightUsage::LinearMatrix);
+                 WeightUsage::LinearMatrix,
+                 static_cast<std::uint32_t>(std::gcd(local_hqd, HiDi)));
     } else {
         add_spec(dev_specs, qb_s, {HqD, Rq},
                  shard_tp ? stage_row_sharded(role, model::ParallelAxis::Tp, layer_idx)
@@ -703,10 +708,12 @@ void register_dflash_block(const artifact::Reader& reader, const TextConfig& tc,
         const std::string qkv = lp + "attention/qkv";
         const std::array<std::string_view, 3> qkv_parts{q_s, k_s, v_s};
         dev_comp.emplace(qkv, artifact::concat_bindings(reader, qkv_parts));
+        const std::uint64_t df_tp_div = shard_tp ? tp : 1U;
         add_spec(dev_specs, qkv, {HqD + 2U * HkD, H},
                  shard_tp ? stage_fused_row_sharded(role, tp_axis, {HqD, HkD, HkD})
                           : stage_replicated(role),
-                 WeightUsage::LinearMatrix);
+                 WeightUsage::LinearMatrix,
+                 static_cast<std::uint32_t>(std::gcd(HqD / df_tp_div, HkD / df_tp_div)));
         add_spec(dev_specs, lp + "attention/query_norm", {D}, stage_replicated(role));
         add_spec(dev_specs, lp + "attention/key_norm", {D}, stage_replicated(role));
         add_spec(dev_specs, lp + "attention/output", {H, HqD},

@@ -3,6 +3,7 @@
 #include "common/qwen/vision/sharding.h"
 
 #include <array>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 
@@ -76,13 +77,15 @@ model::ShardingRule stage_gqa_head_rep(model::StageRole role, model::ParallelAxi
 
 void add_spec(std::vector<model::WeightParamSpec>& list, std::string name,
               std::vector<std::uint64_t> shape, model::ShardingRule rule,
-              WeightUsage usage = WeightUsage::DirectTensor) {
+              WeightUsage usage = WeightUsage::DirectTensor,
+              std::uint32_t row_slice_alignment = 0U) {
     model::WeightParamSpec s{};
-    s.param_id     = static_cast<std::uint32_t>(list.size());
-    s.name         = std::move(name);
-    s.global_shape = std::move(shape);
-    s.rule         = std::move(rule);
-    s.usage        = usage;
+    s.param_id            = static_cast<std::uint32_t>(list.size());
+    s.name                = std::move(name);
+    s.global_shape        = std::move(shape);
+    s.rule                = std::move(rule);
+    s.usage               = usage;
+    s.row_slice_alignment = row_slice_alignment;
     list.push_back(std::move(s));
 }
 
@@ -579,12 +582,14 @@ Qwen35ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwe
             const std::string qkv = lp + "attention/qkv";
             const std::array<std::string_view, 3> qkv_parts{q_s, k_s, v_s};
             plan.device_composites.emplace(qkv, artifact::concat_bindings(reader, qkv_parts));
+            const std::uint64_t df_tp_div = shard_df_tp ? topo.config.tp_size : 1U;
             add_spec(plan.device_specs, qkv, {DHq + 2 * DHk, H},
                      shard_df_tp ? stage_fused_row_sharded(model::StageRole::Draft,
                                                            model::ParallelAxis::Tp,
                                                            {DHq, DHk, DHk})
                                  : stage_replicated(model::StageRole::Draft),
-                     WeightUsage::LinearMatrix);
+                     WeightUsage::LinearMatrix,
+                     static_cast<std::uint32_t>(std::gcd(DHq / df_tp_div, DHk / df_tp_div)));
             add_spec(plan.device_specs, lp + "attention/query_norm", {DD},
                      stage_replicated(model::StageRole::Draft));
             add_spec(plan.device_specs, lp + "attention/key_norm", {DD},

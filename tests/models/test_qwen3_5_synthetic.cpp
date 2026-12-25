@@ -1493,7 +1493,8 @@ TEST_CASE("Shared DFlash selects causal or symmetric drafts and resolves global 
             std::fill_n(reinterpret_cast<std::uint16_t*>(data.data() + g.scale_offset),
                         g.scale_bytes / 2, 0x3800);
         }
-        const auto prep = preparer ? preparer->plan_device_weight(g, usage)
+        const artifact::WeightPrepRequest prep_req{g, usage, 0U};
+        const auto prep = preparer ? preparer->plan_device_weight(prep_req)
                                    : artifact::WeightPrepPlan{g.bytes, 0U, {}};
         auto dst = storage.emplace_back(
             0, std::max<std::size_t>(g.bytes, static_cast<std::size_t>(prep.total_bytes))).span();
@@ -1506,7 +1507,7 @@ TEST_CASE("Shared DFlash selects causal or symmetric drafts and resolves global 
                 scratch      = DeviceBuffer(0, static_cast<std::size_t>(prep.scratch_bytes));
                 scratch_span = scratch.span();
             }
-            preparer->prepare_device_weight(parent, usage, dst, scratch_span, exec);
+            preparer->prepare_device_weight(parent, prep_req, dst, scratch_span, exec);
             parent.prepared = prep.meta;
             device.synchronize();
         }
@@ -2747,7 +2748,8 @@ struct SignedVision {
             std::vector<std::uint16_t> host(rows * cols);
             host[0]                   = f32_to_bf16(1);
             host[subtract ? 1 : cols] = f32_to_bf16(-1);
-            const auto prep = preparer ? preparer->plan_device_weight(g, WeightUsage::LinearMatrix)
+            const artifact::WeightPrepRequest prep_req{g, WeightUsage::LinearMatrix, 0U};
+            const auto prep = preparer ? preparer->plan_device_weight(prep_req)
                                        : artifact::WeightPrepPlan{g.bytes, 0U, {}};
             auto dst = buffers.emplace_back(
                 0, std::max<std::size_t>(g.bytes, static_cast<std::size_t>(prep.total_bytes))).span();
@@ -2762,7 +2764,7 @@ struct SignedVision {
                     scratch      = DeviceBuffer(0, static_cast<std::size_t>(prep.scratch_bytes));
                     scratch_span = scratch.span();
                 }
-                preparer->prepare_device_weight(parent, WeightUsage::LinearMatrix, dst, scratch_span,
+                preparer->prepare_device_weight(parent, prep_req, dst, scratch_span,
                                                 a.dev_ctx.compute_view());
                 parent.prepared = prep.meta;
                 a.dev_ctx.synchronize();

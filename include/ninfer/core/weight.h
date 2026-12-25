@@ -18,13 +18,22 @@ struct Csf32ScaleView {
     std::uint64_t exception_count = 0;
 };
 
+// Physical slicing topology of a device-prepared (repacked) weight buffer.
+enum class PreparedSliceKind : std::uint8_t {
+    WholeMatrixOnly = 0, // Only whole-matrix bindings are valid (e.g. opaque or 3D banks).
+    RowBlocked      = 1, // Contiguous row blocks of slice_rows rows: [E?, N_pad / slice_rows, ...].
+    ColPitched      = 2, // Inner-row pitched layout [E?, K_axis, leading_rows] sliced along rows.
+};
+
 // Target-defined metadata describing a device-prepared (repacked) weight buffer.
 // storage_tag == 0 indicates the raw hardware-neutral artifact layout.
 struct PreparedWeightMeta {
     std::uint32_t storage_tag       = 0;
-    std::uint32_t panel_rows        = 0;
+    PreparedSliceKind slice_kind    = PreparedSliceKind::WholeMatrixOnly;
+    std::uint32_t slice_rows        = 0;
     std::uint32_t padded_rows       = 0;
     std::uint32_t padded_cols       = 0;
+    std::uint32_t leading_rows      = 0;
     std::uint64_t total_bytes       = 0;
     std::uint64_t code_offset       = 0;
     std::uint64_t code_bytes        = 0;
@@ -32,8 +41,8 @@ struct PreparedWeightMeta {
     std::uint64_t scale_bytes       = 0;
     std::uint64_t code_stride       = 0;
     std::uint64_t scale_stride      = 0;
-    std::uint64_t panel_code_bytes  = 0;
-    std::uint64_t panel_scale_bytes = 0;
+    std::uint64_t block_code_bytes  = 0;
+    std::uint64_t block_scale_bytes = 0;
 
     friend bool operator==(const PreparedWeightMeta&, const PreparedWeightMeta&) = default;
 };

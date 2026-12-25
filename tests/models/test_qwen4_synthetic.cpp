@@ -1709,7 +1709,8 @@ struct Q4Matrices {
                                                static_cast<std::uint64_t>(cols)};
         const auto geom     = weight_geometry(QType::BF16, QuantLayout::Contiguous, shape);
         const auto preparer = ops::make_weight_preparer();
-        const auto prep     = preparer ? preparer->plan_device_weight(geom, usage)
+        const artifact::WeightPrepRequest prep_req{geom, usage, 0U};
+        const auto prep     = preparer ? preparer->plan_device_weight(prep_req)
                                        : artifact::WeightPrepPlan{geom.bytes, 0U, {}};
         const MemorySpan dst_span =
             buffers.emplace_back(
@@ -1727,7 +1728,7 @@ struct Q4Matrices {
                 scratch_span = buffers.emplace_back(
                     exec.device_id(), static_cast<std::size_t>(prep.scratch_bytes)).span();
             }
-            preparer->prepare_device_weight(parent, usage, dst_span, scratch_span, exec);
+            preparer->prepare_device_weight(parent, prep_req, dst_span, scratch_span, exec);
             parent.prepared = prep.meta;
         }
         return native_weight({shape, {{&parent, 0, geom.elements}}});
@@ -2302,8 +2303,8 @@ TEST_CASE("Qwen4 MTP pairs carry exact index tails through ragged chunks, drafts
             q.history_kv_proj.weight = full.weight;
             auto& history            = q.history_kv_proj.weight;
             history.n = history.shape[0] = history.padded_shape[0] = ik + 128;
-            if (history.prepared.storage_tag != 0U) {
-                const auto p = history.prepared.panel_rows;
+            if (history.prepared.storage_tag != 0U && history.prepared.slice_rows > 0U) {
+                const auto p = history.prepared.slice_rows;
                 history.prepared.padded_rows =
                     static_cast<std::uint32_t>((static_cast<std::uint64_t>(history.n) + p - 1U) / p * p);
             }

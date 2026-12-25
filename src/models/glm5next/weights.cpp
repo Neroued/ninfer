@@ -176,10 +176,13 @@ bool can_slice_rows(const WeightParent& parent, std::uint64_t row_begin,
     if (row_begin + row_count > total_rows) { return false; }
     if (row_begin == 0U && row_count == total_rows) { return true; }
     if (parent.prepared.storage_tag != 0U) {
-        const std::uint64_t p = parent.prepared.panel_rows;
-        if (p == 0U) { return false; }
-        return (row_begin % p == 0U) &&
-               ((row_count % p == 0U) || (row_begin + row_count == total_rows));
+        const auto& pm = parent.prepared;
+        if (pm.slice_kind == PreparedSliceKind::WholeMatrixOnly || pm.slice_rows == 0U) {
+            return false;
+        }
+        const std::uint64_t s = pm.slice_rows;
+        return (row_begin % s == 0U) &&
+               ((row_count % s == 0U) || (row_begin + row_count == total_rows));
     }
     if (g.layout == QuantLayout::Contiguous) { return true; }
     if (g.layout == QuantLayout::Csf32) {

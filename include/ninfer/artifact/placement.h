@@ -54,17 +54,23 @@ struct WeightPrepPlan {
     friend bool operator==(const WeightPrepPlan&, const WeightPrepPlan&) = default;
 };
 
+struct WeightPrepRequest {
+    const WeightGeometry& geometry;
+    WeightUsage usage                 = WeightUsage::DirectTensor;
+    // 0 = bound only as whole matrix; >0 = callers may row-slice at multiples of this alignment.
+    std::uint32_t row_slice_alignment = 0;
+};
+
 // Platform-independent hook invoked during placement planning and once per materialized
 // device tensor after H2D upload and before upload stream synchronization.
 struct WeightStoragePreparer {
     virtual ~WeightStoragePreparer() = default;
 
-    [[nodiscard]] virtual WeightPrepPlan plan_device_weight(const WeightGeometry& geometry,
-                                                            WeightUsage /*usage*/) const {
-        return {geometry.bytes, geometry.alignment, 0, {}};
+    [[nodiscard]] virtual WeightPrepPlan plan_device_weight(const WeightPrepRequest& req) const {
+        return {req.geometry.bytes, req.geometry.alignment, 0, {}};
     }
 
-    virtual void prepare_device_weight(const WeightParent& parent, WeightUsage usage,
+    virtual void prepare_device_weight(const WeightParent& parent, const WeightPrepRequest& req,
                                        MemorySpan mutable_device_bytes, MemorySpan scratch,
                                        const ExecutionView& upload_stream) const = 0;
 };
@@ -72,7 +78,8 @@ struct WeightStoragePreparer {
 struct TensorPlacement {
     StorageId storage;
     LayoutRegion region;
-    WeightUsage usage = WeightUsage::DirectTensor;
+    WeightUsage usage                 = WeightUsage::DirectTensor;
+    std::uint32_t row_slice_alignment = 0;
     WeightPrepPlan prep{};
     // The encoded tensor and its copies retain the primary-only disk geometry.
     std::optional<WeightGeometry> reserved_geometry{};
@@ -80,12 +87,13 @@ struct TensorPlacement {
 
 struct TensorRequest {
     EncodedTensor tensor;
-    MemoryKind memory_kind       = MemoryKind::Cpu;
-    std::int32_t device_id       = -1;
-    HostAccess host_access       = HostAccess::CpuOnly;
-    std::uint64_t storage_domain = 0;
-    WeightUsage usage            = WeightUsage::DirectTensor;
+    MemoryKind memory_kind            = MemoryKind::Cpu;
+    std::int32_t device_id            = -1;
+    HostAccess host_access            = HostAccess::CpuOnly;
+    std::uint64_t storage_domain      = 0;
+    WeightUsage usage                 = WeightUsage::DirectTensor;
     std::uint32_t extra_leading_slices = 0;
+    std::uint32_t row_slice_alignment = 0;
 };
 
 struct MaterializationPlan {

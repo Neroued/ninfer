@@ -520,7 +520,8 @@ RankWeightPlan plan_rank_weights(std::span<const WeightParamSpec> params,
         } else {
             assigned = apply_core_rule(param, param.rule.kind, topology, id);
         }
-        assigned.usage = param.usage;
+        assigned.usage               = param.usage;
+        assigned.row_slice_alignment = param.row_slice_alignment;
 
         switch (assigned.ownership) {
         case WeightOwnership::Whole:

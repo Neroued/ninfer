@@ -284,8 +284,9 @@ struct GpuBenchBank {
         const WeightUsage usage =
             (E == 1U) ? WeightUsage::LinearMatrix : WeightUsage::ExpertBank;
         auto preparer = ninfer::ops::make_weight_preparer();
+        const ninfer::artifact::WeightPrepRequest prep_req{g, usage, 0U};
         ninfer::artifact::WeightPrepPlan prep{};
-        if (preparer) { prep = preparer->plan_device_weight(g, usage); }
+        if (preparer) { prep = preparer->plan_device_weight(prep_req); }
         const std::size_t alloc_bytes =
             std::max<std::size_t>(static_cast<std::size_t>(g.bytes),
                                   static_cast<std::size_t>(prep.total_bytes));
@@ -399,7 +400,7 @@ struct GpuBenchBank {
                 scratch = DeviceBuffer(dev_id, static_cast<std::size_t>(prep.scratch_bytes));
             }
             preparer->prepare_device_weight(
-                parent, usage, storage.span(),
+                parent, prep_req, storage.span(),
                 prep.scratch_bytes > 0U ? scratch.span() : MemorySpan{}, dev.compute_view());
             parent.prepared = prep.meta;
             dev.synchronize();

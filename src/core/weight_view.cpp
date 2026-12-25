@@ -569,17 +569,22 @@ Weight native_weight(const WeightView& view, float input_scale) {
         const auto local_row_begin = row_begin % matrix_rows;
         if ((row_begin + row_count - 1) / matrix_rows != matrix)
             throw std::invalid_argument("prepared native Weight cannot span multiple matrices");
-        const auto& pm = region.parent->prepared;
-        if (pm.panel_rows > 0U) {
-            const bool aligned_begin = (local_row_begin % pm.panel_rows) == 0U;
+        const auto& pm             = region.parent->prepared;
+        const bool is_whole_matrix = (local_row_begin == 0U && row_count == matrix_rows);
+        const bool sliceable       = (pm.slice_kind != PreparedSliceKind::WholeMatrixOnly);
+        if (sliceable) {
+            if (pm.slice_rows == 0U)
+                throw std::invalid_argument(
+                    "prepared native Weight with sliceable layout requires positive slice_rows");
+            const bool aligned_begin = (local_row_begin % pm.slice_rows) == 0U;
             const bool aligned_end =
-                (row_count % pm.panel_rows) == 0U || (local_row_begin + row_count == matrix_rows);
+                (row_count % pm.slice_rows) == 0U || (local_row_begin + row_count == matrix_rows);
             if (!aligned_begin || !aligned_end)
                 throw std::invalid_argument(
-                    "prepared native Weight row slice is misaligned with panel_rows");
-        } else if (local_row_begin != 0U || row_count != matrix_rows) {
+                    "prepared native Weight row slice is misaligned with slice_rows");
+        } else if (!is_whole_matrix) {
             throw std::invalid_argument(
-                "prepared native Weight without panel_rows requires a complete matrix");
+                "prepared native Weight with WholeMatrixOnly layout requires a complete matrix");
         }
         out.input_scale = input_scale;
         if (g.matrix_scale_count) {
@@ -590,24 +595,26 @@ Weight native_weight(const WeightView& view, float input_scale) {
                 throw std::invalid_argument(
                     "prepared native Weight requires a positive finite matrix scale");
         }
-        const std::uint64_t panel_begin =
-            pm.panel_rows > 0U ? (local_row_begin / pm.panel_rows) : 0U;
+        const std::uint64_t parent_padded_rows =
+            pm.padded_rows ? std::uint64_t{pm.padded_rows}
+                           : (sliceable ? aligned(matrix_rows, pm.slice_rows) : matrix_rows);
+        const std::uint64_t block_begin = sliceable ? (local_row_begin / pm.slice_rows) : 0U;
         const std::uint64_t slice_padded_rows =
-            pm.panel_rows > 0U ? aligned(row_count, pm.panel_rows)
-                               : (pm.padded_rows ? std::uint64_t{pm.padded_rows} : row_count);
-        const std::uint64_t slice_panels =
-            pm.panel_rows > 0U ? (slice_padded_rows / pm.panel_rows) : 1U;
+            sliceable ? aligned(row_count, pm.slice_rows) : parent_padded_rows;
+        const std::uint64_t slice_blocks = sliceable ? (slice_padded_rows / pm.slice_rows) : 1U;
+        const std::uint64_t code_slice_offset  = mul(block_begin, pm.block_code_bytes);
+        const std::uint64_t scale_slice_offset = mul(block_begin, pm.block_scale_bytes);
         out.payload_bytes   = std::max<std::uint64_t>(g.bytes, pm.total_bytes);
         out.padded_shape[0] = dimension(slice_padded_rows);
         out.padded_shape[1] = dimension(
             pm.padded_cols ? std::uint64_t{pm.padded_cols}
                            : (g.padded_columns ? g.padded_columns : g.shape.back()));
         out.qdata = region.parent->data + pm.code_offset + matrix * pm.code_stride +
-                    panel_begin * pm.panel_code_bytes;
+                    code_slice_offset;
         out.qhigh  = nullptr;
         out.scales = pm.scale_bytes
                          ? (region.parent->data + pm.scale_offset + matrix * pm.scale_stride +
-                            panel_begin * pm.panel_scale_bytes)
+                            scale_slice_offset)
                          : nullptr;
         out.group_size = static_cast<std::uint32_t>(g.group_size);
         out.group      = g.group_size ? dimension(g.group_size) : 0;
@@ -621,13 +628,26 @@ Weight native_weight(const WeightView& view, float input_scale) {
         }
         out.prepared              = pm;
         out.prepared.padded_rows  = static_cast<std::uint32_t>(slice_padded_rows);
+        out.prepared.leading_rows =
+            (pm.slice_kind == PreparedSliceKind::ColPitched)
+                ? (pm.leading_rows ? pm.leading_rows : static_cast<std::uint32_t>(parent_padded_rows))
+                : static_cast<std::uint32_t>(slice_padded_rows);
         out.prepared.code_offset  = 0U;
         out.prepared.scale_offset = 0U;
-        if (pm.panel_rows > 0U && pm.panel_code_bytes > 0U) {
-            out.prepared.code_bytes = slice_panels * pm.panel_code_bytes;
-        }
-        if (pm.panel_rows > 0U && pm.panel_scale_bytes > 0U) {
-            out.prepared.scale_bytes = slice_panels * pm.panel_scale_bytes;
+        if (pm.slice_kind == PreparedSliceKind::RowBlocked) {
+            if (pm.block_code_bytes > 0U) {
+                out.prepared.code_bytes = mul(slice_blocks, pm.block_code_bytes);
+            }
+            if (pm.block_scale_bytes > 0U) {
+                out.prepared.scale_bytes = mul(slice_blocks, pm.block_scale_bytes);
+            }
+        } else if (pm.slice_kind == PreparedSliceKind::ColPitched) {
+            if (pm.code_bytes > code_slice_offset) {
+                out.prepared.code_bytes = pm.code_bytes - code_slice_offset;
+            }
+            if (pm.scale_bytes > scale_slice_offset) {
+                out.prepared.scale_bytes = pm.scale_bytes - scale_slice_offset;
+            }
         }
         return out;
     }

@@ -316,8 +316,9 @@ struct ExpertFile {
 // A target preparer with a separate panel metadata plane. Its offsets change
 // with the batch size, so loading only the primary batch exercises relocation.
 struct PanelPreparer final : artifact::WeightStoragePreparer {
-    artifact::WeightPrepPlan plan_device_weight(const WeightGeometry& g,
-                                                WeightUsage) const override {
+    artifact::WeightPrepPlan
+    plan_device_weight(const artifact::WeightPrepRequest& req) const override {
+        const auto& g = req.geometry;
         PreparedWeightMeta panel{};
         panel.storage_tag  = 17;
         panel.code_stride  = g.bytes / g.shape[0];
@@ -329,7 +330,8 @@ struct PanelPreparer final : artifact::WeightStoragePreparer {
         return {panel.total_bytes, 256, 0, panel};
     }
 
-    void prepare_device_weight(const WeightParent& p, WeightUsage, MemorySpan storage, MemorySpan,
+    void prepare_device_weight(const WeightParent& p, const artifact::WeightPrepRequest&,
+                               MemorySpan storage, MemorySpan,
                                const ExecutionView& exec) const override {
         REQUIRE(p.geometry.shape[0] == 3);
         REQUIRE(storage.bytes == p.geometry.bytes + 3 * 256);

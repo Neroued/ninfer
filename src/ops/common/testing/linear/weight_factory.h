@@ -84,18 +84,20 @@ struct TestWeightBundle {
 };
 
 inline void prepare_test_weight(TestWeightBundle& bundle, const ExecutionView& exec,
-                                WeightUsage usage = WeightUsage::LinearMatrix) {
+                                WeightUsage usage = WeightUsage::LinearMatrix,
+                                std::uint32_t row_slice_alignment = 0U) {
     if (bundle.weight.prepared.storage_tag != 0U) { return; }
     const auto preparer = make_weight_preparer();
     if (!preparer) { return; }
     const std::uint64_t shape[]{static_cast<std::uint64_t>(bundle.weight.n),
                                 static_cast<std::uint64_t>(bundle.weight.k)};
     const auto geom = weight_geometry(bundle.weight.qtype, bundle.weight.layout, shape);
-    const auto plan = preparer->plan_device_weight(geom, usage);
+    const artifact::WeightPrepRequest req{geom, usage, row_slice_alignment};
+    const auto plan = preparer->plan_device_weight(req);
     if (plan.meta.storage_tag == 0U && plan.scratch_bytes == 0U && plan.total_bytes <= geom.bytes) {
         const auto bytes = bundle.dev_buf.span();
         WeightParent parent{geom, bytes.kind, bytes.device_id, bytes.data, {}, {}};
-        preparer->prepare_device_weight(parent, usage, bytes, MemorySpan{}, exec);
+        preparer->prepare_device_weight(parent, req, bytes, MemorySpan{}, exec);
         return;
     }
     const std::size_t need_bytes =
@@ -113,7 +115,7 @@ inline void prepare_test_weight(TestWeightBundle& bundle, const ExecutionView& e
     const auto bytes = bundle.dev_buf.span();
     WeightParent parent{geom, bytes.kind, bytes.device_id, bytes.data, {}, {}};
     if (geom.matrix_scale_count == 1U) { parent.matrix_scales = {&bundle.weight.weight_scale, 1U}; }
-    preparer->prepare_device_weight(parent, usage, bytes,
+    preparer->prepare_device_weight(parent, req, bytes,
                                     plan.scratch_bytes > 0U ? scratch.span() : MemorySpan{}, exec);
     parent.prepared = plan.meta;
     WeightView view{};

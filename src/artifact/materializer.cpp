@@ -874,15 +874,17 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
             const auto& full   = placement.reserved_geometry;
             const auto storage = object.device_bytes;
             if (const auto* preparer = options.storage_preparer) {
-                const auto allocated =
-                    preparer->plan_device_weight(full ? *full : parent.geometry, placement.usage);
-                const auto primary =
-                    full ? preparer->plan_device_weight(parent.geometry, placement.usage)
-                         : allocated;
+                const WeightPrepRequest alloc_req{full ? *full : parent.geometry, placement.usage,
+                                                  placement.row_slice_alignment};
+                const WeightPrepRequest primary_req{parent.geometry, placement.usage,
+                                                    placement.row_slice_alignment};
+                const auto allocated = preparer->plan_device_weight(alloc_req);
+                const auto primary   = full ? preparer->plan_device_weight(primary_req) : allocated;
                 if (allocated.total_bytes > storage.bytes ||
                     allocated.meta != placement.prep.meta || primary.total_bytes > storage.bytes ||
                     primary.scratch_bytes > prep_scratch.size() ||
-                    primary.meta.storage_tag != allocated.meta.storage_tag) {
+                    primary.meta.storage_tag != allocated.meta.storage_tag ||
+                    primary.meta.slice_kind != allocated.meta.slice_kind) {
                     throw ArtifactError(
                         "materialize: storage_preparer plan differs from MaterializationPlan");
                 }
@@ -890,7 +892,7 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
                                                ? prep_scratch.span().subspan(0, primary.scratch_bytes)
                                                : MemorySpan{};
                 const auto primary_bytes = std::max(primary.total_bytes, parent.geometry.bytes);
-                preparer->prepare_device_weight(parent, placement.usage,
+                preparer->prepare_device_weight(parent, primary_req,
                                                 storage.subspan(0, primary_bytes), scratch,
                                                 *execution);
                 parent.prepared = primary.meta;

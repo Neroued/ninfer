@@ -163,7 +163,8 @@ struct SyntheticVisionFixture {
                                                  static_cast<std::uint64_t>(k)};
         const auto g        = weight_geometry(QType::BF16, QuantLayout::Contiguous, shape);
         const auto preparer = ops::make_weight_preparer();
-        const auto prep = preparer ? preparer->plan_device_weight(g, WeightUsage::LinearMatrix)
+        const artifact::WeightPrepRequest prep_req{g, WeightUsage::LinearMatrix, 0U};
+        const auto prep = preparer ? preparer->plan_device_weight(prep_req)
                                    : artifact::WeightPrepPlan{g.bytes, 0U, {}};
         DeviceBuffer buf(device_id,
                          std::max<std::size_t>(g.bytes, static_cast<std::size_t>(prep.total_bytes)));
@@ -177,8 +178,7 @@ struct SyntheticVisionFixture {
             if (prep.scratch_bytes > 0U) {
                 scratch_span = storage.emplace_back(device_id, static_cast<std::size_t>(prep.scratch_bytes)).span();
             }
-            preparer->prepare_device_weight(parent, WeightUsage::LinearMatrix, buf.span(),
-                                            scratch_span, exec);
+            preparer->prepare_device_weight(parent, prep_req, buf.span(), scratch_span, exec);
             parent.prepared = prep.meta;
         }
         const Weight w = native_weight({g.shape, {{&parent, 0, g.elements}}});

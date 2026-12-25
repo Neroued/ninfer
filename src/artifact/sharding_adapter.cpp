@@ -333,7 +333,8 @@ build_rank_tensor_requests(const Reader& reader, const model::RankWeightPlan& ra
         const bool expert_bank          = assignment.ownership == model::WeightOwnership::Expert &&
                                  assignment.local_shape.size() == 3U;
         out.requests.push_back({std::move(*encoded), target_memory_kind, device_id, host_access, 0,
-                                assignment.usage, expert_bank ? extra_expert_slots : 0U});
+                                assignment.usage, expert_bank ? extra_expert_slots : 0U,
+                                assignment.row_slice_alignment});
     }
     return out;
 }

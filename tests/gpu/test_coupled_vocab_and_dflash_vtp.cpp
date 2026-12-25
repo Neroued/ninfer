@@ -177,7 +177,8 @@ struct Fixture {
             }
         }
         const auto preparer = ops::make_weight_preparer();
-        const auto prep = preparer ? preparer->plan_device_weight(g, WeightUsage::LinearMatrix)
+        const artifact::WeightPrepRequest prep_req{g, WeightUsage::LinearMatrix, 0U};
+        const auto prep = preparer ? preparer->plan_device_weight(prep_req)
                                    : artifact::WeightPrepPlan{g.bytes, 0U, {}};
         auto dst = allocate(std::max<std::size_t>(g.bytes, static_cast<std::size_t>(prep.total_bytes)));
         copy_bytes(dst.subspan(0, g.bytes),
@@ -188,8 +189,7 @@ struct Fixture {
             if (prep.scratch_bytes > 0U) {
                 scratch_span = allocate(static_cast<std::size_t>(prep.scratch_bytes));
             }
-            preparer->prepare_device_weight(parent, WeightUsage::LinearMatrix, dst, scratch_span,
-                                            exec);
+            preparer->prepare_device_weight(parent, prep_req, dst, scratch_span, exec);
             parent.prepared = prep.meta;
         }
         return native_weight({g.shape, {{&parent, 0, g.elements}}});

@@ -110,6 +110,7 @@ struct PdInstanceLayout {
 struct PdRemapOp {
     RankId src_rank               = 0;
     RankId dst_rank               = 0;
+    std::uint32_t src_kv_cp_rank  = 0;
     context::StorageTier src_tier = context::StorageTier::Device;
     context::StorageTier dst_tier = context::StorageTier::Device;
     std::uint32_t src_track_id    = 0; // kStateTrackId for StateImage

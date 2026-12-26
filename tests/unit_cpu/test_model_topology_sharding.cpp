@@ -1297,3 +1297,109 @@ TEST_CASE("Stage 5: Heterogeneous PdRemapPlan (PP2->PP1, TP1->TP2 3-seg 2D gdn_c
         }
     }
 }
+
+TEST_CASE("PD remap materializes StateImage offsets using source kv_cp rank rather than rank modulo") {
+    using namespace ninfer;
+    using namespace ninfer::model;
+    const Hash128 abi{0x4242ULL, 0x9999ULL};
+    auto make_tp_state_ep = [](std::uint32_t tp_rank, std::uint32_t tp_size) {
+        PdEndpointLayout ep;
+        const std::uint32_t heads_per = 4U / tp_size;
+        StateFieldPdPlacement sf;
+        sf.field_idx          = 0;
+        sf.name               = "gdn_state";
+        sf.dtype              = DType::BF16;
+        sf.logical_layers     = {0U, 1U};
+        sf.field_offset_bytes = 0;
+        sf.rows_per_layer     = 1;
+        sf.row_pitch_bytes    = heads_per * 256ULL;
+        sf.layer_stride_bytes = sf.row_pitch_bytes;
+        sf.segments           = {
+            StateSegmentDesc{"s", 0, 4U, tp_rank * heads_per, (tp_rank + 1U) * heads_per, false,
+                             256ULL},
+        };
+        ep.state_fields.push_back(std::move(sf));
+        return ep;
+    };
+
+    // Prefill: TP=4 x PCP=2 x DCP=1 (world=8, kv_cp=2).
+    // Ranks 0..3 have pcp=0 (kv_cp=0, tp=0..3); ranks 4..7 have pcp=1 (kv_cp=1, tp=0..3).
+    // Note odd ranks 1,3 have kv_cp=0 (rank%2 != kv_cp), even ranks 4,6 have kv_cp=1 (rank%2 != kv_cp).
+    ParallelConfig p_cfg;
+    p_cfg.tp_size  = 4;
+    p_cfg.pcp_size = 2;
+    PdInstanceLayout src;
+    src.topology         = build_topology(p_cfg);
+    src.logical_abi_hash = abi;
+    src.block_tokens     = 64;
+    src.rank_layouts.resize(src.topology.world_size());
+    for (RankId r = 0; r < src.topology.world_size(); ++r) {
+        src.rank_layouts[r] = make_tp_state_ep(src.topology.rank(r).tp.rank, 4U);
+    }
+
+    constexpr std::uint64_t kCp0Base = 0x100000ULL;
+    constexpr std::uint64_t kCp1Base = 0x200000ULL;
+    constexpr std::uint64_t kDstBase = 0x500000ULL;
+    PdContextManifest mf;
+    mf.prompt_tokens_covered = 64;
+    mf.logical_abi_hash      = abi;
+    mf.src_kv_cp_size        = 2;
+    mf.state_byte_offsets    = {kCp0Base, kCp1Base};
+    const context::SlotRef dst_state{context::StorageTier::Device, context::kStateTrackId, 1U, 0U,
+                                     kDstBase, 4096ULL};
+
+    SUBCASE("TP4 x PCP2 -> TP1 pulls from kv_cp=0 ranks 0..3 including odd ranks 1 and 3") {
+        PdInstanceLayout dst;
+        dst.topology         = build_topology(ParallelConfig{});
+        dst.logical_abi_hash = abi;
+        dst.block_tokens     = 64;
+        dst.rank_layouts     = {make_tp_state_ep(0U, 1U)};
+
+        const auto plan  = compile_pd_remap(src, dst);
+        const auto xfers = materialize_pd_transfers(plan, mf, {}, dst_state);
+        REQUIRE(xfers.size() == 4U);
+        bool saw_odd_cp0 = false;
+        for (const auto& xf : xfers) {
+            CHECK(xf.dst_rank == 0U);
+            CHECK(src.topology.rank(xf.src_rank).kv_cp.rank == 0U);
+            if ((xf.src_rank % 2U) == 1U) saw_odd_cp0 = true;
+            REQUIRE_FALSE(xf.ops.empty());
+            for (const auto& op : xf.ops) {
+                CHECK(op.src_offset >= kCp0Base);
+                CHECK(op.src_offset < kCp0Base + 1024ULL);
+            }
+        }
+        CHECK(saw_odd_cp0);
+    }
+
+    SUBCASE("TP4 x PCP2 -> TP2 x DCP2 routes kv_cp=0 to kCp0Base and kv_cp=1 to kCp1Base") {
+        ParallelConfig d_cfg;
+        d_cfg.tp_size  = 2;
+        d_cfg.dcp_size = 2;
+        PdInstanceLayout dst;
+        dst.topology         = build_topology(d_cfg);
+        dst.logical_abi_hash = abi;
+        dst.block_tokens     = 64;
+        dst.rank_layouts     = {make_tp_state_ep(0U, 2U), make_tp_state_ep(1U, 2U)};
+
+        const auto plan  = compile_pd_remap(src, dst);
+        const auto xfers = materialize_pd_transfers(plan, mf, {}, dst_state);
+        REQUIRE(xfers.size() == 4U);
+        bool saw_odd_cp0  = false;
+        bool saw_even_cp1 = false;
+        for (const auto& xf : xfers) {
+            const std::uint32_t expected_cp = src.topology.rank(xf.src_rank).kv_cp.rank;
+            CHECK(expected_cp == dst.topology.rank(xf.dst_rank).kv_cp.rank);
+            if (expected_cp == 0U && (xf.src_rank % 2U) == 1U) saw_odd_cp0 = true;
+            if (expected_cp == 1U && (xf.src_rank % 2U) == 0U) saw_even_cp1 = true;
+            const std::uint64_t expected_base = (expected_cp == 0U) ? kCp0Base : kCp1Base;
+            REQUIRE_FALSE(xf.ops.empty());
+            for (const auto& op : xf.ops) {
+                CHECK(op.src_offset >= expected_base);
+                CHECK(op.src_offset < expected_base + 1024ULL);
+            }
+        }
+        CHECK(saw_odd_cp0);
+        CHECK(saw_even_cp1);
+    }
+}

@@ -700,19 +700,35 @@ struct EngineRuntime::Impl {
             const auto& dst_inst = *dst_inst_opt;
             const auto& mf       = cmd.src_manifest;
 
-            // Choose destination replica (honoring explicit target_replica_id from Router!).
+            // Choose destination replica (fail-fast on invalid explicit pin; otherwise balance by
+            // non-evictable working-set utilization across all CP shards, matching EngineCore).
             std::uint32_t ridx = 0U;
             if (cmd.spec.target_replica_id.has_value()) {
-                if (*cmd.spec.target_replica_id < core.replica_count()) {
-                    ridx = *cmd.spec.target_replica_id;
+                if (*cmd.spec.target_replica_id >= core.replica_count()) {
+                    emit_fail("decode_import_failed: target_replica_id out of range");
+                    return;
                 }
+                ridx = *cmd.spec.target_replica_id;
             } else if (core.replica_count() > 1U) {
-                double best_util = 2.0;
+                const std::uint32_t cp_cnt = core.cp_size();
+                double best_util           = 2.0;
                 for (std::uint32_t r = 0; r < core.replica_count(); ++r) {
-                    const auto& dev_cap = core.context_store(r).capacity().device;
-                    const double u = dev_cap.usable_bytes > 0U ? static_cast<double>(dev_cap.live_bytes) / static_cast<double>(dev_cap.usable_bytes) : 1.0;
-                    if (u < best_util) {
-                        best_util = u;
+                    double peak_u = 0.0;
+                    for (std::uint32_t c = 0; c < cp_cnt; ++c) {
+                        const auto& dev_cap = core.context_store(r, c).capacity().device;
+                        if (dev_cap.usable_bytes > 0U) {
+                            const std::size_t non_evict =
+                                dev_cap.pinned_bytes + dev_cap.retiring_bytes +
+                                dev_cap.quarantined_bytes;
+                            peak_u = std::max(
+                                peak_u, std::min(1.0, static_cast<double>(non_evict) /
+                                                          static_cast<double>(dev_cap.usable_bytes)));
+                        } else {
+                            peak_u = 1.0;
+                        }
+                    }
+                    if (peak_u < best_util) {
+                        best_util = peak_u;
                         ridx      = r;
                     }
                 }
@@ -746,9 +762,14 @@ struct EngineRuntime::Impl {
             for (std::uint32_t t = 0; t < tc; ++t) {
                 const auto& tname = sc.paged_tracks[t].spec.name;
                 bool matched_mf   = false;
-                // Match track by logical name against src_inst's rank 0 track names.
-                if (!src_inst.rank_layouts.empty()) {
-                    for (const auto& strk : src_inst.rank_layouts[0].tracks) {
+                // Match track by logical name across all ranks belonging to src_replica_id
+                // (supports asymmetric PP layouts where draft tracks live only on the last stage).
+                for (model::RankId sr = 0; sr < src_inst.rank_layouts.size() && !matched_mf; ++sr) {
+                    if (sr < src_inst.topology.world_size() &&
+                        src_inst.topology.rank(sr).dp.rank != mf.src_replica_id) {
+                        continue;
+                    }
+                    for (const auto& strk : src_inst.rank_layouts[sr].tracks) {
                         if (strk.name == tname && strk.track_id < mf.tracks.size()) {
                             target_blocks[t]  = mf.tracks[strk.track_id].total_blocks;
                             publish_blocks[t] = mf.tracks[strk.track_id].published_blocks;
@@ -762,12 +783,19 @@ struct EngineRuntime::Impl {
                     publish_blocks[t] = default_pub;
                 }
             }
-            // Match the remapper's destination contract, including auxiliary draft tracks.
+            // Match the remapper's destination contract across all ranks of dst replica,
+            // including auxiliary draft tracks declared only on the last PP stage.
             if (!include_draft) {
-                for (const auto& track : dst_inst.rank_layouts.front().tracks) {
-                    if (!track.optional_on_prefill) continue;
-                    target_blocks[track.track_id]  = 0U;
-                    publish_blocks[track.track_id] = 0U;
+                for (model::RankId dr = 0; dr < dst_inst.rank_layouts.size(); ++dr) {
+                    if (dr < dst_inst.topology.world_size() &&
+                        dst_inst.topology.rank(dr).dp.rank != ridx) {
+                        continue;
+                    }
+                    for (const auto& track : dst_inst.rank_layouts[dr].tracks) {
+                        if (!track.optional_on_prefill || track.track_id >= tc) continue;
+                        target_blocks[track.track_id]  = 0U;
+                        publish_blocks[track.track_id] = 0U;
+                    }
                 }
             }
 

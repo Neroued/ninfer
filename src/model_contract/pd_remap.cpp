@@ -104,6 +104,7 @@ std::vector<PdRemapOp> coalesce_remap_ops(std::vector<PdRemapOp> ops) {
             auto& prev = out.back();
             const bool same_key =
                 prev.src_rank == cur.src_rank && prev.dst_rank == cur.dst_rank &&
+                prev.src_kv_cp_rank == cur.src_kv_cp_rank &&
                 prev.src_tier == cur.src_tier && prev.dst_tier == cur.dst_tier &&
                 prev.src_track_id == cur.src_track_id && prev.dst_track_id == cur.dst_track_id;
             if (same_key && prev.op.height == 1U && cur.op.height == 1U &&
@@ -139,6 +140,7 @@ std::vector<PdRemapOp> coalesce_remap_ops(std::vector<PdRemapOp> ops) {
         if (!merged.empty()) {
             auto& prev = merged.back();
             if (prev.src_rank == cur.src_rank && prev.dst_rank == cur.dst_rank &&
+                prev.src_kv_cp_rank == cur.src_kv_cp_rank &&
                 prev.src_tier == cur.src_tier && prev.dst_tier == cur.dst_tier &&
                 prev.src_track_id == cur.src_track_id && prev.dst_track_id == cur.dst_track_id &&
                 prev.op.height == 1U && cur.op.height == 1U &&
@@ -377,6 +379,7 @@ PdRemapPlan compile_pd_remap(const PdInstanceLayout& src, const PdInstanceLayout
                             phase_ops.push_back(PdRemapOp{
                                 chosen.sr,
                                 dr,
+                                src.topology.rank(chosen.sr).kv_cp.rank,
                                 chosen.src_tier,
                                 dst_tier,
                                 chosen.src_track_id,
@@ -513,6 +516,7 @@ PdRemapPlan compile_pd_remap(const PdInstanceLayout& src, const PdInstanceLayout
                         st_ops.push_back(PdRemapOp{
                             chosen.sr,
                             dr,
+                            src.topology.rank(chosen.sr).kv_cp.rank,
                             context::StorageTier::Device,
                             context::StorageTier::Device,
                             context::kStateTrackId,
@@ -583,8 +587,7 @@ materialize_pd_transfers(const PdRemapPlan& plan, const PdContextManifest& src_m
         if (dst_state_slot.has_value() && dst_state_slot->valid()) {
             const auto sops = plan.state_ops_for(di);
             for (const auto& rop : sops) {
-                const std::uint32_t src_cp_idx =
-                    (plan.src_kv_cp_size > 1U) ? (rop.src_rank % plan.src_kv_cp_size) : 0U;
+                const std::uint32_t src_cp_idx = rop.src_kv_cp_rank;
                 if (src_cp_idx >= src_manifest.state_byte_offsets.size()) continue;
                 const std::uint64_t src_st_base = src_manifest.state_byte_offsets[src_cp_idx];
                 if (src_st_base == context::kInvalidByteOffset) continue;

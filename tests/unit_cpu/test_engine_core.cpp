@@ -1950,6 +1950,259 @@ TEST_CASE("Manifest pulls reject stale starts and settle cancelled unretired tra
     rt.stop();
 }
 
+TEST_CASE("PD manifest import rejects out-of-range target_replica_id and balances by non-evictable utilization") {
+    ParallelConfig pcfg;
+    pcfg.dp_size = 2;
+    pcfg.ep_size = 2; // Coupled 2-replica domain (core.replica_count() == 2).
+    auto make_single_track_ep = [] {
+        PdEndpointLayout ep;
+        TrackPdPlacement track;
+        track.name         = "kv";
+        track.track_id     = 0;
+        track.block_tokens = 16;
+        PlanePlacementDesc plane;
+        plane.name              = "k";
+        plane.logical_layers    = {0};
+        plane.row_bytes         = 256;
+        plane.head_stride_bytes = plane.layer_stride_bytes = 4096;
+        track.planes.push_back(plane);
+        ep.tracks.push_back(track);
+        return ep;
+    };
+
+    PdInstanceLayout src;
+    src.topology     = build_topology(ParallelConfig{});
+    src.block_tokens = 16;
+    src.rank_layouts = {make_single_track_ep()};
+
+    PdInstanceLayout dst;
+    dst.topology     = build_topology(pcfg);
+    dst.block_tokens = 16;
+    dst.rank_layouts = {make_single_track_ep(), make_single_track_ep()};
+
+    EngineRuntimeConfig cfg;
+    cfg.engine.topology                          = dst.topology;
+    cfg.engine.initial_role                      = ServingRole::DecodeOnly;
+    cfg.engine.enable_decode_overlap             = false;
+    cfg.engine.model_spec.context_schema         = make_kv_only_schema(16, 4096);
+    cfg.engine.model_spec.vocab_size             = 257;
+    cfg.engine.context_config.device_arena_bytes = 8 * 1024 * 1024;
+
+    MockExecutionBackend backend;
+    backend.pd_layout = dst;
+
+    auto make_manifest = [](std::uint32_t blocks) {
+        PdContextManifest mf;
+        mf.prompt_tokens_covered = blocks * 16U;
+        auto& t                  = mf.tracks.emplace_back();
+        t.track_id               = 0;
+        t.total_blocks           = blocks;
+        t.published_blocks       = blocks;
+        for (std::uint32_t b = 0; b < blocks; ++b) t.page_offsets_256.push_back(16U * (b + 1U));
+        return mf;
+    };
+
+    SUBCASE("Out-of-range target_replica_id fails fast without falling back to replica 0") {
+        std::promise<RequestDeltaEvent> terminal;
+        EngineRuntime rt(cfg, backend);
+        rt.register_remote_pd_layout({9, 1}, src);
+        rt.set_event_callback([&](auto events) {
+            for (auto& ev : events)
+                if (ev.finished) terminal.set_value(std::move(ev));
+        });
+        rt.start();
+
+        RequestSpec spec;
+        spec.request_id        = 1;
+        spec.prompt_tokens     = std::vector<TokenId>(16, 7);
+        spec.pd_first_token    = 3;
+        spec.max_output_tokens = 1;
+        spec.target_replica_id = 2; // Valid range is [0, 1].
+        (void)rt.start_pd_manifest_import(std::move(spec), {9, 1}, 11, make_manifest(1));
+
+        auto fut = terminal.get_future();
+        REQUIRE(fut.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        const auto ev = fut.get();
+        CHECK(ev.finish_reason == FinishReason::Error);
+        CHECK(ev.error.find("target_replica_id out of range") != std::string::npos);
+        CHECK(backend.submitted_pull.load() == 0U);
+        CHECK(rt.snapshot().kv_pressure.total_live_bytes == 0U);
+        rt.stop();
+    }
+
+    SUBCASE("Unspecified replica prefers cold-cached replica over replica with active pinned work") {
+        std::mutex ev_mu;
+        std::condition_variable ev_cv;
+        std::unordered_map<RequestId, RequestDeltaEvent> finished;
+        EngineRuntime rt(cfg, backend);
+        rt.register_remote_pd_layout({9, 2}, src);
+        rt.set_event_callback([&](auto events) {
+            std::lock_guard lk(ev_mu);
+            for (auto& ev : events) {
+                if (ev.finished) finished.emplace(ev.request_id, std::move(ev));
+            }
+            ev_cv.notify_all();
+        });
+        auto wait_done = [&](RequestId rid) {
+            std::unique_lock lk(ev_mu);
+            REQUIRE(ev_cv.wait_for(lk, std::chrono::seconds(3),
+                                   [&] { return finished.contains(rid); }));
+            return finished.at(rid);
+        };
+        rt.start();
+
+        // 1. Warm cold evictable Radix cache on replica 0 (16 blocks = 64 KiB live, 0 pinned).
+        RequestSpec warm;
+        warm.request_id        = 1;
+        warm.prompt_tokens     = std::vector<TokenId>(16 * 16, 5);
+        warm.pd_first_token    = 3;
+        warm.max_output_tokens = 1;
+        warm.target_replica_id = 0;
+        (void)rt.start_pd_manifest_import(std::move(warm), {9, 2}, 1, make_manifest(16));
+        REQUIRE(await_runtime([&] { return backend.submitted_pull.load() != 0U; }));
+        backend.complete_pull = true;
+        REQUIRE(wait_done(1).finish_reason == FinishReason::Length);
+        REQUIRE(rt.snapshot().kv_pressure.total_live_bytes >= 16U * 4096U);
+
+        // 2. Pin active decode work on replica 1 (1 block = 4 KiB pinned; live_bytes << replica 0).
+        backend.hold_completions = true;
+        const auto prev_pull1    = backend.submitted_pull.load();
+        RequestSpec pinned;
+        pinned.request_id        = 2;
+        pinned.prompt_tokens     = std::vector<TokenId>(16, 9);
+        pinned.pd_first_token    = 4;
+        pinned.max_output_tokens = 2;
+        pinned.target_replica_id = 1;
+        (void)rt.start_pd_manifest_import(std::move(pinned), {9, 2}, 2, make_manifest(1));
+        REQUIRE(await_runtime([&] { return backend.submitted_pull.load() != prev_pull1; }));
+        backend.complete_pull = true;
+        REQUIRE(await_runtime([&] { return rt.snapshot().engine_stats.active_requests == 1U; }));
+
+        // 3. Submit an unpinned import; it must choose replica 0 (0 pinned) rather than replica 1.
+        const auto prev_pull2 = backend.submitted_pull.load();
+        RequestSpec routed;
+        routed.request_id        = 3;
+        routed.prompt_tokens     = std::vector<TokenId>(16, 11);
+        routed.pd_first_token    = 6;
+        routed.max_output_tokens = 1;
+        (void)rt.start_pd_manifest_import(std::move(routed), {9, 2}, 3, make_manifest(1));
+        REQUIRE(await_runtime([&] { return backend.submitted_pull.load() != prev_pull2; }));
+        REQUIRE_FALSE(backend.submitted_jobs.empty());
+        for (const auto& job : backend.submitted_jobs) {
+            CHECK(job.dst_rank == 0U);
+        }
+
+        backend.hold_completions = false;
+        backend.complete_pull    = true;
+        REQUIRE(wait_done(2).finish_reason == FinishReason::Length);
+        REQUIRE(wait_done(3).finish_reason == FinishReason::Length);
+        rt.stop();
+    }
+}
+
+TEST_CASE("PD manifest import scans all replica ranks for asymmetric PP optional draft tracks") {
+    for (bool include_draft : {false, true}) {
+        CAPTURE(include_draft);
+        ContextSchema raw;
+        raw.model_id = "pp_hybrid";
+        raw.paged_tracks.push_back({"kv", TrackResidency::DeviceResident, 16, 0, 256, {}, 4096});
+        raw.paged_tracks.push_back({"mtp_kv", TrackResidency::DeviceResident, 16, 0, 256, {}, 4096});
+        raw.paged_tracks.back().frontier_lag_tokens = 1U;
+
+        auto make_track = [](const char* name, std::uint32_t id, std::uint32_t layer,
+                             bool optional) {
+            TrackPdPlacement track;
+            track.name                = name;
+            track.track_id            = id;
+            track.optional_on_prefill = optional;
+            track.block_tokens        = 16;
+            PlanePlacementDesc plane;
+            plane.name              = "k";
+            plane.logical_layers    = {layer};
+            plane.row_bytes         = 256;
+            plane.head_stride_bytes = plane.layer_stride_bytes = 4096;
+            track.planes.push_back(plane);
+            return track;
+        };
+
+        // PP=2 layout: stage 0 (rank 0) declares only "kv"; stage 1 (rank 1) adds optional "mtp_kv".
+        ParallelConfig pp_cfg;
+        pp_cfg.pp_size = 2;
+        PdInstanceLayout dst;
+        dst.topology       = build_topology(pp_cfg);
+        dst.block_tokens   = 16;
+        dst.draft_abi_hash = {7U, 0U};
+        dst.rank_layouts.resize(2);
+        dst.rank_layouts[0].tracks = {make_track("kv", 0U, 0U, false)};
+        dst.rank_layouts[1].tracks = {make_track("kv", 0U, 1U, false),
+                                      make_track("mtp_kv", 1U, 1U, true)};
+
+        auto src           = dst;
+        src.draft_abi_hash = include_draft ? ninfer::Hash128{7U, 0U} : ninfer::Hash128{8U, 0U};
+
+        EngineRuntimeConfig cfg;
+        cfg.engine.topology                          = dst.topology;
+        cfg.engine.initial_role                      = ServingRole::DecodeOnly;
+        cfg.engine.enable_decode_overlap             = false;
+        cfg.engine.model_spec.context_schema         = compile_schema(raw);
+        cfg.engine.model_spec.vocab_size             = 257;
+        cfg.engine.context_config.device_arena_bytes = 8 * 1024 * 1024;
+        MockExecutionBackend backend;
+        backend.pd_layout = dst;
+
+        std::promise<RequestDeltaEvent> terminal;
+        EngineRuntime rt(cfg, backend);
+        rt.register_remote_pd_layout({10, 1}, src);
+        rt.set_event_callback([&](auto events) {
+            for (auto& ev : events)
+                if (ev.finished) terminal.set_value(std::move(ev));
+        });
+        rt.start();
+
+        // Manifest carries 3 blocks for main "kv" and only 2 blocks (1 published) for stage-1 "mtp_kv".
+        PdContextManifest mf;
+        mf.prompt_tokens_covered = 3U * 16U;
+        mf.has_draft_context     = include_draft;
+        mf.draft_abi_hash        = src.draft_abi_hash;
+        {
+            auto& t            = mf.tracks.emplace_back();
+            t.track_id         = 0;
+            t.total_blocks     = 3;
+            t.published_blocks = 3;
+            t.page_offsets_256 = {16U, 32U, 48U};
+        }
+        {
+            auto& t            = mf.tracks.emplace_back();
+            t.track_id         = 1;
+            t.total_blocks     = 2;
+            t.published_blocks = 1;
+            t.page_offsets_256 = {64U, 80U};
+        }
+
+        RequestSpec spec;
+        spec.request_id        = 1;
+        spec.prompt_tokens     = std::vector<TokenId>(3U * 16U, 1);
+        spec.pd_first_token    = 2;
+        spec.max_output_tokens = 1;
+        (void)rt.start_pd_manifest_import(std::move(spec), {10, 1}, 1, mf);
+        REQUIRE(await_runtime([&] {
+            return backend.submitted_pull.load() != 0U &&
+                   rt.snapshot().pd_stats.active_imports == 1U;
+        }));
+        // When !include_draft, stage-1 optional "mtp_kv" must be suppressed to 0 blocks (3*4096).
+        // When include_draft, stage-1 "mtp_kv" must match manifest's 2 blocks (3*4096 + 2*4096 = 5*4096),
+        // rather than falling back to default_total=3 (which would allocate 6*4096).
+        const std::size_t expected_bytes = (include_draft ? 5U : 3U) * 4096U;
+        CHECK(rt.snapshot().kv_pressure.total_live_bytes == expected_bytes);
+
+        backend.complete_pull = true;
+        auto fut              = terminal.get_future();
+        REQUIRE(fut.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        CHECK(fut.get().finish_reason == FinishReason::Length);
+        rt.stop();
+    }
+}
+
 TEST_CASE("Runtime binds the RT thread once and publishes terminal state before callbacks") {
     EngineRuntimeConfig cfg;
     cfg.engine.model_spec.context_schema = make_kv_only_schema(16, 4096);

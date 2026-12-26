@@ -82,6 +82,8 @@ struct PpStageLink::Impl {
             }
             send_ready_events.reserve(slots);
             recv_done_events.reserve(slots);
+            send_done_events.reserve(slots);
+            consumer_done_events.reserve(slots);
             for (std::uint32_t i = 0; i < slots; ++i) {
                 send_ready_events.emplace_back(*device);
                 recv_done_events.emplace_back(*device);

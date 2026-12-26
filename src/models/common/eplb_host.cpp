@@ -111,12 +111,22 @@ eplb::CalibCacheKey EplbModelHost::calibration_key(const DeviceProperties& props
     return key;
 }
 
+std::uint32_t EplbModelHost::max_routed_tokens_per_call(
+    std::span<const std::unique_ptr<comm::MoeBackend>> backends) {
+    std::uint32_t cap = 0;
+    for (const auto& backend : backends) {
+        const auto limit = backend->max_routed_tokens_per_call();
+        if (limit && (!cap || limit < cap)) cap = limit;
+    }
+    return cap;
+}
+
 void EplbModelHost::initialize(const model::ModelLoadOptions& opt,
                                const model::ExecutionTopology& topo, model::RankId rank,
                                DeviceContext& dev_ctx, comm::CollectiveGroup* ep_group,
                                std::string_view backend,
                                std::vector<eplb::EplbLayerRegistration> layers,
-                               StartupMemoryPlanner* planner) {
+                               StartupMemoryPlanner* planner, std::uint32_t max_routed_tokens_per_call) {
     if (layers.empty()) return;
     const auto& rid = topo.rank(rank);
     const auto gid  = topo.role_group("ep", rank);
@@ -146,6 +156,7 @@ void EplbModelHost::initialize(const model::ModelLoadOptions& opt,
         planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta, staging_bytes);
     const auto key = calibration_key(dev_ctx.properties(), rid, backend, layers.front().signature);
     eplb::EplbRuntimeConfig cfg;
+    cfg.max_routed_tokens_per_call = max_routed_tokens_per_call;
     cfg.config                   = opt.eplb;
     cfg.serving_role             = opt.serving_role;
     cfg.ep_rank                  = rid.ep.rank;

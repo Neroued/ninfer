@@ -252,6 +252,29 @@ TEST_CASE("Heterogeneous Target/Draft, signature deduplication, warmup reset and
     CHECK(rt.stats().last_drift_cosine == doctest::Approx(0.));
 }
 
+TEST_CASE("Replica gates use the prepared backend invocation size and retain their address") {
+    for (U32 cap : {0U, 8192U, 16384U}) {
+        EplbRuntimeConfig cfg;
+        cfg.ep_size = 16;
+        cfg.config.enable_calibration = false;
+        cfg.max_routed_tokens_per_call = cap;
+        EplbRuntime rt(cfg, nullptr, nullptr);
+        EplbLayerRegistration layer;
+        layer.signature.global_experts = 288;
+        layer.signature.top_k = 8;
+        (void)rt.register_layer(layer);
+        rt.finalize_and_calibrate();
+        const auto* gate = rt.layer_view(0)->global_active_tokens_dev;
+        U32 step = 0;
+        for (U32 tokens : {32U, 8192U, 262144U, 16384U, 64U}) {
+            rt.on_step_begin(++step, tokens, {});
+            CHECK(gate == rt.global_active_tokens_dev());
+            CHECK(*gate == (cap ? std::min(tokens, cap) : tokens));
+            (void)rt.on_step_end(step);
+        }
+    }
+}
+
 TEST_CASE("Poisson-unbiased fast drift ignores under-sampled single-hit noise on 512 experts") {
     EplbRuntimeConfig cfg;
     cfg.config.mode              = EplbMode::On;

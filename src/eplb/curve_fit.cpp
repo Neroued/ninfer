@@ -110,39 +110,39 @@ void fit_tail(CalibratedCurve& c) {
 }
 } // namespace
 
-std::vector<std::uint32_t> build_probe_a_expert_grid(std::uint32_t local, std::uint32_t k) {
+std::vector<std::uint32_t> build_probe_a_expert_grid(std::uint32_t local, std::uint32_t /*top_k*/) {
     if (local <= 5) {
         std::vector<std::uint32_t> grid(local);
         std::iota(grid.begin(), grid.end(), 1U);
         return grid;
     }
-    auto low = std::max(2U, std::min(local - 4, std::max(k, local / 5)));
+    const auto low = std::max(2U, std::min(local - 4U, local / 4U));
     std::vector<std::uint32_t> grid;
     for (int i = 0; i <= 4; ++i) {
-        grid.push_back(static_cast<std::uint32_t>(std::nearbyint(low + (local - low) * (i / 4.0))));
+        grid.push_back(static_cast<std::uint32_t>(std::round(low + (local - low) * (i / 4.0))));
     }
     return grid;
 }
 
 // The GPU probe supplies K separately since a clamped E_grid need not start at K.
-CalibratedCurve fit_three_probe_curve(const ThreeProbeMeasurements& data, std::uint32_t k) {
+CalibratedCurve fit_three_probe_curve(const ThreeProbeMeasurements& data) {
     const auto& [grid, lat] = data.probe_a;
+    const auto k            = data.top_k ? data.top_k : (grid.empty() ? 0U : grid.front());
     if (!k || grid.empty() || !grid.front() || lat.size() != grid.size() * kProbeAnchorCount ||
         std::adjacent_find(grid.begin(), grid.end(), std::greater_equal<>()) != grid.end()) {
         throw std::invalid_argument("Invalid EPLB Probe A grid or latency matrix");
     }
     CalibratedCurve c;
-    std::vector<double> slopes;
+    // Fit a free intercept per anchor. Centering removes fixed latency, and the
+    // full grid gives each wave discontinuity leverage proportional to its span.
+    const double mean = std::accumulate(grid.begin(), grid.end(), 0.) / grid.size();
+    double variance = 0;
+    for (auto e : grid) variance += (e - mean) * (e - mean);
     for (std::size_t j = 0; j < kProbeAnchorCount; ++j) {
-        slopes.clear();
-        for (std::size_t i = 1; i < grid.size(); ++i) {
-            const auto at = i * kProbeAnchorCount + j;
-            slopes.push_back((lat[at] - lat[at - kProbeAnchorCount]) / (grid[i] - grid[i - 1]));
-        }
-        if (slopes.empty()) slopes.push_back(lat[j] / grid.front());
-        std::sort(slopes.begin(), slopes.end());
-        c.t_hat[j] =
-            std::max(0., (slopes[slopes.size() / 2] + slopes[(slopes.size() - 1) / 2]) / 2);
+        double covariance = 0;
+        for (std::size_t i = 0; i < grid.size(); ++i)
+            covariance += (grid[i] - mean) * (lat[i * kProbeAnchorCount + j] - lat[j]);
+        c.t_hat[j] = std::max(0., variance ? covariance / variance : lat[j] / grid.front());
     }
     isotonic(c.t_hat);
     std::vector<Row> metro, residual;
@@ -156,8 +156,10 @@ CalibratedCurve fit_three_probe_curve(const ThreeProbeMeasurements& data, std::u
         for (std::size_t j = 0; j < kProbeAnchorCount; ++j) {
             const auto n    = kProbeAnchors[j];
             const auto hits = grid[i] * n;
-            point(lat[i * kProbeAnchorCount + j], grid[i], hits,
-                  std::max({8U, n, (hits + k - 1) / k}), grid[i] * c.t_hat[j], c.t_hat[j]);
+            const auto step = data.probe_a_tokens[j] ? data.probe_a_tokens[j]
+                                                     : std::max({8U, n, (hits + k - 1) / k});
+            point(lat[i * kProbeAnchorCount + j], grid[i], hits, step, grid[i] * c.t_hat[j],
+                  c.t_hat[j]);
         }
     }
     for (const auto& [m, e, y] : data.probe_b) {
@@ -179,11 +181,5 @@ CalibratedCurve fit_three_probe_curve(const ThreeProbeMeasurements& data, std::u
     c.beta_tail    = fit[2];
     fit_tail(c);
     return c;
-}
-
-CalibratedCurve fit_three_probe_curve(const ThreeProbeMeasurements& data) {
-    const auto inferred_k =
-        data.top_k ? data.top_k : (data.probe_a.e_grid.empty() ? 0U : data.probe_a.e_grid.front());
-    return fit_three_probe_curve(data, inferred_k);
 }
 } // namespace ninfer::eplb

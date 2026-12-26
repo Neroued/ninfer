@@ -21,10 +21,15 @@ public:
     calibration_key(const DeviceProperties& props, const model::RankIdentity& rank,
                     std::string_view backend, const eplb::MoeLayerSignature& signature);
 
+    // One shared routing view across Decode and Prefill. Use the tightest bounded invocation.
+    [[nodiscard]] static std::uint32_t max_routed_tokens_per_call(
+        std::span<const std::unique_ptr<comm::MoeBackend>> backends);
+
     void initialize(const model::ModelLoadOptions& opt, const model::ExecutionTopology& topo,
                     model::RankId rank, DeviceContext& dev_ctx, comm::CollectiveGroup* ep_group,
                     std::string_view backend, std::vector<eplb::EplbLayerRegistration> layers,
-                    StartupMemoryPlanner* planner = nullptr);
+                    StartupMemoryPlanner* planner = nullptr,
+                    std::uint32_t max_routed_tokens_per_call = 0U);
 
     [[nodiscard]] bool enabled() const noexcept { return runtime_ != nullptr; }
 

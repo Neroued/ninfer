@@ -1,5 +1,6 @@
 #include "moe_test_helpers.cuh"
 #include "ninfer/eplb/runtime.h"
+#include "ninfer/core/log.h"
 
 #include <chrono>
 #include <cstdio>
@@ -7,7 +8,13 @@
 #include <unistd.h>
 
 namespace {
-using namespace ninfer;
+using ninfer::DeviceBuffer;
+using ninfer::DeviceContext;
+using ninfer::MemoryKind;
+using ninfer::QType;
+using ninfer::QuantLayout;
+namespace ops  = ninfer::ops;
+namespace test = ninfer::test;
 using namespace ninfer::eplb;
 using Clock = std::chrono::steady_clock;
 
@@ -20,12 +27,29 @@ struct Measurement {
 std::vector<Measurement> measure_banks() {
     std::vector<Measurement> measurements;
     DeviceContext ctx;
-    constexpr int experts = 128, ep = 4, local = experts / ep, k = 8;
-    auto calibrator = make_gpu_layer_curve_calibrator(ctx);
-    for (const bool nvfp4 : {true, false}) {
-        const auto format = nvfp4 ? QType::NVFP4 : QType::BF16;
-        const auto layout =
-            nvfp4 ? QuantLayout::BatchedBlockScaleK16M128x4 : QuantLayout::Contiguous;
+    constexpr int k  = 8;
+    auto calibrator  = make_gpu_layer_curve_calibrator(ctx);
+    const auto saved = ninfer::log::level();
+    ninfer::log::set_level(ninfer::log::Level::Debug);
+
+    struct Case {
+        QType format;
+        bool calibrated;
+        unsigned experts, ep;
+    };
+
+    for (const auto& [format, calibrated, experts, ep] :
+         {Case{QType::NVFP4, true, 128, 4}, Case{QType::NVFP4, false, 128, 4},
+          Case{QType::BF16, false, 128, 4},
+          Case{QType::FP8_E4M3FN_BLOCK128X128_FP32, false, 128, 4},
+          Case{QType::FP8_E4M3FN_BLOCK128X128_FP32, false, 288, 8},
+          Case{QType::FP8_E4M3FN_BLOCK128X128_FP32, false, 288, 16}}) {
+        const int local   = static_cast<int>(experts / ep);
+        const bool nvfp4  = format == QType::NVFP4;
+        const bool fp8    = format == QType::FP8_E4M3FN_BLOCK128X128_FP32;
+        const auto layout = nvfp4 ? QuantLayout::BatchedBlockScaleK16M128x4
+                            : fp8 ? QuantLayout::BlockScaleM128K128
+                                  : QuantLayout::Contiguous;
         const int h = nvfp4 ? 4096 : 2048, i = nvfp4 ? 1536 : 768;
         using test::moe_util::DeviceSyntheticBank;
         auto gu   = DeviceSyntheticBank::create(ctx, format, layout, local, 2 * i, h, 415);
@@ -47,10 +71,12 @@ std::vector<Measurement> measure_banks() {
         reg.logical_to_physical_dev          = indices.span();
         reg.bank_view.gate_up.expert_indices = reg.bank_view.down.expert_indices =
             reinterpret_cast<const std::uint32_t*>(indices.data());
+        if (fp8)
+            reg.ffn_spec.gate_up_policy = reg.ffn_spec.down_policy = ops::ActivationPolicy::AllowA8;
         if (nvfp4) {
             reg.ffn_spec.gate_up_policy = reg.ffn_spec.down_policy = ops::ActivationPolicy::AllowA4;
-            reg.calibration.gate_up_scalar                         = 719.7991333f;
-            reg.calibration.down_scalar                            = 313.927002f;
+            reg.calibration.gate_up_scalar = calibrated ? 719.7991333f : 0.f;
+            reg.calibration.down_scalar    = 313.927002f;
         }
         auto& payload      = reg.slot_payload;
         payload.slot_count = local;
@@ -82,6 +108,7 @@ std::vector<Measurement> measure_banks() {
         const auto us    = std::chrono::duration<double, std::micro>(Clock::now() - start).count();
         EplbRuntimeConfig cfg;
         cfg.ep_size                     = ep;
+        cfg.max_routed_tokens_per_call  = ep * 1024;
         cfg.gpu_sku_fingerprint         = key.gpu_sku_fingerprint;
         cfg.kernel_build_fingerprint    = key.kernel_build_fingerprint;
         cfg.moe_backend_name            = key.moe_backend_name;
@@ -99,25 +126,30 @@ std::vector<Measurement> measure_banks() {
         REQUIRE(view != nullptr);
         const auto counter = rt.hit_counter(layer);
         for (unsigned step = 1; step <= 2; ++step) {
-            rt.on_step_begin(step, step * 32, {});
+            rt.on_step_begin(step, step == 1 ? 32 : 262144, {});
             const auto ack = rt.on_step_end(step);
             CHECK(ack.active);
             unsigned active = 0, bank = 0;
             CUDA_CHECK(
                 cudaMemcpy(&active, view->global_active_tokens_dev, 4, cudaMemcpyDeviceToHost));
             CUDA_CHECK(cudaMemcpy(&bank, counter.bank_dev, 4, cudaMemcpyDeviceToHost));
-            CHECK(active == step * 32);
+            CHECK(active == (step == 1 ? 32U : ep * 1024));
             CHECK(bank == step % 2);
         }
         rt.reset_observations_after_warmup();
         std::filesystem::remove_all(dir);
-        std::printf("%s H%d I%d E%d K%d EP%d: %.3fs t1=%.5fus t512=%.5fus split=%.4f beta=%.5f "
+        std::printf("%s H%d I%d E%u K%d EP%u: %.3fs t1=%.5fus t512=%.5fus split=%.4f beta=%.5f "
                     "slope=%.6f cache=%.2fus\n",
-                    nvfp4 ? "NVFP4" : "BF16", h, i, experts, k, ep, elapsed, c.t_hat.front(),
-                    c.t_hat.back(), c.n_split, c.beta_tail, c.tail_slope, us);
+                    calibrated ? "NVFP4-calibrated"
+                    : nvfp4    ? "NVFP4"
+                    : fp8      ? "FP8"
+                               : "BF16",
+                    h, i, experts, k, ep, elapsed, c.t_hat.front(), c.t_hat.back(), c.n_split,
+                    c.beta_tail, c.tail_slope, us);
         REQUIRE(hit.has_value());
         measurements.push_back({c, *hit, us});
     }
+    ninfer::log::set_level(saved);
     return measurements;
 }
 

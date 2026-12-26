@@ -147,6 +147,9 @@ public:
 
     virtual void prepare(const MoeTopologySpec& spec) = 0;
 
+    // Maximum global tokens in one routed invocation after prepare. Zero means full step.
+    [[nodiscard]] virtual std::uint32_t max_routed_tokens_per_call() const noexcept { return 0U; }
+
     [[nodiscard]] virtual MoeAdditiveOutputPlan plan_additive_output() const noexcept { return {}; }
 
     virtual MoeOverflowResult dispatch_and_compute(const MoeDispatchInput& input,

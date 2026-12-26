@@ -662,7 +662,8 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
         const auto* backend = comm_bindings.moe_backend;
         eplb_host.initialize(config, topo, config.rank, dev_ctx, comm_bindings.ep_group,
                              backend ? backend->name() : config.moe_backend,
-                             std::move(eplb_plan.layers), &*mem_planner);
+                             std::move(eplb_plan.layers), &*mem_planner,
+                             eplb_host.max_routed_tokens_per_call(moe_pool));
     }
     text_exec = std::make_unique<Qwen4TextExecutor>(model_cfg, ctx_layout, weights, topo,
                                                     config.rank, comm_bindings, max_tok,

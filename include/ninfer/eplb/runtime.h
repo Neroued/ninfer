@@ -49,6 +49,7 @@ struct EplbRuntimeConfig {
     std::string gpu_sku_fingerprint;
     std::string kernel_build_fingerprint;
     bool has_cross_node_peers      = false;
+    std::uint32_t max_routed_tokens_per_call = 0; // Zero means full step.
 };
 
 // Calibration backend hook (production GPU 3-probe cold calibrator or mock in pure-CPU unit tests).

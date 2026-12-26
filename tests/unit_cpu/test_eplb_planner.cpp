@@ -11,8 +11,8 @@ namespace {
 using namespace ninfer::eplb;
 
 TEST_CASE("Synthetic Probe A curves, PAVA, NNLS, and Poisson rank cost") {
-    // Synthetic 5x16 Probe A fixtures exercising PAVA isotonic merging, interior and
-    // zero-boundary NNLS faces, tail extrapolation, split point, and Poisson rank cost.
+    // Independent NumPy polyfit and SciPy isotonic/NNLS reference for PAVA merging and
+    // zero-boundary faces, tail extrapolation, split point, and Poisson rank cost.
     struct Golden {
         const char* format;
         std::vector<double> latency;
@@ -32,17 +32,11 @@ TEST_CASE("Synthetic Probe A curves, PAVA, NNLS, and Poisson rank cost") {
           293.29, 343.46, 454.64, 539.87, 735.92, 914.27, 1310.16, 1708.4,
           251.7, 255.18, 261.66, 271.84, 283.85, 292.8, 342.61, 334.61,
           361.45, 424.8, 566.92, 675.6, 926.65, 1155.19, 1659.98, 2169.01},
-         {6.034285714285714, 6.112142857142857, 6.297857142857145, 6.536428571428573,
-          6.904999999999999, 7.124285714285714, 8.341785714285715, 8.341785714285715,
-          8.861428571428574, 10.594285714285713, 14.374285714285715, 17.254285714285714,
-          23.914285714285715, 29.93142857142857, 43.39428571428572, 56.91428571428571},
-         32.82427950616935,
-         0.011594398704247713,
-         0.30850195103549033,
-         0.10063203160532826,
-         55.32596867271228,
-         0.52,
-         104.2340472612239},
+         {6.01485714286, 6.10828571429, 6.28985714286, 6.564,
+          6.90057142857, 7.154, 8.40907142857, 8.40907142857,
+          9.028, 10.7737142857, 14.6817142857, 17.6642857143,
+          24.5551428571, 30.82, 44.6845714286, 58.666},
+         34.6850792527, 0, 0.0299343612856, 0.104098677478, 53.4604255319, 0.52, 107.406595809},
         {"synthetic_zero_beta_plateau",
          {146.9, 148.63, 150.36, 152.09, 158.76, 155.99, 157.33, 155.51,
           158.04, 167.68, 206.6, 239.95, 298.6, 361.2, 498.1, 614.5,
@@ -54,17 +48,11 @@ TEST_CASE("Synthetic Probe A curves, PAVA, NNLS, and Poisson rank cost") {
           439.44, 474.28, 618.2, 739.75, 953.8, 1182.3, 1682.5, 2109.7,
           483.38, 490.82, 499.14, 508.45, 539.3, 529.91, 537.61, 530.95,
           546.2, 593.76, 781.32, 940.91, 1224.04, 1525.12, 2180.98, 2746.34},
-         {12.0, 12.200000000000001, 12.425, 12.650000000000002,
-          13.282142857142858, 13.282142857142858, 13.282142857142858, 13.282142857142858,
-          13.400000000000002, 14.599999999999998, 19.6, 23.800000000000004,
-          31.199999999999996, 39.10000000000001, 56.400000000000006, 71.19999999999999},
-         50.40245494419027,
-         0.008949799139927033,
-         0.0,
-         0.1260066923774954,
-         93.44000000000001,
-         0.48,
-         129.0960333565224},
+         {12.0137142857, 12.2168571429, 12.4501428571, 12.7117142857,
+          13.44325, 13.44325, 13.44325, 13.44325,
+          13.7702857143, 15.0937142857, 20.3405714286, 24.7874285714,
+          32.6811428571, 41.0748571429, 59.3622857143, 75.1497142857},
+         46.9639128423, 0, 0, 0.133720978092, 89.1776083642, 0.48, 136.067145919},
     };
     for (const auto& g : fixtures) {
         CAPTURE(g.format);
@@ -113,7 +101,7 @@ TEST_CASE("Exp-3 RTX 5090 NVFP4 raw measurements, PAVA and extrapolation") {
 }
 
 TEST_CASE("Probe grid, continuous split and joint nonnegative fit") {
-    CHECK(build_probe_a_expert_grid(36, 8) == std::vector<std::uint32_t>{8, 15, 22, 29, 36});
+    CHECK(build_probe_a_expert_grid(36, 8) == std::vector<std::uint32_t>{9, 16, 23, 29, 36});
     for (unsigned e = 1; e < 48; ++e) {
         auto grid = build_probe_a_expert_grid(e, 8);
         CHECK(grid.size() == std::min(5U, e));
@@ -137,6 +125,35 @@ TEST_CASE("Probe grid, continuous split and joint nonnegative fit") {
     CHECK(c.eval_expert(c.n_split) == doctest::Approx(16.016));
     m.probe_a.e_grid[2] = 15;
     CHECK_THROWS_AS((void)fit_three_probe_curve(m), std::invalid_argument);
+}
+
+TEST_CASE("EP16 full-span fit separates fixed overhead from 30 us wave quantization") {
+    for (bool waves : {false, true}) {
+        ThreeProbeMeasurements m;
+        m.top_k = 8;
+        m.probe_a.e_grid = build_probe_a_expert_grid(18, m.top_k);
+        REQUIRE(m.probe_a.e_grid == std::vector<std::uint32_t>{4, 8, 11, 15, 18});
+        // t(1) = 10 us, t(86) = 16 us. The exact case includes a token overhead.
+        // Rounding to the closest wave adds up to +/-15 us in the noisy case.
+        for (auto e : m.probe_a.e_grid)
+            for (unsigned j = 0; j < kProbeAnchorCount; ++j) {
+                const auto n        = kProbeAnchors[j];
+                m.probe_a_tokens[j] = std::max(36U, 3 * n);
+                const double fixed  = 30. + (waves ? 0. : .05 * m.probe_a_tokens[j]);
+                const double us     = fixed + e * (10. + 6. * (n - 1.) / 85.);
+                m.probe_a.latency_us.push_back(waves ? 30. * std::round(us / 30.) : us);
+            }
+        const auto c = fit_three_probe_curve(m);
+        if (!waves) {
+            for (unsigned j = 0; j < kProbeAnchorCount; ++j)
+                CHECK(c.t_hat[j] == doctest::Approx(10. + 6. * (kProbeAnchors[j] - 1.) / 85.));
+            CHECK(c.n_split == doctest::Approx(86.));
+            CHECK(c.t_fixed_0 == doctest::Approx(30.));
+            CHECK(c.alpha_T == doctest::Approx(.05));
+        }
+        CHECK(std::abs(c.t_hat.front() / 10. - 1.) < .1);
+        CHECK(std::abs(c.n_split / 86. - 1.) < .1);
+    }
 }
 
 TEST_CASE("A zero marginal cost at low occupancy preserves a measured rising tail") {

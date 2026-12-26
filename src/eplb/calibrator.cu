@@ -5,13 +5,14 @@
 #include "ninfer/core/device.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/graph.h"
+#include "ninfer/core/log.h"
+#include "ninfer/ops/activation_packet.h"
 #include "ninfer/ops/moe/moe.h"
 
 #include <numeric>
 #include <stdexcept>
 
 namespace ninfer::eplb {
-CalibratedCurve fit_three_probe_curve(const ThreeProbeMeasurements&, std::uint32_t top_k);
 
 namespace {
 using U32 = std::uint32_t;
@@ -68,65 +69,146 @@ public:
         DeviceBuffer eviction(dev, bytes), sink(dev, blocks * threads * 4);
         eviction.fill(0x5a);
 
-        // Reduce the grid as a whole if the largest anchor would exhaust startup scratch.
-        // Each row still has the same active count at every n, including n=512.
+        // The public token packer computes routes itself. Give each resident expert a
+        // selector column: +1 for a requested hit, -1 otherwise. Remote logits are
+        // zero, so spare top-k lanes never change the measured local histogram.
+        const ops::MoeRoutingSpec routing{ffn.hidden, spec.experts, spec.top_k};
+        const auto& cal     = layer.calibration;
+        const bool quantize = ffn.gate_up_policy != ops::ActivationPolicy::A16Only &&
+                              !cal.gate_up_scales &&
+                              (cal.gate_up_scalar == 0.f || cal.gate_up_scalar == 1.f);
+        const bool routed_packet =
+            quantize && remote.size() >= k && local.size() <= sig.hidden_size;
+        const std::size_t control_bytes = routed_packet ? 2ULL * experts * sig.hidden_size : 0;
+        ops::MoeTokenPacketPlan packet_plan{};
+        ops::ActivationPacketPlan activation_plan{};
         const auto available = device_memory_snapshot(dev).available_bytes();
         U32 cap              = local.size();
         std::size_t ws_bytes;
+        // Hold T fixed while varying active experts. Otherwise routing overhead
+        // and token-dependent dispatch changes enter the fitted marginal cost.
+        // At the smallest anchor allow one assignment per global expert.
+        auto probe_tokens = [&](U32 n) {
+            return std::max({8U, (experts + k - 1) / k, n, (cap * n + k - 1) / k});
+        };
         U32 max_t;
+        // Reduce the whole grid together if the largest anchor would exhaust scratch.
         for (;;) {
-            max_t    = std::max(512U, (cap * 512 + k - 1) / k);
+            max_t    = probe_tokens(kProbeAnchors.back());
             ws_bytes = ops::routed_moe_workspace_capacity_bytes(spec, {}, subset.kind, DType::BF16,
                                                                 ops::MoeEpilogue::Write, 1, max_t);
-            const auto needed = ws_bytes + std::size_t(max_t) * (4 * sig.hidden_size + 8 * k);
+            if (routed_packet) {
+                packet_plan = ops::plan_moe_token_packet(routing, spec, 1, max_t);
+                ws_bytes    = std::max(ws_bytes, packet_plan.prepare_scratch_bytes);
+            } else if (quantize) {
+                // With too few remote IDs to pad top-k, keep explicit (possibly -1)
+                // routes and prepack the activations independently.
+                const ops::ActivationConsumerDesc consumer{
+                    ffn.gate_up_qtype,   ffn.gate_up_layout, ffn.gate_up_policy, ffn.hidden, 1.f,
+                    2 * ffn.intermediate};
+                activation_plan = ops::plan_activation_packet(std::span(&consumer, 1), 1, max_t);
+                ws_bytes        = std::max(ws_bytes, activation_plan.prepare_scratch_bytes);
+            }
+            const auto needed =
+                ws_bytes + control_bytes + activation_plan.packet_bytes +
+                std::size_t(max_t) *
+                    (4 * sig.hidden_size + (routed_packet ? packet_plan.bytes_per_token : 8 * k));
             if (needed <= available || cap <= std::min<std::size_t>(5, local.size())) break;
             cap = std::max(5U, cap / 2);
         }
         DeviceBuffer scratch(dev, ws_bytes);
         const std::size_t rows = std::size_t(max_t) * sig.hidden_size;
-        DeviceBuffer x(dev, 2 * rows), out(dev, 2 * rows), ids(dev, max_t * k * 4),
-            coeff(dev, max_t * k * 4);
+        DeviceBuffer x(dev, 2 * rows), out(dev, 2 * rows), ids, coeff, control, packed;
+        ops::MoeRoutingInputs router{};
+        if (routed_packet) {
+            control = DeviceBuffer(dev, control_bytes);
+            std::vector<std::uint16_t> matrix(control_bytes / 2);
+            for (std::size_t i = 0; i < local.size(); ++i)
+                matrix[std::size_t(local[i]) * sig.hidden_size + i] = 0x3f80;
+            control.copy_from_host(matrix.data(), control.size());
+            auto& w       = router.control;
+            w.memory_kind = MemoryKind::Device;
+            w.device_id   = dev;
+            w.qdata = w.payload = control.data();
+            w.payload_bytes     = control.size();
+            w.qtype             = QType::BF16;
+            w.layout            = QuantLayout::Contiguous;
+            w.k                 = ffn.hidden;
+            w.n                 = spec.experts;
+            packed              = DeviceBuffer(dev, max_t * packet_plan.bytes_per_token);
+        } else {
+            ids   = DeviceBuffer(dev, max_t * k * 4);
+            coeff = DeviceBuffer(dev, max_t * k * 4);
+            const std::vector<float> coeffs(max_t * k, 1.f / k);
+            coeff.copy_from_host(coeffs.data(), coeff.size());
+            if (activation_plan.packet_bytes)
+                packed = DeviceBuffer(dev, activation_plan.packet_bytes);
+        }
         std::vector<std::uint16_t> input(rows);
         U32 seed = 123;
         for (auto& v : input) {
             seed = 1664525U * seed + 1013904223U;
             v    = static_cast<std::uint16_t>(0x3e00U | (seed >> 24) | (seed & 0x8000U));
         }
-        x.copy_from_host(input.data(), x.size());
-        const std::vector<float> coeffs(max_t * k, 1.f / k);
-        coeff.copy_from_host(coeffs.data(), coeff.size());
+        if (!routed_packet) x.copy_from_host(input.data(), x.size());
         EventTimer timer(ctx_, exec);
         auto measure = [&](const std::vector<U32>& counts, U32 t) {
-            // Consecutive cyclic runs give distinct rows for every expert and balance row
-            // occupancy to within one. Fill unused lanes with nonresident global routes.
-            std::vector<int> routes(k * t, -1);
-            U32 position = 0;
-            for (U32 e = 0; e < counts.size(); ++e)
-                for (U32 j = 0; j < counts[e]; ++j, ++position)
-                    routes[(position % t) * k + position / t] = local[e];
-            for (U32 row = 0; row < t; ++row) {
-                U32 r = 0;
-                for (U32 col = 0; col < k && r < remote.size(); ++col) {
-                    auto& id = routes[row * k + col];
-                    if (id < 0) id = remote[r++];
-                }
-            }
-            ids.copy_from_host(routes.data(), routes.size() * 4);
             const auto tokens             = static_cast<int>(t);
             const std::size_t activ_bytes = std::size_t(t) * sig.hidden_size * 2;
             Tensor tx(x.span().subspan(0, activ_bytes), DType::BF16, {ffn.hidden, tokens});
             Tensor ty(out.span().subspan(0, activ_bytes), DType::BF16, {ffn.hidden, tokens});
-            ops::ExpertRoutes route{
-                Tensor(ids.span().subspan(0, k * t * 4), DType::I32, {spec.top_k, tokens}),
-                Tensor(coeff.span().subspan(0, k * t * 4), DType::FP32, {spec.top_k, tokens})};
             WorkspaceArena ws(scratch.span());
+            ops::MoeTokenPacket packet{};
+            ops::ActivationPacket activation{};
+            ops::ExpertRoutes route{};
+            // Consecutive cyclic runs select distinct rows and balance row occupancy.
+            U32 position = 0;
+            if (routed_packet) {
+                for (U32 row = 0; row < t; ++row)
+                    std::fill_n(input.data() + row * sig.hidden_size, local.size(), 0xbf80);
+                for (U32 e = 0; e < counts.size(); ++e)
+                    for (U32 j = 0; j < counts[e]; ++j, ++position)
+                        input[(position % t) * sig.hidden_size + e] = 0x3f80;
+                x.copy_from_host(input.data(), activ_bytes);
+                packet.opaque_storage = packed.span();
+                ops::route_and_pack_tokens(tx, routing, router, packet_plan, packet, nullptr, ws,
+                                           exec);
+            } else {
+                std::vector<int> routes(k * t, -1);
+                for (U32 e = 0; e < counts.size(); ++e)
+                    for (U32 j = 0; j < counts[e]; ++j, ++position)
+                        routes[(position % t) * k + position / t] = local[e];
+                for (U32 row = 0; row < t; ++row) {
+                    U32 r = 0;
+                    for (U32 col = 0; col < k && r < remote.size(); ++col) {
+                        auto& id = routes[row * k + col];
+                        if (id < 0) id = remote[r++];
+                    }
+                }
+                ids.copy_from_host(routes.data(), routes.size() * 4);
+                route = {
+                    Tensor(ids.span().subspan(0, k * t * 4), DType::I32, {spec.top_k, tokens}),
+                    Tensor(coeff.span().subspan(0, k * t * 4), DType::FP32, {spec.top_k, tokens})};
+                if (activation_plan.packet_bytes) {
+                    activation.opaque_storage = packed.span();
+                    ops::prepare_activation_packet(tx, activation_plan, activation, ws, exec);
+                }
+            }
             ExecutionGraph graph;
             graph.capture(exec, [&] {
-                ops::routed_moe(tx, spec, weights, route, subset, {}, ops::MoeEpilogue::Write, ty,
-                                ws, exec);
+                if (routed_packet)
+                    ops::routed_moe(packet, spec, weights, subset, {}, ops::MoeEpilogue::Write, ty,
+                                    ws, exec);
+                else if (activation_plan.packet_bytes)
+                    ops::routed_moe(activation, spec, weights, route, subset, {},
+                                    ops::MoeEpilogue::Write, ty, ws, exec);
+                else
+                    ops::routed_moe(tx, spec, weights, route, subset, {}, ops::MoeEpilogue::Write,
+                                    ty, ws, exec);
             });
             graph.launch(exec);
-            std::array<double, 3> times{};
+            // A noisy anchor can move the 1.6x split across an entire plateau.
+            std::array<double, 7> times{};
             for (auto& us : times) {
                 evict_llc<<<blocks, threads, 0, cuda_stream_of(exec)>>>(
                     reinterpret_cast<const uint4*>(eviction.data()), bytes / sizeof(uint4),
@@ -137,14 +219,20 @@ public:
                 us = timer.stop_ms() * 1000.;
             }
             std::sort(times.begin(), times.end());
-            return times[1];
+            return times[times.size() / 2];
         };
         ThreeProbeMeasurements data;
         data.probe_a.e_grid = build_probe_a_expert_grid(cap, k);
-        for (auto e : data.probe_a.e_grid) {
-            for (auto n : kProbeAnchors) {
-                const auto t = std::max({8U, n, (e * n + k - 1) / k});
-                data.probe_a.latency_us.push_back(measure(std::vector<U32>(e, n), t));
+        std::transform(kProbeAnchors.begin(), kProbeAnchors.end(), data.probe_a_tokens.begin(),
+                       probe_tokens);
+        data.top_k = k;
+        data.probe_a.latency_us.resize(data.probe_a.e_grid.size() * kProbeAnchorCount);
+        // Sweep adjacent measurements at the same anchor to limit clock drift.
+        for (std::size_t j = 0; j < kProbeAnchorCount; ++j) {
+            for (std::size_t i = 0; i < data.probe_a.e_grid.size(); ++i) {
+                const auto e = data.probe_a.e_grid[i];
+                data.probe_a.latency_us[i * kProbeAnchorCount + j] =
+                    measure(std::vector<U32>(e, kProbeAnchors[j]), data.probe_a_tokens[j]);
             }
         }
         for (auto m : {16U, 32U, 64U, 128U}) {
@@ -166,7 +254,46 @@ public:
                 data.probe_c.push_back({cap - 1, bg, hot, measure(counts, t)});
             }
         }
-        return fit_three_probe_curve(data, k);
+        const auto curve = fit_three_probe_curve(data);
+        if (log::level() <= log::Level::Debug) {
+            double sum = 0, worst = 0;
+            std::size_t idx = 0;
+            U32 worst_n = 0, worst_e = 0;
+            double observed = 0, prediction = 0, monotone_floor = 0;
+            for (auto e : data.probe_a.e_grid) {
+                double peak = 0;
+                for (auto n : kProbeAnchors) {
+                    const auto t  = probe_tokens(n);
+                    const auto us = curve.t_fixed_0 + t * curve.alpha_T +
+                                    (e + curve.beta_tail) * curve.eval_expert(n);
+                    const auto actual = data.probe_a.latency_us[idx++];
+                    const auto err    = std::abs(us / actual - 1.);
+                    // For a decreasing pair x > y, any monotone prediction has
+                    // maximum relative error >= (x - y) / (x + y).
+                    peak           = std::max(peak, actual);
+                    monotone_floor = std::max(monotone_floor, (peak - actual) / (peak + actual));
+                    sum += err;
+                    if (err > worst) {
+                        observed   = actual;
+                        prediction = us;
+                        worst   = err;
+                        worst_n = n;
+                        worst_e = e;
+                    }
+                }
+            }
+            log::debug("eplb", std::string("Probe A input=") +
+                                   (routed_packet                  ? "token_packet"
+                                    : activation_plan.packet_bytes ? "activation_packet"
+                                                                   : "bf16") +
+                                   " mean_relative_error=" + std::to_string(sum / idx) +
+                                   " max_relative_error=" + std::to_string(worst) + " at_e=" +
+                                   std::to_string(worst_e) + " n=" + std::to_string(worst_n) +
+                                   " observed_us=" + std::to_string(observed) +
+                                   " predicted_us=" + std::to_string(prediction) +
+                                   " monotone_max_error_floor=" + std::to_string(monotone_floor));
+        }
+        return curve;
     }
 private:
     DeviceContext& ctx_;

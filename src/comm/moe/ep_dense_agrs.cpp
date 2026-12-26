@@ -83,6 +83,10 @@ public:
 
     [[nodiscard]] std::string_view name() const noexcept override { return "ep_dense_agrs"; }
 
+    [[nodiscard]] std::uint32_t max_routed_tokens_per_call() const noexcept override {
+        return prepared_ ? chunk_cap_ * spec_.ep_size : 0U;
+    }
+
     [[nodiscard]] MoeAdditiveOutputPlan plan_additive_output() const noexcept override {
         const bool split = spec_.ep_size > 1U && spec_.etp_size == 1U &&
                spec_.shared.kind == ops::SharedExpertKind::Unscaled &&

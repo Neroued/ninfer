@@ -39,6 +39,9 @@ struct ThreeProbeMeasurements {
     std::vector<ProbeCObservation> probe_c;
     // Optional explicit top_k for Probe C METRO alignment (0 => infer from probe_a.e_grid.front()).
     std::uint32_t top_k = 0;
+    // Global token count held constant across the expert sweep at each anchor.
+    // Zero denotes minimally packed routes per observation.
+    std::array<std::uint32_t, kProbeAnchorCount> probe_a_tokens{};
 };
 
 // Pure-CPU universal E_grid generator derived solely from (local_experts, top_k).
@@ -46,7 +49,7 @@ struct ThreeProbeMeasurements {
 build_probe_a_expert_grid(std::uint32_t local_experts, std::uint32_t top_k);
 
 // Pure-CPU black-box 3-probe fitter:
-//   Probe A: 5-point adjacent-interval median slope -> PAVA isotonic regression -> n_split (1.6x t(1))
+//   Probe A: full-grid least-squares slope -> PAVA isotonic regression -> n_split (1.6x t(1))
 //   Probe B: equal-total-token METRO slope floor
 //   Probe C + A + B: 1/y relative-weighted NNLS for (t_fixed_0, alpha_T, beta_tail >= 0)
 //   Tail extrapolation: PAVA-safe OLS slope above n_knee floored by k_metro.

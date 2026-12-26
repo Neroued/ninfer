@@ -242,7 +242,7 @@ struct EplbRuntime::Impl {
     U32 experts = 0, bank_stride = 0, sample_width = 0, bank = 0, batch = 0, snap_count = 0,
         step_tokens = 0, peak_tokens_seen = 0, readback_slot = 0, token_ring_pos = 0,
         last_uploaded_tokens = UINT32_MAX;
-    double regime_split_tokens    = 64.0;
+    double regime_split_tokens    = 0.0;
     double calibrated_slot_tax_us = 0.0;
     Storage global, selector, hits, valid, sample, sample_ring, sample_gathered, tokens_host;
     std::array<Storage, 2> counts_host, samples_host;
@@ -812,8 +812,9 @@ void EplbRuntime::finalize_and_calibrate(const ExecutionView* init) {
             });
             l.curve    = match == it ? s.calibrate(l.reg, exec) : match->curve;
         }
-        if (l.curve.valid() && s.regime_split_tokens == 64.0) {
-            s.regime_split_tokens = std::max(64.0, 0.5 * l.curve.n_split);
+        if (l.curve.valid() && !s.regime_split_tokens) {
+            const double ratio = static_cast<double>(sig.global_experts) / std::max(1U, sig.top_k);
+            s.regime_split_tokens = std::max(256.0, 0.25 * ratio * l.curve.n_split);
         }
         l.publish(s.cfg.ep_rank, exec);
     }
@@ -853,6 +854,8 @@ void EplbRuntime::on_step_begin(std::uint64_t, U32 tokens,
                                 const ExecutionView* compute) {
     auto& s            = *impl_;
     const auto exec    = s.execution(compute);
+    const U32 cap      = s.cfg.max_routed_tokens_per_call;
+    if (cap) tokens = std::min(tokens, cap);
     s.step_tokens      = tokens;
     s.peak_tokens_seen = std::max(s.peak_tokens_seen, tokens);
     if (tokens != s.last_uploaded_tokens) {
@@ -986,7 +989,8 @@ void EplbRuntime::inject_observed_step_for_test(
     if (s.ctx || !s.finalized || hits.size() != layer_count() || valid.size() != hits.size() ||
         (!samples.empty() && samples.size() != hits.size()))
         throw std::invalid_argument("Invalid EPLB test observations");
-    s.step_tokens = tokens;
+    const U32 cap = s.cfg.max_routed_tokens_per_call;
+    s.step_tokens = cap ? std::min(tokens, cap) : tokens;
     for (U32 i = 0; i < hits.size(); ++i) {
         auto counter = hit_counter(i);
         if (hits[i].size() != s.layers[i].reg.signature.global_experts)

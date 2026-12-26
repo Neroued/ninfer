@@ -18,7 +18,6 @@ from .pipeline import convert
 from .proposal import add_official_proposal
 from .deepseek_v41 import ARCH as DEEPSEEK_V41, build_model as build_deepseek_v41
 from .glm5next import build_model as build_glm5next
-from .inkling2 import build_model as build_inkling2
 from .qwen3_5 import build_model as build_qwen3_5
 from .qwen4 import (
     build_model as build_qwen4,
@@ -241,10 +240,6 @@ def main(argv=None):
                 DEEPSEEK_V41: build_deepseek_v41,
                 "Glm5NextForCausalLM": build_glm5next,
                 "Glm5NextForConditionalGeneration": build_glm5next,
-                "Inkling2ForCausalLM": build_inkling2,
-                "Inkling2ForConditionalGeneration": build_inkling2,
-                "Inkling2LoopForCausalLM": build_inkling2,
-                "Inkling2LoopForConditionalGeneration": build_inkling2,
                 "Qwen3_5ForCausalLM": build_qwen3_5,
                 "Qwen3_5ForConditionalGeneration": build_qwen3_5,
                 "Qwen3_5MoeForCausalLM": build_qwen3_5,

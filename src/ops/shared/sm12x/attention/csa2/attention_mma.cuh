@@ -8,6 +8,7 @@
 #include "shared/cuda/primitives/quant/nvfp4.cuh"
 #include "shared/cuda/primitives/reduce.cuh"
 #include "shared/sm12x/attention/core/softmax.cuh"
+#include "shared/sm12x/attention/csa2/attention_epilogue.cuh"
 #include "shared/sm12x/primitives/mma.cuh"
 #include "shared/sm12x/primitives/pipeline.cuh"
 
@@ -77,6 +78,26 @@ struct Csa2AttnArgs {
     __nv_bfloat16* partial_o         = nullptr; // [total_q, splits, Hq, D] BF16 normalized
     float* partial_lse               = nullptr; // [total_q, splits, Hq] FP32 natural log (-inf if empty)
     std::int32_t splits              = 1;
+
+    // Optional epilogue inverse_rope (tail rope_dim Interleaved, inverse == true)
+    const float* rope_inv_freq       = nullptr; // optional Device FP32 [rope_dim / 2]
+    float rope_log_theta             = 0.0F;
+    float rope_attn_scale            = 1.0F;
+    std::int32_t rope_dim            = 0;       // 0 => disabled
+    std::int32_t rope_offset         = 0;       // head_dim - rope_dim
+    bool rope_use_host_freq          = false;
+    float rope_freq_2pi_hi[kMaxHostInvRopePairs]{};
+    float rope_freq_2pi_lo[kMaxHostInvRopePairs]{};
+
+    // Optional DCP=1 fused output ActivationPacket (guaranteed lse_out == nullptr)
+    std::uint8_t* pkt_codes          = nullptr; // [pkt_k, pkt_tokens] U8 E4M3FN
+    void* pkt_scales                 = nullptr; // float* for Fp8Row/Fp8Block; uint8_t* for Mxfp8
+    __nv_bfloat16* pkt_bf16          = nullptr; // optional distinct BF16 packet view (e.g. Bf16Copy)
+    std::int32_t pkt_k               = 0;
+    std::int32_t pkt_tokens          = 0;
+    std::int32_t pkt_heads_per_tok   = 0;
+    std::int32_t pkt_groups          = 0;
+    std::uint8_t pkt_kind            = kCsa2PktNone;
 };
 
 struct QueryDomain {
@@ -117,9 +138,15 @@ __device__ __forceinline__ QueryDomain resolve_query_domain(const Csa2AttnArgs& 
     QueryDomain d{};
     int seq_len = 0;
     if (a.cu_seqlens != nullptr) {
-        d.seq       = find_ragged_segment(a.cu_seqlens, a.num_seqs, q_idx);
-        d.first_col = a.cu_seqlens[d.seq];
-        seq_len     = a.cu_seqlens[d.seq + 1] - d.first_col;
+        if (a.num_seqs == 1) {
+            d.seq       = 0;
+            d.first_col = 0;
+            seq_len     = a.total_q;
+        } else {
+            d.seq       = find_ragged_segment(a.cu_seqlens, a.num_seqs, q_idx);
+            d.first_col = a.cu_seqlens[d.seq];
+            seq_len     = a.cu_seqlens[d.seq + 1] - d.first_col;
+        }
         if (seq_len <= 0) { return d; }
     } else {
         d.seq       = q_idx / a.tokens_per_seq;
@@ -784,27 +811,7 @@ __global__ __launch_bounds__(32 * Parts * HeadGroups, MinBlocks) void csa2_atten
     __syncthreads();
 
     auto write_empty_row = [&]() {
-        if (a.splits == 1) {
-            const bool has_sink = ctbl.dom.live && (a.attn_sink != nullptr);
-            for (int i = tid; i < 16 * HeadGroups * 64; i += Threads) {
-                const int h = i >> 6;
-                const int d = (i & 63) << 3;
-                common::store_vec(
-                    a.out + (static_cast<std::int64_t>(q_idx) * a.query_heads + head_base + h) * 512 + d,
-                    make_uint4(0U, 0U, 0U, 0U));
-            }
-            if (a.lse_out != nullptr && tid < 16 * HeadGroups) {
-                const int h = head_base + tid;
-                a.lse_out[static_cast<std::int64_t>(q_idx) * a.query_heads + h] =
-                    has_sink ? a.attn_sink[h] : kNegInf;
-            }
-        } else {
-            if (tid < 16 * HeadGroups) {
-                const int h = head_base + tid;
-                a.partial_lse[(static_cast<std::int64_t>(q_idx) * a.splits + split) * a.query_heads +
-                              h] = kNegInf;
-            }
-        }
+        write_empty_row_d512<HeadGroups, Threads>(a, q_idx, head_base, split, ctbl.dom.live, tid);
     };
 
     if (!ctbl.dom.live) {
@@ -1295,9 +1302,12 @@ __global__ __launch_bounds__(32 * Parts * HeadGroups, MinBlocks) void csa2_atten
     }
 
     // =========================================================================
-    // Epilogue: finalize softmax (+ optional attn_sink on splits == 1) & write out/partials
+    // Epilogue: finalize softmax (+ optional attn_sink, inverse_rope, out_packet on splits == 1)
     // =========================================================================
     __syncthreads();
+    if (a.splits == 1 && a.rope_dim > 0) {
+        populate_inv_rope_smem(a, q_idx, reinterpret_cast<float2*>(dyn_shared), tid, Threads);
+    }
     if (part == 0) {
         state[0].finish();
         state[1].finish();
@@ -1329,25 +1339,8 @@ __global__ __launch_bounds__(32 * Parts * HeadGroups, MinBlocks) void csa2_atten
     }
     __syncthreads();
 
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        const int h     = first_head + row + j * 8;
-        const float inv = s.alpha[group * 16 + row + j * 8];
-#pragma unroll
-        for (int n = 0; n < PvNSteps; ++n) {
-            const int d           = part * DPerPart + n * 8 + col * 2;
-            const unsigned packed = common::pack_bf16x2(acc[n][2 * j] * inv, acc[n][2 * j + 1] * inv);
-            if (a.splits == 1) {
-                __nv_bfloat16* dst =
-                    a.out + (static_cast<std::int64_t>(q_idx) * a.query_heads + h) * 512 + d;
-                asm volatile("st.global.cs.u32 [%0], %1;" ::"l"(dst), "r"(packed) : "memory");
-            } else {
-                const std::int64_t prow =
-                    (static_cast<std::int64_t>(q_idx) * a.splits + split) * a.query_heads + h;
-                *reinterpret_cast<unsigned*>(a.partial_o + prow * 512 + d) = packed;
-            }
-        }
-    }
+    emit_mma_epilogue_layout_a<HeadGroups, Parts, PvNSteps>(
+        a, acc, s.alpha, dyn_shared, q_idx, first_head, split, group, part, row, col, heads_sync);
 }
 
 // ============================================================================
@@ -1428,22 +1421,78 @@ struct Csa2Fp8P4Storage {
     float alpha[16 * HeadGroups];
 };
 
+// Zero-spill, 100%-in-bounds 16B-coalesced staging for 516B (4B-aligned) Fp8G128 SWA slots.
+__device__ __forceinline__ void stage_fp8g128_swa_slot_aligned(
+    std::uint8_t* dst_codes, std::uint8_t* dst_scales, const std::uint8_t* src, bool live, int t,
+    int lane) {
+    if (!live) {
+        common::store_vec(dst_codes + swizzle_fp8_512_dual(t, lane << 4), make_uint4(0, 0, 0, 0));
+        if (lane == 0) { *reinterpret_cast<std::uint32_t*>(dst_scales + t * 4) = 0U; }
+        return;
+    }
+    const unsigned misalign = static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(src) & 15U);
+    if (misalign == 0U) {
+        const uint4 v = common::load_vec<uint4>(src + (lane << 4));
+        common::store_vec(dst_codes + swizzle_fp8_512_dual(t, lane << 4), v);
+        if (lane == 0) {
+            *reinterpret_cast<std::uint32_t*>(dst_scales + t * 4) =
+                *reinterpret_cast<const std::uint32_t*>(src + 512);
+        }
+        return;
+    }
+    const unsigned lead_b = 16U - misalign; // 4, 8, or 12
+    const unsigned lead_w = lead_b >> 2;    // 1, 2, or 3
+    uint4 my_v{};
+    if (lane < 31) {
+        my_v = common::load_vec<uint4>(src + lead_b + (lane << 4));
+    } else {
+        const unsigned tail_off = lead_b + 496U;
+        const unsigned t0       = *reinterpret_cast<const unsigned*>(src + tail_off);
+        const unsigned t1       = (lead_w <= 2U)
+                                      ? *reinterpret_cast<const unsigned*>(src + tail_off + 4U)
+                                      : 0U;
+        const unsigned t2       = (lead_w == 1U)
+                                      ? *reinterpret_cast<const unsigned*>(src + tail_off + 8U)
+                                      : 0U;
+        my_v                    = make_uint4(t0, t1, t2, 0U);
+        *reinterpret_cast<std::uint32_t*>(dst_scales + t * 4) =
+            *reinterpret_cast<const std::uint32_t*>(src + 512);
+    }
+    unsigned head0 = 0U, head1 = 0U, head2 = 0U;
+    if (lane == 0) {
+        head0 = *reinterpret_cast<const unsigned*>(src + 0);
+        if (lead_w >= 2U) { head1 = *reinterpret_cast<const unsigned*>(src + 4); }
+        if (lead_w >= 3U) { head2 = *reinterpret_cast<const unsigned*>(src + 8); }
+    }
+    const unsigned p_y = __shfl_up_sync(0xffffffffU, my_v.y, 1);
+    const unsigned p_z = __shfl_up_sync(0xffffffffU, my_v.z, 1);
+    const unsigned p_w = __shfl_up_sync(0xffffffffU, my_v.w, 1);
+    uint4 out_v;
+    if (lead_w == 1U) {
+        out_v = make_uint4((lane == 0) ? head0 : p_w, my_v.x, my_v.y, my_v.z);
+    } else if (lead_w == 2U) {
+        out_v = make_uint4((lane == 0) ? head0 : p_z, (lane == 0) ? head1 : p_w, my_v.x, my_v.y);
+    } else {
+        out_v = make_uint4((lane == 0) ? head0 : p_y, (lane == 0) ? head1 : p_z,
+                           (lane == 0) ? head2 : p_w, my_v.x);
+    }
+    common::store_vec(dst_codes + swizzle_fp8_512_dual(t, lane << 4), out_v);
+}
+
 template <int HeadGroups, int Stages>
 constexpr std::size_t csa2_fp8_p4_shared_bytes() {
     constexpr std::size_t kStruct = sizeof(Csa2Fp8P4Storage<HeadGroups, Stages>);
-    // Q staging reuses dyn_shared[0 .. kQStage): BF16 Q (16*HG*1024) + 16-head FP8 scratch (8192 + 256)
-    constexpr std::size_t kQStage =
-        static_cast<std::size_t>(16 * HeadGroups) * 512ULL * 2ULL + 16ULL * 512ULL + 256ULL;
-    constexpr std::size_t kBase = ((kStruct > kQStage ? kStruct : kQStage) + 15ULL) & ~15ULL;
+    // In-place BF16 Q burst uses dyn_shared[0 .. 16*HG*1024), quantized in-place to [0 .. 16*HG*528)
+    constexpr std::size_t kQStage = static_cast<std::size_t>(16 * HeadGroups) * 512ULL * 2ULL;
+    constexpr std::size_t kBase   = ((kStruct > kQStage ? kStruct : kQStage) + 15ULL) & ~15ULL;
     return kBase + sizeof(CompAddrTable);
 }
 
 template <int HeadGroups, int Stages>
 __device__ __forceinline__ CompAddrTable* csa2_fp8_p4_comp_table(unsigned char* dyn_shared) {
     constexpr std::size_t kStruct = sizeof(Csa2Fp8P4Storage<HeadGroups, Stages>);
-    constexpr std::size_t kQStage =
-        static_cast<std::size_t>(16 * HeadGroups) * 512ULL * 2ULL + 16ULL * 512ULL + 256ULL;
-    constexpr std::size_t kBase = ((kStruct > kQStage ? kStruct : kQStage) + 15ULL) & ~15ULL;
+    constexpr std::size_t kQStage = static_cast<std::size_t>(16 * HeadGroups) * 512ULL * 2ULL;
+    constexpr std::size_t kBase   = ((kStruct > kQStage ? kStruct : kQStage) + 15ULL) & ~15ULL;
     return reinterpret_cast<CompAddrTable*>(dyn_shared + kBase);
 }
 
@@ -1452,6 +1501,9 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_fp
     const __grid_constant__ Csa2AttnArgs a) {
     static_assert(HeadGroups == 1 || HeadGroups == 2 || HeadGroups == 4);
     static_assert(Stages == 2 || Stages == 3);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    if (a.splits > 1) { cudaTriggerProgrammaticLaunchCompletion(); }
+#endif
     constexpr int Parts   = 4;
     constexpr int Tokens  = 32;
     constexpr int Threads = 32 * Parts * HeadGroups;
@@ -1481,25 +1533,7 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_fp
     __syncthreads();
 
     auto write_empty_row = [&]() {
-        if (a.splits == 1) {
-            const bool has_sink = ctbl.dom.live && (a.attn_sink != nullptr);
-            for (int i = tid; i < 16 * HeadGroups * 64; i += Threads) {
-                const int h = i >> 6;
-                const int d = (i & 63) << 3;
-                common::store_vec(
-                    a.out + (static_cast<std::int64_t>(q_idx) * a.query_heads + head_base + h) * 512 + d,
-                    make_uint4(0U, 0U, 0U, 0U));
-            }
-            if (a.lse_out != nullptr && tid < 16 * HeadGroups) {
-                const int h = head_base + tid;
-                a.lse_out[static_cast<std::int64_t>(q_idx) * a.query_heads + h] =
-                    has_sink ? a.attn_sink[h] : kNegInf;
-            }
-        } else if (tid < 16 * HeadGroups) {
-            const int h = head_base + tid;
-            a.partial_lse[(static_cast<std::int64_t>(q_idx) * a.splits + split) * a.query_heads + h] =
-                kNegInf;
-        }
+        write_empty_row_d512<HeadGroups, Threads>(a, q_idx, head_base, split, ctbl.dom.live, tid);
     };
 
     const int swa_total  = ctbl.dom.live ? (ctbl.dom.hist_count + ctbl.dom.temp_count) : 0;
@@ -1532,8 +1566,8 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_fp
     const int comp_n    = comp_t1 - comp_t0;
     const int comp_span = comp_k1 - comp_k0;
 
-    // 1. Single-burst cp.async<16> of BF16 Q into dyn_shared[0 .. 16*HG*1024),
-    //    overlapped with pre-resolving compressed slot table into ctbl (disjoint!).
+    // 1. Single-burst cp.async<16> of BF16 Q overlapped 100% with resolve_comp_entry,
+    //    then 1-pass in-place register quantization into q_fp8_tmp (2 barriers vs 5-9!)
     auto* q_bf16_smem = reinterpret_cast<__nv_bfloat16*>(dyn_shared);
     for (int i = tid; i < 16 * HeadGroups * 64; i += Threads) {
         const int h = i >> 6;
@@ -1551,11 +1585,9 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_fp
             resolve_comp_entry(a, d_tmp, comp_k0 + i, ctbl.page_off[i], ctbl.in_page[i]);
         }
     }
-
     common::cp_wait<0>();
     __syncthreads();
 
-    // Precompute all 32-token compressed validity bitmasks once (0 extra barriers!).
     if (pre_resolved) {
         for (int ti = warp_id; ti < comp_n; ti += Warps) {
             const int idx       = ti * Tokens + lane;
@@ -1565,55 +1597,75 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_fp
         }
     }
 
-    // 2. Quantize Q to MXFP8 G32 (4x finer scale granularity than G128 -> 0 extra QK cost!)
-    //    one 16-head group at a time using fast BF16x2 arithmetic, then load qf[4][4] + packed 4xG32 qs!
-    auto* q_codes_g  = dyn_shared + static_cast<std::size_t>(16 * HeadGroups) * 512ULL * 2ULL;
-    auto* q_scales_g = q_codes_g + 16 * 512;
-    unsigned qf[4][4];
-    unsigned qs = 0x7F7F7F7FU;
-
+    constexpr int kHeadsPerWarp = (16 * HeadGroups) / Warps; // ALWAYS 4!
+    uint2 q_tmp[kHeadsPerWarp][2];
+    std::uint8_t qs_tmp[kHeadsPerWarp][2];
 #pragma unroll
-    for (int hg_i = 0; hg_i < HeadGroups; ++hg_i) {
-        const int h_off = hg_i * 16;
-        for (int g = warp_id * 4 + (lane >> 3); g < 16 * 16; g += Warps * 4) {
-            const int hl      = g >> 4;
-            const int g32     = g & 15;
-            const int d       = g32 * 32 + (lane & 7) * 4;
-            const uint2 raw   = common::load_vec<uint2>(q_bf16_smem + (h_off + hl) * 512 + d);
-            const unsigned a0 = raw.x & 0x7FFF7FFFU;
-            const unsigned a1 = raw.y & 0x7FFF7FFFU;
-            unsigned am       = max_bf16x2(a0, a1);
-            am                = max_bf16x2(am, __shfl_xor_sync(0xffffffffU, am, 4));
-            am                = max_bf16x2(am, __shfl_xor_sync(0xffffffffU, am, 2));
-            am                = max_bf16x2(am, __shfl_xor_sync(0xffffffffU, am, 1));
+    for (int hi = 0; hi < kHeadsPerWarp; ++hi) {
+        const int h_local            = warp_id * kHeadsPerWarp + hi;
+        const __nv_bfloat16* src_row = q_bf16_smem + h_local * 512;
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int d     = half * 256 + lane * 8;
+            const uint4 raw = common::load_vec<uint4>(src_row + d);
+            unsigned am     = max_bf16x2(max_bf16x2(raw.x & 0x7FFF7FFFU, raw.y & 0x7FFF7FFFU),
+                                         max_bf16x2(raw.z & 0x7FFF7FFFU, raw.w & 0x7FFF7FFFU));
+            am              = max_bf16x2(am, __shfl_xor_sync(0xffffffffU, am, 1));
+            am              = max_bf16x2(am, __shfl_xor_sync(0xffffffffU, am, 2));
             const unsigned amax_u16 = max(am & 0xFFFFU, am >> 16);
             const int exp =
-                (amax_u16 == 0U)
-                    ? 127
-                    : max(0, static_cast<int>(amax_u16 >> 7) - 8 +
-                                 static_cast<int>((amax_u16 & 0x7FU) > 0x60U));
-            if ((lane & 7) == 0) { q_scales_g[g] = static_cast<std::uint8_t>(exp); }
+                (amax_u16 == 0U) ? 127 : max(0, static_cast<int>((amax_u16 + 0x1FU) >> 7) - 8);
+            qs_tmp[hi][half]          = static_cast<std::uint8_t>(exp);
             const unsigned inv16      = static_cast<unsigned>(254 - exp) << 7;
             const unsigned inv_bf16x2 = inv16 | (inv16 << 16);
-            const std::uint32_t lo    = bf16x2_to_e4m3x2_sat(mul_bf16x2_rn(raw.x, inv_bf16x2));
-            const std::uint32_t hi    = bf16x2_to_e4m3x2_sat(mul_bf16x2_rn(raw.y, inv_bf16x2));
-            const int dst_off         = swizzle_fp8_512_dual(hl, d & ~15) + (d & 15);
-            *reinterpret_cast<std::uint32_t*>(q_codes_g + dst_off) = lo | (hi << 16);
+            const std::uint32_t w0 =
+                static_cast<std::uint32_t>(
+                    bf16x2_to_e4m3x2_sat(mul_bf16x2_rn(raw.x, inv_bf16x2))) |
+                (static_cast<std::uint32_t>(
+                     bf16x2_to_e4m3x2_sat(mul_bf16x2_rn(raw.y, inv_bf16x2)))
+                 << 16);
+            const std::uint32_t w1 =
+                static_cast<std::uint32_t>(
+                    bf16x2_to_e4m3x2_sat(mul_bf16x2_rn(raw.z, inv_bf16x2))) |
+                (static_cast<std::uint32_t>(
+                     bf16x2_to_e4m3x2_sat(mul_bf16x2_rn(raw.w, inv_bf16x2)))
+                 << 16);
+            q_tmp[hi][half] = make_uint2(w0, w1);
         }
-        __syncthreads();
-        if (group == hg_i) {
-            const int hl = (lane & 7) + ((lane >> 3) & 1) * 8;
-#pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const int d = part * 128 + k * 32 + (lane >> 4) * 16;
-                common::ldmatrix_x4(qf[k][0], qf[k][1], qf[k][2], qf[k][3],
-                                    common::smem_addr(q_codes_g + swizzle_fp8_512_dual(hl, d)));
-            }
-            qs = *reinterpret_cast<const unsigned*>(q_scales_g + (row + (col & 1) * 8) * 16 +
-                                                    part * 4);
-        }
-        __syncthreads();
     }
+    __syncthreads();
+
+    auto* q_fp8_tmp    = dyn_shared;
+    auto* q_scales_tmp = dyn_shared + static_cast<std::size_t>(16 * HeadGroups) * 512ULL;
+#pragma unroll
+    for (int hi = 0; hi < kHeadsPerWarp; ++hi) {
+        const int h_local = warp_id * kHeadsPerWarp + hi;
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int d       = half * 256 + lane * 8;
+            const int dst_off = swizzle_fp8_512_dual(h_local, d & ~15) + (d & 15);
+            common::store_vec(q_fp8_tmp + dst_off, q_tmp[hi][half]);
+            if ((lane & 3) == 0) {
+                q_scales_tmp[h_local * 16 + half * 8 + (lane >> 2)] = qs_tmp[hi][half];
+            }
+        }
+    }
+    __syncthreads();
+
+    unsigned qf[4][4];
+    {
+        const int hl = group * 16 + (lane & 7) + ((lane >> 3) & 1) * 8;
+        const int d0 = part * 128 + (lane >> 4) * 16;
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int d = d0 + k * 32;
+            common::ldmatrix_x4(qf[k][0], qf[k][1], qf[k][2], qf[k][3],
+                                common::smem_addr(q_fp8_tmp + swizzle_fp8_512_dual(hl, d)));
+        }
+    }
+    const unsigned qs = *reinterpret_cast<const unsigned*>(
+        q_scales_tmp + (group * 16 + row + (col & 1) * 8) * 16 + part * 4);
+    __syncthreads();
 
     float acc[16][4]{};
     // Online softmax state: part 0 maintains rows 0..7 (j=0), part 1 maintains rows 8..15 (j=1)!
@@ -1627,7 +1679,10 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_fp
             if (group == 0) { asm volatile("bar.sync 1, 128;" ::: "memory"); }
             else { asm volatile("bar.sync 2, 128;" ::: "memory"); }
         } else {
-            asm volatile("bar.sync %0, 128;" ::"r"(group + 1) : "memory");
+            if (group == 0) { asm volatile("bar.sync 1, 128;" ::: "memory"); }
+            else if (group == 1) { asm volatile("bar.sync 2, 128;" ::: "memory"); }
+            else if (group == 2) { asm volatile("bar.sync 3, 128;" ::: "memory"); }
+            else { asm volatile("bar.sync 4, 128;" ::: "memory"); }
         }
     };
 
@@ -1732,26 +1787,31 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_fp
         float score[4][4]{};
         const unsigned c_base = common::smem_addr(s.codes[buf]);
 
+        unsigned bf[2][4];
+        common::ldmatrix_x4(bf[0][0], bf[0][1], bf[0][2], bf[0][3],
+                            c_base + static_cast<unsigned>(qk_r0 * 512 + (qk_d0 ^ qk_swiz)));
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
             const int d_off = (qk_d0 + k * 32) ^ qk_swiz;
-            unsigned bf0[4], bf1[4];
-            common::ldmatrix_x4(bf0[0], bf0[1], bf0[2], bf0[3],
-                                c_base + static_cast<unsigned>(qk_r0 * 512 + d_off));
-            common::ldmatrix_x4(bf1[0], bf1[1], bf1[2], bf1[3],
+            common::ldmatrix_x4(bf[1][0], bf[1][1], bf[1][2], bf[1][3],
                                 c_base + static_cast<unsigned>((qk_r0 + 16) * 512 + d_off));
             mma_fp8_e4m3_scaled_ab(score[0][0], score[0][1], score[0][2], score[0][3],
                                    qf[k][0], qf[k][1], qf[k][2], qf[k][3],
-                                   bf0[0], bf0[1], qs, static_cast<unsigned short>(k), ks_pack, 0);
+                                   bf[0][0], bf[0][1], qs, static_cast<unsigned short>(k), ks_pack, 0);
             mma_fp8_e4m3_scaled_ab(score[1][0], score[1][1], score[1][2], score[1][3],
                                    qf[k][0], qf[k][1], qf[k][2], qf[k][3],
-                                   bf0[2], bf0[3], qs, static_cast<unsigned short>(k), ks_pack, 1);
+                                   bf[0][2], bf[0][3], qs, static_cast<unsigned short>(k), ks_pack, 1);
+            if (k + 1 < 4) {
+                const int d_nxt = (qk_d0 + (k + 1) * 32) ^ qk_swiz;
+                common::ldmatrix_x4(bf[0][0], bf[0][1], bf[0][2], bf[0][3],
+                                    c_base + static_cast<unsigned>(qk_r0 * 512 + d_nxt));
+            }
             mma_fp8_e4m3_scaled_ab(score[2][0], score[2][1], score[2][2], score[2][3],
                                    qf[k][0], qf[k][1], qf[k][2], qf[k][3],
-                                   bf1[0], bf1[1], qs, static_cast<unsigned short>(k), ks_pack, 2);
+                                   bf[1][0], bf[1][1], qs, static_cast<unsigned short>(k), ks_pack, 2);
             mma_fp8_e4m3_scaled_ab(score[3][0], score[3][1], score[3][2], score[3][3],
                                    qf[k][0], qf[k][1], qf[k][2], qf[k][3],
-                                   bf1[2], bf1[3], qs, static_cast<unsigned short>(k), ks_pack, 3);
+                                   bf[1][2], bf[1][3], qs, static_cast<unsigned short>(k), ks_pack, 3);
         }
 
         // 2. Cross-part score scatter into disjoint half[0] (j=0) and half[1] (j=1)!
@@ -1798,7 +1858,7 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_fp
             }
             const float alpha =
                 update_csa2_softmax(my_state, common::warp_max<4>(maximum), scale_log2);
-            __syncwarp();
+            unsigned pk[4];
             float sum = 0.0F;
 #pragma unroll
             for (int n = 0; n < 4; ++n) {
@@ -1807,12 +1867,24 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_fp
                 const float p1 = common::exp2_approx_ftz(
                     __fmaf_rn(score[n][1], scale_log2, -my_state.scaled_maximum));
                 sum += p0 + p1;
-                const int c = n * 8 + col * 2;
-                *reinterpret_cast<unsigned*>(s.tile[group].half[part].prob + row * PStride + c) =
-                    common::pack_bf16x2(p0, p1);
+                pk[n] = common::pack_bf16x2(p0, p1);
             }
             my_state.accumulate(alpha, sum);
             if (col == 0) { s.alpha[group * 16 + row + part * 8] = alpha; }
+            // Conflict-free 2-shuffle STS.64 prob write (0 STS & 0 LDS bank conflicts on PStride=48!)
+            auto write_prob_half = [&](unsigned a0, unsigned a1, int t_off) {
+                const unsigned v_swap = __shfl_xor_sync(0xffffffffU, (col < 2) ? a1 : a0, 2);
+                const unsigned va     = (col < 2) ? a0 : v_swap;
+                const unsigned vb     = (col < 2) ? v_swap : a1;
+                const unsigned keep   = (col & 1) ? vb : va;
+                const unsigned send   = (col & 1) ? va : vb;
+                const unsigned recv   = __shfl_xor_sync(0xffffffffU, send, 1);
+                const uint2 out = (col & 1) ? make_uint2(recv, keep) : make_uint2(keep, recv);
+                common::store_vec(s.tile[group].half[part].prob + row * PStride + t_off + col * 4,
+                                  out);
+            };
+            write_prob_half(pk[0], pk[1], 0);
+            write_prob_half(pk[2], pk[3], 16);
         } else {
             // part 2 converts p=0,1; part 3 converts p=2,3 into exact BF16 UE8M0 bits!
             const std::uint32_t w = reinterpret_cast<const std::uint32_t*>(s.scales[buf])[lane];
@@ -1859,10 +1931,7 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_fp
             am          = max_bf16x2(am, __shfl_xor_sync(0xffffffffU, am, 2));
             const unsigned amax_u16 = max(am & 0xFFFFU, am >> 16);
             const int exp =
-                (amax_u16 == 0U)
-                    ? 127
-                    : max(0, static_cast<int>(amax_u16 >> 7) - 8 +
-                                 static_cast<int>((amax_u16 & 0x7FU) > 0x60U));
+                (amax_u16 == 0U) ? 127 : max(0, static_cast<int>((amax_u16 + 0x1FU) >> 7) - 8);
             if (j == 0) { p_sc0 = static_cast<unsigned>(exp); }
             else { p_sc1 = static_cast<unsigned>(exp); }
             const unsigned inv16      = static_cast<unsigned>(254 - exp) << 7;
@@ -1909,47 +1978,58 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_fp
         }
     };
 
-    // Unified pipelined SWA + Comp loop (0 pipeline bubble across SWA -> Comp boundary!)
+    // Cleanly separated SWA (fast 16B aligned load, kills 321us of LDGSTS.32!) +
+    // Hot Comp (pure 16B cp.async 3-stage/2-stage ring, ZERO SWA branches inside Comp!)
     if (pre_resolved || comp_n == 0) {
-        const int total_tiles = swa_n + comp_n;
-        auto stage_unified    = [&](int u_it, int buf) {
-            if (u_it < swa_n) {
-                stage_swa_chunk(swa_k0 + u_it * Tokens, swa_k1, buf);
-            } else {
-                stage_comp_chunk((u_it - swa_n) * Tokens, comp_span, buf, false);
-            }
-        };
-        if constexpr (Stages == 3) {
-            // 3-stage ring buffer: 2 tiles in flight, ONLY ONE CTA-wide __syncthreads() per tile!
-            stage_unified(0, 0);
-            if (total_tiles > 1) { stage_unified(1, 1); }
-            for (int u_it = 0; u_it < total_tiles; ++u_it) {
-                const int buf = u_it % 3;
-                if (u_it + 1 < total_tiles) { common::cp_wait<1>(); }
-                else { common::cp_wait<0>(); }
-                __syncthreads();
-                if (u_it + 2 < total_tiles) {
-                    stage_unified(u_it + 2, (u_it + 2) % 3);
+        if (swa_n > 0) {
+            const QueryDomain d_swa = ctbl.dom;
+            for (int it = 0; it < swa_n; ++it) {
+                const int buf = it & 1;
+                const int k0  = swa_k0 + it * Tokens;
+                if (it > 0) { __syncthreads(); }
+#pragma unroll 1
+                for (int m = 0; m < Tokens / Warps; ++m) {
+                    const int t             = warp_id + m * Warps;
+                    const bool live         = (k0 + t < swa_k1);
+                    const std::uint8_t* src = live ? swa_slot_ptr(a, d_swa, k0 + t) : nullptr;
+                    stage_fp8g128_swa_slot_aligned(s.codes[buf], s.scales[buf], src, live, t, lane);
                 }
-                const std::uint32_t vmask =
-                    (u_it < swa_n) ? s.valid_mask[buf] : ctbl.valid_mask[u_it - swa_n];
+                __syncthreads();
+                const int cnt             = max(0, min(Tokens, swa_k1 - k0));
+                const std::uint32_t vmask = (cnt >= 32) ? 0xffffffffU : ((1U << cnt) - 1U);
                 run_32tok_tile(buf, vmask);
             }
-        } else {
-            // 2-stage double buffer (fits 2 CTAs/SM in 99 KiB SMEM!)
-            stage_unified(0, 0);
-            if (total_tiles > 1) { stage_unified(1, 1); }
-            for (int u_it = 0; u_it < total_tiles; ++u_it) {
-                const int buf = u_it & 1;
-                if (u_it + 1 < total_tiles) { common::cp_wait<1>(); }
-                else { common::cp_wait<0>(); }
-                __syncthreads();
-                const std::uint32_t vmask =
-                    (u_it < swa_n) ? s.valid_mask[buf] : ctbl.valid_mask[u_it - swa_n];
-                run_32tok_tile(buf, vmask);
-                if (u_it + 2 < total_tiles) {
+            if (comp_n > 0) { __syncthreads(); }
+        }
+        if (comp_n > 0) {
+            if constexpr (Stages == 3) {
+                stage_comp_chunk(0, comp_span, 0, false);
+                if (comp_n > 1) { stage_comp_chunk(Tokens, comp_span, 1, false); }
+                int buf = 0;
+                for (int it = 0; it < comp_n; ++it) {
+                    if (it + 1 < comp_n) { common::cp_wait<1>(); }
+                    else { common::cp_wait<0>(); }
                     __syncthreads();
-                    stage_unified(u_it + 2, buf);
+                    if (it + 2 < comp_n) {
+                        const int nxt2 = (buf == 0) ? 2 : (buf == 1 ? 0 : 1);
+                        stage_comp_chunk((it + 2) * Tokens, comp_span, nxt2, false);
+                    }
+                    run_32tok_tile(buf, ctbl.valid_mask[it]);
+                    buf = (buf == 2) ? 0 : (buf + 1);
+                }
+            } else {
+                stage_comp_chunk(0, comp_span, 0, false);
+                if (comp_n > 1) { stage_comp_chunk(Tokens, comp_span, 1, false); }
+                for (int it = 0; it < comp_n; ++it) {
+                    const int buf = it & 1;
+                    if (it + 1 < comp_n) { common::cp_wait<1>(); }
+                    else { common::cp_wait<0>(); }
+                    __syncthreads();
+                    run_32tok_tile(buf, ctbl.valid_mask[it]);
+                    if (it + 2 < comp_n) {
+                        __syncthreads();
+                        stage_comp_chunk((it + 2) * Tokens, comp_span, buf, false);
+                    }
                 }
             }
         }
@@ -1994,6 +2074,9 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_fp
     const int ep_head_base  = (static_cast<int>(blockIdx.x) - ep_q_idx * ep_head_ctas) * (16 * HeadGroups);
     const int ep_first_head = ep_head_base + group * 16;
     const int ep_split      = static_cast<int>(blockIdx.y);
+    if (a.splits == 1 && a.rope_dim > 0) {
+        populate_inv_rope_smem(a, ep_q_idx, reinterpret_cast<float2*>(dyn_shared), tid, Threads);
+    }
     if (part < 2) {
         my_state.finish();
         if (col == 0) {
@@ -2020,30 +2103,8 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_fp
     }
     __syncthreads();
 
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        const int h     = ep_first_head + row + j * 8;
-        const float inv = s.alpha[group * 16 + row + j * 8];
-        __nv_bfloat16* dst_row =
-            (a.splits == 1)
-                ? (a.out + (static_cast<std::int64_t>(ep_q_idx) * a.query_heads + h) * 512)
-                : (a.partial_o +
-                   ((static_cast<std::int64_t>(ep_q_idx) * a.splits + ep_split) * a.query_heads + h) *
-                       512);
-#pragma unroll
-        for (int n = 0; n < 8; ++n) {
-            const int d       = part * 128 + n * 16 + col * 4;
-            const unsigned lo = common::pack_bf16x2(acc[2 * n][2 * j] * inv,
-                                                    acc[2 * n + 1][2 * j] * inv);
-            const unsigned hi = common::pack_bf16x2(acc[2 * n][2 * j + 1] * inv,
-                                                    acc[2 * n + 1][2 * j + 1] * inv);
-            if (a.splits == 1) {
-                store_uint2_streaming(dst_row + d, make_uint2(lo, hi));
-            } else {
-                common::store_vec(dst_row + d, make_uint2(lo, hi));
-            }
-        }
-    }
+    emit_mma_epilogue_layout_b<HeadGroups>(a, acc, s.alpha, dyn_shared, ep_q_idx, ep_first_head,
+                                           ep_split, group, part, row, col, heads_sync);
 }
 
 // ============================================================================
@@ -2119,20 +2180,23 @@ __device__ __forceinline__ void fp8x4_to_bf16x2_pair(unsigned w, unsigned& lo_bf
 
 template <bool IsFp8G128, int HeadGroups>
 struct Csa2HybridP4Storage {
-    static constexpr int Tokens    = 32;
-    static constexpr int PStride   = 40; // 80B = 20 banks -> 0 bank conflicts on ldmatrix_x4!
-    static constexpr int NumScales = IsFp8G128 ? 4 : 16;
+    static constexpr int Tokens       = 32;
+    static constexpr int PStride      = 40; // 80B = 20 banks -> 0 bank conflicts on ldmatrix_x4!
+    static constexpr int SvStride     = 36; // 72B = 18 banks -> 0 bank conflicts on STS.32 & broadcast LDS!
+    static constexpr int NumScales    = IsFp8G128 ? 4 : 16;
+    static constexpr int SwaStages    = (HeadGroups == 4) ? 3 : 2;
+    static constexpr int CompUnpBufs  = (HeadGroups == 4) ? 2 : 1;
 
     union {
         struct {
-            __align__(16) std::uint8_t codes[2][Tokens * 512];            // 32,768 B (2-stage FP8)
-            __align__(16) std::uint8_t scales[2][Tokens * NumScales];     // 256 B / 1,024 B
+            __align__(16) std::uint8_t codes[SwaStages][Tokens * 512];
+            __align__(16) std::uint8_t scales[SwaStages][Tokens * NumScales];
         } swa;
         struct {
-            __align__(16) std::uint8_t codes[Tokens * 512];               // 16,384 B (unpacked Comp FP8)
-            __align__(16) std::uint8_t scales[Tokens * 16];               //    512 B (G32 UE8M0)
-            __align__(16) std::uint8_t raw_codes[2][Tokens * 256];        // 16,384 B (2-stage NVFP4)
-            __align__(16) std::uint8_t raw_scales[2][Tokens * 32];        //  2,048 B (2-stage E4M3)
+            __align__(16) std::uint8_t codes[CompUnpBufs][Tokens * 512];
+            __align__(16) std::uint8_t scales[CompUnpBufs][Tokens * 16];
+            __align__(16) std::uint8_t raw_codes[2][Tokens * 256];
+            __align__(16) std::uint8_t raw_scales[2][Tokens * 32];
         } comp;
     } u;
 
@@ -2148,9 +2212,10 @@ struct Csa2HybridP4Storage {
         };
     } tile[HeadGroups];                                                   // 4,096 B * HeadGroups
 
-    __align__(16) std::uint16_t sv_bf16[HeadGroups][NumScales][Tokens];   // 256/1024 B * HeadGroups
+    __align__(16) std::uint16_t sv_bf16[HeadGroups][NumScales][SvStride];
     float alpha[16 * HeadGroups];                                         // 64 B * HeadGroups
-    std::uint32_t swa_vmask[2];                                           //  8 B
+    std::uint32_t swa_vmask[SwaStages];
+    int loop_meta[4];                                                     // [comp_k0, comp_n, comp_span, 0]
     CompAddrTable ctbl;                                                   // ~2,700 B
 };
 
@@ -2218,25 +2283,7 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_hy
     __syncthreads();
 
     auto write_empty_row = [&]() {
-        if (a.splits == 1) {
-            const bool has_sink = ctbl.dom.live && (a.attn_sink != nullptr);
-            for (int i = tid; i < 16 * HeadGroups * 64; i += Threads) {
-                const int h = i >> 6;
-                const int d = (i & 63) << 3;
-                common::store_vec(
-                    a.out + (static_cast<std::int64_t>(q_idx) * a.query_heads + head_base + h) * 512 + d,
-                    make_uint4(0U, 0U, 0U, 0U));
-            }
-            if (a.lse_out != nullptr && tid < 16 * HeadGroups) {
-                const int h = head_base + tid;
-                a.lse_out[static_cast<std::int64_t>(q_idx) * a.query_heads + h] =
-                    has_sink ? a.attn_sink[h] : kNegInf;
-            }
-        } else if (tid < 16 * HeadGroups) {
-            const int h = head_base + tid;
-            a.partial_lse[(static_cast<std::int64_t>(q_idx) * a.splits + split) * a.query_heads + h] =
-                kNegInf;
-        }
+        write_empty_row_d512<HeadGroups, Threads>(a, q_idx, head_base, split, ctbl.dom.live, tid);
     };
 
     const int swa_total  = ctbl.dom.live ? (ctbl.dom.hist_count + ctbl.dom.temp_count) : 0;
@@ -2359,7 +2406,10 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_hy
             if (group == 0) { asm volatile("bar.sync 1, 128;" ::: "memory"); }
             else { asm volatile("bar.sync 2, 128;" ::: "memory"); }
         } else {
-            asm volatile("bar.sync %0, 128;" ::"r"(group + 1) : "memory");
+            if (group == 0) { asm volatile("bar.sync 1, 128;" ::: "memory"); }
+            else if (group == 1) { asm volatile("bar.sync 2, 128;" ::: "memory"); }
+            else if (group == 2) { asm volatile("bar.sync 3, 128;" ::: "memory"); }
+            else { asm volatile("bar.sync 4, 128;" ::: "memory"); }
         }
     };
     auto p01_sync = [&]() {
@@ -2519,16 +2569,23 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_hy
                 s.sv_bf16[group][p0 + 1][lane] =
                     static_cast<std::uint16_t>(sc1 ? (sc1 << 7) : 0x40U);
             } else {
-                const int g_base = (part - 2) * 8;
-                const uint2 w    = common::load_vec<uint2>(scales_ptr + lane * 16 + g_base);
+                // Coalesced 64x LDS.32 per part (parts 2 & 3) -> 2-token packed STS.32 (0 bank conflicts!)
 #pragma unroll
-                for (int i = 0; i < 4; ++i) {
-                    const unsigned sc0 = (w.x >> (i * 8)) & 0xFFU;
-                    const unsigned sc1 = (w.y >> (i * 8)) & 0xFFU;
-                    s.sv_bf16[group][g_base + i][lane] =
-                        static_cast<std::uint16_t>(sc0 ? (sc0 << 7) : 0x40U);
-                    s.sv_bf16[group][g_base + 4 + i][lane] =
-                        static_cast<std::uint16_t>(sc1 ? (sc1 << 7) : 0x40U);
+                for (int k = 0; k < 2; ++k) {
+                    const int idx         = (part - 2) * 64 + k * 32 + lane;
+                    const std::uint32_t w = reinterpret_cast<const std::uint32_t*>(scales_ptr)[idx];
+                    const int t_idx       = idx >> 2;
+                    const int g_base      = (idx & 3) * 4;
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        const unsigned sc   = (w >> (i * 8)) & 0xFFU;
+                        const unsigned bf16 = sc ? (sc << 7) : 0x40U;
+                        const unsigned oth  = __shfl_xor_sync(0xffffffffU, bf16, 4);
+                        if ((lane & 4) == 0) {
+                            *reinterpret_cast<std::uint32_t*>(
+                                &s.sv_bf16[group][g_base + i][t_idx]) = bf16 | (oth << 16);
+                        }
+                    }
                 }
             }
         }
@@ -2618,12 +2675,21 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_hy
         }
     };
 
+    if (tid == 0) {
+        s.loop_meta[0] = comp_k0;
+        s.loop_meta[1] = comp_n;
+        s.loop_meta[2] = comp_span;
+    }
+    __syncthreads();
+
     if constexpr (IsFp8G128) {
-        // Unified zero-bubble 2-stage cp.async across SWA + Comp for Fp8Group128Ue8m0!
+        // Unified zero-bubble 3-stage (HG=4) / 2-stage (HG=1,2) cp.async across SWA + Comp!
+        constexpr int SwaStages         = Csa2HybridP4Storage<IsFp8G128, HeadGroups>::SwaStages;
         const QueryDomain swa_dom       = ctbl.dom;
         const std::uint8_t* const cbase = a.comp_arena + a.comp_code_off;
         const std::uint8_t* const sbase = a.comp_arena + a.comp_scale_off;
-        const int total_tiles           = swa_n + comp_n;
+        const int total_tiles           = swa_n + s.loop_meta[1];
+        const int c_span                = s.loop_meta[2];
         auto stage_unified              = [&](int u_it, int buf) {
             const int d_lane = lane * 16;
             const int sw0    = d_lane ^ (((warp_id & 7) ^ ((warp_id & 8) >> 2)) << 4);
@@ -2634,18 +2700,32 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_hy
                     const unsigned mask = __ballot_sync(0xffffffffU, k0 + tid < swa_k1);
                     if (tid == 0) { s.swa_vmask[buf] = mask; }
                 }
-#pragma unroll
-                for (int m = 0; m < Tokens / Warps; ++m) {
-                    const int t             = warp_id + m * Warps;
+                for (int t = warp_id; t < Tokens; t += Warps) {
                     const bool live         = (k0 + t < swa_k1);
                     const std::uint8_t* src = live ? swa_slot_ptr(a, swa_dom, k0 + t) : nullptr;
-                    int dst_off;
-                    if constexpr (Warps == 16) { dst_off = t * 512 + sw0; }
-                    else if constexpr (Warps == 8) { dst_off = t * 512 + ((m & 1) ? sw1 : sw0); }
-                    else { dst_off = swizzle_fp8_512_dual(t, d_lane); }
-                    common::cp_async_zfill<16, Cache::cg>(
-                        s.u.swa.codes[buf] + dst_off, live ? (src + d_lane) : nullptr,
-                        live ? 16 : 0);
+                    const unsigned align =
+                        live ? static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(src) & 15U)
+                             : 1U;
+                    if (align == 0U) {
+                        common::cp_async<16, Cache::cg>(
+                            s.u.swa.codes[buf] + swizzle_fp8_512_dual(t, d_lane), src + d_lane);
+                    } else if (align == 8U) {
+#pragma unroll
+                        for (int w = 0; w < 2; ++w) {
+                            const int d       = (w * 32 + lane) << 3;
+                            const int dst_off = swizzle_fp8_512_dual(t, d & ~15) + (d & 15);
+                            common::cp_async<8, Cache::ca>(s.u.swa.codes[buf] + dst_off, src + d);
+                        }
+                    } else {
+#pragma unroll
+                        for (int w = 0; w < 4; ++w) {
+                            const int d       = (w * 32 + lane) << 2;
+                            const int dst_off = swizzle_fp8_512_dual(t, d & ~15) + (d & 15);
+                            common::cp_async_zfill<4, Cache::ca>(
+                                s.u.swa.codes[buf] + dst_off, live ? (src + d) : nullptr,
+                                live ? 4 : 0);
+                        }
+                    }
                     if (lane == 0) {
                         common::cp_async_zfill<4, Cache::ca>(
                             s.u.swa.scales[buf] + t * 4, live ? (src + 512) : nullptr,
@@ -2658,7 +2738,7 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_hy
                 for (int m = 0; m < Tokens / Warps; ++m) {
                     const int t           = warp_id + m * Warps;
                     const int idx         = rel_k0 + t;
-                    const std::uint8_t ip = (idx < comp_span) ? ctbl.in_page[idx] : 0xFFU;
+                    const std::uint8_t ip = (idx < c_span) ? ctbl.in_page[idx] : 0xFFU;
                     const bool ok         = (ip != 0xFFU);
                     const std::uint64_t pb =
                         ok ? (static_cast<std::uint64_t>(ctbl.page_off[idx]) << 8) : 0ULL;
@@ -2682,23 +2762,41 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_hy
             common::cp_commit();
         };
 
-        stage_unified(0, 0);
-        if (total_tiles > 1) { stage_unified(1, 1); }
-        for (int u_it = 0; u_it < total_tiles; ++u_it) {
-            const int buf = u_it & 1;
-            if (u_it + 1 < total_tiles) { common::cp_wait<1>(); }
-            else { common::cp_wait<0>(); }
-            __syncthreads();
-            const std::uint32_t vmask =
-                (u_it < swa_n) ? s.swa_vmask[buf] : ctbl.valid_mask[u_it - swa_n];
-            run_hybrid_tile(s.u.swa.codes[buf], s.u.swa.scales[buf], vmask);
-            if (u_it + 2 < total_tiles) {
+        if constexpr (SwaStages == 3) {
+            stage_unified(0, 0);
+            if (total_tiles > 1) { stage_unified(1, 1); }
+            for (int u_it = 0; u_it < total_tiles; ++u_it) {
+                const int buf = u_it % 3;
+                if (u_it + 1 < total_tiles) { common::cp_wait<1>(); }
+                else { common::cp_wait<0>(); }
                 __syncthreads();
-                stage_unified(u_it + 2, buf);
+                if (u_it + 2 < total_tiles) { stage_unified(u_it + 2, (u_it + 2) % 3); }
+                const std::uint32_t vmask =
+                    (u_it < swa_n) ? s.swa_vmask[buf] : ctbl.valid_mask[u_it - swa_n];
+                run_hybrid_tile(s.u.swa.codes[buf], s.u.swa.scales[buf], vmask);
+            }
+        } else {
+            stage_unified(0, 0);
+            if (total_tiles > 1) { stage_unified(1, 1); }
+            for (int u_it = 0; u_it < total_tiles; ++u_it) {
+                const int buf = u_it & 1;
+                if (u_it + 1 < total_tiles) { common::cp_wait<1>(); }
+                else { common::cp_wait<0>(); }
+                __syncthreads();
+                const std::uint32_t vmask =
+                    (u_it < swa_n) ? s.swa_vmask[buf] : ctbl.valid_mask[u_it - swa_n];
+                run_hybrid_tile(s.u.swa.codes[buf], s.u.swa.scales[buf], vmask);
+                if (u_it + 2 < total_tiles) {
+                    __syncthreads();
+                    stage_unified(u_it + 2, buf);
+                }
             }
         }
     } else {
-        // Loop 1: Zero-loss 2-stage cp.async SWA Fp8G32 directly into swizzled FP8 SMEM!
+        constexpr int SwaStages   = Csa2HybridP4Storage<IsFp8G128, HeadGroups>::SwaStages;
+        constexpr int CompUnpBufs = Csa2HybridP4Storage<IsFp8G128, HeadGroups>::CompUnpBufs;
+
+        // Loop 1: Zero-loss 3-stage (HG=4) / 2-stage (HG=1,2) cp.async SWA Fp8G32!
         if (swa_n > 0) {
             const QueryDomain swa_dom = ctbl.dom;
             auto stage_swa = [&](int k0, int buf) {
@@ -2730,23 +2828,38 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_hy
                 common::cp_commit();
             };
 
-            stage_swa(swa_k0, 0);
-            if (swa_n > 1) { stage_swa(swa_k0 + Tokens, 1); }
-            for (int it = 0; it < swa_n; ++it) {
-                const int buf = it & 1;
-                if (it + 1 < swa_n) { common::cp_wait<1>(); }
-                else { common::cp_wait<0>(); }
-                __syncthreads();
-                run_hybrid_tile(s.u.swa.codes[buf], s.u.swa.scales[buf], s.swa_vmask[buf]);
-                if (it + 2 < swa_n) {
+            if constexpr (SwaStages == 3) {
+                stage_swa(swa_k0, 0);
+                if (swa_n > 1) { stage_swa(swa_k0 + Tokens, 1); }
+                for (int it = 0; it < swa_n; ++it) {
+                    const int buf = it % 3;
+                    if (it + 1 < swa_n) { common::cp_wait<1>(); }
+                    else { common::cp_wait<0>(); }
                     __syncthreads();
-                    stage_swa(swa_k0 + (it + 2) * Tokens, buf);
+                    if (it + 2 < swa_n) { stage_swa(swa_k0 + (it + 2) * Tokens, (it + 2) % 3); }
+                    run_hybrid_tile(s.u.swa.codes[buf], s.u.swa.scales[buf], s.swa_vmask[buf]);
+                }
+            } else {
+                stage_swa(swa_k0, 0);
+                if (swa_n > 1) { stage_swa(swa_k0 + Tokens, 1); }
+                for (int it = 0; it < swa_n; ++it) {
+                    const int buf = it & 1;
+                    if (it + 1 < swa_n) { common::cp_wait<1>(); }
+                    else { common::cp_wait<0>(); }
+                    __syncthreads();
+                    run_hybrid_tile(s.u.swa.codes[buf], s.u.swa.scales[buf], s.swa_vmask[buf]);
+                    if (it + 2 < swa_n) {
+                        __syncthreads();
+                        stage_swa(swa_k0 + (it + 2) * Tokens, buf);
+                    }
                 }
             }
         }
 
-        // Loop 2: 2-stage cp.async raw NVFP4 overlapped with MMA -> branchless single-pass unpack!
-        if (comp_n > 0) {
+        // Loop 2: 2-stage cp.async raw NVFP4 -> 1-sync double-unpacked (HG=4) or 1-buf (HG=1,2)!
+        const int c_n    = s.loop_meta[1];
+        const int c_span = s.loop_meta[2];
+        if (c_n > 0) {
             if (swa_n > 0) { __syncthreads(); }
             auto stage_comp_raw = [&](int rel_k0, int buf) {
                 const std::uint8_t* const c_base = a.comp_arena + a.comp_code_off;
@@ -2755,7 +2868,7 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_hy
                 for (int m = 0; m < Tokens / Warps; ++m) {
                     const int t           = warp_id + m * Warps;
                     const int idx         = rel_k0 + t;
-                    const std::uint8_t ip = (idx < comp_span) ? ctbl.in_page[idx] : 0xFFU;
+                    const std::uint8_t ip = (idx < c_span) ? ctbl.in_page[idx] : 0xFFU;
                     const bool ok         = (ip != 0xFFU);
                     const std::uint64_t pb =
                         ok ? (static_cast<std::uint64_t>(ctbl.page_off[idx]) << 8) : 0ULL;
@@ -2777,7 +2890,7 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_hy
                 common::cp_commit();
             };
 
-            auto unpack_comp_to_fp8 = [&](int buf) {
+            auto unpack_comp_to_fp8 = [&](int raw_buf, int dst_buf) {
                 const int d_lane = lane * 16;
                 const int sw0    = d_lane ^ (((warp_id & 7) ^ ((warp_id & 8) >> 2)) << 4);
                 const int sw1    = d_lane ^ ((((warp_id + 8) & 7) ^ (((warp_id + 8) & 8) >> 2)) << 4);
@@ -2785,13 +2898,14 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_hy
                 for (int m = 0; m < Tokens / Warps; ++m) {
                     const int t           = warp_id + m * Warps;
                     const uint2 pk        = common::load_vec<uint2>(
-                        s.u.comp.raw_codes[buf] + t * 256 + lane * 8);
-                    const unsigned sc_my  = s.u.comp.raw_scales[buf][t * 32 + lane];
+                        s.u.comp.raw_codes[raw_buf] + t * 256 + lane * 8);
+                    const unsigned sc_my  = s.u.comp.raw_scales[raw_buf][t * 32 + lane];
                     const unsigned sc_oth = __shfl_xor_sync(0xffffffffU, sc_my, 1);
                     const unsigned max_e  = max(sc_my, sc_oth) >> 3;
                     const unsigned ue8m0  = 115U + max_e;
                     if ((lane & 1) == 0) {
-                        s.u.comp.scales[t * 16 + (lane >> 1)] = static_cast<std::uint8_t>(ue8m0);
+                        s.u.comp.scales[dst_buf][t * 16 + (lane >> 1)] =
+                            static_cast<std::uint8_t>(ue8m0);
                     }
                     const unsigned inv16  = (139U - max_e) << 7;
                     const unsigned inv_b  = inv16 | (inv16 << 16);
@@ -2803,22 +2917,48 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_hy
                     if constexpr (Warps == 16) { dst_off = t * 512 + sw0; }
                     else if constexpr (Warps == 8) { dst_off = t * 512 + ((m & 1) ? sw1 : sw0); }
                     else { dst_off = swizzle_fp8_512_dual(t, d_lane); }
-                    common::store_vec(s.u.comp.codes + dst_off,
+                    common::store_vec(s.u.comp.codes[dst_buf] + dst_off,
                                       make_uint4(lo8.x, lo8.y, hi8.x, hi8.y));
                 }
             };
 
-            stage_comp_raw(0, 0);
-            if (comp_n > 1) { stage_comp_raw(Tokens, 1); }
-            for (int it = 0; it < comp_n; ++it) {
-                const int buf = it & 1;
-                if (it + 1 < comp_n) { common::cp_wait<1>(); }
-                else { common::cp_wait<0>(); }
+            if constexpr (CompUnpBufs == 2) {
+                // 1 CTA-wide __syncthreads() per tile! Each warp unpacks the exact rows it staged.
+                stage_comp_raw(0, 0);
+                if (c_n > 1) {
+                    stage_comp_raw(Tokens, 1);
+                    common::cp_wait<1>();
+                } else {
+                    common::cp_wait<0>();
+                }
+                unpack_comp_to_fp8(0, 0);
+                if (c_n > 2) { stage_comp_raw(2 * Tokens, 0); }
                 __syncthreads();
-                unpack_comp_to_fp8(buf);
-                __syncthreads();
-                if (it + 2 < comp_n) { stage_comp_raw((it + 2) * Tokens, buf); }
-                run_hybrid_tile(s.u.comp.codes, s.u.comp.scales, ctbl.valid_mask[it]);
+                for (int it = 0; it < c_n; ++it) {
+                    const int buf = it & 1;
+                    run_hybrid_tile(s.u.comp.codes[buf], s.u.comp.scales[buf], ctbl.valid_mask[it]);
+                    if (it + 1 < c_n) {
+                        const int nxt = buf ^ 1;
+                        if (it + 2 < c_n) { common::cp_wait<1>(); }
+                        else { common::cp_wait<0>(); }
+                        unpack_comp_to_fp8(nxt, nxt);
+                        if (it + 3 < c_n) { stage_comp_raw((it + 3) * Tokens, nxt); }
+                        __syncthreads();
+                    }
+                }
+            } else {
+                stage_comp_raw(0, 0);
+                if (c_n > 1) { stage_comp_raw(Tokens, 1); }
+                for (int it = 0; it < c_n; ++it) {
+                    const int buf = it & 1;
+                    if (it + 1 < c_n) { common::cp_wait<1>(); }
+                    else { common::cp_wait<0>(); }
+                    __syncthreads();
+                    unpack_comp_to_fp8(buf, 0);
+                    __syncthreads();
+                    if (it + 2 < c_n) { stage_comp_raw((it + 2) * Tokens, buf); }
+                    run_hybrid_tile(s.u.comp.codes[0], s.u.comp.scales[0], ctbl.valid_mask[it]);
+                }
             }
         }
     }
@@ -2830,6 +2970,9 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_hy
     const int ep_head_base  = (static_cast<int>(blockIdx.x) - ep_q_idx * ep_head_ctas) * (16 * HeadGroups);
     const int ep_first_head = ep_head_base + group * 16;
     const int ep_split      = static_cast<int>(blockIdx.y);
+    if (a.splits == 1 && a.rope_dim > 0) {
+        populate_inv_rope_smem(a, ep_q_idx, reinterpret_cast<float2*>(dyn_shared), tid, Threads);
+    }
     if (part < 2) {
         my_state.finish();
         if (col == 0) {
@@ -2856,33 +2999,15 @@ __global__ __launch_bounds__(128 * HeadGroups, MinBlocks) void csa2_attention_hy
     }
     __syncthreads();
 
-#pragma unroll
-    for (int j = 0; j < 2; ++j) {
-        const int h     = ep_first_head + row + j * 8;
-        const float inv = s.alpha[group * 16 + row + j * 8];
-        __nv_bfloat16* dst_row =
-            (a.splits == 1)
-                ? (a.out + (static_cast<std::int64_t>(ep_q_idx) * a.query_heads + h) * 512)
-                : (a.partial_o +
-                   ((static_cast<std::int64_t>(ep_q_idx) * a.splits + ep_split) * a.query_heads + h) *
-                       512);
-#pragma unroll
-        for (int n = 0; n < 8; ++n) {
-            const int d       = part * 128 + n * 16 + col * 4;
-            const unsigned lo = common::pack_bf16x2(acc[2 * n][2 * j] * inv,
-                                                    acc[2 * n + 1][2 * j] * inv);
-            const unsigned hi = common::pack_bf16x2(acc[2 * n][2 * j + 1] * inv,
-                                                    acc[2 * n + 1][2 * j + 1] * inv);
-            if (a.splits == 1) {
-                store_uint2_streaming(dst_row + d, make_uint2(lo, hi));
-            } else {
-                common::store_vec(dst_row + d, make_uint2(lo, hi));
-            }
-        }
-    }
+    emit_mma_epilogue_layout_b<HeadGroups>(a, acc, s.alpha, dyn_shared, ep_q_idx, ep_first_head,
+                                           ep_split, group, part, row, col, heads_sync);
 }
 
+} // namespace ninfer::ops::sm12x_attn::csa2
 
+#include "shared/sm12x/attention/csa2/attention_fast_p4.cuh"
+
+namespace ninfer::ops::sm12x_attn::csa2 {
 
 // ============================================================================
 // Ultra-Fast Warp-Per-Head Split-KV Reduction Kernel (ZERO SMEM, ZERO __syncthreads()):
@@ -2980,16 +3105,346 @@ __global__ __launch_bounds__(32 * WarpsPerCta) void csa2_split_merge_d512_kernel
         }
     }
 
-    common::store_vec(a.out + row_id * 512 + d0,
-                      make_uint4(common::pack_bf16x2(a0[0] * inv, a0[1] * inv),
-                                 common::pack_bf16x2(a0[2] * inv, a0[3] * inv),
-                                 common::pack_bf16x2(a0[4] * inv, a0[5] * inv),
-                                 common::pack_bf16x2(a0[6] * inv, a0[7] * inv)));
-    common::store_vec(a.out + row_id * 512 + d1,
-                      make_uint4(common::pack_bf16x2(a1[0] * inv, a1[1] * inv),
-                                 common::pack_bf16x2(a1[2] * inv, a1[3] * inv),
-                                 common::pack_bf16x2(a1[4] * inv, a1[5] * inv),
-                                 common::pack_bf16x2(a1[6] * inv, a1[7] * inv)));
+    // Apply inv scale and optional tail inverse_rope ONCE in registers!
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        a0[i] *= inv;
+        a1[i] *= inv;
+    }
+    if (a.rope_dim > 0 && inv != 0.0F) {
+        const int qpos = a.positions[q_idx];
+        if (d0 >= a.rope_offset) {
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const float2 cs = compute_inv_rope_cs(a, qpos, (d0 + 2 * p - a.rope_offset) >> 1);
+                apply_inv_rope_pair(a0[2 * p], a0[2 * p + 1], cs);
+            }
+        }
+        if (d1 >= a.rope_offset) {
+#pragma unroll
+            for (int p = 0; p < 4; ++p) {
+                const float2 cs = compute_inv_rope_cs(a, qpos, (d1 + 2 * p - a.rope_offset) >> 1);
+                apply_inv_rope_pair(a1[2 * p], a1[2 * p + 1], cs);
+            }
+        }
+    }
+
+    if (a.out != nullptr || a.pkt_bf16 != nullptr) {
+        const uint4 p0 = make_uint4(common::pack_bf16x2(a0[0], a0[1]),
+                                    common::pack_bf16x2(a0[2], a0[3]),
+                                    common::pack_bf16x2(a0[4], a0[5]),
+                                    common::pack_bf16x2(a0[6], a0[7]));
+        const uint4 p1 = make_uint4(common::pack_bf16x2(a1[0], a1[1]),
+                                    common::pack_bf16x2(a1[2], a1[3]),
+                                    common::pack_bf16x2(a1[4], a1[5]),
+                                    common::pack_bf16x2(a1[6], a1[7]));
+        if (a.out != nullptr) {
+            store_u128_streaming(a.out + row_id * 512 + d0, p0);
+            store_u128_streaming(a.out + row_id * 512 + d1, p1);
+        }
+        if (a.pkt_bf16 != nullptr) {
+            store_u128_streaming(a.pkt_bf16 + row_id * 512 + d0, p0);
+            store_u128_streaming(a.pkt_bf16 + row_id * 512 + d1, p1);
+        }
+    }
+
+    if (a.pkt_kind == kCsa2PktNone) { return; }
+
+    if (a.pkt_kind == kCsa2PktMxfp8) {
+        auto* sc_out = static_cast<std::uint8_t*>(a.pkt_scales);
+        auto emit_half = [&](const float (&v)[8], int d_off) {
+            float amax = 0.0F;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { amax = fmaxf(amax, fabsf(v[i])); }
+            amax          = common::warp_max<4>(amax);
+            const auto sc = common::fp8_ue8m0_scale(amax);
+            if ((lane & 3) == 0) { sc_out[row_id * 16 + (d_off >> 5)] = sc.scale; }
+            const std::uint32_t c0 = common::fp8_quant_code2(v[0], v[1], sc.inverse_scale);
+            const std::uint32_t c1 = common::fp8_quant_code2(v[2], v[3], sc.inverse_scale);
+            const std::uint32_t c2 = common::fp8_quant_code2(v[4], v[5], sc.inverse_scale);
+            const std::uint32_t c3 = common::fp8_quant_code2(v[6], v[7], sc.inverse_scale);
+            store_u64_streaming(a.pkt_codes + row_id * 512 + d_off,
+                                make_uint2(c0 | (c1 << 16), c2 | (c3 << 16)));
+        };
+        emit_half(a0, d0);
+        emit_half(a1, d1);
+    } else if (a.pkt_kind == kCsa2PktFp8Block) {
+        auto* sc_out      = static_cast<float*>(a.pkt_scales);
+        const int pkt_tok = q_idx * a.pkt_groups + (h / a.pkt_heads_per_tok);
+        const int h_in    = h % a.pkt_heads_per_tok;
+        auto emit_half    = [&](const float (&v)[8], int d_off) {
+            float amax = 0.0F;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) { amax = fmaxf(amax, fabsf(v[i])); }
+            amax              = common::warp_max<16>(amax);
+            const float scale = (amax > 0.0F) ? fmaxf(amax / 448.0F, 1.0e-30F) : 0.0F;
+            const float inv_s = (scale > 0.0F) ? (1.0F / scale) : 0.0F;
+            if ((lane & 15) == 0) {
+                const int kb = h_in * 4 + (d_off >> 7);
+                sc_out[static_cast<std::int64_t>(kb) * a.pkt_tokens + pkt_tok] = scale;
+            }
+            const std::uint32_t c0 = common::fp8_quant_code2(v[0], v[1], inv_s);
+            const std::uint32_t c1 = common::fp8_quant_code2(v[2], v[3], inv_s);
+            const std::uint32_t c2 = common::fp8_quant_code2(v[4], v[5], inv_s);
+            const std::uint32_t c3 = common::fp8_quant_code2(v[6], v[7], inv_s);
+            store_u64_streaming(a.pkt_codes + row_id * 512 + d_off,
+                                make_uint2(c0 | (c1 << 16), c2 | (c3 << 16)));
+        };
+        emit_half(a0, d0);
+        emit_half(a1, d1);
+    } else if (a.pkt_kind == kCsa2PktFp8Row) {
+        // Single-head packet token (pkt_heads_per_tok == 1): 1 warp == 1 packet token!
+        float amax = 0.0F;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { amax = fmaxf(amax, fmaxf(fabsf(a0[i]), fabsf(a1[i]))); }
+        amax              = common::warp_max<32>(amax);
+        const float scale = (amax > 0.0F) ? fmaxf(amax / 448.0F, 1.0e-30F) : 0.0F;
+        const float inv_s = (scale > 0.0F) ? (1.0F / scale) : 0.0F;
+        if (lane == 0) { static_cast<float*>(a.pkt_scales)[row_id] = scale; }
+        auto emit_row = [&](const float (&v)[8], int d_off) {
+            const std::uint32_t c0 = common::fp8_quant_code2(v[0], v[1], inv_s);
+            const std::uint32_t c1 = common::fp8_quant_code2(v[2], v[3], inv_s);
+            const std::uint32_t c2 = common::fp8_quant_code2(v[4], v[5], inv_s);
+            const std::uint32_t c3 = common::fp8_quant_code2(v[6], v[7], inv_s);
+            store_u64_streaming(a.pkt_codes + row_id * 512 + d_off,
+                                make_uint2(c0 | (c1 << 16), c2 | (c3 << 16)));
+        };
+        emit_row(a0, d0);
+        emit_row(a1, d1);
+    }
+}
+
+// Multi-head Fp8Row Split-KV merge kernel: 1 CTA per packet token (e.g. K_g = 4096 => 8 warps = 8 heads!).
+// Zero intermediate BF16 round-trip, fused inverse_rope + Fp8RowA8 quantization + PDL overlap!
+template <int WarpsPerCta>
+__global__ __launch_bounds__(32 * WarpsPerCta, 2) void csa2_split_merge_fp8_row_d512_kernel(
+    const __grid_constant__ Csa2AttnArgs a) {
+    __shared__ float s_warp_max[WarpsPerCta];
+    __shared__ float s_row_scale;
+    __shared__ float2 s_rope_cs[64];
+
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int warp    = tid >> 5;
+    const int lane    = tid & 31;
+    const int pkt_tok = static_cast<int>(blockIdx.x);
+    if (pkt_tok >= a.pkt_tokens) { return; }
+
+    const int q_idx     = pkt_tok / a.pkt_groups;
+    const int g         = pkt_tok - q_idx * a.pkt_groups;
+    const int h_base    = g * a.pkt_heads_per_tok;
+    const int d0        = lane * 8;
+    const int d1        = 256 + lane * 8;
+    const bool q_live   = is_query_live_fast(a, q_idx);
+    const bool has_sink = (a.attn_sink != nullptr) && q_live;
+
+    if (a.rope_dim > 0 && q_live && (a.rope_dim >> 1) <= 64) {
+        populate_inv_rope_smem(a, q_idx, s_rope_cs, tid, 32 * WarpsPerCta);
+    }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaGridDependencySynchronize();
+#endif
+    if (a.rope_dim > 0 && q_live && (a.rope_dim >> 1) <= 64) { __syncthreads(); }
+
+    auto merge_one_head = [&](int h, float (&o0)[8], float (&o1)[8]) {
+        const float sink_val = has_sink ? a.attn_sink[h] : kNegInf;
+        const bool in_range  = (lane < a.splits);
+        const std::int64_t lse_base =
+            static_cast<std::int64_t>(q_idx) * a.splits * a.query_heads + h;
+        const float lse_s =
+            in_range ? a.partial_lse[lse_base + static_cast<std::int64_t>(lane) * a.query_heads]
+                     : kNegInf;
+        const float max_kv = common::warp_max<32>(lse_s);
+        const float m_all  = fmaxf(max_kv, sink_val);
+        float w            = 0.0F;
+        if (in_range && isfinite(lse_s) && isfinite(m_all)) { w = expf(lse_s - m_all); }
+        const unsigned amask = __ballot_sync(0xffffffffU, w > 0.0F);
+        float denom          = common::warp_sum<32>(w);
+        if (has_sink && isfinite(m_all)) { denom += expf(sink_val - m_all); }
+        const float inv = (isfinite(m_all) && denom > 0.0F) ? __frcp_rn(denom) : 0.0F;
+
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            o0[i] = 0.0F;
+            o1[i] = 0.0F;
+        }
+        if (amask != 0U) {
+            const std::int64_t o_row_base =
+                (static_cast<std::int64_t>(q_idx) * a.splits * a.query_heads + h) * 512LL;
+            const std::int64_t split_stride = static_cast<std::int64_t>(a.query_heads) * 512LL;
+            auto acc8 = [&](const uint4& raw, float ws, float (&dst)[8]) {
+                const float2 f0 = common::bf16x2_bits_to_float2(raw.x);
+                const float2 f1 = common::bf16x2_bits_to_float2(raw.y);
+                const float2 f2 = common::bf16x2_bits_to_float2(raw.z);
+                const float2 f3 = common::bf16x2_bits_to_float2(raw.w);
+                dst[0] = fmaf(ws, f0.x, dst[0]); dst[1] = fmaf(ws, f0.y, dst[1]);
+                dst[2] = fmaf(ws, f1.x, dst[2]); dst[3] = fmaf(ws, f1.y, dst[3]);
+                dst[4] = fmaf(ws, f2.x, dst[4]); dst[5] = fmaf(ws, f2.y, dst[5]);
+                dst[6] = fmaf(ws, f3.x, dst[6]); dst[7] = fmaf(ws, f3.y, dst[7]);
+            };
+            unsigned bits = amask;
+            while (bits != 0U) {
+                const int s0 = __ffs(bits) - 1;
+                bits &= bits - 1U;
+                const float ws0 = __shfl_sync(0xffffffffU, w, s0);
+                const auto* p0 =
+                    a.partial_o + o_row_base + static_cast<std::int64_t>(s0) * split_stride;
+                const uint4 v0a = common::load_vec<uint4>(p0 + d0);
+                const uint4 v0b = common::load_vec<uint4>(p0 + d1);
+                if (bits != 0U) {
+                    const int s1 = __ffs(bits) - 1;
+                    bits &= bits - 1U;
+                    const float ws1 = __shfl_sync(0xffffffffU, w, s1);
+                    const auto* p1 =
+                        a.partial_o + o_row_base + static_cast<std::int64_t>(s1) * split_stride;
+                    const uint4 v1a = common::load_vec<uint4>(p1 + d0);
+                    const uint4 v1b = common::load_vec<uint4>(p1 + d1);
+                    acc8(v0a, ws0, o0);
+                    acc8(v0b, ws0, o1);
+                    acc8(v1a, ws1, o0);
+                    acc8(v1b, ws1, o1);
+                } else {
+                    acc8(v0a, ws0, o0);
+                    acc8(v0b, ws0, o1);
+                }
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            o0[i] *= inv;
+            o1[i] *= inv;
+        }
+        if (a.rope_dim > 0 && inv != 0.0F) {
+            const bool cached = ((a.rope_dim >> 1) <= 64);
+            const int qpos    = cached ? 0 : a.positions[q_idx];
+            if (d0 >= a.rope_offset) {
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const int pair  = (d0 + 2 * p - a.rope_offset) >> 1;
+                    const float2 cs = cached ? s_rope_cs[pair] : compute_inv_rope_cs(a, qpos, pair);
+                    apply_inv_rope_pair(o0[2 * p], o0[2 * p + 1], cs);
+                }
+            }
+            if (d1 >= a.rope_offset) {
+#pragma unroll
+                for (int p = 0; p < 4; ++p) {
+                    const int pair  = (d1 + 2 * p - a.rope_offset) >> 1;
+                    const float2 cs = cached ? s_rope_cs[pair] : compute_inv_rope_cs(a, qpos, pair);
+                    apply_inv_rope_pair(o1[2 * p], o1[2 * p + 1], cs);
+                }
+            }
+        }
+    };
+
+    if (a.pkt_heads_per_tok == WarpsPerCta) {
+        // Fast single-pass register-cached path (e.g. K_g = 4096 => 8 heads = 8 warps!)
+        const int h = h_base + warp;
+        float o0[8], o1[8];
+        merge_one_head(h, o0, o1);
+
+        const std::int64_t row_id = static_cast<std::int64_t>(q_idx) * a.query_heads + h;
+        if (a.out != nullptr || a.pkt_bf16 != nullptr) {
+            const uint4 p0 = make_uint4(common::pack_bf16x2(o0[0], o0[1]),
+                                        common::pack_bf16x2(o0[2], o0[3]),
+                                        common::pack_bf16x2(o0[4], o0[5]),
+                                        common::pack_bf16x2(o0[6], o0[7]));
+            const uint4 p1 = make_uint4(common::pack_bf16x2(o1[0], o1[1]),
+                                        common::pack_bf16x2(o1[2], o1[3]),
+                                        common::pack_bf16x2(o1[4], o1[5]),
+                                        common::pack_bf16x2(o1[6], o1[7]));
+            if (a.out != nullptr) {
+                store_u128_streaming(a.out + row_id * 512 + d0, p0);
+                store_u128_streaming(a.out + row_id * 512 + d1, p1);
+            }
+            if (a.pkt_bf16 != nullptr) {
+                store_u128_streaming(a.pkt_bf16 + row_id * 512 + d0, p0);
+                store_u128_streaming(a.pkt_bf16 + row_id * 512 + d1, p1);
+            }
+        }
+
+        float amax = 0.0F;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { amax = fmaxf(amax, fmaxf(fabsf(o0[i]), fabsf(o1[i]))); }
+        amax = common::warp_max<32>(amax);
+        if (lane == 0) { s_warp_max[warp] = amax; }
+        __syncthreads();
+        if (tid == 0) {
+            float m = s_warp_max[0];
+#pragma unroll
+            for (int w = 1; w < WarpsPerCta; ++w) { m = fmaxf(m, s_warp_max[w]); }
+            const float scale                        = (m > 0.0F) ? fmaxf(m / 448.0F, 1.0e-30F) : 0.0F;
+            s_row_scale                              = scale;
+            static_cast<float*>(a.pkt_scales)[pkt_tok] = scale;
+        }
+        __syncthreads();
+        const float inv_s = (s_row_scale > 0.0F) ? (1.0F / s_row_scale) : 0.0F;
+        auto emit8 = [&](const float (&v)[8], int d_off) {
+            const std::uint32_t c0 = common::fp8_quant_code2(v[0], v[1], inv_s);
+            const std::uint32_t c1 = common::fp8_quant_code2(v[2], v[3], inv_s);
+            const std::uint32_t c2 = common::fp8_quant_code2(v[4], v[5], inv_s);
+            const std::uint32_t c3 = common::fp8_quant_code2(v[6], v[7], inv_s);
+            store_u64_streaming(a.pkt_codes + row_id * 512 + d_off,
+                                make_uint2(c0 | (c1 << 16), c2 | (c3 << 16)));
+        };
+        emit8(o0, d0);
+        emit8(o1, d1);
+        return;
+    }
+
+    // General path when pkt_heads_per_tok != WarpsPerCta (e.g. 2, 4, 16, 32, 64)
+    float wmax = 0.0F;
+    for (int hh = warp; hh < a.pkt_heads_per_tok; hh += WarpsPerCta) {
+        float o0[8], o1[8];
+        merge_one_head(h_base + hh, o0, o1);
+        const std::int64_t row_id = static_cast<std::int64_t>(q_idx) * a.query_heads + h_base + hh;
+        if (a.out != nullptr || a.pkt_bf16 != nullptr) {
+            const uint4 p0 = make_uint4(common::pack_bf16x2(o0[0], o0[1]),
+                                        common::pack_bf16x2(o0[2], o0[3]),
+                                        common::pack_bf16x2(o0[4], o0[5]),
+                                        common::pack_bf16x2(o0[6], o0[7]));
+            const uint4 p1 = make_uint4(common::pack_bf16x2(o1[0], o1[1]),
+                                        common::pack_bf16x2(o1[2], o1[3]),
+                                        common::pack_bf16x2(o1[4], o1[5]),
+                                        common::pack_bf16x2(o1[6], o1[7]));
+            if (a.out != nullptr) {
+                store_u128_streaming(a.out + row_id * 512 + d0, p0);
+                store_u128_streaming(a.out + row_id * 512 + d1, p1);
+            }
+            if (a.pkt_bf16 != nullptr) {
+                store_u128_streaming(a.pkt_bf16 + row_id * 512 + d0, p0);
+                store_u128_streaming(a.pkt_bf16 + row_id * 512 + d1, p1);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { wmax = fmaxf(wmax, fmaxf(fabsf(o0[i]), fabsf(o1[i]))); }
+    }
+    wmax = common::warp_max<32>(wmax);
+    if (lane == 0) { s_warp_max[warp] = wmax; }
+    __syncthreads();
+    if (tid == 0) {
+        float m = s_warp_max[0];
+#pragma unroll
+        for (int w = 1; w < WarpsPerCta; ++w) { m = fmaxf(m, s_warp_max[w]); }
+        const float scale                        = (m > 0.0F) ? fmaxf(m / 448.0F, 1.0e-30F) : 0.0F;
+        s_row_scale                              = scale;
+        static_cast<float*>(a.pkt_scales)[pkt_tok] = scale;
+    }
+    __syncthreads();
+    const float inv_s = (s_row_scale > 0.0F) ? (1.0F / s_row_scale) : 0.0F;
+    for (int hh = warp; hh < a.pkt_heads_per_tok; hh += WarpsPerCta) {
+        float o0[8], o1[8];
+        merge_one_head(h_base + hh, o0, o1);
+        const std::int64_t row_id = static_cast<std::int64_t>(q_idx) * a.query_heads + h_base + hh;
+        auto emit8 = [&](const float (&v)[8], int d_off) {
+            const std::uint32_t c0 = common::fp8_quant_code2(v[0], v[1], inv_s);
+            const std::uint32_t c1 = common::fp8_quant_code2(v[2], v[3], inv_s);
+            const std::uint32_t c2 = common::fp8_quant_code2(v[4], v[5], inv_s);
+            const std::uint32_t c3 = common::fp8_quant_code2(v[6], v[7], inv_s);
+            store_u64_streaming(a.pkt_codes + row_id * 512 + d_off,
+                                make_uint2(c0 | (c1 << 16), c2 | (c3 << 16)));
+        };
+        emit8(o0, d0);
+        emit8(o1, d1);
+    }
 }
 
 } // namespace ninfer::ops::sm12x_attn::csa2

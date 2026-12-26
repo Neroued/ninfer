@@ -1,8 +1,10 @@
 #include "../common/test_support.h"
+#include "common/activation_packet_encoding.h"
 #include "common/testing/attention/csa2_reference.h"
 #include "common/testing/base/reference.h"
 #include "ninfer/context/schema.h"
 #include "ninfer/core/execution_arena.h"
+#include "ninfer/ops/activation_packet.h"
 #include "ninfer/ops/attention/csa2.h"
 #include "ninfer/ops/attention/dense.h"
 
@@ -920,6 +922,9 @@ AttnRunOutput run_and_verify_attention(const DeviceContext& dev, const AttnTestS
 
     if (verify_against_ref && total_q > 0) {
         const auto o_err = compare_bf16_vs_f64(res.out_bf16, res.ref_out_f64);
+        INFO("seed=", sp.seed, " ragged=", sp.is_ragged, " cp=", sp.cp_rank, "/", sp.cp_size,
+             " swa_q=", static_cast<int>(sp.fmt.swa_kv_quant),
+             " comp_q=", static_cast<int>(sp.fmt.compressed_kv_quant), " total_q=", total_q);
         CHECK(o_err.rel_l2 < sp.tol_rel_l2);
         // Check LSE row-by-row (allowing exact -inf match on empty/inert rows)
         for (std::size_t i = 0; i < res.lse_f32.size(); ++i) {
@@ -1451,4 +1456,700 @@ TEST_CASE("csa2_attention: epilogue inverse_rope (DCP=1 & DCP=2) and out_packet 
                         partial_lse.tensor(DType::FP32, {Hq, total_q, 2}), mo_t, exec);
     CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
     CHECK(compare_bf16_vs_f64(merged_o.download(), ref_full_out).rel_l2 < 0.02);
+}
+
+namespace {
+
+double decode_fp8_e4m3_host(std::uint8_t b) {
+    const int sign = (b >> 7) & 1;
+    const int exp  = (b >> 3) & 0xF;
+    const int man  = b & 0x7;
+    if (exp == 15 && man == 7) { return std::numeric_limits<double>::quiet_NaN(); }
+    double val = 0.0;
+    if (exp == 0) {
+        val = std::ldexp(static_cast<double>(man) / 8.0, -6);
+    } else {
+        val = std::ldexp(1.0 + static_cast<double>(man) / 8.0, exp - 7);
+    }
+    return sign ? -val : val;
+}
+
+double decode_ue8m0_host(std::uint8_t sc) {
+    return sc == 0 ? std::ldexp(1.0, -127) : std::ldexp(1.0, static_cast<int>(sc) - 127);
+}
+
+std::vector<double> decode_packet_to_f64(const std::vector<std::uint8_t>& raw, std::uint32_t kind,
+                                         std::int32_t k, std::int32_t tokens) {
+    const std::size_t elems = static_cast<std::size_t>(k) * static_cast<std::size_t>(tokens);
+    std::vector<double> out(elems, 0.0);
+    if (kind == kPktTagBf16Copy) {
+        for (std::size_t i = 0; i < elems; ++i) {
+            std::uint16_t bits = 0;
+            std::memcpy(&bits, raw.data() + i * 2, 2);
+            out[i] = static_cast<double>(bf16_bits_to_float(bits));
+        }
+        return out;
+    }
+    const auto sub = compute_standard_packet_subbuffers(kind, tokens, k);
+    if (kind == kPktTagFp8RowA8) {
+        for (std::int32_t t = 0; t < tokens; ++t) {
+            float sc = 0.0F;
+            std::memcpy(&sc, raw.data() + sub.scale_offset + static_cast<std::size_t>(t) * 4, 4);
+            for (std::int32_t j = 0; j < k; ++j) {
+                const std::size_t idx = static_cast<std::size_t>(t) * k + j;
+                out[idx]              = decode_fp8_e4m3_host(raw[idx]) * static_cast<double>(sc);
+            }
+        }
+    } else if (kind == kPktTagMxfp8A8) {
+        const std::int32_t g_per_row = k / 32;
+        for (std::int32_t t = 0; t < tokens; ++t) {
+            for (std::int32_t g = 0; g < g_per_row; ++g) {
+                const double sc = decode_ue8m0_host(
+                    raw[sub.scale_offset + static_cast<std::size_t>(t) * g_per_row + g]);
+                for (int i = 0; i < 32; ++i) {
+                    const std::size_t idx = static_cast<std::size_t>(t) * k + g * 32 + i;
+                    out[idx]              = decode_fp8_e4m3_host(raw[idx]) * sc;
+                }
+            }
+        }
+    } else if (kind == kPktTagFp8BlockA8) {
+        const std::int32_t b_per_row = k / 128;
+        for (std::int32_t t = 0; t < tokens; ++t) {
+            for (std::int32_t b = 0; b < b_per_row; ++b) {
+                float sc = 0.0F;
+                const std::size_t sc_idx =
+                    static_cast<std::size_t>(b) * static_cast<std::size_t>(tokens) + t;
+                std::memcpy(&sc, raw.data() + sub.scale_offset + sc_idx * 4, 4);
+                for (int i = 0; i < 128; ++i) {
+                    const std::size_t idx = static_cast<std::size_t>(t) * k + b * 128 + i;
+                    out[idx]              = decode_fp8_e4m3_host(raw[idx]) * static_cast<double>(sc);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+double rel_l2_f64(std::span<const double> got, std::span<const double> ref) {
+    REQUIRE(got.size() == ref.size());
+    double diff_sq = 0.0, ref_sq = 0.0;
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        const double d = got[i] - ref[i];
+        diff_sq += d * d;
+        ref_sq += ref[i] * ref[i];
+    }
+    return std::sqrt(diff_sq / (ref_sq + 1e-20));
+}
+
+} // namespace
+
+// ============================================================================
+// 9. Long-context pos=1M inverse_rope (theta + inv_freq + attention_scale)
+//    across split_merge, hybrid_p4, fp8_g128_p4, SWA-only, and general fallback!
+// ============================================================================
+TEST_CASE("csa2_attention: pos=1M inverse_rope across all MMA paths, split_merge & general fallback") {
+    DeviceContext dev(0);
+    const auto exec = dev.compute_view();
+
+    struct InvRopeCase {
+        Csa2KvFormat fmt;
+        std::int32_t Hq;
+        std::int32_t D;
+        std::int32_t rope_dim;
+        std::int32_t ratio;
+        bool is_ragged;
+        bool use_inv_freq;
+        std::vector<std::int32_t> seq_lens;
+        std::vector<std::int32_t> frontiers; // Around 1M!
+    };
+
+    const std::vector<InvRopeCase> cases = {
+        // 1. Decode B=1 T=1 (Split-KV -> split_merge) at pos=1,048,576, theta-only, native_fp4_fp8
+        {Csa2KvFormat::native_fp4_fp8(), 64, 512, 64, 2, false, false, {1}, {1048576}},
+        // 2. Decode B=1 T=1 (Split-KV -> split_merge) at pos=1,048,576, YaRN inv_freq, fp8_g128_unified
+        {Csa2KvFormat::fp8_g128_unified(), 64, 512, 64, 2, false, true, {1}, {1048576}},
+        // 3. Verify B=8 T=6 (Q=48 -> hybrid_p4 / fp8_g128_p4!) at pos=1,048,570
+        {Csa2KvFormat::native_fp4_fp8(), 64, 512, 64, 2, false, true,
+         {6, 6, 5, 6, 6, 4, 6, 6}, {1048570, 524288, 131072, 1048500, 65536, 1000, 262144, 1048576}},
+        {Csa2KvFormat::fp8_g128_unified(), 64, 512, 64, 2, false, false,
+         {6, 6, 5, 6, 6, 4, 6, 6}, {1048570, 524288, 131072, 1048500, 65536, 1000, 262144, 1048576}},
+        // 4. Ragged Q=100 (>= 2*48 -> hybrid_p4<2,2> & fp8_g128_p4) + empty trailing segment
+        {Csa2KvFormat::native_fp4_fp8(), 64, 512, 64, 2, true, false, {52, 48, 0}, {1048500, 500000, 0}},
+        // 5. SWA-only (compress_ratio=0) native_fp4_fp8 (verifies fixed Fp8Group32Ue8m0 dispatch!)
+        {Csa2KvFormat::native_fp4_fp8(), 64, 512, 64, 0, false, true, {4, 2}, {1048576, 100}},
+        // 6. General fallback (Hq=4, D=128, rope_dim=32) at pos=1,048,576
+        {Csa2KvFormat::native_fp4_fp8(), 4, 128, 32, 2, false, true, {3, 2}, {1048576, 50000}},
+    };
+
+    for (std::size_t ci = 0; ci < cases.size(); ++ci) {
+        const auto& tc = cases[ci];
+        CAPTURE(ci);
+        Csa2Geometry geom{};
+        geom.query_heads    = tc.Hq;
+        geom.head_dim       = tc.D;
+        geom.rope_dim       = tc.rope_dim;
+        geom.compress_ratio = tc.ratio;
+        geom.index_topk     = 32; // Fast CPU FP64 golden reference while covering all tiles!
+        if (tc.D == 128) {
+            geom.window_size    = 16;
+            geom.swa_ring_slots = 22;
+            geom.index_topk     = 16;
+        }
+
+        const std::int32_t B     = static_cast<std::int32_t>(tc.seq_lens.size());
+        const std::size_t slot_b = tc.fmt.swa_slot_bytes(tc.D);
+        std::vector<std::int32_t> cu(B + 1, 0);
+        std::int32_t max_sl = 0;
+        for (int s = 0; s < B; ++s) {
+            cu[s + 1] = cu[s] + tc.seq_lens[s];
+            max_sl    = std::max(max_sl, tc.seq_lens[s]);
+        }
+        const std::int32_t T       = tc.is_ragged ? 1 : std::max(1, max_sl);
+        const std::int32_t total_q = tc.is_ragged ? cu.back() : (T * B);
+
+        // SWA ring + temp_swa
+        auto ring = SwaRingFixture::create(B, geom.swa_ring_slots, tc.D, tc.fmt.swa_kv_quant, 0, 1);
+        DevBuf<std::uint8_t> temp_swa(static_cast<std::size_t>(total_q) * slot_b);
+        DevBuf<std::int32_t> pos(static_cast<std::size_t>(total_q));
+        std::fill(pos.host.begin(), pos.host.end(), -1);
+        for (int s = 0; s < B; ++s) {
+            const int F    = tc.frontiers[s];
+            const int h_lo = std::max(0, F - geom.swa_ring_slots);
+            if (F > h_lo) {
+                const int h_cnt = F - h_lo;
+                std::vector<std::uint8_t> ht(static_cast<std::size_t>(h_cnt) * slot_b);
+                std::vector<std::int32_t> hp(h_cnt);
+                for (int k = 0; k < h_cnt; ++k) {
+                    hp[k] = h_lo + k;
+                    std::vector<double> v(tc.D);
+                    for (int d = 0; d < tc.D; ++d) {
+                        v[d] = uniform_f32(static_cast<std::uint64_t>(s * 5000 + k * tc.D + d),
+                                           7100ULL + ci, -0.7F, 0.7F);
+                    }
+                    csa2_encode_swa_slot(v, tc.fmt.swa_kv_quant,
+                                         std::span(ht).subspan(k * slot_b, slot_b));
+                }
+                reference_csa2_swa_commit_host(ring.host_ring(s), ht, hp, h_cnt,
+                                               geom.swa_ring_slots, slot_b, 0, 1, ring.host_ring(s));
+            }
+            const int base_q = tc.is_ragged ? cu[s] : (s * T);
+            for (int t = 0; t < tc.seq_lens[s]; ++t) {
+                pos.host[base_q + t] = F + t;
+                std::vector<double> v(tc.D);
+                for (int d = 0; d < tc.D; ++d) {
+                    v[d] = uniform_f32(static_cast<std::uint64_t>(s * 9000 + t * tc.D + d),
+                                       7200ULL + ci, -0.7F, 0.7F);
+                }
+                csa2_encode_swa_slot(v, tc.fmt.swa_kv_quant,
+                                     std::span(temp_swa.host).subspan((base_q + t) * slot_b, slot_b));
+            }
+        }
+        ring.arena.upload();
+        temp_swa.upload();
+        pos.upload();
+
+        // Compact compressed KV track (only slots 0..top_k-1 populated, still valid at pos=1M!)
+        const bool use_comp = (tc.ratio > 0);
+        const std::uint32_t spp = use_comp ? (tc.fmt.page_tokens / static_cast<std::uint32_t>(tc.ratio)) : 16U;
+        const std::uint32_t pages = std::max<std::uint32_t>(2U, (static_cast<std::uint32_t>(geom.index_topk) + spp - 1U) / spp);
+        auto comp = CompressedTrackFixture::create(tc.fmt, tc.D, geom.index_dim, std::max(1, tc.ratio), 0, 1, B, pages);
+        std::vector<std::int32_t> h_trows(B);
+        std::iota(h_trows.begin(), h_trows.end(), 0);
+        DevBuf<std::int32_t> d_trows(h_trows);
+        std::vector<std::vector<double>> seq_comp_f64(B);
+        DevBuf<std::int32_t> d_sel_ids(static_cast<std::size_t>(total_q) * geom.index_topk);
+        DevBuf<std::int32_t> d_sel_cnt(static_cast<std::size_t>(total_q));
+        std::fill(d_sel_ids.host.begin(), d_sel_ids.host.end(), -1);
+        std::fill(d_sel_cnt.host.begin(), d_sel_cnt.host.end(), 0);
+        if (use_comp) {
+            for (int s = 0; s < B; ++s) {
+                seq_comp_f64[s].assign(static_cast<std::size_t>(geom.index_topk) * tc.D, 0.0);
+                std::vector<double> rv(tc.D);
+                for (int sl = 0; sl < geom.index_topk; ++sl) {
+                    for (int d = 0; d < tc.D; ++d) {
+                        rv[d] = uniform_f32(static_cast<std::uint64_t>(s * 70000 + sl * tc.D + d),
+                                            7300ULL + ci, -0.6F, 0.6F);
+                    }
+                    comp.write_slot(s, sl, rv, std::span<double>(seq_comp_f64[s]).subspan(sl * tc.D, tc.D));
+                }
+                const int base_q = tc.is_ragged ? cu[s] : (s * T);
+                for (int t = 0; t < tc.seq_lens[s]; ++t) {
+                    const int qi          = base_q + t;
+                    d_sel_cnt.host[qi]    = geom.index_topk;
+                    for (int k = 0; k < geom.index_topk; ++k) {
+                        d_sel_ids.host[static_cast<std::size_t>(qi) * geom.index_topk + k] = k;
+                    }
+                }
+            }
+            comp.arena.upload();
+            d_sel_ids.upload();
+            d_sel_cnt.upload();
+        }
+
+        std::vector<float> h_inv_freq(static_cast<std::size_t>(tc.rope_dim / 2));
+        for (int p = 0; p < tc.rope_dim / 2; ++p) {
+            h_inv_freq[p] = std::pow(160000.0F, -2.0F * p / static_cast<float>(tc.rope_dim)) * 0.75F;
+        }
+        DevBuf<float> d_inv_freq(h_inv_freq);
+        Tensor inv_freq_t = d_inv_freq.tensor(DType::FP32, {tc.rope_dim / 2});
+        RopeSpec inv_rope{};
+        inv_rope.layout          = RopeLayout::Interleaved;
+        inv_rope.rotary_dim      = tc.rope_dim;
+        inv_rope.rotary_offset   = tc.D - tc.rope_dim;
+        inv_rope.theta           = 160000.0F;
+        inv_rope.attention_scale = 1.13F;
+        inv_rope.inv_freq        = tc.use_inv_freq ? &inv_freq_t : nullptr;
+        inv_rope.inverse         = true;
+
+        DevBuf<std::uint16_t> d_query(
+            make_host_bf16(static_cast<std::size_t>(total_q) * tc.Hq * tc.D, 7400ULL + ci, 0.4F));
+        DevBuf<std::uint16_t> d_out(static_cast<std::size_t>(total_q) * tc.Hq * tc.D);
+        const std::size_t ws_cap =
+            tc.is_ragged
+                ? csa2_attention_ragged_workspace_capacity_bytes(geom, tc.fmt, total_q, total_q, B, B)
+                : csa2_attention_workspace_capacity_bytes(geom, tc.fmt, B, T, T);
+        DeviceBuffer ws_buf(0, std::max<std::size_t>(256, ws_cap));
+        WorkspaceArena ws(ws_buf.span());
+
+        Csa2TempSwaBuffer tb{
+            tc.is_ragged ? temp_swa.tensor(DType::U8, {static_cast<std::int32_t>(slot_b), total_q})
+                         : temp_swa.tensor(DType::U8, {static_cast<std::int32_t>(slot_b), T, B}),
+            tc.D, tc.fmt.swa_kv_quant};
+        Csa2CompressedTrackBinding cbind = comp.binding();
+        Csa2IndexerSelection sel{};
+        if (use_comp) {
+            sel.slot_ids    = tc.is_ragged ? d_sel_ids.tensor(DType::I32, {geom.index_topk, total_q})
+                                           : d_sel_ids.tensor(DType::I32, {geom.index_topk, T, B});
+            sel.slot_counts = tc.is_ragged ? d_sel_cnt.tensor(DType::I32, {total_q})
+                                           : d_sel_cnt.tensor(DType::I32, {T, B});
+        }
+        Csa2AttentionOptions opts{};
+        opts.inverse_rope = &inv_rope;
+
+        if (tc.is_ragged) {
+            DevBuf<std::int32_t> d_cu(cu);
+            RaggedBatchView rb{d_cu.tensor(DType::I32, {B + 1}), d_trows.tensor(DType::I32, {B}),
+                               pos.tensor(DType::I32, {total_q}), B, total_q, max_sl};
+            Tensor o_t = d_out.tensor(DType::BF16, {tc.D, tc.Hq, total_q});
+            csa2_attention(d_query.tensor(DType::BF16, {tc.D, tc.Hq, total_q}), ring.view(), tb,
+                           use_comp ? &cbind : nullptr, use_comp ? &sel : nullptr, rb, geom, tc.fmt,
+                           ws, o_t, exec, opts);
+        } else {
+            DevBuf<std::int32_t> d_val(tc.seq_lens);
+            Tensor o_t = d_out.tensor(DType::BF16, {tc.D, tc.Hq, T, B});
+            csa2_attention(d_query.tensor(DType::BF16, {tc.D, tc.Hq, T, B}), ring.view(), tb,
+                           use_comp ? &cbind : nullptr, use_comp ? &sel : nullptr,
+                           pos.tensor(DType::I32, {T, B}), d_val.tensor(DType::I32, {B}),
+                           d_trows.tensor(DType::I32, {B}), geom, tc.fmt, ws, o_t, exec, opts);
+        }
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+        const auto got_o = d_out.download();
+
+        std::vector<double> ref_out(static_cast<std::size_t>(total_q) * tc.Hq * tc.D, 0.0);
+        for (int s = 0; s < B; ++s) {
+            const int slen = tc.seq_lens[s];
+            if (slen == 0) { continue; }
+            const int base_q = tc.is_ragged ? cu[s] : (s * T);
+            std::vector<double> q_seq(static_cast<std::size_t>(slen) * tc.Hq * tc.D);
+            for (std::size_t i = 0; i < q_seq.size(); ++i) {
+                q_seq[i] = bf16_bits_to_float(
+                    d_query.host[static_cast<std::size_t>(base_q) * tc.Hq * tc.D + i]);
+            }
+            std::vector<double> o_seq, l_seq;
+            reference_csa2_attention_seq_f64(
+                q_seq, ring.host_ring(s), tc.frontiers[s],
+                std::span<const std::uint8_t>(temp_swa.host)
+                    .subspan(static_cast<std::size_t>(base_q) * slot_b,
+                             static_cast<std::size_t>(slen) * slot_b),
+                std::span<const std::int32_t>(pos.host).subspan(base_q, slen),
+                use_comp ? std::span<const double>(seq_comp_f64[s]) : std::span<const double>{},
+                use_comp ? std::span<const std::int32_t>(d_sel_ids.host)
+                               .subspan(static_cast<std::size_t>(base_q) * geom.index_topk,
+                                        static_cast<std::size_t>(slen) * geom.index_topk)
+                         : std::span<const std::int32_t>{},
+                use_comp ? std::span<const std::int32_t>(d_sel_cnt.host).subspan(base_q, slen)
+                         : std::span<const std::int32_t>{},
+                {}, 0, false, geom, tc.fmt.swa_kv_quant, 0, 1, 0.0, o_seq, l_seq, &inv_rope,
+                tc.use_inv_freq ? std::span<const float>(h_inv_freq) : std::span<const float>{});
+            std::copy(o_seq.begin(), o_seq.end(),
+                      ref_out.begin() + static_cast<std::ptrdiff_t>(
+                                            static_cast<std::size_t>(base_q) * tc.Hq * tc.D));
+        }
+        const auto err = compare_bf16_vs_f64(got_o, ref_out);
+        CHECK(err.rel_l2 < 0.02);
+    }
+}
+
+// ============================================================================
+// 10. DCP=1 Fused Epilogue `out_packet` (Fp8RowA8, Mxfp8A8, Fp8BlockA8,
+//     Bf16Alias, Bf16Copy): +/- inverse_rope, empty vs non-empty `out`,
+//     Batched (splits>1 & splits==1) & Ragged, General fallback, CUDA Graph!
+// ============================================================================
+TEST_CASE("csa2_attention: fused out_packet (all tags, +/- inverse_rope, empty out, Batched/Ragged, Graph)") {
+    DeviceContext dev(0);
+    const auto exec = dev.compute_view();
+
+    struct PktCase {
+        Csa2KvFormat fmt;
+        std::uint32_t tag;
+        std::int32_t Hq;
+        std::int32_t D;
+        std::int32_t pkt_k;
+        bool is_ragged;
+        bool with_inv_rope;
+        bool empty_out;
+        bool require_bf16;
+        bool alias_bf16;
+        std::vector<std::int32_t> seq_lens;
+        std::vector<std::int32_t> frontiers;
+    };
+
+    const std::vector<PktCase> cases = {
+        // B=1 T=1 (splits>1 -> split_merge_fp8_row & split_merge): Fp8RowA8 & Mxfp8A8 with empty out + inverse_rope!
+        {Csa2KvFormat::native_fp4_fp8(), kPktTagFp8RowA8, 64, 512, 4096, false, true, true, false, false, {1}, {1048576}},
+        {Csa2KvFormat::fp8_g128_unified(), kPktTagMxfp8A8, 64, 512, 4096, false, true, true, false, false, {1}, {1048576}},
+        {Csa2KvFormat::native_fp4_fp8(), kPktTagFp8BlockA8, 64, 512, 4096, false, false, true, false, false, {1}, {400}},
+        // B=1 T=1 with non-empty out + Fp8RowA8 K=512 (single-head) & K=8192 & K=32768
+        {Csa2KvFormat::native_fp4_fp8(), kPktTagFp8RowA8, 64, 512, 512, false, true, false, true, true, {1}, {300}},
+        {Csa2KvFormat::fp8_g128_unified(), kPktTagFp8RowA8, 64, 512, 32768, false, true, true, false, false, {1}, {300}},
+        // B=8 T=6 (Q=48 -> hybrid_p4 & fp8_g128_p4): Fp8RowA8 + Mxfp8A8, empty out + non-empty out, with inert cols!
+        {Csa2KvFormat::native_fp4_fp8(), kPktTagFp8RowA8, 64, 512, 4096, false, true, true, false, false,
+         {6, 4, 0, 6, 6, 5, 6, 6}, {500, 200, 0, 800, 300, 100, 400, 600}},
+        {Csa2KvFormat::fp8_g128_unified(), kPktTagFp8RowA8, 64, 512, 4096, false, true, false, false, true,
+         {6, 4, 0, 6, 6, 5, 6, 6}, {500, 200, 0, 800, 300, 100, 400, 600}},
+        {Csa2KvFormat::native_fp4_fp8(), kPktTagMxfp8A8, 64, 512, 4096, false, true, true, false, false,
+         {6, 6, 6, 6, 6, 6, 6, 6}, {500, 200, 100, 800, 300, 150, 400, 600}},
+        {Csa2KvFormat::fp8_g128_unified(), kPktTagMxfp8A8, 64, 512, 4096, false, false, false, true, false,
+         {6, 6, 6, 6, 6, 6, 6, 6}, {500, 200, 100, 800, 300, 150, 400, 600}},
+        // Ragged Q=100 (>= 2*48) + empty trailing segment: Fp8RowA8 + Mxfp8A8 with empty out!
+        {Csa2KvFormat::native_fp4_fp8(), kPktTagFp8RowA8, 64, 512, 4096, true, true, true, false, false,
+         {52, 48, 0}, {1048500, 200, 0}},
+        {Csa2KvFormat::fp8_g128_unified(), kPktTagMxfp8A8, 64, 512, 4096, true, true, true, false, false,
+         {52, 48, 0}, {1048500, 200, 0}},
+        // Bf16Alias & Bf16Copy
+        {Csa2KvFormat::native_fp4_fp8(), kPktTagBf16Alias, 64, 512, 4096, false, true, false, true, true, {4, 2}, {200, 50}},
+        {Csa2KvFormat::fp8_g128_unified(), kPktTagBf16Copy, 64, 512, 4096, true, true, false, true, false, {5, 3}, {200, 50}},
+        // General fallback (Hq=4, D=128) with Fp8RowA8 (multi-head K=512) & Mxfp8A8 (K=256)
+        {Csa2KvFormat::native_fp4_fp8(), kPktTagFp8RowA8, 4, 128, 512, false, true, true, false, false, {3, 2}, {60, 20}},
+        {Csa2KvFormat::fp8_g128_unified(), kPktTagMxfp8A8, 4, 128, 256, true, true, true, false, false, {4, 2}, {60, 20}},
+    };
+
+    for (std::size_t ci = 0; ci < cases.size(); ++ci) {
+        const auto& tc = cases[ci];
+        CAPTURE(ci);
+        Csa2Geometry geom{};
+        geom.query_heads    = tc.Hq;
+        geom.head_dim       = tc.D;
+        geom.rope_dim       = (tc.D == 512) ? 64 : 32;
+        geom.compress_ratio = 2;
+        geom.index_topk     = (tc.D == 512) ? 32 : 16;
+        if (tc.D == 128) {
+            geom.window_size    = 16;
+            geom.swa_ring_slots = 22;
+        }
+
+        const std::int32_t B     = static_cast<std::int32_t>(tc.seq_lens.size());
+        const std::size_t slot_b = tc.fmt.swa_slot_bytes(tc.D);
+        std::vector<std::int32_t> cu(B + 1, 0);
+        std::int32_t max_sl = 0;
+        for (int s = 0; s < B; ++s) {
+            cu[s + 1] = cu[s] + tc.seq_lens[s];
+            max_sl    = std::max(max_sl, tc.seq_lens[s]);
+        }
+        const std::int32_t T       = tc.is_ragged ? 1 : std::max(1, max_sl);
+        const std::int32_t total_q = tc.is_ragged ? cu.back() : (T * B);
+        const std::int32_t groups  = (tc.Hq * tc.D) / tc.pkt_k;
+        const std::int32_t ptoks   = groups * total_q;
+
+        auto ring = SwaRingFixture::create(B, geom.swa_ring_slots, tc.D, tc.fmt.swa_kv_quant, 0, 1);
+        DevBuf<std::uint8_t> temp_swa(static_cast<std::size_t>(total_q) * slot_b);
+        DevBuf<std::int32_t> pos(static_cast<std::size_t>(total_q));
+        std::fill(pos.host.begin(), pos.host.end(), -1);
+        for (int s = 0; s < B; ++s) {
+            const int F    = tc.frontiers[s];
+            const int h_lo = std::max(0, F - geom.swa_ring_slots);
+            if (F > h_lo) {
+                const int h_cnt = F - h_lo;
+                std::vector<std::uint8_t> ht(static_cast<std::size_t>(h_cnt) * slot_b);
+                std::vector<std::int32_t> hp(h_cnt);
+                for (int k = 0; k < h_cnt; ++k) {
+                    hp[k] = h_lo + k;
+                    std::vector<double> v(tc.D);
+                    for (int d = 0; d < tc.D; ++d) {
+                        v[d] = uniform_f32(static_cast<std::uint64_t>(s * 4000 + k * tc.D + d),
+                                           8100ULL + ci, -0.7F, 0.7F);
+                    }
+                    csa2_encode_swa_slot(v, tc.fmt.swa_kv_quant,
+                                         std::span(ht).subspan(k * slot_b, slot_b));
+                }
+                reference_csa2_swa_commit_host(ring.host_ring(s), ht, hp, h_cnt,
+                                               geom.swa_ring_slots, slot_b, 0, 1, ring.host_ring(s));
+            }
+            const int base_q = tc.is_ragged ? cu[s] : (s * T);
+            for (int t = 0; t < tc.seq_lens[s]; ++t) {
+                pos.host[base_q + t] = F + t;
+                std::vector<double> v(tc.D);
+                for (int d = 0; d < tc.D; ++d) {
+                    v[d] = uniform_f32(static_cast<std::uint64_t>(s * 8000 + t * tc.D + d),
+                                       8200ULL + ci, -0.7F, 0.7F);
+                }
+                csa2_encode_swa_slot(v, tc.fmt.swa_kv_quant,
+                                     std::span(temp_swa.host).subspan((base_q + t) * slot_b, slot_b));
+            }
+        }
+        ring.arena.upload();
+        temp_swa.upload();
+        pos.upload();
+
+        const std::uint32_t spp   = tc.fmt.page_tokens / 2U;
+        const std::uint32_t pages = std::max<std::uint32_t>(
+            2U, (static_cast<std::uint32_t>(geom.index_topk) + spp - 1U) / spp);
+        auto comp = CompressedTrackFixture::create(tc.fmt, tc.D, geom.index_dim, 2, 0, 1, B, pages);
+        std::vector<std::int32_t> h_trows(B);
+        std::iota(h_trows.begin(), h_trows.end(), 0);
+        DevBuf<std::int32_t> d_trows(h_trows);
+        std::vector<std::vector<double>> seq_comp_f64(B);
+        DevBuf<std::int32_t> d_sel_ids(static_cast<std::size_t>(total_q) * geom.index_topk);
+        DevBuf<std::int32_t> d_sel_cnt(static_cast<std::size_t>(total_q));
+        std::fill(d_sel_ids.host.begin(), d_sel_ids.host.end(), -1);
+        std::fill(d_sel_cnt.host.begin(), d_sel_cnt.host.end(), 0);
+        for (int s = 0; s < B; ++s) {
+            seq_comp_f64[s].assign(static_cast<std::size_t>(geom.index_topk) * tc.D, 0.0);
+            std::vector<double> rv(tc.D);
+            for (int sl = 0; sl < geom.index_topk; ++sl) {
+                for (int d = 0; d < tc.D; ++d) {
+                    rv[d] = uniform_f32(static_cast<std::uint64_t>(s * 60000 + sl * tc.D + d),
+                                        8300ULL + ci, -0.6F, 0.6F);
+                }
+                comp.write_slot(s, sl, rv, std::span<double>(seq_comp_f64[s]).subspan(sl * tc.D, tc.D));
+            }
+            const int base_q = tc.is_ragged ? cu[s] : (s * T);
+            for (int t = 0; t < tc.seq_lens[s]; ++t) {
+                const int qi       = base_q + t;
+                d_sel_cnt.host[qi] = geom.index_topk;
+                for (int k = 0; k < geom.index_topk; ++k) {
+                    d_sel_ids.host[static_cast<std::size_t>(qi) * geom.index_topk + k] = k;
+                }
+            }
+        }
+        comp.arena.upload();
+        d_sel_ids.upload();
+        d_sel_cnt.upload();
+
+        RopeSpec inv_rope{};
+        inv_rope.layout        = RopeLayout::Interleaved;
+        inv_rope.rotary_dim    = geom.rope_dim;
+        inv_rope.rotary_offset = tc.D - geom.rope_dim;
+        inv_rope.theta         = 160000.0F;
+        inv_rope.inverse       = true;
+
+        DevBuf<std::uint16_t> d_query(
+            make_host_bf16(static_cast<std::size_t>(total_q) * tc.Hq * tc.D, 8400ULL + ci, 0.4F));
+        DevBuf<std::uint16_t> d_out(static_cast<std::size_t>(total_q) * tc.Hq * tc.D);
+        const std::size_t ws_cap =
+            tc.is_ragged
+                ? csa2_attention_ragged_workspace_capacity_bytes(geom, tc.fmt, total_q, total_q, B, B)
+                : csa2_attention_workspace_capacity_bytes(geom, tc.fmt, B, T, T);
+        DeviceBuffer ws_buf(0, std::max<std::size_t>(256, ws_cap));
+        WorkspaceArena ws(ws_buf.span());
+
+        const std::size_t bf16_bytes = static_cast<std::size_t>(tc.pkt_k) * ptoks * 2ULL;
+        const bool is_bf16_tag = (tc.tag == kPktTagBf16Alias || tc.tag == kPktTagBf16Copy);
+        const auto sub         = is_bf16_tag ? PacketSubBuffers{}
+                                             : compute_standard_packet_subbuffers(tc.tag, ptoks, tc.pkt_k);
+        const std::size_t pkt_bytes =
+            (tc.tag == kPktTagBf16Alias)
+                ? 0ULL
+                : (tc.tag == kPktTagBf16Copy
+                       ? bf16_bytes
+                       : sub.quant_bytes + ((tc.require_bf16 && !tc.alias_bf16) ? bf16_bytes : 0ULL));
+
+        ActivationPacketPlan plan{};
+        plan.packet_bytes        = pkt_bytes;
+        plan.opaque_encoding_tag = encode_packet_tag(tc.tag);
+        plan.aliases_bf16        = tc.alias_bf16;
+        plan.requires_bf16       = tc.require_bf16;
+
+        DevBuf<std::uint8_t> pkt_storage(std::max<std::size_t>(256, pkt_bytes));
+        std::fill(pkt_storage.host.begin(), pkt_storage.host.end(), 0xA5U);
+        pkt_storage.upload();
+
+        ActivationPacket pkt{};
+        pkt.opaque_storage      = pkt_bytes > 0 ? pkt_storage.span().subspan(0, pkt_bytes) : MemorySpan{};
+        pkt.opaque_encoding_tag = plan.opaque_encoding_tag;
+        pkt.k                   = tc.pkt_k;
+        pkt.tokens              = ptoks;
+
+        Csa2TempSwaBuffer tb{
+            tc.is_ragged ? temp_swa.tensor(DType::U8, {static_cast<std::int32_t>(slot_b), total_q})
+                         : temp_swa.tensor(DType::U8, {static_cast<std::int32_t>(slot_b), T, B}),
+            tc.D, tc.fmt.swa_kv_quant};
+        Csa2CompressedTrackBinding cbind = comp.binding();
+        Csa2IndexerSelection sel{
+            tc.is_ragged ? d_sel_ids.tensor(DType::I32, {geom.index_topk, total_q})
+                         : d_sel_ids.tensor(DType::I32, {geom.index_topk, T, B}),
+            tc.is_ragged ? d_sel_cnt.tensor(DType::I32, {total_q})
+                         : d_sel_cnt.tensor(DType::I32, {T, B}),
+            {}, nullptr, nullptr};
+
+        Csa2AttentionOptions opts{};
+        opts.inverse_rope = tc.with_inv_rope ? &inv_rope : nullptr;
+        opts.out_plan     = &plan;
+        opts.out_packet   = &pkt;
+
+        Tensor o_t = tc.empty_out
+                         ? Tensor{}
+                         : (tc.is_ragged ? d_out.tensor(DType::BF16, {tc.D, tc.Hq, total_q})
+                                         : d_out.tensor(DType::BF16, {tc.D, tc.Hq, T, B}));
+        if (tc.is_ragged) {
+            DevBuf<std::int32_t> d_cu(cu);
+            RaggedBatchView rb{d_cu.tensor(DType::I32, {B + 1}), d_trows.tensor(DType::I32, {B}),
+                               pos.tensor(DType::I32, {total_q}), B, total_q, max_sl};
+            csa2_attention(d_query.tensor(DType::BF16, {tc.D, tc.Hq, total_q}), ring.view(), tb,
+                           &cbind, &sel, rb, geom, tc.fmt, ws, o_t, exec, opts);
+        } else {
+            DevBuf<std::int32_t> d_val(tc.seq_lens);
+            csa2_attention(d_query.tensor(DType::BF16, {tc.D, tc.Hq, T, B}), ring.view(), tb,
+                           &cbind, &sel, pos.tensor(DType::I32, {T, B}),
+                           d_val.tensor(DType::I32, {B}), d_trows.tensor(DType::I32, {B}), geom,
+                           tc.fmt, ws, o_t, exec, opts);
+        }
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+
+        // FP64 golden reference
+        std::vector<double> ref_out(static_cast<std::size_t>(total_q) * tc.Hq * tc.D, 0.0);
+        for (int s = 0; s < B; ++s) {
+            const int slen = tc.seq_lens[s];
+            if (slen == 0) { continue; }
+            const int base_q = tc.is_ragged ? cu[s] : (s * T);
+            std::vector<double> q_seq(static_cast<std::size_t>(slen) * tc.Hq * tc.D);
+            for (std::size_t i = 0; i < q_seq.size(); ++i) {
+                q_seq[i] = bf16_bits_to_float(
+                    d_query.host[static_cast<std::size_t>(base_q) * tc.Hq * tc.D + i]);
+            }
+            std::vector<double> o_seq, l_seq;
+            reference_csa2_attention_seq_f64(
+                q_seq, ring.host_ring(s), tc.frontiers[s],
+                std::span<const std::uint8_t>(temp_swa.host)
+                    .subspan(static_cast<std::size_t>(base_q) * slot_b,
+                             static_cast<std::size_t>(slen) * slot_b),
+                std::span<const std::int32_t>(pos.host).subspan(base_q, slen),
+                std::span<const double>(seq_comp_f64[s]),
+                std::span<const std::int32_t>(d_sel_ids.host)
+                    .subspan(static_cast<std::size_t>(base_q) * geom.index_topk,
+                             static_cast<std::size_t>(slen) * geom.index_topk),
+                std::span<const std::int32_t>(d_sel_cnt.host).subspan(base_q, slen), {}, 0, false,
+                geom, tc.fmt.swa_kv_quant, 0, 1, 0.0, o_seq, l_seq,
+                tc.with_inv_rope ? &inv_rope : nullptr);
+            std::copy(o_seq.begin(), o_seq.end(),
+                      ref_out.begin() + static_cast<std::ptrdiff_t>(
+                                            static_cast<std::size_t>(base_q) * tc.Hq * tc.D));
+        }
+
+        if (!tc.empty_out) {
+            const auto got_bf16 = d_out.download();
+            CHECK(compare_bf16_vs_f64(got_bf16, ref_out).rel_l2 < 0.02);
+        }
+        if (tc.tag == kPktTagBf16Alias) {
+            CHECK(pkt.bf16_view.data == o_t.data);
+        } else {
+            const auto got_raw = pkt_storage.download();
+            const auto dec_pkt = decode_packet_to_f64(got_raw, tc.tag, tc.pkt_k, ptoks);
+            const double rl2   = rel_l2_f64(dec_pkt, ref_out);
+            // BF16 copy matches unquantized FP64 <= 0.02; FP8 E4M3 quantized packets carry
+            // an inherent ~0.026 3-bit-mantissa floor on uniform activations (checked <= 0.035).
+            CHECK(rl2 < (is_bf16_tag ? 0.02 : 0.035));
+            if (tc.require_bf16 && !tc.alias_bf16 && !is_bf16_tag) {
+                CHECK(pkt.bf16_view.data != nullptr);
+                std::vector<std::uint16_t> copy_bf16(ref_out.size());
+                std::memcpy(copy_bf16.data(), got_raw.data() + sub.quant_bytes, bf16_bytes);
+                CHECK(compare_bf16_vs_f64(copy_bf16, ref_out).rel_l2 < 0.02);
+            }
+        }
+    }
+
+    // CUDA Graph capture + multi-replay with fused inverse_rope + out_packet (empty out!)
+    for (const std::uint32_t tag : {kPktTagFp8RowA8, kPktTagMxfp8A8}) {
+        const Csa2Geometry geom{};
+        const auto fmt           = Csa2KvFormat::native_fp4_fp8();
+        const std::int32_t B = 2, T = 6, Hq = geom.query_heads, D = geom.head_dim;
+        const std::int32_t total_q = B * T;
+        const std::int32_t pkt_k   = 4096;
+        const std::int32_t ptoks   = 8 * total_q;
+        const std::size_t slot_b   = fmt.swa_slot_bytes(D);
+
+        auto ring = SwaRingFixture::create(B, geom.swa_ring_slots, D, fmt.swa_kv_quant, 0, 1);
+        ring.arena.upload();
+        DevBuf<std::uint8_t> temp_swa(static_cast<std::size_t>(total_q) * slot_b);
+        std::fill(temp_swa.host.begin(), temp_swa.host.end(), 0x38U);
+        temp_swa.upload();
+        DevBuf<std::int32_t> pos({10, 11, 12, 13, 14, 15, 20, 21, 22, 23, 24, 25});
+        DevBuf<std::int32_t> valid({6, 4});
+        DevBuf<std::uint16_t> query(make_host_bf16(static_cast<std::size_t>(total_q) * Hq * D, 9001));
+
+        Csa2Geometry swa_geom   = geom;
+        swa_geom.compress_ratio = 0;
+        const std::size_t ws_cap = csa2_attention_workspace_capacity_bytes(swa_geom, fmt, B, T, T);
+        DeviceBuffer ws_buf(0, std::max<std::size_t>(256, ws_cap));
+        WorkspaceArena ws(ws_buf.span());
+
+        const auto sub = compute_standard_packet_subbuffers(tag, ptoks, pkt_k);
+        ActivationPacketPlan plan{};
+        plan.packet_bytes        = sub.quant_bytes;
+        plan.opaque_encoding_tag = encode_packet_tag(tag);
+        plan.aliases_bf16        = false;
+        plan.requires_bf16       = false;
+
+        DevBuf<std::uint8_t> pkt_buf(sub.quant_bytes);
+        ActivationPacket pkt{};
+        pkt.opaque_storage      = pkt_buf.span();
+        pkt.opaque_encoding_tag = plan.opaque_encoding_tag;
+        pkt.k                   = pkt_k;
+        pkt.tokens              = ptoks;
+
+        RopeSpec inv_rope{};
+        inv_rope.layout        = RopeLayout::Interleaved;
+        inv_rope.rotary_dim    = 64;
+        inv_rope.rotary_offset = 448;
+        inv_rope.theta         = 160000.0F;
+        inv_rope.inverse       = true;
+
+        Csa2TempSwaBuffer tb{temp_swa.tensor(DType::U8, {static_cast<std::int32_t>(slot_b), T, B}),
+                             D, fmt.swa_kv_quant};
+        Csa2AttentionOptions opts{};
+        opts.inverse_rope = &inv_rope;
+        opts.out_plan     = &plan;
+        opts.out_packet   = &pkt;
+        Tensor empty_out{};
+
+        auto stream                = cuda_stream_of(exec);
+        cudaGraph_t graph          = nullptr;
+        cudaGraphExec_t graph_exec = nullptr;
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+        csa2_attention(query.tensor(DType::BF16, {D, Hq, T, B}), ring.view(), tb, nullptr, nullptr,
+                       pos.tensor(DType::I32, {T, B}), valid.tensor(DType::I32, {B}), Tensor{},
+                       swa_geom, fmt, ws, empty_out, exec, opts);
+        CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+        CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
+
+        CUDA_CHECK(cudaGraphLaunch(graph_exec, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        const auto r1 = pkt_buf.download();
+
+        pos.host   = {1000000, 1000001, 1000002, 1000003, 1000004, 1000005,
+                      20,      21,      22,      23,      24,      25};
+        valid.host = {6, 6};
+        pos.upload();
+        valid.upload();
+        CUDA_CHECK(cudaGraphLaunch(graph_exec, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        const auto r2 = pkt_buf.download();
+
+        CHECK(r1 != r2);
+        const auto dec2 = decode_packet_to_f64(r2, tag, pkt_k, ptoks);
+        for (double v : dec2) { CHECK(std::isfinite(v)); }
+
+        CUDA_CHECK(cudaGraphExecDestroy(graph_exec));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+    }
 }

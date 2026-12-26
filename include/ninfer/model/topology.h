@@ -163,7 +163,7 @@ struct ParallelConfig {
     std::uint32_t sp_size       = 1;
     std::uint32_t ep_size       = 1;
     std::uint32_t etp_size      = 0; // 0 = auto: (ep<=tp && tp%ep==0) ? tp/ep : 1
-    std::uint32_t vocab_tp_size = 1; // 0 = auto: tp_size
+    std::uint32_t vocab_tp_size = 0; // 0 = auto: tp_size
 
     // Physical placement & stage layout
     std::uint32_t ranks_per_node      = 8;

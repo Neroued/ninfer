@@ -272,10 +272,9 @@ int run_node_proxy(std::uint32_t node_id, const std::string& bind_host, std::uin
     }
 
     const std::uint32_t max_w = std::max<std::uint32_t>(1U, model_opts.draft_tokens + 1U);
+    const std::uint32_t resolved_vtp = model_opts.parallel.resolved_vocab_tp();
     const std::uint32_t eff_vtp_div =
-        (model_opts.parallel.dp_size <= 1U && model_opts.parallel.vocab_tp_size > 1U)
-            ? model_opts.parallel.vocab_tp_size
-            : 1U;
+        (model_opts.parallel.dp_size <= 1U && resolved_vtp > 1U) ? resolved_vtp : 1U;
     const ninfer::engine::ShmControlConfig scfg =
         echo_test
             ? ninfer::engine::ShmControlConfig{.rank_count =

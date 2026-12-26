@@ -701,6 +701,29 @@ TEST_CASE("Two-Tier 8-Axis Parallelism (PCP vs DCP, ETP) and D9 4/8/16-rank comp
 
     // 4. D9: 4-rank orthogonal 2D EP2 x ETP2 (TP4, EP2, ETP2) exact-once coverage on 256 experts!
     {
+        // Default vocab_tp_size=0 follows tp_size (auto-shards under TP, stays 1 under pure DP).
+        {
+            ParallelConfig tp2{};
+            tp2.tp_size = 2;
+            const auto t = build_topology(tp2);
+            CHECK(t.config.vocab_tp_size == 2);
+            CHECK(t.config.etp_size == 2);
+            CHECK(t.rank(0).vocab_tp == ParallelCoordinate{0, 2});
+            CHECK(t.rank(1).vocab_tp == ParallelCoordinate{1, 2});
+        }
+        {
+            ParallelConfig tp2_vtp1{};
+            tp2_vtp1.tp_size       = 2;
+            tp2_vtp1.vocab_tp_size = 1; // Explicit override keeps unsharded lm_head.
+            const auto t           = build_topology(tp2_vtp1);
+            CHECK(t.config.vocab_tp_size == 1);
+        }
+        {
+            ParallelConfig dp8{};
+            dp8.dp_size = 8;
+            const auto t = build_topology(dp8);
+            CHECK(t.config.vocab_tp_size == 1); // Pure DP stays decoupled unless vocab_tp is set.
+        }
         ParallelConfig cfg;
         cfg.tp_size       = 4;
         cfg.ep_size       = 2;

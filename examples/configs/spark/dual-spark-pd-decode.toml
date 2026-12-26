@@ -1,0 +1,47 @@
+# Dual DGX Spark P/D Disaggregation — Decode Pool Instance (Node 1).
+# Pair with spark/dual-spark-pd-prefill.toml (Node 0) and router/pd-disaggregated.toml.
+# DecodeOnly role automatically disables Vision and allocates zero vision staging memory.
+
+[server]
+host = "0.0.0.0"
+port = 8002
+role = "decode"
+instance_id = "spark-decode-0"
+
+[model]
+artifact = "/srv/models/qwen4_35b_a3b.ninfer"
+model_id = "qwen4-35b-a3b"
+device = 0
+kv_quant = "fp8"
+linear_state_dtype = "fp32"
+ngram_placement = "auto"
+speculative = "dflash"
+draft_tokens = 7
+proposal_head = "dedicated"
+vision = false
+
+[memory]
+device_headroom = "auto"
+kv_cache_budget = "auto"
+
+[engine]
+max_context = 262144
+max_batch = 32
+prefill_chunk = 4096
+graph = true
+warmup = true
+prefix_cache = true
+overlap = true
+spec_adaptive = true
+
+[pd]
+enabled = true
+transfer_backends = ["auto"] # Auto-negotiates direct_ipc -> rdma_gdr -> rdma_staged -> tcp cleanly on UMA/Spark.
+data_bind_host = "0.0.0.0"
+advertised_host = "192.0.2.11" # Node 1 reachable IP for Prefill peers.
+# rdma_hcas = ["rocep1s0f0"]
+
+[observability]
+log_level = "info"
+log_format = "pretty"
+status_interval = 10

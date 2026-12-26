@@ -1,0 +1,31 @@
+# ninfer-router — Prefill/Decode Disaggregated Cluster Pool.
+# Routes incoming prompts to Prefill workers, coordinates KV/State transfer (AfterImport),
+# and streams generation from Decode workers over persistent ninfer-mux connections.
+
+log_level = "info"
+log_format = "pretty"
+# model_id = "qwen4-35b-a3b"   # Optional constraint; omit to auto-discover from workers.
+frontend_threads = 4
+mux_connections_per_peer = 2
+prefill_timeout_ms = 300000
+import_timeout_ms = 60000
+inter_token_timeout_ms = 30000
+reconnect_base_ms = 500
+reconnect_max_ms = 5000
+standby = false
+
+[server]
+host = "0.0.0.0"
+port = 8080
+
+[[workers]]
+instance_id = "prefill-0"
+host = "192.0.2.10"
+port = 8001
+role = "prefill"
+
+[[workers]]
+instance_id = "decode-0"
+host = "192.0.2.11"
+port = 8002
+role = "decode"

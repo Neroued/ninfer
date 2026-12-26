@@ -1,0 +1,38 @@
+# RTX 5090 (32 GiB VRAM) — Qwen3.5 / Qwen3.6 35B-A3B MoE with MTP speculative decoding.
+# Set speculative = "dflash" and draft_tokens = 7 when using an artifact with DFlash weights.
+
+[server]
+host = "127.0.0.1"        # Change to "0.0.0.0" for LAN access.
+port = 8000
+role = "unified"
+
+[model]
+artifact = "/srv/models/qwen3_6_35b_a3b.ninfer"
+model_id = "qwen3.6-35b-a3b"
+device = 0
+kv_quant = "fp8"
+linear_state_dtype = "fp32"
+speculative = "mtp"
+draft_tokens = 3
+proposal_head = "dedicated"
+vision = true
+
+[memory]
+device_headroom = "auto"
+kv_cache_budget = "auto"
+vision_memory_budget = "1GiB"
+
+[engine]
+max_context = 262144
+max_batch = 8
+prefill_chunk = 1024
+graph = true
+warmup = true
+prefix_cache = true
+overlap = true
+spec_adaptive = true
+
+[observability]
+log_level = "info"
+log_format = "pretty"
+status_interval = 10

@@ -1,0 +1,37 @@
+# Single DGX Spark (128 GiB UMA, sm_121a) — Qwen3.8 Flash Next with MTP.
+
+[server]
+host = "127.0.0.1"        # Change to "0.0.0.0" for LAN access.
+port = 8000
+role = "unified"
+
+[model]
+artifact = "/srv/models/qwen3_8_flash_next.ninfer"
+model_id = "qwen3.8-flash-next"
+device = 0
+kv_quant = "fp8"
+linear_state_dtype = "fp32"
+speculative = "mtp"
+draft_tokens = 3
+proposal_head = "dedicated"
+vision = true
+
+[memory]
+device_headroom = "auto"
+kv_cache_budget = "auto"
+vision_memory_budget = "1GiB"
+
+[engine]
+max_context = 262144
+max_batch = 8
+prefill_chunk = 4096
+graph = true
+warmup = true
+prefix_cache = true
+overlap = true
+spec_adaptive = true
+
+[observability]
+log_level = "info"
+log_format = "pretty"
+status_interval = 10

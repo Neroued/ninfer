@@ -1,0 +1,86 @@
+# Dual DGX Spark (2x 128 GiB UMA over 200G RoCE) — GLM-5.3-Flash TP2 + DCP2 + SP2 + ETP2.
+# Launch on Node 0; ninfer-serve starts Node 1's ninfer-worker automatically over SSH.
+# Edit host/data_ip, ssh_user, worker_binary, artifact, and rdma_hcas for your cluster.
+#
+# Parallelism rationale on 2x DGX Spark:
+#   - tp = 2, dcp = 2: shards MLA KV latent & index cache 2x across both Sparks (zero KV duplication).
+#   - sp = 2: splits mHC for large M (>= 256) and uses SP MoE ReduceScatter on Prefill, with zero
+#     small-batch Decode overhead.
+#   - ep = 1, etp = 2: shards routed & shared expert intermediate across both Sparks (single fused AR).
+#   - vocab_tp omitted (0 = auto): automatically resolves to tp = 2 to shard lm_head.
+
+[server]
+host = "127.0.0.1"        # Change to "0.0.0.0" for LAN access.
+port = 8000
+role = "unified"
+instance_id = "spark2-glm53-tp2"
+
+[model]
+artifact = "/srv/models/glm5_3_flash.ninfer"
+model_id = "glm5.3-flash"
+kv_quant = "fp8"
+index_cache_quant = "fp8"
+linear_state_dtype = "fp32"
+speculative = "dflash"    # Causal DFlash2 (optimal on dual Spark); set "mtp" + draft_tokens = 3..5 for MTP.
+draft_tokens = 7
+proposal_head = "dedicated"
+vision = true
+comm_backend = "auto"     # Auto-selects native roce_verbs over nccl on dual-Spark RoCE links.
+moe_backend = "auto"
+
+[memory]
+device_headroom = "auto"  # Uses built-in unified_soc profile (2 GiB host headroom + runtime reserve).
+kv_cache_budget = "auto"
+vision_memory_budget = "1GiB"
+
+[engine]
+max_context = 1048576
+max_batch = 16
+prefill_chunk = 4096
+graph = true
+warmup = true
+prefix_cache = true
+overlap = true
+spec_adaptive = true
+
+[parallel]
+tp = 2
+dcp = 2
+sp = 2
+ep = 1
+etp = 2
+ranks_per_node = 1
+
+[cluster]
+launcher = "ssh"
+master_host = "192.0.2.10" # Reachable control/RDMA IP on Node 0 (e.g. 192.168.100.50).
+bootstrap_port = 29500
+control_port = 29501
+connect_timeout_ms = 120000
+comm_backend = "auto"
+worker_binary = "/opt/ninfer/build/spark-release/apps/ninfer-worker"
+
+[node_defaults]
+ssh_user = "ubuntu"
+artifact = "/srv/models/glm5_3_flash.ninfer"
+# rdma_hcas = "rocep1s0f0,roceP2p1s0f0"
+# nccl_socket_ifname = "enp1s0f0np0"
+
+[[nodes]]
+node_id = 0
+host = "192.0.2.10"
+data_ip = "192.0.2.10"
+local = true
+devices = [0]
+
+[[nodes]]
+node_id = 1
+host = "192.0.2.11"
+data_ip = "192.0.2.11"
+local = false
+devices = [0]
+
+[observability]
+log_level = "info"
+log_format = "pretty"
+status_interval = 10

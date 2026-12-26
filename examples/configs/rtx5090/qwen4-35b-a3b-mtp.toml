@@ -1,0 +1,40 @@
+# RTX 5090 (32 GiB VRAM) — Qwen4-35B-A3B with native MTP speculative decoding.
+# Alternative to DFlash2 using the same qwen4_35b_a3b.ninfer artifact (requires Text + MTP).
+
+[server]
+host = "127.0.0.1"        # Change to "0.0.0.0" for LAN access.
+port = 8000
+role = "unified"
+
+[model]
+artifact = "/srv/models/qwen4_35b_a3b.ninfer"
+# ngram_artifact = "/srv/models/qwen4_35b_a3b.ngram-q8.ninfer"
+model_id = "qwen4-35b-a3b"
+device = 0
+kv_quant = "fp8"
+linear_state_dtype = "fp32"
+ngram_placement = "auto"
+speculative = "mtp"
+draft_tokens = 3
+proposal_head = "dedicated" # Uses bundled proposal head; set "main" to reuse main lm_head.
+vision = true
+
+[memory]
+device_headroom = "auto"
+kv_cache_budget = "auto"
+vision_memory_budget = "1GiB"
+
+[engine]
+max_context = 262144
+max_batch = 8
+prefill_chunk = 4096
+graph = true
+warmup = true
+prefix_cache = true
+overlap = true
+spec_adaptive = true
+
+[observability]
+log_level = "info"
+log_format = "pretty"
+status_interval = 10

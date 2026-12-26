@@ -1,0 +1,30 @@
+# ninfer-router — Multi-replica Unified Serving Pool (prefix-aware load balancing).
+# Target-agnostic pure-CPU orchestrator; works with any ninfer-serve backend target.
+
+log_level = "info"
+log_format = "pretty"
+# model_id = "qwen4-35b-a3b"   # Optional constraint; omit to auto-discover from workers.
+frontend_threads = 4
+mux_connections_per_peer = 2
+prefill_timeout_ms = 300000
+import_timeout_ms = 60000
+inter_token_timeout_ms = 30000
+reconnect_base_ms = 500
+reconnect_max_ms = 5000
+standby = false
+
+[server]
+host = "0.0.0.0"
+port = 8080
+
+[[workers]]
+instance_id = "serve-0"
+host = "127.0.0.1"
+port = 8001
+role = "unified"
+
+[[workers]]
+instance_id = "serve-1"
+host = "127.0.0.1"
+port = 8002
+role = "unified"

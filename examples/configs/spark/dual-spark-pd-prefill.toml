@@ -1,0 +1,44 @@
+# Dual DGX Spark P/D Disaggregation — Prefill Pool Instance (Node 0).
+# Pair with spark/dual-spark-pd-decode.toml (Node 1) and router/pd-disaggregated.toml.
+
+[server]
+host = "0.0.0.0"
+port = 8001
+role = "prefill"
+instance_id = "spark-prefill-0"
+
+[model]
+artifact = "/srv/models/qwen4_35b_a3b.ninfer"
+model_id = "qwen4-35b-a3b"
+device = 0
+kv_quant = "fp8"
+linear_state_dtype = "fp32"
+ngram_placement = "auto"
+speculative = "none"
+vision = true
+
+[memory]
+device_headroom = "auto"
+kv_cache_budget = "auto"
+vision_memory_budget = "1GiB"
+
+[engine]
+max_context = 262144
+max_batch = 16
+prefill_chunk = 8192
+graph = false
+warmup = true
+prefix_cache = true
+overlap = false
+
+[pd]
+enabled = true
+transfer_backends = ["auto"] # Auto-negotiates direct_ipc -> rdma_gdr -> rdma_staged -> tcp cleanly on UMA/Spark.
+data_bind_host = "0.0.0.0"
+advertised_host = "192.0.2.10" # Node 0 reachable IP for Decode peers.
+# rdma_hcas = ["rocep1s0f0"]
+
+[observability]
+log_level = "info"
+log_format = "pretty"
+status_interval = 10

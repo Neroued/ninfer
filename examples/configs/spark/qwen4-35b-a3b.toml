@@ -1,0 +1,42 @@
+# Single DGX Spark (128 GiB UMA, sm_121a) — Qwen4-35B-A3B with DFlash2.
+# Unified memory keeps Text, Vision, DFlash2, and the 10M-row NF4 n-gram table
+# (~10.7 GiB) resident in device memory under ngram_placement = "auto".
+
+[server]
+host = "127.0.0.1"        # Change to "0.0.0.0" for LAN access.
+port = 8000
+role = "unified"
+
+[model]
+artifact = "/srv/models/qwen4_35b_a3b.ninfer"
+# Optional higher-precision companion n-gram table override (Q8 ~20.3 GiB UMA; BF16 ~38.1 GiB UMA):
+# ngram_artifact = "/srv/models/qwen4_35b_a3b.ngram-q8.ninfer"
+model_id = "qwen4-35b-a3b"
+device = 0
+kv_quant = "fp8"
+linear_state_dtype = "fp32"
+ngram_placement = "auto"  # auto | device | disk (explicit "host" is rejected on UMA).
+speculative = "dflash"    # Auto-dispatches causal DFlash2 from artifact metadata.
+draft_tokens = 7
+proposal_head = "dedicated" # Uses bundled Q4 draft head; set "main" to reuse main FP8 lm_head.
+vision = true
+
+[memory]
+device_headroom = "auto"  # Uses built-in unified_soc profile (2 GiB host headroom + runtime reserve).
+kv_cache_budget = "auto"
+vision_memory_budget = "1GiB"
+
+[engine]
+max_context = 262144
+max_batch = 16
+prefill_chunk = 4096
+graph = true
+warmup = true
+prefix_cache = true
+overlap = true
+spec_adaptive = true
+
+[observability]
+log_level = "info"
+log_format = "pretty"
+status_interval = 10

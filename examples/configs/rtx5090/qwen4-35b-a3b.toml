@@ -1,0 +1,44 @@
+# RTX 5090 (32 GiB VRAM) — Qwen4-35B-A3B with DFlash2 speculative decoding.
+# Requires a .ninfer artifact containing Text, Vision, and DFlash2 components.
+# On 32 GiB discrete VRAM, ngram_placement = "auto" places the 10M-row NF4 n-gram
+# table (~10.7 GiB) in Host RAM while keeping Text, Vision, and DFlash2 resident
+# on GPU with ~7-8 GiB free for the shared FP8 KV/State context arena.
+
+[server]
+host = "127.0.0.1"        # Change to "0.0.0.0" for LAN access.
+port = 8000
+role = "unified"
+
+[model]
+artifact = "/srv/models/qwen4_35b_a3b.ninfer"
+# Optional higher-precision companion n-gram table override (Q8 ~20.3 GiB RAM; BF16 ~38.1 GiB RAM):
+# ngram_artifact = "/srv/models/qwen4_35b_a3b.ngram-q8.ninfer"
+model_id = "qwen4-35b-a3b"
+device = 0
+kv_quant = "fp8"
+linear_state_dtype = "fp32"
+ngram_placement = "auto"  # auto | device | host | disk
+speculative = "dflash"    # Auto-dispatches causal DFlash2 from artifact metadata.
+draft_tokens = 7
+proposal_head = "main"    # Reuse main FP8 lm_head to preserve VRAM; set "dedicated" if bundled.
+vision = true
+
+[memory]
+device_headroom = "auto"  # Built-in profile (256 MiB Linux / 2 GiB WSL2); override e.g. "1GiB" if sharing desktop GPU.
+kv_cache_budget = "auto"
+vision_memory_budget = "1GiB"
+
+[engine]
+max_context = 262144      # Per-request logical limit (model supports up to 1,048,576).
+max_batch = 8
+prefill_chunk = 4096
+graph = true
+warmup = true
+prefix_cache = true
+overlap = true
+spec_adaptive = true
+
+[observability]
+log_level = "info"
+log_format = "pretty"
+status_interval = 10

@@ -191,6 +191,95 @@ TEST_CASE("grouped_linear: MXFP8 across production G=8 and small shapes") {
     verify_grouped_case(QType::MXFP8, 8, 1024, 4096, 16, ActivationPolicy::AllowA8, true, true);
 }
 
+TEST_CASE("grouped_linear: extended regimes, odd T, A16Only, Split-K, and A8-only packets") {
+    // Non-multiple-of-tile T across all 3 formats & both entries + Split-K small-G Prefill
+    for (const QType qt : {QType::BF16, QType::FP8_E4M3FN_ROW_BF16, QType::MXFP8}) {
+        const ActivationPolicy pol =
+            qt == QType::BF16 ? ActivationPolicy::A16Only : ActivationPolicy::AllowA8;
+        for (const int t : {2, 3, 13, 19, 37, 96, 192}) {
+            verify_grouped_case(qt, 2, 256, 512, t, pol, false, t == 37);
+            verify_grouped_case(qt, 2, 256, 512, t, pol, true, t == 192);
+        }
+        // Generalized G=1 Split-K Prefill + G=4 DCP=2 Prefill + non-512-multiple K_g=256 (cp.async scales)
+        verify_grouped_case(qt, 1, 1024, 4096, 128, pol, false, true);
+        verify_grouped_case(qt, 1, 1024, 4096, 256, pol, true, false);
+        verify_grouped_case(qt, 2, 512, 2048, 512, pol, false, false);
+        verify_grouped_case(qt, 4, 192, 384, 65, pol, false, false);
+        verify_grouped_case(qt, 4, 192, 384, 65, pol, true, false);
+        // Large-T TMA & WS prefill kernels (bridge_ws, tmas_ws, regquant_ws, fp8_row_ws, RegB)
+        verify_grouped_case(qt, 4, 512, 1024, 512, pol, false, true);
+        verify_grouped_case(qt, 4, 512, 1024, 512, pol, true, true);
+        verify_grouped_case(qt, 4, 256, 1024, 1024, pol, false, false);
+        verify_grouped_case(qt, 4, 256, 1024, 1024, pol, true, true);
+        verify_grouped_case(qt, 4, 256, 1024, 2048, pol, false, false);
+        verify_grouped_case(qt, 4, 256, 1024, 2048, pol, true, false);
+        verify_grouped_case(qt, 4, 256, 512, 2051, pol, false, true);
+        verify_grouped_case(qt, 4, 256, 512, 2051, pol, true, true);
+    }
+    // Exact full-tile tmas_ws<128, 192> (1152 = 6 * 192) & tail bridge_ws<128, 128> (Vec16, 1017)
+    verify_grouped_case(QType::MXFP8, 4, 256, 512, 1152, ActivationPolicy::AllowA8, true, true);
+    verify_grouped_case(QType::MXFP8, 4, 256, 1024, 1017, ActivationPolicy::AllowA8, true, false);
+
+    // Explicit A16Only policy on FP8_ROW and MXFP8 (must not quantize activations)
+    verify_grouped_case(QType::FP8_E4M3FN_ROW_BF16, 4, 256, 512, 64, ActivationPolicy::A16Only,
+                        false, false);
+    verify_grouped_case(QType::MXFP8, 4, 256, 512, 64, ActivationPolicy::A16Only, false, false);
+
+    // Pure A8-only ActivationPacket (bf16_view == empty, matching fused attention epilogue packets)
+    auto& dev = gpu();
+    auto exec = dev.compute_view();
+    for (const QType qt : {QType::FP8_E4M3FN_ROW_BF16, QType::MXFP8}) {
+        const QuantLayout layout =
+            (qt == QType::FP8_E4M3FN_ROW_BF16) ? QuantLayout::RowScale : QuantLayout::RowGroupScale;
+        for (const int tokens : {1, 6, 16, 64, 256, 1024, 2051}) {
+            const std::int32_t g = 4, n_g = 256, k_g = (tokens == 1024) ? 1024 : 512;
+            auto wb = make_grouped_test_weight(dev, qt, g, n_g, k_g, 0xA500ULL ^ tokens);
+            const std::size_t x_elems   = static_cast<std::size_t>(k_g) * g * tokens;
+            const std::size_t out_elems = static_cast<std::size_t>(n_g) * g * tokens;
+            auto h_x                    = make_host_bf16(x_elems, 0xB600ULL ^ tokens);
+            DeviceBuffer d_x(dev.device_id(), x_elems * 2);
+            CanaryDeviceBuffer d_out(dev.device_id(), out_elems * 2);
+            h2d_sync(d_x.span().data, h_x.data(), x_elems * 2);
+
+            ActivationConsumerDesc desc{qt, layout, ActivationPolicy::AllowA8, k_g, 1.0F, n_g};
+            const auto plan =
+                plan_activation_packet(std::span(&desc, 1), g, g * tokens);
+            DeviceBuffer pkt_buf(dev.device_id(), std::max<std::size_t>(plan.packet_bytes, 256));
+            DeviceBuffer pkt_scratch(dev.device_id(),
+                                     std::max<std::size_t>(plan.prepare_scratch_bytes, 256));
+            ActivationPacket pkt{};
+            pkt.opaque_storage      = pkt_buf.span();
+            pkt.opaque_encoding_tag = plan.opaque_encoding_tag;
+            pkt.k                   = k_g;
+            pkt.tokens              = g * tokens;
+            Tensor x_flat(d_x.span(), DType::BF16, {k_g, g * tokens});
+            WorkspaceArena pws(pkt_scratch.span());
+            prepare_activation_packet(x_flat, plan, pkt, pws, exec);
+            // Deliberately strip bf16_view to prove direct opaque_storage execution across ALL T!
+            pkt.bf16_view = Tensor{};
+
+            Tensor out_t(d_out.span(), DType::BF16, {n_g, g, tokens});
+            const std::size_t ws_cap = grouped_linear_workspace_capacity_bytes(
+                qt, layout, g, n_g, k_g, ActivationPolicy::AllowA8, 1, std::max(tokens, 64));
+            CanaryDeviceBuffer ws_buf(dev.device_id(), std::max<std::size_t>(ws_cap, 256));
+            WorkspaceArena ws(ws_buf.span());
+            grouped_linear(pkt, wb.weight, out_t, ActivationPolicy::AllowA8, ws, exec);
+            dev.synchronize();
+
+            CHECK(d_out.verify_guards());
+            CHECK(ws_buf.verify_guards());
+            std::vector<std::uint16_t> got(out_elems);
+            CUDA_CHECK(cudaMemcpy(got.data(), out_t.data, out_elems * 2, cudaMemcpyDeviceToHost));
+            std::vector<double> ref;
+            reference_grouped_linear_f64(wb.group0_host, g, h_x.data(), tokens, ref);
+            const auto err = compare_bf16_vs_f64(got, ref);
+            INFO("A8-only packet qt=" << static_cast<int>(qt) << " T=" << tokens
+                                      << " rel_l2=" << err.rel_l2);
+            CHECK(err.rel_l2 < 3.5e-2);
+        }
+    }
+}
+
 TEST_CASE("grouped_linear: T==0 safe no-op and operand contract rejection") {
     auto& dev = gpu();
     auto exec = dev.compute_view();

@@ -61,6 +61,9 @@ set(NINFER_SM12X_LINEAR_NON_RDC_SOURCES
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/bf16/bf16_swiglu_small.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/bf16/bf16_swiglu_tma_a.cu"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/bf16/bf16_swiglu_tma_b.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/grouped/grouped_bf16.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/grouped/grouped_fp8_row.cu"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/grouped/grouped_mxfp8.cu"
 )
 
 set(NINFER_SM12X_LINEAR_HOST_SOURCES
@@ -77,5 +80,5 @@ set(NINFER_SM12X_LINEAR_HOST_SOURCES
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/core/sm12x_packet.cpp"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/core/sm12x_launch.cpp"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/core/sm12x_dispatch.cpp"
-  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/grouped/stubs_grouped.cpp"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/grouped/grouped_linear.cpp"
 )

@@ -4,10 +4,15 @@
 #include <doctest.h>
 
 #include <array>
+#include <atomic>
 #include <barrier>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
-#include <thread>
 #include <filesystem>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
 #include <unistd.h>
 
 namespace {
@@ -704,5 +709,114 @@ TEST_CASE("Pipelined steps wait for LaunchPlan without dropping queued layers") 
     CHECK(ack2.proposed_plan.layer_id == 1U);
     CHECK(rt.stats().plans_proposed == 2U);
     std::filesystem::remove_all(cfg.config.calib_cache_dir);
+}
+
+TEST_CASE("Adjacent EP groups calibrate concurrently over a shared bootstrap exchange") {
+    struct SharedBootstrapExchange {
+        struct Slot {
+            U32 expected = 0;
+            std::vector<std::vector<std::byte>> payloads;
+            std::vector<bool> present;
+            U32 arrived   = 0;
+            U32 completed = 0;
+        };
+        std::mutex mu;
+        std::condition_variable cv;
+        std::unordered_map<U32, Slot> slots;
+
+        std::vector<std::vector<std::byte>> exchange(U32 id, U32 count, U32 rank,
+                                                     std::span<const std::byte> local, int) {
+            std::unique_lock lock(mu);
+            auto& slot = slots[id];
+            if (slot.expected == 0) {
+                slot.expected = count;
+                slot.payloads.resize(count);
+                slot.present.assign(count, false);
+            }
+            if (slot.expected != count || rank >= count || slot.present[rank]) {
+                throw std::runtime_error("bootstrap exchange collision on id=" + std::to_string(id));
+            }
+            slot.present[rank].flip();
+            slot.payloads[rank].assign(local.begin(), local.end());
+            if (++slot.arrived == slot.expected) cv.notify_all();
+            cv.wait(lock, [&] { return slot.arrived == slot.expected; });
+            auto out = slot.payloads;
+            if (++slot.completed == slot.expected) slots.erase(id);
+            return out;
+        }
+    };
+
+    struct DelayedBackend final : LayerCurveCalibrator {
+        double base_us = 1.0;
+        int delay_ms   = 0;
+        DelayedBackend(double base, int delay) : base_us(base), delay_ms(delay) {}
+        CalibratedCurve calibrate(const EplbLayerRegistration&, U32) override {
+            if (delay_ms > 0) std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
+            CalibratedCurve c;
+            for (std::size_t i = 0; i < c.xs.size(); ++i)
+                c.t_hat[i] = base_us + 0.1 * c.xs[i];
+            c.n_split    = 32.0;
+            c.tail_slope = 0.1;
+            c.t_fixed_0  = 2.0;
+            c.alpha_T    = 0.01;
+            return c;
+        }
+    };
+
+    SharedBootstrapExchange bootstrap;
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("ninfer-eplb-multi-gid-" + std::to_string(getpid()));
+    std::filesystem::remove_all(dir);
+    std::array<std::array<CalibratedCurve, 2>, 2> curves{};
+    std::atomic<bool> failed{false};
+    std::string err_msg;
+    std::mutex err_mu;
+
+    auto run_rank = [&](U32 gid, U32 ep_rank) {
+        try {
+            EplbRuntimeConfig cfg;
+            cfg.ep_group_id              = gid;
+            cfg.ep_rank                  = ep_rank;
+            cfg.ep_size                  = 2;
+            cfg.config.mode              = EplbMode::On;
+            cfg.config.calib_cache_dir   = dir / ("g" + std::to_string(gid));
+            cfg.config.enable_calibration = true;
+            cfg.endpoint_exchange        = [&](U32 id, U32 count, U32 rank,
+                                        std::span<const std::byte> local, int timeout_ms) {
+                return bootstrap.exchange(id, count, rank, local, timeout_ms);
+            };
+            // Group 0 leader pauses during calibration while group 1 enters concurrently,
+            // guaranteeing overlap between group 0's broadcast and group 1's entry barrier.
+            EplbRuntime rt(cfg, nullptr, std::make_unique<Channel>(),
+                           std::make_unique<DelayedBackend>(gid == 0 ? 5.0 : 11.0,
+                                                            gid == 0 && ep_rank == 0 ? 25 : 0));
+            EplbLayerRegistration reg;
+            reg.signature.global_experts = 16;
+            reg.signature.top_k          = 1;
+            reg.signature.slot_bytes     = 4096;
+            (void)rt.register_layer(reg);
+            rt.finalize_and_calibrate();
+            curves[gid][ep_rank] = rt.curve(0);
+        } catch (const std::exception& ex) {
+            std::lock_guard lock(err_mu);
+            failed.store(true);
+            err_msg = ex.what();
+        }
+    };
+
+    std::vector<std::jthread> threads;
+    threads.emplace_back(run_rank, 0, 0);
+    threads.emplace_back(run_rank, 0, 1);
+    threads.emplace_back(run_rank, 1, 0);
+    threads.emplace_back(run_rank, 1, 1);
+    threads.clear();
+
+    INFO(err_msg);
+    REQUIRE_FALSE(failed.load());
+    CHECK(curves[0][0].t_hat[0] == doctest::Approx(5.1));
+    CHECK(curves[0][1].t_hat == curves[0][0].t_hat);
+    CHECK(curves[1][0].t_hat[0] == doctest::Approx(11.1));
+    CHECK(curves[1][1].t_hat == curves[1][0].t_hat);
+    std::filesystem::remove_all(dir);
 }
 } // namespace

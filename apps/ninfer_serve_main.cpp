@@ -147,15 +147,6 @@ void print_usage() {
         "  --moe-decode-backend <name>  inherit | auto | local_resident | local_offload | ep_varlen_a2a | ep_dense_agrs\n"
         "  --moe-prefill-backend <name> inherit | auto | local_resident | local_offload | ep_varlen_a2a | ep_dense_agrs\n"
         "  --ep-wire <bf16|fp8>         EP dispatch wire format (default: bf16)\n"
-        "  --eplb <off|auto|on>         MoE expert-parallel load balancing mode (default: off)\n"
-        "  --eplb-pool <mode>           auto | unified | prefill | decode (default: auto)\n"
-        "  --eplb-extra-slots <auto|N>  Extra replica slots per rank per layer (default: auto)\n"
-        "  --eplb-window <N>            EPLB slow planning window in steps (default: 128)\n"
-        "  --eplb-fast-window <N>       EPLB fast drift window in steps (default: 64)\n"
-        "  --eplb-max-moves <N>         Max EPLB slot moves per layer per plan (default: 8)\n"
-        "  --eplb-roi <f>               EPLB migration ROI threshold multiplier (0=auto)\n"
-        "  --eplb-calib-cache <dir>     EPLB startup calibration cache directory\n"
-        "  --eplb-no-calib              Disable EPLB startup GPU probing (use cache only)\n"
         "  --launcher <mode>            Cluster launcher: local | ssh | external\n"
         "  --expected-nodes <N>         External mode node count (dynamic Bootstrap rendezvous)\n"
         "  --node-proxy <id>=<ip>:<p>[@r0,...]  Connect to pre-started remote node-proxy\n"
@@ -214,6 +205,7 @@ int main(int argc, char** argv) {
         // Layer 2: Optional standalone deployment.toml (applied BEFORE CLI so CLI always wins!)
         if (!deployment_path.empty()) {
             auto dep                           = ninfer::distributed::load_deployment_toml(deployment_path);
+            launch.ranks_per_node_explicit |= dep.ranks_per_node_explicit;
             launch.driver.rank0_options.parallel = dep.parallel;
             if (!dep.comm_policy.backend_name.empty() &&
                 (launch.driver.rank0_options.comm_backend.empty() ||

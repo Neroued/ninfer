@@ -201,6 +201,7 @@ void parse_deployment_sections_impl(const config::ConfigNode& root, DeploymentCo
     }
 
     if (const auto pt = root.table("parallel"); pt.valid()) {
+        cfg.ranks_per_node_explicit |= pt.contains("ranks_per_node");
         parse_parallel_table(pt, cfg.parallel);
     }
 

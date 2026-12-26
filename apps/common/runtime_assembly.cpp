@@ -197,18 +197,17 @@ model::ExecutionTopology resolve_launch_topology(distributed::DistributedDriverC
         else p.rank_device_ids.front() = device;
         opt.device_id = static_cast<std::int32_t>(device);
     }
-    if (driver.deployment) {
-        driver.deployment->parallel = p;
-        return distributed::build_deployment_topology(*driver.deployment);
-    }
     const std::uint64_t world =
         static_cast<std::uint64_t>(p.dp_size) * p.pp_size * p.pcp_size * p.tp_size;
-    if (world > 1U && !ranks_per_node_explicit && driver.external_node_proxies.empty() &&
-        p.rank_localities.empty()) {
+    const bool single_local_node =
+        !driver.deployment ||
+        (driver.deployment->nodes.empty() && driver.deployment->expected_nodes <= 1U);
+    if (world > 1U && !ranks_per_node_explicit && single_local_node &&
+        driver.external_node_proxies.empty() && p.rank_localities.empty()) {
         p.ranks_per_node   = std::max(p.ranks_per_node, static_cast<std::uint32_t>(world));
         p.ranks_per_clique = std::max(p.ranks_per_clique, p.ranks_per_node);
     }
-    if (!driver.local_device_ids.empty() && p.rank_device_ids.empty() &&
+    if (single_local_node && !driver.local_device_ids.empty() && p.rank_device_ids.empty() &&
         driver.external_node_proxies.empty()) {
         if (world > 1U && world <= 1024U) {
             p.rank_device_ids.reserve(static_cast<std::size_t>(world));
@@ -220,6 +219,10 @@ model::ExecutionTopology resolve_launch_topology(distributed::DistributedDriverC
                 opt.device_id = static_cast<std::int32_t>(p.rank_device_ids.front());
             }
         }
+    }
+    if (driver.deployment) {
+        driver.deployment->parallel = p;
+        return distributed::build_deployment_topology(*driver.deployment);
     }
     return model::build_topology(p);
 }
@@ -1243,6 +1246,7 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
         }
         auto& dcfg = *out.driver.deployment;
         distributed::parse_deployment_sections(root, dcfg, base_dir, false);
+        out.ranks_per_node_explicit |= dcfg.ranks_per_node_explicit;
         out.driver.rank0_options.parallel = dcfg.parallel;
         if (!dcfg.comm_policy.backend_name.empty() &&
             (out.driver.rank0_options.comm_backend.empty() ||

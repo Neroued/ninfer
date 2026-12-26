@@ -58,6 +58,7 @@ struct DeploymentConfig {
     std::uint32_t bootstrap_timeout_ms    = 120000;
     std::uint32_t shutdown_timeout_ms     = 3000;
     std::uint32_t expected_nodes          = 0; // External mode: 0 = infer from nodes.size()
+    bool ranks_per_node_explicit          = false;
     std::string worker_binary;                 // Default remote worker binary
     NodeLaunchSpec node_defaults{};            // Inherited by every [[nodes]] entry
     std::vector<NodeLaunchSpec> nodes;

@@ -41,6 +41,30 @@ TEST_CASE("Local launch keeps all 16 EP ranks on one node unless explicitly spli
         const auto topo = resolve_launch_topology(cfg.driver, false, cfg.ranks_per_node_explicit);
         CHECK(topo.rank(15).locality.node_id == (split ? 1U : 0U));
     }
+    for (bool split : {false, true}) {
+        ServeLaunchConfig cfg;
+        std::string toml = "[cluster]\nlauncher='local'\n[parallel]\ndp=16\nep=16\nvocab_tp=16";
+        if (split) toml += "\nranks_per_node=8";
+        parse_serve_toml(toml, cfg);
+        const auto topo = resolve_launch_topology(cfg.driver, false, cfg.ranks_per_node_explicit);
+        CHECK(topo.rank(15).locality.node_id == (split ? 1U : 0U));
+        CHECK(topo.rank(15).device_id == (split ? 7U : 15U));
+        const auto ep = topo.role_group("ep", 0);
+        REQUIRE(ep.has_value());
+        CHECK((topo.group(*ep).fabric == model::GroupFabricProfile::IntraNodeHighSpeed) == !split);
+    }
+    for (bool split : {false, true}) {
+        ServeLaunchConfig cfg;
+        std::string toml = "[parallel]\ndp=16\nep=16\nvocab_tp=16";
+        if (split) toml += "\nranks_per_node=8";
+        auto dep = distributed::parse_deployment_toml(toml);
+        cfg.ranks_per_node_explicit |= dep.ranks_per_node_explicit;
+        cfg.driver.rank0_options.parallel = dep.parallel;
+        cfg.driver.deployment             = std::move(dep);
+        const auto topo = resolve_launch_topology(cfg.driver, false, cfg.ranks_per_node_explicit);
+        CHECK(topo.rank(15).locality.node_id == (split ? 1U : 0U));
+        CHECK(topo.rank(15).device_id == (split ? 7U : 15U));
+    }
 }
 
 TEST_CASE("EPLB serving pools and all migration options survive worker launch") {

@@ -351,7 +351,8 @@ struct EplbRuntime::Impl {
         CalibratedCurve curve;
         std::exception_ptr failure;
         const bool host_bcast = cfg.endpoint_exchange && cfg.ep_size > 1U;
-        const U32 exchange_id = cfg.ep_group_id + 0x50000000U + 2U * calib_exchange_seq++;
+        const U32 exchange_id = 0x50000000U | ((cfg.ep_group_id & 0xFFFFU) << 12) |
+                                ((calib_exchange_seq++ & 0x7FFU) << 1);
         if (host_bcast) {
             // Quiesce all peer ranks on host before rank 0 times GPU 0 so no peer
             // setup or device collective spin-polling perturbs calibration latency.
@@ -391,7 +392,7 @@ struct EplbRuntime::Impl {
             const auto local_bytes =
                 !cfg.ep_rank ? std::as_bytes(std::span(&curve, 1)) : std::span<const std::byte>{};
             const auto all =
-                cfg.endpoint_exchange(exchange_id + 1U, cfg.ep_size, cfg.ep_rank, local_bytes, 120000);
+                cfg.endpoint_exchange(exchange_id | 1U, cfg.ep_size, cfg.ep_rank, local_bytes, 120000);
             if (all.empty() || all[0].size() != sizeof(curve))
                 throw std::runtime_error("EPLB calibration broadcast size mismatch");
             std::memcpy(&curve, all[0].data(), sizeof(curve));
@@ -523,7 +524,7 @@ struct EplbRuntime::Impl {
         // Avoid popping a second queued layer while a pipelined in-flight step waits
         // for the coordinator to echo LaunchPlan for the first proposal.
         if (awaiting_launch_steps > 0U) {
-            if (awaiting_launch_steps < 8U) {
+            if (awaiting_launch_steps < 32U) {
                 ++awaiting_launch_steps;
                 return;
             }

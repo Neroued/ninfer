@@ -331,6 +331,7 @@ int main(int argc, char** argv) {
         if (!config_path.empty()) { ninfer::runtime::load_serve_toml(config_path, launch); }
         if (!deployment_path.empty()) {
             auto dep = ninfer::distributed::load_deployment_toml(deployment_path);
+            launch.ranks_per_node_explicit |= dep.ranks_per_node_explicit;
             launch.driver.rank0_options.parallel = dep.parallel;
             launch.driver.deployment             = std::move(dep);
         }

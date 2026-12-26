@@ -367,6 +367,7 @@ int main(int argc, char** argv) {
             if (ninfer::runtime::parse_model_load_cli_arg(
                     i, argc, argv, dcfg.rank0_options, dcfg.deployment ? &*dcfg.deployment : nullptr)) {
                 if (arg == "--device") cli_device = true;
+                if (arg == "--ranks-per-node") launch.ranks_per_node_explicit = true;
                 continue;
             }
             if (arg == "--input-mode") {
@@ -497,7 +498,8 @@ int main(int argc, char** argv) {
         const auto boot_t0 = SteadyClock::now();
         ninfer::runtime::register_builtin_models();
         ninfer::runtime::normalize_model_parallel_config(artifact, dcfg.rank0_options.parallel);
-        const auto topo = ninfer::runtime::resolve_launch_topology(dcfg, cli_device);
+        const auto topo = ninfer::runtime::resolve_launch_topology(
+            dcfg, cli_device, launch.ranks_per_node_explicit);
         dcfg.rank0_options.memory.validate();
 
         const std::int32_t rank0_dev = static_cast<std::int32_t>(topo.rank(0).device_id);

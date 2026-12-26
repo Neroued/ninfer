@@ -45,6 +45,10 @@ struct TransferChannelConfig {
     comm::CollectiveGroup* eplb_sync_group = nullptr; // Optional Transfer-domain group for round barriers
 };
 
+namespace detail {
+[[nodiscard]] std::uint32_t select_probe_peer(const TransferChannelConfig& config);
+}
+
 // Abstract L1 background expert migration data plane.
 // Implementations use constant Zone-2 staging + TransferBackend (direct_ipc / rdma_gdr /
 // rdma_staged / tcp) + 2 MiB/step chunk pacing. Pure-CPU tests may inject a mock implementation.

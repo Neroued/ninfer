@@ -263,6 +263,7 @@ int main(int argc, char** argv) {
             if (ninfer::runtime::parse_model_load_cli_arg(
                     i, argc, argv, dcfg.rank0_options, dcfg.deployment ? &*dcfg.deployment : nullptr)) {
                 if (arg == "--device") cli_device = true;
+                if (arg == "--ranks-per-node") launch.ranks_per_node_explicit = true;
                 if (arg == "--role") eng_overrides.initial_role = dcfg.rank0_options.serving_role;
                 continue;
             }
@@ -544,7 +545,8 @@ int main(int argc, char** argv) {
             throw std::runtime_error("artifact file does not exist: " + node0_artifact);
         }
 
-        const auto topo = ninfer::runtime::resolve_launch_topology(dcfg, cli_device);
+        const auto topo = ninfer::runtime::resolve_launch_topology(
+            dcfg, cli_device, launch.ranks_per_node_explicit);
 
         dcfg.rank0_options.memory.validate();
         if (launch.dry_run) {

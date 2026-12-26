@@ -172,7 +172,7 @@ void normalize_model_parallel_config(const std::string& artifact_path,
 }
 
 model::ExecutionTopology resolve_launch_topology(distributed::DistributedDriverConfig& driver,
-                                                  bool cli_device) {
+                                                  bool cli_device, bool ranks_per_node_explicit) {
     auto& opt = driver.rank0_options;
     auto& p   = opt.parallel;
     if (p.dp_size == 1 && p.pp_size == 1 && p.pcp_size == 1 && p.tp_size == 1) {
@@ -201,10 +201,15 @@ model::ExecutionTopology resolve_launch_topology(distributed::DistributedDriverC
         driver.deployment->parallel = p;
         return distributed::build_deployment_topology(*driver.deployment);
     }
+    const std::uint64_t world =
+        static_cast<std::uint64_t>(p.dp_size) * p.pp_size * p.pcp_size * p.tp_size;
+    if (world > 1U && !ranks_per_node_explicit && driver.external_node_proxies.empty() &&
+        p.rank_localities.empty()) {
+        p.ranks_per_node   = std::max(p.ranks_per_node, static_cast<std::uint32_t>(world));
+        p.ranks_per_clique = std::max(p.ranks_per_clique, p.ranks_per_node);
+    }
     if (!driver.local_device_ids.empty() && p.rank_device_ids.empty() &&
         driver.external_node_proxies.empty()) {
-        const std::uint64_t world =
-            static_cast<std::uint64_t>(p.dp_size) * p.pp_size * p.pcp_size * p.tp_size;
         if (world > 1U && world <= 1024U) {
             p.rank_device_ids.reserve(static_cast<std::size_t>(world));
             for (std::uint32_t r = 0U; r < static_cast<std::uint32_t>(world); ++r) {
@@ -1217,7 +1222,13 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
     // Optional distributed / topology sections ([cluster], [parallel], [node_defaults], [[nodes]], topology_file)
     const bool has_dist_sections = root.contains("topology_file") || root.contains("cluster") ||
                                    root.contains("node_defaults") || root.contains("nodes") ||
-                                   root.contains("parallel");
+                                   (out.driver.deployment && root.contains("parallel"));
+    if (const auto pt = root.table("parallel"); pt.valid()) {
+        out.ranks_per_node_explicit |= pt.contains("ranks_per_node");
+        // A bare parallel table sets the same local geometry as the CLI.
+        if (!has_dist_sections)
+            distributed::parse_parallel_table(pt, out.driver.rank0_options.parallel);
+    }
     if (has_dist_sections) {
         if (!out.driver.deployment.has_value()) {
             out.driver.deployment = distributed::DeploymentConfig{};

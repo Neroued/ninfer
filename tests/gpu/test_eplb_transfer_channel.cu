@@ -31,6 +31,25 @@ using namespace std::chrono_literals;
 using Bytes                  = std::vector<std::byte>;
 constexpr std::size_t kChunk = 2ULL << 20;
 
+TEST_CASE("Startup tax probes cross the highest locality tier without incast") {
+    struct Case { unsigned size, node_width, clique_width, distance; };
+    for (const auto [size, node, clique, distance] :
+         {Case{16, 16, 4, 8}, Case{8, 8, 4, 4}, Case{16, 8, 4, 8}, Case{2, 1, 1, 1},
+          Case{12, 12, 4, 4}, Case{8, 8, 8, 1}}) {
+        TransferChannelConfig cfg;
+        cfg.ep_size = size;
+        for (unsigned i = 0; i < size; ++i)
+            cfg.ep_peer_localities.push_back({i / node, 0, i / clique, 0});
+        std::vector<unsigned> readers(size);
+        for (cfg.ep_rank = 0; cfg.ep_rank < size; ++cfg.ep_rank) {
+            const auto peer = detail::select_probe_peer(cfg);
+            REQUIRE(peer == (cfg.ep_rank + distance) % size);
+            ++readers[peer];
+        }
+        CHECK(*std::max_element(readers.begin(), readers.end()) == 1);
+    }
+}
+
 struct Slots {
     ExpertSlotPayload payload;
     DeviceBuffer storage;

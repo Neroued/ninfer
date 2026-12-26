@@ -52,6 +52,8 @@ using RegDmabufMrFn = ibv_mr* (*)(ibv_pd*, std::uint64_t, std::size_t, std::uint
 // CUDA::cuda_driver, keeping compatibility with non-DMA-BUF drivers & peermem stacks).
 using CuMemGetHandleForAddressRangeFn       = int (*)(void*, std::uint64_t, std::size_t, int,
                                                 std::uint64_t);
+using CuDeviceGetAttributeFn                = int (*)(int*, int, int);
+constexpr int kCuDeviceAttrDmaBufSupported  = 124;
 constexpr int kCuMemRangeHandleTypeDmaBufFd = 0x1;
 
 std::vector<roce::Port> select_rdma_ports(const model::PdTransferConfig& cfg, int device_id) {
@@ -330,21 +332,28 @@ public:
             if (dmabuf_fd_attempted != 0) { return w.dmabuf_fd; }
             dmabuf_fd_attempted = -1;
             if (!is_device_memory(span.kind) || reg_dmabuf == nullptr) { return -1; }
+            // The driver symbol can exist on devices without DMA-BUF support.
+            // Query the allocation's device once, on the first export attempt.
+            void* libcuda    = nullptr;
             auto* get_handle = reinterpret_cast<CuMemGetHandleForAddressRangeFn>(
                 ::dlsym(RTLD_DEFAULT, "cuMemGetHandleForAddressRange"));
-            if (get_handle == nullptr) {
-                void* libcuda = ::dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
-                if (libcuda != nullptr) {
-                    get_handle = reinterpret_cast<CuMemGetHandleForAddressRangeFn>(
-                        ::dlsym(libcuda, "cuMemGetHandleForAddressRange"));
-                    ::dlclose(libcuda);
-                }
+            if (!get_handle) {
+                libcuda = ::dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL);
+                if (!libcuda) return -1;
+                get_handle = reinterpret_cast<CuMemGetHandleForAddressRangeFn>(
+                    ::dlsym(libcuda, "cuMemGetHandleForAddressRange"));
             }
-            if (get_handle == nullptr) { return -1; }
-            int fd       = -1;
-            const int rc = get_handle(&fd, reinterpret_cast<std::uint64_t>(span.data), span.bytes,
-                                      kCuMemRangeHandleTypeDmaBufFd, 0ULL);
-            if (rc == 0 && fd >= 0) {
+            auto* attribute = reinterpret_cast<CuDeviceGetAttributeFn>(
+                ::dlsym(libcuda ? libcuda : RTLD_DEFAULT, "cuDeviceGetAttribute"));
+            int supported = 0, fd = -1;
+            const bool exported =
+                get_handle && attribute &&
+                attribute(&supported, kCuDeviceAttrDmaBufSupported, span.device_id) == 0 &&
+                supported &&
+                get_handle(&fd, reinterpret_cast<std::uint64_t>(span.data), span.bytes,
+                           kCuMemRangeHandleTypeDmaBufFd, 0ULL) == 0;
+            if (libcuda) ::dlclose(libcuda);
+            if (exported && fd >= 0) {
                 w.dmabuf_fd         = fd;
                 dmabuf_fd_attempted = 1;
                 return fd;

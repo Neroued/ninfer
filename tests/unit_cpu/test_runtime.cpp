@@ -12,6 +12,37 @@
 
 namespace ninfer::runtime {
 
+TEST_CASE("Local launch keeps all 16 EP ranks on one node unless explicitly split") {
+    for (bool split : {false, true}) {
+        ServeLaunchConfig cfg;
+        auto& opt = cfg.driver.rank0_options;
+        opt.parallel.dp_size = opt.parallel.ep_size = opt.parallel.vocab_tp_size = 16;
+        if (split) {
+            char flag[] = "--ranks-per-node", count[] = "8";
+            char* argv[] = {flag, count};
+            int i = 0;
+            REQUIRE(parse_model_load_cli_arg(i, 2, argv, opt));
+        }
+        const auto topo = resolve_launch_topology(cfg.driver, false, split);
+        REQUIRE(topo.world_size() == 16);
+        for (const auto& r : topo.ranks) {
+            CHECK(r.locality.node_id == (split ? r.rank / 8 : 0U));
+            CHECK(r.device_id == (split ? r.rank % 8 : r.rank));
+        }
+        const auto ep = topo.role_group("ep", 0);
+        REQUIRE(ep.has_value());
+        CHECK((topo.group(*ep).fabric == model::GroupFabricProfile::IntraNodeHighSpeed) == !split);
+    }
+    for (bool split : {false, true}) {
+        ServeLaunchConfig cfg;
+        std::string toml = "[parallel]\ndp=16\nep=16\nvocab_tp=16";
+        if (split) toml += "\nranks_per_node=8";
+        parse_serve_toml(toml, cfg);
+        const auto topo = resolve_launch_topology(cfg.driver, false, cfg.ranks_per_node_explicit);
+        CHECK(topo.rank(15).locality.node_id == (split ? 1U : 0U));
+    }
+}
+
 TEST_CASE("EPLB serving pools and all migration options survive worker launch") {
     ServeLaunchConfig cfg;
     auto& opt = cfg.driver.rank0_options;

@@ -42,7 +42,8 @@ void normalize_model_parallel_config(const std::string& artifact_path,
 
 // Resolve the single-device ordinal for both the topology and model loader.
 [[nodiscard]] model::ExecutionTopology
-resolve_launch_topology(distributed::DistributedDriverConfig& driver, bool cli_device);
+resolve_launch_topology(distributed::DistributedDriverConfig& driver, bool cli_device,
+                        bool ranks_per_node_explicit = false);
 
 // Dispatches .ninfer artifact to the registered L2 ModelFactory and returns a ModelInstance.
 [[nodiscard]] std::unique_ptr<model::ModelInstance>
@@ -97,6 +98,7 @@ void populate_model_boot_report(obs::BootReport& boot, const model::ModelRuntime
 // Unified serving configuration (single source of truth for TOML + CLI + --dry-run).
 struct ServeLaunchConfig {
     bool pd_explicitly_disabled = false;
+    bool ranks_per_node_explicit = false;
     serve::ServingConfig serving{};
     distributed::DistributedDriverConfig driver{};
     EngineRuntimeOverrides engine_overrides{};

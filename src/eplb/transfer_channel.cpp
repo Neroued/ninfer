@@ -15,8 +15,35 @@
 #include <stdexcept>
 #include <thread>
 #include <utility>
+#include <unistd.h>
 
 namespace ninfer::eplb {
+
+std::uint32_t detail::select_probe_peer(const TransferChannelConfig& cfg) {
+    const auto& loc = cfg.ep_peer_localities;
+    const auto next = (cfg.ep_rank + 1U) % cfg.ep_size;
+    if (loc.empty()) return next;
+    const bool remote = std::ranges::any_of(loc, [&](const auto& l) {
+        return l.node_id != loc.front().node_id;
+    });
+    // Preserve the rank order within each locality. Rotating the flattened groups
+    // also guarantees one reader per peer when the groups have unequal sizes.
+    std::map<std::uint32_t, std::vector<std::uint32_t>> groups;
+    for (std::uint32_t i = 0; i < cfg.ep_size; ++i)
+        groups[remote ? loc[i].node_id : loc[i].clique_id].push_back(i);
+    if (groups.size() == 1) return next;
+    std::vector<std::uint32_t> ranks;
+    std::size_t largest = 0;
+    for (const auto& [id, group] : groups) {
+        ranks.insert(ranks.end(), group.begin(), group.end());
+        largest = std::max(largest, group.size());
+    }
+    // Next node or opposite clique, matching the same intra-group index.
+    const auto shift = !remote && groups.size() % 2 == 0 ? ranks.size() / 2 : largest;
+    const auto index = std::ranges::find(ranks, cfg.ep_rank) - ranks.begin();
+    return ranks[(index + shift) % ranks.size()];
+}
+
 namespace {
 using Status                   = TransferJobStatus;
 using Blob                     = std::vector<std::byte>;
@@ -138,13 +165,22 @@ std::size_t slot_stride(const TransferChannelConfig& cfg, const DeviceContext& c
     return (cfg.max_slot_bytes + 255) & ~std::size_t{255};
 }
 
+// The transfer hub can export this whole device allocation as a DMA-BUF.
+// cuMemGetHandleForAddressRange requires the exported length to span whole host pages.
+std::size_t arena_bytes(std::size_t control, std::uint32_t ep_size) {
+    const auto bytes = control + kControl;
+    if (ep_size == 1) return bytes;
+    const auto mask = static_cast<std::size_t>(::getpagesize()) - 1;
+    return (bytes + mask) & ~mask;
+}
+
 class Channel final : public ExpertTransferChannel {
 public:
     Channel(const TransferChannelConfig& cfg, DeviceContext& ctx)
         : cfg_(cfg), ctx_(&ctx), exec_(ctx.transfer_view()), stride_(slot_stride(cfg, ctx)),
-          control_(stride_ * (1ULL + cfg.max_rx_slots)), arena_(cfg.device_id, control_ + kControl),
-          signals_(2 * kWord), fence_(ctx), compute_done_(ctx),
-          cross_node_(!cfg.all_peers_same_node) {
+          control_(stride_ * (1ULL + cfg.max_rx_slots)),
+          arena_(cfg.device_id, arena_bytes(control_, cfg.ep_size)), signals_(2 * kWord),
+          fence_(ctx), compute_done_(ctx), cross_node_(!cfg.all_peers_same_node) {
         if (cfg.ep_size == 1) return;
         for (std::uint32_t i = 0; i < cfg.ep_size; ++i) {
             const auto global = cfg.ep_peer_global_ranks.empty() ? i : cfg.ep_peer_global_ranks[i];
@@ -281,7 +317,7 @@ public:
     double warmup_and_measure_slot_tax_us(std::size_t slot_bytes,
                                           const ExecutionView* compute_exec) override {
         if (quiesced_ || !hub_ || cfg_.ep_size <= 1U || !slot_bytes || !stride_) return 0.0;
-        const std::uint32_t peer = select_probe_peer();
+        const std::uint32_t peer = detail::select_probe_peer(cfg_);
         const std::size_t probe  = std::min(slot_bytes, stride_);
         const std::size_t chunk  = std::max<std::size_t>(1U, std::min(cfg_.step_chunk_bytes, probe));
         const double scale       = static_cast<double>(slot_bytes) / static_cast<double>(probe);
@@ -611,25 +647,6 @@ private:
             error_  = e.what();
             status_ = Status::Failed;
         }
-    }
-
-    std::uint32_t select_probe_peer() const noexcept {
-        std::uint32_t best_peer = (cfg_.ep_rank + 1U) % cfg_.ep_size;
-        int best_tier           = -1;
-        if (cfg_.ep_peer_localities.size() == cfg_.ep_size) {
-            const auto& me = cfg_.ep_peer_localities[cfg_.ep_rank];
-            for (std::uint32_t i = 0; i < cfg_.ep_size; ++i) {
-                if (i == cfg_.ep_rank) continue;
-                const auto& p = cfg_.ep_peer_localities[i];
-                const int tier =
-                    (p.node_id != me.node_id) ? 2 : ((p.clique_id != me.clique_id) ? 1 : 0);
-                if (tier > best_tier) {
-                    best_tier = tier;
-                    best_peer = i;
-                }
-            }
-        }
-        return best_peer;
     }
 
     TransferChannelConfig cfg_;

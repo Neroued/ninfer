@@ -58,6 +58,43 @@ TEST_CASE("ShardedPrefixIndex 1024-shard 64B atomic bitmap handles concurrent re
     CHECK(host[0] == 0);
 }
 
+TEST_CASE("ShardedPrefixIndex apply_delta keeps Device bit on Write-Back Add(Host) and clears on DemoteToHost") {
+    ShardedPrefixIndex idx(64);
+    const Hash128 k_wb{101, 202};
+    const Hash128 k_drop{303, 404};
+
+    idx.apply_delta(0, ninfer::context::PrefixDelta{1, ninfer::context::PrefixDeltaKind::Add,
+                                                    StorageTier::Device, k_wb});
+    idx.apply_delta(0, ninfer::context::PrefixDelta{2, ninfer::context::PrefixDeltaKind::Add,
+                                                    StorageTier::Host, k_wb});
+    idx.apply_delta(0, ninfer::context::PrefixDelta{3, ninfer::context::PrefixDeltaKind::Add,
+                                                    StorageTier::Device, k_drop});
+    idx.apply_delta(0, ninfer::context::PrefixDelta{4, ninfer::context::PrefixDeltaKind::DemoteToHost,
+                                                    StorageTier::Host, k_drop});
+
+    std::array<std::uint32_t, 4> dev{};
+    std::array<std::uint32_t, 4> host{};
+    // Write-Back keeps k_wb hot on Device (host_hits counts host-only blocks: host & ~dev).
+    idx.score_keys(std::span(&k_wb, 1), dev, host);
+    CHECK(dev[0] == 1);
+    CHECK(host[0] == 0);
+
+    // Subsequent Device eviction exposes the Host mirror written during Write-Back.
+    idx.apply_delta(0, ninfer::context::PrefixDelta{5, ninfer::context::PrefixDeltaKind::Remove,
+                                                    StorageTier::Device, k_wb});
+    dev.fill(0);
+    host.fill(0);
+    idx.score_keys(std::span(&k_wb, 1), dev, host);
+    CHECK(dev[0] == 0);
+    CHECK(host[0] == 1);
+
+    dev.fill(0);
+    host.fill(0);
+    idx.score_keys(std::span(&k_drop, 1), dev, host);
+    CHECK(dev[0] == 0);
+    CHECK(host[0] == 1);
+}
+
 TEST_CASE("ReplicaRouter enforces single-instance feasible KV gate (rejects sum-only illusion)") {
     ReplicaRouter router;
 

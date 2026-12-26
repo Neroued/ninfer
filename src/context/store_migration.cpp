@@ -509,7 +509,11 @@ void ContextStore::complete_demote_to_host(MigrationId id, RetirementFence trans
             }
         }
         // Strictly decoupled: NEVER touches n.device_checkpoint!
-        impl_->record_delta(PrefixDeltaKind::DemoteToHost, StorageTier::Host, n.key);
+        // Emit Add(Host) when Device blocks remain resident (Write-Back or pinned),
+        // and DemoteToHost only when Device blocks were actually dropped.
+        impl_->record_delta(n.has_any_device_block() ? PrefixDeltaKind::Add
+                                                     : PrefixDeltaKind::DemoteToHost,
+                            StorageTier::Host, n.key);
     } else {
         n.migrating_state_to_host = false;
         if (mig.staged_state.valid()) {

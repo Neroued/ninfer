@@ -1714,3 +1714,122 @@ TEST_CASE("ContextStore synchronously reclaims cold LRU slots under future calle
     store.advance_completed_epochs(CompletedEpochs{10, 0, 0});
     check_capacity_invariant(store.capacity().device);
 }
+
+TEST_CASE("Host Write-Back demotion preserves Device delta and DemoteToHost fires only on drop") {
+    const auto schema = make_hybrid_schema(16, 128 * kKiB, 2 * kMiB);
+    ContextStoreConfig cfg;
+    cfg.device_arena_bytes = 16ULL * kMiB;
+    cfg.host_arena_bytes   = 16ULL * kMiB;
+    cfg.max_active_seqs    = 8;
+    ContextStore store(schema, cfg);
+
+    const auto keys = store.compute_prefix_keys(7, make_tokens(32, 9100));
+    const auto seq  = store.create_sequence();
+    ContextStepPatch patch;
+    const std::array<std::uint32_t, 1> target2{2U};
+    REQUIRE(store.prepare_step(seq, target2, StateStepAction::Normal, patch));
+    store.commit_step(seq);
+    const auto p0 = store.publish_full_block(seq, 0, keys[0]);
+    const auto p1 = store.publish_full_block(seq, 1, keys[1]);
+
+    // 1. Write-Back (drop_device=false) on p1 while unpinned: Device copy stays intact -> Add(Host).
+    store.release_sequence(seq);
+    auto cursor = store.poll_prefix_deltas(0).next_seq_no;
+    const auto wb = store.begin_demote_to_host(p1.node_id, MigrationTarget::PagedBlock);
+    REQUIRE(wb.has_value());
+    store.complete_demote_to_host(wb->id, {}, /*drop_device=*/false);
+    CHECK(store.node_block(p1.node_id, 0, StorageTier::Device).has_value());
+    CHECK(store.node_block(p1.node_id, 0, StorageTier::Host).has_value());
+    {
+        const auto d = store.poll_prefix_deltas(cursor);
+        REQUIRE(d.deltas.size() == 1U);
+        CHECK(d.deltas[0].kind == PrefixDeltaKind::Add);
+        CHECK(d.deltas[0].tier == StorageTier::Host);
+        CHECK(d.deltas[0].key == keys[1]);
+        cursor = d.next_seq_no;
+    }
+
+    // 2. Urgent drop (drop_device=true) while p0 is pinned by a remote reader: Device copy cannot
+    //    be dropped -> must still emit Add(Host) rather than DemoteToHost.
+    const auto lease =
+        store.acquire_remote_reader(PeerId{42, 1}, StorageTier::Device, std::span(&p0.node_id, 1));
+    const auto pinned_dem = store.begin_demote_to_host(p0.node_id, MigrationTarget::PagedBlock);
+    REQUIRE(pinned_dem.has_value());
+    store.complete_demote_to_host(pinned_dem->id, {}, /*drop_device=*/true);
+    CHECK(store.node_block(p0.node_id, 0, StorageTier::Device).has_value());
+    CHECK(store.node_block(p0.node_id, 0, StorageTier::Host).has_value());
+    {
+        const auto d = store.poll_prefix_deltas(cursor);
+        REQUIRE(d.deltas.size() == 1U);
+        CHECK(d.deltas[0].kind == PrefixDeltaKind::Add);
+        CHECK(d.deltas[0].tier == StorageTier::Host);
+        CHECK(d.deltas[0].key == keys[0]);
+        cursor = d.next_seq_no;
+    }
+    store.release_remote_reader(lease);
+
+    // 3. Urgent drop (drop_device=true) on an unpinned node that actually drops Device -> DemoteToHost.
+    const auto keys2 = store.compute_prefix_keys(7, make_tokens(16, 9500));
+    const auto seq2  = store.create_sequence();
+    const std::array<std::uint32_t, 1> target1{1U};
+    REQUIRE(store.prepare_step(seq2, target1, StateStepAction::Normal, patch));
+    store.commit_step(seq2);
+    const auto q0 = store.publish_full_block(seq2, 0, keys2[0]);
+    store.release_sequence(seq2);
+    cursor = store.poll_prefix_deltas(0).next_seq_no;
+    const auto drop_dem = store.begin_demote_to_host(q0.node_id, MigrationTarget::PagedBlock);
+    REQUIRE(drop_dem.has_value());
+    store.complete_demote_to_host(drop_dem->id, {}, /*drop_device=*/true);
+    CHECK_FALSE(store.node_block(q0.node_id, 0, StorageTier::Device).has_value());
+    CHECK(store.node_block(q0.node_id, 0, StorageTier::Host).has_value());
+    {
+        const auto d = store.poll_prefix_deltas(cursor);
+        REQUIRE(d.deltas.size() == 1U);
+        CHECK(d.deltas[0].kind == PrefixDeltaKind::DemoteToHost);
+        CHECK(d.deltas[0].tier == StorageTier::Host);
+        CHECK(d.deltas[0].key == keys2[0]);
+    }
+}
+
+TEST_CASE("commit_spec_checkpoint_slot advances node last_compute_epoch for safe deferred eviction") {
+    const auto schema = make_hybrid_schema(16, 128 * kKiB, 2 * kMiB);
+    ContextStoreConfig cfg;
+    cfg.device_arena_bytes = 12ULL * kMiB;
+    cfg.max_active_seqs    = 8;
+    ContextStore store(schema, cfg);
+
+    ContextStepPatch patch;
+    const auto keys = store.compute_prefix_keys(3, make_tokens(16, 9800));
+    const auto s1   = store.create_sequence();
+    const std::array<std::uint32_t, 1> target1{1U};
+    REQUIRE(store.prepare_step(s1, target1, StateStepAction::Normal, patch));
+    store.commit_step(s1);
+    const auto pub = store.publish_full_block(s1, 0, keys[0], RetirementFence{1, 0, 0}, &patch);
+    store.release_sequence(s1, RetirementFence{1, 0, 0});
+    store.advance_completed_epochs(CompletedEpochs{1, 0, 0});
+
+    // Later sequence attaches to the already-published KV node (last_compute_epoch == 1) and
+    // commits a speculative checkpoint written by in-flight epoch 5.
+    const auto s2 = store.create_sequence();
+    REQUIRE(store.allocate_spec_checkpoint_slot(s2, /*step_id=*/5, patch).has_value());
+    REQUIRE(store.commit_spec_checkpoint_slot(s2, /*step_id=*/5, pub.node_id,
+                                              RetirementFence{5, 0, 0},
+                                              CheckpointTier::SparseStride));
+
+    // Allocation-triggered eviction at caller fence 5 must NOT free the epoch-5 checkpoint
+    // synchronously while completed_epochs.compute_epoch is still 1!
+    const auto st_slab = store.schema().state_image->slab_bytes;
+    const auto rc = store.reclaim_for_allocation(StorageTier::Device, st_slab, {},
+                                                 RetirementFence{5, 0, 0},
+                                                 /*prefer_state_slot=*/true);
+    CHECK(rc == ReclaimResult::PendingRetirement);
+    CHECK(store.capacity().device.state.retiring_slots >= 1U);
+    CHECK(store.capacity().device.state.free_slots == 0U);
+
+    store.advance_completed_epochs(CompletedEpochs{5, 0, 0});
+    CHECK(store.capacity().device.state.retiring_slots == 0U);
+    CHECK(store.capacity().device.state.free_slots >= 1U);
+    store.release_sequence(s2, RetirementFence{5, 0, 0});
+    store.advance_completed_epochs(CompletedEpochs{5, 0, 0});
+    check_capacity_invariant(store.capacity().device);
+}

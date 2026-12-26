@@ -236,7 +236,7 @@ void ContextStore::Impl::refresh_node(NodeId id) {
         n.subtree_blocked[0]      = new_blocked[0];
         n.subtree_blocked[1]      = new_blocked[1];
 
-        // 2. Update all 5 mutually exclusive LRU slots covering 12 tiered buckets.
+        // 2. Update all 5 mutually exclusive LRU slots covering 14 tiered buckets.
         const bool dev_kv_leaf_evict =
             n.tier_kv_children[0] == 0 && !self_pinned_kv_dev && has_dev_kv;
         const bool host_kv_leaf_evict =
@@ -1447,14 +1447,16 @@ bool ContextStore::publish_state_checkpoint(SequenceId seq_id, NodeId node_id,
     if (!seq.state_slot.valid()) return false;
 
     if (seq.state_shared_immutable && seq.borrowed_checkpoint_node == node_id) {
-        n.ckpt_tier = max_ckpt_tier(n.ckpt_tier, tier);
+        n.ckpt_tier          = max_ckpt_tier(n.ckpt_tier, tier);
+        n.last_compute_epoch = std::max(n.last_compute_epoch, replace_fence.compute_epoch);
         impl_->refresh_node(node_id);
         impl_->touch_node_lrus(node_id);
         return true;
     }
 
     if (n.device_checkpoint.valid()) {
-        n.ckpt_tier = max_ckpt_tier(n.ckpt_tier, tier);
+        n.ckpt_tier          = max_ckpt_tier(n.ckpt_tier, tier);
+        n.last_compute_epoch = std::max(n.last_compute_epoch, replace_fence.compute_epoch);
         if (n.state_active_refs > 0 || n.remote_readers[0] > 0 || n.quarantined_readers[0] > 0 ||
             n.migrating_state_to_host || n.migrating_state_to_dev) {
             impl_->refresh_node(node_id);
@@ -1470,6 +1472,7 @@ bool ContextStore::publish_state_checkpoint(SequenceId seq_id, NodeId node_id,
     n.device_checkpoint          = seq.state_slot;
     n.ckpt_tier                  = max_ckpt_tier(n.ckpt_tier, tier);
     n.wants_checkpoint           = false;
+    n.last_compute_epoch         = std::max(n.last_compute_epoch, replace_fence.compute_epoch);
     ++n.state_active_refs;
     seq.borrowed_checkpoint_node = node_id;
     seq.state_shared_immutable   = true;
@@ -1603,9 +1606,10 @@ bool ContextStore::commit_spec_checkpoint_slot(SequenceId seq_id, std::uint64_t 
     }
     if (!found || !captured.valid()) return false;
 
-    PrefixNode& n      = nit->second;
-    n.ckpt_tier        = max_ckpt_tier(n.ckpt_tier, tier);
-    n.wants_checkpoint = false;
+    PrefixNode& n        = nit->second;
+    n.ckpt_tier          = max_ckpt_tier(n.ckpt_tier, tier);
+    n.wants_checkpoint   = false;
+    n.last_compute_epoch = std::max(n.last_compute_epoch, replace_fence.compute_epoch);
     if (n.device_checkpoint.valid()) {
         if (n.state_active_refs > 0 || n.remote_readers[0] > 0 || n.quarantined_readers[0] > 0 ||
             n.migrating_state_to_host || n.migrating_state_to_dev) {

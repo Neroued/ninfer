@@ -9,10 +9,10 @@
 
 namespace ninfer::context {
 
-// 12 logical intrusive LRU buckets mapped onto 5 mutually exclusive per-node link slots
+// 14 logical intrusive LRU buckets mapped onto 5 mutually exclusive per-node link slots
 // (0 extra link bytes per PrefixNode!):
-//   Slot 0: DeviceKv | DeadTailKvDev
-//   Slot 1: HostKv   | DeadTailKvHost
+//   Slot 0: DeviceKv | DeadTailKvDev | AnchorKvDev
+//   Slot 1: HostKv   | DeadTailKvHost | AnchorKvHost
 //   Slot 2: DevStateBacked | DevStateCold | DevStateWarm | DevStateAnchor
 //   Slot 3: HostStateCold  | HostStateWarm | HostStateAnchor
 //   Slot 4: DeviceAux (expired SWA and unneeded frontier templates)
@@ -111,7 +111,7 @@ struct PrefixNode {
     // Set automatically when child_count reaches fork_checkpoint_threshold.
     bool wants_checkpoint = false;
 
-    // Intrusive O(1) links across 5 mutually exclusive slots covering all 12 LRU buckets.
+    // Intrusive O(1) links across 5 mutually exclusive slots covering all 14 LRU buckets.
     IntrusiveLruLinks lru[kLruSlotCount]{};
     std::uint8_t lru_kind[kLruSlotCount]{kNoLruKind, kNoLruKind, kNoLruKind, kNoLruKind,
                                          kNoLruKind};

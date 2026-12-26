@@ -95,6 +95,9 @@ void validate_device_weight_2d(const Weight& w, const char* op_name) {
     if (!is_device_memory(w.memory_kind)) {
         throw std::invalid_argument(std::string(op_name) + ": weight must reside in device memory");
     }
+    if (w.ndim != 0 && w.ndim != 2) {
+        throw std::invalid_argument(std::string(op_name) + ": expected 2D weight");
+    }
     if (w.n <= 0 || w.k <= 0) {
         throw std::invalid_argument(std::string(op_name) + ": weight has non-positive dimensions");
     }
@@ -160,6 +163,133 @@ void validate_device_weight_2d(const Weight& w, const char* op_name) {
         break;
     default:
         throw std::invalid_argument(std::string(op_name) + ": unsupported weight QType");
+    }
+}
+
+void validate_device_weight_3d_raw(const Weight& w, const char* op_name) {
+    if (!w.qdata) {
+        throw std::invalid_argument(std::string(op_name) + ": weight qdata is null");
+    }
+    if (!is_device_memory(w.memory_kind)) {
+        throw std::invalid_argument(std::string(op_name) + ": weight must reside in device memory");
+    }
+    if (w.ndim != 3) {
+        throw std::invalid_argument(std::string(op_name) + ": requires raw 3D Weight (ndim == 3)");
+    }
+    if (w.prepared.storage_tag != 0U) {
+        throw std::invalid_argument(std::string(op_name) +
+                                    ": requires unprepared raw 3D Weight (storage_tag == 0)");
+    }
+    if (w.shape[0] <= 0 || w.shape[1] <= 0 || w.shape[2] <= 0 || w.n != w.shape[1] ||
+        w.k != w.shape[2] || w.padded_shape[0] != w.shape[0] || w.padded_shape[1] != w.shape[1] ||
+        w.padded_shape[2] != w.shape[2]) {
+        throw std::invalid_argument(std::string(op_name) + ": invalid 3D weight shape geometry");
+    }
+    switch (w.qtype) {
+    case QType::BF16:
+        if (w.layout != QuantLayout::Contiguous) {
+            throw std::invalid_argument(std::string(op_name) +
+                                        ": BF16 3D weight requires Contiguous layout");
+        }
+        break;
+    case QType::FP8_E4M3FN_ROW_BF16:
+        if (w.layout != QuantLayout::RowScale || !w.scales) {
+            throw std::invalid_argument(std::string(op_name) +
+                                        ": FP8_ROW 3D weight requires RowScale layout and scales");
+        }
+        break;
+    case QType::MXFP8:
+        if (w.layout != QuantLayout::RowGroupScale || !w.scales || (w.k % 32) != 0) {
+            throw std::invalid_argument(
+                std::string(op_name) +
+                ": MXFP8 3D weight requires RowGroupScale layout, scales, and K%32==0");
+        }
+        break;
+    default:
+        throw std::invalid_argument(std::string(op_name) + ": unsupported 3D weight QType");
+    }
+}
+
+void validate_grouped_linear_workspace_args(QType qtype, QuantLayout layout, std::int32_t groups,
+                                            std::int32_t n_per_group, std::int32_t k_per_group,
+                                            ActivationPolicy policy, std::int32_t min_tokens,
+                                            std::int32_t max_tokens) {
+    constexpr const char* kOp = "grouped_linear_workspace_capacity_bytes";
+    if (groups <= 0 || n_per_group <= 0 || k_per_group <= 0) {
+        throw std::invalid_argument(std::string(kOp) + ": groups, N_g, K_g must be positive");
+    }
+    validate_token_range(min_tokens, max_tokens, kOp);
+    if (policy != ActivationPolicy::A16Only && policy != ActivationPolicy::AllowA8 &&
+        policy != ActivationPolicy::AllowA4) {
+        throw std::invalid_argument(std::string(kOp) + ": invalid ActivationPolicy");
+    }
+    const bool valid_fmt =
+        (qtype == QType::BF16 && layout == QuantLayout::Contiguous) ||
+        (qtype == QType::FP8_E4M3FN_ROW_BF16 && layout == QuantLayout::RowScale) ||
+        (qtype == QType::MXFP8 && layout == QuantLayout::RowGroupScale && (k_per_group % 32) == 0);
+    if (!valid_fmt) {
+        throw std::invalid_argument(std::string(kOp) + ": unsupported grouped_linear QType/layout");
+    }
+}
+
+void validate_grouped_linear_operands(const Tensor& x, const Weight& w, const Tensor& out,
+                                      std::int32_t exec_device) {
+    constexpr const char* kOp = "grouped_linear";
+    validate_device_weight_3d_raw(w, kOp);
+    check_same_device(w.memory_kind, w.device_id, exec_device, "w", kOp);
+    if (x.data == nullptr && out.data == nullptr) { return; }
+    if (x.data == nullptr || out.data == nullptr) {
+        throw std::invalid_argument("grouped_linear: x and out must both be empty or both be bound");
+    }
+    const std::int32_t g   = w.shape[0];
+    const std::int32_t n_g = w.shape[1];
+    const std::int32_t k_g = w.shape[2];
+    check_contiguous_dtype(x, DType::BF16, "x", exec_device, kOp, false);
+    check_contiguous_dtype(out, DType::BF16, "out", exec_device, kOp, false);
+    if (x.ne[0] != k_g || x.ne[1] != g || x.ne[2] <= 0 || x.ne[3] != 1 || out.ne[0] != n_g ||
+        out.ne[1] != g || out.ne[2] != x.ne[2] || out.ne[3] != 1) {
+        throw std::invalid_argument(
+            "grouped_linear: expected x [K_g, G, T] and out [N_g, G, T] matching 3D weight");
+    }
+    check_disjoint(out, x, "out and x", kOp);
+}
+
+void validate_grouped_linear_packet_operands(const ActivationPacket& x, const Weight& w,
+                                             const Tensor& out, std::int32_t exec_device) {
+    constexpr const char* kOp = "grouped_linear";
+    validate_device_weight_3d_raw(w, kOp);
+    check_same_device(w.memory_kind, w.device_id, exec_device, "w", kOp);
+    const std::int32_t g   = w.shape[0];
+    const std::int32_t n_g = w.shape[1];
+    const std::int32_t k_g = w.shape[2];
+    if (x.tokens == 0 && out.data == nullptr) {
+        if (x.k != 0 && x.k != k_g) {
+            throw std::invalid_argument("grouped_linear: empty packet k mismatch");
+        }
+        return;
+    }
+    if (out.data == nullptr) {
+        throw std::invalid_argument("grouped_linear: non-empty packet requires bound out tensor");
+    }
+    check_contiguous_dtype(out, DType::BF16, "out", exec_device, kOp, false);
+    if (out.ne[0] != n_g || out.ne[1] != g || out.ne[2] <= 0 || out.ne[3] != 1) {
+        throw std::invalid_argument(
+            "grouped_linear: out must be BF16 [N_g, G, T] matching 3D weight");
+    }
+    const std::int64_t expected_tokens =
+        static_cast<std::int64_t>(g) * static_cast<std::int64_t>(out.ne[2]);
+    if (x.k != k_g || static_cast<std::int64_t>(x.tokens) != expected_tokens) {
+        throw std::invalid_argument(
+            "grouped_linear: ActivationPacket requires k == K_g and tokens == G * T");
+    }
+    check_activation_packet_common(x, w, exec_device, kOp);
+    if (x.bf16_view.data != nullptr) {
+        check_disjoint(out, x.bf16_view, "out and packet.bf16_view", kOp);
+    }
+    if (x.opaque_storage.bytes > 0 &&
+        ranges_overlap(out.data, tensor_span_bytes(out), x.opaque_storage.data,
+                       x.opaque_storage.bytes)) {
+        throw std::invalid_argument("grouped_linear: out must not overlap packet.opaque_storage");
     }
 }
 

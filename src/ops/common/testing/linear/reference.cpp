@@ -397,4 +397,65 @@ void reference_linear_candidates_f64(const HostWeightView& w, const std::uint16_
     }
 }
 
+void reference_grouped_linear_f64(const HostWeightView& w_group0, std::int32_t groups,
+                                  const std::uint16_t* x_bf16, std::int32_t tokens,
+                                  std::vector<double>& out_f64) {
+    if (groups <= 0 || w_group0.n <= 0 || w_group0.k <= 0 || tokens < 0) {
+        throw std::invalid_argument("reference_grouped_linear_f64: invalid dimensions");
+    }
+    const std::int32_t n_g = w_group0.n;
+    const std::int32_t k_g = w_group0.k;
+    out_f64.assign(static_cast<std::size_t>(n_g) * static_cast<std::size_t>(groups) *
+                       static_cast<std::size_t>(tokens),
+                   0.0);
+    if (tokens == 0) { return; }
+
+    std::size_t code_group_bytes  = 0;
+    std::size_t scale_group_bytes = 0;
+    if (w_group0.qtype == QType::BF16 && w_group0.layout == QuantLayout::Contiguous) {
+        code_group_bytes = static_cast<std::size_t>(n_g) * static_cast<std::size_t>(k_g) * 2ULL;
+    } else if (w_group0.qtype == QType::FP8_E4M3FN_ROW_BF16 &&
+               w_group0.layout == QuantLayout::RowScale) {
+        code_group_bytes  = static_cast<std::size_t>(n_g) * static_cast<std::size_t>(k_g);
+        scale_group_bytes = static_cast<std::size_t>(n_g) * 2ULL;
+    } else if (w_group0.qtype == QType::MXFP8 && w_group0.layout == QuantLayout::RowGroupScale &&
+               (k_g % 32) == 0) {
+        code_group_bytes  = static_cast<std::size_t>(n_g) * static_cast<std::size_t>(k_g);
+        scale_group_bytes = static_cast<std::size_t>(n_g) * static_cast<std::size_t>(k_g / 32);
+    } else {
+        throw std::invalid_argument("reference_grouped_linear_f64: unsupported QType/layout");
+    }
+
+    const std::size_t total_rows = static_cast<std::size_t>(groups) * static_cast<std::size_t>(n_g);
+    const std::size_t work =
+        total_rows * static_cast<std::size_t>(tokens) * static_cast<std::size_t>(k_g);
+    parallel_for_range(total_rows, work, [&](std::size_t begin, std::size_t end) {
+        std::vector<double> w_row(static_cast<std::size_t>(k_g));
+        for (std::size_t gr = begin; gr < end; ++gr) {
+            const std::int32_t g   = static_cast<std::int32_t>(gr / static_cast<std::size_t>(n_g));
+            const std::int32_t row = static_cast<std::int32_t>(gr % static_cast<std::size_t>(n_g));
+            HostWeightView wg      = w_group0;
+            wg.qdata               = static_cast<const std::uint8_t*>(w_group0.qdata) +
+                       static_cast<std::size_t>(g) * code_group_bytes;
+            if (w_group0.scales != nullptr && scale_group_bytes > 0) {
+                wg.scales = static_cast<const std::uint8_t*>(w_group0.scales) +
+                            static_cast<std::size_t>(g) * scale_group_bytes;
+            }
+            decode_weight_row_f64(wg, row, w_row.data());
+            for (std::int32_t t = 0; t < tokens; ++t) {
+                const std::size_t col =
+                    static_cast<std::size_t>(t) * static_cast<std::size_t>(groups) +
+                    static_cast<std::size_t>(g);
+                const std::uint16_t* xt = x_bf16 + col * static_cast<std::size_t>(k_g);
+                double acc              = 0.0;
+                for (std::int32_t c = 0; c < k_g; ++c) {
+                    acc += w_row[static_cast<std::size_t>(c)] *
+                           static_cast<double>(bf16_bits_to_float(xt[c]));
+                }
+                out_f64[col * static_cast<std::size_t>(n_g) + static_cast<std::size_t>(row)] = acc;
+            }
+        }
+    });
+}
+
 } // namespace ninfer::ops::common

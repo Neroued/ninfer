@@ -48,4 +48,12 @@ void reference_linear_candidates_f64(const HostWeightView& w, const std::uint16_
                                      const std::int32_t* host_row_to_global_ids,
                                      std::vector<std::int64_t>& out_keys);
 
+// Pure FP64 G-group block-diagonal reference:
+//   w_group describes one group [N_g, K_g] at group 0 (codes & scales packed contiguously across G groups).
+//   x_bf16: [K_g, G, T] (offset = (t * G + g) * K_g + k)
+//   out_f64: [N_g, G, T] (offset = (t * G + g) * N_g + n)
+void reference_grouped_linear_f64(const HostWeightView& w_group0, std::int32_t groups,
+                                  const std::uint16_t* x_bf16, std::int32_t tokens,
+                                  std::vector<double>& out_f64);
+
 } // namespace ninfer::ops::common

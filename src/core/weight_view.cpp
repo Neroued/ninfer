@@ -544,8 +544,8 @@ Tensor weight_tensor(const WeightView& view, std::initializer_list<std::int32_t>
 Weight native_weight(const WeightView& view, float input_scale) {
     const auto region = contiguous_weight_region(view);
     const auto& g     = region.parent->geometry;
-    if (view.shape.size() != 2 || !region.parent->data)
-        throw std::invalid_argument("native Weight requires a resident logical matrix");
+    if ((view.shape.size() != 2 && view.shape.size() != 3) || !region.parent->data)
+        throw std::invalid_argument("native Weight requires a resident logical 2D or 3D weight");
     Weight out;
     out.memory_kind      = region.parent->memory_kind;
     out.device_id        = region.parent->device_id;
@@ -554,6 +554,55 @@ Weight native_weight(const WeightView& view, float input_scale) {
     out.high_plane_bytes = g.high_bytes;
     out.qtype            = g.format;
     out.layout           = g.layout;
+
+    if (view.shape.size() == 3) {
+        if (region.parent->prepared.storage_tag != 0U)
+            throw std::invalid_argument("native 3D Weight requires an unprepared raw layout");
+        if (g.shape.size() != 3 || view.shape[1] != g.shape[1] || view.shape[2] != g.shape[2])
+            throw std::invalid_argument("native 3D Weight requires matching parent [N_g, K_g]");
+        if (g.layout != QuantLayout::Contiguous && g.layout != QuantLayout::RowScale &&
+            g.layout != QuantLayout::RowGroupScale)
+            throw std::invalid_argument(
+                "native 3D Weight supports Contiguous, RowScale, or RowGroupScale layouts only");
+        const auto group_elems = mul(g.shape[1], g.shape[2]);
+        if (region.begin % group_elems || region.end % group_elems)
+            throw std::invalid_argument("native 3D Weight requires complete group slices");
+        out.ndim            = 3;
+        out.shape[0]        = out.padded_shape[0] = dimension(view.shape[0]);
+        out.n = out.shape[1] = out.padded_shape[1] = dimension(view.shape[1]);
+        out.k = out.shape[2] = out.padded_shape[2] = dimension(view.shape[2]);
+        out.input_scale                            = input_scale;
+        if (g.layout == QuantLayout::Contiguous) {
+            out.qdata = region.parent->data + mul(region.begin, word_bytes(g.format));
+            return out;
+        }
+        const auto planes   = weight_row_planes(region);
+        out.padded_shape[2] = dimension(g.padded_columns);
+        out.qdata           = planes.codes;
+        out.qhigh           = nullptr;
+        out.scales          = planes.scales;
+        out.group_size      = static_cast<std::uint32_t>(g.group_size);
+        out.group           = g.group_size ? dimension(g.group_size) : 0;
+        if (g.layout == QuantLayout::RowScale) {
+            out.scale_dtype = g.scale_word_bytes == 4 ? DType::FP32 : DType::BF16;
+            out.scale_ne[0] = out.n;
+            out.scale_ne[1] = out.shape[0];
+            out.scale_nb[0] = static_cast<std::int64_t>(g.scale_word_bytes);
+            out.scale_nb[1] = static_cast<std::int64_t>(out.n) * out.scale_nb[0];
+            out.scale_nb[2] = out.scale_nb[3] = out.scale_nb[1] * out.shape[0];
+        } else {
+            out.scale_dtype = g.scale_word_bytes == 4 ? DType::FP32 : DType::U8;
+            out.scale_ne[0] = dimension(g.padded_columns / g.group_size);
+            out.scale_ne[1] = out.n;
+            out.scale_ne[2] = out.shape[0];
+            out.scale_nb[0] = static_cast<std::int64_t>(g.scale_word_bytes);
+            out.scale_nb[1] = static_cast<std::int64_t>(g.scale_row_bytes);
+            out.scale_nb[2] = out.scale_nb[1] * out.n;
+            out.scale_nb[3] = out.scale_nb[2] * out.shape[0];
+        }
+        return out;
+    }
+
     out.ndim             = 2;
     out.n = out.shape[0] = out.padded_shape[0] = dimension(view.shape[0]);
     out.k = out.shape[1] = out.padded_shape[1] = dimension(view.shape[1]);

@@ -501,4 +501,35 @@ void validate_state_image_batch(const StateImageBatchView& state, const StateFie
     }
 }
 
+void validate_vision_unfold_3x3(const Tensor& patch_hidden, const Tensor& grid_hw,
+                                const Tensor& out, std::int32_t exec_device) {
+    constexpr const char* kOp = "vision_unfold_3x3";
+    const bool all_empty =
+        (patch_hidden.data == nullptr && grid_hw.data == nullptr && out.data == nullptr);
+    const bool any_empty =
+        (patch_hidden.data == nullptr || grid_hw.data == nullptr || out.data == nullptr);
+    if (all_empty) { return; }
+    if (any_empty) {
+        throw std::invalid_argument(
+            "vision_unfold_3x3: empty image/patch/output tensors must all be empty or all be bound");
+    }
+    check_contiguous_dtype(patch_hidden, DType::BF16, "patch_hidden", exec_device, kOp, false);
+    check_contiguous_dtype(grid_hw, DType::I32, "grid_hw", exec_device, kOp, false);
+    check_contiguous_dtype(out, DType::BF16, "out", exec_device, kOp, false);
+    if (patch_hidden.ne[0] <= 0 || patch_hidden.ne[1] <= 0 || patch_hidden.ne[2] != 1 ||
+        patch_hidden.ne[3] != 1) {
+        throw std::invalid_argument("vision_unfold_3x3: patch_hidden must be 2D [C, total_patches]");
+    }
+    if (grid_hw.ne[0] != 2 || grid_hw.ne[1] <= 0 || grid_hw.ne[2] != 1 || grid_hw.ne[3] != 1) {
+        throw std::invalid_argument("vision_unfold_3x3: grid_hw must be 2D I32 [2, num_images]");
+    }
+    if (static_cast<std::int64_t>(out.ne[0]) != static_cast<std::int64_t>(patch_hidden.ne[0]) * 9 ||
+        out.ne[1] <= 0 || out.ne[2] != 1 || out.ne[3] != 1) {
+        throw std::invalid_argument(
+            "vision_unfold_3x3: out must be 2D BF16 [9 * C, total_out_tokens]");
+    }
+    check_disjoint(out, patch_hidden, "out and patch_hidden", kOp);
+    check_disjoint(out, grid_hw, "out and grid_hw", kOp);
+}
+
 } // namespace ninfer::ops::common

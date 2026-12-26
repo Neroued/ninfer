@@ -3,6 +3,7 @@
 #include "ninfer/core/tensor.h"
 #include "ninfer/core/weight.h"
 #include "ninfer/ops/activation_packet.h"
+#include "ninfer/ops/linear/grouped_linear.h"
 #include "ninfer/ops/linear/linear.h"
 #include "ninfer/ops/linear/linear_candidates.h"
 #include "ninfer/ops/linear/linear_split.h"
@@ -21,6 +22,19 @@ void validate_token_range(std::int32_t min_tokens, std::int32_t max_tokens, cons
 void validate_bf16_matrix_2d(const Tensor& t, const char* name, const char* op_name);
 
 void validate_device_weight_2d(const Weight& w, const char* op_name);
+
+void validate_device_weight_3d_raw(const Weight& w, const char* op_name);
+
+void validate_grouped_linear_workspace_args(QType qtype, QuantLayout layout, std::int32_t groups,
+                                            std::int32_t n_per_group, std::int32_t k_per_group,
+                                            ActivationPolicy policy, std::int32_t min_tokens,
+                                            std::int32_t max_tokens);
+
+void validate_grouped_linear_operands(const Tensor& x, const Weight& w, const Tensor& out,
+                                      std::int32_t exec_device);
+
+void validate_grouped_linear_packet_operands(const ActivationPacket& x, const Weight& w,
+                                             const Tensor& out, std::int32_t exec_device);
 
 void validate_optional_bias(const Tensor* bias, std::int32_t expected_rows,
                             MemoryKind expected_memory, std::int32_t expected_device,

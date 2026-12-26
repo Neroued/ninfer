@@ -1289,3 +1289,166 @@ TEST_CASE("csa2_attention: CUDA Graph capture + multi-replay with mutated device
     CUDA_CHECK(cudaGraphExecDestroy(graph_exec));
     CUDA_CHECK(cudaGraphDestroy(graph));
 }
+
+// ============================================================================
+// 8. Epilogue inverse_rope (DCP=1 & DCP=2 linearity) & DCP=1 out_packet contract
+// ============================================================================
+TEST_CASE("csa2_attention: epilogue inverse_rope (DCP=1 & DCP=2) and out_packet contract checks") {
+    DeviceContext dev(0);
+    const auto exec = dev.compute_view();
+
+    const Csa2Geometry geom{};
+    const std::int32_t B = 2, T = 6, Hq = geom.query_heads, D = geom.head_dim;
+    const std::int32_t total_q = B * T;
+    const auto fmt             = Csa2KvFormat::fp8_g128_unified();
+    const std::size_t slot_b   = fmt.swa_slot_bytes(D);
+
+    std::vector<float> h_inv_freq(32);
+    for (int i = 0; i < 32; ++i) {
+        h_inv_freq[i] = std::pow(160000.0F, -2.0F * i / 64.0F);
+    }
+    DevBuf<float> d_inv_freq(h_inv_freq);
+    Tensor inv_freq_t = d_inv_freq.tensor(DType::FP32, {32});
+    RopeSpec inv_rope{};
+    inv_rope.layout        = RopeLayout::Interleaved;
+    inv_rope.rotary_dim    = 64;
+    inv_rope.rotary_offset = 448;
+    inv_rope.theta         = 160000.0F;
+    inv_rope.inv_freq      = &inv_freq_t;
+    inv_rope.inverse       = true;
+
+    // Verify inverse_rope across DCP=1 and DCP=2 (+ attention_lse_merge linearity)
+    std::vector<std::uint16_t> out_r0, out_r1;
+    std::vector<float> lse_r0, lse_r1;
+    std::vector<double> ref_full_out(static_cast<std::size_t>(total_q) * Hq * D, 0.0);
+
+    for (const auto& [cp_size, cp_rank] : {std::pair{1U, 0U}, std::pair{2U, 0U}, std::pair{2U, 1U}}) {
+        auto ring = SwaRingFixture::create(B, geom.swa_ring_slots, D, fmt.swa_kv_quant, cp_rank, cp_size);
+        DevBuf<std::uint8_t> temp_swa(static_cast<std::size_t>(total_q) * slot_b);
+        DevBuf<std::int32_t> pos(total_q);
+        const std::array<int, 2> frontiers = {180, 40};
+        for (int s = 0; s < B; ++s) {
+            const int F    = frontiers[s];
+            const int h_lo = std::max(0, F - geom.swa_ring_slots);
+            if (F > h_lo) {
+                const int h_cnt = F - h_lo;
+                std::vector<std::uint8_t> ht(static_cast<std::size_t>(h_cnt) * slot_b);
+                std::vector<std::int32_t> hp(h_cnt);
+                for (int k = 0; k < h_cnt; ++k) {
+                    hp[k] = h_lo + k;
+                    std::vector<double> v(D);
+                    for (int d = 0; d < D; ++d) {
+                        v[d] = uniform_f32(static_cast<std::uint64_t>(s * 90000 + hp[k] * D + d),
+                                           6011ULL, -0.7F, 0.7F);
+                    }
+                    csa2_encode_swa_slot(v, fmt.swa_kv_quant,
+                                         std::span(ht).subspan(k * slot_b, slot_b));
+                }
+                reference_csa2_swa_commit_host(ring.host_ring(s), ht, hp, h_cnt,
+                                               geom.swa_ring_slots, slot_b, cp_rank, cp_size,
+                                               ring.host_ring(s));
+            }
+            for (int t = 0; t < T; ++t) {
+                pos.host[s * T + t] = F + t;
+                std::vector<double> v(D);
+                for (int d = 0; d < D; ++d) {
+                    v[d] = uniform_f32(static_cast<std::uint64_t>(s * 190000 + (F + t) * D + d),
+                                       6023ULL, -0.7F, 0.7F);
+                }
+                csa2_encode_swa_slot(v, fmt.swa_kv_quant,
+                                     std::span(temp_swa.host).subspan((s * T + t) * slot_b, slot_b));
+            }
+        }
+        ring.arena.upload();
+        temp_swa.upload();
+        pos.upload();
+
+        DevBuf<std::uint16_t> query(make_host_bf16(static_cast<std::size_t>(total_q) * Hq * D, 6051ULL, 0.4F));
+        DevBuf<std::uint16_t> out(static_cast<std::size_t>(total_q) * Hq * D);
+        DevBuf<float> lse(static_cast<std::size_t>(total_q) * Hq);
+        DevBuf<std::int32_t> valid({T, T});
+
+        Csa2Geometry swa_geom = geom;
+        swa_geom.compress_ratio = 0;
+        const std::size_t ws_cap = csa2_attention_workspace_capacity_bytes(swa_geom, fmt, B, T, T);
+        DeviceBuffer ws_buf(0, std::max<std::size_t>(256, ws_cap));
+        WorkspaceArena ws(ws_buf.span());
+
+        Csa2TempSwaBuffer tb{temp_swa.tensor(DType::U8, {static_cast<std::int32_t>(slot_b), T, B}),
+                             D, fmt.swa_kv_quant};
+        Tensor lse_t = lse.tensor(DType::FP32, {Hq, T, B});
+        Tensor o_t   = out.tensor(DType::BF16, {D, Hq, T, B});
+        Csa2AttentionOptions opts{};
+        opts.inverse_rope = &inv_rope;
+        opts.lse_out      = &lse_t;
+
+        csa2_attention(query.tensor(DType::BF16, {D, Hq, T, B}), ring.view(), tb, nullptr, nullptr,
+                       pos.tensor(DType::I32, {T, B}), valid.tensor(DType::I32, {B}), Tensor{},
+                       swa_geom, fmt, ws, o_t, exec, opts);
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+
+        const auto got_o = out.download();
+        const auto got_l = lse.download();
+        if (cp_size == 1U) {
+            for (int s = 0; s < B; ++s) {
+                std::vector<double> q_seq(static_cast<std::size_t>(T) * Hq * D);
+                for (std::size_t i = 0; i < q_seq.size(); ++i) {
+                    q_seq[i] = bf16_bits_to_float(query.host[static_cast<std::size_t>(s * T) * Hq * D + i]);
+                }
+                std::vector<double> o_seq, l_seq;
+                reference_csa2_attention_seq_f64(
+                    q_seq, ring.host_ring(s), frontiers[s],
+                    std::span<const std::uint8_t>(temp_swa.host).subspan(s * T * slot_b, T * slot_b),
+                    std::span<const std::int32_t>(pos.host).subspan(s * T, T), {}, {}, {}, {}, 0,
+                    false, swa_geom, fmt.swa_kv_quant, 0, 1, 0.0, o_seq, l_seq, &inv_rope,
+                    h_inv_freq);
+                std::copy(o_seq.begin(), o_seq.end(),
+                          ref_full_out.begin() + static_cast<std::ptrdiff_t>(s * T * Hq * D));
+            }
+            CHECK(compare_bf16_vs_f64(got_o, ref_full_out).rel_l2 < 0.02);
+
+            // Contract rejection: lse_out != nullptr && out_packet != nullptr MUST throw!
+            ActivationPacketPlan bad_plan{};
+            bad_plan.packet_bytes  = 4096;
+            bad_plan.requires_bf16 = false;
+            DeviceBuffer pkt_buf(0, 4096);
+            ActivationPacket bad_pkt{};
+            bad_pkt.k              = 4096;
+            bad_pkt.tokens         = 8 * total_q;
+            bad_pkt.opaque_storage = pkt_buf.span();
+            Csa2AttentionOptions bad_opts = opts;
+            bad_opts.out_plan             = &bad_plan;
+            bad_opts.out_packet           = &bad_pkt;
+            CHECK_THROWS_AS(
+                csa2_attention(query.tensor(DType::BF16, {D, Hq, T, B}), ring.view(), tb, nullptr,
+                               nullptr, pos.tensor(DType::I32, {T, B}),
+                               valid.tensor(DType::I32, {B}), Tensor{}, swa_geom, fmt, ws, o_t,
+                               exec, bad_opts),
+                std::invalid_argument);
+        } else if (cp_rank == 0U) {
+            out_r0 = got_o;
+            lse_r0 = got_l;
+        } else {
+            out_r1 = got_o;
+            lse_r1 = got_l;
+        }
+    }
+
+    // Merge DCP=2 inverse-rotated partials via attention_lse_merge -> matches DCP=1 FP64 reference!
+    DevBuf<std::uint16_t> partial_o(static_cast<std::size_t>(2) * total_q * Hq * D);
+    std::copy(out_r0.begin(), out_r0.end(), partial_o.host.begin());
+    std::copy(out_r1.begin(), out_r1.end(),
+              partial_o.host.begin() + static_cast<std::ptrdiff_t>(out_r0.size()));
+    partial_o.upload();
+    DevBuf<float> partial_lse(static_cast<std::size_t>(2) * total_q * Hq);
+    std::copy(lse_r0.begin(), lse_r0.end(), partial_lse.host.begin());
+    std::copy(lse_r1.begin(), lse_r1.end(),
+              partial_lse.host.begin() + static_cast<std::ptrdiff_t>(lse_r0.size()));
+    partial_lse.upload();
+    DevBuf<std::uint16_t> merged_o(static_cast<std::size_t>(total_q) * Hq * D);
+    Tensor mo_t = merged_o.tensor(DType::BF16, {D, Hq, total_q});
+    attention_lse_merge(partial_o.tensor(DType::BF16, {D, Hq, total_q, 2}),
+                        partial_lse.tensor(DType::FP32, {Hq, total_q, 2}), mo_t, exec);
+    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+    CHECK(compare_bf16_vs_f64(merged_o.download(), ref_full_out).rel_l2 < 0.02);
+}

@@ -27,6 +27,14 @@ void validate_csa2_ca_state_view(const Csa2CaStateView& ca, std::int32_t head_di
                                  std::int32_t compress_ratio, std::int32_t expected_batch,
                                  std::int32_t exec_device, const char* op_name);
 
+void validate_csa2_ca_batched_tokens(std::int32_t tokens_per_seq, std::int32_t compress_ratio,
+                                     std::int32_t ca_slots, const char* op_name);
+
+void validate_csa2_attention_options(const Csa2AttentionOptions& opts,
+                                     const Csa2Geometry& geometry, std::int32_t total_q,
+                                     const Tensor& out, std::int32_t exec_device,
+                                     const char* op_name);
+
 void validate_csa2_rope_spec(const RopeSpec& spec, std::int32_t head_dim, const char* op_name);
 
 // O(1) workspace capacity helpers strictly independent of sequence length L.

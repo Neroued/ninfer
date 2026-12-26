@@ -54,7 +54,8 @@ Csa2CompressHostResult reference_csa2_compress_host(
     std::span<const float> wkv_raw_f32, std::span<const float> wgate_raw_f32,
     std::span<const double> latent_norm, float norm_epsilon, std::int32_t head_dim,
     std::int32_t compress_ratio, std::int32_t start_pos, std::int32_t seq_len,
-    std::vector<float>& ca_kv_state, std::vector<float>& ca_score_state);
+    std::vector<float>& ca_kv_state, std::vector<float>& ca_score_state,
+    std::int32_t ca_slots = 4, bool is_ragged = false);
 
 // Pure FP64 CSA2 Sparse Indexer reference (supports single-rank & sharded cp_size > 1,
 // L20 candidate block selection with Cq > 0 pin, and level-2 candidate block filtering).
@@ -92,7 +93,7 @@ void reference_csa2_index_topk_merge(std::span<const std::uint64_t> gathered_key
                                      std::vector<std::int32_t>& out_counts);
 
 // Pure FP64 CSA2 single-sequence joint attention reference (SWA before_ring + temp_swa + selected
-// compressed KV slots without overlap deduplication + optional attn_sink).
+// compressed KV slots without overlap deduplication + optional attn_sink + optional epilogue inverse_rope).
 // Writes out_f64 [Q * Hq * D] and lse_f64 [Q * Hq] (natural log; empty local domain => out=0, lse=-inf).
 void reference_csa2_attention_seq_f64(
     std::span<const double> query_f64, std::span<const std::uint8_t> before_swa_ring,
@@ -102,6 +103,7 @@ void reference_csa2_attention_seq_f64(
     std::span<const double> attn_sink_f64, std::int32_t swa_valid_floor,
     bool bidirectional_temp_kv, Csa2Geometry geometry, context::KvQuantFormat swa_quant,
     std::uint32_t cp_rank, std::uint32_t cp_size, double scale, std::vector<double>& out_f64,
-    std::vector<double>& lse_f64);
+    std::vector<double>& lse_f64, const RopeSpec* inverse_rope = nullptr,
+    std::span<const float> inverse_rope_inv_freq = {});
 
 } // namespace ninfer::ops::common

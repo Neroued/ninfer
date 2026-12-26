@@ -83,4 +83,28 @@ ExactAcceptResult reference_accept_exact_f64(
     std::span<const std::int32_t> drafts, std::int32_t vocab_size, std::int32_t current_extent,
     std::int32_t base_position, std::uint64_t seed, std::uint64_t step_nonce, bool greedy);
 
+// Pure CPU reference for sample_proposal_candidates matching ParallelFilter + 53-bit exact_uniform
+// (SamplePurpose::MarkovProposal) + token-order CDF exact_draw.
+// gathered_keys: [K_in, B, R] (rank slowest, batch middle, key fastest).
+struct SampleProposalHostResult {
+    std::vector<std::int32_t> drafts;         // [B]
+    std::vector<std::int32_t> candidate_ids;  // [K_q, B] (-1 unused)
+    std::vector<float> proposal_probs;        // [K_q, B] (0.0f unused)
+};
+
+SampleProposalHostResult reference_sample_proposal_f64(
+    std::span<const std::uint64_t> gathered_keys, std::int32_t k_in, std::int32_t batch_size,
+    std::int32_t ranks, CandidateFormat format, std::span<const SamplingConfig> configs,
+    std::span<const std::int32_t> base_positions, std::span<const std::uint64_t> step_nonces,
+    std::int32_t step_index, std::span<const std::int32_t> live_rows, std::int32_t k_q);
+
+// Bit-exact CPU reference for vision_unfold_3x3:
+//   patch_hidden: [C, total_patches] BF16 raw bits
+//   grid_hw:      [2, num_images] I32 pairs (grid_h, grid_w)
+//   returns:      [9 * C, total_out_tokens] BF16 raw bits in exact C-order [C, kh=3, kw=3]:
+//                 out[c * 9 + kh * 3 + kw, out_tok] (zero-padded with 0x0000).
+std::vector<std::uint16_t> reference_vision_unfold_3x3_u16(
+    std::span<const std::uint16_t> patch_hidden, std::span<const std::int32_t> grid_hw,
+    std::int32_t channels);
+
 } // namespace ninfer::ops::common

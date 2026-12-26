@@ -77,4 +77,5 @@ set(NINFER_SM12X_LINEAR_HOST_SOURCES
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/core/sm12x_packet.cpp"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/core/sm12x_launch.cpp"
   "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/core/sm12x_dispatch.cpp"
+  "${PROJECT_SOURCE_DIR}/src/ops/shared/sm12x/linear/grouped/stubs_grouped.cpp"
 )

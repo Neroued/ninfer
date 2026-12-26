@@ -250,7 +250,8 @@ Csa2CompressHostResult reference_csa2_compress_host(
     std::span<const float> wkv_raw_f32, std::span<const float> wgate_raw_f32,
     std::span<const double> latent_norm, float norm_epsilon, std::int32_t head_dim,
     std::int32_t compress_ratio, std::int32_t start_pos, std::int32_t seq_len,
-    std::vector<float>& ca_kv_state, std::vector<float>& ca_score_state) {
+    std::vector<float>& ca_kv_state, std::vector<float>& ca_score_state, std::int32_t ca_slots,
+    bool is_ragged) {
     Csa2CompressHostResult res;
     if (compress_ratio <= 0 || head_dim <= 0 || seq_len < 0) {
         throw std::invalid_argument("reference_csa2_compress_host: invalid geometry");
@@ -281,36 +282,49 @@ Csa2CompressHostResult reference_csa2_compress_host(
         return res;
     }
 
-    const std::size_t state_elems = static_cast<std::size_t>(compress_ratio) * D;
+    if (compress_ratio != 2) {
+        throw std::invalid_argument("reference_csa2_compress_host: only compress_ratio 1 or 2 supported");
+    }
+    if (ca_slots < compress_ratio || !std::has_single_bit(static_cast<std::uint32_t>(ca_slots))) {
+        throw std::invalid_argument(
+            "reference_csa2_compress_host: ca_slots must be a power of two >= compress_ratio");
+    }
+    const std::size_t state_elems = static_cast<std::size_t>(ca_slots) * D;
     if (ca_kv_state.size() < state_elems) { ca_kv_state.assign(state_elems, 0.0F); }
     if (ca_score_state.size() < state_elems) {
         ca_score_state.assign(state_elems, -std::numeric_limits<float>::infinity());
     }
+    const std::int32_t slot_mask = ca_slots - 1;
     for (std::int32_t t = 0; t < seq_len; ++t) {
         const std::int32_t pos  = start_pos + t;
-        const std::int32_t slot = pos % compress_ratio;
-        for (std::size_t d = 0; d < D; ++d) {
-            ca_kv_state[static_cast<std::size_t>(slot) * D + d] =
-                wkv_raw_f32[static_cast<std::size_t>(t) * D + d];
-            ca_score_state[static_cast<std::size_t>(slot) * D + d] =
-                wgate_raw_f32[static_cast<std::size_t>(t) * D + d];
-        }
-        if (((pos + 1) % compress_ratio) == 0) {
-            for (std::size_t d = 0; d < D; ++d) {
-                double max_s = -std::numeric_limits<double>::infinity();
-                for (std::int32_t r = 0; r < compress_ratio; ++r) {
-                    max_s = std::max(max_s, static_cast<double>(ca_score_state[static_cast<std::size_t>(r) * D + d]));
+        const std::int32_t slot = (pos >> 1) & slot_mask;
+        if ((pos & 1) == 0) {
+            const bool write_state = !is_ragged || (t == seq_len - 1);
+            if (write_state) {
+                for (std::size_t d = 0; d < D; ++d) {
+                    ca_kv_state[static_cast<std::size_t>(slot) * D + d] =
+                        wkv_raw_f32[static_cast<std::size_t>(t) * D + d];
+                    ca_score_state[static_cast<std::size_t>(slot) * D + d] =
+                        wgate_raw_f32[static_cast<std::size_t>(t) * D + d];
                 }
-                double denom = 0.0;
-                double acc   = 0.0;
-                for (std::int32_t r = 0; r < compress_ratio; ++r) {
-                    const double w = std::exp(static_cast<double>(ca_score_state[static_cast<std::size_t>(r) * D + d]) - max_s);
-                    denom += w;
-                    acc += w * static_cast<double>(ca_kv_state[static_cast<std::size_t>(r) * D + d]);
-                }
-                pre_bf16[d] = float_to_bf16_bits_rn(static_cast<float>(acc / denom));
             }
-            emit_normed(pre_bf16, pos + 1 - compress_ratio);
+        } else {
+            for (std::size_t d = 0; d < D; ++d) {
+                const double left_kv =
+                    (t == 0) ? static_cast<double>(ca_kv_state[static_cast<std::size_t>(slot) * D + d])
+                             : static_cast<double>(wkv_raw_f32[static_cast<std::size_t>(t - 1) * D + d]);
+                const double left_s =
+                    (t == 0) ? static_cast<double>(ca_score_state[static_cast<std::size_t>(slot) * D + d])
+                             : static_cast<double>(wgate_raw_f32[static_cast<std::size_t>(t - 1) * D + d]);
+                const double right_kv = static_cast<double>(wkv_raw_f32[static_cast<std::size_t>(t) * D + d]);
+                const double right_s  = static_cast<double>(wgate_raw_f32[static_cast<std::size_t>(t) * D + d]);
+                const double max_s    = std::max(left_s, right_s);
+                const double wl       = std::exp(left_s - max_s);
+                const double wr       = std::exp(right_s - max_s);
+                pre_bf16[d] = float_to_bf16_bits_rn(
+                    static_cast<float>((wl * left_kv + wr * right_kv) / (wl + wr)));
+            }
+            emit_normed(pre_bf16, pos - 1);
         }
     }
     return res;
@@ -552,7 +566,8 @@ void reference_csa2_attention_seq_f64(
     std::span<const double> attn_sink_f64, std::int32_t swa_valid_floor,
     bool bidirectional_temp_kv, Csa2Geometry g, context::KvQuantFormat swa_quant,
     std::uint32_t cp_rank, std::uint32_t cp_size, double scale, std::vector<double>& out_f64,
-    std::vector<double>& lse_f64) {
+    std::vector<double>& lse_f64, const RopeSpec* inverse_rope,
+    std::span<const float> inverse_rope_inv_freq) {
     const auto Q          = static_cast<std::int32_t>(query_positions.size());
     const auto Hq         = g.query_heads;
     const auto D          = g.head_dim;
@@ -652,6 +667,35 @@ void reference_csa2_attention_seq_f64(
             lse_f64[lse_idx] = max_logit + std::log(sum_exp);
             for (std::int32_t d = 0; d < D; ++d) {
                 out_f64[q_off + static_cast<std::size_t>(d)] = acc[static_cast<std::size_t>(d)] / sum_exp;
+            }
+            if (inverse_rope != nullptr) {
+                const std::int32_t rdim =
+                    inverse_rope->rotary_dim == 0 ? D : inverse_rope->rotary_dim;
+                const std::int32_t half_r = rdim / 2;
+                const double log_theta    = std::log(static_cast<double>(inverse_rope->theta));
+                const double att_s        = static_cast<double>(inverse_rope->attention_scale);
+                for (std::int32_t pair = 0; pair < half_r; ++pair) {
+                    const double freq =
+                        !inverse_rope_inv_freq.empty()
+                            ? static_cast<double>(inverse_rope_inv_freq[static_cast<std::size_t>(pair)])
+                            : std::exp(-log_theta * (2.0 * static_cast<double>(pair) /
+                                                     static_cast<double>(rdim)));
+                    const double ang = static_cast<double>(qpos) * freq;
+                    const double cs  = std::cos(ang) * att_s;
+                    const double sn =
+                        (inverse_rope->inverse ? -std::sin(ang) : std::sin(ang)) * att_s;
+                    const std::int32_t i0 =
+                        inverse_rope->rotary_offset +
+                        (inverse_rope->layout == RopeLayout::Interleaved ? 2 * pair : pair);
+                    const std::int32_t i1 =
+                        inverse_rope->rotary_offset +
+                        (inverse_rope->layout == RopeLayout::Interleaved ? 2 * pair + 1
+                                                                         : pair + half_r);
+                    const double x0 = out_f64[q_off + static_cast<std::size_t>(i0)];
+                    const double x1 = out_f64[q_off + static_cast<std::size_t>(i1)];
+                    out_f64[q_off + static_cast<std::size_t>(i0)] = x0 * cs - x1 * sn;
+                    out_f64[q_off + static_cast<std::size_t>(i1)] = x1 * cs + x0 * sn;
+                }
             }
         }
     }

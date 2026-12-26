@@ -13,6 +13,8 @@ if(TARGET ninfer_ops_linear)
     LIBS ninfer_ops_linear ninfer_ops_weight_preparer)
   ninfer_add_ops_test(test_ops_linear_pool linear/test_linear_pool.cu
     LIBS ninfer_ops_linear ninfer_ops_weight_preparer)
+  ninfer_add_ops_test(test_ops_grouped_linear linear/test_grouped_linear.cu
+    LIBS ninfer_ops_linear ninfer_ops_weight_preparer)
 endif()
 
 if(TARGET ninfer_ops_base)

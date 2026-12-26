@@ -240,6 +240,43 @@ void markov_logits_candidates(const Tensor& base_logits, const Tensor& markov_em
                               const Tensor& live_rows, CandidateFormat format, Tensor& out,
                               WorkspaceArena& workspace, const ExecutionView& exec);
 
+// Fused embedding-lookup overload of markov_logits_candidates (zero extra workspace, Graph-safe):
+//   Looks up prev_tokens[b] in markov_embed_table[V_full, rank] inside the projection kernel,
+//   eliminating per-step embedding_lookup launches, and optionally writes gathered embeddings to
+//   markov_embed_out for downstream markov_confidence_head.
+//   prev_tokens:        Device I32 [B] (supports 1D strided views with nb[0] % 4 == 0, e.g. drafts[step-1, :])
+//   markov_embed_table: Device Weight BF16 Contiguous [V_full, rank] (ndim == 2, n >= token_domain)
+//   markov_embed_out:   optional (nullptr or empty Tensor skips writeback) Device BF16 [rank, B];
+//                       inactive rows (live_rows[b] == 0) write 0 without dereferencing prev_tokens[b].
+void markov_logits_candidates(const Tensor& base_logits, const Tensor& prev_tokens,
+                              const Weight& markov_embed_table, const Weight& markov_head,
+                              std::int32_t token_begin, std::int32_t token_domain,
+                              const SamplingConfig* configs, const Tensor& drafts,
+                              std::int32_t step_index, const Tensor& live_rows,
+                              CandidateFormat format, Tensor& out, Tensor* markov_embed_out,
+                              WorkspaceArena& workspace, const ExecutionView& exec);
+
+// Sample 1 draft token and record the exact normalized proposal distribution Q at step `step_index`
+// from VTP-gathered candidate keys I64 [K_in, 1, B, R] (R = 1..16). Uses the identical ParallelFilter
+// (temperature / top_k / top_p / min_p), 53-bit exact_uniform(seed, nonce, base_positions[b] + step_index,
+// SamplePurpose::MarkovProposal), and token-order CDF draw as accept_vocabulary_candidates_exact.
+//   keys:                   Device I64 [K_in, 1, B, R] (K_in = cap + (format != CandidateFormat::Keys))
+//   format:                 CandidateFormat of keys (Keys avoids full-vocab LSE on draft steps)
+//   configs:                nullptr (greedy argmax, Q = 1.0 on argmax) or Device SamplingConfig[B]
+//   base_positions:         Device I32 [B]
+//   step_nonces:            optional Device U64 [B] (empty => 0)
+//   step_index:             current draft step in [0, D)
+//   live_rows:              optional Device I32 [B] (0/1); inactive rows write 0 / -1 / 0.0f
+//   drafts:                 Device I32 [D, B] (writes drafts[step_index, b] in-place)
+//   proposal_candidate_ids: Device I32 [K_q, D, B] (writes [:, step_index, b]; unused entries = -1)
+//   proposal_probs:         Device FP32 [K_q, D, B] (writes [:, step_index, b]; unused entries = 0.0f)
+void sample_proposal_candidates(const Tensor& keys, CandidateFormat format,
+                                const SamplingConfig* configs, const Tensor& base_positions,
+                                const Tensor& step_nonces, std::int32_t step_index,
+                                const Tensor& live_rows, Tensor& drafts,
+                                Tensor& proposal_candidate_ids, Tensor& proposal_probs,
+                                const ExecutionView& exec);
+
 // Markov pre-norm confidence head (zero workspace, Graph-safe):
 //   out_confidence[c] = sum_i FP32(proj[i]) * FP32(hidden[i, c])
 //                     + sum_j FP32(proj[H + j]) * FP32(markov_embeds[j, c])

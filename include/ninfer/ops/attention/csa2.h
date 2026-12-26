@@ -2,6 +2,7 @@
 
 #include "ninfer/context/types.h"
 #include "ninfer/core/tensor.h"
+#include "ninfer/ops/activation_packet.h"
 #include "ninfer/ops/rope.h"
 #include "ninfer/ops/views.h"
 #include "ninfer/types.h"
@@ -189,14 +190,23 @@ struct Csa2TempSwaBuffer {
     context::KvQuantFormat quant = context::KvQuantFormat::Fp8Group128Ue8m0;
 };
 
-// CP-replicated compressor partial-group state inside L3 StateImage (only for compress_ratio > 1).
-// At frontier F, columns [0, F % compress_ratio) hold chronological FP32 (kv, score) partial slots.
+// CP-replicated compressor partial-group ring state inside L3 StateImage (only for compress_ratio > 1).
+// Ring slot invariant (ca_slots = 4, power of two >= compress_ratio):
+//   - Even token at position pos writes slot = (pos >> 1) & (ca_slots - 1).
+//   - Ragged (Prefill): ONLY the trailing unpaired even token (q == start + len - 1 && (pos & 1) == 0)
+//     writes after_ca[slot], eliminating cross-CTA write-write races on long segments.
+//   - Batched (Decode/Verify): T <= 2 * (ca_slots - 1) (T <= 6 for ca_slots = 4) is enforced; every
+//     in-step even token writes after_ca[slot] without colliding with the pre-step carried slot
+//     ((F - 1) >> 1) & (ca_slots - 1), guaranteeing lossless in-place alias & speculative rollback.
+//   - CoW (before_ca != after_ca): untouched slots are preserved from before_ca.
+//   - is_kv_readonly_replay == true: skips ALL writes to compressed_track and after_ca (and
+//     short-circuits with zero launch when all four Csa2CompressPrepareOutput tensors are empty).
 struct Csa2CaStateView {
     StateImageBatchView state{};
     StateFieldSlice ca_kv_field{};    // Per-layer FP32 [head_dim, ca_slots]
     StateFieldSlice ca_score_field{}; // Per-layer FP32 [head_dim, ca_slots]
     std::uint32_t layer_idx = 0;      // 0..2 for L2/L8/L14
-    std::int32_t ca_slots   = 7;      // >= compress_ratio; 7 provides single-flight verify headroom
+    std::int32_t ca_slots   = 4;      // Power of two >= compress_ratio (4 supports T <= 6 lossless verify)
 };
 
 // ============================================================================
@@ -379,11 +389,14 @@ void csa2_index_topk_merge(const Tensor& gathered_slot_keys, std::uint32_t slots
 //               zero output + -inf LSE for attention_lse_merge).
 // ============================================================================
 struct Csa2AttentionOptions {
-    float scale                   = 0.0F;    // 0.0F => 1 / sqrt(head_dim)
-    const Tensor* attn_sink       = nullptr; // Optional Device FP32 [query_heads]; non-null ONLY on kv_cp_rank == 0
-    const Tensor* swa_valid_floor = nullptr; // Optional Device I32 [B] or [num_seqs]; null => 0
-    bool bidirectional_temp_kv    = false;   // true => DSpark bidirectional temp_swa + full history SWA
-    Tensor* lse_out               = nullptr; // Optional Device FP32 [query_heads, T, B] or [query_heads, N] (ln units)
+    float scale                          = 0.0F;    // 0.0F => 1 / sqrt(head_dim)
+    const Tensor* attn_sink              = nullptr; // Optional Device FP32 [query_heads]; non-null ONLY on kv_cp_rank == 0
+    const Tensor* swa_valid_floor        = nullptr; // Optional Device I32 [B] or [num_seqs]; null => 0
+    bool bidirectional_temp_kv           = false;   // true => DSpark bidirectional temp_swa + full history SWA
+    Tensor* lse_out                      = nullptr; // Optional Device FP32 [query_heads, T, B] or [query_heads, N] (ln units)
+    const RopeSpec* inverse_rope         = nullptr; // Optional epilogue tail inverse RoPE (inverse == true, tail-64 Interleaved; splits > 1 rotates once in split_merge)
+    const ActivationPacketPlan* out_plan = nullptr; // Optional DCP=1 fused output packet plan (paired with out_packet; forbidden when lse_out != nullptr)
+    ActivationPacket* out_packet         = nullptr; // Optional DCP=1 fused output ActivationPacket (k multiple of head_dim dividing Hq*D, tokens == G * total_q; !requires_bf16 allows empty out)
 };
 
 [[nodiscard]] std::size_t csa2_attention_workspace_capacity_bytes(

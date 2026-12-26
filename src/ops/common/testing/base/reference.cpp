@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <functional>
+#include <stdexcept>
+#include <utility>
 
 namespace ninfer::ops::common {
 namespace {
@@ -356,6 +359,180 @@ ExactAcceptResult reference_accept_exact_f64(
     }
     res.licensed_count = static_cast<std::int32_t>(res.licensed_tokens.size());
     return res;
+}
+
+SampleProposalHostResult reference_sample_proposal_f64(
+    std::span<const std::uint64_t> gathered_keys, std::int32_t k_in, std::int32_t batch_size,
+    std::int32_t ranks, CandidateFormat format, std::span<const SamplingConfig> configs,
+    std::span<const std::int32_t> base_positions, std::span<const std::uint64_t> step_nonces,
+    std::int32_t step_index, std::span<const std::int32_t> live_rows, std::int32_t k_q) {
+    const std::int32_t has_lse = (format != CandidateFormat::Keys) ? 1 : 0;
+    const std::int32_t cap     = k_in - has_lse;
+    if (cap <= 0 || cap > kSamplerCandidateCap || batch_size <= 0 || ranks <= 0 || ranks > 16 ||
+        k_q < cap || step_index < 0) {
+        throw std::invalid_argument("reference_sample_proposal_f64: invalid dimensions");
+    }
+    SampleProposalHostResult res;
+    res.drafts.assign(static_cast<std::size_t>(batch_size), 0);
+    res.candidate_ids.assign(static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(k_q), -1);
+    res.proposal_probs.assign(static_cast<std::size_t>(batch_size) * static_cast<std::size_t>(k_q), 0.0F);
+
+    for (std::int32_t b = 0; b < batch_size; ++b) {
+        if (!live_rows.empty() && live_rows[static_cast<std::size_t>(b)] == 0) { continue; }
+        const bool has_cfg = !configs.empty();
+        const SamplingConfig cfg = has_cfg ? configs[static_cast<std::size_t>(b)] : SamplingConfig{};
+        const bool greedy        = !has_cfg || !(cfg.temperature > 0.0F);
+        int limit                = greedy ? 1 : kSamplerCandidateCap;
+        if (!greedy && cfg.top_k > 0 && cfg.top_k < limit) { limit = cfg.top_k; }
+        limit = std::min(limit, cap);
+
+        std::vector<std::uint64_t> merged;
+        merged.reserve(static_cast<std::size_t>(ranks) * static_cast<std::size_t>(cap));
+        for (std::int32_t r = 0; r < ranks; ++r) {
+            const std::size_t base =
+                (static_cast<std::size_t>(r) * static_cast<std::size_t>(batch_size) +
+                 static_cast<std::size_t>(b)) *
+                static_cast<std::size_t>(k_in);
+            for (std::int32_t i = 0; i < cap; ++i) {
+                const std::uint64_t k = gathered_keys[base + static_cast<std::size_t>(i)];
+                if (k != 0ULL) { merged.push_back(k); }
+            }
+        }
+        std::sort(merged.begin(), merged.end(), std::greater<std::uint64_t>{});
+        const std::int32_t count =
+            std::min<std::int32_t>(limit, static_cast<std::int32_t>(merged.size()));
+        if (count == 0) {
+            res.drafts[static_cast<std::size_t>(b)] = -1;
+            continue;
+        }
+
+        const std::size_t row_off = static_cast<std::size_t>(b) * static_cast<std::size_t>(k_q);
+        if (greedy) {
+            const std::int32_t tok             = unpack_candidate_id(merged[0]);
+            res.drafts[static_cast<std::size_t>(b)] = tok;
+            res.candidate_ids[row_off]         = tok;
+            res.proposal_probs[row_off]        = 1.0F;
+            continue;
+        }
+
+        const double inv_temp = 1.0 / static_cast<double>(cfg.temperature);
+        const double max_s    = static_cast<double>(unpack_candidate_score(merged[0]));
+        std::vector<std::int32_t> ids(static_cast<std::size_t>(count));
+        std::vector<double> weights(static_cast<std::size_t>(count));
+        std::vector<double> prefix(static_cast<std::size_t>(count));
+        double total = 0.0;
+        for (std::int32_t i = 0; i < count; ++i) {
+            ids[static_cast<std::size_t>(i)] = unpack_candidate_id(merged[static_cast<std::size_t>(i)]);
+            const double s                   = static_cast<double>(unpack_candidate_score(merged[static_cast<std::size_t>(i)]));
+            const double w                   = std::exp((s - max_s) * inv_temp);
+            weights[static_cast<std::size_t>(i)] = w;
+            total += w;
+            prefix[static_cast<std::size_t>(i)] = total;
+        }
+        // ParallelFilter prefix truncation matching build_distribution<..., ParallelFilter=true>:
+        std::int32_t support = 1;
+        for (std::int32_t i = 1; i < count; ++i) {
+            const double w    = weights[static_cast<std::size_t>(i)];
+            const double prev = prefix[static_cast<std::size_t>(i - 1)];
+            const bool keep   = (w >= weights[0] * static_cast<double>(cfg.min_p)) &&
+                              (cfg.top_p >= 1.0F || prev < static_cast<double>(cfg.top_p) * total);
+            if (!keep) { break; }
+            support = i + 1;
+        }
+        const double kept_sum = prefix[static_cast<std::size_t>(support - 1)];
+        std::vector<double> probs(static_cast<std::size_t>(support));
+        for (std::int32_t i = 0; i < support; ++i) {
+            probs[static_cast<std::size_t>(i)] = weights[static_cast<std::size_t>(i)] / kept_sum;
+            res.candidate_ids[row_off + static_cast<std::size_t>(i)] = ids[static_cast<std::size_t>(i)];
+            res.proposal_probs[row_off + static_cast<std::size_t>(i)] =
+                static_cast<float>(probs[static_cast<std::size_t>(i)]);
+        }
+
+        // Token-ID ascending CDF draw (identical to GPU exact_draw):
+        const std::uint64_t nonce =
+            step_nonces.empty() ? 0ULL : step_nonces[static_cast<std::size_t>(b)];
+        const double u = reference_exact_uniform_f64(
+            cfg.seed, base_positions[static_cast<std::size_t>(b)] + step_index,
+            SamplePurpose::MarkovProposal, nonce);
+        std::vector<std::pair<std::int32_t, double>> by_id(static_cast<std::size_t>(support));
+        for (std::int32_t i = 0; i < support; ++i) {
+            by_id[static_cast<std::size_t>(i)] = {ids[static_cast<std::size_t>(i)],
+                                                  probs[static_cast<std::size_t>(i)]};
+        }
+        std::sort(by_id.begin(), by_id.end(),
+                  [](const auto& a, const auto& b_item) { return a.first < b_item.first; });
+        double cdf         = 0.0;
+        std::int32_t drawn = by_id.back().first;
+        for (const auto& [tok, prob] : by_id) {
+            cdf += prob;
+            if (u < cdf) {
+                drawn = tok;
+                break;
+            }
+        }
+        res.drafts[static_cast<std::size_t>(b)] = drawn;
+    }
+    return res;
+}
+
+std::vector<std::uint16_t> reference_vision_unfold_3x3_u16(
+    std::span<const std::uint16_t> patch_hidden, std::span<const std::int32_t> grid_hw,
+    std::int32_t channels) {
+    if (channels <= 0 || (grid_hw.size() % 2ULL) != 0ULL) {
+        throw std::invalid_argument("reference_vision_unfold_3x3_u16: invalid channels or grid_hw");
+    }
+    const std::size_t num_images = grid_hw.size() / 2ULL;
+    std::size_t total_patches    = 0;
+    std::size_t total_out_tokens = 0;
+    for (std::size_t img = 0; img < num_images; ++img) {
+        const std::int32_t gh = grid_hw[img * 2ULL];
+        const std::int32_t gw = grid_hw[img * 2ULL + 1ULL];
+        if (gh <= 0 || gw <= 0) {
+            throw std::invalid_argument("reference_vision_unfold_3x3_u16: grid_h/grid_w must be >= 1");
+        }
+        total_patches += static_cast<std::size_t>(gh) * static_cast<std::size_t>(gw);
+        total_out_tokens +=
+            static_cast<std::size_t>((gh + 2) / 3) * static_cast<std::size_t>((gw + 2) / 3);
+    }
+    const auto C = static_cast<std::size_t>(channels);
+    if (patch_hidden.size() != total_patches * C) {
+        throw std::invalid_argument("reference_vision_unfold_3x3_u16: patch_hidden size mismatch");
+    }
+    std::vector<std::uint16_t> out(total_out_tokens * 9ULL * C, 0U);
+    std::size_t in_base  = 0;
+    std::size_t out_base = 0;
+    for (std::size_t img = 0; img < num_images; ++img) {
+        const std::int32_t gh = grid_hw[img * 2ULL];
+        const std::int32_t gw = grid_hw[img * 2ULL + 1ULL];
+        const std::int32_t oh_n = (gh + 2) / 3;
+        const std::int32_t ow_n = (gw + 2) / 3;
+        for (std::int32_t oh = 0; oh < oh_n; ++oh) {
+            for (std::int32_t ow = 0; ow < ow_n; ++ow) {
+                const std::size_t out_tok =
+                    out_base + static_cast<std::size_t>(oh) * static_cast<std::size_t>(ow_n) +
+                    static_cast<std::size_t>(ow);
+                std::uint16_t* dst = out.data() + out_tok * 9ULL * C;
+                for (std::int32_t kh = 0; kh < 3; ++kh) {
+                    const std::int32_t ih = oh * 3 + kh;
+                    for (std::int32_t kw = 0; kw < 3; ++kw) {
+                        const std::int32_t iw = ow * 3 + kw;
+                        if (ih >= gh || iw >= gw) { continue; }
+                        const std::size_t in_tok =
+                            in_base + static_cast<std::size_t>(ih) * static_cast<std::size_t>(gw) +
+                            static_cast<std::size_t>(iw);
+                        const std::uint16_t* src = patch_hidden.data() + in_tok * C;
+                        const std::size_t k_off  = static_cast<std::size_t>(kh * 3 + kw);
+                        for (std::size_t c = 0; c < C; ++c) {
+                            dst[c * 9ULL + k_off] = src[c];
+                        }
+                    }
+                }
+            }
+        }
+        in_base += static_cast<std::size_t>(gh) * static_cast<std::size_t>(gw);
+        out_base += static_cast<std::size_t>(oh_n) * static_cast<std::size_t>(ow_n);
+    }
+    return out;
 }
 
 } // namespace ninfer::ops::common

@@ -433,3 +433,205 @@ TEST_CASE("DSpark exact verify restores the target marginal over 200000 independ
     CHECK(chi2 < 24.);
     CHECK(std::abs(accepted / double(trials) - .6) < .006);
 }
+
+TEST_CASE("DSpark fused markov_logits_candidates lookup with strided prev_tokens & embed_out") {
+    DeviceContext dev(0);
+    auto exec = dev.compute_view();
+    constexpr int V_full = 2048, V_local = 1024, begin = 1024, rank = 256, B = 8, D = 5, step = 2;
+
+    auto table = make_test_weight(dev, QType::BF16, V_full, rank, 701);
+    auto head  = make_test_weight(dev, QType::BF16, V_local, rank, 702);
+    auto base  = make_host_bf16(V_local * B, 703);
+
+    // Build drafts [D, B] and zero-copy strided slice drafts[step - 1, :] -> shape {B}, nb[0] = 4 * D
+    std::vector<int> h_drafts(D * B, 0);
+    std::vector<int> h_live(B, 1);
+    h_live[B - 1] = 0; // Inactive row: poison prev_tokens with -999 to verify zero dereference!
+    for (int b = 0; b < B; ++b) {
+        for (int s = 0; s < D; ++s) { h_drafts[b * D + s] = (b * 37 + s * 13) % V_full; }
+        if (!h_live[b]) { h_drafts[b * D + (step - 1)] = -999; }
+    }
+
+    // Gather expected embeddings on CPU for parity comparison against existing non-fused overload
+    const auto* tbl_u16 = reinterpret_cast<const std::uint16_t*>(table.host_bytes.data());
+    std::vector<std::uint16_t> exp_emb(rank * B, 0U);
+    for (int b = 0; b < B; ++b) {
+        if (!h_live[b]) { continue; }
+        const int tok = h_drafts[b * D + (step - 1)];
+        std::copy_n(tbl_u16 + static_cast<std::size_t>(tok) * rank, rank, exp_emb.data() + b * rank);
+    }
+
+    std::vector<SamplingConfig> cfgs(B);
+    for (int b = 0; b < B; ++b) {
+        cfgs[b].temperature = (b % 3 == 0) ? 0.0F : 0.8F;
+        cfgs[b].top_k       = 20;
+    }
+
+    auto db = upload(base), dd = upload(h_drafts), dl = upload(h_live), dc = upload(cfgs),
+         de = upload(exp_emb);
+    Tensor base_t(db.span(), DType::BF16, {V_local, B});
+    Tensor drafts_t(dd.span(), DType::I32, {D, B});
+    Tensor live_t(dl.span(), DType::I32, {B});
+    Tensor emb_ref_t(de.span(), DType::BF16, {rank, B});
+    // Zero-copy strided 1D view of row (step - 1) across batch B
+    Tensor prev_strided(
+        static_cast<std::int32_t*>(drafts_t.data) + (step - 1), MemoryKind::Device, dev.device_id(),
+        DType::I32, {B});
+    prev_strided.nb[0] = static_cast<std::int64_t>(D) * 4;
+
+    constexpr int cap   = 20;
+    const auto fmt      = CandidateFormat::Keys;
+    const auto ws_bytes = markov_logits_candidates_workspace_capacity_bytes(V_local, B, cap, fmt);
+    DeviceBuffer ws_buf(0, std::max<std::size_t>(256, ws_bytes));
+    DeviceBuffer out_ref_buf(0, sizeof(std::int64_t) * cap * B);
+    DeviceBuffer out_fused_buf(0, sizeof(std::int64_t) * cap * B);
+    DeviceBuffer emb_out_buf(0, sizeof(std::uint16_t) * rank * B);
+    memset_sync(emb_out_buf.data(), 0xEE, emb_out_buf.size());
+
+    Tensor out_ref(out_ref_buf.span(), DType::I64, {cap, 1, B});
+    Tensor out_fused(out_fused_buf.span(), DType::I64, {cap, 1, B});
+    Tensor emb_out(emb_out_buf.span(), DType::BF16, {rank, B});
+    WorkspaceArena ws(ws_buf.span());
+
+    markov_logits_candidates(base_t, emb_ref_t, head.weight, begin, V_full,
+                             reinterpret_cast<const SamplingConfig*>(dc.data()), drafts_t, step,
+                             live_t, fmt, out_ref, ws, exec);
+    replay(
+        exec,
+        [&] {
+            markov_logits_candidates(base_t, prev_strided, table.weight, head.weight, begin, V_full,
+                                     reinterpret_cast<const SamplingConfig*>(dc.data()), drafts_t,
+                                     step, live_t, fmt, out_fused, &emb_out, ws, exec);
+        },
+        out_fused_buf);
+
+    CHECK(download<std::uint16_t>(emb_out_buf) == exp_emb);
+    CHECK(download<std::uint64_t>(out_fused_buf) == download<std::uint64_t>(out_ref_buf));
+}
+
+TEST_CASE("DSpark sample_proposal_candidates matches CPU reference across R=1..16 & 200K exact verify") {
+    DeviceContext dev(0);
+    auto exec = dev.compute_view();
+
+    // 1. Deterministic bit-exact match across R in {1, 2, 4, 16}, Keys & KeysWithLse, Greedy & Stochastic
+    constexpr int B = 17, D = 5, step = 3, cap = 20, k_q = 20, v = 12;
+    for (const int ranks : {1, 2, 4, 16}) {
+        for (const auto fmt : {CandidateFormat::Keys, CandidateFormat::KeysWithLse}) {
+            const int k_in = cap + (fmt != CandidateFormat::Keys ? 1 : 0);
+            std::vector<std::uint64_t> keys(static_cast<std::size_t>(k_in) * B * ranks, 0ULL);
+            std::vector<SamplingConfig> cfgs(B);
+            std::vector<int> pos(B, 100), live(B, 1);
+            std::vector<std::uint64_t> nonces(B);
+            live[B - 1] = 0;
+
+            for (int b = 0; b < B; ++b) {
+                cfgs[b].temperature = (b % 4 == 0) ? 0.0F : 0.75F;
+                cfgs[b].top_k       = (b % 4 == 1) ? 5 : 20;
+                cfgs[b].top_p       = (b % 4 == 2) ? 0.80F : 1.0F;
+                cfgs[b].min_p       = (b % 4 == 3) ? 0.25F : 0.0F;
+                cfgs[b].seed        = 4242ULL + b;
+                pos[b]              = 50 + b;
+                nonces[b]           = (static_cast<std::uint64_t>(b + 1) << 33) | 7ULL;
+                for (int r = 0; r < ranks; ++r) {
+                    auto* rec = keys.data() + (static_cast<std::size_t>(r) * B + b) * k_in;
+                    int idx   = 0;
+                    for (int tok = r; tok < v && idx < cap; tok += ranks, ++idx) {
+                        const float score = 3.0F - 0.35F * float(tok) + 0.05F * float((b + tok) % 5);
+                        rec[idx]          = pack_candidate_order_key(score, tok * 3 + 1);
+                    }
+                }
+            }
+
+            const auto ref = reference_sample_proposal_f64(keys, k_in, B, ranks, fmt, cfgs, pos,
+                                                           nonces, step, live, k_q);
+            auto dk = upload(keys), dc = upload(cfgs), dp = upload(pos), dn = upload(nonces),
+                 dl = upload(live);
+            DeviceBuffer dd(0, sizeof(int) * D * B), di(0, sizeof(int) * k_q * D * B),
+                dq(0, sizeof(float) * k_q * D * B);
+            memset_sync(dd.data(), 0, dd.size());
+            memset_sync(di.data(), 0, di.size());
+            memset_sync(dq.data(), 0, dq.size());
+
+            Tensor t_keys(dk.span(), DType::I64, {k_in, 1, B, ranks});
+            Tensor t_drafts(dd.span(), DType::I32, {D, B});
+            Tensor t_ids(di.span(), DType::I32, {k_q, D, B});
+            Tensor t_probs(dq.span(), DType::FP32, {k_q, D, B});
+            replay(
+                exec,
+                [&] {
+                    sample_proposal_candidates(
+                        t_keys, fmt, reinterpret_cast<const SamplingConfig*>(dc.data()),
+                        Tensor(dp.span(), DType::I32, {B}), Tensor(dn.span(), DType::U64, {B}),
+                        step, Tensor(dl.span(), DType::I32, {B}), t_drafts, t_ids, t_probs, exec);
+                },
+                dd);
+
+            const auto got_d = download<int>(dd);
+            const auto got_i = download<int>(di);
+            const auto got_q = download<float>(dq);
+            for (int b = 0; b < B; ++b) {
+                CHECK(got_d[b * D + step] == ref.drafts[b]);
+                for (int k = 0; k < k_q; ++k) {
+                    const std::size_t off = (static_cast<std::size_t>(b) * D + step) * k_q + k;
+                    CHECK(got_i[off] == ref.candidate_ids[b * k_q + k]);
+                    CHECK(std::abs(got_q[off] - ref.proposal_probs[b * k_q + k]) < 2e-5F);
+                }
+            }
+        }
+    }
+
+    // 2. End-to-end 200K GPU sample_proposal_candidates -> accept_vocabulary_candidates_exact unbiasedness
+    constexpr int trials = 200000, nv = 4;
+    constexpr std::array<double, nv> p{.10, .20, .30, .40}, q{.40, .30, .20, .10};
+    std::vector<SamplingConfig> cfg(trials);
+    std::vector<std::uint64_t> p_keys(cap * 2 * trials, 0ULL), q_keys(cap * trials, 0ULL),
+        nonces(trials);
+    for (int b = 0; b < trials; ++b) {
+        cfg[b].temperature = 1.0F;
+        cfg[b].seed        = 8888ULL;
+        nonces[b]          = (static_cast<std::uint64_t>(b) << 20) + 1ULL;
+        for (int i = 0; i < nv; ++i) {
+            const auto pk = pack_candidate_order_key(static_cast<float>(std::log(p[i])), i);
+            const auto qk = pack_candidate_order_key(static_cast<float>(std::log(q[i])), i);
+            p_keys[(2 * b) * cap + (nv - 1 - i)]     = pk;
+            p_keys[(2 * b + 1) * cap + (nv - 1 - i)] = pk;
+            q_keys[b * cap + i]                      = qk;
+        }
+    }
+    auto dpk = upload(p_keys), dqk = upload(q_keys), dc = upload(cfg), tn = upload(nonces),
+         te = upload(std::vector<int>(trials, 1)), tb = upload(std::vector<int>(trials, 10));
+    DeviceBuffer dd(0, sizeof(int) * trials), di(0, sizeof(int) * cap * trials),
+        dq(0, sizeof(float) * cap * trials), o(0, sizeof(int) * 2 * trials),
+        c(0, sizeof(int) * trials);
+    Tensor t_drafts(dd.span(), DType::I32, {1, trials});
+    Tensor t_ids(di.span(), DType::I32, {cap, 1, trials});
+    Tensor t_probs(dq.span(), DType::FP32, {cap, 1, trials});
+    Tensor out(o.span(), DType::I32, {2, trials}), counts(c.span(), DType::I32, {trials});
+
+    sample_proposal_candidates(Tensor(dqk.span(), DType::I64, {cap, 1, trials, 1}),
+                               CandidateFormat::Keys,
+                               reinterpret_cast<const SamplingConfig*>(dc.data()),
+                               Tensor(tb.span(), DType::I32, {trials}),
+                               Tensor(tn.span(), DType::U64, {trials}), 0, {}, t_drafts, t_ids,
+                               t_probs, exec);
+    accept_vocabulary_candidates_exact(
+        Tensor(dpk.span(), DType::I64, {cap, 2, trials, 1}),
+        reinterpret_cast<const SamplingConfig*>(dc.data()), t_drafts, t_ids, t_probs,
+        Tensor(te.span(), DType::I32, {trials}), Tensor(tb.span(), DType::I32, {trials}),
+        Tensor(tn.span(), DType::U64, {trials}), out, counts, {}, {}, exec);
+    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+
+    const auto got = download<int>(o), lens = download<int>(c);
+    std::array<int, nv> hist{};
+    int accepted = 0;
+    for (int b = 0; b < trials; ++b) {
+        REQUIRE(got[2 * b] >= 0);
+        REQUIRE(got[2 * b] < nv);
+        hist[got[2 * b]]++;
+        accepted += (lens[b] == 2);
+    }
+    double tv = 0.0;
+    for (int i = 0; i < nv; ++i) { tv += std::abs(hist[i] - trials * p[i]) / (2.0 * trials); }
+    CHECK(tv < 0.006);
+    CHECK(std::abs(accepted / double(trials) - 0.6) < 0.006);
+}

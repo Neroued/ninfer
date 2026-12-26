@@ -359,7 +359,7 @@ void prepare_test(const ExecutionView& e, Csa2KvFormat f, int ratio, int cp, int
     int batch             = ragged ? 4 : 2;
     std::vector<int> rows = ragged ? std::vector<int>{1, 0, 0, 1} : std::vector<int>{1, 0};
     auto table            = mem.ints(rows);
-    int image             = 2 * 7 * 512 * 4;
+    int image             = 2 * 4 * 512 * 4;
     auto arena            = mem.alloc(2 * batch * image);
     memset_sync(arena.data, 0, arena.bytes);
     std::vector<std::int64_t> src(batch), dst(batch);
@@ -401,7 +401,7 @@ void prepare_test(const ExecutionView& e, Csa2KvFormat f, int ratio, int cp, int
             std::iota(positions.begin() + off, positions.begin() + off + len, start[s]);
             auto ref = reference_csa2_compress_host(
                 std::span(raw).subspan(off * 512), std::span(gate).subspan(off * 512), gain, 1e-20f,
-                512, ratio, start[s], len, ca_k[s], ca_g[s]);
+                512, ratio, start[s], len, ca_k[s], ca_g[s], 4, ragged);
             start[s] += len;
             for (auto pos : ref.group_origin_positions) {
                 origins.push_back(pos);
@@ -477,19 +477,22 @@ void prepare_test(const ExecutionView& e, Csa2KvFormat f, int ratio, int cp, int
                 CAPTURE(i);
                 REQUIRE(int(bytes[i]) == int(tr.host[i]));
             }
-        if (ratio == 2)
+        if (ratio == 2 && !readonly)
             for (int s = 0; s < 2; s++)
                 if (start[s] % 2) {
+                    const int slot = ((start[s] - 1) >> 1) & 3;
                     std::vector<float> state_values(512);
                     for (int score = 0; score < 2; score++) {
                         CUDA_CHECK(cudaMemcpy(state_values.data(),
-                                              arena.data + dst[s && ragged ? 2 : s] + score * field,
+                                              arena.data + dst[s && ragged ? 2 : s] +
+                                                  score * field + size_t(slot) * 512 * 4,
                                               512 * 4, cudaMemcpyDeviceToHost));
+                        const auto& ref_vec = score ? ca_g[s] : ca_k[s];
                         REQUIRE(std::equal(state_values.begin(), state_values.end(),
-                                           (score ? ca_g[s] : ca_k[s]).begin()));
+                                           ref_vec.begin() + size_t(slot) * 512));
                     }
                 }
-        src.swap(dst);
+        if (!readonly) src.swap(dst);
     }
 }
 
@@ -725,5 +728,112 @@ TEST_CASE("CSA2 long-context phase reduction uses the full position product") {
     }
     auto err = compare_bf16_vs_f64(data, expected);
     CHECK(err.max_abs < 0.004);
+}
+
+TEST_CASE("CSA2 4-slot ring ca_state speculative verify rollback, CoW and readonly short-circuit") {
+    DeviceContext dev(0);
+    const auto e      = dev.execution_view();
+    const auto stream = cuda_stream_of(e);
+    Pool mem;
+    const auto fmt = Csa2KvFormat::fp8_g128_unified();
+    Track tr(mem, fmt, 2, 128, 1, 0, 2);
+
+    std::vector<float> freq(32);
+    for (int i = 0; i < 32; ++i) { freq[i] = float(std::pow(160000., -double(i) / 32)); }
+    auto inv = mem.put(DType::FP32, {32}, freq);
+    std::vector<double> gain(512, 1.0);
+    auto norm = mem.bf({512}, gain);
+
+    constexpr int B = 2, T = 6, kSlots = 4;
+    const int image    = 2 * kSlots * 512 * 4;
+    const size_t field = image / 2;
+
+    for (const bool inplace : {true, false}) {
+        CAPTURE(inplace);
+        auto arena = mem.alloc(2 * B * image);
+        std::vector<float> host_arena(2 * B * 2 * kSlots * 512, -999.0F);
+
+        // Seq 0 starts at odd frontier 29 (carry at pos=28 -> slot (28>>1)&3 = 2)
+        // Seq 1 starts at even frontier 30 (no pre-step carry needed)
+        const std::array<int, B> starts = {29, 30};
+        std::vector<float> pre_kv(512), pre_g(512);
+        for (int d = 0; d < 512; ++d) {
+            pre_kv[d] = 1.5F + 0.001F * d;
+            pre_g[d]  = 0.75F;
+        }
+        const int pre_slot0 = ((starts[0] - 1) >> 1) & 3;
+        std::copy(pre_kv.begin(), pre_kv.end(), host_arena.begin() + pre_slot0 * 512);
+        std::copy(pre_g.begin(), pre_g.end(), host_arena.begin() + kSlots * 512 + pre_slot0 * 512);
+        h2d_sync(arena.data, host_arena.data(), host_arena.size() * sizeof(float));
+
+        std::vector<std::int64_t> src = {0, image};
+        std::vector<std::int64_t> dst =
+            inplace ? src : std::vector<std::int64_t>{2 * image, 3 * image};
+        Csa2CaStateView ca{};
+        ca.ca_slots       = kSlots;
+        ca.state          = {arena, mem.put(DType::I64, {B}, src), mem.put(DType::I64, {B}, dst),
+                             size_t(image), B};
+        ca.ca_kv_field    = {0, field, field};
+        ca.ca_score_field = {field, field, field};
+
+        std::vector<float> raw(B * T * 512), gate(B * T * 512);
+        std::vector<int> pos(B * T);
+        for (int b = 0; b < B; ++b) {
+            for (int t = 0; t < T; ++t) {
+                pos[b * T + t] = starts[b] + t;
+                for (int d = 0; d < 512; ++d) {
+                    raw[(b * T + t) * 512 + d]  = 0.1F * float(b + 1) + 0.01F * float(t) + 1e-4F * d;
+                    gate[(b * T + t) * 512 + d] = -0.2F + 0.05F * float(t);
+                }
+            }
+        }
+        Csa2CompressPrepareInput input{};
+        input.compress_ratio = 2;
+        input.latent_norm    = norm;
+        input.wkv_raw        = mem.put(DType::FP32, {512, T, B}, raw);
+        input.wgate_raw      = mem.put(DType::FP32, {512, T, B}, gate);
+        Csa2CompressPrepareOutput out{mem.make(DType::BF16, {512, B * T}),
+                                      mem.make(DType::I32, {B * T}), mem.make(DType::I32, {B * T}),
+                                      mem.make(DType::I32, {1})};
+
+        csa2_compress_prepare(input, rope_spec(512, &inv), mem.put(DType::I32, {T, B}, pos),
+                              mem.ints({T, T}), mem.ints({0, 1}), ca, ca, tr.binding, fmt, out, e);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        // Verify ALL intermediate speculative carry slots for accept k = 0..6 are intact!
+        for (int b = 0; b < B; ++b) {
+            std::vector<float> after_kv(kSlots * 512), after_g(kSlots * 512);
+            CUDA_CHECK(cudaMemcpy(after_kv.data(), arena.data + dst[b], field,
+                                  cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(after_g.data(), arena.data + dst[b] + field, field,
+                                  cudaMemcpyDeviceToHost));
+            for (int k = 0; k <= T; ++k) {
+                const int next_f = starts[b] + k;
+                if ((next_f & 1) == 0) { continue; }
+                const int slot = ((next_f - 1) >> 1) & 3;
+                for (int d = 0; d < 512; ++d) {
+                    const float exp_kv =
+                        (k == 0) ? pre_kv[d] : raw[(b * T + (k - 1)) * 512 + d];
+                    const float exp_g =
+                        (k == 0) ? pre_g[d] : gate[(b * T + (k - 1)) * 512 + d];
+                    REQUIRE(after_kv[slot * 512 + d] == exp_kv);
+                    REQUIRE(after_g[slot * 512 + d] == exp_g);
+                }
+            }
+        }
+
+        // Readonly replay with empty outputs MUST NOT mutate after_ca!
+        std::vector<Byte> snap_before(arena.bytes);
+        CUDA_CHECK(cudaMemcpy(snap_before.data(), arena.data, arena.bytes, cudaMemcpyDeviceToHost));
+        input.is_kv_readonly_replay = true;
+        Csa2CompressPrepareOutput empty_out{};
+        csa2_compress_prepare(input, rope_spec(512, &inv), mem.put(DType::I32, {T, B}, pos),
+                              mem.ints({T, T}), mem.ints({0, 1}), ca, ca, tr.binding, fmt,
+                              empty_out, e);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<Byte> snap_after(arena.bytes);
+        CUDA_CHECK(cudaMemcpy(snap_after.data(), arena.data, arena.bytes, cudaMemcpyDeviceToHost));
+        REQUIRE(snap_before == snap_after);
+    }
 }
 } // namespace

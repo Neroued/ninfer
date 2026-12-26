@@ -853,4 +853,12 @@ void copy_state_region_if_cow(const StateImageBatchView& state, std::size_t regi
     CUDA_CHECK(cudaGetLastError());
 }
 
+void vision_unfold_3x3(const Tensor& patch_hidden, const Tensor& grid_hw, Tensor& out,
+                       const ExecutionView& exec) {
+    if (!exec.valid()) { throw std::invalid_argument("vision_unfold_3x3: invalid ExecutionView"); }
+    common::validate_vision_unfold_3x3(patch_hidden, grid_hw, out, exec.device_id());
+    if (grid_hw.data == nullptr) { return; }
+    throw std::runtime_error("vision_unfold_3x3: not yet implemented");
+}
+
 } // namespace ninfer::ops

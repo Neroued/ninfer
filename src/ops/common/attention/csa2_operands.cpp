@@ -156,13 +156,80 @@ void validate_csa2_ca_state_view(const Csa2CaStateView& ca, std::int32_t head_di
                                  std::int32_t compress_ratio, std::int32_t expected_batch,
                                  std::int32_t exec_device, const char* op_name) {
     require_csa2(compress_ratio > 1, op_name, "ca_state requires compress_ratio > 1");
-    require_csa2(ca.ca_slots >= compress_ratio, op_name, "ca_slots must be >= compress_ratio");
+    require_csa2(ca.ca_slots >= compress_ratio &&
+                    std::has_single_bit(static_cast<std::uint32_t>(ca.ca_slots)),
+                op_name, "ca_slots must be a power of two >= compress_ratio");
     const std::size_t bytes =
         static_cast<std::size_t>(head_dim) * static_cast<std::size_t>(ca.ca_slots) * sizeof(float);
     validate_state_image_batch(ca.state, ca.ca_kv_field, ca.layer_idx, expected_batch, bytes,
                                exec_device, op_name);
     validate_state_image_batch(ca.state, ca.ca_score_field, ca.layer_idx, expected_batch, bytes,
                                exec_device, op_name);
+}
+
+void validate_csa2_ca_batched_tokens(std::int32_t tokens_per_seq, std::int32_t compress_ratio,
+                                     std::int32_t ca_slots, const char* op_name) {
+    if (compress_ratio <= 1) { return; }
+    require_csa2(ca_slots >= compress_ratio &&
+                    std::has_single_bit(static_cast<std::uint32_t>(ca_slots)),
+                op_name, "ca_slots must be a power of two >= compress_ratio");
+    const std::int32_t max_batched_tokens = compress_ratio * (ca_slots - 1);
+    require_csa2(tokens_per_seq >= 0 && tokens_per_seq <= max_batched_tokens, op_name,
+                "batched tokens T exceeds ring carry safety bound compress_ratio * (ca_slots - 1)");
+}
+
+void validate_csa2_attention_options(const Csa2AttentionOptions& opts,
+                                     const Csa2Geometry& geometry, std::int32_t total_q,
+                                     const Tensor& out, std::int32_t exec_device,
+                                     const char* op_name) {
+    if (opts.inverse_rope != nullptr) {
+        const auto& r = *opts.inverse_rope;
+        validate_csa2_rope_spec(r, geometry.head_dim, op_name);
+        require_csa2(r.inverse, op_name, "inverse_rope requires inverse == true");
+        require_csa2(r.layout == RopeLayout::Interleaved && r.rotary_dim == geometry.rope_dim &&
+                        r.rotary_offset == geometry.head_dim - geometry.rope_dim,
+                    op_name, "inverse_rope must be tail-rope_dim Interleaved");
+        if (r.inv_freq != nullptr) {
+            check_contiguous_dtype(*r.inv_freq, DType::FP32, "inverse_rope.inv_freq", exec_device,
+                                   op_name, false);
+            require_csa2(r.inv_freq->ne[0] == geometry.rope_dim / 2 && r.inv_freq->ne[1] == 1 &&
+                            r.inv_freq->ne[2] == 1 && r.inv_freq->ne[3] == 1,
+                        op_name, "inverse_rope.inv_freq must be 1D FP32 [rope_dim / 2]");
+        }
+    }
+    require_csa2((opts.out_plan != nullptr) == (opts.out_packet != nullptr), op_name,
+                "out_plan and out_packet must be provided together");
+    if (opts.out_packet != nullptr) {
+        require_csa2(opts.lse_out == nullptr, op_name,
+                    "out_packet is forbidden when lse_out != nullptr (use attention_lse_merge for DCP > 1)");
+        const auto& plan = *opts.out_plan;
+        const auto& pkt  = *opts.out_packet;
+        const std::int64_t full_dim =
+            static_cast<std::int64_t>(geometry.query_heads) * geometry.head_dim;
+        require_csa2(pkt.k > 0 && (pkt.k % geometry.head_dim) == 0 && (full_dim % pkt.k) == 0,
+                    op_name, "out_packet.k must be a positive multiple of head_dim dividing Hq*D");
+        const std::int64_t groups = full_dim / pkt.k;
+        require_csa2(static_cast<std::int64_t>(pkt.tokens) == groups * static_cast<std::int64_t>(total_q),
+                    op_name, "out_packet.tokens must equal (Hq * D / out_packet.k) * total_q");
+        if (plan.packet_bytes > 0) {
+            require_csa2(pkt.opaque_storage.data != nullptr &&
+                            pkt.opaque_storage.bytes >= plan.packet_bytes &&
+                            is_device_memory(pkt.opaque_storage.kind) &&
+                            (exec_device < 0 || pkt.opaque_storage.device_id == exec_device),
+                        op_name, "out_packet.opaque_storage invalid or undersized for out_plan");
+        }
+        if (out.data == nullptr) {
+            require_csa2(!plan.requires_bf16, op_name,
+                        "empty out tensor is only permitted when !out_plan->requires_bf16");
+        }
+        if (pkt.bf16_view.data != nullptr) {
+            check_contiguous_dtype(pkt.bf16_view, DType::BF16, "out_packet.bf16_view", exec_device,
+                                   op_name, total_q == 0);
+            require_csa2(pkt.bf16_view.ne[0] == pkt.k && pkt.bf16_view.ne[1] == pkt.tokens &&
+                            pkt.bf16_view.ne[2] == 1 && pkt.bf16_view.ne[3] == 1,
+                        op_name, "out_packet.bf16_view shape mismatch");
+        }
+    }
 }
 
 void validate_csa2_rope_spec(const RopeSpec& spec, std::int32_t head_dim, const char* op_name) {

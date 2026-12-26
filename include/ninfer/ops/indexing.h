@@ -106,4 +106,17 @@ void scatter_state_fields(std::span<const StateFieldScatterDesc> fields, const E
 void copy_state_region_if_cow(const StateImageBatchView& state, std::size_t region_offset_bytes,
                               std::size_t region_bytes, const ExecutionView& exec);
 
+// Vision Aligner 3x3 spatial unfold (zero workspace, Graph-safe, bit-exact):
+//   patch_hidden: contiguous Device BF16 [C, total_patches] (e.g. C = 1024, multi-image concatenated)
+//   grid_hw:      contiguous Device I32  [2, num_images]    (per-image [grid_h, grid_w], both >= 1)
+//   out:          contiguous Device BF16 [9 * C, total_out_tokens]
+//   Each image is right/bottom zero-padded to multiples of 3:
+//     out_h = (grid_h + 2) / 3, out_w = (grid_w + 2) / 3, out_tokens_img = out_h * out_w.
+//   Output feature axis strictly follows C-order [C, kh=3, kw=3] (kw fastest, c slowest):
+//     out[c * 9 + kh * 3 + kw, out_base + oh * out_w + ow] =
+//       (ih < grid_h && iw < grid_w) ? patch_hidden[c, in_base + ih * grid_w + iw] : 0x0000
+//     where ih = oh * 3 + kh, iw = ow * 3 + kw.
+void vision_unfold_3x3(const Tensor& patch_hidden, const Tensor& grid_hw, Tensor& out,
+                       const ExecutionView& exec);
+
 } // namespace ninfer::ops

@@ -1,4 +1,6 @@
 #include "common/attention/csa2_operands.h"
+#include "common/base/operands.h"
+#include "common/linear/operands.h"
 #include "common/moe/operands.h"
 #include "common/residual/engram_operands.h"
 #include "common/residual/mhc_operands.h"
@@ -10,7 +12,10 @@
 #include "common/testing/residual/mhc_reference.h"
 #include "ninfer/artifact/formats.h"
 #include "ninfer/context/schema.h"
+#include "ninfer/core/weight_view.h"
 #include "ninfer/ops/attention/csa2.h"
+#include "ninfer/ops/indexing.h"
+#include "ninfer/ops/linear/grouped_linear.h"
 #include "ninfer/ops/moe/routing.h"
 #include "ninfer/ops/residual/engram.h"
 #include "ninfer/ops/residual/mhc.h"
@@ -737,4 +742,326 @@ TEST_CASE("dsv41: DSpark Markov logits, pre-norm confidence_head & exact lossles
         const double emp = static_cast<double>(counts[static_cast<std::size_t>(v)]) / kTrials;
         CHECK(emp == doctest::Approx(target_p[static_cast<std::size_t>(v)]).epsilon(0.015));
     }
+}
+
+TEST_CASE("dsv41: native_weight Raw 3D & grouped_linear contract and FP64 reference") {
+    constexpr std::uint64_t G = 4, N_g = 16, K_g = 64;
+    const std::uint64_t shape3[3] = {G, N_g, K_g};
+
+    for (const auto& [qt, lay] : std::array{
+             std::pair{QType::BF16, QuantLayout::Contiguous},
+             std::pair{QType::FP8_E4M3FN_ROW_BF16, QuantLayout::RowScale},
+             std::pair{QType::MXFP8, QuantLayout::RowGroupScale},
+         }) {
+        const auto geom = weight_geometry(qt, lay, shape3);
+        std::vector<std::byte> buf(geom.bytes, std::byte{0x38});
+        WeightParent parent{geom, MemoryKind::Device, 0, buf.data(), {}, {}};
+        WeightView full_view{{G, N_g, K_g}, {{&parent, 0U, geom.elements}}};
+        const Weight w3 = native_weight(full_view);
+        CHECK(w3.ndim == 3);
+        CHECK(w3.shape[0] == static_cast<std::int32_t>(G));
+        CHECK(w3.shape[1] == static_cast<std::int32_t>(N_g));
+        CHECK(w3.shape[2] == static_cast<std::int32_t>(K_g));
+        CHECK(w3.n == static_cast<std::int32_t>(N_g));
+        CHECK(w3.k == static_cast<std::int32_t>(K_g));
+        CHECK(w3.prepared.storage_tag == 0U);
+        CHECK_NOTHROW(validate_device_weight_3d_raw(w3, "test_3d"));
+        // 3D weight MUST be rejected by 2D linear validator!
+        CHECK_THROWS_AS(validate_device_weight_2d(w3, "test_2d_reject"), std::invalid_argument);
+
+        // Group sub-slice [1..3) along axis 0
+        const std::uint64_t g_elems = N_g * K_g;
+        WeightView sub_view{{2, N_g, K_g}, {{&parent, g_elems, 3 * g_elems}}};
+        const Weight w_sub = native_weight(sub_view);
+        CHECK(w_sub.ndim == 3);
+        CHECK(w_sub.shape[0] == 2);
+        CHECK(w_sub.qdata == buf.data() + N_g * geom.code_bytes_per_row);
+        if (geom.scale_bytes > 0) {
+            CHECK(w_sub.scales == buf.data() + geom.scale_offset + N_g * geom.scale_row_bytes);
+        }
+
+        // Unaligned group slice must throw
+        CHECK_THROWS_AS((void)native_weight({{2, N_g, K_g}, {{&parent, K_g, K_g + 2 * g_elems}}}),
+                        std::invalid_argument);
+        // Prepared 3D weight must throw
+        WeightParent prep_parent       = parent;
+        prep_parent.prepared.storage_tag = 7U;
+        CHECK_THROWS_AS((void)native_weight({{G, N_g, K_g}, {{&prep_parent, 0U, geom.elements}}}),
+                        std::invalid_argument);
+
+        // Grouped linear operand validation (Tensor, Packet, T==0)
+        std::vector<std::byte> xbuf(3 * G * K_g * 2), ybuf(3 * G * N_g * 2), obuf(1024);
+        Tensor xt(xbuf.data(), MemoryKind::Device, 0, DType::BF16,
+                  {static_cast<std::int32_t>(K_g), static_cast<std::int32_t>(G), 3});
+        Tensor yt(ybuf.data(), MemoryKind::Device, 0, DType::BF16,
+                  {static_cast<std::int32_t>(N_g), static_cast<std::int32_t>(G), 3});
+        CHECK_NOTHROW(validate_grouped_linear_operands(xt, w3, yt, 0));
+        CHECK_NOTHROW(validate_grouped_linear_operands(Tensor{}, w3, Tensor{}, 0));
+        CHECK_THROWS_AS(validate_grouped_linear_operands(Tensor{}, w3, yt, 0),
+                        std::invalid_argument);
+
+        ActivationPacket pkt{};
+        pkt.k              = static_cast<std::int32_t>(K_g);
+        pkt.tokens         = static_cast<std::int32_t>(G * 3);
+        pkt.opaque_storage = MemorySpan{obuf.data(), obuf.size(), MemoryKind::Device, 0};
+        CHECK_NOTHROW(validate_grouped_linear_packet_operands(pkt, w3, yt, 0));
+        pkt.tokens = 3; // Wrong: must be G * T
+        CHECK_THROWS_AS(validate_grouped_linear_packet_operands(pkt, w3, yt, 0),
+                        std::invalid_argument);
+    }
+
+    // Verify reference_grouped_linear_f64 matches independent per-group reference_linear_f64
+    const std::int32_t g_cnt = 3, ng = 8, kg = 32, T = 5;
+    std::vector<std::uint16_t> w_bf16(static_cast<std::size_t>(g_cnt * ng * kg));
+    std::vector<std::uint16_t> x_bf16(static_cast<std::size_t>(T * g_cnt * kg));
+    for (std::size_t i = 0; i < w_bf16.size(); ++i) {
+        w_bf16[i] = float_to_bf16_bits_rn(std::sin(static_cast<float>(i) * 0.17F));
+    }
+    for (std::size_t i = 0; i < x_bf16.size(); ++i) {
+        x_bf16[i] = float_to_bf16_bits_rn(std::cos(static_cast<float>(i) * 0.23F));
+    }
+    HostWeightView w0{QType::BF16, QuantLayout::Contiguous, ng, kg, kg, w_bf16.data(), nullptr,
+                      nullptr, 1.0F};
+    std::vector<double> grouped_out;
+    reference_grouped_linear_f64(w0, g_cnt, x_bf16.data(), T, grouped_out);
+    for (std::int32_t g = 0; g < g_cnt; ++g) {
+        HostWeightView wg = w0;
+        wg.qdata          = w_bf16.data() + static_cast<std::size_t>(g) * ng * kg;
+        std::vector<std::uint16_t> xg(static_cast<std::size_t>(T * kg));
+        for (std::int32_t t = 0; t < T; ++t) {
+            std::copy_n(x_bf16.data() + static_cast<std::size_t>(t * g_cnt + g) * kg, kg,
+                        xg.data() + static_cast<std::size_t>(t) * kg);
+        }
+        std::vector<double> lin_out;
+        reference_linear_f64(wg, xg.data(), T, nullptr, nullptr, {}, lin_out);
+        for (std::int32_t t = 0; t < T; ++t) {
+            for (std::int32_t r = 0; r < ng; ++r) {
+                const double a = grouped_out[static_cast<std::size_t>(t * g_cnt + g) * ng + r];
+                const double b = lin_out[static_cast<std::size_t>(t * ng + r)];
+                CHECK(a == doctest::Approx(b).epsilon(1e-12));
+            }
+        }
+    }
+}
+
+TEST_CASE("dsv41: CSA2 4-slot ring ca_state rollback, attention options & inverse_rope DCP=2 linearity") {
+    // 1. Power-of-two ca_slots and batched T <= 2*(ca_slots-1) contract checks
+    Csa2CaStateView ca{};
+    CHECK(ca.ca_slots == 4);
+    CHECK_NOTHROW(validate_csa2_ca_batched_tokens(6, 2, 4, "ca_batched"));
+    CHECK_THROWS_AS(validate_csa2_ca_batched_tokens(7, 2, 4, "ca_batched"), std::invalid_argument);
+    CHECK_THROWS_AS(validate_csa2_ca_batched_tokens(4, 2, 7, "ca_pow2"), std::invalid_argument);
+
+    // 2. Odd & even start x W=6 speculative step: every accept count k=0..6 has exact uncorrupted carry!
+    const std::int32_t D = 32;
+    std::vector<double> gain(D, 1.0);
+    for (const std::int32_t start_pos : {28, 29}) {
+        std::vector<float> init_kv(4 * D, 0.0F), init_s(4 * D, -1e9F);
+        if (start_pos & 1) {
+            const int pre_slot = ((start_pos - 1) >> 1) & 3;
+            for (int d = 0; d < D; ++d) {
+                init_kv[pre_slot * D + d] = 1.25F + 0.01F * d;
+                init_s[pre_slot * D + d]  = 0.5F;
+            }
+        }
+        std::vector<float> step_kv(6 * D), step_g(6 * D);
+        for (int i = 0; i < 6 * D; ++i) {
+            step_kv[i] = 0.2F + 0.03F * ((i * 7) % 19);
+            step_g[i]  = -0.5F + 0.1F * ((i * 5) % 11);
+        }
+        std::vector<float> after_kv = init_kv, after_s = init_s;
+        (void)reference_csa2_compress_host(step_kv, step_g, gain, 1e-20F, D, 2, start_pos, 6,
+                                           after_kv, after_s, 4, false);
+        // For every k in [0..6], if (start_pos + k) is odd, the carried token at (start_pos + k - 1)
+        // MUST sit intact in after_kv / after_s at slot ((start_pos + k - 1) >> 1) & 3!
+        for (int k = 0; k <= 6; ++k) {
+            const int next_f = start_pos + k;
+            if ((next_f & 1) == 0) { continue; }
+            const int carried_pos = next_f - 1;
+            const int slot        = (carried_pos >> 1) & 3;
+            for (int d = 0; d < D; ++d) {
+                const float exp_kv = (k == 0) ? init_kv[slot * D + d] : step_kv[(k - 1) * D + d];
+                const float exp_s  = (k == 0) ? init_s[slot * D + d] : step_g[(k - 1) * D + d];
+                CHECK(after_kv[slot * D + d] == exp_kv);
+                CHECK(after_s[slot * D + d] == exp_s);
+            }
+        }
+    }
+
+    // 3. Csa2AttentionOptions validation: lse_out + out_packet forbidden, inverse_rope validated
+    Csa2Geometry g{};
+    std::vector<std::byte> dummy(4096);
+    Tensor out_t(dummy.data(), MemoryKind::Device, 0, DType::BF16, {512, 64, 2});
+    Tensor lse_t(dummy.data(), MemoryKind::Device, 0, DType::FP32, {64, 2});
+    ActivationPacketPlan plan{};
+    plan.packet_bytes  = 1024;
+    plan.requires_bf16 = false;
+    ActivationPacket pkt{};
+    pkt.k              = 4096;
+    pkt.tokens         = 16; // G = (64*512)/4096 = 8, total_q = 2 -> 16
+    pkt.opaque_storage = MemorySpan{dummy.data(), 1024, MemoryKind::Device, 0};
+
+    RopeSpec inv_rope{};
+    inv_rope.layout        = RopeLayout::Interleaved;
+    inv_rope.rotary_dim    = 64;
+    inv_rope.rotary_offset = 448;
+    inv_rope.theta         = 160000.0F;
+    inv_rope.inverse       = true;
+
+    Csa2AttentionOptions opts{};
+    opts.inverse_rope = &inv_rope;
+    opts.out_plan     = &plan;
+    opts.out_packet   = &pkt;
+    CHECK_NOTHROW(validate_csa2_attention_options(opts, g, 2, Tensor{}, 0, "csa2_opts"));
+
+    // Forbidden: lse_out != nullptr && out_packet != nullptr
+    opts.lse_out = &lse_t;
+    CHECK_THROWS_AS(validate_csa2_attention_options(opts, g, 2, out_t, 0, "csa2_opts"),
+                    std::invalid_argument);
+    opts.lse_out = nullptr;
+
+    // Forbidden: inverse_rope with inverse == false
+    RopeSpec fwd_rope = inv_rope;
+    fwd_rope.inverse  = false;
+    opts.inverse_rope = &fwd_rope;
+    CHECK_THROWS_AS(validate_csa2_attention_options(opts, g, 2, out_t, 0, "csa2_opts"),
+                    std::invalid_argument);
+    opts.inverse_rope = &inv_rope;
+
+    // Forbidden: empty out when requires_bf16 == true
+    plan.requires_bf16 = true;
+    CHECK_THROWS_AS(validate_csa2_attention_options(opts, g, 2, Tensor{}, 0, "csa2_opts"),
+                    std::invalid_argument);
+    plan.requires_bf16 = false;
+
+    // Forbidden: out_plan without out_packet
+    opts.out_packet = nullptr;
+    CHECK_THROWS_AS(validate_csa2_attention_options(opts, g, 2, out_t, 0, "csa2_opts"),
+                    std::invalid_argument);
+
+    // 4. Epilogue inverse_rope commutes linearly with DCP=2 LSE merge!
+    Csa2Geometry ag{};
+    ag.query_heads = 2;
+    ag.head_dim    = 128;
+    ag.rope_dim    = 32;
+    ag.window_size = 16;
+    ag.swa_ring_slots = 22;
+    ag.compress_ratio = 0;
+    const auto swa_q = context::KvQuantFormat::None;
+    Csa2KvFormat kvf{};
+    kvf.swa_kv_quant = swa_q;
+    const std::size_t sb = kvf.swa_slot_bytes(ag.head_dim);
+    std::mt19937 rng(77);
+    std::uniform_real_distribution<double> dist(-1.0, 1.0);
+    std::vector<std::uint8_t> cur_temp(static_cast<std::size_t>(4) * sb);
+    std::vector<std::int32_t> cur_pos = {10, 11, 12, 13};
+    for (int t = 0; t < 4; ++t) {
+        std::vector<double> v(ag.head_dim);
+        for (double& x : v) { x = dist(rng); }
+        csa2_encode_swa_slot(v, swa_q, std::span(cur_temp).subspan(t * sb, sb));
+    }
+    std::vector<std::uint8_t> r_full(ag.local_swa_ring_slots(1) * sb, 0);
+    std::vector<std::uint8_t> r_0(ag.local_swa_ring_slots(2) * sb, 0);
+    std::vector<std::uint8_t> r_1(ag.local_swa_ring_slots(2) * sb, 0);
+    std::vector<double> q_f64(4 * ag.query_heads * ag.head_dim);
+    for (double& x : q_f64) { x = dist(rng); }
+    RopeSpec inv128{};
+    inv128.layout        = RopeLayout::Interleaved;
+    inv128.rotary_dim    = 32;
+    inv128.rotary_offset = 96;
+    inv128.theta         = 160000.0F;
+    inv128.inverse       = true;
+    std::vector<double> o_full, l_full, o_0, l_0, o_1, l_1;
+    reference_csa2_attention_seq_f64(q_f64, r_full, 10, cur_temp, cur_pos, {}, {}, {}, {}, 0, false,
+                                     ag, swa_q, 0, 1, 0.0, o_full, l_full, &inv128);
+    reference_csa2_attention_seq_f64(q_f64, r_0, 10, cur_temp, cur_pos, {}, {}, {}, {}, 0, false,
+                                     ag, swa_q, 0, 2, 0.0, o_0, l_0, &inv128);
+    reference_csa2_attention_seq_f64(q_f64, r_1, 10, cur_temp, cur_pos, {}, {}, {}, {}, 0, false,
+                                     ag, swa_q, 1, 2, 0.0, o_1, l_1, &inv128);
+    for (int q = 1; q < 4; ++q) { // q>=1 has non-empty domain on both ranks
+        for (int h = 0; h < ag.query_heads; ++h) {
+            const std::size_t li = static_cast<std::size_t>(q * ag.query_heads + h);
+            const double m       = std::max(l_0[li], l_1[li]);
+            const double w0      = std::exp(l_0[li] - m);
+            const double w1      = std::exp(l_1[li] - m);
+            for (int d = 0; d < ag.head_dim; ++d) {
+                const std::size_t oi = li * ag.head_dim + d;
+                CHECK((w0 * o_0[oi] + w1 * o_1[oi]) / (w0 + w1) ==
+                      doctest::Approx(o_full[oi]).epsilon(1e-12));
+            }
+        }
+    }
+}
+
+TEST_CASE("dsv41: sample_proposal_candidates CPU reference & vision_unfold_3x3 C-order [C,3,3]") {
+    // 1. sample_proposal_candidates multi-rank merge + ParallelFilter + exact marginal with accept_exact
+    constexpr std::array<double, 4> q_probs = {0.40, 0.30, 0.20, 0.10};
+    constexpr std::array<double, 8> p_probs = {0.10, 0.20, 0.30, 0.40, 0.25, 0.25, 0.25, 0.25};
+    constexpr std::int32_t K_in = 4, R = 2;
+    std::vector<std::uint64_t> gathered(static_cast<std::size_t>(K_in * 1 * R), 0ULL);
+    for (int i = 0; i < 4; ++i) {
+        const int r   = i % R;
+        const int idx = i / R;
+        gathered[static_cast<std::size_t>(r * K_in + idx)] =
+            pack_candidate_order_key(static_cast<float>(std::log(q_probs[i])), i);
+    }
+    SamplingConfig cfg{};
+    cfg.temperature = 1.0F;
+    cfg.top_k       = 20;
+    cfg.seed        = 5555ULL;
+    const std::array<SamplingConfig, 1> cfgs = {cfg};
+    const std::array<std::int32_t, 1> pos    = {42};
+    std::array<std::int64_t, 4> hist         = {0, 0, 0, 0};
+    constexpr int kTrials                    = 20000;
+    for (int t = 0; t < kTrials; ++t) {
+        const std::array<std::uint64_t, 1> nonces = {static_cast<std::uint64_t>(t)};
+        const auto prop = reference_sample_proposal_f64(
+            gathered, K_in, 1, R, CandidateFormat::Keys, cfgs, pos, nonces, 0, {}, 4);
+        std::array<double, 4> q_dense{};
+        for (int i = 0; i < 4; ++i) {
+            if (prop.candidate_ids[i] >= 0) { q_dense[prop.candidate_ids[i]] = prop.proposal_probs[i]; }
+        }
+        const std::array<std::int32_t, 1> draft = {prop.drafts[0]};
+        const auto acc = reference_accept_exact_f64(p_probs, q_dense, draft, 4, 1, 42, 7777ULL,
+                                                    static_cast<std::uint64_t>(t), false);
+        hist[acc.licensed_tokens[0]] += 1;
+    }
+    for (int v = 0; v < 4; ++v) {
+        CHECK(static_cast<double>(hist[v]) / kTrials == doctest::Approx(p_probs[v]).epsilon(0.02));
+    }
+
+    // 2. vision_unfold_3x3 exact C-order [C, kh=3, kw=3]: out[c * 9 + kh * 3 + kw, out_tok]
+    const std::int32_t C = 4;
+    // Two images: img0 = 4x5 (20 patches -> 2x2=4 out tokens), img1 = 2x2 (4 patches -> 1x1=1 out token)
+    const std::array<std::int32_t, 4> grid_hw = {4, 5, 2, 2};
+    std::vector<std::uint16_t> patches(24 * C);
+    for (std::size_t i = 0; i < patches.size(); ++i) {
+        patches[i] = static_cast<std::uint16_t>(0x3C00U + i); // unique bit pattern per element
+    }
+    const auto unfolded = reference_vision_unfold_3x3_u16(patches, grid_hw, C);
+    REQUIRE(unfolded.size() == 5ULL * 9ULL * C);
+    // Token 0 (img0, oh=0, ow=0): (kh=1, kw=2) -> patch (1, 2) = index 1*5+2 = 7
+    for (std::int32_t c = 0; c < C; ++c) {
+        CHECK(unfolded[0 * 9 * C + c * 9 + 1 * 3 + 2] == patches[7 * C + c]);
+    }
+    // Token 3 (img0, oh=1, ow=1): ih=3, iw=3 -> valid patch 3*5+3=18; ih=4 or iw=5 -> 0x0000 pad!
+    for (std::int32_t c = 0; c < C; ++c) {
+        CHECK(unfolded[3 * 9 * C + c * 9 + 0 * 3 + 0] == patches[18 * C + c]);
+        CHECK(unfolded[3 * 9 * C + c * 9 + 1 * 3 + 0] == 0U);
+        CHECK(unfolded[3 * 9 * C + c * 9 + 0 * 3 + 2] == 0U);
+    }
+    // Token 4 (img1, oh=0, ow=0): in_base = 20, (kh=1, kw=1) -> patch 20 + 1*2+1 = 23; kh=2 -> 0x0000
+    for (std::int32_t c = 0; c < C; ++c) {
+        CHECK(unfolded[4 * 9 * C + c * 9 + 1 * 3 + 1] == patches[23 * C + c]);
+        CHECK(unfolded[4 * 9 * C + c * 9 + 2 * 3 + 0] == 0U);
+    }
+
+    // Operand validation checks
+    std::vector<std::byte> pb(24 * C * 2), gb(4 * 4), ob(5 * 9 * C * 2);
+    Tensor pt(pb.data(), MemoryKind::Device, 0, DType::BF16, {C, 24});
+    Tensor gt(gb.data(), MemoryKind::Device, 0, DType::I32, {2, 2});
+    Tensor ot(ob.data(), MemoryKind::Device, 0, DType::BF16, {9 * C, 5});
+    CHECK_NOTHROW(validate_vision_unfold_3x3(pt, gt, ot, 0));
+    Tensor bad_ot(ob.data(), MemoryKind::Device, 0, DType::BF16, {8 * C, 5});
+    CHECK_THROWS_AS(validate_vision_unfold_3x3(pt, gt, bad_ot, 0), std::invalid_argument);
 }

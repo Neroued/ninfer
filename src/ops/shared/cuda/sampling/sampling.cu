@@ -4086,6 +4086,51 @@ void markov_logits_candidates(const Tensor& base, const Tensor& embed, const Wei
     CUDA_CHECK(cudaGetLastError());
 }
 
+void markov_logits_candidates(const Tensor& base_logits, const Tensor& prev_tokens,
+                              const Weight& markov_embed_table, const Weight& markov_head,
+                              std::int32_t token_begin, std::int32_t token_domain,
+                              const SamplingConfig* configs, const Tensor& drafts,
+                              std::int32_t step_index, const Tensor& live_rows,
+                              CandidateFormat format, Tensor& out, Tensor* markov_embed_out,
+                              WorkspaceArena& workspace, const ExecutionView& exec) {
+    (void)base_logits;
+    (void)prev_tokens;
+    (void)markov_embed_table;
+    (void)markov_head;
+    (void)token_begin;
+    (void)token_domain;
+    (void)configs;
+    (void)drafts;
+    (void)step_index;
+    (void)live_rows;
+    (void)format;
+    (void)out;
+    (void)markov_embed_out;
+    (void)workspace;
+    (void)exec;
+    throw std::runtime_error("markov_logits_candidates(fused lookup): not yet implemented");
+}
+
+void sample_proposal_candidates(const Tensor& keys, CandidateFormat format,
+                                const SamplingConfig* configs, const Tensor& base_positions,
+                                const Tensor& step_nonces, std::int32_t step_index,
+                                const Tensor& live_rows, Tensor& drafts,
+                                Tensor& proposal_candidate_ids, Tensor& proposal_probs,
+                                const ExecutionView& exec) {
+    (void)keys;
+    (void)format;
+    (void)configs;
+    (void)base_positions;
+    (void)step_nonces;
+    (void)step_index;
+    (void)live_rows;
+    (void)drafts;
+    (void)proposal_candidate_ids;
+    (void)proposal_probs;
+    (void)exec;
+    throw std::runtime_error("sample_proposal_candidates: not yet implemented");
+}
+
 namespace {
 
 template <class P, bool Vector, int Threads = kBlockThreads, int Packs = 0, int Columns = 1>

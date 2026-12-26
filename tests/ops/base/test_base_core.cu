@@ -742,3 +742,68 @@ TEST_CASE("normalization: rmsnorm (warp/cta/generic, unit_offset, FP32 weight, r
         }
     }
 }
+
+TEST_CASE("indexing: vision_unfold_3x3 bit-exact C-order [C, 3, 3] single/multi-image & graph replay") {
+    DeviceContext dev(0);
+    auto exec      = dev.compute_view();
+    const int dev0 = dev.device_id();
+
+    struct UnfoldCase {
+        std::int32_t C;
+        std::vector<std::int32_t> grid_hw;
+        bool graph;
+    };
+    const std::vector<UnfoldCase> cases = {
+        {1024, {12, 12}, false},                                   // Exact multiple of 3, single image
+        {1024, {13, 14}, true},                                    // Non-divisible right+bottom pad + Graph
+        {1024, {1, 1, 2, 5, 7, 3, 27, 35, 64, 64}, true},          // Multi-image mixed shapes
+        {17, {4, 5, 3, 2}, false},                                 // Non-vectorized odd C fallback
+    };
+
+    for (const auto& tc : cases) {
+        const std::int32_t num_images = static_cast<std::int32_t>(tc.grid_hw.size() / 2);
+        std::int32_t total_patches    = 0;
+        std::int32_t total_out_tokens = 0;
+        for (int i = 0; i < num_images; ++i) {
+            const int gh = tc.grid_hw[i * 2];
+            const int gw = tc.grid_hw[i * 2 + 1];
+            total_patches += gh * gw;
+            total_out_tokens += ((gh + 2) / 3) * ((gw + 2) / 3);
+        }
+
+        std::vector<std::uint16_t> h_in(static_cast<std::size_t>(total_patches) * tc.C);
+        for (std::size_t i = 0; i < h_in.size(); ++i) {
+            h_in[i] = static_cast<std::uint16_t>(((i * 2654435761ULL) >> 16) & 0xFFFFU);
+            if (h_in[i] == 0U) { h_in[i] = 0x3C00U; } // Non-zero payload so padding 0x0000 is distinct!
+        }
+
+        const auto expected = reference_vision_unfold_3x3_u16(h_in, tc.grid_hw, tc.C);
+        REQUIRE(expected.size() == static_cast<std::size_t>(total_out_tokens) * 9 * tc.C);
+
+        CanaryDeviceBuffer d_in(dev0, h_in.size() * 2);
+        CanaryDeviceBuffer d_hw(dev0, tc.grid_hw.size() * 4);
+        CanaryDeviceBuffer d_out(dev0, expected.size() * 2);
+        h2d_sync(d_in.span().data, h_in.data(), h_in.size() * 2);
+        h2d_sync(d_hw.span().data, tc.grid_hw.data(), tc.grid_hw.size() * 4);
+        memset_sync(d_out.span().data, 0xEE, expected.size() * 2);
+
+        Tensor t_in(d_in.span(), DType::BF16, {tc.C, total_patches});
+        Tensor t_hw(d_hw.span(), DType::I32, {2, num_images});
+        Tensor t_out(d_out.span(), DType::BF16, {9 * tc.C, total_out_tokens});
+
+        if (tc.graph) {
+            capture_and_replay_graph(cuda_stream_of(exec),
+                                     [&]() { vision_unfold_3x3(t_in, t_hw, t_out, exec); });
+        } else {
+            vision_unfold_3x3(t_in, t_hw, t_out, exec);
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+        }
+        CHECK(d_in.verify_guards());
+        CHECK(d_hw.verify_guards());
+        CHECK(d_out.verify_guards());
+
+        std::vector<std::uint16_t> got(expected.size());
+        CUDA_CHECK(cudaMemcpy(got.data(), t_out.data, got.size() * 2, cudaMemcpyDeviceToHost));
+        CHECK(got == expected); // 100% bit-exact including 0x0000 padding!
+    }
+}

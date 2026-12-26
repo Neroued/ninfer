@@ -70,5 +70,7 @@ void validate_state_image_batch(const StateImageBatchView& state, const StateFie
                                 std::uint32_t layer, std::int32_t expected_batch,
                                 std::size_t expected_elem_bytes, std::int32_t exec_device,
                                 const char* op_name);
+void validate_vision_unfold_3x3(const Tensor& patch_hidden, const Tensor& grid_hw,
+                                const Tensor& out, std::int32_t exec_device);
 
 } // namespace ninfer::ops::common

@@ -52,11 +52,7 @@ __device__ __forceinline__ float reduce_projection(const float* partial, int par
 }
 
 template <bool Extended>
-__device__ __forceinline__ float branch_input(const Operands& o, float value) {
-    if constexpr (Extended) {
-        if (o.parameters.round_pre_collapse_to_bf16)
-            return __bfloat162float(__float2bfloat16_rn(value));
-    }
+__device__ __forceinline__ float branch_input(const Operands&, float value) {
     return value;
 }
 

@@ -58,13 +58,12 @@ struct MhcGeometry {
 };
 
 struct MhcParams {
-    float coeff_epsilon           = 1e-6F;
-    float branch_epsilon          = 1e-5F;
-    float pre_epsilon             = 1e-6F;
-    float sinkhorn_epsilon        = 1e-6F;
-    float post_multiplier         = 2.0F;
-    std::int32_t sinkhorn_iters   = 20;
-    bool round_pre_collapse_to_bf16 = false; // true => RN_BF16(sum_i pre[i]*X[i]) before branch RMSNorm (DeepSeek-V4.1)
+    float coeff_epsilon         = 1e-6F;
+    float branch_epsilon        = 1e-5F;
+    float pre_epsilon           = 1e-6F;
+    float sinkhorn_epsilon      = 1e-6F;
+    float post_multiplier       = 2.0F;
+    std::int32_t sinkhorn_iters = 20;
 };
 
 struct MhcPreWeights {
@@ -99,7 +98,6 @@ struct MhcPostPreOptions {
 struct MhcPostMeanNormOptions {
     const Tensor* aux_block_output = nullptr;
     const Tensor* collapse_pre_mix = nullptr;
-    bool round_collapse_to_bf16    = false;
     Tensor* collapsed_pre_norm_out = nullptr;
 };
 
@@ -159,7 +157,7 @@ void mhc_post_pre(const Tensor& residual, const Tensor& block_output, const MhcC
 // 5. mhc_post_mean_norm: on-chip mhc_post BF16 boundary -> stream collapse -> final RMSNorm -> BF16 hidden [H, M].
 //    - collapse_pre_mix == nullptr (or empty): equal-weight 1/S stream mean.
 //    - collapse_pre_mix != nullptr (Device FP32 [S, M]): weighted collapse sum_j collapse_pre_mix[j, m] * updated[d, j, m]
-//      (optionally rounded to BF16 before final RMSNorm when round_collapse_to_bf16 == true).
+//      kept in FP32 directly into final RMSNorm.
 //    - collapsed_pre_norm_out: optional Device BF16 [H, M]; when non-null & non-empty, writes RN_BF16(collapsed)
 //      before final RMSNorm (used by DSpark confidence_head).
 void mhc_post_mean_norm(const Tensor& residual, const Tensor& block_output,

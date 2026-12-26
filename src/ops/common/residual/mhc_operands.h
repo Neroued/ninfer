@@ -24,7 +24,6 @@ struct Operands {
     float* next_pre  = nullptr;
     const float* external_pre_mix = nullptr;
     const float* collapse_pre_mix = nullptr;
-    bool round_collapse_to_bf16   = false;
     void* collapsed_pre_norm_out  = nullptr;
     int columns      = 0;
     MhcParams parameters{};
@@ -75,7 +74,6 @@ struct Request {
     const Tensor* aux                    = nullptr;
     const Tensor* external_pre_mix       = nullptr;
     const Tensor* collapse_pre_mix       = nullptr;
-    bool round_collapse_to_bf16          = false;
     const Tensor* collapsed_pre_norm_out = nullptr;
 };
 

@@ -429,6 +429,6 @@ TEST_CASE("mHC adds the auxiliary branch before scaling without BF16 rounding") 
     std::vector<std::uint16_t> x(32, 0x3f80), y(16, 0x3f80), aux(16, 0x3b00);
     const Tensor gamma(y.data(), MemoryKind::Cpu, -1, DType::BF16, {16});
     const float post[]{1, 1}, mix[]{-1, 0, 0, -1};
-    const auto ref = reference_mhc_post_f64({16, 2}, x, y, post, mix, gamma, 1.F, nullptr, {}, false, aux);
+    const auto ref = reference_mhc_post_f64({16, 2}, x, y, post, mix, gamma, 1.F, nullptr, {}, aux);
     CHECK(ref.residual == std::vector<std::uint16_t>(32, 0x3b00));
 }

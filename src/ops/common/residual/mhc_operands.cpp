@@ -227,8 +227,7 @@ std::size_t capacity(Form form, MhcGeometry g, int first, int last, int sm, bool
 
 Dispatch validate(const Request& request, WorkspaceArena* arena, int device_id, bool stage_packet) {
     auto& [form, x, block, c, weights, p, updated, outputs, final_gamma, final_epsilon, hidden,
-           mean_tap, aux, external_pre_mix, collapse_pre_mix, round_collapse_to_bf16,
-           collapsed_pre_norm_out] = request;
+           mean_tap, aux, external_pre_mix, collapse_pre_mix, collapsed_pre_norm_out] = request;
     const bool expand    = form == Form::ExpandPre;
     const auto& geometry = expand ? *updated : x;
     const MhcGeometry g{geometry.ne[0], geometry.ne[1]};
@@ -281,7 +280,6 @@ Dispatch validate(const Request& request, WorkspaceArena* arena, int device_id, 
         v.input(*collapse_pre_mix, DType::FP32, {kStreams, m}, "collapse pre_mix");
         o.collapse_pre_mix = static_cast<const float*>(collapse_pre_mix->data);
     }
-    o.round_collapse_to_bf16 = round_collapse_to_bf16;
     if (updated) {
         // Shapes/strides are checked independently below, so pointer equality implies exact view.
         v.output(*updated, DType::BF16, {kHidden, kStreams, m}, "updated residual",

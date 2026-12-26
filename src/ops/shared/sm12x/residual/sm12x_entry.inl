@@ -383,7 +383,6 @@ void mhc_post_mean_norm(const Tensor& x, const Tensor& block, const MhcCoefficie
              .hidden                 = &hidden,
              .aux                    = options.aux_block_output,
              .collapse_pre_mix       = options.collapse_pre_mix,
-             .round_collapse_to_bf16 = options.round_collapse_to_bf16,
              .collapsed_pre_norm_out = options.collapsed_pre_norm_out},
             workspace, exec);
 }

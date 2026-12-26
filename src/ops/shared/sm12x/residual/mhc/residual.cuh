@@ -59,7 +59,6 @@ __device__ __forceinline__ void collapse_post(const Operands& o, std::int64_t m,
         }
         if constexpr (Extended) {
             rounded.word[v] = __float2bfloat16_rn(value);
-            if (o.round_collapse_to_bf16) value = __bfloat162float(rounded.word[v]);
         } else {
             value *= .25F;
         }

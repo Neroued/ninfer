@@ -46,10 +46,9 @@ __global__ void generic_post(Operands o, float* means, int features) {
                 float value = mean / s;
                 if constexpr (Extended) {
                     if (o.collapse_pre_mix) value = mean;
-                    const auto rounded = __float2bfloat16_rn(value);
                     if (o.collapsed_pre_norm_out)
-                        static_cast<Bf16*>(o.collapsed_pre_norm_out)[m * h + d] = rounded;
-                    if (o.round_collapse_to_bf16) value = float(rounded);
+                        static_cast<Bf16*>(o.collapsed_pre_norm_out)[m * h + d] =
+                            __float2bfloat16_rn(value);
                 }
                 means[m * h + d] = value;
             }

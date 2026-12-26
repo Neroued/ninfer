@@ -16,7 +16,6 @@ from .official_recipes import RECIPES
 from .methods import SOURCE_CACHE_BYTES
 from .pipeline import convert
 from .proposal import add_official_proposal
-from .deepseek_v41 import ARCH as DEEPSEEK_V41, build_model as build_deepseek_v41
 from .glm5next import build_model as build_glm5next
 from .qwen3_5 import build_model as build_qwen3_5
 from .qwen4 import (
@@ -129,8 +128,7 @@ def main(argv=None):
     )
     parser.add_argument(
         "--components",
-        help="comma-separated text,vision,mtp,dflash,dflash2,dspark or standalone ngram_table "
-             "(default: text, or text,vision,dspark for DeepSeek V4.1)",
+        help="comma-separated text,vision,mtp,dflash,dflash2 or standalone ngram_table (default: text)",
     )
     parser.add_argument(
         "--resource",
@@ -195,24 +193,12 @@ def main(argv=None):
         base = stack.enter_context(SafetensorsSource(args.model))
         sources = SourceInputs(base, paths, stack)
         architectures = base.config.get("architectures", [])
-        integrated_dspark = architectures == [DEEPSEEK_V41]
-        default = "text,vision,dspark" if integrated_dspark else "text"
-        components = tuple((args.components if args.components is not None else default).split(","))
+        components = tuple((args.components if args.components is not None else "text").split(","))
         if len(components) != len(set(components)):
             raise ValueError("components must not repeat")
         companions = {
             key: sources[key] for key in ("dflash", "dflash2") if key in components
         }
-        if "dspark" in components and not integrated_dspark:
-            if "dspark" in paths:
-                companions["dspark"] = sources["dspark"]
-            else:
-                mtp_path = base.root / "mtp.safetensors"
-                if not mtp_path.is_file():
-                    raise ValueError(
-                        f"selected dspark requires {mtp_path} or --source dspark=PATH"
-                    )
-                companions["dspark"] = stack.enter_context(SafetensorsSource(mtp_path))
         if "ngram_table" in components:
             if components != ("ngram_table",):
                 raise ValueError(
@@ -237,7 +223,6 @@ def main(argv=None):
             model = ngram_adapters[architectures[0]](base)
         else:
             adapters = {
-                DEEPSEEK_V41: build_deepseek_v41,
                 "Glm5NextForCausalLM": build_glm5next,
                 "Glm5NextForConditionalGeneration": build_glm5next,
                 "Qwen3_5ForCausalLM": build_qwen3_5,

@@ -318,9 +318,7 @@ void launch_typed(Form form, Operands o, Plan p, void* scratch, const ExecutionV
 void launch(Form form, const Dispatch& dispatch, const ExecutionView& e) {
     const auto& [o, p, scratch] = dispatch;
     // Validation requires next_pre whenever external_pre_mix is present.
-    const bool extended = o.next_pre || o.parameters.round_pre_collapse_to_bf16 ||
-                          o.collapse_pre_mix || o.round_collapse_to_bf16 ||
-                          o.collapsed_pre_norm_out;
+    const bool extended = o.next_pre || o.collapse_pre_mix || o.collapsed_pre_norm_out;
     auto submit = [&]<bool Extended, bool HasAux>() {
         if (p.method == Method::Generic) {
             launch_generic<Extended, HasAux>(form, o, scratch, e);

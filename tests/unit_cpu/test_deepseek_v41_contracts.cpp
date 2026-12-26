@@ -594,9 +594,8 @@ TEST_CASE("dsv41: Interleaved pre_mix mHC with BF16 projection, FP32 base/scale 
     MhcParams p{};
     p.coeff_epsilon              = 1e-20F;
     p.branch_epsilon             = 1e-20F;
-    p.pre_epsilon                = 1e-6F;
-    p.sinkhorn_epsilon           = 1e-6F;
-    p.round_pre_collapse_to_bf16 = true;
+    p.pre_epsilon      = 1e-6F;
+    p.sinkhorn_epsilon = 1e-6F;
 
     const auto pre_out = reference_mhc_pre_f64(g, res, w, p, ext_pre);
     REQUIRE(pre_out.pre.size() == static_cast<std::size_t>(m * g.streams));
@@ -618,7 +617,7 @@ TEST_CASE("dsv41: Interleaved pre_mix mHC with BF16 projection, FP32 base/scale 
     std::vector<float> mix_f(pre_out.mix.begin(), pre_out.mix.end());
     std::vector<float> ffn_pre_f(pre_out.pre.begin(), pre_out.pre.end());
     const auto post_res = reference_mhc_post_f64(g, res, blk, post_f, mix_f, w.gamma, 1e-20F,
-                                                 nullptr, ffn_pre_f, true);
+                                                 nullptr, ffn_pre_f);
     REQUIRE(post_res.collapsed_pre_norm.size() == static_cast<std::size_t>(m * g.hidden));
     CHECK(post_res.hidden.size() == static_cast<std::size_t>(m * g.hidden));
 }

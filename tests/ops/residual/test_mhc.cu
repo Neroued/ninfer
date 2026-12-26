@@ -77,7 +77,7 @@ void check_pre(const MhcPreOutputs& out, const common::MhcReferencePre& ref) {
     CHECK(c.max_abs < 5e-5);
 }
 
-enum class Mode { Standard, Interleaved, GatesOnly, RoundedMean, Unrounded };
+enum class Mode { Standard, Interleaved, GatesOnly, MeanExport };
 enum class Data { Normal, Zero, Tiny, Large, ExtremeLogits };
 
 struct Case {
@@ -94,9 +94,8 @@ struct Case {
 
 void run_case(const DeviceContext& dev, Case test) {
     auto [g, m, it, fp, alias, replay, mode, data, with_aux] = test;
-    const bool extended                            = mode != Mode::Standard;
-    const bool external      = mode == Mode::Interleaved || mode == Mode::Unrounded;
-    const bool round         = mode == Mode::Interleaved || mode == Mode::RoundedMean;
+    const bool extended      = mode != Mode::Standard;
+    const bool external      = mode == Mode::Interleaved;
     const bool export_hidden = extended && mode != Mode::GatesOnly && data != Data::Large;
     int h = g.hidden, s = g.streams, k = g.residual_width(), a = g.projection_rows(),
         id = dev.device_id();
@@ -152,12 +151,11 @@ void run_case(const DeviceContext& dev, Case test) {
                 .post_multiplier  = 1.6F,
                 .sinkhorn_iters   = it};
     if (extended)
-        p = {.coeff_epsilon              = 1.e-20F,
-             .branch_epsilon             = 1.e-20F,
-             .pre_epsilon                = 0.F,
-             .sinkhorn_epsilon           = 1.e-20F,
-             .sinkhorn_iters             = it,
-             .round_pre_collapse_to_bf16 = round};
+        p = {.coeff_epsilon    = 1.e-20F,
+             .branch_epsilon   = 1.e-20F,
+             .pre_epsilon      = 0.F,
+             .sinkhorn_epsilon = 1.e-20F,
+             .sinkhorn_iters   = it};
     const float final_eps    = extended ? 1.e-20F : 0.01F;
     const auto* external_pre = external ? &prior.t : nullptr;
     MhcCoefficients prev{post.t, mix.t};
@@ -218,7 +216,7 @@ void run_case(const DeviceContext& dev, Case test) {
     host_view.data   = expected_tap.data();
     auto reference_post = [&] {
         return common::reference_mhc_post_f64(g, hx, hy, q, c, gamma.host, final_eps, &host_view,
-                                              gates, round, ha);
+                                              gates, ha);
     };
     auto ref           = reference_post();
     auto check_rounded = [&](const Tensor& t, const std::vector<Word>& words) {
@@ -238,38 +236,8 @@ void run_case(const DeviceContext& dev, Case test) {
         }
         CHECK(errors == 0);
     };
-    // When the gate itself is computed, tiny FP32 projection errors can place
-    // a collapse on the other side of a BF16 midpoint. Check the complete chain
-    // against FP64 and the rounding boundary separately with the emitted gates.
-    std::vector<float> measured;
-    auto check_branch = [&](const std::vector<Word>& input, const common::MhcReferencePre& golden) {
-        if (mode != Mode::RoundedMean) {
-            check_pre(out, golden);
-            return;
-        }
-        auto full = compare_bf16_vs_f64(download<Word>(u.t), golden.block_input);
-        CHECK(full.rel_l2 < 0.0025);
-        if (out.coefficients.pre.data) measured = download<float>(np.t);
-        auto rounded = golden;
-        // One RN_BF16 after the FP32 inner product, then independent FP64 RMS.
-        for (int col = 0; col < m; ++col) {
-            auto* v       = rounded.block_input.data() + col * h;
-            double square = 0;
-            for (int d = 0; d < h; ++d) {
-                float sum = 0;
-                for (int i = 0; i < s; ++i) {
-                    const auto x = common::bf16_bits_to_float(input[(col * s + i) * h + d]);
-                    sum          = std::fma(measured[col * s + i], x, sum);
-                }
-                v[d] = common::bf16_bits_to_float(common::float_to_bf16_bits_rn(sum));
-                square += v[d] * v[d];
-            }
-            for (int d = 0; d < h; ++d) {
-                const float gain = fp ? gamma.fp[d] : common::bf16_bits_to_float(gamma.bf[d]);
-                v[d] *= gain / std::sqrt(square / h + p.branch_epsilon);
-            }
-        }
-        check_pre(out, rounded);
+    auto check_branch = [&](const std::vector<Word>&, const common::MhcReferencePre& golden) {
+        check_pre(out, golden);
     };
     auto poison_output = [&] {
         test_poison::poison_bf16_qnan(u.storage.span(), stream);
@@ -326,7 +294,6 @@ void run_case(const DeviceContext& dev, Case test) {
     run(mhc_post_mean_norm_workspace_capacity_bytes(g, m, m), [&](auto& arena) {
         mhc_post_mean_norm(x.t, y.t, prev, gamma.buf.t, final_eps, u.t, arena, exec,
                            {.aux_block_output = aux, .collapse_pre_mix = external_pre,
-                            .round_collapse_to_bf16 = round,
                             .collapsed_pre_norm_out = export_hidden ? &collapsed.t : nullptr});
     });
     check_normalized(u.t, ref.hidden);
@@ -353,9 +320,7 @@ void run_case(const DeviceContext& dev, Case test) {
     check_rounded(updated, ref.residual);
     check_branch(ref.residual, fused_ref);
     if (alias) x.upload(hx);
-    // Reuse the measured gates above as the reference for the same rounded
-    // collapse with the optional coefficient output omitted.
-    if (mode == Mode::RoundedMean) out.coefficients.pre = {};
+    if (mode == Mode::MeanExport) out.coefficients.pre = {};
     run(
         bytes,
         [&](auto& arena) {
@@ -398,11 +363,11 @@ TEST_CASE("mHC projection, Sinkhorn, in-place update, strided mean and mutated g
     }
 }
 
-TEST_CASE("mHC interleaved gates, BF16 collapse and optional pre-norm output") {
+TEST_CASE("mHC interleaved gates, weighted collapse and optional pre-norm output") {
     DeviceContext dev(0);
     for (auto g :
          {MhcGeometry{256, 3}, MhcGeometry{5120, 2}, MhcGeometry{4096, 4}, MhcGeometry{5120, 4}}) {
-        for (auto mode : {Mode::GatesOnly, Mode::RoundedMean, Mode::Unrounded, Mode::Interleaved})
+        for (auto mode : {Mode::GatesOnly, Mode::MeanExport, Mode::Interleaved})
             run_case(dev, {g, 6, 20, true, true, mode == Mode::Interleaved, mode});
         for (auto data : {Data::Zero, Data::Tiny, Data::Large, Data::ExtremeLogits})
             run_case(dev, {g, 1, 20, false, true, false, Mode::Interleaved, data});
@@ -524,7 +489,7 @@ void run_packets(const DeviceContext& dev, int h, int s, int m) {
             break;
         case Producer::PostPre:
             if (interleaved) out.coefficients.pre = new_pre.t;
-            mhc_post_pre(x.t, y.t, prev, w, {.round_pre_collapse_to_bf16 = interleaved},
+            mhc_post_pre(x.t, y.t, prev, w, {},
                          next.t, out, ws, exec,
                          {.mean_tap = &tap.t, .aux_block_output = &aux.t,
                           .external_pre_mix = interleaved ? &gates.t : nullptr});
@@ -543,7 +508,7 @@ void run_packets(const DeviceContext& dev, int h, int s, int m) {
         Tensor view(expected.data(), MemoryKind::Cpu, -1, bf, {h, 1, 1});
         auto oracle = common::reference_mhc_post_f64(
             g, last(x.t, h * s), last(y.t, h), std::span(qv).last(s), std::span(cv).last(s * s),
-            gamma.host, 1.e-5F, &view, {}, false, last(aux.t, h));
+            gamma.host, 1.e-5F, &view, {}, last(aux.t, h));
         mhc_post(x.t, y.t, prev, next.t, exec, &aux.t);
         mhc_post_mean_norm(x.t, y.t, prev, gamma.buf.t, 1.e-5F, dual.t, ws, exec, {.aux_block_output = &aux.t});
         dev.synchronize();

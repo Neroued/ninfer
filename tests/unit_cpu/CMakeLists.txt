@@ -162,27 +162,6 @@ ninfer_add_unit_test(test_exl3_slice
   LIBS ninfer_base ninfer_artifact ninfer_weight_meta ninfer_ops_test_support
 )
 
-ninfer_add_unit_test(test_deepseek_v41_vision_preprocess
-  SOURCES test_deepseek_v41_vision_preprocess.cpp
-          "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/vision/preprocessor_config.cpp"
-          "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/vision/preprocessor.cpp"
-          "${PROJECT_SOURCE_DIR}/src/models/deepseek_v41/vision/media_cache.cpp"
-          "${PROJECT_SOURCE_DIR}/src/models/common/vision/output_pool.cpp"
-  LIBS ninfer_base ninfer_text ninfer_context ninfer_model_contract ninfer_media JPEG::JPEG PNG::PNG
-  PRIVATE_INCLUDES "${PROJECT_SOURCE_DIR}/src/models"
-)
-
-ninfer_add_unit_test(test_engram_storage
-  SOURCES test_engram_storage.cpp
-          "${PROJECT_SOURCE_DIR}/src/models/common/engram/hash.cpp"
-          "${PROJECT_SOURCE_DIR}/src/models/common/engram/disk_table.cpp"
-          "${PROJECT_SOURCE_DIR}/src/models/common/engram/host_table.cpp"
-          "${PROJECT_SOURCE_DIR}/src/models/common/engram/staging.cpp"
-          "${PROJECT_SOURCE_DIR}/src/models/common/engram/pipeline.cpp"
-  LIBS ninfer_io ninfer_artifact ninfer_internal_containers ninfer_model_contract ninfer_ops_common
-  PRIVATE_INCLUDES "${PROJECT_SOURCE_DIR}/src/models"
-)
-
 ninfer_add_unit_test(test_parallel_weight_eplb_slots
   SOURCES test_parallel_weight_eplb_slots.cpp
   PRIVATE_INCLUDES "${PROJECT_SOURCE_DIR}/src/models"

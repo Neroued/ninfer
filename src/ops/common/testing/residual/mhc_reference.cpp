@@ -77,12 +77,6 @@ MhcReferencePre reference_mhc_pre_f64(MhcGeometry g, std::span<const std::uint16
                 use_external ? static_cast<double>(external_pre_mix[m * s + i]) : gate;
             for (int d = 0; d < h; ++d) v[d] += collapse_w * x[i * h + d];
         }
-        if (p.round_pre_collapse_to_bf16) {
-            for (int d = 0; d < h; ++d) {
-                v[d] = static_cast<double>(
-                    bf16_bits_to_float(float_to_bf16_bits_rn(static_cast<float>(v[d]))));
-            }
-        }
         auto* matrix = r.mix.data() + m * s * s;
         std::copy(z.begin() + 2 * s, z.end(), matrix);
         sinkhorn(matrix, s, p.sinkhorn_epsilon, p.sinkhorn_iters);
@@ -103,7 +97,6 @@ MhcReferencePost reference_mhc_post_f64(MhcGeometry g, std::span<const std::uint
                                         std::span<const float> q, std::span<const float> c,
                                         const Tensor& gamma, float eps, const Tensor* tap,
                                         std::span<const float> collapse_pre_mix,
-                                        bool round_collapse_to_bf16,
                                         std::span<const std::uint16_t> aux) {
     const int s = g.streams, h = g.hidden;
     const bool use_collapse = !collapse_pre_mix.empty();
@@ -139,8 +132,7 @@ MhcReferencePost reference_mhc_post_f64(MhcGeometry g, std::span<const std::uint
             const double val = use_collapse ? weighted_sum : (mean_sum / s);
             const auto bf_w = float_to_bf16_bits_rn(use_collapse ? collapse_f32 : static_cast<float>(val));
             r.collapsed_pre_norm[m * h + d] = bf_w;
-            collapsed[d] =
-                round_collapse_to_bf16 ? static_cast<double>(bf16_bits_to_float(bf_w)) : val;
+            collapsed[d]                    = val;
             if (tap && tap->data) {
                 auto* col = static_cast<std::byte*>(tap->data) + (m % tap->ne[1]) * tap->nb[1] +
                             (m / tap->ne[1]) * tap->nb[2];

@@ -216,9 +216,10 @@ TEST_CASE("grouped_linear: extended regimes, odd T, A16Only, Split-K, and A8-onl
         verify_grouped_case(qt, 4, 256, 512, 2051, pol, false, true);
         verify_grouped_case(qt, 4, 256, 512, 2051, pol, true, true);
     }
-    // Exact full-tile tmas_ws<128, 192> (1152 = 6 * 192) & tail bridge_ws<128, 128> (Vec16, 1017)
+    // Exact full-tile tmas_ws<128, 192> (1152 = 6 * 192), tmas_ws<128, 128>, & regquant_ws<256, 64>
     verify_grouped_case(QType::MXFP8, 4, 256, 512, 1152, ActivationPolicy::AllowA8, true, true);
     verify_grouped_case(QType::MXFP8, 4, 256, 1024, 1017, ActivationPolicy::AllowA8, true, false);
+    verify_grouped_case(QType::MXFP8, 2, 512, 512, 2048, ActivationPolicy::AllowA8, false, true);
 
     // Explicit A16Only policy on FP8_ROW and MXFP8 (must not quantize activations)
     verify_grouped_case(QType::FP8_E4M3FN_ROW_BF16, 4, 256, 512, 64, ActivationPolicy::A16Only,

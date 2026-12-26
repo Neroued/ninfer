@@ -68,15 +68,31 @@ inline GroupedSplitPlan plan_grouped_split(int total_tiles, int k_tiles, int sm_
     const int max_p     = std::min(max_splits, k_tiles / min_k_per_split);
     if (max_p < 2) { return p; }
 
-    // Case 1: Underfilled wave (total_tiles < wave_ctas) -> Uniform Split-K.
+    // Case 1: Underfilled wave (total_tiles < wave_ctas).
     // Guard against FP32 partial DRAM amplification on UMA: when enough CTAs already saturate
     // LPDDR5X (occ==1 with >=2/3 SMs and >256K outputs, or occ>=2 with exact-SM fill / >512K
-    // outputs), splitting large tiles writes+reads 2*s*4B/elem of FP32 partials and loses >25-55us.
+    // outputs), skip full Uniform Split-K (which writes+reads 2*s*4B/elem across ALL tiles).
+    // For occ>=2 with sm_count < total_tiles < wave_ctas (e.g., 64 tiles = 48 + 16 on 48 SMs),
+    // split ONLY the rem=(total_tiles - sm_count) tail tiles so full + split = 96 CTAs fills
+    // 1 exact occ==2 wave with 4x smaller partial traffic than Uniform Split-K!
     if (total_tiles < wave_ctas) {
         const std::int64_t out_elems =
             static_cast<std::int64_t>(total_tiles) * static_cast<std::int64_t>(tile_elems);
         if (eff_occ == 1 && total_tiles >= (sm_count * 2) / 3 && out_elems > 262144LL) {
             return p;
+        }
+        if (eff_occ >= 2 && total_tiles > sm_count && allow_tail && out_elems > 262144LL) {
+            const int rem = total_tiles - sm_count;
+            if (rem <= sm_count / 2) {
+                const int sp = std::min(std::min(max_p, 4), sm_count / rem);
+                if (sp >= 2 && rem * sp * 4 >= sm_count * 3) {
+                    p.mode       = 2;
+                    p.full_tiles = sm_count;
+                    p.tail_tiles = rem;
+                    p.split_ctas = rem * sp;
+                    return p;
+                }
+            }
         }
         if (eff_occ >= 2 && total_tiles >= sm_count &&
             ((total_tiles % sm_count == 0 && out_elems > 131072LL) || out_elems > 524288LL)) {

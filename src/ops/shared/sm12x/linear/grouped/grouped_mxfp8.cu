@@ -1952,6 +1952,7 @@ __global__ __launch_bounds__(384, MinBlocks) void grouped_mxfp8_a8_tma_k128_tmas
     constexpr int kWarpsTokens = BT / WT;
     constexpr int kMmaRows     = WR / 16;
     constexpr int kMmaTokens   = WT / 8;
+    static_assert(kMmaRows * kMmaTokens >= kMmaRows + (kMmaTokens / 2));
     constexpr int kSC          = 2;
     using Storage              = GroupedMxfp8TmaK128TmaSStorage<BR, BT, Stages>;
 
@@ -2227,6 +2228,27 @@ __global__ __launch_bounds__(384, MinBlocks) void grouped_mxfp8_a8_tma_k128_tmas
         [&]<std::size_t... Js>(std::index_sequence<Js...>) {
             (emit_step3_hi.template operator()<static_cast<int>(Js)>(), ...);
         }(std::make_index_sequence<kTailMmas>{});
+        if constexpr (kNLoads > kTailMmas) {
+            if (has_next) {
+                auto emit_rem_ld = [&]<int Off>() {
+                    constexpr int ld = kTailMmas + Off;
+                    if constexpr (ld < 2 * kPairs) {
+                        if constexpr ((ld & 1) == 0) {
+                            load_a_one(ws_n, 0, 0, ld >> 1);
+                        } else {
+                            load_b_pair(xs_n, 0, 0, ld >> 1);
+                        }
+                    } else if constexpr (kNumA > kNumB) {
+                        load_a_one(ws_n, 0, 0, kPairs + (ld - 2 * kPairs));
+                    } else {
+                        load_b_pair(xs_n, 0, 0, kPairs + (ld - 2 * kPairs));
+                    }
+                };
+                [&]<std::size_t... Os>(std::index_sequence<Os...>) {
+                    (emit_rem_ld.template operator()<static_cast<int>(Os)>(), ...);
+                }(std::make_index_sequence<kNLoads - kTailMmas>{});
+            }
+        }
     }
 
     if constexpr (SplitMode == 1 || SplitMode == 2) {
@@ -3528,6 +3550,7 @@ struct Mxfp8Route {
         Tma128x128Ldg,
         Tma128x128TmaS,
         Tma128x256K64,
+        Tma256x64K64,
         Tma256x128K64,
     } kind  = Gemv;
     int br  = 64;
@@ -3559,7 +3582,8 @@ Mxfp8Route plan_mxfp8_a8_tma(std::int32_t groups, std::int32_t n_g, std::int32_t
         if (tiles_128 >= (sm_count * 2) / 3) { return pick(Mxfp8Route::Tma128x128Ldg, 128, 128, 1); }
         return pick(Mxfp8Route::Tma64x64, 64, 64, 2);
     }
-    // T = 512..1024: 128x128_K128_S3 384t WS + 2-Stage Coalesced Scale Bridge (98.1 KiB).
+    // T = 512..1024: 128x128_K128_S2 384t WS + 3D TMA scales (72 KiB, 0% LDG scale stalls!) when
+    // K_g % 512 == 0, else 128x128_K128_S3 bridge_ws.
     if (tokens <= 1024) {
         const int tiles_128 = groups * common::div_up(n_g, 128) * common::div_up(tokens, 128);
         if (tiles_128 >= (sm_count * 2) / 3) {
@@ -3605,9 +3629,16 @@ Mxfp8Route plan_fused_regquant_tma(std::int32_t groups, std::int32_t n_g, std::i
         if (tiles_128 >= (sm_count * 2) / 3) { return pick128(Mxfp8Route::Tma128x128Ldg, 128, 128, 1); }
         return pick128(Mxfp8Route::Tma64x64, 64, 64, 2);
     }
-    // T >= 1024: 256x128_K64_S3 (96 KiB, 3 stages, HALF X L2 traffic & HALF quant work!)
+    // T >= 1024: 256x64_K64 WS wins on 2x512x2048 T>=2048 (-11%) & 1x T=1024 (-6.6%);
+    // 256x128_K64 WS is optimal for 8x, 4x, 2x T=1024, and 1x T>=2048 (minimal X quant work!).
     if (n_g >= 256) {
         const int tiles_256x128 = groups * common::div_up(n_g, 256) * common::div_up(tokens, 128);
+        if (total_rows <= 1024 && (tokens <= 1024 || k_g <= 2048)) {
+            if (tokens == 1024 && k_g <= 2048) {
+                return pick64(Mxfp8Route::Tma256x128K64, 256, 128, 1);
+            }
+            return pick64(Mxfp8Route::Tma256x64K64, 256, 64, 1);
+        }
         if (tiles_256x128 >= (sm_count * 2) / 3) {
             return pick64(Mxfp8Route::Tma256x128K64, 256, 128, 1);
         }
@@ -3675,6 +3706,17 @@ void launch_grouped_fused_bf16_fp8_tma(const __nv_bfloat16* x, const std::uint8_
         case Mxfp8Route::Tma64x128:
             launch_fused_bf16_fp8_tma_regquant<64, 128, 128, 32, 32, 2, 2, 1, IsMx, false>(
                 x, w_codes, w_scales, c, route.split, 16);
+            return;
+        case Mxfp8Route::Tma256x64K64:
+            if constexpr (IsMx) {
+                if (can_tma_ws) {
+                    launch_fused_bf16_fp8_tma_regquant_ws<256, 64, 128, 16, 3, 4, 1, true, true>(
+                        x, w_codes, w_scales, c, route.split, 4);
+                    return;
+                }
+            }
+            launch_fused_bf16_fp8_tma_regquant_ws<256, 64, 128, 16, 3, 4, 1, IsMx, false>(
+                x, w_codes, w_scales, c, route.split, 4);
             return;
         case Mxfp8Route::Tma256x128K64:
             if constexpr (IsMx) {
@@ -3866,7 +3908,7 @@ void launch_grouped_mxfp8_a8(const std::uint8_t* x_codes, const std::uint8_t* x_
         } else if (c.tokens <= 16) {
             launch_mxfp8_a8_sliced_k<16, 16, 4, 128, 2, 2>(x_codes, x_scales, w_codes, w_scales, c);
         } else {
-            if (total_rows >= 4096) {
+            if (total_rows > 4096) {
                 launch_mxfp8_a8_sliced_k<32, 32, 4, 128, 2, 1>(x_codes, x_scales, w_codes, w_scales,
                                                                c);
             } else {
@@ -3892,11 +3934,21 @@ void launch_grouped_mxfp8_a8(const std::uint8_t* x_codes, const std::uint8_t* x_
         launch_mxfp8_a8_tma_k128<128, 128, 64, 32, 3, 1, false, false>(
             x_codes, x_scales, w_codes, w_scales, c, route.split, 8);
         return;
-    case Mxfp8Route::Tma128x128TmaS:
-        launch_mxfp8_a8_tma_k128_bridge_ws<128, 128, 64, 32, 3, 1>(x_codes, x_scales, w_codes,
-                                                                   w_scales, c, route.split, 8);
+    case Mxfp8Route::Tma128x128TmaS: {
+        const bool can_tma_scales = ((c.k_g % 512) == 0) &&
+                                    ((reinterpret_cast<std::uintptr_t>(x_scales) & 15U) == 0U) &&
+                                    ((reinterpret_cast<std::uintptr_t>(w_scales) & 15U) == 0U);
+        if (can_tma_scales && c.tokens >= 1024) {
+            launch_mxfp8_a8_tma_k128_tmas_ws<128, 128, 64, 32, 2, 1>(x_codes, x_scales, w_codes,
+                                                                     w_scales, c, route.split, 8);
+        } else {
+            launch_mxfp8_a8_tma_k128_bridge_ws<128, 128, 64, 32, 3, 1>(x_codes, x_scales, w_codes,
+                                                                       w_scales, c, route.split, 8);
+        }
         return;
+    }
     case Mxfp8Route::Tma128x256K64:
+    case Mxfp8Route::Tma256x64K64:
     case Mxfp8Route::Tma256x128K64: {
         const bool can_tma_scales = ((c.k_g % 512) == 0) &&
                                     ((reinterpret_cast<std::uintptr_t>(x_scales) & 15U) == 0U) &&

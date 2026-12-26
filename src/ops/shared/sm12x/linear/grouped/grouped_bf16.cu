@@ -1069,8 +1069,9 @@ Bf16Route plan_bf16_route(std::int32_t groups, std::int32_t n_g, std::int32_t k_
         return {k, bm, bn, occ, sp};
     };
 
-    // T = 96..128: 512B contiguous row burst (BK=256) saturates LPDDR5X at ~81%!
-    if (tokens <= 128 && (k_g % 256) == 0) {
+    // T = 96..128: 512B contiguous row burst (BK=256) saturates LPDDR5X at ~81% on G>=4;
+    // small-G (total_rows <= 1024) uses 64x64_K128_S3 to avoid 32x64's 64-tile TailWave overhead!
+    if (tokens <= 128 && (k_g % 256) == 0 && groups * n_g > 1024) {
         const int tiles_32x64 = groups * common::div_up(n_g, 32) * common::div_up(tokens, 64);
         if (tiles_32x64 >= sm_count) { return pick(Bf16Route::Tma32x64K256, 32, 64, 256, 1); }
     }

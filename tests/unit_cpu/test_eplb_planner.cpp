@@ -340,6 +340,8 @@ TEST_CASE("Incremental transfer budget, exact wake, pure ROI and free stale evic
     // ...and evicts them at zero transfer cost when domain drift cools them even at peak load.
     auto drifted   = prob;
     drifted[0]     = .001;
+    CHECK_FALSE(plan_incremental_bounded(p, c, drifted, 1, opts).accepted);
+    opts.max_moves = 1;
     auto drift_ev  = plan_incremental_bounded(p, c, drifted, 1, opts);
     REQUIRE(drift_ev.accepted);
     CHECK(drift_ev.plan.transfer_slots == 0);
@@ -363,8 +365,96 @@ TEST_CASE("Incremental transfer budget, exact wake, pure ROI and free stale evic
     auto swap = plan_incremental_bounded(p, c, prob, 128, opts, table);
     REQUIRE(swap.accepted);
     CHECK(swap.plan.transfer_slots == 2);
-    opts.slot_tax_us = (swap.pure_gain_us + .01) * opts.amort_horizon / (2 * opts.roi_factor);
+    // A bidirectional swap pays a single wire round plus two unpack costs.
+    opts.slot_tax_us = swap.pure_gain_us * opts.amort_horizon / opts.roi_factor - 31.;
+    CHECK(plan_incremental_bounded(p, c, prob, 128, opts, table).accepted);
+    opts.slot_tax_us += 2.;
     CHECK_FALSE(plan_incremental_bounded(p, c, prob, 128, opts, table).accepted);
+}
+
+TEST_CASE("Two EP16 matching rounds balance simultaneous hot ranks at routed invocation size") {
+    auto c           = linear();
+    c.beta_tail      = 0.;
+    const auto shape = make_initial_placement(5, 288, 16, 2);
+    std::vector<double> p(288, 8. / 288.);
+    // Four hotter and four colder primaries per rank pair. The transfer limit
+    // requires spreading the correction across both rounds, with no idle receivers.
+    for (unsigned r = 0; r < 8; ++r) {
+        const double delta = .012 + .0007 * r;
+        for (unsigned i = 0; i < 4; ++i) {
+            p[18 * r + i] += delta;
+            p[18 * (15 - r) + i] -= delta;
+        }
+    }
+    CHECK(std::accumulate(p.begin(), p.end(), 0.) == doctest::Approx(8.));
+    for (unsigned t : {3072U, 16384U}) {
+        CAPTURE(t);
+        IncrementalPlanOptions opts;
+        opts.slot_tax_us = 500;
+        const auto res   = plan_incremental_bounded(shape, c, p, t, opts);
+        REQUIRE(res.accepted);
+        const auto rounds = build_transfer_rounds(res.plan);
+        REQUIRE(rounds.size() <= 2);
+        for (const auto& round : rounds) {
+            std::set<unsigned> busy;
+            for (const auto& action : round.actions) {
+                if (action.is_swap_partner) continue;
+                CHECK(busy.insert(action.src_rank).second);
+                CHECK(busy.insert(action.dst_rank).second);
+            }
+        }
+        auto next                = shape;
+        next.expert_owners       = res.plan.next_expert_owners;
+        next.expert_t_wake       = res.plan.next_expert_t_wake;
+        next.rank_slot_to_expert = res.plan.next_rank_slot_to_expert;
+        REQUIRE(validate_placement_invariants(next));
+        const auto after = evaluate_placement_makespan_us(next, c, p, t);
+        // Every expert receives >= 33 hits. For t(n)=10+n the uniform lower
+        // bound is fixed activation cost plus assignment count per rank.
+        const double floor  = (288. * 10. + 8. * t) / 16.;
+        const auto fraction = (res.current_makespan_us - after) / (res.current_makespan_us - floor);
+        MESSAGE("T=" << t << " before=" << res.current_makespan_us << " after=" << after
+                     << " floor=" << floor << " gain_fraction=" << fraction
+                     << " rounds=" << rounds.size() << " slots=" << res.plan.transfer_slots);
+        CHECK(fraction >= .85);
+        opts.max_moves     = 8;
+        const auto bounded = plan_incremental_bounded(shape, c, p, t, opts);
+        CHECK(bounded.plan.transfer_slots <= 8);
+    }
+}
+
+TEST_CASE("Domain shift replaces a still-active replica on a full receiver") {
+    auto p                          = make_initial_placement(0, 4, 2, 1);
+    p.rank_slot_to_expert[0].back() = 2;
+    p.rank_slot_to_expert[1].back() = 0;
+    p.expert_owners[0].push_back(1);
+    p.expert_owners[2].push_back(0);
+    p.expert_t_wake[0] = p.expert_t_wake[2] = 32;
+    REQUIRE(validate_placement_invariants(p));
+    IncrementalPlanOptions opts;
+    opts.pool_mode = EplbPoolMode::PdDecode;
+    opts.max_moves = 1;
+    const auto c   = linear();
+    const std::array probs{.1, .8, .1, .0};
+    const auto res = plan_incremental_bounded(p, c, probs, 256, opts);
+    REQUIRE(res.accepted);
+    REQUIRE(res.plan.moves.size() == 2);
+    const auto& remove = res.plan.moves[0];
+    const auto& add    = res.plan.moves[1];
+    CHECK(remove.kind == EplbMoveKind::EvictReplica);
+    CHECK(remove.logical_expert_a == 0);
+    CHECK(add.kind == EplbMoveKind::Replicate);
+    CHECK(add.logical_expert_a == 1);
+    CHECK(remove.rank_b == add.rank_b);
+    CHECK(remove.slot_b == add.slot_b);
+    CHECK(res.evicted_count == 1);
+    CHECK(res.plan.transfer_slots == 1);
+    CHECK(build_transfer_rounds(res.plan).size() == 1);
+    p.expert_owners       = res.plan.next_expert_owners;
+    p.expert_t_wake       = res.plan.next_expert_t_wake;
+    p.rank_slot_to_expert = res.plan.next_rank_slot_to_expert;
+    CHECK(validate_placement_invariants(p));
+    CHECK(evaluate_placement_makespan_us(p, c, probs, 256) < res.current_makespan_us);
 }
 
 TEST_CASE("Incremental planner picks max-net-ROI prefix and scales cleanly to 512 experts") {
@@ -443,7 +533,7 @@ TEST_CASE("Active helpful replica is never evicted into a negative-ROI makespan 
     }
 }
 
-TEST_CASE("Minimum conflict-free transfer rounds keep both swap partners together") {
+TEST_CASE("Ordered conflict-free transfer rounds keep both swap partners together") {
     EplbMigrationPlan p;
     using Kind        = EplbMoveKind;
     p.moves           = {{Kind::SwapPrimary, 0, 0, 0, 1, 1, 0},
@@ -505,6 +595,10 @@ TEST_CASE("Unified dual-regime incremental planning scores both Decode and Prefi
     opts.amort_horizon     = 256;
     opts.slot_tax_us       = 20.0;
     opts.roi_factor        = 1.5;
+    auto peak              = probs;
+    peak[0]                = .60;
+    peak[4]                = .10;
+    opts.secondary_probs   = peak;
     opts.secondary_tokens  = 2048.0;
     opts.secondary_weight  = 0.20;
 
@@ -521,8 +615,10 @@ TEST_CASE("Unified dual-regime incremental planning scores both Decode and Prefi
     next.expert_t_wake      = res.plan.next_expert_t_wake;
     next.rank_slot_to_expert = res.plan.next_rank_slot_to_expert;
     const double dec_after  = evaluate_placement_makespan_us(next, curve, probs, 16.0);
-    const double pre_before = evaluate_placement_makespan_us(init, curve, probs, 2048.0);
-    const double pre_after  = evaluate_placement_makespan_us(next, curve, probs, 2048.0);
+    const double pre_before  = evaluate_placement_makespan_us(init, curve, peak, 2048.0);
+    const double pre_after   = evaluate_placement_makespan_us(next, curve, peak, 2048.0);
+    CHECK(res.current_makespan_us == doctest::Approx(.8 * dec_before + .2 * pre_before));
+    CHECK(res.proposed_makespan_us == doctest::Approx(.8 * dec_after + .2 * pre_after));
     CHECK(dec_after <= dec_before + 1e-6);
     CHECK(pre_after < pre_before);
 }

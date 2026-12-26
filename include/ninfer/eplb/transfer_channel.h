@@ -51,7 +51,7 @@ namespace detail {
 
 // Abstract L1 background expert migration data plane.
 // Implementations use constant Zone-2 staging + TransferBackend (direct_ipc / rdma_gdr /
-// rdma_staged / tcp) + 2 MiB/step chunk pacing. Pure-CPU tests may inject a mock implementation.
+// rdma_staged / tcp) + per-step chunk pacing. Pure-CPU tests may inject a mock implementation.
 class ExpertTransferChannel {
 public:
     virtual ~ExpertTransferChannel() = default;

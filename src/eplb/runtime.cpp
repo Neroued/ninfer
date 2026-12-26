@@ -80,55 +80,42 @@ void clear(MemorySpan span, [[maybe_unused]] ExecutionView exec, int value = 0) 
 }
 
 struct StepCounters {
-    double tokens      = 0;
-    U32 steps          = 0;
-    double low_tokens  = 0;
-    U32 low_steps      = 0;
-    double high_tokens = 0;
-    U32 high_steps     = 0;
+    std::array<std::uint64_t, 2> tokens{};
+    std::array<U32, 2> steps{};
+
+    bool observe(U32 bank, U32 count, U32 limit, std::uint64_t budget) {
+        tokens[bank] += count;
+        ++steps[bank];
+        const auto n = steps[0] + steps[1];
+        return n == limit || (budget && n >= 4 && tokens[0] + tokens[1] >= budget);
+    }
 };
 
 struct PendingWindow {
     U32 slot     = 0;
     bool is_fast = false;
     bool is_slow = false;
-    StepCounters fast_c{};
-    StepCounters slow_c{};
+    StepCounters fast_c{}, slow_c{};
 };
 
 struct Window {
     std::vector<std::uint64_t> hits, valid;
-    double tokens      = 0;
-    U32 steps          = 0;
-    double low_tokens  = 0;
-    U32 low_steps      = 0;
-    double high_tokens = 0;
-    U32 high_steps     = 0;
 
     void reset(U32 experts, U32 layers) {
         hits.assign(experts, 0);
         valid.assign(layers, 0);
-        tokens      = 0;
-        steps       = 0;
-        low_tokens  = 0;
-        low_steps   = 0;
-        high_tokens = 0;
-        high_steps  = 0;
-    }
-
-    void assign_counters(const StepCounters& c) noexcept {
-        tokens      = c.tokens;
-        steps       = c.steps;
-        low_tokens  = c.low_tokens;
-        low_steps   = c.low_steps;
-        high_tokens = c.high_tokens;
-        high_steps  = c.high_steps;
     }
 
     void accumulate(const U32* counts, const U32* observed) {
         for (U32 i = 0; i < hits.size(); ++i) hits[i] += counts[i];
-        for (U32 l = 0; l < valid.size(); ++l) valid[l] += observed[l];
+        for (U32 l = 0; l < valid.size(); ++l) valid[l] += observed[2 * l];
     }
+};
+
+struct Regime {
+    Window fast, slow;
+    Probabilities ema;
+    double tokens = 0;
 };
 
 CoactivationTable build_coactivation(U32 k, std::span<const std::int32_t> samples,
@@ -177,24 +164,29 @@ struct PlannerLayerInput {
 
 struct PlannerJob {
     std::vector<PlannerLayerInput> layers;
-    std::vector<double> all_probs;
+    std::vector<double> all_probs, secondary_probs;
     double tokens = 0.0;
     IncrementalPlanOptions opts{};
     U32 ep_group_id = 0;
 };
 
-std::optional<EplbMigrationPlan> run_planner_job(const PlannerJob& job) {
-    std::optional<EplbMigrationPlan> best;
+std::vector<EplbMigrationPlan> run_planner_job(const PlannerJob& job) {
+    std::vector<EplbMigrationPlan> plans;
+    auto opts = job.opts;
     for (const auto& l : job.layers) {
-        const std::span<const double> probs(job.all_probs.data() + l.prob_offset, l.prob_count);
-        auto plan = plan_incremental_bounded(
-            *l.placement, *l.curve, probs, job.tokens, job.opts,
-            build_coactivation(l.top_k, l.samples, probs), 1ULL, job.ep_group_id);
-        if (plan.accepted && (!best || plan.pure_gain_us > best->expected_gain_us)) {
-            best = std::move(plan.plan);
-        }
+        const auto probs = std::span(job.all_probs).subspan(l.prob_offset, l.prob_count);
+        if (!job.secondary_probs.empty())
+            opts.secondary_probs =
+                std::span(job.secondary_probs).subspan(l.prob_offset, l.prob_count);
+        auto plan = plan_incremental_bounded(*l.placement, *l.curve, probs, job.tokens, opts,
+                                             build_coactivation(l.top_k, l.samples, probs), 1ULL,
+                                             job.ep_group_id);
+        if (plan.accepted) plans.push_back(std::move(plan.plan));
     }
-    return best;
+    std::stable_sort(plans.begin(), plans.end(), [](const auto& a, const auto& b) {
+        return a.expected_gain_us > b.expected_gain_us;
+    });
+    return plans;
 }
 
 struct Layer {
@@ -225,10 +217,6 @@ struct Layer {
         upload(owners.span, tables.a2a_owner_ranks);
         view.epoch = placement.epoch;
     }
-
-    CoactivationTable coactivation(const std::vector<double>& prob) const {
-        return build_coactivation(reg.signature.top_k, samples, prob);
-    }
 };
 } // namespace
 
@@ -244,12 +232,13 @@ struct EplbRuntime::Impl {
         last_uploaded_tokens = UINT32_MAX;
     double regime_split_tokens    = 0.0;
     double calibrated_slot_tax_us = 0.0;
-    Storage global, selector, hits, valid, sample, sample_ring, sample_gathered, tokens_host;
+    Storage global, hits, sample, sample_ring, sample_gathered, tokens_host;
     std::array<Storage, 2> counts_host, samples_host;
-    Window fast, slow;
+    std::array<Regime, 2> regimes;
+    U32 regime_count = 1;
+    std::optional<double> prefill_fraction;
     StepCounters fast_live, slow_live;
     std::deque<PendingWindow> pending_windows;
-    Probabilities ema;
     std::optional<EplbMigrationPlan> pending;
     bool failed = false, ready = false, finalized = false;
     std::uint64_t next_id = 1;
@@ -261,8 +250,8 @@ struct EplbRuntime::Impl {
     std::thread planner_thread;
     bool stop_planner = false;
     std::optional<PlannerJob> queued_job;
-    std::optional<EplbMigrationPlan> ready_proposal;
-    std::atomic<bool> has_ready_proposal{false};
+    std::deque<EplbMigrationPlan> ready_queue;
+    std::atomic<bool> has_ready_plans{false};
 #if NINFER_HAS_GPU
     CompletionEvent complete;
 #endif
@@ -292,24 +281,18 @@ struct EplbRuntime::Impl {
                     queued_job.reset();
                 }
                 const auto t0 = std::chrono::steady_clock::now();
-                auto proposal = run_planner_job(*job);
+                auto plans    = run_planner_job(*job);
                 const double ms =
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
                         .count();
                 if (log::level() <= log::Level::Debug) {
                     char buf[128];
                     std::snprintf(buf, sizeof(buf),
-                                  "eplb_async_plan layers=%zu ms=%.2f accepted=%d",
-                                  job->layers.size(), ms, proposal.has_value() ? 1 : 0);
+                                  "eplb_async_plan layers=%zu ms=%.2f accepted=%zu",
+                                  job->layers.size(), ms, plans.size());
                     log::debug("eplb", buf);
                 }
-                if (proposal) {
-                    std::lock_guard lock(plan_mu);
-                    if (!stop_planner) {
-                        ready_proposal = std::move(proposal);
-                        has_ready_proposal.store(true, std::memory_order_release);
-                    }
-                }
+                publish_plans(std::move(plans));
             }
         });
     }
@@ -414,25 +397,28 @@ struct EplbRuntime::Impl {
     }
 
     void reset(ExecutionView exec) {
-        fast.reset(experts, layers.size());
-        slow.reset(experts, layers.size());
+        for (auto& regime : regimes) {
+            regime.fast.reset(experts, layers.size());
+            regime.slow.reset(experts, layers.size());
+            regime.ema.clear();
+            regime.tokens = 0;
+        }
+        prefill_fraction.reset();
+        peak_tokens_seen = 0;
         fast_live = {};
         slow_live = {};
         pending_windows.clear();
         {
             std::lock_guard lock(plan_mu);
             queued_job.reset();
-            ready_proposal.reset();
-            has_ready_proposal.store(false, std::memory_order_release);
+            ready_queue.clear();
+            has_ready_plans.store(false, std::memory_order_release);
         }
         bank = batch = snap_count = step_tokens = readback_slot = token_ring_pos = 0;
         last_uploaded_tokens                                                     = UINT32_MAX;
-        ema.clear();
         for (auto& l : layers) l.samples.clear();
         clear(global.span, exec);
-        clear(selector.span, exec);
         clear(hits.span, exec);
-        clear(valid.span, exec);
         clear(sample.span, exec, -1);
         clear(sample_ring.span, exec, -1);
         retire(exec);
@@ -441,29 +427,9 @@ struct EplbRuntime::Impl {
     }
 
     void collect(ExecutionView exec, U32 slot = 0U) {
-        const U32 old_bank    = bank;
-        const auto bank_bytes = static_cast<std::size_t>(bank_stride) * 4U;
-        auto inactive         = hits.span.subspan(old_bank * bank_bytes, bank_bytes);
-        auto valid_tail       = inactive.subspan(static_cast<std::size_t>(experts) * 4U,
-                                                 layers.size() * 4U);
-        bank ^= 1;
-        copy(selector.span, tokens_host.span.subspan(tokens_host.span.bytes - 8 + 4 * bank, 4),
-             exec);
-        // Pack retired per-layer valid counts at the tail of the inactive hit bank so hits and
-        // valid counts share a single AllReduce collective and a single D2H copy.
-#if NINFER_HAS_GPU
-        if (ctx) {
-            const auto offset = 4 * old_bank;
-            copy_rows_async(valid_tail, 4,
-                            valid.span.subspan(offset, valid.span.bytes - offset), 8, 4,
-                            layers.size(), exec);
-        } else
-#endif
-        {
-            auto* dst = reinterpret_cast<U32*>(valid_tail.data);
-            for (U32 i = 0; i < layers.size(); ++i) dst[i] = valid.data()[2 * i + old_bank];
-        }
-        collective(comm::Collective::AllReduce, inactive, exec);
+        // Per-regime hit banks followed by interleaved valid counts. Stream order
+        // retires both banks together before the next replay writes either bank.
+        collective(comm::Collective::AllReduce, hits.span, exec);
         const bool gather_samples = group != nullptr && cfg.ep_size > 1U;
         if (gather_samples) {
             collective_allgather(sample_ring.span, sample_gathered.span, exec);
@@ -471,18 +437,17 @@ struct EplbRuntime::Impl {
         if (!cfg.ep_rank) {
             auto& ch = counts_host[slot];
             auto& sh = samples_host[slot];
-            copy(ch.span, inactive, exec);
+            copy(ch.span, hits.span, exec);
             copy(sh.span, gather_samples ? sample_gathered.span : sample_ring.span, exec);
         }
-        clear(inactive, exec);
-        clear(valid.span, exec);
+        clear(hits.span, exec);
         clear(sample_ring.span, exec, -1);
     }
 
     void read_window(U32 slot) {
         if (!cfg.ep_rank) {
             const auto* counts    = counts_host[slot].data();
-            const auto* observed  = counts + experts;
+            const auto* observed  = counts + regime_count * bank_stride;
             const U32 ranks       = (group != nullptr && cfg.ep_size > 1U) ? cfg.ep_size : 1U;
             const U32 per_rank_el = static_cast<U32>(sample_ring.span.bytes / sizeof(std::int32_t));
             const U32 snap_el     = static_cast<U32>(layers.size()) * sample_width;
@@ -503,12 +468,14 @@ struct EplbRuntime::Impl {
                     }
                 }
             }
-            fast.accumulate(counts, observed);
-            slow.accumulate(counts, observed);
+            for (U32 i = 0; i < regime_count; ++i) {
+                regimes[i].fast.accumulate(counts + i * bank_stride, observed + i);
+                regimes[i].slow.accumulate(counts + i * bank_stride, observed + i);
+            }
         }
     }
 
-    Probabilities probabilities(const Window& w) const {
+    Probabilities probabilities(const Window& w, const Probabilities& ema) const {
         Probabilities result(layers.size());
         for (U32 i = 0; i < layers.size(); ++i) {
             auto& p = result[i];
@@ -523,12 +490,41 @@ struct EplbRuntime::Impl {
         return result;
     }
 
-    void propose(EplbAckState& ack, bool is_fast, bool is_slow) {
+    void publish_plans(std::vector<EplbMigrationPlan> plans) {
+        // Allocate and retire the per-layer routing tables off the dispatch lock.
+        std::deque<EplbMigrationPlan> next(std::make_move_iterator(plans.begin()),
+                                           std::make_move_iterator(plans.end()));
+        std::lock_guard lock(plan_mu);
+        ready_queue.swap(next);
+        has_ready_plans.store(!ready_queue.empty(), std::memory_order_release);
+    }
+
+    void propose_next(EplbAckState& ack) {
+        if (pending || ack.has_proposed_plan || !has_ready_plans.load(std::memory_order_acquire))
+            return;
+        std::lock_guard lock(plan_mu);
+        while (!ready_queue.empty()) {
+            auto plan = std::move(ready_queue.front());
+            ready_queue.pop_front();
+            if (find_layer(plan.layer_id).placement.epoch + 1 != plan.target_epoch) continue;
+            plan.plan_id          = next_id++;
+            ack.proposed_plan     = std::move(plan);
+            ack.has_proposed_plan = true;
+            ++stats.plans_proposed;
+            break;
+        }
+        has_ready_plans.store(!ready_queue.empty(), std::memory_order_release);
+    }
+
+    bool update_regime(U32 index, const PendingWindow& pw) {
+        auto& regime       = regimes[index];
+        auto& ema          = regime.ema;
+        const auto& fast   = regime.fast;
         const auto& config = cfg.config;
         bool drift         = false;
         Probabilities recent;
-        if (is_fast && !ema.empty()) {
-            recent = probabilities(fast);
+        if (pw.is_fast && pw.fast_c.steps[index] && !ema.empty()) {
+            recent = probabilities(fast, ema);
             // Subtract exact finite-sample Poisson shot-noise variance (sum(p) / N) from ||recent||^2
             // so low-batch Decode windows on large-E models do not trigger false drift alarms.
             const std::size_t begin = layers.size() / 3;
@@ -560,93 +556,87 @@ struct EplbRuntime::Impl {
                 if (drift) ++stats.fast_drifts;
             }
         }
-        if (!drift && !is_slow) return;
-        const auto& w = drift ? fast : slow;
-        if (!drift) recent = probabilities(w);
+        const auto& counts = drift ? pw.fast_c : pw.slow_c;
+        if ((!drift && !pw.is_slow) || !counts.steps[index]) return drift;
+        const auto& w = drift ? fast : regime.slow;
+        if (std::ranges::none_of(w.valid, [](auto n) { return n != 0; })) return drift;
+        if (!drift) recent = probabilities(w, ema);
         const auto alpha = drift ? config.ema_alpha_drift : config.ema_alpha_slow;
         if (ema.empty())
-            ema = recent;
+            ema = std::move(recent);
         else
             for (U32 i = 0; i < layers.size(); ++i)
                 for (U32 e = 0; e < ema[i].size(); ++e)
                     ema[i][e] += alpha * (recent[i][e] - ema[i][e]);
+        regime.tokens = static_cast<double>(counts.tokens[index]) / counts.steps[index];
+        return drift;
+    }
 
-        IncrementalPlanOptions opts;
+    void plan_window(const PendingWindow& pw) {
+        const auto& config = cfg.config;
+        bool drift         = false;
+        for (U32 i = 0; i < regime_count; ++i) drift |= update_regime(i, pw);
+        if (!drift && !pw.is_slow) return;
+        // Smooth the fraction of steps independently of routing probabilities.
+        // A pure Prefill window should not erase the Decode distribution or vice versa.
+        const auto& steps     = drift ? pw.fast_c.steps : pw.slow_c.steps;
+        const double fraction = static_cast<double>(steps[1]) / (steps[0] + steps[1]);
+        const double alpha    = drift ? config.ema_alpha_drift : config.ema_alpha_slow;
+        prefill_fraction      = prefill_fraction
+                                    ? *prefill_fraction + alpha * (fraction - *prefill_fraction)
+                                    : fraction;
+        const bool high =
+            regimes[0].ema.empty() || (!regimes[1].ema.empty() && *prefill_fraction > .5);
+        const auto& primary   = regimes[high];
+        const auto& secondary = regimes[!high];
+        if (!channel || primary.ema.empty() || !primary.tokens) return;
+        PlannerJob job;
+        job.tokens                   = primary.tokens;
+        job.ep_group_id              = cfg.ep_group_id;
+        auto& opts                   = job.opts;
         opts.pool_mode               = config.resolve_pool_mode(cfg.serving_role);
-        opts.allow_replication       = opts.pool_mode != EplbPoolMode::PdDecode;
-        opts.peak_tokens_for_unified = std::max(4096., static_cast<double>(peak_tokens_seen));
-        opts.max_moves               = config.max_moves_per_layer;
+        opts.allow_replication       = config.resolved_extra_slots(cfg.serving_role) > 0;
+        opts.peak_tokens_for_unified = peak_tokens_seen;
+        opts.max_moves               = config.max_moves_per_layer ? config.max_moves_per_layer
+                                                                  : cfg.ep_size * opts.max_parallel_rounds;
         opts.amort_horizon           = config.amort_horizon_steps;
-        const bool remote =
-            cfg.has_cross_node_peers || (channel && channel->has_cross_node_peers());
+        const bool remote            = cfg.has_cross_node_peers || channel->has_cross_node_peers();
+        opts.min_relative_gain       = remote ? .025 : .0075;
         opts.roi_factor = config.roi_factor > 0 ? config.roi_factor : (remote ? 3. : 2.);
-        const double default_tax =
-            (config.enable_calibration && calibrated_slot_tax_us > 0.0)
-                ? calibrated_slot_tax_us
-                : (remote ? 500. : 40.);
+        const double default_tax     = config.enable_calibration && calibrated_slot_tax_us > 0.0
+                                           ? calibrated_slot_tax_us
+                                           : (remote ? 500. : 40.);
         opts.slot_tax_us = config.slot_tax_us_override > 0 ? config.slot_tax_us_override : default_tax;
-
-        double tokens = w.tokens / w.steps;
-        if (opts.pool_mode == EplbPoolMode::Unified && w.low_steps > 0 && w.high_steps > 0) {
-            const double t_low  = w.low_tokens / w.low_steps;
-            const double t_high = w.high_tokens / w.high_steps;
-            const double w_high = static_cast<double>(w.high_steps) / static_cast<double>(w.steps);
-            if (w_high <= 0.5) {
-                tokens                = t_low;
-                opts.secondary_tokens = t_high;
-                opts.secondary_weight = w_high;
-            } else {
-                tokens                = t_high;
-                opts.secondary_tokens = t_low;
-                opts.secondary_weight = 1.0 - w_high;
-            }
-            opts.peak_tokens_for_unified = std::max(opts.peak_tokens_for_unified, t_high);
+        const bool dual  = !secondary.ema.empty() && secondary.tokens > 0;
+        if (dual) {
+            opts.secondary_tokens = secondary.tokens;
+            opts.secondary_weight = high ? 1. - *prefill_fraction : *prefill_fraction;
+            job.secondary_probs.reserve(experts);
         }
-        if (ctx && planner_thread.joinable()) {
-            if (!pending && channel && tokens > 0) {
-                PlannerJob job;
-                job.tokens      = tokens;
-                job.opts        = opts;
-                job.ep_group_id = cfg.ep_group_id;
-                job.layers.reserve(layers.size());
-                job.all_probs.reserve(experts);
-                for (U32 i = 0; i < layers.size(); ++i) {
-                    auto& l = layers[i];
-                    if (w.valid[i] && l.curve.valid()) {
-                        const std::size_t off = job.all_probs.size();
-                        job.all_probs.insert(job.all_probs.end(), ema[i].begin(), ema[i].end());
-                        job.layers.push_back({l.placement_snap, &l.curve, off, ema[i].size(),
-                                              std::move(l.samples), l.reg.signature.top_k});
-                    }
-                    l.samples.clear();
-                }
-                if (!job.layers.empty()) {
-                    std::lock_guard lock(plan_mu);
-                    queued_job = std::move(job);
-                    plan_cv.notify_one();
-                }
-            } else {
-                for (auto& l : layers) l.samples.clear();
-            }
-            return;
-        }
+        job.layers.reserve(layers.size());
+        job.all_probs.reserve(experts);
         for (U32 i = 0; i < layers.size(); ++i) {
             auto& l = layers[i];
-            if (!pending && channel && w.valid[i] && tokens > 0 && l.curve.valid()) {
-                auto plan =
-                    plan_incremental_bounded(l.placement, l.curve, ema[i], tokens, opts,
-                                             l.coactivation(ema[i]), next_id, cfg.ep_group_id);
-                if (plan.accepted && (!ack.has_proposed_plan ||
-                                      plan.pure_gain_us > ack.proposed_plan.expected_gain_us)) {
-                    ack.proposed_plan     = std::move(plan.plan);
-                    ack.has_proposed_plan = true;
+            const auto& p = primary.ema[i];
+            if (l.curve.valid() &&
+                (regimes[0].slow.valid[i] || (regime_count == 2 && regimes[1].slow.valid[i]))) {
+                const auto off = job.all_probs.size();
+                job.all_probs.insert(job.all_probs.end(), p.begin(), p.end());
+                if (dual) {
+                    const auto& p2 = secondary.ema[i];
+                    job.secondary_probs.insert(job.secondary_probs.end(), p2.begin(), p2.end());
                 }
+                job.layers.push_back({l.placement_snap, &l.curve, off, p.size(),
+                                      std::move(l.samples), l.reg.signature.top_k});
             }
             l.samples.clear();
         }
-        if (ack.has_proposed_plan) {
-            ++stats.plans_proposed;
-            ++next_id;
+        if (planner_thread.joinable()) {
+            std::lock_guard lock(plan_mu);
+            queued_job = std::move(job);
+            plan_cv.notify_one();
+        } else {
+            publish_plans(run_planner_job(job));
         }
     }
 
@@ -760,11 +750,10 @@ void EplbRuntime::finalize_and_calibrate(const ExecutionView* init) {
     const auto exec    = s.execution(init);
     const auto& config = s.cfg.config;
     const auto n       = layer_count();
-    s.global.allocate(s.ctx, 4);
-    s.selector.allocate(s.ctx, 4);
-    s.bank_stride = s.experts + n;
-    s.hits.allocate(s.ctx, static_cast<std::size_t>(s.bank_stride) * 8U);
-    s.valid.allocate(s.ctx, n * 8);
+    s.global.allocate(s.ctx, 2 * sizeof(U32));
+    s.regime_count = config.resolve_pool_mode(s.cfg.serving_role) == EplbPoolMode::Unified ? 2 : 1;
+    s.bank_stride  = s.experts;
+    s.hits.allocate(s.ctx, (s.regime_count * s.bank_stride + 2 * n) * sizeof(U32));
     s.sample_width = std::max(s.sample_width, 1U);
     s.sample.allocate(s.ctx, n * s.sample_width * 4);
     s.sample_ring.allocate(s.ctx, kCoactSnapshots * s.sample.span.bytes);
@@ -773,13 +762,11 @@ void EplbRuntime::finalize_and_calibrate(const ExecutionView* init) {
         s.sample_gathered.allocate(s.ctx, s.cfg.ep_size * s.sample_ring.span.bytes);
     }
     constexpr U32 kTokenRing = 16U;
-    s.tokens_host.allocate(s.ctx, (kTokenRing + 2U) * 4U, true);
-    s.tokens_host.data()[kTokenRing]      = 0;
-    s.tokens_host.data()[kTokenRing + 1U] = 1;
+    s.tokens_host.allocate(s.ctx, kTokenRing * s.global.span.bytes, true);
     if (!s.cfg.ep_rank) {
         const std::size_t sample_bytes =
             (gather_samples ? s.cfg.ep_size : 1U) * s.sample_ring.span.bytes;
-        const std::size_t count_bytes = static_cast<std::size_t>(s.bank_stride) * 4U;
+        const std::size_t count_bytes = s.hits.span.bytes;
         for (U32 k = 0; k < 2U; ++k) {
             s.samples_host[k].allocate(s.ctx, sample_bytes, true);
             s.counts_host[k].allocate(s.ctx, count_bytes, true);
@@ -818,6 +805,7 @@ void EplbRuntime::finalize_and_calibrate(const ExecutionView* init) {
         }
         l.publish(s.cfg.ep_rank, exec);
     }
+    if (!s.regime_split_tokens) s.regime_split_tokens = 256.;
     s.calibrated_slot_tax_us       = s.calibrate_transfer_tax(max_slot_bytes, exec);
     s.stats.calibrated_slot_tax_us = s.calibrated_slot_tax_us;
     s.reset(exec);
@@ -840,9 +828,9 @@ ops::MoeHitCounter EplbRuntime::hit_counter(U32 id) const noexcept {
     auto& s = *impl_;
     if (!s.finalized || id >= layer_count()) return {};
     return {s.hits.data() + s.layers[id].offset,
-            s.selector.data(),
+            s.global.data() + 1,
             s.bank_stride,
-            s.valid.data() + 2 * id,
+            s.hits.data() + s.regime_count * s.bank_stride + 2 * id,
             s.sample.data<std::int32_t>() + id * s.sample_width,
             kCoactSampleTokens};
 }
@@ -859,9 +847,13 @@ void EplbRuntime::on_step_begin(std::uint64_t, U32 tokens,
     s.step_tokens      = tokens;
     s.peak_tokens_seen = std::max(s.peak_tokens_seen, tokens);
     if (tokens != s.last_uploaded_tokens) {
-        const U32 slot             = s.token_ring_pos++ & 15U;
-        s.tokens_host.data()[slot] = tokens;
-        copy(s.global.span, s.tokens_host.span.subspan(4 * slot, 4), exec);
+        // Update the graph-stable gate and counter selector in a single upload.
+        s.bank                             = s.regime_count == 2 && tokens > s.regime_split_tokens;
+        const U32 slot                     = s.token_ring_pos++ & 15U;
+        s.tokens_host.data()[2 * slot]     = tokens;
+        s.tokens_host.data()[2 * slot + 1] = s.bank;
+        const auto bytes                   = s.global.span.bytes;
+        copy(s.global.span, s.tokens_host.span.subspan(slot * bytes, bytes), exec);
         s.last_uploaded_tokens     = tokens;
     }
     for (const auto& d : directives) s.directive(d, exec);
@@ -885,21 +877,6 @@ EplbAckState EplbRuntime::on_step_end(std::uint64_t, const ExecutionView* comput
             ack.failed_plan_id = id;
         else if (s.ready)
             ack.ready_plan_id = id;
-    } else if (!s.cfg.ep_rank && s.has_ready_proposal.load(std::memory_order_acquire)) {
-        std::optional<EplbMigrationPlan> proposal;
-        {
-            std::lock_guard lock(s.plan_mu);
-            proposal = std::move(s.ready_proposal);
-            s.ready_proposal.reset();
-            s.has_ready_proposal.store(false, std::memory_order_release);
-        }
-        if (proposal &&
-            s.find_layer(proposal->layer_id).placement.epoch + 1 == proposal->target_epoch) {
-            proposal->plan_id     = s.next_id++;
-            ack.proposed_plan     = std::move(*proposal);
-            ack.has_proposed_plan = true;
-            ++s.stats.plans_proposed;
-        }
     }
     const auto exec   = s.execution(compute);
     const auto window = std::min(s.cfg.config.fast_window_steps, s.cfg.config.slow_window_steps);
@@ -911,21 +888,12 @@ EplbAckState EplbRuntime::on_step_end(std::uint64_t, const ExecutionView* comput
     }
     ++s.batch;
     ++s.stats.steps_observed;
-    auto record_regime = [&](StepCounters& w) {
-        w.tokens += s.step_tokens;
-        ++w.steps;
-        if (static_cast<double>(s.step_tokens) > s.regime_split_tokens) {
-            w.high_tokens += s.step_tokens;
-            ++w.high_steps;
-        } else {
-            w.low_tokens += s.step_tokens;
-            ++w.low_steps;
-        }
-    };
-    record_regime(s.fast_live);
-    record_regime(s.slow_live);
-    const bool is_fast = s.fast_live.steps == s.cfg.config.fast_window_steps;
-    const bool is_slow = s.slow_live.steps == s.cfg.config.slow_window_steps;
+    const auto& config = s.cfg.config;
+    const auto budget  = config.window_token_budget;
+    const bool is_fast =
+        s.fast_live.observe(s.bank, s.step_tokens, config.fast_window_steps, budget / 2);
+    const bool is_slow =
+        s.slow_live.observe(s.bank, s.step_tokens, config.slow_window_steps, budget);
     if (window_pending) *window_pending = is_fast || is_slow;
     if (is_fast || is_slow) {
         const U32 slot = s.readback_slot;
@@ -943,6 +911,8 @@ EplbAckState EplbRuntime::on_step_end(std::uint64_t, const ExecutionView* comput
     if ((is_fast || is_slow) && !window_pending) {
         s.retire(exec);
         finish_window(ack);
+    } else if (!s.cfg.ep_rank) {
+        s.propose_next(ack);
     }
     return ack;
 }
@@ -955,10 +925,11 @@ void EplbRuntime::finish_window(EplbAckState& ack) {
     s.pending_windows.pop_front();
     s.read_window(pw.slot);
     const auto t1 = std::chrono::steady_clock::now();
-    s.fast.assign_counters(pw.fast_c);
-    s.slow.assign_counters(pw.slow_c);
     if (pw.is_slow) ++s.stats.slow_windows;
-    if (!s.cfg.ep_rank) s.propose(ack, pw.is_fast, pw.is_slow);
+    if (!s.cfg.ep_rank) {
+        s.plan_window(pw);
+        s.propose_next(ack);
+    }
     const auto t2 = std::chrono::steady_clock::now();
     if (log::level() <= log::Level::Debug && !s.cfg.ep_rank) {
         const double read_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -970,8 +941,10 @@ void EplbRuntime::finish_window(EplbAckState& ack) {
                       int(pw.is_slow), read_ms, prop_ms);
         log::debug("eplb", buf);
     }
-    if (pw.is_fast) s.fast.reset(s.experts, layer_count());
-    if (pw.is_slow) s.slow.reset(s.experts, layer_count());
+    for (U32 i = 0; i < s.regime_count; ++i) {
+        if (pw.is_fast) s.regimes[i].fast.reset(s.experts, layer_count());
+        if (pw.is_slow) s.regimes[i].slow.reset(s.experts, layer_count());
+    }
 }
 
 void EplbRuntime::reset_observations_after_warmup(const ExecutionView* exec) {

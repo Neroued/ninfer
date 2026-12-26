@@ -40,37 +40,26 @@ enum class EplbPoolMode : std::uint8_t {
 struct EplbConfig {
     EplbMode mode                     = EplbMode::Off;
     EplbPoolMode pool_mode            = EplbPoolMode::Auto;
-    // -1 = auto by pool_mode (Unified=2, PdPrefill=2, PdDecode=0); >=0 = explicit extra slots/rank.
+    // -1 selects two extra slots per rank in every pool. Zero disables replicas.
     std::int32_t extra_slots_per_rank = -1;
     std::uint32_t slow_window_steps   = 128;
     std::uint32_t fast_window_steps   = 64;
+    std::uint64_t window_token_budget = 65536; // Zero disables the token trigger.
     double drift_cosine_threshold     = 0.72;
     double ema_alpha_slow             = 0.55;
     double ema_alpha_drift            = 0.85;
-    std::uint32_t max_moves_per_layer = 8;
+    std::uint32_t max_moves_per_layer = 0; // Zero uses the parallel round budget.
     // <= 0 = auto (2.0 intra-node, 3.0 cross-node).
     double roi_factor                 = 0.0;
     std::uint32_t amort_horizon_steps = 256;
-    std::size_t step_chunk_bytes      = std::size_t{2} << 20; // 2 MiB/step pacing
+    std::size_t step_chunk_bytes      = 0; // Zero selects pacing from fabric and memory profile.
     std::string calib_cache_dir{};                            // Empty => ~/.cache/ninfer/eplb_calib
     bool enable_calibration           = true;
     // Optional explicit per-slot tax override in microseconds (<= 0 => auto from fabric profile).
     double slot_tax_us_override       = 0.0;
 
-    [[nodiscard]] std::uint32_t resolved_extra_slots(ServingRole role) const noexcept {
-        if (extra_slots_per_rank >= 0) {
-            return static_cast<std::uint32_t>(extra_slots_per_rank);
-        }
-        const EplbPoolMode resolved = resolve_pool_mode(role);
-        switch (resolved) {
-        case EplbPoolMode::Unified:
-        case EplbPoolMode::PdPrefill:
-            return 2U;
-        case EplbPoolMode::PdDecode:
-        case EplbPoolMode::Auto:
-            return 0U;
-        }
-        return 0U;
+    [[nodiscard]] std::uint32_t resolved_extra_slots(ServingRole) const noexcept {
+        return extra_slots_per_rank < 0 ? 2U : static_cast<std::uint32_t>(extra_slots_per_rank);
     }
 
     [[nodiscard]] EplbPoolMode resolve_pool_mode(ServingRole role) const noexcept {
@@ -105,7 +94,7 @@ struct MoeLayerEplbView {
     const std::uint32_t* local_replica_meta_dev   = nullptr; // Device U32[E] for ReplicaGated
     const EplbA2aHeader* a2a_route_header_dev     = nullptr; // Device EplbA2aHeader[E] for VarlenA2A
     const std::uint16_t* a2a_owner_ranks_dev      = nullptr; // Device U16[capacity] (EP rank ids)
-    const std::uint32_t* global_active_tokens_dev = nullptr; // Device U32[1] step-level global tokens
+    const std::uint32_t* global_active_tokens_dev = nullptr; // U32[1] effective routed tokens
     std::uint32_t num_global_experts              = 0;
     std::uint32_t owner_ranks_capacity            = 0;
     std::uint64_t epoch                           = 0;
@@ -308,7 +297,7 @@ struct EplbAckState {
     std::uint64_t ready_plan_id  = 0; // Non-zero when this rank's transfer for plan_id finished
     std::uint64_t failed_plan_id = 0; // Non-zero when this rank's transfer failed (triggers lockstep abort)
     bool has_proposed_plan       = false;
-    EplbMigrationPlan proposed_plan{}; // Only emitted by ep_rank == 0 when a window yields a plan
+    EplbMigrationPlan proposed_plan{}; // Only emitted by ep_rank == 0 when a plan is ready
 };
 
 struct EplbRuntimeStats {

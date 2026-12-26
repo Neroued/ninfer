@@ -241,6 +241,27 @@ void run_rank(std::uint32_t rank, const std::string& address, std::uint16_t port
     CAPTURE(slots.payload.slot_bytes);
     CHECK(slots.snapshot() == expected);
     bootstrap.barrier(12);
+
+    // Slot 2 on rank 1 is a live replica of expert 3 until the global commit.
+    // Replace it with expert 1 from rank 0, first aborting a completed transfer.
+    plan.moves = {{EplbMoveKind::EvictReplica, 3, 0, 0, 0, 1, 2},
+                  {EplbMoveKind::Replicate, 1, 0, 1, 0, 1, 2}};
+    for (auto id : {13U, 14U}) {
+        plan.plan_id = id;
+        REQUIRE(ch->submit_plan(plan));
+        finish(*ch, id, rank ? 3 : 0);
+        CHECK(slots.snapshot() == expected);
+        bootstrap.barrier(2 * id);
+        if (id == 13) {
+            ch->abort_plan(id);
+        } else {
+            ch->wait_unpack_on_compute(id, ctx.compute_view());
+            ctx.synchronize();
+            if (rank) slots.replace(expected, 2, other, 1);
+        }
+        CHECK(slots.snapshot() == expected);
+        bootstrap.barrier(2 * id + 1);
+    }
 }
 
 TEST_CASE("two EP ranks exchange paced swap and replica packets through the negotiated hub") {

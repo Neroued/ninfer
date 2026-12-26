@@ -241,6 +241,7 @@ std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec)
     append_u32(buf, std::bit_cast<std::uint32_t>(e.extra_slots_per_rank));
     append_u32(buf, e.slow_window_steps);
     append_u32(buf, e.fast_window_steps);
+    append_u64(buf, e.window_token_budget);
     append_f64(buf, e.drift_cosine_threshold);
     append_f64(buf, e.ema_alpha_slow);
     append_f64(buf, e.ema_alpha_drift);
@@ -388,6 +389,7 @@ WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes) {
     e.extra_slots_per_rank     = std::bit_cast<std::int32_t>(read_u32(bytes, pos));
     e.slow_window_steps        = read_u32(bytes, pos);
     e.fast_window_steps        = read_u32(bytes, pos);
+    e.window_token_budget      = read_u64(bytes, pos);
     e.drift_cosine_threshold   = read_f64(bytes, pos);
     e.ema_alpha_slow           = read_f64(bytes, pos);
     e.ema_alpha_drift          = read_f64(bytes, pos);
@@ -400,7 +402,7 @@ WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes) {
     e.slot_tax_us_override     = read_f64(bytes, pos);
     if (o.serving_role > ServingRole::DecodeOnly || e.mode > eplb::EplbMode::On ||
         e.pool_mode > eplb::EplbPoolMode::PdDecode || e.extra_slots_per_rank < -1 ||
-        !e.slow_window_steps || !e.fast_window_steps || !e.step_chunk_bytes) {
+        !e.slow_window_steps || !e.fast_window_steps) {
         throw std::invalid_argument("WorkerRuntimeSpec: invalid serving role or EPLB options");
     }
 
@@ -565,6 +567,10 @@ std::vector<std::string> build_worker_model_args(const model::ModelLoadOptions& 
         push("--eplb-window", std::to_string(e.slow_window_steps));
     if (e.fast_window_steps != defaults.fast_window_steps)
         push("--eplb-fast-window", std::to_string(e.fast_window_steps));
+    if (e.window_token_budget != defaults.window_token_budget)
+        push("--eplb-window-tokens", std::to_string(e.window_token_budget));
+    if (e.step_chunk_bytes != defaults.step_chunk_bytes)
+        push("--eplb-step-chunk", std::to_string(e.step_chunk_bytes));
     if (e.max_moves_per_layer != defaults.max_moves_per_layer)
         push("--eplb-max-moves", std::to_string(e.max_moves_per_layer));
     if (e.roi_factor != defaults.roi_factor) {

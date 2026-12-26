@@ -57,12 +57,16 @@ extra_slots_per_rank = "auto"
 slow_window_steps = 8
 fast_window_steps = 4
 max_moves_per_layer = 6
+window_token_budget = 32768
+step_chunk_bytes = 1048576
 roi_factor = 0.123456789
 calib_cache_dir = "/tmp/cache dir"
 enable_calibration = true
 )", cfg);
     CHECK(opt.serving_role == ServingRole::DecodeOnly);
-    CHECK(opt.eplb.resolved_extra_slots(opt.serving_role) == 0);
+    CHECK(opt.eplb.resolved_extra_slots(opt.serving_role) == 2);
+    CHECK(opt.eplb.window_token_budget == 32768);
+    CHECK(opt.eplb.step_chunk_bytes == 1048576);
     CHECK(opt.eplb.mode == eplb::EplbMode::Auto);
     CHECK(opt.eplb.slow_window_steps == 8);
     CHECK(opt.eplb.fast_window_steps == 4);
@@ -77,6 +81,8 @@ enable_calibration = true
     };
     REQUIRE(apply("--eplb", "on"));
     REQUIRE(apply("--eplb-pool", "prefill"));
+    REQUIRE(apply("--eplb-extra-slots", "0"));
+    CHECK(opt.eplb.resolved_extra_slots(opt.serving_role) == 0);
     REQUIRE(apply("--eplb-extra-slots", "1"));
     REQUIRE(apply("--eplb-no-calib", ""));
     CHECK(opt.eplb.mode == eplb::EplbMode::On);
@@ -100,6 +106,8 @@ enable_calibration = true
     opt.eplb.step_chunk_bytes       = 4096;
     opt.eplb.slot_tax_us_override   = 1.5;
     distributed::WorkerRuntimeSpec spec;
+    CHECK(distributed::decode_worker_runtime_spec(distributed::encode_worker_runtime_spec(spec))
+              .model_options.eplb == eplb::EplbConfig{});
     spec.model_options = opt;
     const auto decoded = distributed::decode_worker_runtime_spec(
         distributed::encode_worker_runtime_spec(spec));

@@ -134,7 +134,7 @@ std::vector<Measurement> measure_banks() {
                 cudaMemcpy(&active, view->global_active_tokens_dev, 4, cudaMemcpyDeviceToHost));
             CUDA_CHECK(cudaMemcpy(&bank, counter.bank_dev, 4, cudaMemcpyDeviceToHost));
             CHECK(active == (step == 1 ? 32U : ep * 1024));
-            CHECK(bank == step % 2);
+            CHECK(bank == (step == 1 ? 0U : 1U));
         }
         rt.reset_observations_after_warmup();
         std::filesystem::remove_all(dir);

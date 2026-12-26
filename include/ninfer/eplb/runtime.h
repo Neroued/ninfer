@@ -67,8 +67,8 @@ make_gpu_layer_curve_calibrator(DeviceContext& device_ctx);
 
 // L2 Unified Cross-Model MoE EPLB Runtime (one instance per EP group on each rank).
 // Owns:
-//   - Constant device buffers for ReplicaGated / VarlenA2A routing views & 4B global_active_tokens
-//   - Double-buffered per-layer hit histograms + valid_token_count + 4-token co-activation samples
+//   - Constant device buffers for ReplicaGated / VarlenA2A routing views & effective routed tokens
+//   - Per-regime per-layer hit histograms + valid_token_count + 4-token co-activation samples
 //   - Startup signature deduplication + 3-probe calibration + SHA-256 disk cache
 //   - Fast/slow dual-ring drift detector + bounded incremental planner (ep_rank == 0)
 //   - Lockstep directive execution (launch / commit / abort) & ACK reporting
@@ -96,16 +96,16 @@ public:
     [[nodiscard]] const std::uint32_t* global_active_tokens_dev() const noexcept;
 
     // Step-begin hook (runs BEFORE Graph replay / forward pass):
-    //   1. Writes 4B global_active_tokens asynchronously on compute_exec.
+    //   1. Writes effective routed tokens asynchronously on compute_exec.
     //   2. Applies any lockstep directive for this ep_group (commit ready plan / abort / launch new).
     void on_step_begin(std::uint64_t step_id, std::uint32_t global_active_tokens,
                        std::span<const EplbStepDirective> directives,
                        const ExecutionView* compute_exec = nullptr);
 
     // Step-end hook (runs AFTER forward pass enqueue):
-    //   1. Advances background transfer channel by 1 step pacing chunk (2 MiB).
+    //   1. Advances the background transfer channel by one pacing chunk.
     //   2. Polls transfer readiness and collects co-activation samples + window hits.
-    //   3. On window boundary, runs ep_group AllReduce(SUM) on inactive ping-pong bank and
+    //   3. On window boundary, runs ep_group AllReduce(SUM) on the observation banks and
     //      (on ep_rank == 0) runs fast/slow drift check + bounded incremental planner.
     //   Returns EplbAckState to piggyback onto StepOutcome.
     // A host driving multiple ranks can defer window readback to avoid blocking delivery

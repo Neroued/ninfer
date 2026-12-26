@@ -478,6 +478,10 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
             e.slow_window_steps = eplb_window(parse_eplb_number<std::uint32_t>(arg, next()));
         } else if (arg == "--eplb-fast-window") {
             e.fast_window_steps = eplb_window(parse_eplb_number<std::uint32_t>(arg, next()));
+        } else if (arg == "--eplb-window-tokens") {
+            e.window_token_budget = parse_eplb_number<std::uint64_t>(arg, next());
+        } else if (arg == "--eplb-step-chunk") {
+            e.step_chunk_bytes = parse_eplb_number<std::size_t>(arg, next());
         } else if (arg == "--eplb-max-moves") {
             e.max_moves_per_layer = parse_eplb_number<std::uint32_t>(arg, next());
         } else if (arg == "--eplb-roi") {
@@ -874,9 +878,11 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
 
     out.driver.rank0_options.serving_role = out.engine_overrides.initial_role;
     if (const auto tbl = root.table("eplb"); tbl.valid()) {
-        constexpr std::array<std::string_view, 9> keys = {
-            "mode", "pool_mode", "extra_slots_per_rank", "slow_window_steps", "fast_window_steps",
-            "max_moves_per_layer", "roi_factor", "calib_cache_dir", "enable_calibration"};
+        constexpr std::array<std::string_view, 11> keys = {
+            "window_token_budget", "step_chunk_bytes",     "mode",
+            "pool_mode",           "extra_slots_per_rank", "slow_window_steps",
+            "fast_window_steps",   "max_moves_per_layer",  "roi_factor",
+            "calib_cache_dir",     "enable_calibration"};
         tbl.reject_unknown_keys(keys);
         auto& e = out.driver.rank0_options.eplb;
         if (const auto v = tbl.try_string("mode")) e.mode = model::parse_eplb_mode(*v);
@@ -893,6 +899,8 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
         }
         e.slow_window_steps   = eplb_window(tbl.u32_or("slow_window_steps", e.slow_window_steps));
         e.fast_window_steps   = eplb_window(tbl.u32_or("fast_window_steps", e.fast_window_steps));
+        e.window_token_budget = tbl.u64_or("window_token_budget", e.window_token_budget);
+        e.step_chunk_bytes    = tbl.u64_or("step_chunk_bytes", e.step_chunk_bytes);
         e.max_moves_per_layer = tbl.u32_or("max_moves_per_layer", e.max_moves_per_layer);
         e.roi_factor          = tbl.f64_or("roi_factor", e.roi_factor);
         if (!std::isfinite(e.roi_factor) || e.roi_factor < 0)

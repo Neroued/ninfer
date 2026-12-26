@@ -230,7 +230,6 @@ TEST_CASE("Heterogeneous Target/Draft, signature deduplication, warmup reset and
     CHECK(c.ranks[1]->stats().calib_cache_hits == 2);
     CHECK(rt.layer_view(1)->num_global_experts == 128);
     CHECK(rt.layer_view(0)->num_global_experts == 384);
-    CHECK(rt.hit_counter(1).bank_stride == 899); // 896 experts + 3 packed per-layer valid counts
     CHECK(rt.hit_counter(1).base - rt.hit_counter(0).base == 384);
     CHECK(rt.hit_counter(2).base - rt.hit_counter(1).base == 128);
     c.advance(23);
@@ -250,6 +249,194 @@ TEST_CASE("Heterogeneous Target/Draft, signature deduplication, warmup reset and
     c.advance(23);
     CHECK(rt.stats().fast_drifts == 1);
     CHECK(rt.stats().last_drift_cosine == doctest::Approx(0.));
+}
+
+struct Simulation {
+    std::filesystem::path dir =
+        std::filesystem::temp_directory_path() / ("ninfer-eplb-sim-" + std::to_string(getpid()));
+    int probes = 0;
+    EplbRuntime rt;
+    std::vector<std::vector<U32>> hits;
+    U32 step = 0;
+    std::vector<EplbStepDirective> directives;
+
+    Simulation(EplbRuntimeConfig cfg, U32 layers, U32 experts)
+        : rt(
+              [&] {
+                  std::filesystem::remove_all(dir);
+                  cfg.config.mode            = EplbMode::On;
+                  cfg.config.calib_cache_dir = dir;
+                  return cfg;
+              }(),
+              nullptr, std::make_unique<Channel>(), std::make_unique<Backend>(probes)),
+          hits(layers, std::vector<U32>(experts)) {
+        for (U32 i = 0; i < layers; ++i) {
+            EplbLayerRegistration layer;
+            layer.layer_id                 = i;
+            layer.signature.global_experts = experts;
+            layer.signature.top_k          = 1;
+            (void)rt.register_layer(layer);
+        }
+        rt.finalize_and_calibrate();
+    }
+
+    ~Simulation() { std::filesystem::remove_all(dir); }
+
+    EplbAckState advance(U32 tokens) {
+        rt.on_step_begin(++step, tokens, directives);
+        directives.clear();
+        rt.inject_observed_step_for_test(hits, std::vector<U32>(hits.size(), tokens), tokens);
+        bool pending = false;
+        auto ack     = rt.on_step_end(step, nullptr, &pending);
+        if (pending) rt.finish_window(ack);
+        return ack;
+    }
+
+    EplbAckState commit(const EplbMigrationPlan& plan, U32 tokens, U32 hold = 0) {
+        auto& launch           = directives.emplace_back();
+        launch.has_launch_plan = true;
+        launch.launch_plan_id  = plan.plan_id;
+        launch.launch_plan     = plan;
+        for (U32 i = 0; i <= hold; ++i) {
+            const auto ack = advance(tokens);
+            REQUIRE(ack.ready_plan_id == plan.plan_id);
+            CHECK_FALSE(ack.has_proposed_plan);
+        }
+        directives.emplace_back().commit_plan_id = plan.plan_id;
+        return advance(tokens);
+    }
+};
+
+TEST_CASE("One 128-step window drains all 43 layers in descending gain order") {
+    EplbRuntimeConfig cfg;
+    cfg.ep_size                    = 4;
+    cfg.config.max_moves_per_layer = 1;
+    Simulation sim(cfg, 43, 16);
+    for (U32 i = 0; i < 43; ++i) {
+        sim.hits[i][0] = 86 + i;
+        sim.hits[i][4] = 42 - i;
+    }
+    for (U32 i = 1; i < 128; ++i) CHECK_FALSE(sim.advance(128).has_proposed_plan);
+    auto ack    = sim.advance(128);
+    double prev = 1e6;
+    for (U32 i = 0; i < 43; ++i) {
+        REQUIRE(ack.has_proposed_plan);
+        const auto& plan = ack.proposed_plan;
+        CHECK(plan.layer_id == 42 - i);
+        CHECK(plan.expected_gain_us <= prev);
+        prev = plan.expected_gain_us;
+        ack  = sim.commit(plan, 128);
+        CHECK(sim.rt.placement(42 - i).epoch == 1);
+    }
+    CHECK_FALSE(ack.has_proposed_plan);
+    CHECK(sim.rt.stats().slow_windows == 1);
+    CHECK(sim.rt.stats().plans_committed == 43);
+    CHECK(sim.step == 214);
+}
+
+TEST_CASE("A new window reranks pending work and skips the just-committed epoch") {
+    EplbRuntimeConfig cfg;
+    cfg.ep_size                    = 4;
+    cfg.config.slow_window_steps   = 2;
+    cfg.config.ema_alpha_slow      = 1.;
+    cfg.config.max_moves_per_layer = 1;
+    Simulation sim(cfg, 3, 16);
+    for (U32 i = 0; i < 3; ++i) {
+        sim.hits[i][0] = 88 + 20 * i;
+        sim.hits[i][4] = 40 - 20 * i;
+    }
+    (void)sim.advance(128);
+    const auto first = sim.advance(128);
+    REQUIRE(first.has_proposed_plan);
+    REQUIRE(first.proposed_plan.layer_id == 2);
+    // While the coordinator waits for other ranks, layer 0 overtakes layer 1.
+    std::swap(sim.hits[0], sim.hits[1]);
+    const auto next = sim.commit(first.proposed_plan, 128, 1);
+    REQUIRE(next.has_proposed_plan);
+    CHECK(next.proposed_plan.layer_id == 0);
+    CHECK(next.proposed_plan.plan_id > first.proposed_plan.plan_id);
+}
+
+TEST_CASE("Decode pool replaces a live replica only at the next lockstep commit") {
+    EplbRuntimeConfig cfg;
+    cfg.ep_size                     = 2;
+    cfg.serving_role                = ServingRole::DecodeOnly;
+    cfg.config.extra_slots_per_rank = 1;
+    cfg.config.fast_window_steps = cfg.config.slow_window_steps = 1;
+    cfg.config.ema_alpha_drift = cfg.config.ema_alpha_slow = 1.;
+    cfg.config.max_moves_per_layer                         = 1;
+    Simulation sim(cfg, 1, 4);
+    sim.hits[0]      = {230, 0, 26, 0};
+    const auto first = sim.advance(256);
+    REQUIRE(first.has_proposed_plan);
+    sim.hits[0]       = {26, 204, 26, 0};
+    const auto second = sim.commit(first.proposed_plan, 256);
+    REQUIRE(second.has_proposed_plan);
+    const auto* route = sim.rt.layer_view(0)->a2a_route_header_dev;
+    REQUIRE(route[0].max_r == 2);
+    CHECK(route[1].max_r == 1);
+    (void)sim.commit(second.proposed_plan, 256);
+    CHECK(route[0].max_r == 1);
+    CHECK(route[1].max_r == 2);
+    CHECK(sim.rt.stats().replicas_created == 2);
+    CHECK(sim.rt.stats().replicas_evicted == 1);
+    CHECK(validate_placement_invariants(sim.rt.placement(0)));
+}
+
+TEST_CASE("Unified mixed windows keep separate routing distributions and detect real drift") {
+    EplbRuntimeConfig cfg;
+    cfg.ep_size                    = 4;
+    cfg.config.fast_window_steps   = 2;
+    cfg.config.slow_window_steps   = 4;
+    cfg.config.max_moves_per_layer = 1;
+    // E/K=384 and n_split=7.6 put the threshold at 729.6 global tokens.
+    Simulation sim(cfg, 1, 384);
+    auto observe = [&](unsigned expert, unsigned tokens) {
+        auto& h = sim.hits[0];
+        std::ranges::fill(h, 0);
+        h[expert] = tokens;
+        return sim.advance(tokens);
+    };
+    for (unsigned i = 0; i < 2; ++i) {
+        (void)observe(0, 512);
+        const auto ack = observe(1, 1024);
+        if (i == 1) {
+            REQUIRE(ack.has_proposed_plan);
+            const auto& plan = ack.proposed_plan;
+            REQUIRE(plan.next_expert_owners[1].size() == 2);
+            CHECK(plan.next_expert_owners[0].size() == 1);
+            // A half-weighted Prefill split saves (1024 - 512) * (1 + beta),
+            // with no effect on the disjoint Decode expert.
+            CHECK(plan.expected_gain_us == doctest::Approx(.5 * 512 * 1.75));
+        }
+    }
+    for (unsigned i = 0; i < 2; ++i) (void)observe(0, 512);
+    for (unsigned i = 0; i < 2; ++i) (void)observe(1, 1024);
+    CHECK(sim.rt.stats().fast_drifts == 0);
+    CHECK(sim.rt.stats().last_drift_cosine == doctest::Approx(1.));
+    for (unsigned i = 0; i < 2; ++i) (void)observe(2, 512);
+    CHECK(sim.rt.stats().fast_drifts == 1);
+}
+
+TEST_CASE("Token windows count capped invocations, respect four steps and allow step-only mode") {
+    struct Case {
+        U32 cap, budget, steps;
+    };
+
+    for (const auto [cap, budget, steps] :
+         {Case{8192, 65536, 8}, Case{16384, 65536, 4}, Case{0, 65536, 4}, Case{8192, 0, 128}}) {
+        EplbRuntimeConfig cfg;
+        cfg.ep_size                    = 8;
+        cfg.max_routed_tokens_per_call = cap;
+        cfg.config.window_token_budget = budget;
+        Simulation sim(cfg, 1, 16);
+        sim.hits[0][0] = 262144;
+        for (U32 step = 1; step <= steps; ++step) {
+            const auto ack = sim.advance(262144);
+            CHECK(sim.rt.stats().slow_windows == (step == steps ? 1 : 0));
+            CHECK(ack.has_proposed_plan == (step == steps));
+        }
+    }
 }
 
 TEST_CASE("Replica gates use the prepared backend invocation size and retain their address") {

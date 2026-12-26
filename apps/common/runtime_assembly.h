@@ -25,7 +25,9 @@ inline constexpr char kEplbHelp[] =
     "  --eplb-pool <auto|unified|prefill|decode> Default follows serving role\n"
     "  --eplb-extra-slots <auto|N>              Extra expert slots per rank and layer\n"
     "  --eplb-window <N> --eplb-fast-window <N> Observation windows in steps (128 and 64)\n"
-    "  --eplb-max-moves <N>                     Transfer slot budget per layer (8)\n"
+    "  --eplb-window-tokens <N>                 Routed token budget (65536, 0 for steps only)\n"
+    "  --eplb-step-chunk <bytes>                Transfer bytes per step (0 for automatic)\n"
+    "  --eplb-max-moves <N>                     Transfer slot budget per layer (0 for automatic)\n"
     "  --eplb-roi <factor>                      Migration ROI multiplier (0 for automatic)\n"
     "  --eplb-calib-cache <dir>                 Calibration cache directory\n"
     "  --eplb-no-calib                          Use supplied cache only, observe on miss\n";

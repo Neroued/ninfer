@@ -114,13 +114,12 @@ plan_pd_prefill_verified(const EplbLayerPlacement& base_shape, const CalibratedC
                          std::span<const double> prefill_probs, double prefill_tokens,
                          const CoactivationTable& coact = {});
 
-// Online bounded incremental solver from current placement:
-//   Step 0: 0-transfer stale replica eviction (< 0.65 * n_split)
-//   Step 1: Primary-invariant 1-for-1 Swap (2 slots) with bounded Top-64 co-activation tie-break
-//   Step 2: ak-consistent Replicate (1 slot, >= 1.0 * n_split & strict makespan drop)
-//   Step 3: Pure-physical us ROI gate (strips co-activation proxy before gating).
+// Evict cold replicas without transfers, then match disjoint rank pairs for
+// primary swaps or wake-gated replicas (including replacement in occupied slots).
+// Choose the best round prefix by amortized makespan gain minus wire and unpack cost.
 struct IncrementalPlanOptions {
-    std::uint32_t max_moves        = 8;
+    std::uint32_t max_moves           = UINT32_MAX; // Hard transfer-slot limit.
+    std::uint32_t max_parallel_rounds = 2;
     double roi_factor              = 2.0;
     std::uint32_t amort_horizon    = 256;
     double slot_tax_us             = 40.0;
@@ -131,6 +130,7 @@ struct IncrementalPlanOptions {
     // Optional secondary regime for Unified mixed Decode+Prefill traffic:
     // combined makespan = (1 - secondary_weight) * makespan(step_tokens)
     //                   + secondary_weight       * makespan(secondary_tokens).
+    std::span<const double> secondary_probs{}; // Empty reuses primary probabilities.
     double secondary_tokens        = 0.0;
     double secondary_weight        = 0.0;
 };
@@ -152,8 +152,8 @@ plan_incremental_bounded(const EplbLayerPlacement& current, const CalibratedCurv
                          std::uint64_t next_plan_id = 1,
                          std::uint32_t ep_group_id  = 0);
 
-// Decomposes a migration plan's moves into conflict-free parallel execution rounds so no rank
-// simultaneously sends/receives conflicting slots in a single round.
+// Follow the transfer channel's per-rank dependencies in plan order. Each round
+// contains disjoint pairs and keeps both directions of a swap together.
 struct TransferAction {
     std::uint16_t src_rank       = 0;
     std::uint32_t src_slot       = 0;

@@ -135,8 +135,7 @@ void EplbModelHost::initialize(const model::ModelLoadOptions& opt,
     transfer.ep_rank          = rid.ep.rank;
     transfer.ep_size          = rid.ep.size;
     transfer.device_id        = opt.device_id;
-    transfer.step_chunk_bytes = opt.eplb.step_chunk_bytes;
-    transfer.max_rx_slots     = std::max(4U, opt.eplb.max_moves_per_layer);
+    transfer.max_rx_slots = std::max(4U, eplb::IncrementalPlanOptions{}.max_parallel_rounds + 1U);
     for (const auto& layer : layers)
         transfer.max_slot_bytes = std::max(transfer.max_slot_bytes, layer.signature.slot_bytes);
     // Bootstrap gathers by opaque ID, independently of the registered collective groups.
@@ -150,6 +149,10 @@ void EplbModelHost::initialize(const model::ModelLoadOptions& opt,
         transfer.ep_peer_localities.push_back(peer.locality);
         transfer.all_peers_same_node &= peer.locality.node_id == rid.locality.node_id;
     }
+    const bool discrete = !dev_ctx.properties().memory_profile.shared_physical_memory;
+    transfer.step_chunk_bytes =
+        opt.eplb.step_chunk_bytes ? opt.eplb.step_chunk_bytes
+                                  : (transfer.all_peers_same_node && discrete ? 16ULL : 2ULL) << 20;
     auto channel = eplb::make_expert_transfer_channel(transfer, dev_ctx);
     const std::size_t staging_bytes = channel->staging_device_bytes();
     if (planner)

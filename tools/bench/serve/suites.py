@@ -1,4 +1,4 @@
-"""Execution orchestrators for the four orthogonal v2 serving benchmark suites."""
+"""Execution orchestrators for the four orthogonal serving benchmark suites."""
 
 from __future__ import annotations
 

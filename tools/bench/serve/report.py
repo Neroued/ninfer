@@ -87,7 +87,7 @@ def render_markdown_report(*, manifest: dict[str, Any], results: dict[str, Any])
 
     model_name = model.get("model_id") or manifest.get("model_id") or "unknown"
     profile = manifest.get("profile", "custom")
-    lines.append(f"# NInfer v2 Serving Benchmark Report — `{model_name}` (`{profile}`)")
+    lines.append(f"# NInfer Serving Benchmark Report — `{model_name}` (`{profile}`)")
     lines.append("")
     lines.append(f"- **Timestamp (UTC)**: `{manifest.get('timestamp_utc', '-')}`")
     lines.append(

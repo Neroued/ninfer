@@ -1,6 +1,6 @@
-# NInfer v2 Benchmark Tools
+# NInfer Benchmark Tools
 
-NInfer v2 divides performance evaluation into three orthogonal layers:
+NInfer divides performance evaluation into three orthogonal layers:
 
 1. **Layer 1 — Op & Comm Microbenchmarks** (`bench/ops/`, `bench/comm/`): Kernel roofline and collective latency.
    - [Linear cost calibration](#linear-cost-calibration) uses `gen_linear_suites.py` and `calibrate_linear.py`.

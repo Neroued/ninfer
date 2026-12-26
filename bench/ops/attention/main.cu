@@ -460,7 +460,7 @@ int main(int argc, char** argv) {
     const auto& prop = dev.properties();
     const auto proto = cfg.cold_cache ? ops::bench::CacheProtocol::ColdPerCall
                                       : ops::bench::CacheProtocol::WarmUpperBound;
-    std::printf("NInfer v2 Attention Roofline Benchmark | GPU=%s (%s, SM%d.%d, %d SMs, L2=%.1f MiB)\n",
+    std::printf("NInfer Attention Roofline Benchmark | GPU=%s (%s, SM%d.%d, %d SMs, L2=%.1f MiB)\n",
                 prop.name.c_str(), hw.name, prop.compute_capability_major,
                 prop.compute_capability_minor, dev.multiprocessor_count(),
                 static_cast<double>(flush.device_l2_bytes()) / (1024.0 * 1024.0));

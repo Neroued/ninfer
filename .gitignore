@@ -61,4 +61,5 @@ out/
 .chatgpt/
 .claude/settings.local.json
 .codex/
-*.toml
+*.local.toml
+/ninfer.toml

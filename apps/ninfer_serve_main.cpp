@@ -550,7 +550,7 @@ int main(int argc, char** argv) {
             return 0;
         }
 
-        ninfer::log::info("boot", "NInfer v2.0 starting ninfer-serve (instance=" +
+        ninfer::log::info("boot", "NInfer starting ninfer-serve (instance=" +
                                       cfg.instance_id + ")");
 
         // Probe L1 physical fabric on rank-0 GPU to fill auto Locality (clique_id / numa_node)

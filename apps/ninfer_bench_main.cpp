@@ -723,7 +723,7 @@ int main(int argc, char** argv) {
         };
 
         std::fprintf(stdout,
-                     "\nNInfer v2 Engine Direct Benchmark (`%s` | %s | kv=%s | spec=%s K=%u | free=%.2f GiB)\n",
+                     "\nNInfer Engine Direct Benchmark (`%s` | %s | kv=%s | spec=%s K=%u | free=%.2f GiB)\n",
                      boot.model_id.c_str(), boot.device_name.c_str(), boot.kv_quant.c_str(),
                      boot.speculative_mode.c_str(), boot.draft_tokens,
                      static_cast<double>(boot.device_free_post_boot_bytes) / (1024.0 * 1024.0 * 1024.0));

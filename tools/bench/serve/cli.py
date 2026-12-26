@@ -1,4 +1,4 @@
-"""CLI entrypoint and managed 3-group server orchestrator for NInfer v2 serving benchmarks."""
+"""CLI entrypoint and managed 3-group server orchestrator for NInfer serving benchmarks."""
 
 from __future__ import annotations
 
@@ -80,7 +80,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="python3 -m tools.bench.serve",
         allow_abbrev=False,
-        description="NInfer v2 native end-to-end serving benchmark suite (pure Python stdlib).",
+        description="NInfer native end-to-end serving benchmark suite (pure Python stdlib).",
     )
     p.add_argument("--profile", choices=("dev", "release"), default="dev")
     p.add_argument(

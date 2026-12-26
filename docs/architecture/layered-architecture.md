@@ -181,9 +181,10 @@ Five architectural invariants hold uniformly across the stack:
 Each subsystem introduced above has a dedicated, functionally orthogonal specification under `docs/architecture/`:
 
 - **System Planes**
-  - `context-storage.md` — Polymorphic `ContextSchema`, Zone-1/2/3 memory governance, bidirectional `ChunkArena`, prefix radix tree, host tiering, and asynchronous retirement.
-  - `engine-and-scheduling.md` — Dual-lane `EngineCore`, token-budget continuous batching, `FlightWindow` pipelining, recompute preemption, and stall recovery.
-  - `distributed-and-pd.md` — 9-axis parallel topology, two-tier multi-rank control plane, collective/MoE backends, and `AfterImport` P/D disaggregation.
+  - [context-storage.md](context-storage.md) — Polymorphic `ContextSchema`, Zone-1/2/3 memory governance, bidirectional `ChunkArena`, prefix radix tree, host tiering, and asynchronous retirement.
+  - [engine-and-scheduling.md](engine-and-scheduling.md) — Single-writer `EngineCore`, token-budget continuous batching, `FlightWindow` pipelining, recompute preemption, and fault isolation.
+  - `distributed-and-pd.md` — 9-axis parallel topology, two-tier multi-rank control plane, open communication registries, and `AfterImport` P/D disaggregation.
+  - `serving-and-router.md` — Async HTTP/1.1 & 12-byte Mux framing, zero-DOM protocol/SSE, pure-text frontends, prefix-aware replica routing, and stateless `ninfer-router` HA.
   - `speculative-decoding.md` — Unified draft-and-verify execution (MTP and DFlash), state checkpoint rollback, and adaptive draft length control.
   - `eplb.md` — Cross-model `ReplicaGated` MoE load balancing, self-calibration, and lockstep zero-graph-miss expert migration.
 - **Extension Guides**

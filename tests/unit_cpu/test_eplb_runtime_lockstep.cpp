@@ -635,4 +635,74 @@ TEST_CASE(
     }
     std::filesystem::remove_all(dir);
 }
+
+TEST_CASE("Pipelined steps wait for LaunchPlan without dropping queued layers") {
+    EplbRuntimeConfig cfg;
+    cfg.ep_size                    = 4;
+    cfg.config.mode                = EplbMode::On;
+    cfg.config.extra_slots_per_rank = 1;
+    cfg.config.fast_window_steps   = 2;
+    cfg.config.slow_window_steps   = 2;
+    cfg.config.max_moves_per_layer = 4;
+    cfg.config.slot_tax_us_override = 10.0;
+    cfg.config.calib_cache_dir =
+        std::filesystem::temp_directory_path() / ("ninfer-eplb-pipe-" + std::to_string(getpid()));
+    std::filesystem::remove_all(cfg.config.calib_cache_dir);
+    int calls = 0;
+    EplbRuntime rt(cfg, nullptr, std::make_unique<Channel>(), std::make_unique<Backend>(calls));
+    for (U32 l = 0; l < 2; ++l) {
+        EplbLayerRegistration reg;
+        reg.layer_id                 = l;
+        reg.signature.global_experts = 16;
+        reg.signature.top_k          = 1;
+        reg.signature.slot_bytes     = 4096;
+        (void)rt.register_layer(reg);
+    }
+    rt.finalize_and_calibrate();
+    std::vector<std::vector<U32>> hits(2, std::vector<U32>(16, 1U));
+    hits[0][0] = 64;
+    hits[1][1] = 48;
+    const std::array<U32, 2> valid{80U, 64U};
+    EplbAckState ack1;
+    for (U32 step = 1; step <= 2; ++step) {
+        rt.on_step_begin(step, 128, {});
+        rt.inject_observed_step_for_test(hits, valid, 128);
+        ack1 = rt.on_step_end(step);
+    }
+    REQUIRE(ack1.has_proposed_plan);
+    const auto first_plan = ack1.proposed_plan;
+    CHECK(first_plan.layer_id == 0U);
+
+    // Simulate a second in-flight step retiring before LaunchPlan arrives for first_plan.
+    rt.on_step_begin(3, 128, {});
+    rt.inject_observed_step_for_test(hits, valid, 128);
+    const auto overlap_ack = rt.on_step_end(3);
+    CHECK_FALSE(overlap_ack.has_proposed_plan);
+
+    // Deliver LaunchPlan, complete transfer, commit, then confirm layer 1 is still intact.
+    EplbStepDirective launch{};
+    launch.ep_group_id     = cfg.ep_group_id;
+    launch.launch_plan_id  = first_plan.plan_id;
+    launch.has_launch_plan = true;
+    launch.launch_plan     = first_plan;
+    rt.on_step_begin(4, 128, std::span(&launch, 1));
+    rt.inject_observed_step_for_test(hits, valid, 128);
+    auto ready_ack = rt.on_step_end(4);
+    for (U32 s = 5; !ready_ack.ready_plan_id && s < 10; ++s) {
+        rt.on_step_begin(s, 128, {});
+        rt.inject_observed_step_for_test(hits, valid, 128);
+        ready_ack = rt.on_step_end(s);
+    }
+    REQUIRE(ready_ack.ready_plan_id == first_plan.plan_id);
+    EplbStepDirective commit{};
+    commit.ep_group_id    = cfg.ep_group_id;
+    commit.commit_plan_id = first_plan.plan_id;
+    rt.on_step_begin(10, 128, std::span(&commit, 1));
+    rt.inject_observed_step_for_test(hits, valid, 128);
+    const auto ack2 = rt.on_step_end(10);
+    REQUIRE(ack2.has_proposed_plan);
+    CHECK(ack2.proposed_plan.layer_id == 1U);
+    CHECK(rt.stats().plans_proposed == 2U);
+    std::filesystem::remove_all(cfg.config.calib_cache_dir);
+}
 } // namespace

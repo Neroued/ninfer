@@ -229,7 +229,7 @@ struct EplbRuntime::Impl {
     std::vector<Layer> layers;
     U32 experts = 0, bank_stride = 0, sample_width = 0, bank = 0, batch = 0, snap_count = 0,
         step_tokens = 0, peak_tokens_seen = 0, readback_slot = 0, token_ring_pos = 0,
-        last_uploaded_tokens = UINT32_MAX, calib_exchange_seq = 0;
+        last_uploaded_tokens = UINT32_MAX, calib_exchange_seq = 0, awaiting_launch_steps = 0;
     double regime_split_tokens    = 0.0;
     double calibrated_slot_tax_us = 0.0;
     Storage global, hits, sample, sample_ring, sample_gathered, tokens_host;
@@ -431,7 +431,8 @@ struct EplbRuntime::Impl {
             ready_queue.clear();
             has_ready_plans.store(false, std::memory_order_release);
         }
-        bank = batch = snap_count = step_tokens = readback_slot = token_ring_pos = 0;
+        bank = batch = snap_count = step_tokens = readback_slot = token_ring_pos =
+            awaiting_launch_steps                                                = 0;
         last_uploaded_tokens                                                     = UINT32_MAX;
         for (auto& l : layers) l.samples.clear();
         clear(global.span, exec);
@@ -519,6 +520,15 @@ struct EplbRuntime::Impl {
     void propose_next(EplbAckState& ack) {
         if (pending || ack.has_proposed_plan || !has_ready_plans.load(std::memory_order_acquire))
             return;
+        // Avoid popping a second queued layer while a pipelined in-flight step waits
+        // for the coordinator to echo LaunchPlan for the first proposal.
+        if (awaiting_launch_steps > 0U) {
+            if (awaiting_launch_steps < 8U) {
+                ++awaiting_launch_steps;
+                return;
+            }
+            awaiting_launch_steps = 0U;
+        }
         std::lock_guard lock(plan_mu);
         while (!ready_queue.empty()) {
             auto plan = std::move(ready_queue.front());
@@ -527,6 +537,7 @@ struct EplbRuntime::Impl {
             plan.plan_id          = next_id++;
             ack.proposed_plan     = std::move(plan);
             ack.has_proposed_plan = true;
+            awaiting_launch_steps = 1U;
             ++stats.plans_proposed;
             break;
         }
@@ -669,7 +680,8 @@ struct EplbRuntime::Impl {
             if (pending || !d.launch_plan_id || d.launch_plan_id != d.launch_plan.plan_id ||
                 d.launch_plan.ep_group_id != cfg.ep_group_id)
                 throw std::logic_error("Inconsistent EPLB launch");
-            pending = d.launch_plan;
+            awaiting_launch_steps = 0U;
+            pending               = d.launch_plan;
             ready   = false;
             failed  = !channel ||
                      find_layer(pending->layer_id).placement.epoch + 1 != pending->target_epoch;

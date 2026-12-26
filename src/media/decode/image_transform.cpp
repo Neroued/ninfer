@@ -88,6 +88,7 @@ void resize_impl(decode::Image& input, int height, int width,
         if constexpr (FixedPoint) {
             return fixed_coefficients(in_n, out_n, pillow);
         } else {
+            (void)pillow;
             return coefficients<float>(in_n, out_n);
         }
     };

@@ -142,23 +142,45 @@ ExpertMatrixDeviceView device_weight_bank(const WeightBankView& bank) {
         const auto& g  = bank.parent->geometry;
         const auto& pm = bank.parent->prepared;
         const auto& r  = layout.region;
-        const auto matrix_rows = g.shape[g.shape.size() - 2];
-        if (r.rows != matrix_rows || (r.row_begin % matrix_rows) != 0U ||
-            (r.row_stride % matrix_rows) != 0U) {
-            throw std::invalid_argument(
-                "prepared device weight bank requires complete matrix entries");
+        if (g.shape.size() == 2U && pm.slice_kind == PreparedSliceKind::RowBlocked &&
+            pm.slice_rows > 0U && r.rows != g.shape[0]) {
+            if ((r.row_begin % pm.slice_rows) != 0U || (r.rows % pm.slice_rows) != 0U ||
+                (r.row_stride % pm.slice_rows) != 0U) {
+                throw std::invalid_argument(
+                    "prepared device weight bank requires slice_rows-aligned row entries");
+            }
+            const auto first_blk = r.row_begin / pm.slice_rows;
+            const auto step_blk  = r.row_stride / pm.slice_rows;
+            out.codes        = bank.parent->data + pm.code_offset + first_blk * pm.block_code_bytes;
+            out.high         = nullptr;
+            out.scales       = pm.scale_bytes
+                                   ? (bank.parent->data + pm.scale_offset +
+                                      first_blk * pm.block_scale_bytes)
+                                   : nullptr;
+            out.code_stride  = step_blk * pm.block_code_bytes;
+            out.high_stride  = 0U;
+            out.scale_stride = step_blk * pm.block_scale_bytes;
+            out.prepared     = pm;
+        } else {
+            const auto matrix_rows = g.shape[g.shape.size() - 2];
+            if (r.rows != matrix_rows || (r.row_begin % matrix_rows) != 0U ||
+                (r.row_stride % matrix_rows) != 0U) {
+                throw std::invalid_argument(
+                    "prepared device weight bank requires complete matrix entries");
+            }
+            const auto first_expert = r.row_begin / matrix_rows;
+            const auto expert_step  = r.row_stride / matrix_rows;
+            out.codes        = bank.parent->data + pm.code_offset + first_expert * pm.code_stride;
+            out.high         = nullptr;
+            out.scales       = pm.scale_bytes
+                                   ? (bank.parent->data + pm.scale_offset +
+                                      first_expert * pm.scale_stride)
+                                   : nullptr;
+            out.code_stride  = expert_step * pm.code_stride;
+            out.high_stride  = 0U;
+            out.scale_stride = expert_step * pm.scale_stride;
+            out.prepared     = pm;
         }
-        const auto first_expert = r.row_begin / matrix_rows;
-        const auto expert_step  = r.row_stride / matrix_rows;
-        out.codes        = bank.parent->data + pm.code_offset + first_expert * pm.code_stride;
-        out.high         = nullptr;
-        out.scales       = pm.scale_bytes
-                               ? (bank.parent->data + pm.scale_offset + first_expert * pm.scale_stride)
-                               : nullptr;
-        out.code_stride  = expert_step * pm.code_stride;
-        out.high_stride  = 0U;
-        out.scale_stride = expert_step * pm.scale_stride;
-        out.prepared     = pm;
     } else {
         out.codes        = bank.plane(layout.codes, 0).data;
         out.high         = bank.plane(layout.high, 0).data;

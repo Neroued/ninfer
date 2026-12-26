@@ -171,6 +171,7 @@ void EplbModelHost::initialize(const model::ModelLoadOptions& opt,
     cfg.gpu_sku_fingerprint      = key.gpu_sku_fingerprint;
     cfg.kernel_build_fingerprint = key.kernel_build_fingerprint;
     cfg.has_cross_node_peers     = channel->has_cross_node_peers();
+    cfg.endpoint_exchange        = opt.endpoint_exchange;
     runtime_ = std::make_unique<eplb::EplbRuntime>(std::move(cfg), ep_group, std::move(channel),
                                                    nullptr, &dev_ctx);
     for (auto& layer : layers) (void)runtime_->register_layer(std::move(layer));

@@ -229,7 +229,7 @@ struct EplbRuntime::Impl {
     std::vector<Layer> layers;
     U32 experts = 0, bank_stride = 0, sample_width = 0, bank = 0, batch = 0, snap_count = 0,
         step_tokens = 0, peak_tokens_seen = 0, readback_slot = 0, token_ring_pos = 0,
-        last_uploaded_tokens = UINT32_MAX;
+        last_uploaded_tokens = UINT32_MAX, calib_exchange_seq = 0;
     double regime_split_tokens    = 0.0;
     double calibrated_slot_tax_us = 0.0;
     Storage global, hits, sample, sample_ring, sample_gathered, tokens_host;
@@ -350,7 +350,14 @@ struct EplbRuntime::Impl {
     CalibratedCurve calibrate(const EplbLayerRegistration& reg, ExecutionView exec) {
         CalibratedCurve curve;
         std::exception_ptr failure;
-        if (!group || !cfg.ep_rank) {
+        const bool host_bcast = cfg.endpoint_exchange && cfg.ep_size > 1U;
+        const U32 exchange_id = cfg.ep_group_id + 0x50000000U + 2U * calib_exchange_seq++;
+        if (host_bcast) {
+            // Quiesce all peer ranks on host before rank 0 times GPU 0 so no peer
+            // setup or device collective spin-polling perturbs calibration latency.
+            (void)cfg.endpoint_exchange(exchange_id, cfg.ep_size, cfg.ep_rank, {}, 120000);
+        }
+        if (cfg.ep_rank == 0U || (!host_bcast && !group)) {
             try {
                 const CalibCacheKey key{
                     cfg.gpu_sku_fingerprint, cfg.ep_size,   cfg.etp_size,
@@ -377,9 +384,19 @@ struct EplbRuntime::Impl {
                 curve   = {};
             }
         }
-        if (group) {
-            // Also broadcast the invalid sentinel on a root error so peers cannot hang in startup.
-            static_assert(std::is_trivially_copyable_v<CalibratedCurve>);
+        static_assert(std::is_trivially_copyable_v<CalibratedCurve>);
+        if (host_bcast) {
+            // Broadcast over the host bootstrap channel (peers sleep in poll() with
+            // zero GPU/PCIe noise). Also sends the invalid sentinel on root failure.
+            const auto local_bytes =
+                !cfg.ep_rank ? std::as_bytes(std::span(&curve, 1)) : std::span<const std::byte>{};
+            const auto all =
+                cfg.endpoint_exchange(exchange_id + 1U, cfg.ep_size, cfg.ep_rank, local_bytes, 120000);
+            if (all.empty() || all[0].size() != sizeof(curve))
+                throw std::runtime_error("EPLB calibration broadcast size mismatch");
+            std::memcpy(&curve, all[0].data(), sizeof(curve));
+        } else if (group) {
+            // Fallback for unit tests with a mock CollectiveGroup and no host exchange.
             Storage payload, stage;
             payload.allocate(ctx, sizeof(curve));
             stage.allocate(ctx, sizeof(curve), true);

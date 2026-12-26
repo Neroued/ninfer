@@ -50,6 +50,7 @@ struct EplbRuntimeConfig {
     std::string kernel_build_fingerprint;
     bool has_cross_node_peers      = false;
     std::uint32_t max_routed_tokens_per_call = 0; // Zero means full step.
+    TransferChannelConfig::EndpointExchangeFn endpoint_exchange; // Optional host rendezvous for silent startup calibration.
 };
 
 // Calibration backend hook (production GPU 3-probe cold calibrator or mock in pure-CPU unit tests).

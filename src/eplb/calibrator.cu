@@ -84,15 +84,18 @@ public:
         ops::ActivationPacketPlan activation_plan{};
         const auto available = device_memory_snapshot(dev).available_bytes();
         U32 cap              = local.size();
+        U32 t_cap            = std::max<U32>(4096U, (cap * kProbeAnchors.back() + k - 1) / k);
         std::size_t ws_bytes;
-        // Hold T fixed while varying active experts. Otherwise routing overhead
-        // and token-dependent dispatch changes enter the fitted marginal cost.
-        // At the smallest anchor allow one assignment per global expert.
+        // Hold T fixed across the expert grid at each anchor n, sized to the global
+        // batch ceil(E * n / K) so T-aware MoE dispatchers select the same kernel
+        // bucket as live EP execution (bounded by t_cap).
         auto probe_tokens = [&](U32 n) {
-            return std::max({8U, (experts + k - 1) / k, n, (cap * n + k - 1) / k});
+            const U32 min_t = std::max({8U, (experts + k - 1) / k, n, (cap * n + k - 1) / k});
+            const U32 ideal = static_cast<U32>((std::uint64_t{experts} * n + k - 1) / k);
+            return std::max(min_t, std::min(ideal, t_cap));
         };
         U32 max_t;
-        // Reduce the whole grid together if the largest anchor would exhaust scratch.
+        // Reduce t_cap first, then the expert grid, if the largest anchor would exhaust scratch.
         for (;;) {
             max_t    = probe_tokens(kProbeAnchors.back());
             ws_bytes = ops::routed_moe_workspace_capacity_bytes(spec, {}, subset.kind, DType::BF16,
@@ -113,7 +116,15 @@ public:
                 ws_bytes + control_bytes + activation_plan.packet_bytes +
                 std::size_t(max_t) *
                     (4 * sig.hidden_size + (routed_packet ? packet_plan.bytes_per_token : 8 * k));
-            if (needed <= available || cap <= std::min<std::size_t>(5, local.size())) break;
+            if (needed <= available) break;
+            const U32 min_max_t =
+                std::max({8U, (experts + k - 1) / k, kProbeAnchors.back(),
+                          (cap * kProbeAnchors.back() + k - 1) / k});
+            if (t_cap > min_max_t) {
+                t_cap = std::max(min_max_t, t_cap / 2);
+                continue;
+            }
+            if (cap <= std::min<std::size_t>(5, local.size())) break;
             cap = std::max(5U, cap / 2);
         }
         DeviceBuffer scratch(dev, ws_bytes);
@@ -196,6 +207,7 @@ public:
             }
             ExecutionGraph graph;
             graph.capture(exec, [&] {
+                timer.start_external();
                 if (routed_packet)
                     ops::routed_moe(packet, spec, weights, subset, {}, ops::MoeEpilogue::Write, ty,
                                     ws, exec);
@@ -205,8 +217,10 @@ public:
                 else
                     ops::routed_moe(tx, spec, weights, route, subset, {}, ops::MoeEpilogue::Write,
                                     ty, ws, exec);
+                timer.record_stop_external();
             });
             graph.launch(exec);
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
             // A noisy anchor can move the 1.6x split across an entire plateau.
             std::array<double, 7> times{};
             for (auto& us : times) {
@@ -214,9 +228,9 @@ public:
                     reinterpret_cast<const uint4*>(eviction.data()), bytes / sizeof(uint4),
                     reinterpret_cast<unsigned*>(sink.data()));
                 CUDA_CHECK(cudaGetLastError());
-                timer.start();
                 graph.launch(exec);
-                us = timer.stop_ms() * 1000.;
+                CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+                us = timer.elapsed_ms() * 1000.;
             }
             std::sort(times.begin(), times.end());
             return times[times.size() / 2];

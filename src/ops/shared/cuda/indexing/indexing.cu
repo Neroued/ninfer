@@ -321,6 +321,117 @@ __global__ void extract_inner_slice_kernel(const std::uint8_t* __restrict__ src,
     }
 }
 
+__device__ __forceinline__ void decode_vision_unfold_patches(const std::int32_t* __restrict__ grid_hw,
+                                                             int num_images, int out_tok,
+                                                             std::int64_t* __restrict__ s_patch) {
+    std::int64_t in_base  = 0;
+    std::int64_t out_base = 0;
+    int gh = 0, gw = 0, oh = 0, ow = 0;
+    bool found = false;
+    for (int img = 0; img < num_images; ++img) {
+        const int h              = grid_hw[img * 2];
+        const int w              = grid_hw[img * 2 + 1];
+        const int oh_n           = (h + 2) / 3;
+        const int ow_n           = (w + 2) / 3;
+        const std::int64_t out_n = static_cast<std::int64_t>(oh_n) * ow_n;
+        if (out_tok < out_base + out_n) {
+            const int local = static_cast<int>(out_tok - out_base);
+            oh              = local / ow_n;
+            ow              = local - oh * ow_n;
+            gh              = h;
+            gw              = w;
+            found           = true;
+            break;
+        }
+        in_base += static_cast<std::int64_t>(h) * w;
+        out_base += out_n;
+    }
+#pragma unroll
+    for (int k = 0; k < 9; ++k) {
+        const int ih = oh * 3 + (k / 3);
+        const int iw = ow * 3 + (k % 3);
+        s_patch[k]   = (found && ih < gh && iw < gw)
+                           ? (in_base + static_cast<std::int64_t>(ih) * gw + iw)
+                           : -1LL;
+    }
+}
+
+// Fast vectorized 3x3 unfold for C % 8 == 0 & 16-byte aligned pointers:
+//   9 warps (288 threads) load 9 neighbor slices of up to 256 BF16 via coalesced 128-bit loads,
+//   transpose into [chunk_c, 9] in SMEM, and emit 100% coalesced 128-bit stores to out.
+__launch_bounds__(288, 5) __global__
+    void vision_unfold_3x3_vec8_kernel(const std::uint16_t* __restrict__ patch_hidden,
+                                       const std::int32_t* __restrict__ grid_hw,
+                                       std::uint16_t* __restrict__ out, int C, int num_images,
+                                       int c_tiles) {
+    constexpr int kChunkC = 256;
+    const int tid         = static_cast<int>(threadIdx.x);
+    const int warp        = tid >> 5;
+    const int lane        = tid & 31;
+    const int out_tok     = static_cast<int>(blockIdx.x) / c_tiles;
+    const int c_tile      = static_cast<int>(blockIdx.x) - out_tok * c_tiles;
+    const int c_base      = c_tile * kChunkC;
+    const int rem_c       = min(kChunkC, C - c_base);
+
+    __shared__ std::int64_t s_patch[9];
+    __shared__ __align__(16) std::uint16_t smem[kChunkC * 9];
+
+    if (tid == 0) { decode_vision_unfold_patches(grid_hw, num_images, out_tok, s_patch); }
+    __syncthreads();
+
+    const int c_off = lane * 8;
+    if (c_off < rem_c) {
+        const std::int64_t p = s_patch[warp];
+        uint4 v              = make_uint4(0U, 0U, 0U, 0U);
+        if (p >= 0) {
+            const auto* src_ptr =
+                patch_hidden + p * static_cast<std::int64_t>(C) + c_base + c_off;
+            v = *reinterpret_cast<const uint4*>(src_ptr);
+        }
+        std::uint16_t* dst_sm = smem + c_off * 9 + warp;
+        dst_sm[0 * 9]         = static_cast<std::uint16_t>(v.x & 0xFFFFU);
+        dst_sm[1 * 9]         = static_cast<std::uint16_t>(v.x >> 16);
+        dst_sm[2 * 9]         = static_cast<std::uint16_t>(v.y & 0xFFFFU);
+        dst_sm[3 * 9]         = static_cast<std::uint16_t>(v.y >> 16);
+        dst_sm[4 * 9]         = static_cast<std::uint16_t>(v.z & 0xFFFFU);
+        dst_sm[5 * 9]         = static_cast<std::uint16_t>(v.z >> 16);
+        dst_sm[6 * 9]         = static_cast<std::uint16_t>(v.w & 0xFFFFU);
+        dst_sm[7 * 9]         = static_cast<std::uint16_t>(v.w >> 16);
+    }
+    __syncthreads();
+
+    const int out_vecs = (rem_c * 9) >> 3;
+    if (tid < out_vecs) {
+        const uint4 v = reinterpret_cast<const uint4*>(smem)[tid];
+        std::uint16_t* dst_ptr =
+            out + static_cast<std::int64_t>(out_tok) * (static_cast<std::int64_t>(C) * 9) +
+            static_cast<std::int64_t>(c_base) * 9 + static_cast<std::int64_t>(tid) * 8;
+        *reinterpret_cast<uint4*>(dst_ptr) = v;
+    }
+}
+
+__global__ void vision_unfold_3x3_scalar_kernel(const std::uint16_t* __restrict__ patch_hidden,
+                                                const std::int32_t* __restrict__ grid_hw,
+                                                std::uint16_t* __restrict__ out, int C,
+                                                int num_images) {
+    const int tid     = static_cast<int>(threadIdx.x);
+    const int out_tok = static_cast<int>(blockIdx.x);
+
+    __shared__ std::int64_t s_patch[9];
+    if (tid == 0) { decode_vision_unfold_patches(grid_hw, num_images, out_tok, s_patch); }
+    __syncthreads();
+
+    const std::int64_t total_elems = static_cast<std::int64_t>(C) * 9;
+    std::uint16_t* dst             = out + static_cast<std::int64_t>(out_tok) * total_elems;
+    for (std::int64_t idx = tid; idx < total_elems; idx += static_cast<std::int64_t>(blockDim.x)) {
+        const std::int64_t c = idx / 9;
+        const int k          = static_cast<int>(idx - c * 9);
+        const std::int64_t p = s_patch[k];
+        dst[idx]             = (p >= 0) ? patch_hidden[p * static_cast<std::int64_t>(C) + c]
+                                        : static_cast<std::uint16_t>(0U);
+    }
+}
+
 } // namespace
 
 void scatter(const Tensor& source, const Tensor& indices, Tensor& destination,
@@ -858,7 +969,26 @@ void vision_unfold_3x3(const Tensor& patch_hidden, const Tensor& grid_hw, Tensor
     if (!exec.valid()) { throw std::invalid_argument("vision_unfold_3x3: invalid ExecutionView"); }
     common::validate_vision_unfold_3x3(patch_hidden, grid_hw, out, exec.device_id());
     if (grid_hw.data == nullptr) { return; }
-    throw std::runtime_error("vision_unfold_3x3: not yet implemented");
+    const int C                = patch_hidden.ne[0];
+    const int num_images       = grid_hw.ne[1];
+    const int total_out_tokens = out.ne[1];
+    const auto* src_ptr        = static_cast<const std::uint16_t*>(patch_hidden.data);
+    const auto* hw_ptr         = static_cast<const std::int32_t*>(grid_hw.data);
+    auto* out_ptr              = static_cast<std::uint16_t*>(out.data);
+    const auto stream          = cuda_stream_of(exec);
+
+    const bool vec8_ok = (C % 8 == 0) && common::is_aligned_ptr(src_ptr, 16) &&
+                         common::is_aligned_ptr(out_ptr, 16);
+    if (vec8_ok) {
+        const int c_tiles             = (C + 255) / 256;
+        const std::int64_t total_ctas = static_cast<std::int64_t>(total_out_tokens) * c_tiles;
+        vision_unfold_3x3_vec8_kernel<<<static_cast<unsigned>(total_ctas), 288, 0, stream>>>(
+            src_ptr, hw_ptr, out_ptr, C, num_images, c_tiles);
+    } else {
+        vision_unfold_3x3_scalar_kernel<<<static_cast<unsigned>(total_out_tokens), 256, 0, stream>>>(
+            src_ptr, hw_ptr, out_ptr, C, num_images);
+    }
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace ninfer::ops

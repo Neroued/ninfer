@@ -758,7 +758,15 @@ TEST_CASE("indexing: vision_unfold_3x3 bit-exact C-order [C, 3, 3] single/multi-
         {1024, {13, 14}, true},                                    // Non-divisible right+bottom pad + Graph
         {1024, {1, 1, 2, 5, 7, 3, 27, 35, 64, 64}, true},          // Multi-image mixed shapes
         {17, {4, 5, 3, 2}, false},                                 // Non-vectorized odd C fallback
+        {8, {1, 1, 3, 1, 1, 3, 3, 3}, false},                      // Min vec8 boundary grids
+        {264, {5, 7, 6, 6}, true},                                 // Chunk + partial vec8 tail + Graph
     };
+
+    // All-empty tensors must be an explicit no-op.
+    {
+        Tensor empty_in{}, empty_hw{}, empty_out{};
+        CHECK_NOTHROW(vision_unfold_3x3(empty_in, empty_hw, empty_out, exec));
+    }
 
     for (const auto& tc : cases) {
         const std::int32_t num_images = static_cast<std::int32_t>(tc.grid_hw.size() / 2);

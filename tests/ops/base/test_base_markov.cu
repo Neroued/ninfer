@@ -507,6 +507,90 @@ TEST_CASE("DSpark fused markov_logits_candidates lookup with strided prev_tokens
 
     CHECK(download<std::uint16_t>(emb_out_buf) == exp_emb);
     CHECK(download<std::uint64_t>(out_fused_buf) == download<std::uint64_t>(out_ref_buf));
+
+    // Additional edge coverage: Generic rank=13, parts==1 (V_local=128), B=1/16/32 (Warp+MMA),
+    // FP32 base_logits, Keys/KeysWithLse/KeysWithLogprobLse, null/empty embed_out, greedy null configs,
+    // and positive+negative poisoned prev_tokens on inactive rows.
+    struct FusedEdgeCase {
+        int v_local;
+        int rank;
+        int batch;
+        int cap;
+        CandidateFormat fmt;
+        bool fp32;
+        bool null_cfg;
+        bool write_eout;
+        bool pass_empty_eout;
+    };
+    const std::vector<FusedEdgeCase> edge_cases = {
+        {128, 256, 1, 1, CandidateFormat::Keys, false, true, true, false},
+        {512, 13, 4, 20, CandidateFormat::KeysWithLse, true, false, true, false},
+        {512, 256, 16, 20, CandidateFormat::KeysWithLogprobLse, false, false, true, false},
+        {512, 256, 32, 20, CandidateFormat::KeysWithLse, false, false, false, true},
+        {512, 256, 19, 1, CandidateFormat::Keys, true, true, false, false},
+    };
+    for (const auto& ec : edge_cases) {
+        INFO("V=" << ec.v_local << " rank=" << ec.rank << " B=" << ec.batch << " cap=" << ec.cap
+                  << " fmt=" << int(ec.fmt) << " fp32=" << ec.fp32);
+        const int vf = 1024;
+        auto tbl     = make_test_weight(dev, QType::BF16, vf, ec.rank, 711 ^ ec.batch);
+        auto hd      = make_test_weight(dev, QType::BF16, ec.v_local, ec.rank, 712 ^ ec.batch);
+        auto b_bf16  = make_host_bf16(ec.v_local * ec.batch, 713 ^ ec.batch);
+        auto b_f32   = make_host_f32(ec.v_local * ec.batch, 714 ^ ec.batch);
+        std::vector<int> dr(D * ec.batch, 0), lv(ec.batch, 1);
+        if (ec.batch > 1) { lv[0] = 0; }
+        if (ec.batch > 3) { lv[ec.batch - 1] = 0; }
+        for (int b = 0; b < ec.batch; ++b) {
+            for (int s = 0; s < D; ++s) { dr[b * D + s] = (b * 29 + s * 17) % vf; }
+            if (!lv[b]) { dr[b * D + (step - 1)] = (b == 0) ? -123456 : 99999999; }
+        }
+        const auto* t_u16 = reinterpret_cast<const std::uint16_t*>(tbl.host_bytes.data());
+        std::vector<std::uint16_t> ee(ec.rank * ec.batch, 0U);
+        for (int b = 0; b < ec.batch; ++b) {
+            if (!lv[b]) { continue; }
+            const int tok = dr[b * D + (step - 1)];
+            std::copy_n(t_u16 + static_cast<std::size_t>(tok) * ec.rank, ec.rank,
+                        ee.data() + b * ec.rank);
+        }
+        std::vector<SamplingConfig> cf(ec.batch);
+        for (int b = 0; b < ec.batch; ++b) {
+            cf[b].temperature   = (ec.cap == 1 || b % 3 == 0) ? 0.0F : 0.75F;
+            cf[b].top_k         = 20;
+            cf[b].logprob_top_k = 5;
+        }
+        auto db_e = ec.fp32 ? upload(b_f32) : upload(b_bf16);
+        auto dd_e = upload(dr), dl_e = upload(lv), dc_e = upload(cf), de_e = upload(ee);
+        Tensor bt(db_e.span(), ec.fp32 ? DType::FP32 : DType::BF16, {ec.v_local, ec.batch});
+        Tensor dt(dd_e.span(), DType::I32, {D, ec.batch});
+        Tensor lt(dl_e.span(), DType::I32, {ec.batch});
+        Tensor ert(de_e.span(), DType::BF16, {ec.rank, ec.batch});
+        Tensor ps(static_cast<std::int32_t*>(dt.data) + (step - 1), MemoryKind::Device,
+                  dev.device_id(), DType::I32, {ec.batch});
+        ps.nb[0] = static_cast<std::int64_t>(D) * 4;
+        const int w_e  = ec.cap + (ec.fmt != CandidateFormat::Keys ? 1 : 0);
+        const auto wsb = markov_logits_candidates_workspace_capacity_bytes(ec.v_local, ec.batch,
+                                                                           ec.cap, ec.fmt);
+        DeviceBuffer wsb_buf(0, std::max<std::size_t>(256, wsb));
+        DeviceBuffer or_buf(0, sizeof(std::int64_t) * w_e * ec.batch);
+        DeviceBuffer of_buf(0, sizeof(std::int64_t) * w_e * ec.batch);
+        DeviceBuffer eo_buf(0, sizeof(std::uint16_t) * ec.rank * ec.batch);
+        memset_sync(eo_buf.data(), 0xCC, eo_buf.size());
+        Tensor or_t(or_buf.span(), DType::I64, {w_e, 1, ec.batch});
+        Tensor of_t(of_buf.span(), DType::I64, {w_e, 1, ec.batch});
+        Tensor eo_t(eo_buf.span(), DType::BF16, {ec.rank, ec.batch});
+        Tensor empty_t{};
+        Tensor* eo_ptr = ec.write_eout ? &eo_t : (ec.pass_empty_eout ? &empty_t : nullptr);
+        WorkspaceArena wsa(wsb_buf.span());
+        const SamplingConfig* cp =
+            ec.null_cfg ? nullptr : reinterpret_cast<const SamplingConfig*>(dc_e.data());
+        markov_logits_candidates(bt, ert, hd.weight, 0, vf, cp, dt, step, lt, ec.fmt, or_t, wsa,
+                                 exec);
+        markov_logits_candidates(bt, ps, tbl.weight, hd.weight, 0, vf, cp, dt, step, lt, ec.fmt,
+                                 of_t, eo_ptr, wsa, exec);
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+        CHECK(download<std::uint64_t>(of_buf) == download<std::uint64_t>(or_buf));
+        if (ec.write_eout) { CHECK(download<std::uint16_t>(eo_buf) == ee); }
+    }
 }
 
 TEST_CASE("DSpark sample_proposal_candidates matches CPU reference across R=1..16 & 200K exact verify") {
@@ -575,6 +659,55 @@ TEST_CASE("DSpark sample_proposal_candidates matches CPU reference across R=1..1
                     const std::size_t off = (static_cast<std::size_t>(b) * D + step) * k_q + k;
                     CHECK(got_i[off] == ref.candidate_ids[b * k_q + k]);
                     CHECK(std::abs(got_q[off] - ref.proposal_probs[b * k_q + k]) < 2e-5F);
+                }
+            }
+        }
+    }
+
+    // 1b. Edge cases: configs==nullptr (pure greedy, empty base_positions), empty step_nonces & live_rows,
+    // KeysWithLogprobLse, cap=1, k_q=39 (>32), all-masked empty support, and multi-step non-clobbering.
+    {
+        constexpr int eb = 5, ed = 4, ekq = 39;
+        std::vector<std::uint64_t> keys_g(static_cast<std::size_t>(2) * eb * 2, 0ULL);
+        for (int b = 0; b < eb; ++b) {
+            if (b == 2) { continue; } // Empty support: all keys zero -> draft = -1
+            keys_g[(0 * eb + b) * 2 + 0] = pack_candidate_order_key(1.5F + 0.1F * b, b * 10 + 1);
+            keys_g[(1 * eb + b) * 2 + 0] = pack_candidate_order_key(2.0F - 0.2F * b, b * 10 + 2);
+        }
+        auto dk = upload(keys_g);
+        DeviceBuffer dd_e(0, sizeof(int) * ed * eb), di_e(0, sizeof(int) * ekq * ed * eb),
+            dq_e(0, sizeof(float) * ekq * ed * eb);
+        std::vector<int> init_d(ed * eb, 777), init_i(ekq * ed * eb, 888);
+        std::vector<float> init_q(ekq * ed * eb, 0.5F);
+        dd_e.copy_from_host(init_d.data(), dd_e.size());
+        di_e.copy_from_host(init_i.data(), di_e.size());
+        dq_e.copy_from_host(init_q.data(), dq_e.size());
+        Tensor t_k(dk.span(), DType::I64, {2, 1, eb, 2});
+        Tensor t_d(dd_e.span(), DType::I32, {ed, eb});
+        Tensor t_i(di_e.span(), DType::I32, {ekq, ed, eb});
+        Tensor t_q(dq_e.span(), DType::FP32, {ekq, ed, eb});
+        sample_proposal_candidates(t_k, CandidateFormat::KeysWithLogprobLse, nullptr, {}, {}, 2, {},
+                                   t_d, t_i, t_q, exec);
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+        const auto gd = download<int>(dd_e);
+        const auto gi = download<int>(di_e);
+        const auto gq = download<float>(dq_e);
+        const auto ref_g = reference_sample_proposal_f64(keys_g, 2, eb, 2,
+                                                         CandidateFormat::KeysWithLogprobLse, {},
+                                                         {}, {}, 2, {}, ekq);
+        for (int b = 0; b < eb; ++b) {
+            for (int s = 0; s < ed; ++s) {
+                if (s != 2) {
+                    CHECK(gd[b * ed + s] == 777);
+                    CHECK(gi[(b * ed + s) * ekq] == 888);
+                    CHECK(gq[(b * ed + s) * ekq] == 0.5F);
+                } else {
+                    CHECK(gd[b * ed + s] == ref_g.drafts[b]);
+                    for (int k = 0; k < ekq; ++k) {
+                        const std::size_t off = (static_cast<std::size_t>(b) * ed + s) * ekq + k;
+                        CHECK(gi[off] == ref_g.candidate_ids[b * ekq + k]);
+                        CHECK(gq[off] == ref_g.proposal_probs[b * ekq + k]);
+                    }
                 }
             }
         }

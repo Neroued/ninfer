@@ -6,6 +6,11 @@ target_link_libraries(ninfer_replica_router
   PRIVATE ninfer_internal_containers
 )
 ninfer_apply_warnings(ninfer_replica_router)
+ninfer_assert_no_compile_dependency(ninfer_replica_router
+  ninfer_gpu_runtime
+  ninfer_gpu_internal
+  ninfer_ops_target_hw
+  ninfer_ops_common)
 
 add_library(ninfer_router_service STATIC
   router_server.cpp
@@ -15,3 +20,8 @@ target_link_libraries(ninfer_router_service
   PRIVATE ninfer_internal_containers
 )
 ninfer_apply_warnings(ninfer_router_service)
+ninfer_assert_no_compile_dependency(ninfer_router_service
+  ninfer_gpu_runtime
+  ninfer_gpu_internal
+  ninfer_ops_target_hw
+  ninfer_ops_common)

@@ -14,3 +14,8 @@ target_link_libraries(ninfer_engine
   PRIVATE ninfer_internal_containers
 )
 ninfer_apply_warnings(ninfer_engine)
+ninfer_assert_no_compile_dependency(ninfer_engine
+  ninfer_gpu_runtime
+  ninfer_gpu_internal
+  ninfer_ops_target_hw
+  ninfer_ops_common)

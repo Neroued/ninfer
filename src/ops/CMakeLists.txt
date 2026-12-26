@@ -47,7 +47,8 @@ add_library(ninfer_ops_moe_cpu STATIC
 target_include_directories(ninfer_ops_moe_cpu
   PRIVATE "${PROJECT_SOURCE_DIR}/src/ops")
 target_link_libraries(ninfer_ops_moe_cpu
-  PUBLIC ninfer_ops_common ninfer_base)
+  PUBLIC ninfer_base
+  PRIVATE ninfer_ops_common)
 ninfer_apply_warnings(ninfer_ops_moe_cpu)
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
   set_source_files_properties(cpu/moe/avx2_kernels.cpp

@@ -59,6 +59,11 @@ target_link_libraries(ninfer_frontends PUBLIC
   ninfer_protocol
 )
 ninfer_apply_warnings(ninfer_frontends)
+ninfer_assert_no_compile_dependency(ninfer_frontends
+  ninfer_gpu_runtime
+  ninfer_gpu_internal
+  ninfer_ops_target_hw
+  ninfer_ops_common)
 
 # Serve-only companion library for model-native XGrammar tool constraints (never linked by ninfer-router).
 add_library(ninfer_frontend_grammar STATIC
@@ -87,3 +92,8 @@ target_link_libraries(ninfer_frontend_grammar
     ninfer_xgrammar
 )
 ninfer_apply_warnings(ninfer_frontend_grammar)
+ninfer_assert_no_compile_dependency(ninfer_frontend_grammar
+  ninfer_gpu_runtime
+  ninfer_gpu_internal
+  ninfer_ops_target_hw
+  ninfer_ops_common)

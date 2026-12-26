@@ -1,7 +1,7 @@
 # Initialize per-target hardware profile and capability metadata library: ninfer_ops_target_hw.
-# Linked PUBLIC by ops domains so tests/benches can query physical chip roofline and supported formats
-# without hardcoding vendor/SM tables. EXTRA_PRIVATE_LIBS (e.g. ninfer_gpu_internal) stay strictly
-# PRIVATE and never leak into L2-L5 compile closures.
+# Linked PRIVATE by ops domains and exported to ninfer_ops_test_support so L1 ops, tests, and
+# benches can query physical chip roofline and supported formats without leaking src/ops headers
+# or capability queries into L2-L5 compile closures.
 function(ninfer_init_ops_target)
   cmake_parse_arguments(PARSE_ARGV 0 OPS "" "HW_PROFILE_SOURCE" "EXTRA_PRIVATE_LIBS")
   if(NOT OPS_HW_PROFILE_SOURCE)
@@ -14,6 +14,9 @@ function(ninfer_init_ops_target)
     PRIVATE ${OPS_EXTRA_PRIVATE_LIBS})
   ninfer_apply_target_private_defines(ninfer_ops_target_hw)
   ninfer_apply_warnings(ninfer_ops_target_hw)
+  if(TARGET ninfer_ops_test_support)
+    target_link_libraries(ninfer_ops_test_support PUBLIC ninfer_ops_target_hw)
+  endif()
 endfunction()
 
 # Register one modular L1 op domain library: ninfer_ops_<NAME>
@@ -43,8 +46,8 @@ function(ninfer_add_ops_domain)
 
     add_library(${_domain_lib} STATIC ${OPS_HOST_SOURCES})
     target_link_libraries(${_domain_lib}
-      PUBLIC ninfer_headers ninfer_device ninfer_artifact ninfer_ops_target_hw
-      PRIVATE ninfer_ops_common ${_kernel_lib} ninfer_gpu_internal ninfer_gpu_driver ${OPS_EXTRA_PRIVATE_LIBS})
+      PUBLIC ninfer_headers ninfer_device ninfer_artifact
+      PRIVATE ninfer_ops_common ninfer_ops_target_hw ${_kernel_lib} ninfer_gpu_internal ninfer_gpu_driver ${OPS_EXTRA_PRIVATE_LIBS})
     ninfer_apply_target_private_defines(${_domain_lib})
     ninfer_apply_warnings(${_domain_lib})
   else()
@@ -53,8 +56,8 @@ function(ninfer_add_ops_domain)
     endif()
     add_library(${_domain_lib} STATIC ${OPS_NON_RDC_SOURCES})
     target_link_libraries(${_domain_lib}
-      PUBLIC ninfer_headers ninfer_device ninfer_artifact ninfer_ops_target_hw
-      PRIVATE ninfer_ops_common ninfer_gpu_internal ninfer_gpu_driver ${OPS_EXTRA_PRIVATE_LIBS})
+      PUBLIC ninfer_headers ninfer_device ninfer_artifact
+      PRIVATE ninfer_ops_common ninfer_ops_target_hw ninfer_gpu_internal ninfer_gpu_driver ${OPS_EXTRA_PRIVATE_LIBS})
     ninfer_gpu_non_rdc_archive(${_domain_lib})
     ninfer_apply_target_private_defines(${_domain_lib})
     ninfer_apply_warnings(${_domain_lib})

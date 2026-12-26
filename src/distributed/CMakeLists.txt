@@ -16,3 +16,8 @@ target_link_libraries(ninfer_distributed
     ninfer_net
   PRIVATE ninfer_eplb_core)
 ninfer_apply_warnings(ninfer_distributed)
+ninfer_assert_no_compile_dependency(ninfer_distributed
+  ninfer_gpu_runtime
+  ninfer_gpu_internal
+  ninfer_ops_target_hw
+  ninfer_ops_common)

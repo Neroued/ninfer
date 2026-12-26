@@ -28,6 +28,8 @@ if(TARGET ninfer_ops_base AND TARGET ninfer_ops_linear AND TARGET ninfer_ops_moe
   ninfer_assert_no_compile_dependency(ninfer_models_common
     ninfer_gpu_runtime
     ninfer_gpu_internal
+    ninfer_ops_target_hw
+    ninfer_ops_common
   )
 
   ninfer_assert_no_link_dependency(ninfer_models_common
@@ -54,6 +56,19 @@ if(TARGET ninfer_ops_base AND TARGET ninfer_ops_linear AND TARGET ninfer_ops_moe
         ninfer_media
         ninfer_ops_attention)
     ninfer_apply_warnings(ninfer_qwen_vision)
+    ninfer_assert_no_compile_dependency(ninfer_qwen_vision
+      ninfer_gpu_runtime
+      ninfer_gpu_internal
+      ninfer_ops_target_hw
+      ninfer_ops_common)
+    ninfer_assert_no_link_dependency(ninfer_qwen_vision
+      ninfer_engine
+      ninfer_frontends
+      ninfer_protocol
+      ninfer_grammar
+      ninfer_distributed
+      ninfer_serve
+      ninfer_net)
 
     if(TARGET ninfer_ops_residual)
       add_library(ninfer_models_dflash STATIC
@@ -70,7 +85,9 @@ if(TARGET ninfer_ops_base AND TARGET ninfer_ops_linear AND TARGET ninfer_ops_moe
       ninfer_apply_warnings(ninfer_models_dflash)
       ninfer_assert_no_compile_dependency(ninfer_models_dflash
         ninfer_gpu_runtime
-        ninfer_gpu_internal)
+        ninfer_gpu_internal
+        ninfer_ops_target_hw
+        ninfer_ops_common)
       ninfer_assert_no_link_dependency(ninfer_models_dflash
         ninfer_engine
         ninfer_frontends

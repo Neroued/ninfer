@@ -44,8 +44,7 @@ void bench_mhc_suite(const DeviceContext& dev, const BenchCfg& cfg, const L2Flus
                       .branch_epsilon             = 1.e-20F,
                       .pre_epsilon                = 0.F,
                       .sinkhorn_epsilon           = 1.e-20F,
-                      .sinkhorn_iters             = 20,
-                      .round_pre_collapse_to_bf16 = true};
+                      .sinkhorn_iters             = 20};
         DeviceBuffer scratch(dev.device_id(),
                              std::max({mhc_pre_workspace_capacity_bytes(g, 1, max_m),
                                        mhc_expand_pre_workspace_capacity_bytes(g, 1, max_m),
@@ -124,7 +123,6 @@ void bench_mhc_suite(const DeviceContext& dev, const BenchCfg& cfg, const L2Flus
                         mhc_post_mean_norm(tx, ty, prev, gamma.t, params.branch_epsilon,
                                            out.block_input, arena, exec,
                                            {.collapse_pre_mix = gates,
-                                            .round_collapse_to_bf16 = interleaved,
                                             .collapsed_pre_norm_out = interleaved ? &tt : nullptr});
                     });
         }

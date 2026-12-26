@@ -44,6 +44,8 @@ ninfer_apply_warnings(ninfer_glm5next)
 ninfer_assert_no_compile_dependency(ninfer_glm5next
   ninfer_gpu_runtime
   ninfer_gpu_internal
+  ninfer_ops_target_hw
+  ninfer_ops_common
 )
 
 ninfer_assert_no_link_dependency(ninfer_glm5next

@@ -13,3 +13,8 @@ target_link_libraries(ninfer_net
     Threads::Threads
 )
 ninfer_apply_warnings(ninfer_net)
+ninfer_assert_no_compile_dependency(ninfer_net
+  ninfer_gpu_runtime
+  ninfer_gpu_internal
+  ninfer_ops_target_hw
+  ninfer_ops_common)

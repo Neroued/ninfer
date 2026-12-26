@@ -25,6 +25,11 @@ if(TARGET ninfer_glm5next)
   target_compile_definitions(ninfer_runtime PRIVATE NINFER_HAS_MODEL_GLM5NEXT=1)
 endif()
 ninfer_apply_warnings(ninfer_runtime)
+ninfer_assert_no_compile_dependency(ninfer_runtime
+  ninfer_gpu_runtime
+  ninfer_gpu_internal
+  ninfer_ops_target_hw
+  ninfer_ops_common)
 
 add_library(ninfer_bench_stats STATIC common/bench_stats.cpp)
 target_include_directories(ninfer_bench_stats PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
@@ -57,6 +62,7 @@ ninfer_assert_no_link_dependency(ninfer-router
   ninfer_xgrammar
   ninfer_serve
   ninfer_runtime
+  ninfer_model_contract
   ninfer_weight_meta
   ninfer_device
   ninfer_artifact

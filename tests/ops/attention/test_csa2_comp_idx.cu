@@ -836,4 +836,397 @@ TEST_CASE("CSA2 4-slot ring ca_state speculative verify rollback, CoW and readon
         REQUIRE(snap_before == snap_after);
     }
 }
+
+TEST_CASE("CSA2 prefill MMA and L24 union-tile exactness across formats, CP, ragged and unsorted filters") {
+    DeviceContext dev(0);
+    const auto e = dev.execution_view();
+
+    // Use exact small integer values so Q/K quantization (both MXFP4 & FP8) is lossless
+    // and Top-K IDs + tie-breaking (prefer lower ID) match FP64 reference 100% deterministically.
+    constexpr int kSlots = 640; // 80 candidate blocks (each 8 slots) -> triggers compaction & topk
+    constexpr int kT     = 64;  // Triggers prefill_mma_kernel (T>=16) & prefill_l24_mma_kernel
+
+    for (auto f : {formats[0], formats[1]}) { // native_fp4_fp8 & fp8_g128_unified
+        CAPTURE(int(f.index_k_quant));
+        for (int cp : {1, 2, 4}) {
+            CAPTURE(cp);
+            const int rank = cp > 1 ? 1 : 0;
+            Pool m;
+            Track tr(m, f, 1, kSlots, cp, rank);
+            std::vector<double> k_all(kSlots * 128, 0.0);
+            std::vector<std::uint8_t> owned_mask(kSlots, 0);
+            for (int j = 0; j < kSlots; ++j) {
+                const bool own = ((j / 32) % cp) == rank;
+                owned_mask[j]  = own ? 1 : 0;
+                auto kv        = std::span(k_all).subspan(j * 128, 128);
+                // Distinct patterns + deliberate ties (j % 17 == 0) to verify lower-ID tie-breaking.
+                const double base = (j % 17 == 0) ? 2.0 : ((j % 5 == 0) ? 1.0 : 0.5);
+                for (int d = 0; d < 128; ++d) {
+                    kv[d] = ((d + j) % 7 == 0) ? -base : ((d % 4 == 0) ? base : 0.0);
+                }
+                if (own) tr.put(2, j, kv);
+            }
+            tr.upload();
+
+            std::vector<double> q_all(kT * 4096, 0.0);
+            std::vector<float> w_all(kT * 32, 0.0F);
+            std::vector<double> w_f64(kT * 32, 0.0);
+            std::vector<int> h_pos(kT);
+            for (int t = 0; t < kT; ++t) {
+                h_pos[t] = 560 + t; // causal frontier grows across 560..623
+                for (int h = 0; h < 32; ++h) {
+                    const float wv        = ((h + t) % 3 == 0) ? 1.0F : 0.5F;
+                    w_all[t * 32 + h]     = wv;
+                    w_f64[t * 32 + h]     = wv;
+                    for (int d = 0; d < 128; ++d) {
+                        const double qv = ((d + h + t) % 8 == 0) ? 1.0 : (((d + h) % 5 == 0) ? -1.0 : 0.0);
+                        q_all[(t * 32 + h) * 128 + d] = qv;
+                    }
+                }
+            }
+
+            auto d_q    = m.bf({128, 32, kT, 1}, q_all);
+            auto d_w    = m.put(DType::FP32, {32, kT, 1}, w_all);
+            auto d_pos  = m.put(DType::I32, {kT, 1}, h_pos);
+            auto d_val  = m.ints({kT});
+            auto d_rows = m.ints({0});
+
+            Csa2IndexerGeometry g{};
+            g.compress_ratio = 1;
+            g.score_scale    = 0.0F; // Exercise dynamic 1/sqrt(head_dim * index_heads) derivation!
+
+            // 1) Level-1 L20 prefill (block source + pin) via prefill_mma_kernel
+            {
+                WorkspaceArena ws(m.alloc(
+                    csa2_sparse_indexer_workspace_capacity_bytes(g, f.index_k_quant, 1, 1, kT)));
+                Csa2CandidateBlockSelection cand{
+                    m.make(DType::I32, {2048, kT, 1}),
+                    m.make(DType::I32, {kT, 1}),
+                    cp > 1 ? m.make(DType::U64, {2048, kT, 1}) : Tensor{}};
+                Csa2IndexerSelection out{
+                    m.make(DType::I32, {512, kT, 1}),
+                    m.make(DType::I32, {kT, 1}),
+                    cp > 1 ? m.make(DType::U64, {512, kT, 1}) : Tensor{},
+                    &cand,
+                    nullptr};
+                replay(e, [&] {
+                    csa2_sparse_indexer(d_q, d_w, tr.binding, d_pos, d_val, d_rows, g, ws, out, e);
+                });
+                auto ref = reference_csa2_sparse_indexer_f64(q_all, w_f64, k_all, h_pos, g, true,
+                                                             {}, {}, owned_mask);
+                check_ids(out.slot_ids, ref.slot_ids);
+                check_ids(out.slot_counts, ref.slot_counts);
+                check_ids(cand.block_ids, ref.cand_block_ids);
+                check_ids(cand.block_counts, ref.cand_counts);
+            }
+
+            // 2) Level-2 L24 filtered prefill via prefill_l24_mma_kernel: BOTH sorted AND unsorted+negative!
+            Csa2IndexerGeometry g_l24 = g;
+            constexpr int kCandCap    = 64;
+            g_l24.candidate_topk_blocks = kCandCap;
+            for (const bool unsorted : {false, true}) {
+                CAPTURE(unsorted);
+                std::vector<int> h_cids(kT * kCandCap, -1);
+                std::vector<int> h_ccnt(kT, 0);
+                for (int t = 0; t < kT; ++t) {
+                    const int max_blk = (h_pos[t] + 1) / 8;
+                    std::vector<int> blks;
+                    // Mix overlapping blocks + per-query shifted blocks + edge block
+                    for (int b = 0; b < max_blk && static_cast<int>(blks.size()) < 28; ++b) {
+                        if ((b + (t / 4)) % 2 == 0) blks.push_back(b);
+                    }
+                    if (unsorted) {
+                        // Reverse & interleave a negative entry inside [0..cnt) to trigger unsorted fallback
+                        std::reverse(blks.begin(), blks.end());
+                        if (blks.size() >= 4) blks.insert(blks.begin() + 2, -1);
+                    }
+                    h_ccnt[t] = static_cast<int>(blks.size());
+                    for (size_t i = 0; i < blks.size(); ++i) h_cids[t * kCandCap + i] = blks[i];
+                }
+                Csa2CandidateBlockSelection cin{m.put(DType::I32, {kCandCap, kT, 1}, h_cids),
+                                                m.put(DType::I32, {kT, 1}, h_ccnt),
+                                                {}};
+                WorkspaceArena ws(m.alloc(
+                    csa2_sparse_indexer_workspace_capacity_bytes(g_l24, f.index_k_quant, 1, 1, kT)));
+                Csa2IndexerSelection out{
+                    m.make(DType::I32, {512, kT, 1}),
+                    m.make(DType::I32, {kT, 1}),
+                    cp > 1 ? m.make(DType::U64, {512, kT, 1}) : Tensor{},
+                    nullptr,
+                    &cin};
+                replay(e, [&] {
+                    csa2_sparse_indexer(d_q, d_w, tr.binding, d_pos, d_val, d_rows, g_l24, ws, out, e);
+                });
+                auto ref = reference_csa2_sparse_indexer_f64(q_all, w_f64, k_all, h_pos, g_l24, false,
+                                                             h_cids, h_ccnt, owned_mask);
+                check_ids(out.slot_ids, ref.slot_ids);
+                check_ids(out.slot_counts, ref.slot_counts);
+            }
+
+            // 3) Ragged 2-segment prefill (lengths 20 + 44 = 64) on cp == 1
+            if (cp == 1) {
+                RaggedBatchView rb{m.ints({0, 20, kT}), m.ints({0, 0}), m.ints(h_pos), 2, kT, 44};
+                auto d_qr = m.bf({128, 32, kT}, q_all);
+                auto d_wr = m.put(DType::FP32, {32, kT}, w_all);
+                WorkspaceArena ws(m.alloc(
+                    csa2_sparse_indexer_workspace_capacity_bytes(g, f.index_k_quant, 1, 2, kT)));
+                Csa2IndexerSelection out{m.make(DType::I32, {512, kT}), m.make(DType::I32, {kT}), {},
+                                         nullptr, nullptr};
+                replay(e, [&] { csa2_sparse_indexer(d_qr, d_wr, tr.binding, rb, g, ws, out, e); });
+                auto ref = reference_csa2_sparse_indexer_f64(q_all, w_f64, k_all, h_pos, g, false,
+                                                             {}, {}, owned_mask);
+                check_ids(out.slot_ids, ref.slot_ids);
+                check_ids(out.slot_counts, ref.slot_counts);
+            }
+        }
+    }
+}
+
+TEST_CASE("CSA2 L=1M sparse indexer O(1) workspace, L20 pin and cp=1/2/4") {
+    DeviceContext dev(0);
+    const auto e = dev.execution_view();
+    constexpr int kL        = 1048576; // 1M tokens (ratio=1 => 131,072 L20 blocks)
+    constexpr int kPinBlock = (kL - 1) / 8; // 131,071
+
+    for (auto f : {formats[0], formats[1]}) {
+        CAPTURE(int(f.index_k_quant));
+        Csa2IndexerGeometry g{};
+        g.compress_ratio = 1;
+        g.score_scale    = 0.0F; // Exercise dynamic scale
+        const std::size_t ws_bytes =
+            csa2_sparse_indexer_workspace_capacity_bytes(g, f.index_k_quant, 1, 1, 1);
+        CHECK(ws_bytes <= (32ULL << 20)); // Strictly O(1) independent of L = 1M!
+
+        for (int cp : {1, 2, 4}) {
+            CAPTURE(cp);
+            Pool m;
+            // Allocate only 2 physical pages: page 0 (high score keys = 2.0) and page 1 (low score
+            // keys = 0.25) mapped to the very last page so block 131,071 MUST be pinned despite
+            // having the lowest score!
+            Track tr(m, f, 1, 64, cp, 0);
+            std::vector<double> hi_k(128, 2.0), lo_k(128, 0.25);
+            for (int j = 0; j < 32; ++j) tr.put(2, j, hi_k);
+            for (int j = 32; j < 64; ++j) tr.put(2, j, lo_k);
+            tr.upload();
+
+            auto& track             = tr.binding.track;
+            const int total_gpages  = kL / 32; // 32,768
+            const int local_pages   = (total_gpages + cp - 1) / cp;
+            const int hi_phys       = tr.table[0];
+            const int lo_phys       = tr.table[1];
+            std::vector<int> pt(local_pages, hi_phys);
+            const int last_gp = total_gpages - 1;
+            if ((last_gp % cp) == 0) { pt[last_gp / cp] = lo_phys; }
+            track.max_pages_per_seq = static_cast<std::uint32_t>(local_pages);
+            track.page_table        = m.put(DType::I32, {local_pages, 1}, pt);
+
+            auto q   = m.bf({128, 32, 1, 1}, std::vector<double>(4096, 1.0));
+            auto w   = m.put(DType::FP32, {32, 1, 1}, std::vector<float>(32, 1.0F));
+            auto pos = m.put(DType::I32, {1, 1}, std::vector<int>{kL - 1});
+            auto val = m.ints({1});
+            auto row = m.ints({0});
+
+            Csa2CandidateBlockSelection cand{
+                m.make(DType::I32, {2048, 1, 1}),
+                m.make(DType::I32, {1, 1}),
+                cp > 1 ? m.make(DType::U64, {2048, 1, 1}) : Tensor{}};
+            Csa2IndexerSelection out{
+                m.make(DType::I32, {512, 1, 1}),
+                m.make(DType::I32, {1, 1}),
+                cp > 1 ? m.make(DType::U64, {512, 1, 1}) : Tensor{},
+                &cand,
+                nullptr};
+            WorkspaceArena ws(m.alloc(ws_bytes));
+            replay(e, [&] { csa2_sparse_indexer(q, w, tr.binding, pos, val, row, g, ws, out, e); });
+
+            auto sc = read<int>(out.slot_counts);
+            auto bc = read<int>(cand.block_counts);
+            auto bi = read<int>(cand.block_ids);
+            REQUIRE(sc[0] == 512);
+            REQUIRE(bc[0] == 2048);
+            const bool pin_owned = ((last_gp % cp) == 0);
+            bool found_pin       = false;
+            for (int i = 0; i < bc[0]; ++i) {
+                if (bi[i] == kPinBlock) found_pin = true;
+                if (i > 0) CHECK(bi[i] > bi[i - 1]); // Strictly ascending unique IDs
+            }
+            CHECK(found_pin == pin_owned);
+        }
+    }
+}
+
+TEST_CASE("CSA2 cp_merge cp=4 1M_id deduplication and lower-ID tie-breaking") {
+    DeviceContext dev(0);
+    const auto e = dev.execution_view();
+    Pool m;
+    constexpr int Q  = 16;
+    constexpr int cp = 4;
+
+    // 1) csa2_candidate_block_merge K=2048, cp=4, 1M block IDs + cross-rank duplicates + ties
+    {
+        constexpr int K = 2048;
+        std::vector<Key> v(static_cast<size_t>(cp) * Q * K, 0ULL);
+        for (int r = 0; r < cp; ++r) {
+            for (int q = 0; q < Q; ++q) {
+                for (int i = 0; i < K; ++i) {
+                    const int id = (i < 64) ? (130000 + i) : (100000 + r * 3000 + i * 2 + (q & 1));
+                    const float sc = (i % 13 == 0) ? 42.0F : float(K - i) * 0.1F + float(r) * 0.01F;
+                    v[(static_cast<size_t>(r) * Q + q) * K + i] = pack_candidate_order_key(sc, id);
+                }
+            }
+        }
+        auto gathered = m.put(DType::U64, {K, Q, cp}, v);
+        Csa2CandidateBlockSelection out{m.make(DType::I32, {K, Q}), m.make(DType::I32, {Q}), {}};
+        replay(e, [&] { csa2_candidate_block_merge(gathered, out, e); });
+        std::vector<int> ids, counts;
+        reference_csa2_candidate_block_merge(v, Q, K, cp, ids, counts);
+        check_ids(out.block_ids, ids);
+        check_ids(out.block_counts, counts);
+    }
+
+    // 2) csa2_index_topk_merge K=512, cp=4, 1M slot IDs + ties + rank filter
+    {
+        constexpr int K   = 512;
+        constexpr int spp = 16;
+        std::vector<Key> v(static_cast<size_t>(cp) * Q * K, 0ULL);
+        for (int r = 0; r < cp; ++r) {
+            for (int q = 0; q < Q; ++q) {
+                for (int i = 0; i < K; ++i) {
+                    const int page = (10000 + i) * cp + r;
+                    const int id   = page * spp + ((i + q) % spp);
+                    const float sc = (i % 11 == 0) ? 19.5F : float(K - i) * 0.25F;
+                    v[(static_cast<size_t>(r) * Q + q) * K + i] = pack_candidate_order_key(sc, id);
+                }
+            }
+        }
+        auto gathered = m.put(DType::U64, {K, Q, cp}, v);
+        Csa2IndexerSelection out{m.make(DType::I32, {K, Q}), m.make(DType::I32, {Q}), {}, nullptr,
+                                 nullptr};
+        replay(e, [&] { csa2_index_topk_merge(gathered, spp, 2, cp, out, e); });
+        std::vector<int> ids, counts;
+        reference_csa2_index_topk_merge(v, Q, K, spp, 2, cp, ids, counts);
+        check_ids(out.slot_ids, ids);
+        check_ids(out.slot_counts, counts);
+    }
+}
+
+TEST_CASE("CSA2 compressor contract edges: Batched T>6 reject, empty ragged CoW, readonly output and host 1M RoPE") {
+    DeviceContext dev(0);
+    const auto e      = dev.execution_view();
+    const auto stream = cuda_stream_of(e);
+    Pool mem;
+    const auto fmt = Csa2KvFormat::fp8_g128_unified();
+    Track tr(mem, fmt, 2, 128, 1, 0, 2);
+    auto norm = mem.bf({512}, std::vector<double>(512, 1.0));
+
+    constexpr int kSlots = 4;
+    const int image      = 2 * kSlots * 512 * 4;
+    const size_t field   = image / 2;
+
+    // 1) Batched ratio=2 with T=7 > 2*(ca_slots-1)=6 MUST throw std::invalid_argument
+    {
+        auto arena = mem.alloc(image);
+        Csa2CaStateView ca{};
+        ca.ca_slots       = kSlots;
+        ca.state          = {arena, mem.put(DType::I64, {1}, std::vector<std::int64_t>{0}),
+                             mem.put(DType::I64, {1}, std::vector<std::int64_t>{0}), size_t(image), 1};
+        ca.ca_kv_field    = {0, field, field};
+        ca.ca_score_field = {field, field, field};
+        Csa2CompressPrepareInput in{};
+        in.compress_ratio = 2;
+        in.latent_norm    = norm;
+        in.wkv_raw        = mem.put(DType::FP32, {512, 7, 1}, std::vector<float>(512 * 7, 1.0F));
+        in.wgate_raw      = mem.put(DType::FP32, {512, 7, 1}, std::vector<float>(512 * 7, 0.0F));
+        Csa2CompressPrepareOutput out{};
+        CHECK_THROWS_AS(
+            csa2_compress_prepare(in, rope_spec(512),
+                                  mem.put(DType::I32, {7, 1}, std::vector<int>{0, 1, 2, 3, 4, 5, 6}),
+                                  mem.ints({7}), mem.ints({0}), ca, ca, tr.binding, fmt, out, e),
+            std::invalid_argument);
+    }
+
+    // 2) Empty ragged segment CoW (cu_seqlens = {0, 0, 5}) preserves ALL 4 ca_slots of empty seq 0
+    //    AND readonly replay with non-empty outputs does not mutate track or after_ca!
+    {
+        auto arena = mem.alloc(4 * image);
+        std::vector<float> h_arena(4 * 2 * kSlots * 512, 0.0F);
+        for (int i = 0; i < 2 * kSlots * 512; ++i) h_arena[i] = 3.25F + 0.001F * float(i % 97);
+        h2d_sync(arena.data, h_arena.data(), h_arena.size() * sizeof(float));
+
+        Csa2CaStateView ca{};
+        ca.ca_slots       = kSlots;
+        ca.state          = {arena, mem.put(DType::I64, {2}, std::vector<std::int64_t>{0, image}),
+                             mem.put(DType::I64, {2}, std::vector<std::int64_t>{2 * image, 3 * image}),
+                             size_t(image), 2};
+        ca.ca_kv_field    = {0, field, field};
+        ca.ca_score_field = {field, field, field};
+
+        Csa2CompressPrepareInput in{};
+        in.compress_ratio = 2;
+        in.latent_norm    = norm;
+        in.wkv_raw        = mem.put(DType::FP32, {512, 5}, std::vector<float>(512 * 5, 0.5F));
+        in.wgate_raw      = mem.put(DType::FP32, {512, 5}, std::vector<float>(512 * 5, 0.25F));
+        RaggedBatchView rb{mem.ints({0, 0, 5}), mem.ints({0, 1}), mem.ints({10, 11, 12, 13, 14}), 2,
+                           5, 5};
+        Csa2CompressPrepareOutput out{mem.make(DType::BF16, {512, 5}), mem.make(DType::I32, {5}),
+                                      mem.make(DType::I32, {5}), mem.make(DType::I32, {1})};
+        csa2_compress_prepare(in, rope_spec(512), rb, ca, ca, tr.binding, fmt, out, e);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        std::vector<float> got_empty(2 * kSlots * 512);
+        CUDA_CHECK(cudaMemcpy(got_empty.data(), arena.data + 2 * image, image, cudaMemcpyDeviceToHost));
+        REQUIRE(std::equal(got_empty.begin(), got_empty.end(), h_arena.begin()));
+        check_ids(out.group_count, {2}); // positions 10..14 => 2 pairs + trailing even 14
+
+        // Readonly replay with non-empty outputs: track + ca arena stay byte-identical while outputs work
+        std::vector<Byte> tr_snap(tr.host.size()), ca_snap(arena.bytes);
+        CUDA_CHECK(cudaMemcpy(tr_snap.data(), tr.binding.track.arena_base.data, tr_snap.size(),
+                              cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(ca_snap.data(), arena.data, ca_snap.size(), cudaMemcpyDeviceToHost));
+        in.is_kv_readonly_replay = true;
+        Csa2CompressPrepareOutput ro_out{mem.make(DType::BF16, {512, 5}), mem.make(DType::I32, {5}),
+                                         mem.make(DType::I32, {5}), mem.make(DType::I32, {1})};
+        csa2_compress_prepare(in, rope_spec(512), rb, ca, ca, tr.binding, fmt, ro_out, e);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        check_ids(ro_out.group_count, {2});
+        std::vector<Byte> tr_after(tr.host.size()), ca_after(arena.bytes);
+        CUDA_CHECK(cudaMemcpy(tr_after.data(), tr.binding.track.arena_base.data, tr_after.size(),
+                              cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(ca_after.data(), arena.data, ca_after.size(), cudaMemcpyDeviceToHost));
+        REQUIRE(tr_snap == tr_after);
+        REQUIRE(ca_snap == ca_after);
+    }
+
+    // 3) Host-precomputed (inv_freq == nullptr) 5-bit double-word RoPE accuracy at pos = 1,048,575
+    {
+        auto bf_fmt = Csa2KvFormat::unquantized_bf16();
+        Track tr1m(mem, bf_fmt, 1, 32, 1, 0);
+        auto& track       = tr1m.binding.track;
+        constexpr int pos = 1048575;
+        std::vector<int> pages(pos / 32 + 1, -1);
+        pages.back()            = tr1m.table[0];
+        track.max_pages_per_seq = pages.size();
+        track.page_table        = mem.ints(pages);
+        auto raw  = mem.bf({128, 1}, std::vector<double>(128, 1.0));
+        auto gain = mem.bf({128}, std::vector<double>(128, 1.0));
+        auto d_p  = mem.ints({pos});
+        auto d_r  = mem.ints({0});
+        replay(e, [&] {
+            csa2_index_key_prepare(raw, gain, 1e-20f, rope_spec(128, nullptr), d_p, d_r, {}, 1,
+                                   false, tr1m.binding, bf_fmt, e);
+        });
+        auto view = tr1m.plane(2, 31);
+        auto* ptr = track.arena_base.data + (view.data() - tr1m.host.data());
+        std::vector<Word> data(128);
+        CUDA_CHECK(cudaMemcpy(data.data(), ptr, 256, cudaMemcpyDeviceToHost));
+        std::vector<double> expected(128, 1.0);
+        for (int i = 0; i < 32; ++i) {
+            const double angle   = double(pos) * std::pow(160000.0, -double(i) / 32.0);
+            expected[64 + i * 2] = std::cos(angle) - std::sin(angle);
+            expected[65 + i * 2] = std::cos(angle) + std::sin(angle);
+        }
+        auto err = compare_bf16_vs_f64(data, expected);
+        CHECK(err.max_abs < 0.004);
+    }
+}
 } // namespace

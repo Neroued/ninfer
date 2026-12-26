@@ -74,24 +74,100 @@ struct SwaCommitArgs {
     std::int32_t slot_bytes          = 0;
     std::uint32_t cp_rank            = 0;
     std::uint32_t cp_size            = 1;
+    std::uint32_t cp_shift           = 0;
+    std::uint32_t cp_mask            = 0;
+    std::uint32_t global_ring_span   = 0;
     FastDiv32 cp_div{};
     FastDiv32 slot_div{};
+    FastDiv32 tok_div{};
 };
 
-// High-bandwidth 32-lane warp copy supporting both 16B-aligned (528B / 1024B) and 4B-aligned
-// (516B Fp8G128) slots using vectorized uint4 loads/stores wherever possible.
+__device__ __forceinline__ std::uint32_t load_u32_ro(const std::uint32_t* p) {
+    std::uint32_t v;
+    asm("ld.global.cs.b32 %0, [%1];" : "=r"(v) : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ uint4 load_u4_ro(const uint4* p) {
+    uint4 v;
+    asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(p));
+    return v;
+}
+
+// High-bandwidth 1-RTT 32-lane warp copy supporting 528B (Fp8G32), 516B (Fp8G128, any 4B phase),
+// 1024B (BF16), and arbitrary slot_bytes with overlapped loads before stores.
 __device__ __forceinline__ void warp_copy_bytes(std::uint8_t* dst, const std::uint8_t* src,
                                                 int bytes, int lane) {
     const std::uintptr_t da = reinterpret_cast<std::uintptr_t>(dst);
     const std::uintptr_t sa = reinterpret_cast<std::uintptr_t>(src);
+    if (bytes == 528 && (da & 15U) == 0U && (sa & 15U) == 0U) {
+        auto* d16       = reinterpret_cast<uint4*>(dst);
+        const auto* s16 = reinterpret_cast<const uint4*>(src);
+        const uint4 v0  = load_u4_ro(s16 + lane);
+        uint4 v1{};
+        if (lane == 0) { v1 = load_u4_ro(s16 + 32); }
+        d16[lane] = v0;
+        if (lane == 0) { d16[32] = v1; }
+        return;
+    }
+    if (bytes == 516 && (da & 3U) == 0U && (sa & 3U) == 0U) {
+        if (((da ^ sa) & 15U) == 0U) {
+            const int lead   = static_cast<int>((16U - (da & 15U)) & 15U);
+            const int body   = (516 - lead) & ~15;
+            const int n16    = body >> 4; // 31 or 32
+            const int lead_w = lead >> 2;
+            const int tail_w = (516 - lead - body) >> 2;
+            auto* d16        = reinterpret_cast<uint4*>(dst + lead);
+            const auto* s16  = reinterpret_cast<const uint4*>(src + lead);
+            uint4 v0{};
+            if (lane < n16) { v0 = load_u4_ro(s16 + lane); }
+            std::uint32_t vw = 0U;
+            if (lane < lead_w) {
+                vw = load_u32_ro(reinterpret_cast<const std::uint32_t*>(src) + lane);
+            } else if (lane < lead_w + tail_w) {
+                vw = load_u32_ro(reinterpret_cast<const std::uint32_t*>(src + lead + body) +
+                                 (lane - lead_w));
+            }
+            if (lane < n16) { d16[lane] = v0; }
+            if (lane < lead_w) {
+                reinterpret_cast<std::uint32_t*>(dst)[lane] = vw;
+            } else if (lane < lead_w + tail_w) {
+                reinterpret_cast<std::uint32_t*>(dst + lead + body)[lane - lead_w] = vw;
+            }
+        } else {
+            auto* d4               = reinterpret_cast<std::uint32_t*>(dst);
+            const auto* s4         = reinterpret_cast<const std::uint32_t*>(src);
+            const std::uint32_t w0 = load_u32_ro(s4 + lane);
+            const std::uint32_t w1 = load_u32_ro(s4 + lane + 32);
+            const std::uint32_t w2 = load_u32_ro(s4 + lane + 64);
+            const std::uint32_t w3 = load_u32_ro(s4 + lane + 96);
+            std::uint32_t w4       = 0U;
+            if (lane == 0) { w4 = load_u32_ro(s4 + 128); }
+            d4[lane]      = w0;
+            d4[lane + 32] = w1;
+            d4[lane + 64] = w2;
+            d4[lane + 96] = w3;
+            if (lane == 0) { d4[128] = w4; }
+        }
+        return;
+    }
+    if (bytes == 1024 && (da & 15U) == 0U && (sa & 15U) == 0U) {
+        auto* d16       = reinterpret_cast<uint4*>(dst);
+        const auto* s16 = reinterpret_cast<const uint4*>(src);
+        const uint4 v0  = load_u4_ro(s16 + lane);
+        const uint4 v1  = load_u4_ro(s16 + lane + 32);
+        d16[lane]       = v0;
+        d16[lane + 32]  = v1;
+        return;
+    }
     if ((bytes & 15) == 0 && (da & 15U) == 0U && (sa & 15U) == 0U) {
         const int n16   = bytes >> 4;
         auto* d16       = reinterpret_cast<uint4*>(dst);
         const auto* s16 = reinterpret_cast<const uint4*>(src);
-        // Unroll 2x when slot_bytes >= 1024 (BF16) for better MLP; 528B is 33 uint4s (1+1 iter).
-        for (int i = lane; i < n16; i += 32) { d16[i] = s16[i]; }
+        for (int i = lane; i < n16; i += 32) { d16[i] = load_u4_ro(s16 + i); }
     } else if ((bytes & 3) == 0 && (da & 3U) == 0U && (sa & 3U) == 0U) {
-        // Fast vectorized path for 4B-aligned slots (e.g. 516B Fp8G128) when src & dst share mod-16 phase!
         if (((da ^ sa) & 15U) == 0U && bytes >= 32) {
             const int lead = static_cast<int>((16U - (da & 15U)) & 15U);
             const int body = (bytes - lead) & ~15;
@@ -99,22 +175,22 @@ __device__ __forceinline__ void warp_copy_bytes(std::uint8_t* dst, const std::ui
             const int n16  = body >> 4;
             auto* d16      = reinterpret_cast<uint4*>(dst + lead);
             const auto* s16 = reinterpret_cast<const uint4*>(src + lead);
-            for (int i = lane; i < n16; i += 32) { d16[i] = s16[i]; }
+            for (int i = lane; i < n16; i += 32) { d16[i] = load_u4_ro(s16 + i); }
             const int lead_w = lead >> 2;
             const int tail_w = tail >> 2;
             if (lane < lead_w) {
                 reinterpret_cast<std::uint32_t*>(dst)[lane] =
-                    reinterpret_cast<const std::uint32_t*>(src)[lane];
+                    load_u32_ro(reinterpret_cast<const std::uint32_t*>(src) + lane);
             } else if (lane < lead_w + tail_w) {
                 const int tw = lane - lead_w;
                 reinterpret_cast<std::uint32_t*>(dst + lead + body)[tw] =
-                    reinterpret_cast<const std::uint32_t*>(src + lead + body)[tw];
+                    load_u32_ro(reinterpret_cast<const std::uint32_t*>(src + lead + body) + tw);
             }
         } else {
             const int n4   = bytes >> 2;
             auto* d4       = reinterpret_cast<std::uint32_t*>(dst);
             const auto* s4 = reinterpret_cast<const std::uint32_t*>(src);
-            for (int i = lane; i < n4; i += 32) { d4[i] = s4[i]; }
+            for (int i = lane; i < n4; i += 32) { d4[i] = load_u32_ro(s4 + i); }
         }
     } else {
         for (int i = lane; i < bytes; i += 32) { dst[i] = src[i]; }
@@ -135,16 +211,21 @@ __device__ __forceinline__ void warp_zero_bytes(std::uint8_t* dst, int bytes, in
     }
 }
 
-template <bool Cp>
+template <bool Cp, bool CpPow2>
 __device__ __forceinline__ int resolve_local_slot(const SwaCommitArgs& a, int pos) {
     if (pos < 0) { return -1; }
     const std::uint32_t upos = static_cast<std::uint32_t>(pos);
     std::uint32_t ridx       = upos;
     if constexpr (Cp) {
-        std::uint32_t q, r;
-        a.cp_div.divmod(upos, q, r);
-        if (r != a.cp_rank) { return -1; }
-        ridx = q;
+        if constexpr (CpPow2) {
+            if ((upos & a.cp_mask) != a.cp_rank) { return -1; }
+            ridx = upos >> a.cp_shift;
+        } else {
+            std::uint32_t q, r;
+            a.cp_div.divmod(upos, q, r);
+            if (r != a.cp_rank) { return -1; }
+            ridx = q;
+        }
     }
     std::uint32_t sq, sr;
     a.slot_div.divmod(ridx, sq, sr);
@@ -155,16 +236,16 @@ __device__ __forceinline__ int resolve_local_slot(const SwaCommitArgs& a, int po
 // Launches ONLY B * T warps instead of B * 134 warps!
 // Each warp owns one (seq, t) token; checks if t is the LAST surviving token writing its ring slot,
 // and directly copies temp_swa[start + t] -> after_ring[slot].
-template <bool Cp>
-__global__ __launch_bounds__(128) void csa2_swa_commit_small_inplace_kernel(
+template <bool Cp, bool CpPow2, int WarpsPerBlock>
+__global__ __launch_bounds__(WarpsPerBlock * 32) void csa2_swa_commit_small_inplace_kernel(
     const __grid_constant__ SwaCommitArgs a) {
-    const int warp      = static_cast<int>(threadIdx.x >> 5);
+    const int warp      = (WarpsPerBlock == 1) ? 0 : static_cast<int>(threadIdx.x >> 5);
     const int lane      = static_cast<int>(threadIdx.x & 31U);
     const int total_tok = a.num_seqs * a.tokens_per_seq;
-    const int g_idx     = static_cast<int>(blockIdx.x) * 4 + warp;
+    const int g_idx     = static_cast<int>(blockIdx.x) * WarpsPerBlock + warp;
     if (g_idx >= total_tok) { return; }
 
-    const int seq = g_idx / a.tokens_per_seq;
+    const int seq = static_cast<int>(a.tok_div.div(static_cast<std::uint32_t>(g_idx)));
     const int t   = g_idx - seq * a.tokens_per_seq;
 
     if (a.live_rows != nullptr && a.live_rows[seq] == 0) { return; }
@@ -177,101 +258,165 @@ __global__ __launch_bounds__(128) void csa2_swa_commit_small_inplace_kernel(
 
     const int start = seq * a.tokens_per_seq;
     const int pos   = a.positions[start + t];
-    const int slot  = resolve_local_slot<Cp>(a, pos);
+    const int slot  = resolve_local_slot<Cp, CpPow2>(a, pos);
     if (slot < 0) { return; }
-
-    // Check if any strictly later accepted token t2 in (t, n) maps to the exact same slot.
-    // Since T <= 64, at most 2 warp-ballot iterations!
-    for (int base = t + 1; base < n; base += 32) {
-        const int t2 = base + lane;
-        bool shadow  = false;
-        if (t2 < n) {
-            const int s2 = resolve_local_slot<Cp>(a, a.positions[start + t2]);
-            shadow       = (s2 == slot);
-        }
-        if (__any_sync(0xffffffffU, shadow)) { return; }
-    }
 
     std::uint8_t* after_ring =
         a.after_arena + static_cast<std::size_t>(dst_off) + a.after_field_off;
     std::uint8_t* dst_slot = after_ring + static_cast<std::size_t>(slot) * a.slot_bytes;
     const std::uint8_t* src_slot =
         a.temp_swa + static_cast<std::size_t>(start + t) * a.slot_bytes;
-    warp_copy_bytes(dst_slot, src_slot, a.slot_bytes, lane);
+
+    // Fast path for dominant 528B/516B slots: speculatively issue temp_swa loads IN PARALLEL
+    // with the shadow check so the cold DRAM RTT overlaps completely with shadow verification!
+    const int bytes         = a.slot_bytes;
+    const std::uintptr_t da = reinterpret_cast<std::uintptr_t>(dst_slot);
+    const std::uintptr_t sa = reinterpret_cast<std::uintptr_t>(src_slot);
+    const bool fast_528     = (bytes == 528 && (da & 15U) == 0U && (sa & 15U) == 0U);
+    const bool fast_516_mis = (bytes == 516 && (da & 3U) == 0U && (sa & 3U) == 0U &&
+                               ((da ^ sa) & 15U) != 0U);
+
+    uint4 v528_0{}, v528_1{};
+    std::uint32_t w0 = 0U, w1 = 0U, w2 = 0U, w3 = 0U, w4 = 0U;
+    if (fast_528) {
+        const auto* s16 = reinterpret_cast<const uint4*>(src_slot);
+        v528_0          = load_u4_ro(s16 + lane);
+        if (lane == 0) { v528_1 = load_u4_ro(s16 + 32); }
+    } else if (fast_516_mis) {
+        const auto* s4 = reinterpret_cast<const std::uint32_t*>(src_slot);
+        w0             = load_u32_ro(s4 + lane);
+        w1             = load_u32_ro(s4 + lane + 32);
+        w2             = load_u32_ro(s4 + lane + 64);
+        w3             = load_u32_ro(s4 + lane + 96);
+        if (lane == 0) { w4 = load_u32_ro(s4 + 128); }
+    }
+
+    // Check if any strictly later accepted token t2 in (t, n) maps to the exact same slot.
+    for (int base = t + 1; base < n; base += 32) {
+        const int t2 = base + lane;
+        bool shadow  = false;
+        if (t2 < n) {
+            const int p2 = a.positions[start + t2];
+            if (p2 >= 0) {
+                const std::uint32_t diff = static_cast<std::uint32_t>(p2 - pos);
+                if (diff == 0U || diff >= a.global_ring_span) {
+                    const int s2 = resolve_local_slot<Cp, CpPow2>(a, p2);
+                    shadow       = (s2 == slot);
+                }
+            }
+        }
+        if (__any_sync(0xffffffffU, shadow)) { return; }
+    }
+
+    if (fast_528) {
+        auto* d16 = reinterpret_cast<uint4*>(dst_slot);
+        d16[lane] = v528_0;
+        if (lane == 0) { d16[32] = v528_1; }
+    } else if (fast_516_mis) {
+        auto* d4      = reinterpret_cast<std::uint32_t*>(dst_slot);
+        d4[lane]      = w0;
+        d4[lane + 32] = w1;
+        d4[lane + 64] = w2;
+        d4[lane + 96] = w3;
+        if (lane == 0) { d4[128] = w4; }
+    } else {
+        warp_copy_bytes(dst_slot, src_slot, bytes, lane);
+    }
 }
 
 // General high-bandwidth commit kernel (handles CoW, alias, ragged, arbitrary T & positions).
-// Linearizes (seq, slot) across gridDim.x (4 warps/CTA = 4 slots/CTA) for balanced SM occupancy.
-template <bool IsRagged, bool Cp>
-__global__ __launch_bounds__(128) void csa2_swa_commit_kernel(
+// Uses 2D grid (blocks_per_seq, num_seqs) -> zero FastDiv32 per warp and overlapped metadata loads!
+template <bool IsRagged, bool Cp, bool CpPow2, int WarpsPerBlock>
+__global__ __launch_bounds__(WarpsPerBlock * 32) void csa2_swa_commit_kernel(
     const __grid_constant__ SwaCommitArgs a) {
-    const int warp      = static_cast<int>(threadIdx.x >> 5);
-    const int lane      = static_cast<int>(threadIdx.x & 31U);
-    const int total_s   = a.num_seqs * a.local_slots;
-    const int stride_s  = static_cast<int>(gridDim.x) * 4;
+    const int warp = (WarpsPerBlock == 1) ? 0 : static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31U);
+    const int seq  = static_cast<int>(blockIdx.y);
+    const int slot = static_cast<int>(blockIdx.x) * WarpsPerBlock + warp;
+    if (slot >= a.local_slots) { return; }
 
-    for (int lin = static_cast<int>(blockIdx.x) * 4 + warp; lin < total_s; lin += stride_s) {
-        std::uint32_t seq_u, slot_u;
-        a.slot_div.divmod(static_cast<std::uint32_t>(lin), seq_u, slot_u);
-        const int seq  = static_cast<int>(seq_u);
-        const int slot = static_cast<int>(slot_u);
+    if constexpr (!IsRagged) {
+        if (a.live_rows != nullptr && a.live_rows[seq] == 0) { return; }
+    }
 
-        if constexpr (!IsRagged) {
-            if (a.live_rows != nullptr && a.live_rows[seq] == 0) { continue; }
+    const std::int64_t dst_off = a.after_offsets[seq];
+    const std::int64_t src_off = a.before_offsets[seq];
+
+    int start = 0;
+    int n     = 0;
+    int pos_fast = -1;
+    if constexpr (IsRagged) {
+        start = a.cu_seqlens[seq];
+        n     = max(0, a.cu_seqlens[seq + 1] - start);
+    } else {
+        start = seq * a.tokens_per_seq;
+        // Issue positions load IN PARALLEL with dst_off / src_off / accepted when T <= 32!
+        if (a.tokens_per_seq <= 32 && lane < a.tokens_per_seq) {
+            pos_fast = __ldg(a.positions + start + lane);
         }
+        n = a.accepted != nullptr ? max(0, min(a.tokens_per_seq, a.accepted[seq]))
+                                  : a.tokens_per_seq;
+    }
 
-        const std::int64_t dst_off = a.after_offsets[seq];
-        if (dst_off == static_cast<std::int64_t>(context::kInvalidByteOffset)) { continue; }
-        const std::int64_t src_off = a.before_offsets[seq];
-        const bool has_before      = (src_off != static_cast<std::int64_t>(context::kInvalidByteOffset));
+    if (dst_off == static_cast<std::int64_t>(context::kInvalidByteOffset)) { return; }
+    const bool has_before = (src_off != static_cast<std::int64_t>(context::kInvalidByteOffset));
 
-        std::uint8_t* after_ring =
-            a.after_arena + static_cast<std::size_t>(dst_off) + a.after_field_off;
-        const std::uint8_t* before_ring =
-            has_before ? (a.before_arena + static_cast<std::size_t>(src_off) + a.before_field_off)
-                       : nullptr;
-        const bool is_inplace = has_before && (before_ring == after_ring);
+    std::uint8_t* after_ring =
+        a.after_arena + static_cast<std::size_t>(dst_off) + a.after_field_off;
+    const std::uint8_t* before_ring =
+        has_before ? (a.before_arena + static_cast<std::size_t>(src_off) + a.before_field_off)
+                   : nullptr;
+    const bool is_inplace = has_before && (before_ring == after_ring);
 
-        int start = 0;
-        int n     = 0;
-        if constexpr (IsRagged) {
-            start = a.cu_seqlens[seq];
-            n     = max(0, a.cu_seqlens[seq + 1] - start);
+    int winner = -1;
+    if constexpr (!IsRagged) {
+        if (a.tokens_per_seq <= 32) {
+            const bool match = (lane < n) && (resolve_local_slot<Cp, CpPow2>(a, pos_fast) == slot);
+            const unsigned mask = __ballot_sync(0xffffffffU, match);
+            if (mask != 0U) { winner = 31 - __clz(mask); }
         } else {
-            start = seq * a.tokens_per_seq;
-            n     = a.accepted != nullptr ? max(0, min(a.tokens_per_seq, a.accepted[seq]))
-                                          : a.tokens_per_seq;
+            for (int base = n - 1; base >= 0; base -= 32) {
+                const int t = base - lane;
+                bool match  = false;
+                if (t >= 0) {
+                    const int s = resolve_local_slot<Cp, CpPow2>(a, __ldg(a.positions + start + t));
+                    match       = (s == slot);
+                }
+                const unsigned mask = __ballot_sync(0xffffffffU, match);
+                if (mask != 0U) {
+                    winner = base - (__ffs(mask) - 1);
+                    break;
+                }
+            }
         }
-
-        int winner = -1;
+    } else {
         for (int base = n - 1; base >= 0; base -= 32) {
             const int t = base - lane;
             bool match  = false;
             if (t >= 0) {
-                const int s = resolve_local_slot<Cp>(a, a.positions[start + t]);
+                const int s = resolve_local_slot<Cp, CpPow2>(a, __ldg(a.positions + start + t));
                 match       = (s == slot);
             }
             const unsigned mask = __ballot_sync(0xffffffffU, match);
             if (mask != 0U) {
-                const int best_lane = __ffs(mask) - 1;
-                winner              = base - best_lane;
+                winner = base - (__ffs(mask) - 1);
                 break;
             }
         }
+    }
 
-        std::uint8_t* dst_slot = after_ring + static_cast<std::size_t>(slot) * a.slot_bytes;
-        if (winner >= 0) {
+    std::uint8_t* dst_slot = after_ring + static_cast<std::size_t>(slot) * a.slot_bytes;
+    if (winner >= 0) {
+        const std::uint8_t* src_slot =
+            a.temp_swa + static_cast<std::size_t>(start + winner) * a.slot_bytes;
+        warp_copy_bytes(dst_slot, src_slot, a.slot_bytes, lane);
+    } else if (!is_inplace) {
+        if (has_before) {
             const std::uint8_t* src_slot =
-                a.temp_swa + static_cast<std::size_t>(start + winner) * a.slot_bytes;
+                before_ring + static_cast<std::size_t>(slot) * a.slot_bytes;
             warp_copy_bytes(dst_slot, src_slot, a.slot_bytes, lane);
-        } else if (!is_inplace) {
-            if (has_before) {
-                const std::uint8_t* src_slot =
-                    before_ring + static_cast<std::size_t>(slot) * a.slot_bytes;
-                warp_copy_bytes(dst_slot, src_slot, a.slot_bytes, lane);
-            } else {
-                warp_zero_bytes(dst_slot, a.slot_bytes, lane);
-            }
+        } else {
+            warp_zero_bytes(dst_slot, a.slot_bytes, lane);
         }
     }
 }
@@ -372,6 +517,7 @@ void launch_swa_commit(const Csa2SwaRingStateView& before_swa, const Csa2TempSwa
         after_swa.swa_field.offset_bytes +
         static_cast<std::size_t>(after_swa.layer_idx) * after_swa.swa_field.layer_stride_bytes;
 
+    const bool cp_pow2 = std::has_single_bit(before_swa.cp_size);
     const SwaCommitArgs args{
         .before_arena     = reinterpret_cast<const std::uint8_t*>(before_swa.state.arena_base.data),
         .before_offsets   = static_cast<const std::int64_t*>(before_swa.state.src_offsets.data),
@@ -391,8 +537,13 @@ void launch_swa_commit(const Csa2SwaRingStateView& before_swa, const Csa2TempSwa
         .slot_bytes       = slot_bytes,
         .cp_rank          = before_swa.cp_rank,
         .cp_size          = before_swa.cp_size,
+        .cp_shift         = cp_pow2 ? static_cast<std::uint32_t>(std::countr_zero(before_swa.cp_size))
+                                    : 0U,
+        .cp_mask          = cp_pow2 ? (before_swa.cp_size - 1U) : 0U,
+        .global_ring_span = before_swa.cp_size * static_cast<std::uint32_t>(local_slots),
         .cp_div           = FastDiv32::make(before_swa.cp_size),
         .slot_div         = FastDiv32::make(static_cast<std::uint32_t>(local_slots)),
+        .tok_div          = FastDiv32::make(static_cast<std::uint32_t>(std::max(1, tokens_per_seq))),
     };
 
     auto stream   = cuda_stream_of(exec);
@@ -403,24 +554,49 @@ void launch_swa_commit(const Csa2SwaRingStateView& before_swa, const Csa2TempSwa
         (args.before_field_off == args.after_field_off);
     if (guaranteed_inplace && !is_ragged && tokens_per_seq > 0 && tokens_per_seq <= 64 &&
         tokens_per_seq * 2 <= local_slots) {
-        const unsigned blocks =
-            static_cast<unsigned>((num_seqs * tokens_per_seq + 3) / 4);
-        if (cp) csa2_swa_commit_small_inplace_kernel<true><<<blocks, 128, 0, stream>>>(args);
-        else csa2_swa_commit_small_inplace_kernel<false><<<blocks, 128, 0, stream>>>(args);
+        const std::int32_t total_tok = num_seqs * tokens_per_seq;
+        auto launch_small            = [&]<bool C, bool P>() {
+            if (total_tok <= 256) {
+                csa2_swa_commit_small_inplace_kernel<C, P, 1>
+                    <<<static_cast<unsigned>(total_tok), 32, 0, stream>>>(args);
+            } else if (total_tok <= 1024) {
+                csa2_swa_commit_small_inplace_kernel<C, P, 2>
+                    <<<static_cast<unsigned>((total_tok + 1) / 2), 64, 0, stream>>>(args);
+            } else {
+                csa2_swa_commit_small_inplace_kernel<C, P, 4>
+                    <<<static_cast<unsigned>((total_tok + 3) / 4), 128, 0, stream>>>(args);
+            }
+        };
+        if (!cp) launch_small.template operator()<false, true>();
+        else if (cp_pow2) launch_small.template operator()<true, true>();
+        else launch_small.template operator()<true, false>();
         CUDA_CHECK(cudaGetLastError());
         return;
     }
 
     const std::int64_t total_slots =
         static_cast<std::int64_t>(num_seqs) * static_cast<std::int64_t>(local_slots);
-    const unsigned blocks = static_cast<unsigned>(
-        std::min<std::int64_t>((total_slots + 3) / 4, 65535));
+    const unsigned grid_y = static_cast<unsigned>(std::min<std::int32_t>(num_seqs, 65535));
+    auto launch_gen = [&]<bool R, bool C, bool P>() {
+        if (total_slots <= 512) {
+            const dim3 grid(static_cast<unsigned>(local_slots), grid_y);
+            csa2_swa_commit_kernel<R, C, P, 1><<<grid, 32, 0, stream>>>(args);
+        } else if (total_slots <= 2048) {
+            const dim3 grid(static_cast<unsigned>((local_slots + 1) / 2), grid_y);
+            csa2_swa_commit_kernel<R, C, P, 2><<<grid, 64, 0, stream>>>(args);
+        } else {
+            const dim3 grid(static_cast<unsigned>((local_slots + 3) / 4), grid_y);
+            csa2_swa_commit_kernel<R, C, P, 4><<<grid, 128, 0, stream>>>(args);
+        }
+    };
     if (is_ragged) {
-        if (cp) csa2_swa_commit_kernel<true, true><<<blocks, 128, 0, stream>>>(args);
-        else csa2_swa_commit_kernel<true, false><<<blocks, 128, 0, stream>>>(args);
+        if (!cp) launch_gen.template operator()<true, false, true>();
+        else if (cp_pow2) launch_gen.template operator()<true, true, true>();
+        else launch_gen.template operator()<true, true, false>();
     } else {
-        if (cp) csa2_swa_commit_kernel<false, true><<<blocks, 128, 0, stream>>>(args);
-        else csa2_swa_commit_kernel<false, false><<<blocks, 128, 0, stream>>>(args);
+        if (!cp) launch_gen.template operator()<false, false, true>();
+        else if (cp_pow2) launch_gen.template operator()<false, true, true>();
+        else launch_gen.template operator()<false, true, false>();
     }
     CUDA_CHECK(cudaGetLastError());
 }

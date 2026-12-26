@@ -32,9 +32,15 @@ inline void check(const Tensor& t, DType type, std::int64_t count, int device, c
 struct Batch {
     const int *pos, *valid, *rows, *cu;
     int n, t, b;
+    unsigned t_mult, t_shift;
 
-    __device__ int segment(int i) const {
-        if (!cu) return i / t;
+    __device__ __forceinline__ int segment(int i) const {
+        if (!cu) {
+            if (t <= 1) return i;
+            const unsigned u  = static_cast<unsigned>(i);
+            const unsigned hi = __umulhi(u, t_mult);
+            return static_cast<int>((hi + ((u - hi) >> 1)) >> (t_shift - 1U));
+        }
         int l = 0, h = b;
         while (l + 1 < h) {
             int mid = (l + h) / 2;
@@ -46,9 +52,11 @@ struct Batch {
         return l;
     }
 
-    __device__ int begin(int s) const { return cu ? cu[s] : s * t; }
+    __device__ __forceinline__ int begin(int s) const { return cu ? cu[s] : s * t; }
 
-    __device__ int length(int s) const { return cu ? cu[s + 1] - cu[s] : (valid ? valid[s] : t); }
+    __device__ __forceinline__ int length(int s) const {
+        return cu ? cu[s + 1] - cu[s] : (valid ? valid[s] : t);
+    }
 };
 
 inline Batch batch_view(const Tensor& pos, const Tensor& valid, const Tensor& rows,
@@ -65,27 +73,62 @@ inline Batch batch_view(const Tensor& pos, const Tensor& valid, const Tensor& ro
         require(n % b == 0, "csa2: positions shape");
         if (valid.data) check(valid, DType::I32, b, device, "valid_columns");
     }
+    const int t = n / b;
+    unsigned t_mult = 0U, t_shift = 0U;
+    if (t > 1) {
+        const unsigned tu = static_cast<unsigned>(t);
+        t_shift           = static_cast<unsigned>(std::bit_width(tu - 1U));
+        t_mult            = static_cast<unsigned>(((std::uint64_t{1} << (32U + t_shift)) + tu - 1U) / tu);
+    }
     return {ptr<int>(pos),
             ptr<int>(valid),
             ptr<int>(rows),
             ragged ? ptr<int>(ragged->cu_seqlens) : nullptr,
             n,
-            n / b,
-            b};
+            t,
+            b,
+            t_mult,
+            t_shift};
 }
 
 struct Pages {
     Byte *codes, *scales;
     const unsigned* table;
     unsigned stride, shift, rank, cp;
+    unsigned cp_shift, cp_mask, cp_is_pow2;
 
-    __device__ bool owned(unsigned j) const { return cp == 1 || (j >> shift) % cp == rank; }
+    template <bool Cp1 = false, bool CpPow2 = true>
+    __device__ __forceinline__ bool owned_fast(unsigned j) const {
+        if constexpr (Cp1) return true;
+        const unsigned pg = j >> shift;
+        if constexpr (CpPow2) return (pg & cp_mask) == rank;
+        return (pg % cp) == rank;
+    }
 
-    __device__ unsigned slot(unsigned j) const { return j & ((1u << shift) - 1); }
+    __device__ __forceinline__ bool owned(unsigned j) const {
+        if (cp == 1u) return true;
+        const unsigned pg = j >> shift;
+        return cp_is_pow2 ? ((pg & cp_mask) == rank) : ((pg % cp) == rank);
+    }
 
-    __device__ size_t offset(int row, unsigned j) const {
-        unsigned pg    = j >> shift;
-        unsigned local = cp == 1 ? pg : pg / cp;
+    __device__ __forceinline__ unsigned slot(unsigned j) const { return j & ((1u << shift) - 1u); }
+
+    template <bool Cp1 = false, bool CpPow2 = true>
+    __device__ __forceinline__ size_t offset_fast(int row, unsigned j) const {
+        const unsigned pg = j >> shift;
+        unsigned local;
+        if constexpr (Cp1)
+            local = pg;
+        else if constexpr (CpPow2)
+            local = pg >> cp_shift;
+        else
+            local = pg / cp;
+        return size_t(table[size_t(row) * stride + local]) << 8;
+    }
+
+    __device__ __forceinline__ size_t offset(int row, unsigned j) const {
+        const unsigned pg    = j >> shift;
+        const unsigned local = (cp == 1u) ? pg : (cp_is_pow2 ? (pg >> cp_shift) : (pg / cp));
         return size_t(table[size_t(row) * stride + local]) << 8;
     }
 };
@@ -101,13 +144,17 @@ inline Pages pages(const Csa2CompressedTrackBinding& binding, const Csa2KvFormat
         return reinterpret_cast<Byte*>(tr.arena_base.data) + v.offset_bytes +
                binding.layer_idx * v.layer_stride_bytes;
     };
+    const bool pow2 = std::has_single_bit(tr.cp_size);
     return {plane(0),
             plane(1),
             ptr<unsigned>(tr.page_table),
             tr.max_pages_per_seq,
             unsigned(std::countr_zero(tr.block_tokens / ratio)),
             tr.cp_rank,
-            tr.cp_size};
+            tr.cp_size,
+            pow2 ? unsigned(std::countr_zero(tr.cp_size)) : 0u,
+            pow2 ? (tr.cp_size - 1u) : 0u,
+            pow2 ? 1u : 0u};
 }
 
 __device__ inline int mx_exponent(float mx) {

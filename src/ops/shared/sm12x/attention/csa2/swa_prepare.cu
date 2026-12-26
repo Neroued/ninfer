@@ -12,6 +12,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
@@ -25,9 +26,31 @@ using BF = __nv_bfloat16;
 constexpr float kCsa2Fp8MinAmax = 1e-4F; // Matches inference/kernel.py:76 & csa2_reference.cpp:70
 constexpr int kMaxHostFreqPairs = 64;    // Covers rotary_dim <= 128 (DeepSeek-V4.1 uses 64 => 32 pairs)
 constexpr float kTwoPiF         = 6.2831853071795864769F;
-constexpr double kInvTwoPiD     = 0.15915494309189533577;
 constexpr float kInvTwoPiHiF    = 0.15915493667125701904F; // static_cast<float>(1 / (2*pi))
 constexpr float kInvTwoPiLoF    = 6.420638316725852e-9F;   // 1/(2*pi) - kInvTwoPiHiF
+
+struct FastDiv32Prep {
+    std::uint32_t d     = 1;
+    std::uint32_t mult  = 0;
+    std::uint32_t shift = 0;
+
+    static FastDiv32Prep make(std::uint32_t divisor) {
+        FastDiv32Prep f{};
+        f.d = divisor;
+        if (divisor <= 1U) { return f; }
+        const unsigned p      = static_cast<unsigned>(std::bit_width(divisor - 1U));
+        const std::uint64_t m = ((std::uint64_t{1} << (32U + p)) + divisor - 1U) / divisor;
+        f.mult                = static_cast<std::uint32_t>(m);
+        f.shift               = p;
+        return f;
+    }
+
+    __device__ __forceinline__ std::uint32_t div(std::uint32_t x) const {
+        if (d == 1U) { return x; }
+        const std::uint32_t hi = __umulhi(x, mult);
+        return (hi + ((x - hi) >> 1)) >> (shift - 1U);
+    }
+};
 
 struct SwaPrepareArgs {
     const BF* kv_raw             = nullptr;
@@ -36,9 +59,10 @@ struct SwaPrepareArgs {
     const std::int32_t* valid_cols = nullptr; // nullptr in ragged or when all columns live
     const float* inv_freq        = nullptr;
     std::uint8_t* temp_swa       = nullptr;
-    // Host-precomputed double-word (hi + lo) of inv_freq / (2*pi) for pure-FP32 exact phase reduction.
-    float freq_2pi_hi[kMaxHostFreqPairs]{};
-    float freq_2pi_lo[kMaxHostFreqPairs]{};
+    // Host-precomputed double-word powers pow[k] = theta^(-2^k / half_r) for k = 0..5.
+    // Uniform LDC broadcast across all 32 lanes (ZERO constant-bank serialization, 48-bit exact!).
+    float pow_hi[6]{};
+    float pow_lo[6]{};
     float log_theta_f            = 0.0F;
     float norm_epsilon           = 1e-20F;
     float attention_scale        = 1.0F;
@@ -46,22 +70,42 @@ struct SwaPrepareArgs {
     std::int32_t rotary_dim      = 64;
     std::int32_t rotary_offset   = 448;
     std::int32_t tokens_per_seq  = 1; // T in batched; unused when valid_cols == nullptr
+    std::int32_t num_seqs        = 1;
     std::int32_t total_tokens    = 0; // T * B or N
     std::int32_t slot_bytes      = 0;
+    FastDiv32Prep t_div{};
     bool use_host_freq           = false;
     bool interleaved             = true;
     bool inverse                 = false;
 };
 
-// Zero-FP64 exact phase reduction using precomputed FP32 double-word (hi + lo) of freq / (2*pi).
-// Hardware FMA preserves full 48-bit fractional cycle precision for |pos| up to 16M with 0 FP64 ops.
+__device__ __forceinline__ void dw_mul(float a_hi, float a_lo, float b_hi, float b_lo,
+                                       float& c_hi, float& c_lo) {
+    const float p = a_hi * b_hi;
+    const float e = fmaf(a_hi, b_hi, -p);
+    const float t = fmaf(a_hi, b_lo, fmaf(a_lo, b_hi, e));
+    c_hi          = p + t;
+    c_lo          = (p - c_hi) + t;
+}
+
+// Zero-FP64 exact phase reduction using uniform-broadcast double-word binary exponentiation
+// of theta^(-pair / half_r) * (1 / (2*pi)). 48-bit precision up to 16M with ZERO LDC replays.
+template <int Bits = 6>
 __device__ __forceinline__ void compute_rope_cs(const SwaPrepareArgs& a, int pos, int pair,
                                                 float& cos_v, float& sin_v) {
     const float fp = static_cast<float>(pos);
     float reduced  = 0.0F;
     if (a.use_host_freq) {
-        const float hi   = a.freq_2pi_hi[pair];
-        const float lo   = a.freq_2pi_lo[pair];
+        float hi = kInvTwoPiHiF;
+        float lo = kInvTwoPiLoF;
+#pragma unroll
+        for (int k = 0; k < Bits; ++k) {
+            float nh, nl;
+            dw_mul(hi, lo, a.pow_hi[k], a.pow_lo[k], nh, nl);
+            const bool take = (pair & (1 << k)) != 0;
+            hi              = take ? nh : hi;
+            lo              = take ? nl : lo;
+        }
         const float cyc  = fp * hi;
         const float frac = fmaf(fp, lo, fmaf(fp, hi, -rintf(cyc)));
         reduced          = frac * kTwoPiF;
@@ -93,6 +137,298 @@ __device__ __forceinline__ void load_gain4(const void* w, int d0, float (&g)[4])
         g[3]           = v.w;
     } else {
         common::load_bf16x4(g, static_cast<const BF*>(w) + d0);
+    }
+}
+
+__device__ __forceinline__ void zero_slot_32t(std::uint8_t* dst, int slot_bytes, int lane) {
+    if ((slot_bytes & 15) == 0 && (reinterpret_cast<std::uintptr_t>(dst) & 15U) == 0U) {
+        const int n16 = slot_bytes >> 4;
+        auto* dst16   = reinterpret_cast<uint4*>(dst);
+        for (int i = lane; i < n16; i += 32) { dst16[i] = make_uint4(0U, 0U, 0U, 0U); }
+    } else if ((slot_bytes & 3) == 0 && (reinterpret_cast<std::uintptr_t>(dst) & 3U) == 0U) {
+        const int n4 = slot_bytes >> 2;
+        auto* dst4   = reinterpret_cast<std::uint32_t*>(dst);
+        for (int i = lane; i < n4; i += 32) { dst4[i] = 0U; }
+    } else {
+        for (int i = lane; i < slot_bytes; i += 32) { dst[i] = 0U; }
+    }
+}
+
+__device__ __forceinline__ void unpack_bf16x8(float (&dst)[8], const uint4 v) {
+    const auto p0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+    const auto p1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+    const auto p2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
+    const auto p3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
+    dst[0]        = p0.x;
+    dst[1]        = p0.y;
+    dst[2]        = p1.x;
+    dst[3]        = p1.y;
+    dst[4]        = p2.x;
+    dst[5]        = p2.y;
+    dst[6]        = p3.x;
+    dst[7]        = p3.y;
+}
+
+__device__ __forceinline__ uint4 pack_bf16x8(const float (&src)[8]) {
+    uint4 v;
+    *reinterpret_cast<__nv_bfloat162*>(&v.x) = __floats2bfloat162_rn(src[0], src[1]);
+    *reinterpret_cast<__nv_bfloat162*>(&v.y) = __floats2bfloat162_rn(src[2], src[3]);
+    *reinterpret_cast<__nv_bfloat162*>(&v.z) = __floats2bfloat162_rn(src[4], src[5]);
+    *reinterpret_cast<__nv_bfloat162*>(&v.w) = __floats2bfloat162_rn(src[6], src[7]);
+    return v;
+}
+
+template <bool Fp32W>
+__device__ __forceinline__ void load_gain8(const void* w, int d0, float (&g)[8]) {
+    if constexpr (Fp32W) {
+        const float4 v0 = common::load_vec<float4>(static_cast<const float*>(w) + d0);
+        const float4 v1 = common::load_vec<float4>(static_cast<const float*>(w) + d0 + 4);
+        g[0]            = v0.x;
+        g[1]            = v0.y;
+        g[2]            = v0.z;
+        g[3]            = v0.w;
+        g[4]            = v1.x;
+        g[5]            = v1.y;
+        g[6]            = v1.z;
+        g[7]            = v1.w;
+    } else {
+        const uint4 v = common::load_vec<uint4>(static_cast<const BF*>(w) + d0);
+        unpack_bf16x8(g, v);
+    }
+}
+
+__device__ __forceinline__ uint4 load_u4_cs(const uint4* p) {
+    uint4 v;
+    asm("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
+        : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+        : "l"(p));
+    return v;
+}
+
+__device__ __forceinline__ float sum_sq_bf16x8(const uint4 v) {
+    const auto p0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.x));
+    const auto p1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.y));
+    const auto p2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.z));
+    const auto p3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&v.w));
+    return fmaf(p0.x, p0.x,
+                fmaf(p0.y, p0.y,
+                     fmaf(p1.x, p1.x,
+                          fmaf(p1.y, p1.y,
+                               fmaf(p2.x, p2.x,
+                                    fmaf(p2.y, p2.y, fmaf(p3.x, p3.x, p3.y * p3.y)))))));
+}
+
+// Warp-specialized zero-barrier, zero-SMEM fast path for DeepSeek-V4.1:
+// head_dim == 512, Interleaved tail-64 RoPE (rotary_offset == 448, rotary_dim == 64), 16B-aligned.
+// 1 warp (32 lanes) per token, 16 features/lane (2 x 16B loads), 5-bit uniform-broadcast RoPE,
+// low register pressure (~44 regs) by keeping BF16 raw/gain packed until each half is processed.
+template <context::KvQuantFormat Quant, bool Fp32W, int WarpsPerBlock>
+__global__ __launch_bounds__(WarpsPerBlock * 32) void csa2_swa_prepare_d512_warp_kernel(
+    const __grid_constant__ SwaPrepareArgs a) {
+    constexpr int D = 512;
+    const int warp  = (WarpsPerBlock == 1) ? 0 : static_cast<int>(threadIdx.x >> 5);
+    const int lane  = static_cast<int>(threadIdx.x & 31U);
+    const int d0    = lane * 8;
+    const int d1    = 256 + lane * 8;
+
+    uint4 g0_bf{}, g1_bf{};
+    float g0_f[8], g1_f[8];
+    if constexpr (Fp32W) {
+        load_gain8<true>(a.kv_norm, d0, g0_f);
+        load_gain8<true>(a.kv_norm, d1, g1_f);
+    } else {
+        g0_bf = __ldg(reinterpret_cast<const uint4*>(static_cast<const BF*>(a.kv_norm) + d0));
+        g1_bf = __ldg(reinterpret_cast<const uint4*>(static_cast<const BF*>(a.kv_norm) + d1));
+    }
+
+    const int stride = static_cast<int>(gridDim.x) * WarpsPerBlock;
+    for (int m = static_cast<int>(blockIdx.x) * WarpsPerBlock + warp; m < a.total_tokens;
+         m += stride) {
+        std::uint8_t* dst = a.temp_swa + static_cast<std::size_t>(m) * a.slot_bytes;
+        const auto* src16 =
+            reinterpret_cast<const uint4*>(a.kv_raw + static_cast<std::size_t>(m) * D);
+
+        // Speculatively issue both 16B streaming loads of kv_raw in parallel with valid_cols & positions!
+        const uint4 raw0 = load_u4_cs(src16 + lane);
+        const uint4 raw1 = load_u4_cs(src16 + 32 + lane);
+
+        bool live = true;
+        int pos   = a.positions[m];
+        if (a.valid_cols != nullptr) {
+            const int b = (a.num_seqs == 1)
+                              ? 0
+                              : static_cast<int>(a.t_div.div(static_cast<std::uint32_t>(m)));
+            const int t = m - b * a.tokens_per_seq;
+            if (t >= a.valid_cols[b]) { live = false; }
+        }
+        if (pos < 0) { live = false; }
+
+        if (!live) {
+            zero_slot_32t(dst, a.slot_bytes, lane);
+            continue;
+        }
+
+        float sq        = sum_sq_bf16x8(raw0) + sum_sq_bf16x8(raw1);
+        sq              = common::warp_sum<32>(sq);
+        const float inv = rsqrtf(fmaf(sq, 1.0F / static_cast<float>(D), a.norm_epsilon));
+
+        // Process half 0 ([0..255]) first to keep live register footprint minimal!
+        float x0[8];
+        unpack_bf16x8(x0, raw0);
+        if constexpr (Fp32W) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { x0[j] = x0[j] * inv * g0_f[j]; }
+        } else {
+            float g0[8];
+            unpack_bf16x8(g0, g0_bf);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { x0[j] = x0[j] * inv * g0[j]; }
+        }
+
+        unsigned sc0_u = 0U;
+        if constexpr (Quant == context::KvQuantFormat::None) {
+            reinterpret_cast<uint4*>(dst)[lane] = pack_bf16x8(x0);
+        } else if constexpr (Quant == context::KvQuantFormat::Fp8Group32Ue8m0) {
+            float amax0 = 0.0F;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { amax0 = fmaxf(amax0, fabsf(x0[j])); }
+            amax0          = fmaxf(common::warp_max<4>(amax0), kCsa2Fp8MinAmax);
+            const auto sc0 = common::fp8_ue8m0_scale(amax0);
+            sc0_u          = static_cast<unsigned>(sc0.scale);
+            const std::uint32_t w00 =
+                common::fp8_quant_code2(x0[0], x0[1], sc0.inverse_scale) |
+                (common::fp8_quant_code2(x0[2], x0[3], sc0.inverse_scale) << 16);
+            const std::uint32_t w01 =
+                common::fp8_quant_code2(x0[4], x0[5], sc0.inverse_scale) |
+                (common::fp8_quant_code2(x0[6], x0[7], sc0.inverse_scale) << 16);
+            *reinterpret_cast<uint2*>(dst + d0) = make_uint2(w00, w01);
+        } else {
+            float amax0 = 0.0F;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { amax0 = fmaxf(amax0, fabsf(x0[j])); }
+            amax0          = fmaxf(common::warp_max<16>(amax0), kCsa2Fp8MinAmax);
+            const auto sc0 = common::fp8_ue8m0_scale(amax0);
+            sc0_u          = static_cast<unsigned>(sc0.scale);
+            const std::uint32_t w00 =
+                common::fp8_quant_code2(x0[0], x0[1], sc0.inverse_scale) |
+                (common::fp8_quant_code2(x0[2], x0[3], sc0.inverse_scale) << 16);
+            const std::uint32_t w01 =
+                common::fp8_quant_code2(x0[4], x0[5], sc0.inverse_scale) |
+                (common::fp8_quant_code2(x0[6], x0[7], sc0.inverse_scale) << 16);
+            if ((reinterpret_cast<std::uintptr_t>(dst) & 7U) == 0U) {
+                *reinterpret_cast<uint2*>(dst + d0) = make_uint2(w00, w01);
+            } else {
+                auto* d4         = reinterpret_cast<std::uint32_t*>(dst);
+                d4[lane * 2]     = w00;
+                d4[lane * 2 + 1] = w01;
+            }
+        }
+
+        // Process half 1 ([256..511]) + tail-64 RoPE ([448..511]) + packed scale store!
+        float x1[8];
+        unpack_bf16x8(x1, raw1);
+        if constexpr (Fp32W) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { x1[j] = x1[j] * inv * g1_f[j]; }
+        } else {
+            float g1[8];
+            unpack_bf16x8(g1, g1_bf);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { x1[j] = x1[j] * inv * g1[j]; }
+        }
+
+        float c_lane, s_lane;
+        compute_rope_cs<5>(a, pos, lane, c_lane, s_lane);
+        const int base_p = (lane >= 24) ? ((lane - 24) * 4) : 0;
+        const float c0   = __shfl_sync(0xffffffffU, c_lane, base_p + 0);
+        const float s0   = __shfl_sync(0xffffffffU, s_lane, base_p + 0);
+        const float c1   = __shfl_sync(0xffffffffU, c_lane, base_p + 1);
+        const float s1   = __shfl_sync(0xffffffffU, s_lane, base_p + 1);
+        const float c2   = __shfl_sync(0xffffffffU, c_lane, base_p + 2);
+        const float s2   = __shfl_sync(0xffffffffU, s_lane, base_p + 2);
+        const float c3   = __shfl_sync(0xffffffffU, c_lane, base_p + 3);
+        const float s3   = __shfl_sync(0xffffffffU, s_lane, base_p + 3);
+        if (lane >= 24) {
+            const float r0 = fmaf(x1[0], c0, -x1[1] * s0);
+            const float r1 = fmaf(x1[1], c0, x1[0] * s0);
+            const float r2 = fmaf(x1[2], c1, -x1[3] * s1);
+            const float r3 = fmaf(x1[3], c1, x1[2] * s1);
+            const float r4 = fmaf(x1[4], c2, -x1[5] * s2);
+            const float r5 = fmaf(x1[5], c2, x1[4] * s2);
+            const float r6 = fmaf(x1[6], c3, -x1[7] * s3);
+            const float r7 = fmaf(x1[7], c3, x1[6] * s3);
+            x1[0]          = r0;
+            x1[1]          = r1;
+            x1[2]          = r2;
+            x1[3]          = r3;
+            x1[4]          = r4;
+            x1[5]          = r5;
+            x1[6]          = r6;
+            x1[7]          = r7;
+        }
+
+        if constexpr (Quant == context::KvQuantFormat::None) {
+            reinterpret_cast<uint4*>(dst)[32 + lane] = pack_bf16x8(x1);
+        } else if constexpr (Quant == context::KvQuantFormat::Fp8Group32Ue8m0) {
+            float amax1 = 0.0F;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { amax1 = fmaxf(amax1, fabsf(x1[j])); }
+            amax1          = fmaxf(common::warp_max<4>(amax1), kCsa2Fp8MinAmax);
+            const auto sc1 = common::fp8_ue8m0_scale(amax1);
+            const std::uint32_t w10 =
+                common::fp8_quant_code2(x1[0], x1[1], sc1.inverse_scale) |
+                (common::fp8_quant_code2(x1[2], x1[3], sc1.inverse_scale) << 16);
+            const std::uint32_t w11 =
+                common::fp8_quant_code2(x1[4], x1[5], sc1.inverse_scale) |
+                (common::fp8_quant_code2(x1[6], x1[7], sc1.inverse_scale) << 16);
+            *reinterpret_cast<uint2*>(dst + d1) = make_uint2(w10, w11);
+
+            const unsigned sc1_u = static_cast<unsigned>(sc1.scale);
+            const int src_base   = (lane & 1) * 16;
+            const unsigned s0_a  = __shfl_sync(0xffffffffU, sc0_u, src_base);
+            const unsigned s0_b  = __shfl_sync(0xffffffffU, sc0_u, src_base + 4);
+            const unsigned s0_c  = __shfl_sync(0xffffffffU, sc0_u, src_base + 8);
+            const unsigned s0_d  = __shfl_sync(0xffffffffU, sc0_u, src_base + 12);
+            const unsigned s1_a  = __shfl_sync(0xffffffffU, sc1_u, src_base);
+            const unsigned s1_b  = __shfl_sync(0xffffffffU, sc1_u, src_base + 4);
+            const unsigned s1_c  = __shfl_sync(0xffffffffU, sc1_u, src_base + 8);
+            const unsigned s1_d  = __shfl_sync(0xffffffffU, sc1_u, src_base + 12);
+            if (lane < 4) {
+                const unsigned s_a = (lane < 2) ? s0_a : s1_a;
+                const unsigned s_b = (lane < 2) ? s0_b : s1_b;
+                const unsigned s_c = (lane < 2) ? s0_c : s1_c;
+                const unsigned s_d = (lane < 2) ? s0_d : s1_d;
+                reinterpret_cast<std::uint32_t*>(dst + D)[lane] =
+                    s_a | (s_b << 8) | (s_c << 16) | (s_d << 24);
+            }
+        } else {
+            float amax1 = 0.0F;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { amax1 = fmaxf(amax1, fabsf(x1[j])); }
+            amax1          = fmaxf(common::warp_max<16>(amax1), kCsa2Fp8MinAmax);
+            const auto sc1 = common::fp8_ue8m0_scale(amax1);
+            const std::uint32_t w10 =
+                common::fp8_quant_code2(x1[0], x1[1], sc1.inverse_scale) |
+                (common::fp8_quant_code2(x1[2], x1[3], sc1.inverse_scale) << 16);
+            const std::uint32_t w11 =
+                common::fp8_quant_code2(x1[4], x1[5], sc1.inverse_scale) |
+                (common::fp8_quant_code2(x1[6], x1[7], sc1.inverse_scale) << 16);
+            if ((reinterpret_cast<std::uintptr_t>(dst) & 7U) == 0U) {
+                *reinterpret_cast<uint2*>(dst + d1) = make_uint2(w10, w11);
+            } else {
+                auto* d4              = reinterpret_cast<std::uint32_t*>(dst);
+                d4[64 + lane * 2]     = w10;
+                d4[64 + lane * 2 + 1] = w11;
+            }
+            const unsigned s0 = __shfl_sync(0xffffffffU, sc0_u, 0);
+            const unsigned s1 = __shfl_sync(0xffffffffU, sc0_u, 16);
+            const unsigned s2 = __shfl_sync(0xffffffffU, static_cast<unsigned>(sc1.scale), 0);
+            const unsigned s3 = __shfl_sync(0xffffffffU, static_cast<unsigned>(sc1.scale), 16);
+            if (lane == 0) {
+                *reinterpret_cast<std::uint32_t*>(dst + D) =
+                    s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
+            }
+        }
     }
 }
 
@@ -388,25 +724,35 @@ void launch_swa_prepare(const Tensor& kv_raw, const Tensor& kv_norm, float norm_
     args.rotary_dim      = rdim;
     args.rotary_offset   = rope_spec.rotary_offset;
     args.tokens_per_seq  = tokens_or_t;
+    args.num_seqs        = batch_or_1;
     args.total_tokens    = total_tokens;
     args.slot_bytes      = slot_bytes;
+    args.t_div           = FastDiv32Prep::make(static_cast<std::uint32_t>(std::max(1, tokens_or_t)));
     args.interleaved     = (rope_spec.layout == RopeLayout::Interleaved);
     args.inverse         = rope_spec.inverse;
     args.use_host_freq   = (inv_freq == nullptr && half_r <= kMaxHostFreqPairs);
     if (args.use_host_freq) {
-        for (int p = 0; p < half_r; ++p) {
-            const double f2pi =
-                std::exp(-log_theta * (2.0 * static_cast<double>(p) / static_cast<double>(rdim))) *
-                kInvTwoPiD;
-            const float hi      = static_cast<float>(f2pi);
-            args.freq_2pi_hi[p] = hi;
-            args.freq_2pi_lo[p] = static_cast<float>(f2pi - static_cast<double>(hi));
+        for (int k = 0; k < 6; ++k) {
+            const double pw =
+                std::exp(-log_theta * (static_cast<double>(1 << k) / static_cast<double>(half_r)));
+            const float hi = static_cast<float>(pw);
+            args.pow_hi[k] = hi;
+            args.pow_lo[k] = static_cast<float>(pw - static_cast<double>(hi));
         }
     }
 
     const unsigned grid = static_cast<unsigned>(std::min<std::int32_t>(total_tokens, 65535));
     auto stream         = cuda_stream_of(exec);
     const bool fp32_w   = (kv_norm.dtype == DType::FP32);
+    const std::size_t dst_align_req =
+        (temp_swa.quant == context::KvQuantFormat::None)
+            ? 16U
+            : (temp_swa.quant == context::KvQuantFormat::Fp8Group32Ue8m0 ? 8U : 4U);
+    const bool fast_512_warp = (D == 512 && args.interleaved && args.rotary_offset == 448 &&
+                                args.rotary_dim == 64 &&
+                                common::is_aligned_ptr(kv_raw.data, 16) &&
+                                common::is_aligned_ptr(kv_norm.data, 16) &&
+                                common::is_aligned_ptr(temp_swa.data.data, dst_align_req));
     const bool fast_512 = (D == 512 && args.interleaved && (args.rotary_offset & 3) == 0 &&
                            (args.rotary_dim & 3) == 0 &&
                            common::is_aligned_ptr(kv_raw.data, 8) &&
@@ -414,7 +760,16 @@ void launch_swa_prepare(const Tensor& kv_raw, const Tensor& kv_norm, float norm_
                            common::is_aligned_ptr(temp_swa.data.data, 4));
 
     auto dispatch = [&]<context::KvQuantFormat Q, bool FW>() {
-        if (fast_512) {
+        if (fast_512_warp) {
+            if (total_tokens <= 512) {
+                csa2_swa_prepare_d512_warp_kernel<Q, FW, 1>
+                    <<<static_cast<unsigned>(total_tokens), 32, 0, stream>>>(args);
+            } else {
+                const unsigned blk_grid =
+                    static_cast<unsigned>(std::min<std::int32_t>((total_tokens + 3) / 4, 65535));
+                csa2_swa_prepare_d512_warp_kernel<Q, FW, 4><<<blk_grid, 128, 0, stream>>>(args);
+            }
+        } else if (fast_512) {
             csa2_swa_prepare_d512_interleaved_kernel<Q, FW><<<grid, 128, 0, stream>>>(args);
         } else {
             const std::size_t smem = static_cast<std::size_t>(D) * sizeof(float);

@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -262,6 +263,10 @@ public:
     void on_transfer_completed(std::uint64_t job_id, std::uint64_t now_ns = 0);
     std::size_t pump_once(std::uint64_t now_ns, bool poll_submitter = true);
 
+    // Optional callback invoked whenever a non-deferred event is pushed to the RT ring.
+    // Must be configured while stopped (before start()).
+    void set_event_wakeup(std::function<void()> cb);
+
     void start();
     void stop();
 
@@ -283,6 +288,7 @@ private:
     std::deque<BgTransferJob> deferred_demotes_;
     std::deque<BgEvent> pending_events_;
     std::unordered_map<std::uint64_t, BgTransferJob> in_flight_io_;
+    std::function<void()> on_event_ready_;
     std::atomic<bool> stop_{false};
     std::thread worker_;
 };

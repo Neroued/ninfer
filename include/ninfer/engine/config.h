@@ -36,8 +36,7 @@ enum class BatchShapePolicy : std::uint8_t {
 };
 
 enum class CoupledStepMode : std::uint8_t {
-    HomogeneousFirst,
-    StrictHomogeneous,
+    Homogeneous,
     AdaptiveHybrid,
 };
 
@@ -72,7 +71,7 @@ struct SchedulerPolicy {
     std::uint32_t prefill_decode_credit_tokens        = 1024;
     std::uint32_t max_prefill_decode_credit_steps     = 4;
     std::uint64_t srpt_aging_ns_per_token             = 500'000ULL;
-    CoupledStepMode coupled_step_mode                 = CoupledStepMode::HomogeneousFirst;
+    CoupledStepMode coupled_step_mode                 = CoupledStepMode::Homogeneous;
     OrderPolicy pipeline_order                       = OrderPolicy::SrptAging;
     // Fixed cost of one pipeline stage per microbatch, in equivalent Prefill tokens.
     std::uint32_t pp_stage_overhead_tokens           = 1024;

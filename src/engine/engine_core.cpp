@@ -186,7 +186,9 @@ EngineCore::Impl::Impl(EngineConfig cfg, model::ExecutionBackend& be, text::Gram
     }
 
 
-[[nodiscard]] std::uint32_t EngineCore::Impl::choose_replica(const RequestSpec& spec) const {
+[[nodiscard]] std::uint32_t EngineCore::Impl::choose_replica(
+        const RequestSpec& spec, std::vector<context::PrefixKey>* out_prefix_keys,
+        std::uint64_t* out_prefix_namespace) const {
         if (spec.target_replica_id.has_value()) {
             const auto it = replica_id_to_local.find(*spec.target_replica_id);
             if (it == replica_id_to_local.end()) {
@@ -198,12 +200,13 @@ EngineCore::Impl::Impl(EngineConfig cfg, model::ExecutionBackend& be, text::Gram
 
         const std::size_t prompt_len = spec.prompt_tokens.size();
         std::vector<context::PrefixKey> prefix_keys;
-        if (config.enable_prefix_cache && prompt_len > 0 && block_tokens > 0 &&
-            replicas[0].store != nullptr) {
-            const std::uint64_t eff_ns =
+        std::uint64_t prefix_namespace = 0;
+        if (role != ServingRole::DecodeOnly && config.enable_prefix_cache && block_tokens > 0 &&
+            prompt_len >= block_tokens && replicas[0].store != nullptr) {
+            prefix_namespace =
                 context::derive_prefix_namespace(spec.namespace_id, weight_epoch, spec.lora_id);
-            prefix_keys = replicas[0].store->compute_prefix_keys(eff_ns, spec.prompt_tokens,
-                                                                 spec.mm_tags);
+            prefix_keys = replicas[0].store->compute_prefix_keys(prefix_namespace,
+                                                                 spec.prompt_tokens, spec.mm_tags);
         }
 
         // Role-aware, KV-safe, monotonic replica selection:
@@ -267,6 +270,11 @@ EngineCore::Impl::Impl(EngineConfig cfg, model::ExecutionBackend& be, text::Gram
                 hit_credit = std::min<std::uint64_t>(prompt_len, dev_hit + host_only);
             }
             new_prefill[i] = prompt_len > hit_credit ? (prompt_len - hit_credit) : 0ULL;
+        }
+
+        if (!prefix_keys.empty()) {
+            if (out_prefix_keys != nullptr) { *out_prefix_keys = std::move(prefix_keys); }
+            if (out_prefix_namespace != nullptr) { *out_prefix_namespace = prefix_namespace; }
         }
 
         std::vector<std::uint8_t> eligible(n_rep, 1U);
@@ -2106,11 +2114,6 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
         last_submitted_step = env.step_id;
         ++stats.steps_submitted;
 
-        const SpeculativeStage spec_stage =
-            (flight_window.mode() == FlightMode::SpeculativeFourStage)
-                ? SpeculativeStage::TargetVerify
-                : SpeculativeStage::Idle;
-
         const std::uint32_t pending_dec_cnt =
             launch_as_maint ? 0U : count_envelope_pending_decisions(env);
         std::uint64_t schedule_prep_ns = 0ULL;
@@ -2123,7 +2126,6 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
         backend.submit_envelope(env);
         flight_window.register_submit(std::move(env), now_ns,
                                       launch_as_maint ? false : is_overlap_second,
-                                      launch_as_maint ? SpeculativeStage::Idle : spec_stage,
                                       pending_dec_cnt, schedule_prep_ns);
         return true;
     }
@@ -2622,14 +2624,21 @@ model::RequestId EngineCore::submit(RequestSpec spec) {
     }
     if (id >= impl_->next_request_id) impl_->next_request_id = id + 1;
 
-    const std::uint32_t local_idx = impl_->choose_replica(spec);
-    auto& rep                     = impl_->replicas[local_idx];
+    std::vector<context::PrefixKey> routed_prefix_keys;
+    std::uint64_t routed_prefix_namespace = 0;
+    const std::uint32_t local_idx =
+        impl_->choose_replica(spec, &routed_prefix_keys, &routed_prefix_namespace);
+    auto& rep = impl_->replicas[local_idx];
 
     Impl::RequestRecord rec;
     rec.id                = id;
     rec.replica_id        = rep.replica_id;
     rec.local_replica_idx = local_idx;
     rec.namespace_id      = spec.namespace_id;
+    if (!routed_prefix_keys.empty()) {
+        rec.prefix_keys      = std::move(routed_prefix_keys);
+        rec.prefix_namespace = routed_prefix_namespace;
+    }
     rec.arrival_ns        = spec.arrival_ns;
     rec.prompt_len        = static_cast<std::uint32_t>(spec.prompt_tokens.size());
     rec.tokens            = std::move(spec.prompt_tokens);

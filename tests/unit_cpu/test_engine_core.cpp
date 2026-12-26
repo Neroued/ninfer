@@ -3553,7 +3553,7 @@ TEST_CASE("Stage 3: SplitHead+Overlap rollback (abort_discard), penalty guard, 4
         cmd.mode       = StepMode::SpeculativeVerify;
         env.replica_commands.push_back(cmd);
 
-        fw.register_submit(env, 1000, false, SpeculativeStage::Idle, 2U /*pending_decisions*/);
+        fw.register_submit(env, 1000, false, 2U /*pending_decisions*/);
         CHECK(fw.has_pending_decision());
         fw.complete_pending_decision(10);
         CHECK(fw.has_pending_decision());
@@ -4384,8 +4384,8 @@ TEST_CASE("PP Prefill dual-frontier: single-req P+1 fill, focused c4 handoff, ad
     }
 }
 
-TEST_CASE("DPxEP governance: HomogeneousFirst ITL guard, StrictHomogeneous, MTP W unification, and choose_replica") {
-    SUBCASE("HomogeneousFirst guards active-Decode ITL, suppresses MixedPacked, and keeps pure Prefill full-chunk") {
+TEST_CASE("DPxEP governance: Homogeneous ITL guard, zero hybrid waves, MTP W unification, and choose_replica") {
+    SUBCASE("Homogeneous guards active-Decode ITL, suppresses MixedPacked, and keeps pure Prefill full-chunk") {
         auto schema = make_kv_only_schema(16, 65536);
         ParallelConfig pcfg;
         pcfg.dp_size = 2;
@@ -4438,7 +4438,7 @@ TEST_CASE("DPxEP governance: HomogeneousFirst ITL guard, StrictHomogeneous, MTP 
         }
         for (std::size_t i = base_envs; i < backend.submitted_envelopes.size(); ++i) {
             const auto& env = backend.submitted_envelopes[i];
-            CHECK_FALSE(env.is_hybrid_step); // Zero hybrid steps under HomogeneousFirst!
+            CHECK_FALSE(env.is_hybrid_step); // Zero hybrid steps under Homogeneous!
             const bool is_p = (env.replica_commands[1].mode == StepMode::Prefill);
             if (is_p) {
                 ++cur_consec_prefill;
@@ -4513,7 +4513,7 @@ TEST_CASE("DPxEP governance: HomogeneousFirst ITL guard, StrictHomogeneous, MTP 
         CHECK(saw_batch2_rep);
     }
 
-    SUBCASE("StrictHomogeneous keeps prefill and decode in separate waves") {
+    SUBCASE("Homogeneous keeps prefill and decode in separate waves") {
         auto schema = make_kv_only_schema(16, 65536);
         ParallelConfig pcfg;
         pcfg.dp_size = 2;
@@ -4527,7 +4527,7 @@ TEST_CASE("DPxEP governance: HomogeneousFirst ITL guard, StrictHomogeneous, MTP 
         cfg.model_spec.graph_buckets                   = {1, 2};
         cfg.enable_decode_overlap                      = false;
         cfg.context_config.device_arena_bytes          = 16ULL * 1024 * 1024;
-        cfg.scheduler.coupled_step_mode                = CoupledStepMode::StrictHomogeneous;
+        cfg.scheduler.coupled_step_mode                = CoupledStepMode::Homogeneous;
         cfg.scheduler.max_prefill_wait_steps           = 1;
 
         MockExecutionBackend backend;
@@ -6432,5 +6432,280 @@ TEST_CASE("Scheduler fairness: default 1:1 mixed alternation, unobstructed pure 
                 }
             }
         }
+    }
+}
+
+TEST_CASE("Engine governance: multi-replica prefix reuse across submit/refit and AsyncBackgroundPlane wakeup") {
+    SUBCASE("Multi-replica submit preserves prefix keys for admission and invalidates cleanly on refit") {
+        auto schema = make_kv_only_schema(16, 65536);
+        ParallelConfig pcfg;
+        pcfg.dp_size = 2;
+        pcfg.ep_size = 2;
+
+        EngineConfig cfg;
+        cfg.topology                              = build_topology(pcfg);
+        cfg.enable_prefix_cache                   = true;
+        cfg.model_spec.context_schema             = schema;
+        cfg.model_spec.vocab_size                 = 512;
+        cfg.model_spec.eos_token_ids              = {kByteEos};
+        cfg.enable_decode_overlap                 = false;
+        cfg.context_config.device_arena_bytes     = 32ULL * 1024 * 1024;
+        cfg.scheduler.max_prefill_tokens_per_step = 256;
+
+        MockExecutionBackend backend;
+        EngineCore engine(cfg, backend);
+
+        std::vector<TokenId> shared_prefix(64);
+        for (std::size_t i = 0; i < shared_prefix.size(); ++i) {
+            shared_prefix[i] = static_cast<TokenId>(10 + (i % 40));
+        }
+
+        // Warm prefix cache on replica 1 explicitly.
+        RequestSpec warm;
+        warm.prompt_tokens     = shared_prefix;
+        warm.prompt_tokens.push_back(99);
+        warm.max_output_tokens = 1;
+        warm.target_replica_id = 1;
+        const auto warm_id     = engine.submit(std::move(warm));
+        for (int t = 1; t <= 16; ++t) {
+            (void)engine.tick(static_cast<std::uint64_t>(t) * 1'000'000ULL);
+        }
+        auto warm_st = engine.request_status(warm_id);
+        REQUIRE(warm_st.has_value());
+        CHECK(warm_st->phase == RequestPhase::Completed);
+
+        // Submit without target_replica_id: choose_replica routes to replica 1 and passes
+        // precomputed prefix_keys to admission without recomputing.
+        RequestSpec reuse;
+        reuse.prompt_tokens     = shared_prefix;
+        reuse.prompt_tokens.push_back(101);
+        reuse.max_output_tokens = 1;
+        const auto reuse_id     = engine.submit(std::move(reuse));
+        for (int t = 20; t <= 40; ++t) {
+            (void)engine.tick(static_cast<std::uint64_t>(t) * 1'000'000ULL);
+        }
+        auto reuse_st = engine.request_status(reuse_id);
+        REQUIRE(reuse_st.has_value());
+        CHECK(reuse_st->phase == RequestPhase::Completed);
+        CHECK(reuse_st->replica_id == 1U);
+        CHECK(reuse_st->cached_prompt_tokens == 64U);
+
+        // Queue a matching request while paused, refit weights, then resume: precomputed keys
+        // from the old weight_epoch must be invalidated cleanly on admission.
+        engine.pause_drain();
+        REQUIRE(engine.is_drained());
+        RequestSpec after_refit;
+        after_refit.prompt_tokens     = shared_prefix;
+        after_refit.prompt_tokens.push_back(102);
+        after_refit.max_output_tokens = 1;
+        const auto refit_id           = engine.submit(std::move(after_refit));
+        engine.refit_weights(7);
+        engine.resume();
+        for (int t = 50; t <= 80; ++t) {
+            (void)engine.tick(static_cast<std::uint64_t>(t) * 1'000'000ULL);
+        }
+        auto refit_st = engine.request_status(refit_id);
+        REQUIRE(refit_st.has_value());
+        CHECK(refit_st->phase == RequestPhase::Completed);
+        CHECK(refit_st->cached_prompt_tokens == 0U);
+    }
+
+    SUBCASE("AsyncBackgroundPlane set_event_wakeup fires on completed and flushed events, not deferred") {
+        HostTransferPacerConfig pcfg;
+        pcfg.enabled             = true;
+        pcfg.max_bytes_per_tick  = 4096;
+        pcfg.max_in_flight_bytes = 4096;
+
+        // Ring capacity 2 exercises both direct push_event() and pending_events_ flush_pending_events().
+        AsyncBackgroundPlane bg(pcfg, nullptr, 2, /*allow_mock_host_transfers=*/true);
+        std::atomic<int> wakeups{0};
+        bg.set_event_wakeup([&] { wakeups.fetch_add(1, std::memory_order_relaxed); });
+
+        // Deferred job (yielded to L2 offload) must NOT fire wakeup.
+        bg.pacer().set_l2_offload_busy(true);
+        BgTransferJob j1;
+        j1.kind         = BgJobKind::PromoteCopy;
+        j1.job_id       = 1;
+        j1.migration_id = 1;
+        j1.total_bytes  = 4096;
+        REQUIRE(bg.enqueue(j1));
+        (void)bg.pump_once(1000);
+        CHECK(wakeups.load() == 0);
+        BgEvent ev{};
+        REQUIRE(bg.poll_event(ev));
+        CHECK(ev.kind == BgEventKind::TransferDeferred);
+
+        // Resume pacing: 3 completed jobs with ring capacity 2 -> first pushes directly (wakeup 1),
+        // subsequent jobs spill to pending_events_ and wake when flushed after polling.
+        bg.pacer().set_l2_offload_busy(false);
+        BgTransferJob j2 = j1;
+        j2.job_id        = 2;
+        j2.migration_id  = 2;
+        BgTransferJob j3 = j1;
+        j3.job_id        = 3;
+        j3.migration_id  = 3;
+        REQUIRE(bg.enqueue(j2));
+        (void)bg.pump_once(2000); // j1 completes directly into ring
+        CHECK(wakeups.load() == 1);
+        (void)bg.pump_once(3000); // j2 completes -> ring full -> spills to pending_events_
+        REQUIRE(bg.enqueue(j3));
+        (void)bg.pump_once(4000); // j3 completes -> spills to pending_events_
+        const int before_flush = wakeups.load();
+        REQUIRE(bg.poll_event(ev));
+        CHECK(ev.kind == BgEventKind::TransferCompleted);
+        (void)bg.pump_once(5000); // flush_pending_events pushes j2 -> must invoke wakeup
+        CHECK(wakeups.load() > before_flush);
+
+        // set_event_wakeup rejects reconfiguration while the background worker thread is running.
+        bg.start();
+        CHECK_THROWS_AS(bg.set_event_wakeup([] {}), std::logic_error);
+        bg.stop();
+    }
+
+    SUBCASE("EngineRuntime wakes immediately from long idle_wait when background PromoteCopy completes") {
+        struct GatedSubmitter final : public TransferSubmitter {
+            std::mutex mu;
+            std::condition_variable cv;
+            std::vector<std::uint64_t> pending;
+            std::vector<std::uint64_t> ready;
+            bool gate_open                = true;
+            std::uint32_t completed_count = 0;
+            std::uint32_t gated_count     = 0;
+
+            bool submit_copies(std::uint64_t transfer_id, std::span<const TransferCopy>) override {
+                std::lock_guard lk(mu);
+                if (gate_open) {
+                    ready.push_back(transfer_id);
+                } else {
+                    pending.push_back(transfer_id);
+                    ++gated_count;
+                    cv.notify_all();
+                }
+                return true;
+            }
+
+            std::vector<std::uint64_t> poll_completed() override {
+                std::lock_guard lk(mu);
+                std::vector<std::uint64_t> out;
+                out.swap(ready);
+                if (!out.empty()) {
+                    completed_count += static_cast<std::uint32_t>(out.size());
+                    cv.notify_all();
+                }
+                return out;
+            }
+
+            bool request_release_export_lease(PeerId, std::uint64_t) override { return true; }
+
+            bool wait_completed_at_least(std::uint32_t n, std::chrono::milliseconds timeout) {
+                std::unique_lock lk(mu);
+                return cv.wait_for(lk, timeout, [&] { return completed_count >= n; });
+            }
+
+            bool wait_gated_at_least(std::uint32_t n, std::chrono::milliseconds timeout) {
+                std::unique_lock lk(mu);
+                return cv.wait_for(lk, timeout, [&] { return gated_count >= n; });
+            }
+
+            void close_gate() {
+                std::lock_guard lk(mu);
+                gate_open = false;
+            }
+
+            void release_all() {
+                std::lock_guard lk(mu);
+                gate_open = true;
+                ready.insert(ready.end(), pending.begin(), pending.end());
+                pending.clear();
+            }
+        };
+
+        auto schema = make_kv_only_schema(16, 512 * 1024);
+        EngineRuntimeConfig rcfg;
+        rcfg.idle_wait                                     = std::chrono::milliseconds(400);
+        rcfg.engine.topology                               = build_topology(ParallelConfig{});
+        rcfg.engine.enable_prefix_cache                    = true;
+        rcfg.engine.model_spec.context_schema              = schema;
+        rcfg.engine.model_spec.vocab_size                  = 512;
+        rcfg.engine.model_spec.eos_token_ids               = {kByteEos};
+        rcfg.engine.enable_decode_overlap                  = false;
+        rcfg.engine.context_config.device_arena_bytes      = 4ULL * 1024 * 1024; // 2 slabs (8 blocks)
+        rcfg.engine.context_config.host_arena_bytes        = 32ULL * 1024 * 1024;
+        rcfg.engine.cache_policy.demote_high_watermark     = 0.40;
+        rcfg.engine.cache_policy.demote_low_watermark      = 0.10;
+        rcfg.engine.cache_policy.demote_urgent_drop_watermark = 0.45;
+        rcfg.engine.cache_policy.min_host_promote_tokens   = 16;
+        rcfg.engine.cache_policy.max_promoting_arena_ratio = 0.75;
+        rcfg.engine.cache_policy.promote_benefit_margin    = 10.0;
+
+        MockExecutionBackend backend;
+        GatedSubmitter submitter;
+        EngineRuntime rt(rcfg, backend, nullptr, &submitter);
+
+        std::mutex done_mu;
+        std::condition_variable done_cv;
+        std::unordered_map<RequestId, bool> finished;
+        rt.set_event_callback([&](std::vector<RequestDeltaEvent> evs) {
+            std::lock_guard lk(done_mu);
+            for (const auto& e : evs) {
+                if (e.finished) finished[e.request_id] = true;
+            }
+            done_cv.notify_all();
+        });
+        rt.start();
+
+        auto wait_done = [&](RequestId id, std::chrono::milliseconds timeout) {
+            std::unique_lock lk(done_mu);
+            return done_cv.wait_for(lk, timeout, [&] { return finished.contains(id); });
+        };
+
+        // 1. Warm a 4-block (64-token) prefix into Device (1 slab -> 50% pressure >= urgent drop 45%),
+        //    so background demotion moves the prefix exclusively to Host.
+        std::vector<TokenId> prefix(64);
+        for (std::size_t i = 0; i < prefix.size(); ++i) {
+            prefix[i] = static_cast<TokenId>(30 + (i % 25));
+        }
+        RequestSpec r1;
+        r1.prompt_tokens     = prefix;
+        r1.prompt_tokens.push_back(77);
+        r1.max_output_tokens = 1;
+        const auto id1       = rt.submit(std::move(r1));
+        REQUIRE(wait_done(id1, std::chrono::milliseconds(1500)));
+        REQUIRE(submitter.wait_completed_at_least(1, std::chrono::milliseconds(1500)));
+        const auto demote_deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+        while (rt.snapshot().engine_stats.host_demotions_completed < 1U &&
+               std::chrono::steady_clock::now() < demote_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        REQUIRE(rt.snapshot().engine_stats.host_demotions_completed >= 1U);
+
+        // 2. Gate transfers, submit r3 matching the Host-only prefix -> RT enters idle_wait (400 ms)
+        //    waiting solely on the gated PromoteCopy.
+        submitter.close_gate();
+        RequestSpec r3;
+        r3.prompt_tokens     = prefix;
+        r3.prompt_tokens.push_back(88);
+        r3.max_output_tokens = 1;
+        const auto id3       = rt.submit(std::move(r3));
+        REQUIRE(submitter.wait_gated_at_least(1, std::chrono::milliseconds(1500)));
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+
+        const auto t0 = std::chrono::steady_clock::now();
+        submitter.release_all();
+        REQUIRE(wait_done(id3, std::chrono::milliseconds(1500)));
+        const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    std::chrono::steady_clock::now() - t0)
+                                    .count();
+
+        auto st3  = rt.request_status(id3);
+        auto snap = rt.snapshot();
+        rt.stop();
+
+        REQUIRE(st3.has_value());
+        CHECK(st3->phase == RequestPhase::Completed);
+        CHECK(st3->cached_prompt_tokens == 64U);
+        CHECK(snap.engine_stats.host_promotions_completed >= 1U);
+        CHECK(elapsed_ms < 200);
     }
 }

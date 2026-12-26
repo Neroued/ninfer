@@ -319,7 +319,6 @@ struct EngineCore::Impl {
     std::uint32_t block_tokens        = 64;
     std::uint32_t effective_max_batch = 64;
     bool has_durable_fixed_state      = false;
-    bool use_speculative              = false;
 
     std::vector<ReplicaState> replicas;
     FlatMap<std::uint32_t, std::uint32_t> replica_id_to_local;
@@ -333,7 +332,6 @@ struct EngineCore::Impl {
     std::uint64_t next_request_id    = 1;
     model::StepId next_step_id       = 1;
     model::StepId last_submitted_step = 0;
-    std::uint32_t rr_replica_cursor  = 0;
     std::uint64_t eplb_epoch         = 0;
     std::uint64_t weight_epoch       = 0;
     context::CompletedEpochs completed_epochs{};
@@ -354,7 +352,10 @@ struct EngineCore::Impl {
         return std::max(1U, cfg.topology.config.pp_size);
     }
     static void advance_all_cp_epochs(ReplicaState& rep) noexcept;
-    [[nodiscard]] std::uint32_t choose_replica(const RequestSpec& spec) const;
+    [[nodiscard]] std::uint32_t
+    choose_replica(const RequestSpec& spec,
+                   std::vector<context::PrefixKey>* out_prefix_keys = nullptr,
+                   std::uint64_t* out_prefix_namespace              = nullptr) const;
     void remove_active_id(ReplicaState& rep, model::RequestId id) noexcept;
     void remove_promoting_id(ReplicaState& rep, model::RequestId id) noexcept;
     [[nodiscard]] context::RetirementFence

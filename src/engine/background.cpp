@@ -302,20 +302,33 @@ bool AsyncBackgroundPlane::enqueue(BgTransferJob job) { return rt_to_bg_.try_pus
 
 bool AsyncBackgroundPlane::poll_event(BgEvent& out) { return bg_to_rt_.try_pop(out); }
 
+void AsyncBackgroundPlane::set_event_wakeup(std::function<void()> cb) {
+    if (worker_.joinable()) {
+        throw std::logic_error("AsyncBackgroundPlane::set_event_wakeup must be called before start()");
+    }
+    on_event_ready_ = std::move(cb);
+}
+
 void AsyncBackgroundPlane::push_event(BgEvent ev) {
     if (ev.kind == BgEventKind::TransferDeferred) {
         if (pending_events_.empty()) { (void)bg_to_rt_.try_push(ev); }
         return;
     }
-    if (pending_events_.empty() && bg_to_rt_.try_push(ev)) return;
+    if (pending_events_.empty() && bg_to_rt_.try_push(ev)) {
+        if (on_event_ready_) on_event_ready_();
+        return;
+    }
     pending_events_.push_back(ev);
 }
 
 void AsyncBackgroundPlane::flush_pending_events() {
+    bool pushed = false;
     while (!pending_events_.empty()) {
         if (!bg_to_rt_.try_push(pending_events_.front())) break;
         pending_events_.pop_front();
+        pushed = true;
     }
+    if (pushed && on_event_ready_) on_event_ready_();
 }
 
 void AsyncBackgroundPlane::on_transfer_completed(std::uint64_t done_id, std::uint64_t now_ns) {

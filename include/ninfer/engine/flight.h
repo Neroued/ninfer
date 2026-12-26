@@ -17,14 +17,6 @@ enum class FlightMode : std::uint8_t {
     PipelineMicroBatch,
 };
 
-enum class SpeculativeStage : std::uint8_t {
-    Idle,
-    Proposal,
-    TargetVerify,
-    Decision,
-    Commit,
-};
-
 [[nodiscard]] FlightMode select_flight_mode(std::uint32_t pp_size, bool speculative_enabled,
                                             bool enable_decode_overlap) noexcept;
 
@@ -42,7 +34,6 @@ struct InFlightStep {
     bool discard_on_complete          = false;
     bool tokens_committed             = false;
     std::uint32_t pending_decisions   = 0;
-    SpeculativeStage spec_stage       = SpeculativeStage::Idle;
     std::uint64_t schedule_prep_ns    = 0;
     std::uint64_t poll_commit_ns      = 0;
     std::vector<model::StepOutcome> collected_outcomes{};
@@ -98,7 +89,6 @@ public:
 
     void register_submit(model::CollectiveEnvelope envelope, std::uint64_t submitted_ns,
                          bool optimistic                 = false,
-                         SpeculativeStage spec_stage     = SpeculativeStage::Idle,
                          std::uint32_t pending_decisions = 0,
                          std::uint64_t schedule_prep_ns  = 0);
 

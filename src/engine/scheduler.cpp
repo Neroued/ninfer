@@ -531,7 +531,7 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
                 choices[i] = Choice::Prefill;
             }
         } else {
-            // HomogeneousFirst / StrictHomogeneous domain wave.
+            // Homogeneous domain wave.
             if (domain_prefill) {
                 choices[i] = can_p ? Choice::Prefill : Choice::Zero;
             } else {
@@ -575,7 +575,7 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
     }
 
     // First pass: construct Decode and Prefill commands to discover collective verify_width.
-    // Under HomogeneousFirst / StrictHomogeneous:
+    // Under Homogeneous:
     // - Pure Prefill (!any_decode) uses full max_prefill_tokens_per_step (never shrinks busy chunks).
     // - Mixed arrival (any_decode) caps aligned Prefill wave at itl_prefill_chunk_cap to guard ITL.
     // - MixedPacked smuggling into pure-Decode waves is disabled so Graph+Spec stay intact.

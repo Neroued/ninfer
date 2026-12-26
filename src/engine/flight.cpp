@@ -41,8 +41,7 @@ std::uint32_t FlightWindow::allocate_slot() const {
 }
 
 void FlightWindow::register_submit(model::CollectiveEnvelope envelope, std::uint64_t submitted_ns,
-                                   bool optimistic, SpeculativeStage spec_stage,
-                                   std::uint32_t pending_decisions,
+                                   bool optimistic, std::uint32_t pending_decisions,
                                    std::uint64_t schedule_prep_ns) {
     if (!has_free_slot()) {
         throw std::runtime_error("FlightWindow::register_submit exceeds max_flights");
@@ -55,7 +54,6 @@ void FlightWindow::register_submit(model::CollectiveEnvelope envelope, std::uint
     step.pending_retirements = step.pending_replicas;
     step.optimistic          = optimistic;
     step.pending_decisions   = pending_decisions;
-    step.spec_stage          = spec_stage;
     step.schedule_prep_ns    = schedule_prep_ns;
     step.envelope            = std::move(envelope);
     flights_.push_back(std::move(step));

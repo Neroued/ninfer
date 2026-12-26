@@ -218,6 +218,7 @@ struct EngineRuntime::Impl {
         std::condition_variable cmd_cv;
         bool media_ready   = false;
         bool grammar_ready = false;
+        bool bg_ready      = false;
 
         void notify(bool& ready) {
             {
@@ -334,6 +335,7 @@ struct EngineRuntime::Impl {
             });
         }
         core.bind_grammar_wakeup([signal = wakeup] { signal->notify(signal->grammar_ready); });
+        bg.set_event_wakeup([signal = wakeup] { signal->notify(signal->bg_ready); });
         if (config.engine.context_config.host_arena_bytes > 0 && !bg_submitter_view &&
             !config.allow_mock_host_transfers) {
             throw std::invalid_argument("EngineRuntime host arena requires a TransferSubmitter");
@@ -1241,6 +1243,7 @@ struct EngineRuntime::Impl {
                 cmd_drain_buf.swap(cmd_queue);
                 wakeup->media_ready   = false;
                 wakeup->grammar_ready = false;
+                wakeup->bg_ready      = false;
             }
             // Timestamp after dequeue so even submit + cancel in one cycle finish after arrival.
             const std::uint64_t now_ns = steady_now_ns();
@@ -1451,7 +1454,7 @@ struct EngineRuntime::Impl {
                     std::unique_lock lk(wakeup->cmd_mu);
                     wakeup->cmd_cv.wait_for(lk, config.idle_wait, [this]() {
                         return stop_flag.load(std::memory_order_acquire) || wakeup->media_ready ||
-                               wakeup->grammar_ready || !cmd_queue.empty();
+                               wakeup->grammar_ready || wakeup->bg_ready || !cmd_queue.empty();
                     });
                 }
             }

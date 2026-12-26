@@ -120,7 +120,7 @@ void print_usage() {
                  "  --reconnect-max-ms <ms>        Worker reconnect max backoff (default: 5000)\n"
                  "  --mux-conns <n>                Mux TCP connections per worker (default: 2)\n"
                  "  --standby                      Start in Standby HA role\n"
-                 "  --log-level <lvl>              trace | debug | info | warn | error\n"
+                 "  --log-level <lvl>              trace | debug | info | warn | error (default: info)\n"
                  "  --log-format <fmt>             pretty | json (default: pretty)\n"
                  "  --dry-run                      Validate config and print effective summary\n"
                  "  --help                         Show this help message\n");

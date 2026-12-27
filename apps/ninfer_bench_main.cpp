@@ -317,24 +317,27 @@ int main(int argc, char** argv) {
     std::string deployment_path;
     bool cli_prefix_cache = false;
 
-    for (int i = 1; i < argc; ++i) {
-        const std::string_view arg = argv[i];
-        if (arg == "--help" || arg == "-h") {
-            print_usage();
-            return 0;
-        }
-        if (arg == "--config" && i + 1 < argc) { config_path = argv[++i]; }
-        if (arg == "--deployment" && i + 1 < argc) { deployment_path = argv[++i]; }
-    }
-
     try {
+        for (int i = 1; i < argc; ++i) {
+            const std::string_view arg = argv[i];
+            if (arg == "--help" || arg == "-h") {
+                print_usage();
+                return 0;
+            }
+            if (arg == "--config") {
+                if (i + 1 >= argc) { throw std::invalid_argument("missing value for --config"); }
+                config_path = argv[++i];
+            } else if (arg == "--deployment") {
+                if (i + 1 >= argc) { throw std::invalid_argument("missing value for --deployment"); }
+                deployment_path = argv[++i];
+            }
+        }
+
         if (!config_path.empty()) { ninfer::runtime::load_serve_toml(config_path, launch); }
         if (!deployment_path.empty()) {
-            auto dep = ninfer::distributed::load_deployment_toml(deployment_path);
-            launch.ranks_per_node_explicit |= dep.ranks_per_node_explicit;
-            launch.driver.rank0_options.parallel = dep.parallel;
-            launch.driver.deployment             = std::move(dep);
+            ninfer::runtime::apply_deployment_toml(deployment_path, launch);
         }
+        bopt.step_timing = launch.step_timing;
 
         bool cli_device = false;
         auto& dcfg          = launch.driver;

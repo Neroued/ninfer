@@ -26,7 +26,7 @@ inline constexpr char kEplbHelp[] =
     "  --eplb-extra-slots <auto|N>              Extra expert slots per rank and layer\n"
     "  --eplb-window <N> --eplb-fast-window <N> Observation windows in steps (128 and 64)\n"
     "  --eplb-window-tokens <N>                 Routed token budget (65536, 0 for steps only)\n"
-    "  --eplb-step-chunk <bytes>                Transfer bytes per step (0 for automatic)\n"
+    "  --eplb-step-chunk <auto|SZ>              Transfer bytes per step (0/auto for automatic)\n"
     "  --eplb-max-moves <N>                     Transfer slot budget per layer (0 for automatic)\n"
     "  --eplb-roi <factor>                      Migration ROI multiplier (0 for automatic)\n"
     "  --eplb-calib-cache <dir>                 Calibration cache directory\n"
@@ -108,6 +108,7 @@ struct ServeLaunchConfig {
     std::string family_override;
     std::string log_level  = "info";
     std::string log_format = "pretty";
+    bool step_timing       = false;
     bool dry_run           = false;
 };
 
@@ -116,6 +117,11 @@ struct ServeLaunchConfig {
 void parse_serve_toml(std::string_view toml_text, ServeLaunchConfig& out,
                       const std::filesystem::path& base_dir = {});
 void load_serve_toml(const std::filesystem::path& path, ServeLaunchConfig& out);
+
+// Merges a standalone deployment configuration (Layer 2) onto ServeLaunchConfig without
+// clobbering serve.toml's [parallel] when the deployment omits [parallel].
+void apply_deployment_config(distributed::DeploymentConfig dep, ServeLaunchConfig& launch);
+void apply_deployment_toml(const std::filesystem::path& path, ServeLaunchConfig& launch);
 
 // Formats a concise human-readable summary of the resolved config, topology, and node map.
 [[nodiscard]] std::string format_effective_config_summary(const ServeLaunchConfig& cfg,

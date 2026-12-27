@@ -484,7 +484,7 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
         } else if (arg == "--eplb-window-tokens") {
             e.window_token_budget = parse_eplb_number<std::uint64_t>(arg, next());
         } else if (arg == "--eplb-step-chunk") {
-            e.step_chunk_bytes = parse_eplb_number<std::size_t>(arg, next());
+            e.step_chunk_bytes = config::parse_byte_size(next());
         } else if (arg == "--eplb-max-moves") {
             e.max_moves_per_layer = parse_eplb_number<std::uint32_t>(arg, next());
         } else if (arg == "--eplb-roi") {
@@ -835,6 +835,10 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
         out.engine_overrides.initial_role =
             parse_serving_role_str(root.string_or("role", "unified"));
     }
+    if (root.contains("comm_backend")) {
+        out.driver.rank0_options.comm_backend =
+            root.string_or("comm_backend", out.driver.rank0_options.comm_backend);
+    }
 
     if (const auto tbl = root.table("server"); tbl.valid()) {
         constexpr std::array<std::string_view, 9> kAllowedServer = {
@@ -903,7 +907,7 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
         e.slow_window_steps   = eplb_window(tbl.u32_or("slow_window_steps", e.slow_window_steps));
         e.fast_window_steps   = eplb_window(tbl.u32_or("fast_window_steps", e.fast_window_steps));
         e.window_token_budget = tbl.u64_or("window_token_budget", e.window_token_budget);
-        e.step_chunk_bytes    = tbl.u64_or("step_chunk_bytes", e.step_chunk_bytes);
+        e.step_chunk_bytes    = tbl.bytes_or("step_chunk_bytes", e.step_chunk_bytes);
         e.max_moves_per_layer = tbl.u32_or("max_moves_per_layer", e.max_moves_per_layer);
         e.roi_factor          = tbl.f64_or("roi_factor", e.roi_factor);
         if (!std::isfinite(e.roi_factor) || e.roi_factor < 0)
@@ -1120,8 +1124,9 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
 
     // [observability]
     if (const auto obs_tbl = root.table("observability"); obs_tbl.valid()) {
-        constexpr std::array<std::string_view, 5> kAllowedObs = {
+        constexpr std::array<std::string_view, 6> kAllowedObs = {
             "log_level", "log_format", "status_interval", "log_requests", "always_return_metrics",
+            "step_timing",
         };
         obs_tbl.reject_unknown_keys(kAllowedObs);
         if (obs_tbl.contains("log_level")) {
@@ -1141,6 +1146,9 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
         if (obs_tbl.contains("always_return_metrics")) {
             out.serving.always_return_metrics =
                 obs_tbl.bool_or("always_return_metrics", out.serving.always_return_metrics);
+        }
+        if (obs_tbl.contains("step_timing")) {
+            out.step_timing = obs_tbl.bool_or("step_timing", out.step_timing);
         }
     }
 
@@ -1277,6 +1285,31 @@ void parse_serve_toml(std::string_view toml_text, ServeLaunchConfig& out,
 void load_serve_toml(const std::filesystem::path& path, ServeLaunchConfig& out) {
     const auto root = config::ConfigNode::load_file(path);
     parse_serve_root(root, out, path.parent_path());
+}
+
+void apply_deployment_config(distributed::DeploymentConfig dep, ServeLaunchConfig& launch) {
+    launch.ranks_per_node_explicit |= dep.ranks_per_node_explicit;
+    if (dep.has_parallel) { launch.driver.rank0_options.parallel = dep.parallel; }
+    if (!dep.comm_policy.backend_name.empty() &&
+        (launch.driver.rank0_options.comm_backend.empty() ||
+         launch.driver.rank0_options.comm_backend == "auto")) {
+        launch.driver.rank0_options.comm_backend = dep.comm_policy.backend_name;
+    }
+    if (!dep.master_host.empty()) { launch.driver.bootstrap_host = dep.master_host; }
+    if (!dep.bootstrap_bind_host.empty()) {
+        launch.driver.bootstrap_bind_host = dep.bootstrap_bind_host;
+    }
+    if (dep.bootstrap_port != 0U) { launch.driver.bootstrap_port = dep.bootstrap_port; }
+    if (dep.control_mux_port != 0U) { launch.driver.control_mux_port = dep.control_mux_port; }
+    if (dep.bootstrap_timeout_ms > 0U) {
+        launch.driver.connect_timeout_ms = static_cast<int>(dep.bootstrap_timeout_ms);
+    }
+    if (!dep.worker_binary.empty()) { launch.driver.worker_binary = dep.worker_binary; }
+    launch.driver.deployment = std::move(dep);
+}
+
+void apply_deployment_toml(const std::filesystem::path& path, ServeLaunchConfig& launch) {
+    apply_deployment_config(distributed::load_deployment_toml(path), launch);
 }
 
 std::string format_effective_config_summary(const ServeLaunchConfig& cfg,

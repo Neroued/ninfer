@@ -378,6 +378,94 @@ staging_ring_mb = 64
     CHECK(doc.root().ptr("/pd/staging_ring_mb").as_u64() == 64U);
 }
 
+TEST_CASE("Root comm_backend, deployment merge, observability step_timing, and EPLB byte sizes") {
+    {
+        ServeLaunchConfig cfg;
+        parse_serve_toml("comm_backend = 'roce_verbs'\n", cfg);
+        CHECK(cfg.driver.rank0_options.comm_backend == "roce_verbs");
+    }
+    {
+        ServeLaunchConfig cfg;
+        parse_serve_toml("comm_backend = 'roce_verbs'\n[model]\ncomm_backend = 'nccl'\n", cfg);
+        CHECK(cfg.driver.rank0_options.comm_backend == "nccl");
+    }
+    {
+        ServeLaunchConfig cfg;
+        parse_serve_toml(R"(
+[parallel]
+tp = 2
+dcp = 2
+sp = 2
+[observability]
+step_timing = true
+[eplb]
+mode = "auto"
+step_chunk_bytes = "2MiB"
+)",
+                         cfg);
+        CHECK(cfg.step_timing);
+        CHECK(cfg.driver.rank0_options.eplb.step_chunk_bytes == (2ULL << 20));
+        auto dep_nodes_only = distributed::parse_deployment_toml(R"(
+[cluster]
+launcher = "ssh"
+master_host = "198.51.100.50"
+bootstrap_port = 29600
+control_port = 29601
+connect_timeout_ms = 90000
+worker_binary = "/opt/ninfer/ninfer-worker"
+comm_backend = "roce_verbs"
+[[nodes]]
+node_id = 0
+host = "198.51.100.50"
+devices = [0]
+[[nodes]]
+node_id = 1
+host = "198.51.100.51"
+devices = [0]
+)");
+        CHECK_FALSE(dep_nodes_only.has_parallel);
+        apply_deployment_config(std::move(dep_nodes_only), cfg);
+        CHECK(cfg.driver.rank0_options.parallel.tp_size == 2U);
+        CHECK(cfg.driver.rank0_options.parallel.dcp_size == 2U);
+        CHECK(cfg.driver.rank0_options.parallel.sp_size == 2U);
+        CHECK(cfg.driver.rank0_options.comm_backend == "roce_verbs");
+        CHECK(cfg.driver.bootstrap_host == "198.51.100.50");
+        CHECK(cfg.driver.bootstrap_port == 29600U);
+        CHECK(cfg.driver.control_mux_port == 29601U);
+        CHECK(cfg.driver.connect_timeout_ms == 90000);
+        CHECK(cfg.driver.worker_binary == "/opt/ninfer/ninfer-worker");
+        const auto topo = resolve_launch_topology(cfg.driver, false, cfg.ranks_per_node_explicit);
+        CHECK(topo.world_size() == 2U);
+        CHECK(topo.config.tp_size == 2U);
+
+        auto dep_with_parallel = distributed::parse_deployment_toml("[parallel]\ndp = 2\n");
+        CHECK(dep_with_parallel.has_parallel);
+        apply_deployment_config(std::move(dep_with_parallel), cfg);
+        CHECK(cfg.driver.rank0_options.parallel.dp_size == 2U);
+        CHECK(cfg.driver.rank0_options.parallel.tp_size == 1U);
+    }
+    {
+        ServeLaunchConfig cfg;
+        parse_serve_toml("[eplb]\nstep_chunk_bytes = 'auto'\n", cfg);
+        CHECK(cfg.driver.rank0_options.eplb.step_chunk_bytes == 0U);
+        CHECK_THROWS_AS(parse_serve_toml("[observability]\nstep_timing = 'yes'\n", cfg),
+                        ConfigError);
+        CHECK_THROWS_AS(parse_serve_toml("[eplb]\nstep_chunk_bytes = '9XB'\n", cfg), ConfigError);
+
+        auto& opt   = cfg.driver.rank0_options;
+        auto apply  = [&](std::string flag, std::string value) {
+            char* argv[] = {flag.data(), value.data()};
+            int i        = 0;
+            return parse_model_load_cli_arg(i, 2, argv, opt);
+        };
+        REQUIRE(apply("--eplb-step-chunk", "4MiB"));
+        CHECK(opt.eplb.step_chunk_bytes == (4ULL << 20));
+        REQUIRE(apply("--eplb-step-chunk", "auto"));
+        CHECK(opt.eplb.step_chunk_bytes == 0U);
+        CHECK_THROWS_AS(apply("--eplb-step-chunk", "bad"), ConfigError);
+    }
+}
+
 } // namespace ninfer::runtime
 
 namespace ninfer::bench {

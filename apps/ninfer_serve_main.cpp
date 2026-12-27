@@ -189,50 +189,35 @@ int main(int argc, char** argv) {
     std::string config_path;
     std::string deployment_path;
 
-    for (int i = 1; i < argc; ++i) {
-        const std::string_view arg = argv[i];
-        if (arg == "--help" || arg == "-h") {
-            print_usage();
-            return 0;
-        }
-        if (arg == "--config" && i + 1 < argc) { config_path = argv[++i]; }
-        if (arg == "--deployment" && i + 1 < argc) { deployment_path = argv[++i]; }
-    }
-
     try {
+        for (int i = 1; i < argc; ++i) {
+            const std::string_view arg = argv[i];
+            if (arg == "--help" || arg == "-h") {
+                print_usage();
+                return 0;
+            }
+            if (arg == "--config") {
+                if (i + 1 >= argc) { throw std::invalid_argument("missing value for --config"); }
+                config_path = argv[++i];
+            } else if (arg == "--deployment") {
+                if (i + 1 >= argc) { throw std::invalid_argument("missing value for --deployment"); }
+                deployment_path = argv[++i];
+            }
+        }
+
         // Layer 1: Unified serve.toml
         if (!config_path.empty()) { ninfer::runtime::load_serve_toml(config_path, launch); }
 
         // Layer 2: Optional standalone deployment.toml (applied BEFORE CLI so CLI always wins!)
         if (!deployment_path.empty()) {
-            auto dep                           = ninfer::distributed::load_deployment_toml(deployment_path);
-            launch.ranks_per_node_explicit |= dep.ranks_per_node_explicit;
-            launch.driver.rank0_options.parallel = dep.parallel;
-            if (!dep.comm_policy.backend_name.empty() &&
-                (launch.driver.rank0_options.comm_backend.empty() ||
-                 launch.driver.rank0_options.comm_backend == "auto")) {
-                launch.driver.rank0_options.comm_backend = dep.comm_policy.backend_name;
-            }
-            if (!dep.master_host.empty()) { launch.driver.bootstrap_host = dep.master_host; }
-            if (!dep.bootstrap_bind_host.empty()) {
-                launch.driver.bootstrap_bind_host = dep.bootstrap_bind_host;
-            }
-            if (dep.bootstrap_port != 0U) { launch.driver.bootstrap_port = dep.bootstrap_port; }
-            if (dep.control_mux_port != 0U) {
-                launch.driver.control_mux_port = dep.control_mux_port;
-            }
-            if (dep.bootstrap_timeout_ms > 0U) {
-                launch.driver.connect_timeout_ms = static_cast<int>(dep.bootstrap_timeout_ms);
-            }
-            if (!dep.worker_binary.empty()) { launch.driver.worker_binary = dep.worker_binary; }
-            launch.driver.deployment = std::move(dep);
+            ninfer::runtime::apply_deployment_toml(deployment_path, launch);
         }
 
         // Layer 3: Explicit CLI flags (highest precedence — never clobbered by TOML)
         auto& cfg            = launch.serving;
         bool cli_device      = false;
         bool cli_instance_id = false;
-        bool cli_step_timing = false;
+        bool cli_step_timing = launch.step_timing;
         auto& dcfg           = launch.driver;
         auto& eng_overrides = launch.engine_overrides;
         auto& fe_opts       = launch.frontend_options;
@@ -246,7 +231,8 @@ int main(int argc, char** argv) {
             }
             if (arg.starts_with("--pd-") && !launch.pd_explicitly_disabled) pd.enabled = true;
             if (arg == "--pd-enable") {
-                pd.enabled = true;
+                pd.enabled                    = true;
+                launch.pd_explicitly_disabled = false;
                 continue;
             }
             if (arg == "--dry-run") {

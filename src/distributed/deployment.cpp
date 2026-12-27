@@ -170,21 +170,13 @@ void parse_deployment_sections_impl(const config::ConfigNode& root, DeploymentCo
         std::filesystem::path inc(root.string_or("topology_file", ""));
         if (inc.is_relative() && !base_dir.empty()) { inc = base_dir / inc; }
         const auto inc_root = config::ConfigNode::load_file(inc);
-        constexpr std::array<std::string_view, 15> kAllowedIncRoot = {
-            "launcher",        "master_host",       "bootstrap_bind_host", "bootstrap_port",
-            "control_port",    "control_mux_port",  "connect_timeout_ms",  "bootstrap_timeout_ms",
-            "shutdown_timeout_ms", "expected_nodes", "worker_binary",      "comm_backend",
-            "cluster",         "parallel",          "node_defaults",
-        };
-        // Also allow "nodes" in included topology file:
-        constexpr std::array<std::string_view, 16> kAllowedIncRootFull = {
+        constexpr std::array<std::string_view, 16> kAllowedIncRoot = {
             "launcher",        "master_host",       "bootstrap_bind_host", "bootstrap_port",
             "control_port",    "control_mux_port",  "connect_timeout_ms",  "bootstrap_timeout_ms",
             "shutdown_timeout_ms", "expected_nodes", "worker_binary",      "comm_backend",
             "cluster",         "parallel",          "node_defaults",       "nodes",
         };
-        (void)kAllowedIncRoot;
-        inc_root.reject_unknown_keys(kAllowedIncRootFull);
+        inc_root.reject_unknown_keys(kAllowedIncRoot);
         parse_deployment_sections_impl(inc_root, cfg, inc.parent_path(), true, false);
     }
 
@@ -201,6 +193,7 @@ void parse_deployment_sections_impl(const config::ConfigNode& root, DeploymentCo
     }
 
     if (const auto pt = root.table("parallel"); pt.valid()) {
+        cfg.has_parallel = true;
         cfg.ranks_per_node_explicit |= pt.contains("ranks_per_node");
         parse_parallel_table(pt, cfg.parallel);
     }

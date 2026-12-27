@@ -300,7 +300,7 @@ async def run_sla_decode_suite(
     prefix_hit_ratio: float = 0.999,
     norm_tokens_per_step: float | None = 3.2,
     sla_tpot_ms: float | None = None,
-    sampling_mode: str = "common",
+    sampling_mode: str = "sla",
     timeout_s: float = 1200.0,
 ) -> dict[str, Any]:
     """Suite B2: Long-context high-concurrency Cluster Decode SLA (DP8/DP16+EP+VTP+MTP).
@@ -478,7 +478,8 @@ async def run_sla_decode_suite(
         )
         _log(
             f"sla_decode CC={cc} (B_local={cc/dp_size:.1f}): "
-            f"step={_display(step_ms, '.2f')}ms, norm_tps={_display(norm['norm_decode_tokens_per_second'])}, "
+            f"step={_display(step_ms, '.2f')}ms, cad={_display(cadence_ms, '.2f')}ms, "
+            f"norm_tps={_display(norm['norm_decode_tokens_per_second'])}, "
             f"norm_TPOT={_display(norm['norm_tpot_ms'], '.2f')}ms, real_tps={_display(real_tps)}, "
             f"acc={_display(summary['wave_speculative_acceptance_rate'], '.1%')}"
         )
@@ -509,7 +510,7 @@ async def run_sla_drift_suite(
     decode_tokens: int = 224,
     norm_tokens_per_step: float | None = 3.2,
     domain_texts: dict[str, str] | None = None,
-    sampling_mode: str = "common",
+    sampling_mode: str = "sla",
     timeout_s: float = 1200.0,
 ) -> dict[str, Any]:
     """Suite B3: Sequential real multi-domain waves (e.g. Code -> Math) for EPLB online drift evaluation."""
@@ -607,6 +608,7 @@ async def run_sla_drift_suite(
         )
         _log(
             f"sla_drift {stage_name} ({domain}, CC={cc}): step={_display(step_ms, '.2f')}ms, "
+            f"cad={_display(cadence_ms, '.2f')}ms, "
             f"norm_tps={_display(norm['norm_decode_tokens_per_second'])}, real_tps={_display(real_tps)}"
         )
 

@@ -179,8 +179,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--allow-low-vram-headroom", action="store_true")
     p.add_argument("--extra-serve-arg", action="append", default=[])
 
-    # Workstation suite tuning
-    p.add_argument("--sampling", choices=("common", "greedy"), default="common")
+    # Workstation & SLA sampling mode ('auto' -> 'common' for workstation, 'sla' for Track B SLA)
+    p.add_argument("--sampling", choices=("auto", "common", "sla", "greedy"), default="auto")
     p.add_argument("--seeds", default="", help="Seed count (e.g. '3') or CSV (e.g. '101,202,303')")
     p.add_argument("--concurrency", default="", help="Override agentic concurrency CSV (e.g. '1,2,4,8')")
     p.add_argument("--context-lengths", default="", help="Override context suite lengths CSV")
@@ -673,6 +673,8 @@ async def _run_sla_external(
 async def run_cli_async(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    if args.sampling == "auto":
+        args.sampling = "sla" if args.track == "sla" else "common"
     suites_req = _parse_suites(args.suite, track=args.track)
 
     cfg: dict[str, Any] = {}

@@ -763,7 +763,14 @@ class ServeBenchUnitTests(unittest.IsolatedAsyncioTestCase):
                 ]
                 self.assertGreater(len(sys_payloads), 0)
 
-                # SLA Decode: DP=8 expanded local_batches=[1,2] -> CC=[8,16], matched exact_global buckets!
+                # SLA Decode: DP=8 expanded local_batches=[1,2] -> CC=[8,16], matched exact_global buckets,
+                # and defaulted to `sla` sampling (presence_penalty=0.0 for Portable cross-replica VTP).
+                manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
+                self.assertEqual(manifest["sampling"], "sla")
+                decode_payloads = [p for p in srv.chat_payloads if int(p.get("max_tokens") or 0) > 1]
+                self.assertGreater(len(decode_payloads), 0)
+                for dp_req in decode_payloads:
+                    self.assertEqual(dp_req.get("presence_penalty"), 0.0)
                 dec_waves = results["suites"]["sla_decode"]["waves"]
                 self.assertEqual([w["concurrency"] for w in dec_waves], [8, 16])
                 self.assertEqual(dec_waves[0]["summary"]["bucket_match_kind"], "exact_global")

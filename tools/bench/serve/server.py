@@ -141,12 +141,17 @@ class GpuTelemetrySampler:
         self._stop_event = asyncio.Event()
 
     async def _poll_loop(self) -> None:
+        consecutive_failures = 0
         while not self._stop_event.is_set():
             snap = await asyncio.to_thread(collect_gpu_snapshot, self.device_id)
             if snap is None:
-                # GPU CLI unavailable on this host; stop polling quietly.
-                return
-            self._samples.append(snap)
+                consecutive_failures += 1
+                # Stop early if GPU CLI is missing (no samples yet), or after 5 consecutive timeouts.
+                if (not self._samples and consecutive_failures >= 2) or consecutive_failures >= 5:
+                    return
+            else:
+                consecutive_failures = 0
+                self._samples.append(snap)
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=self.interval_s)
             except asyncio.TimeoutError:

@@ -286,6 +286,15 @@ def build_sampling_params(
             "presence_penalty": 0.0,
             "frequency_penalty": 0.0,
         }
+    elif mode == "sla":
+        params = {
+            "temperature": 0.6,
+            "top_p": 0.95,
+            "top_k": 20,
+            "min_p": 0.0,
+            "presence_penalty": 0.0,
+            "frequency_penalty": 0.0,
+        }
     elif mode == "common":
         params = {
             "temperature": 0.6,

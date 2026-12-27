@@ -83,6 +83,7 @@ std::size_t CoupledVocabExecutor::workspace_bytes(const CoupledVocabConfig& cfg)
         if (peers > 1) {
             (void)arena.alloc_bytes(sizeof(ops::SamplingConfig) * max_b * peers);
             (void)arena.alloc_tensor(DType::I32, {max_b, peers});
+            (void)arena.alloc_tensor(DType::I32, {max_cols});
             (void)arena.alloc_tensor(DType::I32, {max_cols, peers});
         }
         if (ranks > 1) { (void)arena.alloc_tensor(DType::I64, {k, eff_cols}); }
@@ -167,8 +168,23 @@ Tensor CoupledVocabExecutor::collect(const Tensor& hidden, const Weight& head, s
                 gather(*cfg_.vtp_group, valid, all_valid, exec);
             }
             if (drafts.data) {
+                Tensor src_drafts = drafts;
+                if (!src_drafts.is_contiguous() &&
+                    src_drafts.nb[0] == static_cast<std::size_t>(sizeof(std::int32_t)) &&
+                    src_drafts.ne[1] == batch) {
+                    const std::size_t row_bytes =
+                        static_cast<std::size_t>(drafts.ne[0]) * sizeof(std::int32_t);
+                    const std::size_t src_pitch = static_cast<std::size_t>(drafts.nb[1]);
+                    src_drafts = workspace.alloc_tensor(DType::I32, {drafts.ne[0], batch});
+                    const ConstMemorySpan raw_src{
+                        static_cast<const std::byte*>(drafts.data),
+                        src_pitch * static_cast<std::size_t>(batch - 1) + row_bytes,
+                        drafts.memory_kind, drafts.device_id};
+                    copy_rows_async(src_drafts.memory_span(), row_bytes, raw_src, src_pitch,
+                                    row_bytes, static_cast<std::size_t>(batch), exec);
+                }
                 all_drafts = workspace.alloc_tensor(DType::I32, {drafts.ne[0], batch * ranks});
-                gather(*cfg_.vtp_group, drafts, all_drafts, exec);
+                gather(*cfg_.vtp_group, src_drafts, all_drafts, exec);
             }
         }
     }

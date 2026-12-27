@@ -614,6 +614,96 @@ TEST_CASE("csa2_swa_commit: alias & CoW, DCP=2 67-slot wrap-around, T>134, zero 
     }
 }
 
+TEST_CASE("csa2_swa_commit: >2GiB 64-bit arena offsets with distinct src/dst offset tensors") {
+    // High-offset (> 2 GiB) 64-bit arena regression with distinct src/dst offset tensors
+    // (exercises num_seqs >= 4 seq-CTA kernels and guards against 64->32 offset truncation).
+    DeviceContext dev(0);
+    const auto exec = dev.compute_view();
+
+    for (const auto quant :
+         {context::KvQuantFormat::Fp8Group128Ue8m0, context::KvQuantFormat::None}) {
+        Csa2KvFormat fmt{};
+        fmt.swa_kv_quant               = quant;
+        constexpr std::int32_t D       = 512;
+        const std::size_t slot_b       = fmt.swa_slot_bytes(D);
+        constexpr std::int32_t B       = 4;
+        constexpr std::int32_t T       = 6;
+        constexpr std::int32_t kSlots  = 128;
+        const std::size_t ring_bytes   = static_cast<std::size_t>(kSlots) * slot_b;
+        const std::size_t stride       = SwaRingFixture::align256(ring_bytes);
+        constexpr std::size_t kBaseOff = (1ULL << 31) + (16ULL << 20); // > 2 GiB (bit 31 set)
+        DeviceBuffer big_arena(0, kBaseOff + static_cast<std::size_t>(B) * 2U * stride);
+
+        for (const bool same_slot : {true, false}) {
+            DevBuf<std::int64_t> d_src_off(B);
+            DevBuf<std::int64_t> d_dst_off(B);
+            std::vector<std::vector<std::uint8_t>> init_rings(
+                B, std::vector<std::uint8_t>(ring_bytes));
+            for (int b = 0; b < B; ++b) {
+                const std::size_t s_off = kBaseOff + static_cast<std::size_t>(b) * stride;
+                const std::size_t d_off =
+                    same_slot ? s_off : (kBaseOff + static_cast<std::size_t>(B + b) * stride);
+                d_src_off.host[b] = static_cast<std::int64_t>(s_off);
+                d_dst_off.host[b] = static_cast<std::int64_t>(d_off);
+                for (std::size_t i = 0; i < ring_bytes; ++i) {
+                    init_rings[b][i] = static_cast<std::uint8_t>((b * 41 + i * 7 + 3) & 0xFFU);
+                }
+                CUDA_CHECK(cudaMemcpy(big_arena.span().data + s_off, init_rings[b].data(),
+                                      ring_bytes, cudaMemcpyHostToDevice));
+                if (!same_slot) {
+                    CUDA_CHECK(cudaMemset(big_arena.span().data + d_off, 0xA5, ring_bytes));
+                }
+            }
+            d_src_off.upload();
+            d_dst_off.upload();
+
+            DevBuf<std::uint8_t> d_temp(static_cast<std::size_t>(B * T) * slot_b);
+            DevBuf<std::int32_t> d_pos(B * T);
+            DevBuf<std::int32_t> d_acc({6, 1, 4, 2});
+            DevBuf<std::int32_t> d_live({1, 1, 1, 1});
+            for (int b = 0; b < B; ++b) {
+                for (int t = 0; t < T; ++t) {
+                    d_pos.host[b * T + t] = 60 + b * 29 + t;
+                    for (std::size_t j = 0; j < slot_b; ++j) {
+                        d_temp.host[(b * T + t) * slot_b + j] =
+                            static_cast<std::uint8_t>((b * 73 + t * 19 + j * 3 + 11) & 0xFFU);
+                    }
+                }
+            }
+            d_pos.upload();
+            d_temp.upload();
+
+            StateImageBatchView st{big_arena.span(), d_src_off.tensor(DType::I64, {B}),
+                                   d_dst_off.tensor(DType::I64, {B}), stride, B};
+            StateFieldSlice fld{0, stride, ring_bytes, DType::U8, 1};
+            Csa2SwaRingStateView view{st, fld, 0, 0, 1, kSlots, D, quant};
+            Csa2TempSwaBuffer tb{
+                d_temp.tensor(DType::U8, {static_cast<std::int32_t>(slot_b), T, B}), D, quant};
+
+            csa2_swa_commit(view, tb, d_pos.tensor(DType::I32, {T, B}),
+                            d_acc.tensor(DType::I32, {B}), d_live.tensor(DType::I32, {B}), view,
+                            exec);
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+
+            std::vector<std::uint8_t> got_ring(ring_bytes);
+            for (int b = 0; b < B; ++b) {
+                std::vector<std::uint8_t> exp_ring(ring_bytes);
+                reference_csa2_swa_commit_host(
+                    init_rings[b],
+                    std::span<const std::uint8_t>(d_temp.host)
+                        .subspan(static_cast<std::size_t>(b * T) * slot_b, T * slot_b),
+                    std::span<const std::int32_t>(d_pos.host).subspan(b * T, T), d_acc.host[b],
+                    kSlots, slot_b, 0, 1, exp_ring);
+                CUDA_CHECK(cudaMemcpy(got_ring.data(),
+                                      big_arena.span().data +
+                                          static_cast<std::size_t>(d_dst_off.host[b]),
+                                      ring_bytes, cudaMemcpyDeviceToHost));
+                CHECK(std::equal(exp_ring.begin(), exp_ring.end(), got_ring.begin()));
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Helper: run a complete CSA2 Attention test (Batched or Ragged) & verify vs FP64 reference!
 // ============================================================================

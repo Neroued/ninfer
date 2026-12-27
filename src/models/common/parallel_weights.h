@@ -40,6 +40,42 @@ struct DenseMlpWeights {
     ProjWeight down;    // [H, local_I]
 };
 
+// Materialize an empty EP shard as distinct, writable replica slots. There are no
+// primary copies, and no two empty banks may share backing even with identical shapes.
+inline void reserve_empty_expert_banks(const artifact::Reader& reader,
+                                       model::RankWeightPlan& weights,
+                                       artifact::RankTensorPlan& plan, std::uint32_t extra_slots,
+                                       std::int32_t device_id,
+                                       const artifact::CompositeBindingMap* composites = nullptr) {
+    if (!extra_slots) return;
+    for (auto& a : weights.assignments) {
+        if (a.ownership != model::WeightOwnership::Omitted || a.local_shape.size() != 3 ||
+            a.local_shape[0] || a.usage != WeightUsage::ExpertBank)
+            continue;
+        const auto& binding = composites && composites->contains(a.name)
+                                  ? composites->at(a.name)
+                                  : reader.directory().bindings.at(a.name);
+        const auto& g       = reader.geometry(binding.parts.at(0).object);
+        if (g.layout == QuantLayout::Csf32)
+            throw std::invalid_argument("EPLB requires fixed-stride experts");
+        auto shape = a.local_shape;
+        shape[0]   = extra_slots;
+        artifact::TensorRequest request{};
+        request.tensor.geometry                   = weight_geometry(g.format, g.layout, shape);
+        request.memory_kind                       = MemoryKind::Device;
+        request.device_id                         = device_id;
+        request.usage                             = a.usage;
+        request.row_slice_alignment               = a.row_slice_alignment;
+        request.storage_domain                    = std::uint64_t{a.param_id} + 1;
+        plan.assignment_request_index[a.param_id] = plan.requests.size();
+        plan.requests.push_back(std::move(request));
+        a.ownership = model::WeightOwnership::Expert;
+        ++weights.expert_count;
+        --weights.omitted_count;
+        --plan.omitted_count;
+    }
+}
+
 struct EplbBoundBank {
     ExpertBankDeviceView bank{};
     eplb::MoeLayerSignature signature{};

@@ -102,6 +102,17 @@ struct ModelSpec {
     std::uint32_t max_vision_unit_tokens = 0;
     std::uint32_t ngram_history_tokens   = 0;
     ModelSamplingDefaults sampling_defaults{};
+    // Split-layer prefill. Zero tail selects the schema receptive field + verify width.
+    std::uint32_t decoder_tail_tokens = 0;
+    std::uint32_t decoder_start_layer = 20;
+    PdHandoffMode pd_handoff_mode     = PdHandoffMode::FullState;
+    std::size_t bridge_row_bytes      = 0;
+    bool supports_exact_swa           = true;
+
+    [[nodiscard]] std::uint32_t tail_tokens() const noexcept {
+        return decoder_tail_tokens ? decoder_tail_tokens
+                                   : context_schema.exact_replay_tokens + max_draft_tokens + 1U;
+    }
 };
 
 struct NgramLookaheadRange {
@@ -146,6 +157,16 @@ struct SequenceStepWork {
     // Envelopes may outlive the request and are copied for asynchronous execution.
     std::shared_ptr<const std::vector<TokenId>> generated_tokens_owner{};
 
+    std::uint32_t start_layer             = 0;
+    std::uint32_t decoder_start_pos       = 0;
+    std::uint32_t encoder_swa_valid_floor = 0;
+    std::uint32_t decoder_swa_valid_floor = 0;
+    std::uint32_t dspark_swa_valid_floor  = 0;
+    bool require_exact_swa                = false;
+    bool is_kv_readonly_replay            = false;
+    TailImageMask tail_image_mask{};
+    std::uint64_t bridge_arena_offset = context::kInvalidByteOffset;
+
     void own_generated_tokens(std::vector<TokenId> history) {
         generated_tokens_owner = std::make_shared<const std::vector<TokenId>>(std::move(history));
         generated_tokens       = *generated_tokens_owner;
@@ -158,6 +179,9 @@ struct CollectiveGeometry {
     std::uint32_t verify_width      = 1;
     std::uint32_t vocab_slot_cols   = 0;
     VocabMode vocab_mode            = VocabMode::GreedyTop1;
+
+    std::uint32_t encoder_domain_max_tokens = 0;
+    std::uint32_t decoder_domain_max_tokens = 0;
 
     friend constexpr bool operator==(CollectiveGeometry, CollectiveGeometry) noexcept = default;
 };

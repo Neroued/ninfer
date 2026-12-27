@@ -95,6 +95,68 @@ TEST_CASE("ShardedPrefixIndex apply_delta keeps Device bit on Write-Back Add(Hos
     CHECK(host[0] == 1);
 }
 
+TEST_CASE("Exact prefixes stop at the first approximate-only key and recover after upgrades") {
+    ShardedPrefixIndex index;
+    const std::array keys{Hash128{1, 2}, Hash128{2, 3}, Hash128{3, 4}};
+    constexpr unsigned slot = 299;
+    for (auto key : keys) index.set_present(slot, key, StorageTier::Device);
+    CHECK(index.approx_only_entries() == 0);
+    const auto score = [&](bool exact) {
+        std::array<std::uint32_t, 300> dev{}, host{};
+        index.score_prefix_keys(keys, dev, host, exact);
+        return std::pair{dev[slot], host[slot]};
+    };
+    index.apply_delta(slot, {1, PrefixDeltaKind::Add, StorageTier::Device, keys[1],
+                             KvProvenance::ApproxEncoderReplay});
+    CHECK(index.approx_only_entries() == 1);
+    CHECK(score(false) == std::pair{3U, 0U});
+    CHECK(score(true) == std::pair{1U, 0U});
+    index.set_present(slot, keys[1], StorageTier::Host);
+    CHECK(score(true) == std::pair{2U, 1U});
+    index.clear_present(slot, keys[1], StorageTier::Host);
+    CHECK(score(true) == std::pair{1U, 0U});
+    index.set_present(slot, keys[1], StorageTier::Device);
+    CHECK(score(true) == std::pair{3U, 0U});
+    CHECK(index.approx_only_entries() == 0);
+    index.set_present(slot, keys[1], StorageTier::Device, KvProvenance::ApproxEncoderReplay);
+    index.clear_slot(slot);
+    CHECK(index.approx_only_entries() == 0);
+}
+
+TEST_CASE("Exact SWA requires a compatible pool even on late binding") {
+    ReplicaRouter router;
+    DiscoveredEndpoint p;
+    p.instance_id              = "encoder";
+    p.role                     = ServingRole::PrefillOnly;
+    p.pd_handoff_mode          = ninfer::model::PdHandoffMode::EncoderBridge;
+    p.supports_exact_swa       = false;
+    p.extra_decode_tail_tokens = 134;
+    auto d                     = p;
+    d.instance_id              = "tail";
+    d.role                     = ServingRole::DecodeOnly;
+    ReplicaTelemetry tel;
+    tel.device_avail_bytes   = 1ULL << 30;
+    tel.prefill_ms_per_token = .1;
+    const auto id            = router.register_instance(p, tel);
+    (void)router.register_instance(d, tel);
+    RouteRequest req;
+    req.prompt_tokens = 150;
+    const auto pd     = router.route(req);
+    REQUIRE(pd.mode == RouteMode::DisaggregatedPd);
+    CHECK(pd.estimated_cost_ms >= 28.4);
+    req.require_exact_swa = true;
+    const auto reject     = router.route(req);
+    CHECK(reject.reject_kind == RouteRejectKind::UnsupportedCapability);
+    CHECK_FALSE(reject.transient_overload);
+    req.fixed_prefill_slot = id;
+    CHECK(router.route(req).mode == RouteMode::Rejected);
+    req.fixed_prefill_slot.reset();
+    DiscoveredEndpoint u;
+    u.instance_id = "exact";
+    (void)router.register_instance(u, tel);
+    CHECK(router.route(req).prefill_instance_id == "exact");
+}
+
 TEST_CASE("ReplicaRouter enforces single-instance feasible KV gate (rejects sum-only illusion)") {
     ReplicaRouter router;
 

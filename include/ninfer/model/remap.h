@@ -4,6 +4,7 @@
 #include "ninfer/context/store.h"
 #include "ninfer/model/topology.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -12,6 +13,11 @@
 #include <vector>
 
 namespace ninfer::model {
+
+enum class PdStateTransferMode : std::uint8_t { None, EncoderRegion1Only, FullState };
+enum class PdHandoffMode : std::uint8_t { FullState, EncoderBridge };
+
+using TailImageMask = std::array<std::uint8_t, 17>;
 
 struct PdTransferOp {
     std::uint64_t src_offset = 0;
@@ -124,9 +130,14 @@ struct PdRemapCompileOptions {
     std::uint32_t src_replica_id = 0;
     std::uint32_t dst_replica_id = 0;
     bool include_draft           = false;
+    PdStateTransferMode state_transfer_mode = PdStateTransferMode::FullState;
+    std::size_t bridge_row_bytes            = 0;
 };
 
 struct PdRemapPlan {
+    std::size_t bridge_row_bytes = 0;
+    std::vector<RankId> bridge_sources;
+    std::vector<std::uint32_t> dst_cp_ranks;
     std::uint32_t block_tokens   = 64;
     std::uint32_t src_kv_cp_size = 1;
     std::uint32_t dst_kv_cp_size = 1;
@@ -179,6 +190,12 @@ struct PdContextManifest {
     std::vector<PdManifestTrackBlocks> tracks;
     // Terminal StateImage byte offset per src kv_cp rank (kInvalidByteOffset if absent).
     std::vector<std::uint64_t> state_byte_offsets;
+    PdHandoffMode pd_handoff_mode         = PdHandoffMode::FullState;
+    std::uint64_t bridge_arena_offset     = context::kInvalidByteOffset;
+    std::uint32_t bridge_tokens           = 0;
+    std::uint32_t encoder_swa_valid_floor = 0;
+    TailImageMask tail_image_mask{};
+    bool decoder_truncated = false;
 };
 
 // Compiles a validated 1D/2D heterogeneous PD remap plan across arbitrary PP/TP/DP/CP.
@@ -191,7 +208,9 @@ struct PdContextManifest {
 [[nodiscard]] std::vector<PdRankPeerTransfer>
 materialize_pd_transfers(const PdRemapPlan& plan, const PdContextManifest& src_manifest,
                          std::span<const context::ExportedTrackBlocks> dst_tracks,
-                         std::optional<context::SlotRef> dst_state_slot);
+                         std::optional<context::SlotRef> dst_state_slot,
+                         std::uint64_t dst_bridge_offset = context::kInvalidByteOffset,
+                         std::span<const context::SlotRef> dst_cp_states = {});
 
 // Compact binary codecs for PdInstanceLayout and PdContextManifest (little-endian, RLE offsets).
 [[nodiscard]] std::vector<std::byte> encode_pd_endpoint_layout(const PdEndpointLayout& layout);

@@ -833,11 +833,22 @@ std::string_view map_anthropic_stop_reason(std::string_view canonical_reason, bo
     return "end_turn";
 }
 
+static bool requires_exact_swa(Val root) {
+    const auto prompt = root.find("prompt_logprobs");
+    return parse_optional_bool(root, "exact_swa", "/exact_swa").value_or(false) ||
+           (prompt && !prompt.is_null() && prompt.try_bool().value_or(true)) ||
+           parse_optional_bool(root, "return_hidden_states", "/return_hidden_states")
+               .value_or(false) ||
+           parse_optional_bool(root, "return_routed_experts", "/return_routed_experts")
+               .value_or(false);
+}
+
 CanonicalRequest parse_openai_chat_request(std::string_view body) {
     const Doc doc = parse_json_object(body);
     const Val r   = doc.root();
 
     CanonicalRequest req;
+    req.require_exact_swa = requires_exact_swa(r);
     req.api    = ApiFormat::OpenAiChat;
     req.model  = std::string(r.find("model").try_string().value_or(""));
     req.stream = r.find("stream").try_bool().value_or(false);
@@ -895,6 +906,7 @@ CanonicalRequest parse_openai_completions_request(std::string_view body) {
     const Val r   = doc.root();
 
     CanonicalRequest req;
+    req.require_exact_swa = requires_exact_swa(r);
     req.api    = ApiFormat::OpenAiCompletions;
     req.model  = std::string(r.find("model").try_string().value_or(""));
     req.stream = r.find("stream").try_bool().value_or(false);
@@ -1121,6 +1133,7 @@ CanonicalRequest parse_openai_responses_request(std::string_view body,
     const Val r   = doc.root();
 
     CanonicalRequest req;
+    req.require_exact_swa = requires_exact_swa(r);
     if (parse_optional_bool(r, "background", "/background").value_or(false)) {
         throw RequestError(RequestErrorKind::UnsupportedOutputCombination,
                            "background execution is not supported", "/background");
@@ -1176,6 +1189,7 @@ CanonicalRequest parse_anthropic_messages_request(std::string_view body, bool co
     const Val r   = doc.root();
 
     CanonicalRequest req;
+    req.require_exact_swa = requires_exact_swa(r);
     req.api    = ApiFormat::AnthropicMessages;
     req.model  = std::string(r.find("model").try_string().value_or(""));
     req.stream = r.find("stream").try_bool().value_or(false);

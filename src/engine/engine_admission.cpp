@@ -141,7 +141,22 @@ void EngineCore::Impl::detach_for_recovery(ReplicaState& rep, RequestRecord& req
 }
 
 EngineCore::Impl::ShardMatches EngineCore::Impl::match_shards(
-    const ReplicaState& rep, std::span<const context::PrefixKey> keys, bool allow_host) const {
+    const ReplicaState& rep, std::span<const context::PrefixKey> keys, bool allow_host,
+    bool require_exact, std::uint32_t prompt_tokens) const {
+    const auto& spec = config.model_spec;
+    const bool bridge = role == ServingRole::PrefillOnly &&
+                        spec.pd_handoff_mode == model::PdHandoffMode::EncoderBridge;
+    const auto tail = spec.tail_tokens();
+    // Imported paged blocks must be exact. A bridge also needs every tail activation,
+    // including when the cached tip already has a full checkpoint.
+    if (bridge && block_tokens)
+        keys = keys.first(std::min<std::size_t>(
+            keys.size(), (prompt_tokens - std::min(prompt_tokens, tail)) / block_tokens));
+    const context::PrefixMatchOptions options{.allow_host_hit = allow_host,
+                                              .require_exact  = require_exact,
+                                              .prompt_tokens  = prompt_tokens,
+                                              .min_uncached_tail =
+                                                  hybrid_replay && !require_exact ? tail : 0U};
     ShardMatches matches(rep.cp_stores.size());
     // Clipping to the shortest path can invalidate another owner's checkpoint or SWA
     // window. Descend until every shard can attach at exactly the same frontier.
@@ -151,7 +166,20 @@ EngineCore::Impl::ShardMatches EngineCore::Impl::match_shards(
         for (std::size_t c = 0; c < matches.size(); ++c) {
             auto& m = matches[c];
             if (m.matched_blocks == limit) continue;
-            m = rep.cp_stores[c]->match_prefix(keys.first(limit), allow_host);
+            m = rep.cp_stores[c]->match_prefix(keys.first(limit), options);
+            // An encoder checkpoint already covers the read-only replay region.
+            // Decoder work begins at the uncached tail guaranteed by the match options.
+            if (hybrid_replay && m.checkpoint_scope == context::CheckpointScope::EncoderRegion1Only)
+                m.exact_replay_tokens = 0;
+            // PD imports publish exact KV. Encoder-only checkpoints are safe producers,
+            // but a cold reconstruction or approximate edge cannot be exported as exact.
+            if (hybrid_replay && role == ServingRole::PrefillOnly && !require_exact &&
+                (m.provenance != context::KvProvenance::Exact || m.exact_replay_tokens)) {
+                auto exact              = options;
+                exact.require_exact     = true;
+                exact.min_uncached_tail = 0;
+                m                       = rep.cp_stores[c]->match_prefix(keys.first(limit), exact);
+            }
             if (m.matched_blocks < limit) {
                 limit = m.matched_blocks;
                 aligned = c == 0;
@@ -164,10 +192,15 @@ EngineCore::Impl::ShardMatches EngineCore::Impl::match_shards(
         const auto& m = matches[c];
         common.host_promote_bytes += m.host_promote_bytes;
         common.device_only_blocks = std::min(common.device_only_blocks, m.device_only_blocks);
+        common.checkpoint_scope    = std::min(common.checkpoint_scope, m.checkpoint_scope);
+        common.provenance          = std::max(common.provenance, m.provenance);
         common.exact_replay_tokens = std::max(common.exact_replay_tokens, m.exact_replay_tokens);
     }
     if (common.exact_replay_tokens) {
-        for (auto& m : matches) m.checkpoint_node.reset();
+        for (auto& m : matches) {
+            m.checkpoint_node.reset();
+            m.checkpoint_scope = context::CheckpointScope::None;
+        }
     }
     return matches;
 }
@@ -191,7 +224,7 @@ bool EngineCore::Impl::start_async_promote_for_request(ReplicaState& rep, Reques
             auto plan = store.begin_promote_to_device(nid, target);
             if (!plan) {
                 const auto need = target == context::MigrationTarget::StateCheckpoint
-                                      ? store.schema().state_image->slab_bytes
+                                      ? store.schema().state_image->per_slot_reserved_bytes()
                                       : store.schema().device_paged_bytes_per_block;
                 if (store.reclaim_for_allocation(
                         context::StorageTier::Device, need, match.node_ids, fence,
@@ -295,6 +328,10 @@ bool EngineCore::Impl::admit_one_from_queue(ReplicaState& rep, std::deque<model:
             return false;
         };
 
+        const bool bridge =
+            role == ServingRole::PrefillOnly &&
+            config.model_spec.pd_handoff_mode == model::PdHandoffMode::EncoderBridge;
+        if (bridge && !rep.bridges.available(rep.completed_epochs.compute_epoch)) return false;
         auto& keys = req.prefix_keys;
         if (keys.empty() && config.enable_prefix_cache && block_tokens &&
             req.prompt_len >= block_tokens) {
@@ -306,7 +343,8 @@ bool EngineCore::Impl::admit_one_from_queue(ReplicaState& rep, std::deque<model:
             query = query.first(query.size() - 1);
         const bool host_enabled = !config.context_config.shared_physical_memory &&
                                   rep.store->capacity().host.usable_bytes > 0;
-        auto matches = match_shards(rep, query, host_enabled);
+        auto matches =
+            match_shards(rep, query, host_enabled, req.require_exact_swa, req.prompt_len);
         if (matches.front().host_promote_bytes) {
             if (should_use_host_match(rep, matches.front())) {
                 if (start_async_promote_for_request(rep, req, matches)) {
@@ -316,7 +354,7 @@ bool EngineCore::Impl::admit_one_from_queue(ReplicaState& rep, std::deque<model:
             } else {
                 ++stats.host_promotions_skipped_cost;
             }
-            matches = match_shards(rep, query, false);
+            matches = match_shards(rep, query, false, req.require_exact_swa, req.prompt_len);
         }
 
         context::ContextStepPatch admit_patch;
@@ -346,7 +384,7 @@ bool EngineCore::Impl::admit_one_from_queue(ReplicaState& rep, std::deque<model:
                 ++c;
                 continue;
             }
-            const auto need = demand.need_state_slot ? store.schema().state_image->slab_bytes
+            const auto need = demand.need_state_slot ? store.schema().state_image->per_slot_reserved_bytes()
                                                      : store.schema().device_paged_bytes_per_block;
             rollback();
             auto result = store.reclaim_for_allocation(context::StorageTier::Device, need,
@@ -357,7 +395,7 @@ bool EngineCore::Impl::admit_one_from_queue(ReplicaState& rep, std::deque<model:
                                                       demand.need_state_slot);
             }
             if (result != context::ReclaimResult::Retry) return wait_for_capacity();
-            matches = match_shards(rep, query, false);
+            matches = match_shards(rep, query, false, req.require_exact_swa, req.prompt_len);
             admit_patch.clear();
             for (auto& cp : cp_admit_patches) cp.clear();
             c = 0;
@@ -389,11 +427,37 @@ bool EngineCore::Impl::admit_one_from_queue(ReplicaState& rep, std::deque<model:
             return wait_for_capacity();
         }
 
+        if (bridge) req.bridge = rep.bridges.acquire(rep.completed_epochs.compute_epoch);
         // Commit the admission only once its initial writable tail is secured.
         req.table_row               = rep.store->table_row(req.seq_id);
         req.penalties_reset_pending = true;
         req.published_blocks        = match.matched_blocks;
         req.replay_tokens_pending = match.exact_replay_tokens;
+        if (hybrid_replay) {
+            const auto& spec      = config.model_spec;
+            const auto window     = rep.store->schema().exact_replay_tokens;
+            const bool warm       = match.checkpoint_scope >= context::CheckpointScope::FullYoCo;
+            const auto tail       = req.prompt_len - std::min(req.prompt_len, spec.tail_tokens());
+            req.active_provenance = match.exact_replay_tokens
+                                        ? context::KvProvenance::ApproxEncoderReplay
+                                        : match.provenance;
+            req.encoder_swa_valid_floor = cached - std::min(cached, window);
+            req.decoder_start_pos       = req.require_exact_swa || warm ? cached : tail;
+            req.decoder_swa_valid_floor =
+                warm ? req.encoder_swa_valid_floor : req.decoder_start_pos;
+            req.dspark_swa_valid_floor = req.prompt_len - std::min(req.prompt_len, window);
+            req.decoder_truncated      = bridge ||
+                                    match.checkpoint_scope == context::CheckpointScope::FullYoCo ||
+                                    req.decoder_start_pos > cached;
+            if (bridge) {
+                req.decoder_start_pos = tail;
+                for (const auto& sl : req.multimodal_slices) {
+                    const auto end = std::min(req.prompt_len, sl.token_position + sl.token_count);
+                    for (auto pos = std::max(tail, sl.token_position); pos < end; ++pos)
+                        req.tail_image_mask[(pos - tail) / 8] |= 1U << ((pos - tail) % 8);
+                }
+            }
+        }
         req.last_prefix_key =
             (match.matched_blocks > 0 && match.matched_blocks <= keys.size())
                 ? keys[match.matched_blocks - 1]

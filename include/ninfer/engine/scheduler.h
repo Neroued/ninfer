@@ -39,6 +39,7 @@ struct SchedulableSeq {
     bool high_priority_recovery     = false;
     bool has_grammar                = false;
     // Explicit decode-readiness separated from physical 0-based KV frontier (computed_tokens).
+    bool indivisible_prefill        = false;
     bool is_decode_ready            = false;
     // Non-zero when ExactBoundedReplay must reconstruct state over [computed - replay, computed).
     std::uint32_t replay_tokens     = 0;
@@ -48,6 +49,7 @@ struct SchedulableSeq {
 
 
     [[nodiscard]] std::uint32_t prefill_chunk(std::uint32_t budget) const noexcept {
+        if (indivisible_prefill && budget < remaining_prefill()) return 0;
         const auto begin = computed_tokens - replay_tokens;
         auto end = begin + std::min(budget, remaining_prefill());
         if (!replay_tokens && next_capture_token > begin) end = std::min(end, next_capture_token);

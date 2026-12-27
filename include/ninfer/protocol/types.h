@@ -137,6 +137,7 @@ constexpr std::string_view canonical_effort(std::string_view value) noexcept {
 }
 
 struct CanonicalRequest {
+    bool require_exact_swa = false;
     ApiFormat api = ApiFormat::OpenAiChat;
     std::string model;
     std::string request_id;

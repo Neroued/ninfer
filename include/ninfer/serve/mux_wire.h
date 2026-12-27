@@ -31,6 +31,7 @@ struct MuxSemanticBoundary {
 };
 
 struct MuxPrefillRequest {
+    bool require_exact_swa = false;
     std::vector<TokenId> tokens{};
     std::uint64_t namespace_id      = 0;
     std::uint32_t max_output_tokens = 1;
@@ -88,6 +89,7 @@ struct MuxPrefillManifest {
 };
 
 struct MuxDecodeRequest {
+    bool require_exact_swa            = false;
     std::uint64_t prefill_instance_id = 0;
     std::uint64_t prefill_epoch       = 0;
     std::uint64_t export_lease_id     = 0;
@@ -226,6 +228,9 @@ struct MuxHello {
     Hash128 logical_abi_fingerprint{};
     std::uint64_t kv_bytes_per_block = 0;
     std::uint64_t state_bytes        = 0;
+    bool supports_exact_swa                = true;
+    model::PdHandoffMode pd_handoff_mode   = model::PdHandoffMode::FullState;
+    std::uint32_t extra_decode_tail_tokens = 0;
 };
 
 // The optional trailing prefill_ms_per_token follows all dispatch acknowledgements.

@@ -1609,6 +1609,443 @@ bool await_runtime(Predicate ready) {
     return true;
 }
 
+EngineConfig split_layer_config(ServingRole role) {
+    EngineConfig cfg;
+    cfg.initial_role = role;
+    ContextSchema schema;
+    schema.model_id     = "split";
+    schema.paged_tracks = {{"mla_kv", TrackResidency::DeviceResident, 32, 0, 256, {}, 4096}};
+    schema.state_image =
+        StateImageSpec{"swa", StatePersistence::HybridBoundedReplay, 128, 256, {}, 4096};
+    cfg.model_spec.context_schema         = compile_schema(schema);
+    cfg.model_spec.vocab_size             = 257;
+    cfg.model_spec.max_draft_tokens       = 5;
+    cfg.model_spec.ngram_history_tokens   = 3;
+    cfg.context_config.device_arena_bytes = 32ULL << 20;
+    cfg.enable_decode_overlap             = false;
+    if (role != ServingRole::Unified) {
+        cfg.model_spec.pd_handoff_mode  = PdHandoffMode::EncoderBridge;
+        cfg.model_spec.bridge_row_bytes = 40976;
+        cfg.bridge_pool_slots           = 1;
+    }
+    return cfg;
+}
+
+TEST_CASE("Hybrid chunk intersections keep SWA floors fixed and skip periodic checkpoints") {
+    for (bool exact : {false, true}) {
+        CAPTURE(exact);
+        auto cfg                                  = split_layer_config(ServingRole::Unified);
+        cfg.scheduler.max_prefill_tokens_per_step = 64;
+        cfg.checkpoint_interval_blocks            = 1;
+        ParallelConfig pc;
+        pc.dp_size = pc.ep_size = 2;
+        cfg.topology            = build_topology(pc);
+        MockExecutionBackend backend;
+        backend.sample_final_prefill = true;
+        EngineCore engine(cfg, backend);
+        RequestSpec req;
+        req.prompt_tokens.assign(201, 7);
+        req.max_output_tokens = 1;
+        req.require_exact_swa = exact;
+        (void)engine.submit(std::move(req));
+        for (unsigned t = 1; t < 12; ++t) (void)engine.tick(t);
+        REQUIRE(backend.submitted_envelopes.size() == 4);
+        unsigned decoder_rows = 0;
+        for (const auto& env : backend.submitted_envelopes) {
+            REQUIRE(env.replica_commands.size() == 2);
+            const auto& cmd = env.replica_commands.front();
+            REQUIRE(cmd.work.size() == 1);
+            const auto& w = cmd.work.front();
+            CHECK(w.require_exact_swa == exact);
+            CHECK(w.decoder_start_pos == (exact ? 0 : 67));
+            CHECK(w.decoder_swa_valid_floor == w.decoder_start_pos);
+            CHECK(w.encoder_swa_valid_floor == 0);
+            CHECK(w.dspark_swa_valid_floor == 73);
+            CHECK(cmd.collective == env.replica_commands.back().collective);
+            CHECK(cmd.collective.encoder_domain_max_tokens == w.token_count);
+            decoder_rows += cmd.collective.decoder_domain_max_tokens;
+        }
+        CHECK(decoder_rows == (exact ? 201 : 134));
+        CHECK(engine.stats().checkpoints_published == 0);
+    }
+}
+
+TEST_CASE("Grammar constrained hybrid replay reconstructs encoder before the sampling tail") {
+    auto cfg                                  = split_layer_config(ServingRole::Unified);
+    cfg.scheduler.max_prefill_tokens_per_step = 64;
+    auto compiler                             = make_byte_grammar_compiler();
+    MockExecutionBackend backend;
+    backend.sample_final_prefill = true;
+    EngineCore engine(cfg, backend, &compiler);
+    auto& store = engine.context_store(0);
+    RequestSpec request;
+    request.prompt_tokens.assign(320, 5);
+    request.constraint        = OutputConstraint::choice({"Y"});
+    request.max_output_tokens = 1;
+    const auto keys =
+        store.compute_prefix_keys(derive_prefix_namespace(0, 0, 0), request.prompt_tokens);
+    auto seq = store.create_sequence();
+    REQUIRE(store.attach_prefix(seq, {}));
+    for (unsigned i = 0; i < 5; ++i) {
+        REQUIRE(store.allocate_tail_block(seq));
+        (void)store.publish_full_block(seq, i, keys[i]);
+    }
+    store.release_sequence(seq);
+    (void)engine.submit(std::move(request));
+    for (unsigned i = 1; i < 20; ++i) (void)engine.tick(i);
+    unsigned replay = 0, sampled = 0, decoder = 0;
+    for (const auto& env : backend.submitted_envelopes) {
+        const auto& cmd = env.replica_commands.front();
+        REQUIRE(cmd.work.size() == 1);
+        const auto& w = cmd.work.front();
+        CHECK(w.encoder_swa_valid_floor == 32);
+        CHECK(w.decoder_swa_valid_floor == 186);
+        CHECK(w.dspark_swa_valid_floor == 192);
+        if (w.is_kv_readonly_replay) {
+            CHECK(w.token_offset == 32 + replay);
+            CHECK_FALSE(w.sample);
+            replay += w.token_count;
+        }
+        if (w.sample) {
+            CHECK(w.has_grammar_mask);
+            CHECK(w.token_offset + w.token_count == 320);
+            ++sampled;
+        }
+        decoder += cmd.collective.decoder_domain_max_tokens;
+    }
+    CHECK(replay == 128);
+    CHECK(decoder == 134);
+    CHECK(sampled == 1);
+}
+
+TEST_CASE("Bridge handoff exports no token and samples once from imported state") {
+    for (const unsigned length : {17U, 160U}) {
+        CAPTURE(length);
+        auto pcfg = split_layer_config(ServingRole::PrefillOnly);
+        MockExecutionBackend source;
+        source.sample_final_prefill = true;
+        EngineCore p(pcfg, source);
+        RequestSpec prompt;
+        prompt.prompt_tokens.assign(length, 7);
+        (void)p.submit(std::move(prompt));
+        for (unsigned i = 1; i <= 3; ++i) (void)p.tick(i);
+        const auto events = p.poll_events();
+        auto it           = std::ranges::find(events, FinishReason::PrefillExported,
+                                              &RequestDeltaEvent::finish_reason);
+        REQUIRE(it != events.end());
+        REQUIRE(it->exported_prefill);
+        const auto& ex = *it->exported_prefill;
+        const auto& mf = ex.manifest;
+        CHECK(!ex.first_token);
+        CHECK(!mf.has_draft_context);
+        CHECK(mf.pd_handoff_mode == PdHandoffMode::EncoderBridge);
+        CHECK(mf.bridge_tokens == std::min(134U, length));
+        CHECK(!p.acquire_bridge(0).valid());
+        REQUIRE(source.submitted_envelopes.size() == 1);
+        const auto& pcmd = source.submitted_envelopes[0].replica_commands[0];
+        CHECK(pcmd.collective.decoder_domain_max_tokens == 0);
+        CHECK_FALSE(pcmd.work.front().sample);
+        CHECK(pcmd.work.front().bridge_arena_offset == mf.bridge_arena_offset);
+        CHECK(mf.bridge_arena_offset >= p.context_store(0).capacity().device.usable_bytes);
+
+        auto dcfg = split_layer_config(ServingRole::DecodeOnly);
+        MockExecutionBackend sink;
+        sink.sample_final_prefill = true;
+        auto compiler             = make_byte_grammar_compiler();
+        EngineCore d(dcfg, sink, &compiler);
+        auto& st = d.context_store(0);
+        EngineCore::AdoptedPdSequence adopted{};
+        const std::array blocks{(length + 31) / 32};
+        auto seq = st.begin_pd_import_sequence({}, blocks, true, &adopted.admit_patch);
+        REQUIRE(seq);
+        auto keys =
+            st.compute_prefix_keys(derive_prefix_namespace(0, 0, 0), ex.expanded_prompt_tokens);
+        const std::array published{length / 32};
+        st.finalize_pd_import_sequence(seq->seq_id, keys, published, {}, &adopted.admit_patch);
+        adopted.seq_id           = seq->seq_id;
+        adopted.table_row        = seq->table_row;
+        adopted.published_blocks = published[0];
+        if (!keys.empty()) adopted.last_prefix_key = keys.back();
+        adopted.pd_handoff_mode         = mf.pd_handoff_mode;
+        adopted.bridge_tokens           = mf.bridge_tokens;
+        adopted.bridge                  = d.acquire_bridge(0);
+        adopted.encoder_swa_valid_floor = 3;
+        adopted.tail_image_mask[0]      = 2;
+        const auto slot                 = adopted.bridge;
+        RequestSpec req;
+        req.prompt_tokens     = ex.expanded_prompt_tokens;
+        req.max_output_tokens = 1;
+        req.constraint        = OutputConstraint::choice({"Y"});
+        const auto id         = d.adopt_imported_sequence(std::move(req), std::move(adopted), 1);
+        REQUIRE(d.request_status(id)->phase == RequestPhase::Prefilling);
+        REQUIRE(d.tick(2));
+        CHECK(!d.acquire_bridge(0).valid());
+        for (unsigned i = 3; i <= 6; ++i) (void)d.tick(i);
+        REQUIRE(sink.submitted_envelopes.size() == 1);
+        const auto& cmd = sink.submitted_envelopes.front().replica_commands.front();
+        CHECK(cmd.collective.encoder_domain_max_tokens == 0);
+        CHECK(cmd.collective.decoder_domain_max_tokens == mf.bridge_tokens);
+        const auto& w = cmd.work.front();
+        CHECK(w.start_layer == 20);
+        CHECK(w.token_offset == length - mf.bridge_tokens);
+        CHECK(w.decoder_start_pos == w.token_offset);
+        CHECK(w.encoder_swa_valid_floor == 3);
+        CHECK(w.decoder_swa_valid_floor == w.token_offset);
+        CHECK(w.dspark_swa_valid_floor == length - std::min(length, 128U));
+        CHECK(w.ngram_history_ids.empty());
+        CHECK(w.tail_image_mask[0] == 2);
+        CHECK(w.has_grammar_mask);
+        CHECK(w.sample);
+        CHECK_FALSE(w.zero_init_state);
+        CHECK(w.src_state_offset == seq->state_slot->byte_offset);
+        CHECK(w.bridge_arena_offset == slot.arena_offset);
+        const auto next = d.acquire_bridge(0);
+        REQUIRE(next.valid());
+        CHECK(next.generation > slot.generation);
+        CHECK_THROWS_AS(d.release_bridge(0, slot), std::logic_error);
+        d.release_bridge(0, next);
+        unsigned sampled = 0;
+        for (const auto& ev : d.poll_events()) {
+            sampled += ev.new_tokens.size();
+            if (!ev.new_tokens.empty()) CHECK(ev.new_tokens.front() == 'Y');
+            if (ev.finished) {
+                REQUIRE(ev.metrics);
+                CHECK(ev.metrics->first_token_ns > 0);
+            }
+        }
+        CHECK(sampled == 1);
+        p.context_store(0).release_remote_reader(ex.cp_lease_ids[0]);
+        p.release_bridge(0, ex.bridge);
+    }
+}
+
+TEST_CASE(
+    "PD state and bridge survive KV hits and unretired pulls quarantine the only destination") {
+    auto cfg = split_layer_config(ServingRole::DecodeOnly);
+    PdInstanceLayout layout;
+    layout.topology      = build_topology(ParallelConfig{});
+    layout.block_tokens  = 32;
+    auto& ep             = layout.rank_layouts.emplace_back();
+    ep.block_tokens      = 32;
+    ep.state_persistence = StatePersistence::HybridBoundedReplay;
+    ep.tracks            = {{.name         = "mla_kv",
+                             .block_tokens = 32,
+                             .planes       = {{.name               = "kv",
+                                               .logical_layers     = {0},
+                                               .row_bytes          = 128,
+                                               .head_stride_bytes  = 4096,
+                                               .layer_stride_bytes = 4096}}}};
+    ep.state_fields      = {{.name               = "encoder",
+                             .logical_layers     = {0},
+                             .layer_stride_bytes = 1024,
+                             .segments = {{.segment_name = "default", .bytes_per_head = 1024}}}};
+    PdContextManifest mf;
+    mf.prompt_tokens_covered = 32;
+    mf.pd_handoff_mode       = PdHandoffMode::EncoderBridge;
+    mf.bridge_arena_offset   = 8ULL << 20;
+    mf.bridge_tokens         = 32;
+    mf.state_byte_offsets    = {16384};
+    auto& track              = mf.tracks.emplace_back();
+    track.total_blocks = track.published_blocks = 1;
+    track.page_offsets_256                      = {4};
+    MockExecutionBackend backend;
+    backend.sample_final_prefill = true;
+    backend.pd_layout            = layout;
+    std::array<std::promise<RequestDeltaEvent>, 3> done;
+    EngineRuntime runtime({.engine = cfg}, backend);
+    runtime.register_remote_pd_layout({4, 2}, layout);
+    runtime.set_event_callback([&](auto events) {
+        for (auto& ev : events)
+            if (ev.finished) done.at(ev.request_id - 1).set_value(std::move(ev));
+    });
+    runtime.start();
+    for (unsigned n = 1; n <= 3; ++n) {
+        CAPTURE(n);
+        RequestSpec spec;
+        spec.request_id = n;
+        spec.prompt_tokens.assign(32, 5);
+        spec.max_output_tokens = 1;
+        (void)runtime.start_pd_manifest_import(std::move(spec), {4, 2}, n, mf);
+        if (n != 3) {
+            REQUIRE(await_runtime([&] { return backend.submitted_pull == n; }));
+            REQUIRE(backend.submitted_jobs.size() == 1);
+            const auto& ops = backend.submitted_jobs.front().ops;
+            REQUIRE(ops.size() == (n == 1 ? 3 : 2));
+            CHECK(ops.back().bytes == 32 * 40976);
+            CHECK(ops[ops.size() - 2].bytes == 1024);
+            if (n == 1)
+                backend.complete_pull = true;
+            else
+                backend.fail_pull = true;
+        }
+        auto result = done[n - 1].get_future();
+        REQUIRE(result.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+        const auto ev = result.get();
+        INFO(ev.error);
+        CHECK(ev.finish_reason == (n == 1 ? FinishReason::Length : FinishReason::Error));
+    }
+    runtime.stop();
+    CHECK(backend.submitted_pull == 2);
+    CHECK(runtime.snapshot().pd_stats.quarantined_peers == 1);
+}
+
+TEST_CASE("Decode import affinity stays within in-flight load and graph bucket limits") {
+    ParallelConfig pc;
+    pc.dp_size = pc.ep_size = 2;
+    EngineConfig cfg;
+    cfg.topology                          = build_topology(pc);
+    cfg.initial_role                      = ServingRole::DecodeOnly;
+    cfg.model_spec.context_schema         = make_kv_only_schema();
+    cfg.context_config.device_arena_bytes = 8ULL << 20;
+    cfg.model_spec.graph_buckets          = {1, 2, 4, 8};
+    cfg.model_spec.max_batch_size         = 8;
+    MockExecutionBackend backend;
+    EngineCore engine(cfg, backend);
+    auto& store     = engine.context_store(1);
+    const auto keys = store.compute_prefix_keys(0, std::vector<TokenId>(32, 2));
+    auto seq        = store.create_sequence();
+    REQUIRE(store.attach_prefix(seq, {}));
+    for (unsigned b = 0; b < 2; ++b) {
+        REQUIRE(store.allocate_tail_block(seq));
+        (void)store.publish_full_block(seq, b, keys[b]);
+    }
+    store.release_sequence(seq);
+    std::array<EngineCore::ImportLoad, 2> loads{};
+    CHECK(engine.choose_decode_import_replica(keys, {}, loads) == 1);
+    loads[1].active_pulls = 1;
+    CHECK(engine.choose_decode_import_replica(keys, {}, loads) == 0);
+    loads[1].active_pulls = 3;
+    CHECK(engine.choose_decode_import_replica(keys, {}, loads) == 0);
+    loads[0].active_pulls = 2;
+    CHECK(engine.choose_decode_import_replica(keys, {}, loads) == 1);
+    loads[0].active_pulls = 3;
+    loads[0].bytes        = 4096;
+    CHECK(engine.choose_decode_import_replica({}, {}, loads) == 1);
+}
+
+TEST_CASE("Instance prefix stream merges overlapping replica cursors and resynchronizes overflow") {
+    for (auto ring : {1U, 16U}) {
+        CAPTURE(ring);
+        EngineRuntimeConfig cfg;
+        ParallelConfig pc;
+        pc.dp_size = pc.ep_size                       = 2;
+        cfg.engine.topology                           = build_topology(pc);
+        cfg.engine.model_spec.context_schema          = make_kv_only_schema(16, 4096);
+        cfg.engine.context_config.device_arena_bytes  = 16ULL << 20;
+        cfg.engine.context_config.delta_ring_capacity = ring;
+        MockExecutionBackend backend;
+        backend.sample_final_prefill = true;
+        std::vector<PrefixDelta> stream;
+        std::atomic<unsigned> finished{0};
+        bool synced = false;
+        EngineRuntime rt(cfg, backend);
+        rt.set_prefix_delta_callback([&](auto deltas, bool overflow) {
+            if (overflow) {
+                stream.clear();
+                synced = true;
+            }
+            stream.insert(stream.end(), deltas.begin(), deltas.end());
+        });
+        rt.set_event_callback([&](auto events) {
+            for (const auto& ev : events)
+                if (ev.finished) ++finished;
+        });
+        for (unsigned i = 0; i < 2; ++i) {
+            RequestSpec spec;
+            spec.target_replica_id = i;
+            spec.prompt_tokens.assign(33, 1);
+            spec.prompt_tokens[16] = 2 + i;
+            spec.max_output_tokens = 1;
+            (void)rt.submit(std::move(spec));
+        }
+        rt.start();
+        REQUIRE(await_runtime([&] { return finished == 2; }));
+        rt.stop();
+        REQUIRE(stream.size() == 3);
+        CHECK(synced == (ring == 1));
+        CHECK(stream[0].seq_no < stream[1].seq_no);
+        CHECK(stream[1].seq_no < stream[2].seq_no);
+        CHECK(stream[0].key != stream[1].key);
+        CHECK(stream[0].key != stream[2].key);
+        CHECK(stream[1].key != stream[2].key);
+    }
+}
+
+TEST_CASE("One replica eviction keeps a shared instance prefix until the last copy goes") {
+    ParallelConfig pc;
+    pc.dp_size = pc.ep_size = 2;
+    EngineRuntimeConfig cfg;
+    cfg.engine.topology                          = build_topology(pc);
+    cfg.engine.model_spec.context_schema         = make_kv_only_schema(16, kChunkBytes);
+    cfg.engine.context_config.device_arena_bytes = 2 * kChunkBytes;
+    MockExecutionBackend backend;
+    backend.sample_final_prefill = true;
+    std::vector<PrefixDelta> stream;
+    std::atomic<unsigned> completed{0};
+    EngineRuntime runtime(cfg, backend);
+    runtime.set_prefix_delta_callback(
+        [&](auto updates, bool) { stream.insert(stream.end(), updates.begin(), updates.end()); });
+    runtime.set_event_callback([&](auto events) {
+        for (auto& ev : events)
+            if (ev.finished) ++completed;
+    });
+    runtime.start();
+    for (unsigned i = 0; i < 4; ++i) {
+        RequestSpec request;
+        request.prompt_tokens.assign(17, i < 2 ? 7 : i);
+        request.max_output_tokens = 1;
+        request.target_replica_id = i % 2;
+        (void)runtime.submit(std::move(request));
+        REQUIRE(await_runtime([&] { return completed > i; }));
+    }
+    runtime.stop();
+    REQUIRE(stream.size() == 4);
+    CHECK(stream[0].kind == PrefixDeltaKind::Add);
+    CHECK(stream[1].kind == PrefixDeltaKind::Add);
+    CHECK(stream[2].kind == PrefixDeltaKind::Remove);
+    CHECK(stream[2].key == stream[0].key);
+    CHECK(stream[3].kind == PrefixDeltaKind::Add);
+}
+
+TEST_CASE("Exported bridge generation is pinned across disconnect until the peer drains") {
+    EngineRuntimeConfig cfg;
+    cfg.engine                  = split_layer_config(ServingRole::PrefillOnly);
+    cfg.pd_maintenance_interval = std::chrono::milliseconds(1);
+    MockExecutionBackend backend;
+    backend.inbound = InboundDrainStatus::Pending;
+    std::array<std::promise<ExportedPrefillContext>, 2> exports;
+    EngineRuntime runtime(cfg, backend);
+    runtime.set_event_callback([&](auto events) {
+        for (auto& ev : events) {
+            if (ev.exported_prefill)
+                exports.at(ev.request_id - 1).set_value(std::move(*ev.exported_prefill));
+        }
+    });
+    for (unsigned i = 1; i <= 2; ++i) {
+        RequestSpec request;
+        request.request_id = i;
+        request.prompt_tokens.assign(17, i);
+        (void)runtime.submit(std::move(request));
+    }
+    runtime.start();
+    auto first  = exports[0].get_future();
+    auto second = exports[1].get_future();
+    REQUIRE(first.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    const auto a = first.get();
+    runtime.bind_export_lease_peer(a.export_lease_id, {63, 1});
+    runtime.on_peer_disconnected({63, 1});
+    REQUIRE(await_runtime([&] { return backend.drain_attempts > 1; }));
+    CHECK(second.wait_for(std::chrono::milliseconds(0)) == std::future_status::timeout);
+    backend.inbound = InboundDrainStatus::Drained;
+    REQUIRE(second.wait_for(std::chrono::seconds(3)) == std::future_status::ready);
+    const auto b = second.get();
+    CHECK(b.bridge.arena_offset == a.bridge.arena_offset);
+    CHECK(b.bridge.generation > a.bridge.generation);
+    runtime.release_export_lease(b.export_lease_id);
+    REQUIRE(await_runtime([&] { return runtime.snapshot().export_leases_released == 2; }));
+    runtime.stop();
+}
+
 TEST_CASE("PD lease identity spans replicas and prefix exports, with drain-gated reclamation") {
     EngineRuntimeConfig cfg;
     ParallelConfig pc;
@@ -2801,7 +3238,7 @@ TEST_CASE("CP owners share admission, state and speculative settlement") {
     ParallelConfig pc;
     pc.pcp_size = 2;
     cfg.topology = build_topology(pc);
-    cfg.model_spec.context_schema = make_hybrid_schema();
+    cfg.model_spec.context_schema         = make_hybrid_schema(16, 65536, kChunkBytes);
     cfg.context_config.device_arena_bytes = 16 * 1024 * 1024;
     cfg.model_spec.vocab_size = 512;
     cfg.checkpoint_interval_blocks = 1;
@@ -3141,7 +3578,7 @@ TEST_CASE("Tight hybrid StateImage arena uses ZeroSource maintenance and preempt
     ecfg.topology                              = build_topology(ParallelConfig{});
     ecfg.enable_prefix_cache                   = true;
     ecfg.checkpoint_interval_blocks            = 1;
-    ecfg.model_spec.context_schema             = make_hybrid_schema(16, 256 * 1024, 512 * 1024);
+    ecfg.model_spec.context_schema             = make_hybrid_schema(16, 256 * 1024, kChunkBytes);
     ecfg.model_spec.vocab_size                 = 512;
     ecfg.model_spec.eos_token_ids              = {kByteEos};
     ecfg.model_spec.max_context_tokens         = 48 * 16;
@@ -3373,7 +3810,7 @@ TEST_CASE("State pressure charges only the mandatory copy-on-write slot") {
     for (const bool borrow : {false, true}) {
         CAPTURE(borrow);
         EngineConfig cfg;
-        cfg.model_spec.context_schema         = make_hybrid_schema(16, 65536, 65536);
+        cfg.model_spec.context_schema         = make_hybrid_schema(16, 65536, kChunkBytes);
         cfg.context_config.device_arena_bytes = 4 * kChunkBytes;
         cfg.enable_decode_overlap             = false;
         MockExecutionBackend backend;

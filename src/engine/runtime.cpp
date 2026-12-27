@@ -248,6 +248,7 @@ struct EngineRuntime::Impl {
         context::PeerId peer{};
         std::uint64_t expires_ns = 0;
         bool quarantined = false;
+        BridgeSlot bridge{};
     };
 
     struct RemapCacheKey {
@@ -256,6 +257,7 @@ struct EngineRuntime::Impl {
         std::uint32_t src_replica   = 0;
         std::uint32_t dst_replica   = 0;
         bool include_draft          = false;
+        model::PdHandoffMode mode                    = model::PdHandoffMode::FullState;
         auto operator<=>(const RemapCacheKey&) const = default;
     };
 
@@ -273,6 +275,12 @@ struct EngineRuntime::Impl {
         std::vector<context::PrefixKey> full_keys{};
         std::vector<std::uint32_t> publish_blocks_per_track{};
         bool has_draft_context        = false;
+        BridgeSlot bridge{};
+        std::size_t transfer_bytes            = 0;
+        std::uint32_t bridge_tokens           = 0;
+        std::uint32_t encoder_swa_valid_floor = 0;
+        model::TailImageMask tail_image_mask{};
+        bool decoder_truncated = false;
         context::ContextStepPatch admit_patch{};
         std::vector<context::ContextStepPatch> cp_admit_patches{};
         std::vector<model::PdPeerHandle> remote_rank_peers{};
@@ -286,6 +294,8 @@ struct EngineRuntime::Impl {
     std::unordered_map<std::uint64_t, ExportedLeaseEntry> active_export_leases;
     std::unordered_map<std::uint64_t, ActivePdPull> active_pd_pulls;
     std::deque<Command> deferred_pulls;
+    // Outbound DMA without a retirement verdict remains pinned for the backend lifetime.
+    std::vector<std::pair<std::uint32_t, BridgeSlot>> quarantined_bridges;
     std::unordered_map<model::RequestId, std::uint64_t> req_to_pd_pull;
     std::uint64_t next_pd_pull_tid       = 1;
     std::map<context::PeerId, std::size_t> draining_peers;
@@ -302,6 +312,16 @@ struct EngineRuntime::Impl {
     std::uint64_t last_pd_maint_ns       = 0;
     std::uint64_t export_leases_released = 0;
     std::vector<std::uint64_t> last_prefix_delta_seq;
+
+    struct Presence {
+        std::uint32_t any = 0, exact = 0;
+    };
+
+    using TierCounts = std::array<Presence, 2>;
+    std::unordered_map<context::PrefixKey, TierCounts> prefix_refs;
+    // Each pair of bits represents exact and approximate residency in one tier.
+    std::vector<std::unordered_map<context::PrefixKey, std::uint8_t>> replica_presence;
+    std::uint64_t instance_delta_seq = 0;
 
     std::thread rt_thread;
     std::vector<RequestDeltaEvent> command_events;
@@ -326,7 +346,7 @@ struct EngineRuntime::Impl {
           bg(config.pacer, bg_submitter_view.get(), 1024, config.allow_mock_host_transfers),
           cached_schema(core.context_store(0).schema()),
           cached_replica_count(core.replica_count()),
-          last_prefix_delta_seq(core.replica_count(), 0) {
+          last_prefix_delta_seq(core.replica_count(), 0), replica_presence(core.replica_count()) {
         if (config.engine.vision_materializer) {
             media_pool = std::make_unique<TaskPool>(TaskPoolOptions{
                 std::clamp(std::thread::hardware_concurrency() / 4U, 2U, 4U), 64, {}, {}});
@@ -450,17 +470,79 @@ struct EngineRuntime::Impl {
         }
         if (!cb) return;
 
+        using enum context::PrefixDeltaKind;
+        using enum context::StorageTier;
+        using enum context::KvProvenance;
         std::vector<context::PrefixDelta> batch;
         bool overflowed = false;
-        for (std::uint32_t i = 0; i < core.replica_count(); ++i) {
-            auto res = core.context_store(i).poll_prefix_deltas(last_prefix_delta_seq[i]);
-            if (res.overflowed) {
-                overflowed               = true;
-                last_prefix_delta_seq[i] = res.next_seq_no;
-            } else if (!res.deltas.empty()) {
-                last_prefix_delta_seq[i] = res.next_seq_no;
-                batch.insert(batch.end(), res.deltas.begin(), res.deltas.end());
+        const auto update = [&](std::uint32_t i, context::PrefixKey key, context::StorageTier tier,
+                                context::KvProvenance provenance, bool add, bool emit) {
+            auto& seen     = replica_presence[i];
+            const auto ti  = static_cast<unsigned>(tier);
+            const auto bit = 1U << (2U * ti + (provenance != Exact));
+            auto& mask     = seen[key];
+            if (bool(mask & bit) == add) {
+                if (!mask) seen.erase(key);
+                return;
             }
+            auto& refs        = prefix_refs[key];
+            auto& count       = refs[ti];
+            const auto old    = count;
+            const auto before = mask >> (2U * ti) & 3U;
+            if (add)
+                mask |= bit;
+            else
+                mask &= ~bit;
+            const auto after = mask >> (2U * ti) & 3U;
+            if (!before) ++count.any;
+            if (!after) --count.any;
+            if (provenance == Exact) {
+                if (add)
+                    ++count.exact;
+                else
+                    --count.exact;
+            }
+            // An Add replaces the tier's provenance when its exact population crosses zero.
+            if (emit && (bool(old.any) != bool(count.any) || bool(old.exact) != bool(count.exact)))
+                batch.push_back(
+                    {++instance_delta_seq, count.any ? Add : Remove, tier, key,
+                     (count.any ? count.exact : old.exact) ? Exact : ApproxEncoderReplay});
+            if (!mask) seen.erase(key);
+            if (!refs[0].any && !refs[1].any) prefix_refs.erase(key);
+        };
+        for (std::uint32_t i = 0; i < core.replica_count(); ++i) {
+            const auto res = core.context_store(i).poll_prefix_deltas(last_prefix_delta_seq[i]);
+            last_prefix_delta_seq[i] = res.next_seq_no;
+            overflowed |= res.overflowed;
+            if (overflowed) continue;
+            for (const auto& d : res.deltas) {
+                if (d.kind == DemoteToHost) update(i, d.key, Device, d.provenance, false, true);
+                update(i, d.key, d.tier, d.provenance, d.kind != Remove, true);
+            }
+        }
+        if (overflowed) {
+            batch.clear();
+            prefix_refs.clear();
+            for (std::uint32_t i = 0; i < core.replica_count(); ++i) {
+                replica_presence[i].clear();
+                auto& store = core.context_store(i);
+                for (const auto tier : {Device, Host}) {
+                    std::unordered_map<context::PrefixKey, std::size_t> exact;
+                    for (const auto key : store.snapshot_prefix_keys(tier, true)) ++exact[key];
+                    for (const auto key : store.snapshot_prefix_keys(tier)) {
+                        auto& n = exact[key];
+                        update(i, key, tier, n ? Exact : ApproxEncoderReplay, true, false);
+                        if (n) --n;
+                    }
+                }
+            }
+            for (const auto& [key, refs] : prefix_refs)
+                for (const auto tier : {Device, Host}) {
+                    const auto& count = refs[static_cast<unsigned>(tier)];
+                    if (count.any)
+                        batch.push_back({++instance_delta_seq, Add, tier, key,
+                                         count.exact ? Exact : ApproxEncoderReplay});
+                }
         }
         if (!batch.empty() || overflowed) {
             try {
@@ -515,6 +597,7 @@ struct EngineRuntime::Impl {
             auto peer = draining_peers.find(it->second.peer);
             if (--peer->second == 0) draining_peers.erase(peer);
         }
+        core.release_bridge(it->second.replica_idx, it->second.bridge);
         ++export_leases_released;
         return active_export_leases.erase(it);
     }
@@ -544,6 +627,10 @@ struct EngineRuntime::Impl {
     void maintain_exports(std::uint64_t now_ns) {
         for (auto it = active_export_leases.begin(); it != active_export_leases.end();) {
             auto& lease = it->second;
+            if (lease.bridge.valid() && !lease.peer.instance_id) {
+                ++it; // An unbound bridge requires explicit release or a named disconnect.
+                continue;
+            }
             if (!lease.quarantined && now_ns >= lease.expires_ns) {
                 ++pd_leases_expired_rt;
                 if (!lease.peer.instance_id) {
@@ -568,11 +655,14 @@ struct EngineRuntime::Impl {
             store.quarantine_lease(lease.lease_id, pull.prefill_peer);
         }
         ++pd_quarantined_peers_rt;
+        if (pull.bridge.valid())
+            quarantined_bridges.emplace_back(pull.replica_idx, std::exchange(pull.bridge, {}));
         release_pd_pull_sequences(pull);
     }
 
     void release_pd_pull_sequences(ActivePdPull& pull) {
         if (pull.replica_idx >= core.replica_count()) { return; }
+        core.release_bridge(pull.replica_idx, std::exchange(pull.bridge, {}));
         if (pull.dst_seq != context::kInvalidId) {
             auto& st0 = core.context_store(pull.replica_idx, 0U);
             st0.set_sequence_importing(pull.dst_seq, false);
@@ -632,6 +722,12 @@ struct EngineRuntime::Impl {
                 adopted.last_prefix_key = pull.full_keys[pub_main - 1U];
             }
             adopted.has_draft_context = pull.has_draft_context;
+            adopted.bridge                  = pull.bridge;
+            adopted.bridge_tokens           = pull.bridge_tokens;
+            adopted.encoder_swa_valid_floor = pull.encoder_swa_valid_floor;
+            adopted.tail_image_mask         = pull.tail_image_mask;
+            adopted.decoder_truncated       = pull.decoder_truncated;
+            if (pull.bridge.valid()) adopted.pd_handoff_mode = model::PdHandoffMode::EncoderBridge;
             adopted.admit_patch       = std::move(pull.admit_patch);
             adopted.cp_admit_patches  = std::move(pull.cp_admit_patches);
 
@@ -700,39 +796,20 @@ struct EngineRuntime::Impl {
             const auto& dst_inst = *dst_inst_opt;
             const auto& mf       = cmd.src_manifest;
 
-            // Choose destination replica (fail-fast on invalid explicit pin; otherwise balance by
-            // non-evictable working-set utilization across all CP shards, matching EngineCore).
-            std::uint32_t ridx = 0U;
-            if (cmd.spec.target_replica_id.has_value()) {
-                if (*cmd.spec.target_replica_id >= core.replica_count()) {
-                    emit_fail("decode_import_failed: target_replica_id out of range");
-                    return;
-                }
-                ridx = *cmd.spec.target_replica_id;
-            } else if (core.replica_count() > 1U) {
-                const std::uint32_t cp_cnt = core.cp_size();
-                double best_util           = 2.0;
-                for (std::uint32_t r = 0; r < core.replica_count(); ++r) {
-                    double peak_u = 0.0;
-                    for (std::uint32_t c = 0; c < cp_cnt; ++c) {
-                        const auto& dev_cap = core.context_store(r, c).capacity().device;
-                        if (dev_cap.usable_bytes > 0U) {
-                            const std::size_t non_evict =
-                                dev_cap.pinned_bytes + dev_cap.retiring_bytes +
-                                dev_cap.quarantined_bytes;
-                            peak_u = std::max(
-                                peak_u, std::min(1.0, static_cast<double>(non_evict) /
-                                                          static_cast<double>(dev_cap.usable_bytes)));
-                        } else {
-                            peak_u = 1.0;
-                        }
-                    }
-                    if (peak_u < best_util) {
-                        best_util = peak_u;
-                        ridx      = r;
-                    }
-                }
-            }
+            const bool bridge      = mf.pd_handoff_mode == model::PdHandoffMode::EncoderBridge;
+            const auto& model_spec = config.engine.model_spec;
+            if (cmd.spec.require_exact_swa &&
+                (bridge || mf.decoder_truncated || !model_spec.supports_exact_swa))
+                throw std::invalid_argument("Exact SWA unavailable");
+            if (bridge &&
+                (model_spec.pd_handoff_mode != mf.pd_handoff_mode || cmd.spec.pd_first_token ||
+                 mf.has_draft_context ||
+                 mf.prompt_tokens_covered != cmd.spec.prompt_tokens.size() ||
+                 mf.bridge_tokens != std::min(mf.prompt_tokens_covered, model_spec.tail_tokens())))
+                throw std::invalid_argument("Incompatible encoder bridge manifest");
+            auto ridx = cmd.spec.target_replica_id.value_or(0);
+            if (ridx >= core.replica_count())
+                throw std::invalid_argument("target_replica_id out of range");
 
             const std::uint32_t kv_cp = core.cp_size();
             auto& st0                 = core.context_store(ridx, 0U);
@@ -803,6 +880,19 @@ struct EngineRuntime::Impl {
             for (std::uint32_t t = 0; t < tc; ++t) {
                 if (target_blocks[t]) required_tracks.push_back(t);
             }
+            if (!cmd.spec.target_replica_id) {
+                std::vector<EngineCore::ImportLoad> loads(core.replica_count());
+                for (const auto& [_, in_flight] : active_pd_pulls) {
+                    auto& load = loads[in_flight.replica_idx];
+                    ++load.active_pulls;
+                    load.bytes += in_flight.transfer_bytes;
+                }
+                const auto selected =
+                    core.choose_decode_import_replica(full_keys, required_tracks, loads);
+                if (!selected)
+                    throw std::runtime_error("No decode replica with available capacity");
+                ridx = *selected;
+            }
             std::vector<context::ImportKvMatch> matches;
             auto common = full_keys.size();
             for (std::uint32_t c = 0; c < kv_cp; ++c) {
@@ -857,39 +947,39 @@ struct EngineRuntime::Impl {
             const std::uint32_t dst_replica_id = ridx;
 
             const RemapCacheKey rkey{cmd.peer.instance_id, cmd.peer.incarnation_epoch,
-                                     mf.src_replica_id, dst_replica_id, include_draft};
+                                     mf.src_replica_id,    dst_replica_id,
+                                     include_draft,        mf.pd_handoff_mode};
             auto rit = remap_plan_cache.find(rkey);
             if (rit == remap_plan_cache.end()) {
                 model::PdRemapCompileOptions copts{};
                 copts.src_replica_id = mf.src_replica_id;
                 copts.dst_replica_id = dst_replica_id;
                 copts.include_draft  = include_draft;
+                if (bridge) {
+                    copts.state_transfer_mode = model::PdStateTransferMode::EncoderRegion1Only;
+                    copts.bridge_row_bytes    = model_spec.bridge_row_bytes;
+                }
                 auto plan            = model::compile_pd_remap(src_inst, dst_inst, copts);
                 rit                  = remap_plan_cache.emplace(rkey, std::move(plan)).first;
             }
 
-            // The remapper accepts one state base per invocation. Separate state
-            // placements when CP shards have independently allocated their slabs.
-            auto transfers = model::materialize_pd_transfers(
-                rit->second, mf, merged_dst_tracks, kv_cp == 1 ? alloc0.state_slot : std::nullopt);
-            if (kv_cp > 1 && sc.has_state_image()) {
-                const auto& plan = rit->second;
-                for (std::size_t i = 0; i < plan.dst_ranks.size(); ++i) {
-                    const auto dst = plan.dst_ranks[i];
-                    const auto cp = dst_inst.topology.rank(dst).kv_cp.rank;
-                    const auto& slot = cp_allocs[cp].state_slot.value();
-                    for (const auto& op : plan.state_ops_for(i)) {
-                        const auto src_cp = src_inst.topology.rank(op.src_rank).kv_cp.rank;
-                        auto copy = op.op;
-                        const auto base = mf.state_byte_offsets.at(src_cp);
-                        if (base == context::kInvalidByteOffset)
-                            throw std::invalid_argument("PD manifest missing CP state");
-                        copy.src_offset += base;
-                        copy.dst_offset += slot.byte_offset;
-                        transfers.push_back({dst, op.src_rank, op.src_tier, slot.tier, {copy}});
-                    }
-                }
+            std::vector<context::SlotRef> states;
+            if (sc.has_state_image()) {
+                for (const auto& alloc : cp_allocs) states.push_back(alloc.state_slot.value());
+                if (std::ranges::all_of(rit->second.state_ops,
+                                        [](const auto& ops) { return ops.empty(); }))
+                    throw std::invalid_argument("PD remap has no required state coverage");
             }
+            if (bridge) {
+                pull.bridge = core.acquire_bridge(ridx);
+                if (!pull.bridge.valid()) throw std::runtime_error("Decode bridge pool exhausted");
+            }
+            pull.bridge_tokens           = mf.bridge_tokens;
+            pull.encoder_swa_valid_floor = mf.encoder_swa_valid_floor;
+            pull.tail_image_mask         = mf.tail_image_mask;
+            pull.decoder_truncated       = mf.decoder_truncated;
+            auto transfers               = model::materialize_pd_transfers(
+                rit->second, mf, merged_dst_tracks, std::nullopt, pull.bridge.arena_offset, states);
 
             pull.transfer_id              = next_pd_pull_tid++;
             pull.req_id                   = rid;
@@ -907,6 +997,7 @@ struct EngineRuntime::Impl {
                 if (tr.ops.empty()) { continue; }
                 model::PdPeerHandle rp{cmd.peer.instance_id, cmd.peer.incarnation_epoch,
                                        tr.src_rank};
+                for (const auto& op : tr.ops) pull.transfer_bytes += op.bytes * op.height;
                 pull.remote_rank_peers.push_back(rp);
                 jobs.push_back(model::PdRankTransferJob{tr.dst_rank, rp, tr.dst_tier, tr.ops});
             }
@@ -1447,7 +1538,7 @@ struct EngineRuntime::Impl {
                         const auto& ep = *ev.exported_prefill;
                         active_export_leases.emplace(ep.export_lease_id, ExportedLeaseEntry{
                             ep.replica_idx, ep.cp_lease_ids, context::PeerId{0, 0},
-                            now_ns + ep.ttl_ms * 1'000'000ULL});
+                            now_ns + ep.ttl_ms * 1'000'000ULL, false, ep.bridge});
                     }
                 }
                 progressed = true;

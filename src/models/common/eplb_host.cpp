@@ -73,13 +73,16 @@ ExpertBankDeviceView EplbLayerBinding::bind(EplbLoadPlan* plan, ParallelWeightLo
                                             std::string_view gate_up, std::string_view down,
                                             ops::ActivationPolicy gate_up_policy,
                                             ops::ActivationPolicy down_policy,
-                                            const ops::ExpertActivationCalibration& calibration) {
+                                            const ops::ExpertActivationCalibration& calibration,
+                                            std::optional<std::uint32_t> top_k_override) {
     if (!plan) return loader.bind_expert_bank(gate_up, down);
-    auto bank                       = loader.bind_expert_bank_for_eplb(gate_up, down, plan->top_k);
+    auto bank =
+        loader.bind_expert_bank_for_eplb(gate_up, down, top_k_override.value_or(plan->top_k));
     host                            = &plan->host;
     layer_id                        = static_cast<std::uint32_t>(plan->layers.size());
     auto& reg                       = plan->layers.emplace_back();
     reg.layer_id                    = layer_id;
+    reg.top_k_override              = top_k_override;
     reg.signature                   = bank.signature;
     reg.slot_payload                = bank.slot_payload;
     reg.bank_view                   = bank.bank;

@@ -83,7 +83,7 @@ struct SemanticCacheBoundary {
 };
 
 struct HybridCachePolicyConfig {
-    // 0 = auto-derived from physical state_slab_bytes / kv_block_bytes * 0.5 clamped [16, 64].
+    // 0 = auto-derived from physical state_slot_bytes / kv_block_bytes * 0.5 clamped [16, 64].
     std::uint32_t sparse_stride_blocks    = 0;
     // Adaptive rolling Turn-Tail anchor during Decode/Spec (0 = disabled).
     // Captures latest complete block every N blocks when cached state stays below budget ratio,
@@ -114,6 +114,7 @@ struct EngineConfig {
     SchedulerPolicy scheduler{};
     std::uint64_t stall_timeout_ns           = 30'000'000'000ULL;
     bool enable_prefix_cache                 = true;
+    std::uint32_t bridge_pool_slots          = 16;
     std::uint64_t pd_export_lease_ttl_ms     = 30000;
     bool enable_decode_overlap               = true;
     bool enable_step_timing                  = false;
@@ -149,6 +150,7 @@ struct RequestSpec {
     std::unique_ptr<text::GrammarSession> grammar_session{};
     std::optional<std::uint32_t> target_replica_id{};
     std::uint64_t arrival_ns = 0;
+    bool require_exact_swa              = false;
     bool imported_from_pd               = false;
     std::vector<context::NodeId> pd_imported_nodes{};
     // Verified KV token frontier covered by completed destination PD import (0 = recompute all).
@@ -183,7 +185,16 @@ enum class FinishReason : std::uint8_t {
     Error,
 };
 
+struct BridgeSlot {
+    std::uint32_t slot_id      = context::kInvalidIndex;
+    std::uint64_t generation   = 0;
+    std::uint64_t arena_offset = context::kInvalidByteOffset;
+
+    [[nodiscard]] bool valid() const noexcept { return slot_id != context::kInvalidIndex; }
+};
+
 struct ExportedPrefillContext {
+    BridgeSlot bridge{};
     std::uint64_t export_lease_id    = 0;
     std::vector<std::uint64_t> cp_lease_ids{};
     std::uint32_t replica_idx        = 0;

@@ -961,9 +961,71 @@ TEST_CASE("PdRemapPlan assembles PP4 pages and durable state on one EP8 replica"
         ep.state_persistence      = StatePersistence::ExactBoundedReplay;
         ep.exact_receptive_tokens = 128;
     }
-    const auto replay = compile_pd_remap(src, dst, {.dst_replica_id = 5});
+    check_chunks(compile_pd_remap(src, dst, {.dst_replica_id = 5}).state_ops_for(0), kStateTrackId,
+                 9 * state);
+    const auto replay = compile_pd_remap(
+        src, dst, {.dst_replica_id = 5, .state_transfer_mode = PdStateTransferMode::None});
     check_chunks(replay.paged_ops_for(0, 0), 0, 9 * kv);
     CHECK(replay.state_ops_for(0).empty());
+}
+
+TEST_CASE("Encoder bridge uses final PCP rank and copies only live rows on a full KV hit") {
+    ParallelConfig p, d;
+    p.pcp_size = 4;
+    d.dp_size = d.ep_size = 2;
+    const auto encoder    = [](const RankIdentity&) {
+        PdEndpointLayout ep;
+        ep.state_fields = {{.name               = "encoder",
+                               .logical_layers     = {0, 1},
+                               .layer_stride_bytes = 512,
+                               .segments = {{.segment_name = "default", .bytes_per_head = 512}}}};
+        return ep;
+    };
+    auto src = pd_instance(p, encoder);
+    auto dst = pd_instance(d, encoder);
+    for (auto& ep : dst.rank_layouts) {
+        auto decoder               = ep.state_fields.front();
+        decoder.name               = "decoder";
+        decoder.field_offset_bytes = 1024;
+        ep.state_fields.push_back(decoder);
+    }
+    CHECK_THROWS_AS((void)compile_pd_remap(src, dst), std::invalid_argument);
+    const auto plan =
+        compile_pd_remap(src, dst,
+                         {.dst_replica_id      = 1,
+                          .state_transfer_mode = PdStateTransferMode::EncoderRegion1Only,
+                          .bridge_row_bytes    = 40976});
+    REQUIRE(plan.state_ops_for(0).size() == 1);
+    const auto& op = plan.state_ops_for(0).front();
+    CHECK(op.src_kv_cp_rank == 3);
+    CHECK(op.op.bytes == 1024);
+    PdContextManifest mf;
+    mf.pd_handoff_mode     = PdHandoffMode::EncoderBridge;
+    mf.src_kv_cp_size      = 4;
+    mf.bridge_arena_offset = 1ULL << 34;
+    mf.state_byte_offsets  = {kInvalidByteOffset, kInvalidByteOffset, kInvalidByteOffset, 4096};
+    const SlotRef state{StorageTier::Device, kStateTrackId, 1U, 0U, 8192, 2048};
+    for (auto n : {1U, 17U, 134U, 4096U}) {
+        CAPTURE(n);
+        mf.prompt_tokens_covered   = n;
+        mf.bridge_tokens           = std::min(134U, n);
+        mf.encoder_swa_valid_floor = n > 128 ? n - 128 : 0;
+        mf.tail_image_mask[16]     = 32;
+        const auto copy            = decode_pd_context_manifest(encode_pd_context_manifest(mf));
+        CHECK(copy.tail_image_mask == mf.tail_image_mask);
+        CHECK(copy.encoder_swa_valid_floor == mf.encoder_swa_valid_floor);
+        const auto jobs = materialize_pd_transfers(plan, copy, {}, state, 1ULL << 33);
+        REQUIRE(jobs.size() == 1);
+        CHECK(jobs.front().src_rank == 3);
+        CHECK(jobs.front().dst_rank == 1);
+        REQUIRE(jobs.front().ops.size() == 2);
+        CHECK(jobs.front().ops[0] == PdTransferOp{4096, 8192, 1024});
+        CHECK(jobs.front().ops[1] ==
+              PdTransferOp{1ULL << 34, 1ULL << 33, 40976ULL * mf.bridge_tokens});
+    }
+    mf.state_byte_offsets[3] = kInvalidByteOffset;
+    CHECK_THROWS_AS((void)materialize_pd_transfers(plan, mf, {}, state, 1ULL << 33),
+                    std::invalid_argument);
 }
 
 TEST_CASE("PdRemapPlan rotates CP4 sources when resharding TP2 to TP4") {

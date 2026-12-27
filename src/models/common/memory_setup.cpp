@@ -49,9 +49,9 @@ LocalNodeRankInfo compute_local_node_rank_info(const model::ExecutionTopology& t
 
 std::size_t zone3_bytes_for_blocks(const context::CompiledContextSchema& schema,
                                    std::uint32_t blocks, std::uint32_t cp_size,
-                                   std::uint32_t state_reserve_slabs) noexcept {
+                                   std::uint32_t state_reserve_slots) noexcept {
     std::size_t bytes =
-        schema.state_image ? schema.state_image->slab_bytes * state_reserve_slabs : 0U;
+        schema.state_image ? schema.state_image->per_slot_reserved_bytes() * state_reserve_slots : 0U;
     for (const auto& track : schema.paged_tracks) {
         if (track.spec.residency != context::TrackResidency::DeviceResident) continue;
         const auto window = track.spec.sliding_window_blocks;
@@ -66,13 +66,13 @@ std::size_t zone3_bytes_for_blocks(const context::CompiledContextSchema& schema,
 std::uint32_t max_feasible_blocks(std::size_t device_arena_bytes,
                                   const context::CompiledContextSchema& schema,
                                   std::uint32_t cp_size,
-                                  std::uint32_t state_reserve_slabs) noexcept {
+                                  std::uint32_t state_reserve_slots) noexcept {
     // Demand is a staircase, possibly flat beyond the last bounded window.
     std::uint32_t lo = 0;
     std::uint32_t hi = std::numeric_limits<std::uint32_t>::max();
     while (lo < hi) {
         const auto blocks = std::midpoint(hi, lo);
-        if (zone3_bytes_for_blocks(schema, blocks, cp_size, state_reserve_slabs) <=
+        if (zone3_bytes_for_blocks(schema, blocks, cp_size, state_reserve_slots) <=
             device_arena_bytes) {
             lo = blocks;
         } else {
@@ -314,6 +314,7 @@ GraphCapturePlan enumerate_graphs(const GraphCaptureInputs& in, const GraphCaptu
     const std::uint32_t sampling_paths =
         in.device.prefer_eager_light_heads ? 0U : (extra_heads ? 2U : 1U);
 
+    std::uint32_t split_trunks = 0;
     auto add_batch = [&](std::uint32_t bucket, std::uint32_t width) {
         const bool verify = width > 1U;
         const bool inline_ngram =
@@ -330,7 +331,9 @@ GraphCapturePlan enumerate_graphs(const GraphCaptureInputs& in, const GraphCaptu
         if (offload) {
             if (rank.sp.size == 1U) spec.segmented_layer_graphs += in.local_layers;
         } else {
-            spec.full_trunk_graphs += handoff && in.owns_ngram_table && !inline_ngram ? 2U : 1U;
+            const bool split = handoff && in.owns_ngram_table && !inline_ngram;
+            spec.full_trunk_graphs += split ? 2U : 1U;
+            split_trunks += split;
         }
         if (in.owns_lm_head) spec.lightweight_head_graphs += sampling_paths;
         if (verify) {
@@ -365,6 +368,25 @@ GraphCapturePlan enumerate_graphs(const GraphCaptureInputs& in, const GraphCaptu
         for (const auto width : planned_spec_verify_widths(bucket, cfg.draft_tokens, in.device)) {
             add_batch(bucket, width);
         }
+    }
+    // Preserve the executable count (including both segment keys and driver base costs).
+    // The driver estimator uses a common depth per graph. Charge each split body once,
+    // rounding the average depth upwards for mixed inline and split buckets.
+    if (split_trunks) {
+        const auto& model    = in.device.memory_profile.graph_model;
+        const auto per_graph = [&](std::size_t rate, std::uint32_t layers) {
+            return std::max(spec.min_graph_executable_bytes, model.exec_base_bytes + rate * layers);
+        };
+        const auto cost = [&](std::uint32_t depth) {
+            return spec.full_trunk_graphs * per_graph(model.heavy_bytes_per_layer, depth) +
+                   spec.zero_source_trunk_graphs * per_graph(model.zero_source_per_layer, depth);
+        };
+        const auto saved = per_graph(model.heavy_bytes_per_layer, in.local_layers) -
+                           per_graph(model.heavy_bytes_per_layer, 0);
+        const auto target = cost(in.local_layers) - split_trunks * saved;
+        // Zero-source passes still span the complete stack. Retain the per-executable
+        // floor, even if one segment is very short.
+        while (spec.local_layers > 1 && cost(spec.local_layers - 1) >= target) --spec.local_layers;
     }
     return plan;
 }
@@ -509,7 +531,7 @@ ContextCapacitySummary resolve_context_capacity_and_validate(
 
     out.kv_capacity_tokens_peak = capacity(0U);
     if (schema.state_image) {
-        out.state_slab_bytes     = schema.state_image->slab_bytes;
+        out.state_slab_bytes     = schema.state_image->per_slot_reserved_bytes();
         out.max_state_slots_peak = clamp_u32(zone3_device_bytes / out.state_slab_bytes);
         out.reference_active_states =
             std::min(std::max(1U, max_batch_size), std::max(1U, out.max_state_slots_peak / 2U));

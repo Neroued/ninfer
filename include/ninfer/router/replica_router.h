@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/context/types.h"
+#include "ninfer/model/remap.h"
 #include "ninfer/hash.h"
 #include "ninfer/types.h"
 
@@ -31,7 +32,8 @@ public:
     ShardedPrefixIndex& operator=(const ShardedPrefixIndex&) = delete;
 
     void apply_delta(std::uint32_t slot_id, const context::PrefixDelta& delta);
-    void set_present(std::uint32_t slot_id, Hash128 key, context::StorageTier tier);
+    void set_present(std::uint32_t slot_id, Hash128 key, context::StorageTier tier,
+                     context::KvProvenance provenance = context::KvProvenance::Exact);
     void clear_present(std::uint32_t slot_id, Hash128 key, context::StorageTier tier);
 
     // Synchronously clears all bits belonging to slot_id across all shards.
@@ -46,7 +48,9 @@ public:
     // Strict contiguous prefix hit scoring: once a slot misses block k (neither Device nor Host),
     // subsequent blocks k+1.. are not counted for that slot. Early-exits when no slot remains.
     void score_prefix_keys(std::span<const Hash128> keys, std::span<std::uint32_t> device_hits,
-                           std::span<std::uint32_t> host_hits) const;
+                           std::span<std::uint32_t> host_hits,
+                           bool require_exact_swa = false) const;
+    [[nodiscard]] std::size_t approx_only_entries() const noexcept;
 
     [[nodiscard]] std::size_t total_entries() const noexcept;
 
@@ -69,6 +73,9 @@ struct DiscoveredEndpoint {
     Hash128 logical_abi_fingerprint{};
     std::size_t kv_bytes_per_block = 0;
     std::size_t state_bytes        = 0;
+    bool supports_exact_swa                = true;
+    model::PdHandoffMode pd_handoff_mode   = model::PdHandoffMode::FullState;
+    std::uint32_t extra_decode_tail_tokens = 0;
 };
 
 // Thin pluggable discovery seam (default StaticDiscoveryProvider; zero mandatory external daemon).
@@ -188,6 +195,10 @@ struct RouteRequest {
     std::optional<std::uint32_t> fixed_prefill_slot{};
     std::span<const std::uint32_t> excluded_prefill_slots{};
     std::span<const std::uint32_t> excluded_decode_slots{};
+    bool require_exact_swa                 = false;
+    bool supports_exact_swa                = true;
+    model::PdHandoffMode pd_handoff_mode   = model::PdHandoffMode::FullState;
+    std::uint32_t extra_decode_tail_tokens = 0;
 };
 
 enum class RouteMode : std::uint8_t {
@@ -195,6 +206,8 @@ enum class RouteMode : std::uint8_t {
     DirectUnified,
     DisaggregatedPd,
 };
+
+enum class RouteRejectKind : std::uint8_t { None, UnsupportedCapability };
 
 struct RouteDecision {
     RouteMode mode             = RouteMode::Rejected;
@@ -207,6 +220,7 @@ struct RouteDecision {
     double estimated_cost_ms            = 0.0;
     std::string reject_reason;
     bool transient_overload             = false;
+    RouteRejectKind reject_kind         = RouteRejectKind::None;
 };
 
 // Unique shared joint-cost router used by both single-node coupled multi-DP and ninfer-router.

@@ -33,6 +33,7 @@ struct EplbLayerRegistration {
     ops::ExpertActivationCalibration calibration{};
     // Initial host logical -> physical mapping [E] (kInvalidSlot if absent on this rank).
     std::vector<std::uint32_t> initial_logical_to_physical;
+    std::optional<std::uint32_t> top_k_override{};
 };
 
 struct EplbRuntimeConfig {

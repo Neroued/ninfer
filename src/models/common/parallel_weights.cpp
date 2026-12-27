@@ -38,9 +38,12 @@ void ParallelWeightLoader::load(const artifact::Reader& reader,
     logical_shapes.reserve(params.size());
     for (const auto& p : params) { logical_shapes.emplace(p.name, p.global_shape); }
 
-    const auto tensor_plan = artifact::build_rank_tensor_requests(
+    auto tensor_plan = artifact::build_rank_tensor_requests(
         reader, rank_plan_, target_memory, device_id, host_access, composite_bindings,
         &logical_shapes, extra_expert_slots);
+    if (is_device_memory(target_memory))
+        reserve_empty_expert_banks(reader, rank_plan_, tensor_plan, extra_expert_slots, device_id,
+                                   composite_bindings);
     omitted_count_ = tensor_plan.omitted_count;
 
     std::unique_ptr<artifact::WeightStoragePreparer> default_preparer;
@@ -206,7 +209,7 @@ EplbBoundBank ParallelWeightLoader::bind_bank(std::string_view gate, std::string
     const auto& shape    = a.local_shape;
     const auto primaries = static_cast<std::uint32_t>(shape.at(0));
     const auto logical =
-        ids.empty() ? primaries : static_cast<std::uint32_t>(lookup(gate).global_shape.at(0));
+        ids.empty() && primaries ? primaries : static_cast<std::uint32_t>(lookup(gate).global_shape.at(0));
     const auto matrix = [&](std::string_view name) {
         const auto& m = assignment(name);
         if (m.expert_ids != ids || m.local_shape.at(0) != primaries) {

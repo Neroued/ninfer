@@ -409,7 +409,14 @@ struct ServingRuntime::Impl {
             copts.src_replica_id = mf.src_replica_id;
             copts.dst_replica_id = dr;
             copts.include_draft  = inc_draft;
+            if (mf.pd_handoff_mode == model::PdHandoffMode::EncoderBridge) {
+                copts.state_transfer_mode = model::PdStateTransferMode::EncoderRegion1Only;
+                copts.bridge_row_bytes    = config.engine.model_spec.bridge_row_bytes;
+            }
             const auto plan      = model::compile_pd_remap(src_layout, dst_layout, copts);
+            for (std::size_t i = 0; i < plan.bridge_sources.size(); ++i)
+                needed.emplace(plan.dst_ranks[i], plan.bridge_sources[i],
+                               context::StorageTier::Device);
             for (const auto& ops : plan.paged_ops) {
                 for (const auto& rop : ops) {
                     needed.emplace(rop.dst_rank, rop.src_rank, rop.dst_tier);
@@ -633,6 +640,11 @@ struct ServingRuntime::Impl {
         tel.active_export_leases = static_cast<std::uint32_t>(snap.pd_stats.active_export_leases);
         tel.max_export_leases =
             std::max<std::uint32_t>(64U, config.engine.scheduler.max_batch_size * 2U);
+        if (config.engine.model_spec.pd_handoff_mode == model::PdHandoffMode::EncoderBridge) {
+            const auto slots = config.engine.bridge_pool_slots * engine_rt.replica_count();
+            tel.max_concurrent_imports = std::min(tel.max_concurrent_imports, slots);
+            tel.max_export_leases      = std::min(tel.max_export_leases, slots);
+        }
         const std::size_t evictable = snap.kv_pressure.total_evictable_bytes;
         tel.device_avail_bytes =
             snap.kv_pressure.total_avail_bytes >= evictable
@@ -701,6 +713,15 @@ struct ServingRuntime::Impl {
         h.block_tokens          = sc.block_tokens;
         h.kv_bytes_per_block    = sc.device_paged_bytes_per_block + sc.host_direct_bytes_per_block;
         h.state_bytes           = sc.device_state_bytes;
+        const auto& spec          = config.engine.model_spec;
+        h.pd_handoff_mode         = spec.pd_handoff_mode;
+        h.supports_exact_swa =
+            spec.supports_exact_swa && spec.pd_handoff_mode != model::PdHandoffMode::EncoderBridge;
+        if (spec.pd_handoff_mode == model::PdHandoffMode::EncoderBridge) {
+            h.extra_decode_tail_tokens = spec.tail_tokens();
+            if (h.role == ServingRole::PrefillOnly)
+                h.state_bytes += spec.bridge_row_bytes * spec.tail_tokens();
+        }
         h.tokenizer_json        = config.frontend_bootstrap.tokenizer_json;
         h.tokenizer_config_json = config.frontend_bootstrap.tokenizer_config_json;
         h.chat_template_jinja   = config.frontend_bootstrap.chat_template_jinja;
@@ -2066,6 +2087,7 @@ struct ServingRuntime::Impl {
         rspec.request_id        = eng_id;
         rspec.namespace_id      = prepared.namespace_id;
         rspec.mm_tags           = std::move(prepared.mm_tags);
+        rspec.require_exact_swa = creq.require_exact_swa;
         rspec.sampling          = resolve_sampling(creq.sampling, prepared.sampling_defaults);
         rspec.constraint        = std::move(prepared.constraint);
         rspec.continuation      = std::move(prepared.continuation);
@@ -2500,6 +2522,7 @@ struct ServingRuntime::Impl {
             rspec.reasoning_close   = std::move(preq.reasoning_close);
             rspec.continuation      = std::move(preq.continuation);
             rspec.lora_id           = preq.lora_id;
+            rspec.require_exact_swa      = preq.require_exact_swa;
             rspec.target_replica_id = preq.target_replica_id;
             if (preq.media_refs.empty()) copy_boundaries(rspec, preq);
             rspec.arrival_ns        = steady_now_ns();
@@ -2589,6 +2612,7 @@ struct ServingRuntime::Impl {
             rspec.arrival_ns        = steady_now_ns();
 
             rspec.mrope             = dreq.mrope;
+            rspec.require_exact_swa = dreq.require_exact_swa;
             rspec.target_replica_id = dreq.target_replica_id;
             if (!dreq.is_unified_direct) {
                 rspec.pd_lease_deadline_ns = deadline_ns;

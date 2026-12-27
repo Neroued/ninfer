@@ -748,6 +748,9 @@ struct RouterRuntime::Impl {
             peer->state_bytes            = static_cast<std::size_t>(h.state_bytes);
             peer->pd_layout_blob         = h.pd_layout_blob;
             peer->pd_transport_caps_blob = h.pd_transport_caps_blob;
+            peer->ep.supports_exact_swa       = h.supports_exact_swa;
+            peer->ep.pd_handoff_mode          = h.pd_handoff_mode;
+            peer->ep.extra_decode_tail_tokens = h.extra_decode_tail_tokens;
             auto endpoint                = peer->ep;
             endpoint.model_id            = model_id;
             if (h.kv_abi_fingerprint != Hash128{}) {
@@ -1332,6 +1335,7 @@ struct RouterRuntime::Impl {
                                             std::optional<std::uint32_t> fixed_prefill) const {
         router::RouteRequest rreq;
         rreq.model_id               = s.creq.model;
+        rreq.require_exact_swa      = s.creq.require_exact_swa;
         rreq.prompt_tokens          = s.prompt_tok_n;
         rreq.block_tokens           = s.block_tokens;
         rreq.bytes_per_kv_block     = s.bytes_per_kv_block;
@@ -1340,6 +1344,12 @@ struct RouterRuntime::Impl {
         rreq.alt_prefix_keys        = s.alt_prefix_keys;
         rreq.media_hashes           = s.mm_hashes;
         rreq.fixed_prefill_slot     = fixed_prefill;
+        if (fixed_prefill && s.prefill_peer) {
+            const auto& ep                = s.prefill_peer->ep;
+            rreq.supports_exact_swa       = ep.supports_exact_swa;
+            rreq.pd_handoff_mode          = ep.pd_handoff_mode;
+            rreq.extra_decode_tail_tokens = ep.extra_decode_tail_tokens;
+        }
         rreq.excluded_prefill_slots = s.excluded_prefill_slots;
         rreq.excluded_decode_slots  = s.excluded_decode_slots;
         return rreq;
@@ -1381,6 +1391,11 @@ struct RouterRuntime::Impl {
         // Stage 5 Phase-2 Late-Bind: re-evaluate freshest RCU snapshot for D after Prefill completes!
         if (is_pd && late_bind) {
             const auto lb = replica_router.route(make_route_request(*s, s->decision.prefill_slot));
+            if (lb.reject_kind == RouteRejectKind::UnsupportedCapability) {
+                fail_session(s, 422, "invalid_request_error", lb.reject_reason, false, true,
+                             "unsupported_capability");
+                return;
+            }
             if (lb.mode == router::RouteMode::DisaggregatedPd) {
                 s->decision.decode_slot          = lb.decode_slot;
                 s->decision.decode_instance_id   = lb.decode_instance_id;
@@ -1489,6 +1504,7 @@ struct RouterRuntime::Impl {
         stream_to_req[SessionStreamKey{mux_sid, dsid}] = s->req_seq;
 
         serve::MuxDecodeRequest dreq;
+        dreq.require_exact_swa   = s->creq.require_exact_swa;
         dreq.prefill_instance_id = s->manifest.prefill_instance_id;
         dreq.prefill_epoch       = s->manifest.prefill_epoch;
         dreq.export_lease_id     = s->manifest.export_lease_id;
@@ -1609,6 +1625,7 @@ struct RouterRuntime::Impl {
         stream_to_req[SessionStreamKey{mux_sid, psid}] = s->req_seq;
 
         serve::MuxPrefillRequest preq;
+        preq.require_exact_swa      = s->creq.require_exact_swa;
         preq.dispatch          = s->dispatch;
         preq.tokens            = s->prepared.token_ids;
         preq.namespace_id      = s->prepared.namespace_id;
@@ -1682,13 +1699,19 @@ struct RouterRuntime::Impl {
 
     void handle_start_session(const std::shared_ptr<RoutedRequestSession>& s, std::uint64_t now_ns) {
         if (!s || s->stream->is_cancelled()) return;
-        if (pending_admissions.empty()) {
+        if (pending_admissions.empty() || s->creq.require_exact_swa) {
             const auto dec = replica_router.route(make_route_request(*s, std::nullopt));
-            if (dec.mode != router::RouteMode::Rejected) {
+            if (dec.reject_kind == RouteRejectKind::UnsupportedCapability) {
+                s->stream->send_response(s->api.error(
+                    {422, "invalid_request_error", "unsupported_capability", dec.reject_reason}));
+                return;
+            }
+            if (pending_admissions.empty() && dec.mode != router::RouteMode::Rejected) {
                 admit_routed_session(s, dec, now_ns);
                 return;
             }
-            if (!dec.transient_overload || config.max_pending_admissions == 0) {
+            if (dec.mode == RouteMode::Rejected &&
+                (!dec.transient_overload || config.max_pending_admissions == 0)) {
                 s->stream->send_response(
                     s->api.error({503, "overloaded", "overloaded", dec.reject_reason}));
                 return;
@@ -1736,8 +1759,13 @@ struct RouterRuntime::Impl {
             if (!dec.transient_overload) {
                 auto s = std::move(front.sess);
                 pending_admissions.pop_front();
-                s->stream->send_response(
-                    s->api.error({503, "overloaded", "overloaded", dec.reject_reason}));
+                if (dec.reject_kind == RouteRejectKind::UnsupportedCapability)
+                    s->stream->send_response(
+                        s->api.error({422, "invalid_request_error", "unsupported_capability",
+                                      dec.reject_reason}));
+                else
+                    s->stream->send_response(
+                        s->api.error({503, "overloaded", "overloaded", dec.reject_reason}));
                 continue;
             }
             break;
@@ -1913,7 +1941,7 @@ struct RouterRuntime::Impl {
                     return;
                 }
             }
-            if (s->manifest.hit_eos || s->effective_output == 1 ||
+            if (s->manifest.hit_eos || (s->manifest.first_token && s->effective_output == 1) ||
                 s->decoder->stopped_by_stop_string()) {
                 release_session_resources(*s, true);
                 deliver_prefill_token(s, now_ns);

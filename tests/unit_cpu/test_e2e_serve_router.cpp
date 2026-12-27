@@ -2464,7 +2464,7 @@ TEST_CASE("HTTP input items, counting, sampling defaults and constraints on both
     }
 }
 
-TEST_CASE("E2E: v2 Observability API (/stats, /v1/system/info, X-NInfer-Metrics, reasoning_tokens, Router /stats)") {
+TEST_CASE("E2E: Observability API (/stats, /v1/system/info, X-NInfer-Metrics, reasoning_tokens, Router /stats)") {
     ScriptedCpuBackend backend("step1</think>final answer");
 
     frontend::TextFrontendConfig fcfg;
@@ -2706,6 +2706,9 @@ TEST_CASE("Router binds prompt, input count, output codec and defaults to each l
 TEST_CASE("Mux handshake, dispatch and lease fields round trip and reject truncated requests") {
     serve::MuxHello hello;
     hello.frontend_family = "generic";
+    hello.supports_exact_swa                = false;
+    hello.pd_handoff_mode                   = model::PdHandoffMode::EncoderBridge;
+    hello.extra_decode_tail_tokens          = 134;
     hello.default_chat_template_kwargs_json = R"({"enable_thinking":false})";
     hello.tool_strict_level                 = protocol::ToolStrictLevel::Parameter;
     hello.logical_abi_fingerprint           = Hash128{0x12345678ULL, 0x9ABCDEF0ULL};
@@ -2715,15 +2718,32 @@ TEST_CASE("Mux handshake, dispatch and lease fields round trip and reject trunca
     CHECK(decoded.tool_strict_level == hello.tool_strict_level);
     CHECK(decoded.logical_abi_fingerprint == hello.logical_abi_fingerprint);
     CHECK(decoded.frontend_family == hello.frontend_family);
+    CHECK_FALSE(decoded.supports_exact_swa);
+    CHECK(decoded.pd_handoff_mode == model::PdHandoffMode::EncoderBridge);
+    CHECK(decoded.extra_decode_tail_tokens == 134);
+    serve::MuxPrefillRequest prefill;
+    prefill.require_exact_swa = true;
+    CHECK(serve::decode_mux_prefill_req(serve::encode_mux_prefill_req(prefill)).require_exact_swa);
+    serve::MuxPrefixDeltaBatch batch;
+    batch.deltas.push_back({11,
+                            context::PrefixDeltaKind::Add,
+                            context::StorageTier::Device,
+                            {1, 2},
+                            context::KvProvenance::ApproxEncoderReplay});
+    const auto restored = serve::decode_mux_prefix_deltas(serve::encode_mux_prefix_deltas(batch));
+    REQUIRE(restored.deltas.size() == 1);
+    CHECK(restored.deltas[0].provenance == context::KvProvenance::ApproxEncoderReplay);
     wire[0] ^= std::byte{1};
     CHECK_THROWS((void)serve::decode_mux_hello(wire));
     wire = serve::encode_mux_hello(hello);
     wire.pop_back();
     CHECK_THROWS((void)serve::decode_mux_hello(wire));
     serve::MuxDecodeRequest request;
+    request.require_exact_swa   = true;
     request.lease_expires_in_ms = 1ULL << 33;
     wire                        = serve::encode_mux_decode_req(request);
     CHECK(serve::decode_mux_decode_req(wire).lease_expires_in_ms == request.lease_expires_in_ms);
+    CHECK(serve::decode_mux_decode_req(wire).require_exact_swa);
     wire.resize(wire.size() - 5);
     CHECK_THROWS((void)serve::decode_mux_decode_req(wire));
     serve::MuxPrefillManifest manifest;
@@ -2908,7 +2928,8 @@ public:
     void reply(std::uint32_t id, net::MuxTag tag, std::vector<std::byte> payload = {}) {
         std::lock_guard lk(mu_);
         REQUIRE(session_->send_frame(id, tag, payload,
-                                     tag == net::MuxTag::Imported ? 0 : net::kMuxFlagEndStream));
+                                     (tag == net::MuxTag::Imported || tag == net::MuxTag::TokenChunk)
+                                         ? 0 : net::kMuxFlagEndStream));
     }
 
     void export_lease(std::uint64_t id, std::uint64_t ttl = 10000) {
@@ -2997,6 +3018,38 @@ TEST_CASE("Router selects each model family and rejects incompatible worker hand
         CHECK_FALSE(router.ready());
         router.stop();
     }
+}
+
+TEST_CASE("PD max_tokens=1 without a prefill sample still waits for Decode") {
+    ControlledPeer p("p", 11, ServingRole::PrefillOnly, "m");
+    ControlledPeer d("d", 21, ServingRole::DecodeOnly, "m");
+    router::RouterRuntime router(test_router_config(),
+                                 frontend::FrontendRegistry::instance().get("qwen").create({}));
+    router.start();
+    p.connect(router);
+    d.connect(router);
+    REQUIRE(wait_until([&] { return router.ready(); }));
+    auto request = std::async(std::launch::async, [&] {
+        return http_call(router.port(), "POST", "/v1/completions",
+                         R"({"prompt":"abc","max_tokens":1,"model":"m"})");
+    });
+    p.export_lease(7);
+    (void)p.next(net::MuxTag::BindLeasePeer);
+    auto frame        = d.next(net::MuxTag::DecodeImportRequest);
+    const auto decode = serve::decode_mux_decode_req(frame.payload);
+    CHECK_FALSE(decode.first_token);
+    CHECK(decode.max_output_tokens == 1);
+    d.reply(frame.header.stream_id, net::MuxTag::Imported);
+    CHECK(p.released() == 7);
+    serve::MuxTokenChunk chunk;
+    chunk.tokens = {'Y'};
+    d.reply(frame.header.stream_id, net::MuxTag::TokenChunk, serve::encode_mux_token_chunk(chunk));
+    d.reply(frame.header.stream_id, net::MuxTag::StreamEnd,
+            serve::encode_mux_stream_end({"length"}));
+    auto response = request.get();
+    REQUIRE(response.status == 200);
+    CHECK(json::Doc::parse(response.body).ptr("/usage/completion_tokens").as_u64() == 1);
+    router.stop();
 }
 
 TEST_CASE("Router disconnect groups colliding leases by exporter and retains cancelled readers") {
@@ -3877,6 +3930,7 @@ TEST_CASE("MuxHello preserves KV block geometry and Router delegates multi-repli
     pcfg.dp_size                     = 2;
     pcfg.ep_size                     = 2; // Coupled 2-replica domain (replica_count == 2).
     scfg.engine.topology             = model::build_topology(pcfg);
+    scfg.engine.model_spec.supports_exact_swa = false;
     scfg.engine.enable_prefix_cache  = true;
     scfg.engine.enable_decode_overlap = false;
     scfg.frontend_bootstrap.tokenizer_json        = make_byte_bpe_tokenizer_json();
@@ -3908,6 +3962,17 @@ TEST_CASE("MuxHello preserves KV block geometry and Router delegates multi-repli
         const auto snap = router.replica_router().snapshot();
         REQUIRE(snap->replicas.size() == 1U);
         CHECK(snap->replicas.front().endpoint.kv_bytes_per_block == 65536U);
+    }
+
+    for (const auto flag : {R"("exact_swa":true)", R"("prompt_logprobs":0)",
+                            R"("return_hidden_states":true)", R"("return_routed_experts":true)"}) {
+        CAPTURE(flag);
+        const auto response = http_call(
+            router.port(), "POST", "/v1/chat/completions",
+            std::string(R"({"model":"qwen3-test","messages":[{"role":"user","content":"hi"}],)") +
+                flag + "}");
+        CHECK(response.status == 422);
+        CHECK(response.body.find("unsupported_capability") != std::string::npos);
     }
 
     const std::string prompt(64, 'A'); // 4 blocks (block_tokens = 16).

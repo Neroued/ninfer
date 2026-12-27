@@ -4,14 +4,15 @@ namespace ninfer::engine {
 
 std::uint32_t
 EngineCore::Impl::effective_sparse_stride_blocks(const ReplicaState& rep) const noexcept {
+    if (hybrid_replay) return 0;
     if (config.checkpoint_interval_blocks > 0) return config.checkpoint_interval_blocks;
     if (config.cache_policy.sparse_stride_blocks > 0) {
         return config.cache_policy.sparse_stride_blocks;
     }
     const auto& sc = rep.store->schema();
     if (!sc.state_image.has_value() || sc.device_paged_bytes_per_block == 0) return 32U;
-    // Physical byte-ratio stride: 0.5 * (state_slab_bytes / kv_block_bytes), clamped [16, 64].
-    const double ratio = static_cast<double>(sc.state_image->slab_bytes) /
+    // Physical byte-ratio stride: 0.5 * (state_slot_bytes / kv_block_bytes), clamped [16, 64].
+    const double ratio = static_cast<double>(sc.state_image->per_slot_reserved_bytes()) /
                          static_cast<double>(sc.device_paged_bytes_per_block);
     const auto raw = static_cast<std::uint32_t>(std::lround(ratio * 0.5));
     return std::clamp<std::uint32_t>(raw, 16U, 64U);
@@ -211,7 +212,8 @@ EngineCore::Impl::planned_capture_tier_at_token(const RequestRecord& req,
         const auto last = req.pending_state_freezes.empty()
                               ? req.last_ckpt_blocks
                               : req.pending_state_freezes.back().target_block + 1U;
-        if (target_blk + 1U >= last + stride) return context::CheckpointTier::SparseStride;
+        if (stride && target_blk + 1U >= last + stride)
+            return context::CheckpointTier::SparseStride;
     }
     return std::nullopt;
 }
@@ -246,7 +248,7 @@ EngineCore::Impl::should_capture_decode_block(const ReplicaState& rep, const Req
         const auto& sc = rep.store->schema();
         if (sc.state_image.has_value()) {
             const auto dev = rep.store->capacity().device;
-            const std::size_t slab_b = sc.state_image->slab_bytes;
+            const std::size_t slab_b = sc.state_image->per_slot_reserved_bytes();
             const std::size_t budget = static_cast<std::size_t>(
                 static_cast<double>(dev.usable_bytes) *
                 std::clamp(config.cache_policy.rolling_state_budget_ratio, 0.05, 0.80));
@@ -313,7 +315,8 @@ void EngineCore::Impl::publish_completed_blocks(ReplicaState& rep, RequestRecord
                 bool wants_checkpoint = false;
                 for (std::size_t c = 0; c < rep.cp_stores.size(); ++c) {
                     auto pub = rep.cp_stores[c]->publish_full_block(
-                        req.sequence(c), b, req.last_prefix_key, fence, &rep.patch(c));
+                        req.sequence(c), b, req.last_prefix_key, fence, &rep.patch(c),
+                        req.active_provenance);
                     wants_checkpoint |= pub.wants_checkpoint;
                 }
                 // Select one capture point for the replica, using each store's local node and slot.
@@ -327,13 +330,15 @@ void EngineCore::Impl::publish_completed_blocks(ReplicaState& rep, RequestRecord
                     if (complete) record_checkpoint_published(rep, req, b, rolling, fence);
                     return complete;
                 };
+                const auto scope = req.checkpoint_scope((b + 1U) * block_tokens >= req.prompt_len &&
+                                                        role != ServingRole::PrefillOnly);
                 bool captured = false;
                 if (req.pending_spec_capture && req.pending_spec_capture->step_id == committed_step_id &&
                     req.pending_spec_capture->target_block == b) {
                     const auto sc = *req.pending_spec_capture;
                     req.pending_spec_capture.reset();
                     captured = publish([&](auto& store, auto seq, auto node) {
-                        return store.commit_spec_checkpoint_slot(seq, sc.step_id, node, fence, sc.tier);
+                        return store.commit_spec_checkpoint_slot(seq, sc.step_id, node, fence, sc.tier, scope);
                     }, sc.is_rolling);
                     if (captured) ++stats.spec_checkpoints_captured;
                 }
@@ -345,7 +350,7 @@ void EngineCore::Impl::publish_completed_blocks(ReplicaState& rep, RequestRecord
                         freezes.erase(it);
                         captured = publish([&](auto& store, auto seq, auto node) {
                             return store.publish_frozen_checkpoint(seq, fr.freeze_step_id, node,
-                                                                    fence, fr.tier);
+                                                                    fence, fr.tier, scope);
                         }, fr.is_rolling);
                         if (captured) ++stats.overlap_checkpoints_captured;
                     }
@@ -357,7 +362,7 @@ void EngineCore::Impl::publish_completed_blocks(ReplicaState& rep, RequestRecord
                         decision = std::make_pair(context::CheckpointTier::SharedAnchor, false);
                     if (decision) {
                         publish([&](auto& store, auto seq, auto node) {
-                            return store.publish_state_checkpoint(seq, node, fence, decision->first);
+                            return store.publish_state_checkpoint(seq, node, fence, decision->first, scope);
                         }, decision->second);
                     }
                 }
@@ -428,7 +433,9 @@ void EngineCore::Impl::capture_eos_checkpoint_if_aligned(ReplicaState& rep, Requ
                 const auto seq = req.sequence(c);
                 const auto tip = store.sequence_node_at(seq, final_blocks - 1U);
                 complete &= tip != context::kInvalidId && store.publish_state_checkpoint(
-                    seq, tip, fence, context::CheckpointTier::TurnAnchor);
+                    seq, tip, fence, context::CheckpointTier::TurnAnchor,
+                    req.checkpoint_scope(req.kv_computed_tokens >= req.prompt_len &&
+                                         role != ServingRole::PrefillOnly));
             }
             if (complete) {
                 record_checkpoint_published(rep, req, final_blocks - 1U, false, fence);

@@ -1,6 +1,7 @@
 #include "common/coupled_vocab.h"
 
 #include "ninfer/core/device.h"
+#include "ninfer/core/transfer.h"
 #include "ninfer/ops/linear/linear.h"
 #include "ninfer/ops/linear/linear_candidates.h"
 
@@ -233,13 +234,124 @@ void CoupledVocabExecutor::propose_top1(const Tensor& hidden, const Weight& lm_h
                 ops::SamplePurpose::Decode, out_tokens, Tensor{}, workspace, exec, nullptr);
 }
 
+std::size_t CoupledVocabExecutor::markov_workspace_bytes(const CoupledVocabConfig& cfg) {
+    constexpr auto k = ops::kSamplerCandidateCap;
+    const auto ranks = static_cast<int>(cfg.vtp_size);
+    const auto batch = cfg.max_batch * (cfg.vtp_replicas > 1 ? ranks : 1);
+    const auto cols  = batch * kMarkovSteps;
+    SizingArena arena;
+    (void)arena.alloc_tensor(DType::BF16, {cfg.shard_rows, cols});
+    {
+        auto projection = arena.scope();
+        if (cfg.vtp_replicas > 1) {
+            (void)arena.alloc_tensor(DType::BF16, {cfg.hidden_size, cols});
+            (void)arena.alloc_tensor(DType::BF16, {cfg.hidden_size, cols});
+        }
+        (void)arena.alloc_bytes(ops::linear_workspace_capacity_bytes(
+            cfg.lm_head_qtype, cfg.lm_head_layout, cfg.shard_rows, cfg.hidden_size, cfg.policy, 1,
+            cols));
+    }
+    if (cfg.vtp_replicas > 1) {
+        (void)arena.alloc_bytes(sizeof(ops::SamplingConfig) * batch);
+        for (auto type : {DType::I32, DType::I32, DType::U64, DType::I32})
+            (void)arena.alloc_tensor(type, {batch});
+    }
+    (void)arena.alloc_tensor(DType::I64, {k, 1, batch, ranks});
+    if (ranks > 1) (void)arena.alloc_tensor(DType::I64, {k, 1, batch});
+    (void)arena.alloc_bytes(
+        ops::markov_logits_candidates_workspace_capacity_bytes(cfg.shard_rows, batch, k));
+    return arena.peak_bytes();
+}
+
+void CoupledVocabExecutor::propose_markov_block(
+    const Tensor& hidden, const Weight& proposal_head, const Weight& markov_embed,
+    const Weight& markov_head, const ops::SamplingConfig* proposal_configs, const Tensor& anchors,
+    const Tensor& base_positions, const Tensor& step_nonces, const Tensor& live_rows,
+    Tensor& drafts, Tensor& proposal_ids, Tensor& proposal_probs, WorkspaceArena& workspace,
+    const ExecutionView& exec, const MarkovMasks* masks) const {
+    constexpr auto k      = ops::kSamplerCandidateCap;
+    constexpr auto format = ops::CandidateFormat::Keys;
+    const auto ranks      = static_cast<int>(cfg_.vtp_size);
+    const bool cross      = cfg_.vtp_replicas > 1;
+    const int batch       = hidden.ne[1] * (cross ? ranks : 1);
+    if (!proposal_configs || hidden.ne[2] != kMarkovSteps || drafts.ne[0] != kMarkovSteps ||
+        drafts.ne[1] != batch || proposal_ids.ne[0] != k)
+        throw std::invalid_argument("Markov block expects five steps and top-20 proposal support");
+    auto scope  = workspace.scope();
+    auto logits = workspace.alloc_tensor(DType::BF16, {cfg_.shard_rows, batch * kMarkovSteps});
+    {
+        auto projection = workspace.scope();
+        auto input      = hidden.view({cfg_.hidden_size, hidden.ne[1] * kMarkovSteps});
+        if (cross) {
+            auto peers =
+                workspace.alloc_tensor(DType::BF16, {cfg_.hidden_size, batch * kMarkovSteps});
+            gather(*cfg_.vtp_group, input, peers, exec);
+            input = workspace.alloc_tensor(DType::BF16, {cfg_.hidden_size, batch * kMarkovSteps});
+            // Transpose only the outer peer/step dimensions before a single GEMM.
+            const auto bytes = hidden.bytes() / kMarkovSteps;
+            for (int step = 0; step < kMarkovSteps; ++step) {
+                auto dst       = input.memory_span();
+                auto src       = peers.const_memory_span();
+                const auto off = step * bytes;
+                copy_rows_async(dst.subspan(off * ranks, bytes * ranks), bytes,
+                                src.subspan(off, src.bytes - off), hidden.bytes(), bytes, ranks,
+                                exec);
+            }
+            if (masks) {
+                cfg_.vtp_group->enqueue({comm::Collective::AllToAll, DType::I32,
+                                         static_cast<std::size_t>(masks->send.numel()) / ranks},
+                                        masks->send.const_memory_span(),
+                                        masks->receive.memory_span(), &exec);
+            }
+        }
+        ops::linear(input, proposal_head, logits, cfg_.policy, workspace, exec);
+    }
+
+    // Replicate the seed material once. Masked configs are bound to local device
+    // pointers by the common step envelope and must never travel as raw addresses.
+    if (cross && !masks) {
+        const auto bytes = sizeof(*proposal_configs) * hidden.ne[1];
+        auto all         = workspace.alloc_bytes(bytes * ranks);
+        cfg_.vtp_group->enqueue({comm::Collective::AllGather, DType::U8, bytes},
+                                {reinterpret_cast<const std::byte*>(proposal_configs), bytes,
+                                 MemoryKind::Device, exec.device_id()},
+                                all, &exec);
+        proposal_configs = reinterpret_cast<const ops::SamplingConfig*>(all.data);
+    }
+    const auto replicate = [&](const Tensor& rows) {
+        if (!cross || !rows.data) return rows;
+        auto result = workspace.alloc_tensor(rows.dtype, {batch});
+        gather(*cfg_.vtp_group, rows, result, exec);
+        return result;
+    };
+    auto prev            = replicate(anchors);
+    const auto positions = replicate(base_positions);
+    const auto nonces    = replicate(step_nonces);
+    const auto live      = replicate(live_rows);
+    auto keys            = workspace.alloc_tensor(DType::I64, {k, 1, batch, ranks});
+    auto local =
+        ranks > 1 ? workspace.alloc_tensor(DType::I64, {k, 1, batch}) : keys.view({k, 1, batch});
+    for (int step = 0; step < kMarkovSteps; ++step) {
+        auto scratch = workspace.scope();
+        ops::markov_logits_candidates(logits.slice(1, step * batch, batch), prev, markov_embed,
+                                      markov_head, cfg_.shard_begin, cfg_.vocab_size,
+                                      proposal_configs, drafts, step, live, format, local, nullptr,
+                                      workspace, exec);
+        if (ranks > 1) gather(*cfg_.vtp_group, local, keys, exec);
+        ops::sample_proposal_candidates(keys, format, proposal_configs, positions, nonces, step,
+                                        live, drafts, proposal_ids, proposal_probs, exec);
+        prev = drafts.slice(0, step, 1).permute({1, 0, 2, 3});
+    }
+}
+
 void CoupledVocabExecutor::verify_and_accept(
     const Tensor& hidden, const Weight& lm_head, const ops::SamplingConfig* configs_dev,
     const Tensor& drafts, const Tensor& current_extents, const Tensor& base_positions,
     const Tensor& valid_columns, const Tensor& live_rows, Tensor& licensed_tokens,
     Tensor& licensed_counts, WorkspaceArena& workspace, const ExecutionView& exec,
     const Tensor* candidate_ids_sparse, const Tensor* proposal_q_sparse, bool use_fast_greedy_path,
-    const ops::LogprobOutputs* logprobs, SamplingConfigScope config_scope) const {
+    const ops::LogprobOutputs* logprobs, SamplingConfigScope config_scope,
+    const Tensor& step_nonces) const {
     const std::int32_t B = current_extents.ne[0];
     const std::int32_t T = hidden.ne[1];
     if (B <= 0 || T <= 0 || (T % B) != 0) {
@@ -250,11 +362,18 @@ void CoupledVocabExecutor::verify_and_accept(
     auto scope               = workspace.scope();
     const auto fmt =
         need_logprobs ? ops::CandidateFormat::KeysWithLogprobLse : ops::CandidateFormat::Keys;
-    const bool greedy      = use_fast_greedy_path && !need_logprobs;
+    const bool exact = candidate_ids_sparse && proposal_q_sparse &&
+                       candidate_ids_sparse->ne[0] == ops::kSamplerCandidateCap;
+    const bool greedy      = use_fast_greedy_path && !need_logprobs && !exact;
     const auto gathered_4d = collect(hidden, lm_head, W, configs_dev, valid_columns, drafts, fmt,
                                      greedy, config_scope, workspace, exec);
 
-    if (!greedy && candidate_ids_sparse != nullptr && proposal_q_sparse != nullptr) {
+    if (exact) {
+        ops::accept_vocabulary_candidates_exact(
+            gathered_4d, configs_dev, drafts, *candidate_ids_sparse, *proposal_q_sparse,
+            current_extents, base_positions, step_nonces, licensed_tokens, licensed_counts,
+            logprobs ? *logprobs : ops::LogprobOutputs{}, live_rows, exec);
+    } else if (!greedy && candidate_ids_sparse != nullptr && proposal_q_sparse != nullptr) {
         if (need_logprobs) {
             ops::accept_vocabulary_candidates_sparse(
                 gathered_4d, configs_dev, drafts, *candidate_ids_sparse, *proposal_q_sparse,

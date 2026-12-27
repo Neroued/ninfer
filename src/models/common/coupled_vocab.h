@@ -88,9 +88,46 @@ public:
                       const Tensor& live_rows, Tensor& out_tokens, WorkspaceArena& workspace,
                       const ExecutionView& exec) const;
 
+    static constexpr std::int32_t kMarkovSteps = 5;
+
+    // Cross-replica buffers are peer-major [words_per_shard, 5, B, peers].
+    // Bind each local proposal config to the receive buffer before the graph starts.
+    // A zero-source rank supplies all-allowed masks and inactive live_rows.
+    struct MarkovMasks {
+        Tensor send, receive;
+
+        [[nodiscard]] ops::SamplingConfig bind(ops::SamplingConfig config, std::int32_t row,
+                                               std::int32_t shard_begin) const {
+            config.token_counts     = nullptr;
+            config.presence_penalty = config.frequency_penalty = 0;
+            config.repetition_penalty                          = 1;
+            config.mask                                        = {};
+            if (receive.data) {
+                auto* bits  = static_cast<const std::uint32_t*>(receive.data);
+                config.mask = {bits + std::size_t(row) * kMarkovSteps * receive.ne[0],
+                               receive.ne[0], shard_begin};
+            }
+            return config;
+        }
+    };
+
+    // Step-major BF16 hidden [H, B, 5]. Anchors, positions, nonces and live rows
+    // are local [B]. Portable configs are local too. Masked cross-replica configs
+    // are pre-bound to receive rows [B_eff] in peer order, B_eff = B * vtp_size.
+    // Each peer samples the same Q. The target consumes the local slice of the outputs
+    // [5,B_eff] and [20,5,B_eff] without gathering sampled token IDs.
+    [[nodiscard]] static std::size_t markov_workspace_bytes(const CoupledVocabConfig& cfg);
+    void propose_markov_block(const Tensor& hidden, const Weight& proposal_head,
+                              const Weight& markov_embed, const Weight& markov_head,
+                              const ops::SamplingConfig* proposal_configs, const Tensor& anchors,
+                              const Tensor& base_positions, const Tensor& step_nonces,
+                              const Tensor& live_rows, Tensor& drafts, Tensor& proposal_ids,
+                              Tensor& proposal_probs, WorkspaceArena& workspace,
+                              const ExecutionView& exec, const MarkovMasks* masks = nullptr) const;
+
     // Speculative verification & acceptance (W = 2..32) across VTP >= 1.
     // hidden: Device BF16 [H, W * B].
-    // If candidate_ids_sparse & proposal_q_sparse are non-null, runs DFlash2 sparse acceptance.
+    // Proposal support K=20 selects exact rejection sampling, K=16 sparse acceptance.
     void verify_and_accept(
         const Tensor& hidden, const Weight& lm_head, const ops::SamplingConfig* configs_dev,
         const Tensor& drafts, const Tensor& current_extents, const Tensor& base_positions,
@@ -98,7 +135,8 @@ public:
         Tensor& licensed_counts, WorkspaceArena& workspace, const ExecutionView& exec,
         const Tensor* candidate_ids_sparse = nullptr, const Tensor* proposal_q_sparse = nullptr,
         bool use_fast_greedy_path = false, const ops::LogprobOutputs* logprobs = nullptr,
-        SamplingConfigScope scope = SamplingConfigScope::RankLocal) const;
+        SamplingConfigScope scope = SamplingConfigScope::RankLocal,
+        const Tensor& step_nonces = {}) const;
 
     [[nodiscard]] const CoupledVocabConfig& config() const noexcept { return cfg_; }
 

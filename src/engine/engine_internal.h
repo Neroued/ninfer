@@ -58,7 +58,8 @@ inline void append_step_patch(context::ContextStepPatch& dst,
     dst.record_ops.insert(dst.record_ops.end(), src.record_ops.begin(), src.record_ops.end());
 }
 
-void recompute_collective_geometry(model::CollectiveEnvelope& env, bool coupled_domain) noexcept;
+void recompute_collective_geometry(model::CollectiveEnvelope& env, bool coupled_domain,
+                                   bool split) noexcept;
 
 struct PlannedCapture {
     std::uint32_t block_index    = 0;
@@ -149,6 +150,23 @@ struct EngineCore::Impl {
         std::uint32_t kv_computed_tokens    = 0;
         // Launch frontier (always >= kv_computed_tokens; advances ahead on PP > 1 multi-chunk prefill).
         std::uint32_t kv_scheduled_tokens   = 0;
+        std::uint32_t start_layer               = 0;
+        std::uint32_t decoder_start_pos         = 0;
+        std::uint32_t encoder_swa_valid_floor   = 0;
+        std::uint32_t decoder_swa_valid_floor   = 0;
+        std::uint32_t dspark_swa_valid_floor    = 0;
+        bool require_exact_swa                  = false;
+        bool decoder_truncated                  = false;
+        context::KvProvenance active_provenance = context::KvProvenance::Exact;
+        model::TailImageMask tail_image_mask{};
+        BridgeSlot bridge{};
+
+        [[nodiscard]] context::CheckpointScope checkpoint_scope(bool decoding) const noexcept {
+            if (!decoder_truncated && active_provenance == context::KvProvenance::Exact)
+                return context::CheckpointScope::FullExact;
+            return decoding ? context::CheckpointScope::FullYoCo
+                            : context::CheckpointScope::EncoderRegion1Only;
+        }
         std::uint32_t replay_tokens_pending = 0;
         std::uint32_t published_blocks      = 0;
         context::PrefixKey last_prefix_key{};
@@ -184,7 +202,9 @@ struct EngineCore::Impl {
         bool grammar_pending = false;
 
         [[nodiscard]] bool blocked_on_grammar() const noexcept {
-            if (!grammar_pending || replay_tokens_pending) return false;
+            if (!grammar_pending) return false;
+            if (start_layer) return true; // Bridge replay samples in a single indivisible step.
+            if (replay_tokens_pending) return false; // Read-only replay never samples.
             const auto end = prefill_end();
             if (phase != RequestPhase::Prefilling || end <= 1 || kv_scheduled_tokens >= end - 1)
                 return true;
@@ -246,7 +266,44 @@ struct EngineCore::Impl {
         }
     };
 
+    // Slots live in the original device MR above the L3 arena. Only the RT thread mutates them.
+    struct BridgePool {
+        struct Entry {
+            std::uint64_t generation = 0;
+            bool busy                = false;
+            model::StepId retire_at  = 0;
+        };
+
+        std::vector<Entry> slots;
+        std::size_t base = 0, stride = 0;
+
+        [[nodiscard]] bool available(model::StepId completed) const {
+            return std::ranges::any_of(
+                slots, [&](const Entry& e) { return !e.busy && e.retire_at <= completed; });
+        }
+
+        BridgeSlot acquire(model::StepId completed) {
+            for (std::uint32_t i = 0; i < slots.size(); ++i) {
+                auto& e = slots[i];
+                if (e.busy || e.retire_at > completed) continue;
+                e.busy = true;
+                return {i, ++e.generation, base + stride * i};
+            }
+            return {};
+        }
+
+        void release(BridgeSlot slot, model::StepId fence = 0) {
+            if (!slot.valid()) return;
+            auto& e = slots.at(slot.slot_id);
+            if (slot.generation != e.generation || !e.busy)
+                throw std::logic_error("Stale bridge slot generation");
+            e.busy      = false;
+            e.retire_at = fence;
+        }
+    };
+
     struct ReplicaState {
+        BridgePool bridges;
         ReplicaState()                                   = default;
         ReplicaState(const ReplicaState&)                = delete;
         ReplicaState& operator=(const ReplicaState&)     = delete;
@@ -318,6 +375,7 @@ struct EngineCore::Impl {
     std::uint32_t pp_size             = 1;
     std::uint32_t block_tokens        = 64;
     std::uint32_t effective_max_batch = 64;
+    bool hybrid_replay                = false;
     bool has_durable_fixed_state      = false;
 
     std::vector<ReplicaState> replicas;
@@ -418,7 +476,8 @@ struct EngineCore::Impl {
     using ShardMatches = SmallVector<context::PrefixMatch, 1>;
     [[nodiscard]] ShardMatches match_shards(const ReplicaState& rep,
                                             std::span<const context::PrefixKey> keys,
-                                            bool allow_host) const;
+                                            bool allow_host, bool require_exact = false,
+                                            std::uint32_t prompt_tokens = 0) const;
     bool start_async_promote_for_request(ReplicaState& rep, RequestRecord& req,
                                          const ShardMatches& matches);
     bool finish_if_import_terminated(RequestRecord& req);

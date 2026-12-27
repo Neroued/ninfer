@@ -115,7 +115,7 @@ struct Window {
 struct Regime {
     Window fast, slow;
     Probabilities ema;
-    double tokens = 0;
+    std::vector<double> layer_tokens;
 };
 
 CoactivationTable build_coactivation(U32 k, std::span<const std::int32_t> samples,
@@ -160,25 +160,28 @@ struct PlannerLayerInput {
     std::size_t prob_count       = 0;
     std::vector<std::int32_t> samples;
     U32 top_k = 0;
+    double tokens = 0, secondary_tokens = 0, secondary_weight = 0;
+    std::size_t secondary_offset = 0;
 };
 
 struct PlannerJob {
     std::vector<PlannerLayerInput> layers;
     std::vector<double> all_probs, secondary_probs;
-    double tokens = 0.0;
     IncrementalPlanOptions opts{};
     U32 ep_group_id = 0;
 };
 
 std::vector<EplbMigrationPlan> run_planner_job(const PlannerJob& job) {
     std::vector<EplbMigrationPlan> plans;
-    auto opts = job.opts;
     for (const auto& l : job.layers) {
+        auto opts             = job.opts;
+        opts.secondary_tokens = l.secondary_tokens;
+        opts.secondary_weight = l.secondary_weight;
         const auto probs = std::span(job.all_probs).subspan(l.prob_offset, l.prob_count);
-        if (!job.secondary_probs.empty())
+        if (l.secondary_tokens > 0)
             opts.secondary_probs =
-                std::span(job.secondary_probs).subspan(l.prob_offset, l.prob_count);
-        auto plan = plan_incremental_bounded(*l.placement, *l.curve, probs, job.tokens, opts,
+                std::span(job.secondary_probs).subspan(l.secondary_offset, l.prob_count);
+        auto plan = plan_incremental_bounded(*l.placement, *l.curve, probs, l.tokens, opts,
                                              build_coactivation(l.top_k, l.samples, probs), 1ULL,
                                              job.ep_group_id);
         if (plan.accepted) plans.push_back(std::move(plan.plan));
@@ -419,7 +422,7 @@ struct EplbRuntime::Impl {
             regime.fast.reset(experts, layers.size());
             regime.slow.reset(experts, layers.size());
             regime.ema.clear();
-            regime.tokens = 0;
+            regime.layer_tokens.assign(layers.size(), 0);
         }
         prefill_fraction.reset();
         peak_tokens_seen = 0;
@@ -560,7 +563,7 @@ struct EplbRuntime::Impl {
             std::size_t signal_layers = 0;
             double cos_sum            = 0.0;
             for (std::size_t i = begin; i < layers.size(); ++i) {
-                if (!fast.valid[i]) continue;
+                if (!fast.valid[i] || !regime.layer_tokens[i]) continue;
                 const auto& a = ema[i];
                 const auto& b = recent[i];
                 double aa = 0.0, bb = 0.0, dot = 0.0, sum_b = 0.0;
@@ -591,13 +594,20 @@ struct EplbRuntime::Impl {
         if (std::ranges::none_of(w.valid, [](auto n) { return n != 0; })) return drift;
         if (!drift) recent = probabilities(w, ema);
         const auto alpha = drift ? config.ema_alpha_drift : config.ema_alpha_slow;
-        if (ema.empty())
-            ema = std::move(recent);
-        else
-            for (U32 i = 0; i < layers.size(); ++i)
+        if (ema.empty()) ema.resize(layers.size());
+        for (U32 i = 0; i < layers.size(); ++i) {
+            if (!regime.layer_tokens[i])
+                ema[i] = std::move(recent[i]);
+            else if (w.valid[i])
                 for (U32 e = 0; e < ema[i].size(); ++e)
                     ema[i][e] += alpha * (recent[i][e] - ema[i][e]);
-        regime.tokens = static_cast<double>(counts.tokens[index]) / counts.steps[index];
+            // A grouped/repeated layer can report more observations than the invocation
+            // size. Normalize its distribution by all hits, cap work at the actual step.
+            if (w.valid[i])
+                regime.layer_tokens[i] =
+                    static_cast<double>(std::min<std::uint64_t>(w.valid[i], counts.tokens[index])) /
+                    counts.steps[index];
+        }
         return drift;
     }
 
@@ -614,13 +624,8 @@ struct EplbRuntime::Impl {
         prefill_fraction      = prefill_fraction
                                     ? *prefill_fraction + alpha * (fraction - *prefill_fraction)
                                     : fraction;
-        const bool high =
-            regimes[0].ema.empty() || (!regimes[1].ema.empty() && *prefill_fraction > .5);
-        const auto& primary   = regimes[high];
-        const auto& secondary = regimes[!high];
-        if (!channel || primary.ema.empty() || !primary.tokens) return;
+        if (!channel) return;
         PlannerJob job;
-        job.tokens                   = primary.tokens;
         job.ep_group_id              = cfg.ep_group_id;
         auto& opts                   = job.opts;
         opts.pool_mode               = config.resolve_pool_mode(cfg.serving_role);
@@ -636,27 +641,30 @@ struct EplbRuntime::Impl {
                                            ? calibrated_slot_tax_us
                                            : (remote ? 500. : 40.);
         opts.slot_tax_us = config.slot_tax_us_override > 0 ? config.slot_tax_us_override : default_tax;
-        const bool dual  = !secondary.ema.empty() && secondary.tokens > 0;
-        if (dual) {
-            opts.secondary_tokens = secondary.tokens;
-            opts.secondary_weight = high ? 1. - *prefill_fraction : *prefill_fraction;
-            job.secondary_probs.reserve(experts);
-        }
         job.layers.reserve(layers.size());
         job.all_probs.reserve(experts);
         for (U32 i = 0; i < layers.size(); ++i) {
             auto& l = layers[i];
-            const auto& p = primary.ema[i];
-            if (l.curve.valid() &&
-                (regimes[0].slow.valid[i] || (regime_count == 2 && regimes[1].slow.valid[i]))) {
+            const bool high = !regimes[0].layer_tokens[i] ||
+                              (regimes[1].layer_tokens[i] && *prefill_fraction > .5);
+            const auto& primary   = regimes[high];
+            const auto& secondary = regimes[!high];
+            if (l.curve.valid() && primary.layer_tokens[i] &&
+                (regimes[0].slow.valid[i] || regimes[1].slow.valid[i])) {
+                const auto& p         = primary.ema[i];
                 const auto off = job.all_probs.size();
+                const auto second_off = job.secondary_probs.size();
                 job.all_probs.insert(job.all_probs.end(), p.begin(), p.end());
-                if (dual) {
+                double weight = 0;
+                if (secondary.layer_tokens[i]) {
                     const auto& p2 = secondary.ema[i];
                     job.secondary_probs.insert(job.secondary_probs.end(), p2.begin(), p2.end());
+                    weight = high ? 1. - *prefill_fraction : *prefill_fraction;
                 }
                 job.layers.push_back({l.placement_snap, &l.curve, off, p.size(),
-                                      std::move(l.samples), l.reg.signature.top_k});
+                                      std::move(l.samples), l.reg.signature.top_k,
+                                      primary.layer_tokens[i], secondary.layer_tokens[i], weight,
+                                      second_off});
             }
             l.samples.clear();
         }
@@ -744,6 +752,10 @@ EplbRuntime::~EplbRuntime() = default;
 U32 EplbRuntime::register_layer(EplbLayerRegistration reg) {
     auto& s = *impl_;
     if (s.finalized) throw std::logic_error("EPLB registration after finalize");
+    if (reg.top_k_override) {
+        if (!*reg.top_k_override) throw std::invalid_argument("Invalid EPLB top_k override");
+        reg.signature.top_k = *reg.top_k_override;
+    }
     const auto& sig = reg.signature;
     if (sig.gate_up_layout == QuantLayout::Csf32 || sig.down_layout == QuantLayout::Csf32)
         throw std::invalid_argument("EPLB requires fixed-stride experts, got Csf32");

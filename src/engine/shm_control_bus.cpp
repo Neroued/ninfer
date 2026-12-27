@@ -503,14 +503,14 @@ std::optional<BroadcastMessage> ShmControlWorker::poll_broadcast() {
 
             chunk_shared.resize(hdr.shared_len);
             // True seqlock read protocol: verify even version before & after copy.
-            const std::uint64_t v1 = slot_hdr->seqlock.load(std::memory_order_acquire);
-            if ((v1 & 1ULL) != 0) {
+            const std::uint64_t before_copy = slot_hdr->seqlock.load(std::memory_order_acquire);
+            if ((before_copy & 1ULL) != 0) {
                 throw std::runtime_error("ShmControlWorker: slab slot torn during write");
             }
             observed_gen = slot_hdr->slot_gen;
             std::memcpy(chunk_shared.data(), data_ptr, hdr.shared_len);
-            const std::uint64_t v2 = slot_hdr->seqlock.load(std::memory_order_acquire);
-            if (v1 != v2) {
+            const std::uint64_t after_copy = slot_hdr->seqlock.load(std::memory_order_acquire);
+            if (before_copy != after_copy) {
                 throw std::runtime_error("ShmControlWorker: slab slot overwritten before read");
             }
             if (observed_gen > 0) {

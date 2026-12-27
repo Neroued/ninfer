@@ -466,6 +466,7 @@ std::vector<std::byte> encode_mux_prefill_req(const MuxPrefillRequest& m) {
     w.media_placeholders(m.media_placeholders);
     write_media_boundaries(w, m);
     write_boundaries(w, m);
+    w.u8(m.require_exact_swa);
     w.u8(m.target_replica_id.has_value() ? 1U : 0U);
     if (m.target_replica_id.has_value()) w.u32(*m.target_replica_id);
     w.u64_vec(m.segment_boundaries);
@@ -500,6 +501,7 @@ MuxPrefillRequest decode_mux_prefill_req(std::span<const std::byte> data) {
     m.media_placeholders  = r.media_placeholders();
     read_media_boundaries(r, m);
     read_boundaries(r, m);
+    m.require_exact_swa = r.u8() != 0;
     if (r.u8() != 0) m.target_replica_id = r.u32();
     m.segment_boundaries = r.u64_vec();
     m.tool_contract      = r.tool_contract();
@@ -591,6 +593,7 @@ std::vector<std::byte> encode_mux_decode_req(const MuxDecodeRequest& m) {
     w.mrope(m.mrope);
     w.opt_logprob(m.first_token_logprob);
     w.u8(m.has_draft_context ? 1U : 0U);
+    w.u8(m.require_exact_swa);
     w.u8(m.target_replica_id.has_value() ? 1U : 0U);
     if (m.target_replica_id.has_value()) w.u32(*m.target_replica_id);
     w.u64_vec(m.segment_boundaries);
@@ -634,6 +637,7 @@ MuxDecodeRequest decode_mux_decode_req(std::span<const std::byte> data) {
     m.mrope                 = r.mrope();
     m.first_token_logprob   = r.opt_logprob();
     m.has_draft_context     = r.u8() != 0;
+    m.require_exact_swa             = r.u8() != 0;
     if (r.u8() != 0) m.target_replica_id = r.u32();
     m.segment_boundaries = r.u64_vec();
     m.tool_contract      = r.tool_contract();
@@ -770,7 +774,7 @@ model::SamplingConfig resolve_sampling(const protocol::SamplingParams& p,
     return s;
 }
 
-constexpr std::uint32_t kMuxHelloVersion = 2;
+constexpr std::uint32_t kMuxHelloVersion = 3;
 
 std::vector<std::byte> encode_mux_hello(const MuxHello& m) {
     BinWriter w;
@@ -814,6 +818,9 @@ std::vector<std::byte> encode_mux_hello(const MuxHello& m) {
     w.h128(m.logical_abi_fingerprint);
     w.u64(m.kv_bytes_per_block);
     w.u64(m.state_bytes);
+    w.u8(m.supports_exact_swa);
+    w.u8(static_cast<std::uint8_t>(m.pd_handoff_mode));
+    w.u32(m.extra_decode_tail_tokens);
     return w.take();
 }
 
@@ -863,10 +870,13 @@ MuxHello decode_mux_hello(std::span<const std::byte> data) {
         throw std::invalid_argument("mux_wire: invalid tool strictness");
     m.tool_strict_level = static_cast<protocol::ToolStrictLevel>(level);
     m.logical_abi_fingerprint = r.h128();
-    if (r.has_more()) {
-        m.kv_bytes_per_block = r.u64();
-        m.state_bytes        = r.u64();
-    }
+    m.kv_bytes_per_block      = r.u64();
+    m.state_bytes             = r.u64();
+    m.supports_exact_swa      = r.u8() != 0;
+    m.pd_handoff_mode         = static_cast<model::PdHandoffMode>(r.u8());
+    if (m.pd_handoff_mode > model::PdHandoffMode::EncoderBridge)
+        throw std::invalid_argument("Invalid PD handoff mode");
+    m.extra_decode_tail_tokens = r.u32();
     return m;
 }
 
@@ -940,6 +950,7 @@ std::vector<std::byte> encode_mux_prefix_deltas(const MuxPrefixDeltaBatch& m) {
         w.u8(static_cast<std::uint8_t>(d.tier));
         w.h128(d.key);
         w.u64(d.seq_no);
+        w.u8(static_cast<std::uint8_t>(d.provenance));
     }
     return w.take();
 }
@@ -949,7 +960,7 @@ MuxPrefixDeltaBatch decode_mux_prefix_deltas(std::span<const std::byte> data) {
     MuxPrefixDeltaBatch m;
     m.overflowed          = r.u8() != 0;
     const std::uint32_t n = r.u32();
-    r.require_array(n, 26);
+    r.require_array(n, 27);
     m.deltas.reserve(n);
     for (std::uint32_t i = 0; i < n; ++i) {
         context::PrefixDelta d;
@@ -957,6 +968,9 @@ MuxPrefixDeltaBatch decode_mux_prefix_deltas(std::span<const std::byte> data) {
         d.tier   = static_cast<context::StorageTier>(r.u8());
         d.key    = r.h128();
         d.seq_no = r.u64();
+        d.provenance = static_cast<context::KvProvenance>(r.u8());
+        if (d.provenance > context::KvProvenance::ApproxEncoderReplay)
+            throw std::invalid_argument("Invalid prefix provenance");
         m.deltas.push_back(d);
     }
     return m;

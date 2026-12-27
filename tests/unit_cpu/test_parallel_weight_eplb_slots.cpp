@@ -1,6 +1,7 @@
 #include <doctest.h>
 
 #include "common/parallel_weights.h"
+#include "common/coupled_vocab.h"
 #include "ninfer/core/memory_planner.h"
 
 #include <array>
@@ -17,14 +18,18 @@ struct BankFile {
     std::filesystem::path path = std::filesystem::temp_directory_path() /
                                  ("ninfer-bank-" + std::to_string(::getpid()) + ".ninfer");
 
-    BankFile() {
-        constexpr std::string_view json = R"({
+    explicit BankFile(std::size_t experts = 4) {
+        std::string json   = R"({
             "files":[{"path":null,"payload_bytes":4096}],
             "objects":[{"id":"bank","kind":"tensor","shape":[4,8,16],"format":"bf16",
                         "layout":"contiguous_le_v1","offset":0,"bytes":1024}],
             "components":{"text":{"config":{},"resources":{}}},
             "bindings":{"gate":{"object":"bank"}},"uses":[],"metadata":{}})";
-        std::vector<std::byte> data(artifact::kPayloadAlignment + 4096);
+        const auto payload = std::max<std::size_t>(4096, experts * 256);
+        json.replace(json.find("4096"), 4, std::to_string(payload));
+        json.replace(json.find("[4,8,16]") + 1, 1, std::to_string(experts));
+        json.replace(json.find("1024"), 4, std::to_string(experts * 256));
+        std::vector<std::byte> data(artifact::kPayloadAlignment + payload);
         std::copy(artifact::kEntryMagic.begin(), artifact::kEntryMagic.end(), data.begin());
         const std::uint64_t size = json.size();
         std::memcpy(data.data() + 8, &size, sizeof(size));
@@ -126,6 +131,55 @@ TEST_CASE("Zone 1 charges reserved expert slots once and preserves primary-only 
     CHECK(mixed.device_capacity_bytes == 1536);
     requests[0].tensor.geometry.layout = QuantLayout::Csf32;
     CHECK_THROWS_AS((void)artifact::plan_materialization(reader, requests), std::invalid_argument);
+}
+
+TEST_CASE("An EP rank without primaries allocates writable expert slots with zero payload reads") {
+    BankFile file(128);
+    artifact::Reader reader(file.path);
+    model::ParallelConfig config;
+    config.dp_size = config.ep_size = 144;
+    model::WeightParamSpec param;
+    param.name                   = "gate";
+    param.global_shape           = {128, 8, 16};
+    param.rule.kind              = model::ShardingKind::ExpertSharded;
+    param.rule.num_experts       = 128;
+    param.rule.allow_uneven_tail = true;
+    param.usage                  = WeightUsage::ExpertBank;
+    auto weights =
+        model::plan_rank_weights(std::span(&param, 1), model::build_topology(config), 143);
+    auto plan = artifact::build_rank_tensor_requests(reader, weights, MemoryKind::Device, 0);
+    CHECK(plan.requests.empty());
+    models::common::reserve_empty_expert_banks(reader, weights, plan, 2, 0);
+    REQUIRE(plan.requests.size() == 1);
+    CHECK(weights.assignments[0].ownership == model::WeightOwnership::Expert);
+    CHECK(weights.assignments[0].expert_ids.empty());
+    CHECK(weights.assignments[0].local_shape[0] == 0);
+    const auto layout = artifact::plan_materialization(reader, plan.requests);
+    REQUIRE(layout.device_objects.size() == 1);
+    CHECK(layout.device_capacity_bytes == 512);
+    CHECK(layout.tensors[0].copies.empty());
+}
+
+TEST_CASE("Markov proposal masks use local shards and exclude target token counts") {
+    using Executor = models::common::CoupledVocabExecutor;
+    std::array<std::uint32_t, 40> words{};
+    Executor::MarkovMasks masks;
+    masks.receive.data  = words.data();
+    masks.receive.ne[0] = 4;
+    ops::SamplingConfig cfg;
+    int count              = 0;
+    cfg.token_counts       = &count;
+    cfg.presence_penalty   = 1;
+    cfg.repetition_penalty = 2;
+    cfg.seed               = 71;
+    const auto p           = masks.bind(cfg, 1, 128);
+    CHECK(!p.token_counts);
+    CHECK(p.seed == 71);
+    CHECK(p.mask.words == words.data() + 20);
+    CHECK(p.mask.stride == 4);
+    CHECK(p.mask.vocab_begin == 128);
+    CHECK(p.presence_penalty == 0);
+    CHECK(p.repetition_penalty == 1);
 }
 
 TEST_CASE("EPLB complete matrix payloads include every fixed-stride plane") {

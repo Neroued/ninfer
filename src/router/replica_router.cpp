@@ -339,13 +339,51 @@ struct RouteScratch {
 struct ShardedPrefixIndex::Impl {
     struct Shard {
         mutable std::shared_mutex mu;
-        FlatMap<Hash128, InlineAtomicBitmap, Hash128FlatHasher> map;
+        using BitmapMap = FlatMap<Hash128, InlineAtomicBitmap, Hash128FlatHasher>;
+        BitmapMap map;
+        std::unique_ptr<BitmapMap> approx_only_map;
         std::uint64_t evict_rng = 0x9E3779B97F4A7C15ULL;
     };
 
     std::size_t max_per_shard = 16384;
     std::array<Shard, kPrefixIndexShards> shards;
     std::atomic<std::size_t> total_entries{0};
+    std::atomic<std::size_t> approx_only_entries{0};
+
+    void erase_approx(Shard& shard, Hash128 key) {
+        if (!shard.approx_only_map || !shard.approx_only_map->erase(key)) return;
+        approx_only_entries.fetch_sub(1, std::memory_order_relaxed);
+        if (shard.approx_only_map->empty()) shard.approx_only_map.reset();
+    }
+
+    // The primary bitmap and tier exclusions are changed under the same shard lock.
+    void update_approx(Shard& shard, Hash128 key, std::uint32_t word, std::uint64_t mask,
+                       std::optional<context::StorageTier> tier, bool approx) {
+        if (approx && !shard.approx_only_map)
+            shard.approx_only_map = std::make_unique<Shard::BitmapMap>();
+        if (!shard.approx_only_map) return;
+        auto& map = *shard.approx_only_map;
+        auto it   = map.find(key);
+        if (it == map.end()) {
+            if (!approx) return;
+            it = map.try_emplace(key, std::max(InlineAtomicBitmap::kInlineWords, word + 1)).first;
+            approx_only_entries.fetch_add(1, std::memory_order_relaxed);
+        }
+        auto& bm = it->second;
+        if (word >= bm.word_count) {
+            if (!approx) return;
+            bm.grow_locked(word + 1);
+        }
+        const auto change = [&](auto* words) {
+            if (approx)
+                words[word].fetch_or(mask, std::memory_order_relaxed);
+            else
+                words[word].fetch_and(~mask, std::memory_order_relaxed);
+        };
+        if (!tier || *tier == context::StorageTier::Device) change(bm.dev_ptr());
+        if (!tier || *tier == context::StorageTier::Host) change(bm.host_ptr());
+        if (!approx && bm.all_zero()) erase_approx(shard, key);
+    }
     std::atomic<std::uint64_t> access_clock{1};
 
     explicit Impl(std::size_t cap) : max_per_shard(cap == 0 ? 1 : cap) {}
@@ -361,7 +399,8 @@ ShardedPrefixIndex::ShardedPrefixIndex(std::size_t max_entries_per_shard)
 ShardedPrefixIndex::~ShardedPrefixIndex() = default;
 
 void ShardedPrefixIndex::set_present(std::uint32_t slot_id, Hash128 key,
-                                     context::StorageTier tier) {
+                                     context::StorageTier tier, context::KvProvenance provenance) {
+    const bool approx = provenance != context::KvProvenance::Exact;
     auto& shard              = impl_->shards[shard_of(key)];
     const std::uint32_t word = slot_id / 64U;
     const std::uint64_t mask = std::uint64_t{1} << (slot_id % 64U);
@@ -371,7 +410,8 @@ void ShardedPrefixIndex::set_present(std::uint32_t slot_id, Hash128 key,
     {
         std::shared_lock slk(shard.mu);
         const auto it = shard.map.find(key);
-        if (it != shard.map.end() && word < it->second.word_count) {
+        if (!approx && !shard.approx_only_map && it != shard.map.end() &&
+            word < it->second.word_count) {
             auto* bits =
                 tier == context::StorageTier::Device ? it->second.dev_ptr() : it->second.host_ptr();
             bits[word].fetch_or(mask, std::memory_order_relaxed);
@@ -406,6 +446,7 @@ void ShardedPrefixIndex::set_present(std::uint32_t slot_id, Hash128 key,
                 }
             }
             if (has_victim && shard.map.erase(victim_key) > 0) {
+                impl_->erase_approx(shard, victim_key);
                 impl_->total_entries.fetch_sub(1, std::memory_order_relaxed);
             }
         }
@@ -420,6 +461,7 @@ void ShardedPrefixIndex::set_present(std::uint32_t slot_id, Hash128 key,
 
     auto* bits =
         tier == context::StorageTier::Device ? it->second.dev_ptr() : it->second.host_ptr();
+    impl_->update_approx(shard, key, word, mask, tier, approx);
     bits[word].fetch_or(mask, std::memory_order_relaxed);
     it->second.last_touch.store(tick, std::memory_order_relaxed);
 }
@@ -438,12 +480,18 @@ void ShardedPrefixIndex::clear_present(std::uint32_t slot_id, Hash128 key,
         auto* bits =
             tier == context::StorageTier::Device ? it->second.dev_ptr() : it->second.host_ptr();
         bits[word].fetch_and(mask, std::memory_order_relaxed);
-        maybe_empty = it->second.all_zero();
+        maybe_empty = it->second.all_zero() || shard.approx_only_map != nullptr;
     }
 
     if (maybe_empty) {
         std::unique_lock ulk(shard.mu);
         const auto it = shard.map.find(key);
+        if (it != shard.map.end() && word < it->second.word_count && shard.approx_only_map) {
+            const auto* bits =
+                tier == context::StorageTier::Device ? it->second.dev_ptr() : it->second.host_ptr();
+            if (!(bits[word].load(std::memory_order_relaxed) & ~mask))
+                impl_->update_approx(shard, key, word, ~mask, tier, false);
+        }
         if (it != shard.map.end() && it->second.all_zero()) {
             shard.map.erase(it);
             impl_->total_entries.fetch_sub(1, std::memory_order_relaxed);
@@ -454,17 +502,17 @@ void ShardedPrefixIndex::clear_present(std::uint32_t slot_id, Hash128 key,
 void ShardedPrefixIndex::apply_delta(std::uint32_t slot_id, const context::PrefixDelta& delta) {
     switch (delta.kind) {
     case context::PrefixDeltaKind::Add:
-        set_present(slot_id, delta.key, delta.tier);
+        set_present(slot_id, delta.key, delta.tier, delta.provenance);
         break;
     case context::PrefixDeltaKind::Remove:
         clear_present(slot_id, delta.key, delta.tier);
         break;
     case context::PrefixDeltaKind::PromoteToDevice:
-        set_present(slot_id, delta.key, context::StorageTier::Device);
+        set_present(slot_id, delta.key, context::StorageTier::Device, delta.provenance);
         break;
     case context::PrefixDeltaKind::DemoteToHost:
         clear_present(slot_id, delta.key, context::StorageTier::Device);
-        set_present(slot_id, delta.key, context::StorageTier::Host);
+        set_present(slot_id, delta.key, context::StorageTier::Host, delta.provenance);
         break;
     }
 }
@@ -479,6 +527,7 @@ void ShardedPrefixIndex::clear_slot_range(std::uint32_t slot_id, std::size_t beg
         std::unique_lock ulk(shard.mu);
         for (auto it = shard.map.begin(); it != shard.map.end();) {
             if (word < it->second.word_count) {
+                impl_->update_approx(shard, it->first, word, ~mask, std::nullopt, false);
                 it->second.dev_ptr()[word].fetch_and(mask, std::memory_order_relaxed);
                 it->second.host_ptr()[word].fetch_and(mask, std::memory_order_relaxed);
                 if (it->second.all_zero()) {
@@ -543,7 +592,8 @@ void ShardedPrefixIndex::score_keys(std::span<const Hash128> keys,
 
 void ShardedPrefixIndex::score_prefix_keys(std::span<const Hash128> keys,
                                            std::span<std::uint32_t> device_hits,
-                                           std::span<std::uint32_t> host_hits) const {
+                                           std::span<std::uint32_t> host_hits,
+                                           bool require_exact_swa) const {
     const std::size_t limit = std::min(device_hits.size(), host_hits.size());
     if (keys.empty() || limit == 0) return;
 
@@ -569,6 +619,16 @@ void ShardedPrefixIndex::score_prefix_keys(std::span<const Hash128> keys,
             for (std::size_t w = 0; w < read_words; ++w) {
                 d_words[w] = dp[w].load(std::memory_order_relaxed);
                 h_words[w] = hp[w].load(std::memory_order_relaxed);
+            }
+            if (require_exact_swa && shard.approx_only_map) {
+                const auto a = shard.approx_only_map->find(key);
+                if (a != shard.approx_only_map->end()) {
+                    for (std::size_t w = 0;
+                         w < std::min<std::size_t>(read_words, a->second.word_count); ++w) {
+                        d_words[w] &= ~a->second.dev_ptr()[w].load(std::memory_order_relaxed);
+                        h_words[w] &= ~a->second.host_ptr()[w].load(std::memory_order_relaxed);
+                    }
+                }
             }
         }
 
@@ -600,6 +660,10 @@ void ShardedPrefixIndex::score_prefix_keys(std::span<const Hash128> keys,
         }
         if (!any_active) break;
     }
+}
+
+std::size_t ShardedPrefixIndex::approx_only_entries() const noexcept {
+    return impl_->approx_only_entries.load(std::memory_order_relaxed);
 }
 
 std::size_t ShardedPrefixIndex::total_entries() const noexcept {
@@ -1227,6 +1291,12 @@ void ReplicaRouter::observe_transfer(std::uint32_t src_slot, std::uint32_t dst_s
 RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
     const ClusterSnapshot* snap = impl_->load_snapshot_tls();
     if (!snap || snap->replicas.empty()) {
+        if (req.require_exact_swa) {
+            RouteDecision d;
+            d.reject_kind   = RouteRejectKind::UnsupportedCapability;
+            d.reject_reason = "No registered pool supports exact SWA";
+            return d;
+        }
         return RouteDecision{RouteMode::Rejected,      0, 0, {}, {}, 0, 0, 0.0,
                              "no registered instances"};
     }
@@ -1242,10 +1312,12 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
     sc.prepare_slots(slot_limit);
 
     if (!req.prefix_keys.empty()) {
-        impl_->prefix_index.score_prefix_keys(req.prefix_keys, sc.dev_hits, sc.host_hits);
+        impl_->prefix_index.score_prefix_keys(req.prefix_keys, sc.dev_hits, sc.host_hits,
+                                              req.require_exact_swa);
     }
     if (!req.alt_prefix_keys.empty()) {
-        impl_->prefix_index.score_prefix_keys(req.alt_prefix_keys, sc.dev_hits, sc.host_hits);
+        impl_->prefix_index.score_prefix_keys(req.alt_prefix_keys, sc.dev_hits, sc.host_hits,
+                                              req.require_exact_swa);
     }
     if (!req.media_hashes.empty()) {
         impl_->prefix_index.score_keys(req.media_hashes, sc.mm_hits, sc.mm_host_dummy);
@@ -1289,7 +1361,14 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
         if (!inserted) it->second = std::min(it->second, load);
     }
 
+    const auto supports_request = [&](const DiscoveredEndpoint& ep) {
+        return !req.require_exact_swa ||
+               (req.supports_exact_swa &&
+                req.pd_handoff_mode != model::PdHandoffMode::EncoderBridge &&
+                ep.supports_exact_swa && ep.pd_handoff_mode != model::PdHandoffMode::EncoderBridge);
+    };
     const auto matches_basics = [&](const ReplicaSnapshotEntry& r) -> bool {
+        if (!supports_request(r.endpoint)) return false;
         if (!r.telemetry.healthy || r.telemetry.draining) return false;
         if (!req.model_id.empty() && !r.endpoint.model_id.empty() &&
             r.endpoint.model_id != req.model_id) {
@@ -1463,6 +1542,7 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
     // 2. Collect feasible Prefill & Decode candidates, apply locality-aware Top-K pruning, score P x D.
     for (const auto& r : snap->replicas) {
         if (req.fixed_prefill_slot.has_value() && r.slot_id == *req.fixed_prefill_slot) {
+            if (!supports_request(r.endpoint)) continue;
             // Phase 2 Late-Bind: P already finished prefill; accept it purely for D transfer scoring!
             sc.prefill_cands.push_back(RouteScratch::PrefillCand{&r, 0U, 0.0});
             continue;
@@ -1476,7 +1556,7 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
             std::uint32_t p_cached     = p_dev + p_host;
             const bool is_warming =
                 last_key.has_value() && impl_->is_warming_on(*last_key, r.slot_id, now_ns);
-            if (is_warming && p_cached < req.prefix_keys.size()) {
+            if (!req.require_exact_swa && is_warming && p_cached < req.prefix_keys.size()) {
                 p_cached = static_cast<std::uint32_t>(req.prefix_keys.size());
             }
             if (!prefill_feasible(r, p_cached)) continue;
@@ -1567,6 +1647,7 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
         const auto& p = *pc.entry;
         for (const auto& dc : sc.decode_cands) {
             const auto& d = *dc.entry;
+            if (p.endpoint.pd_handoff_mode != d.endpoint.pd_handoff_mode) continue;
             const Hash128 p_abi = (p.endpoint.logical_abi_fingerprint != Hash128{})
                                       ? p.endpoint.logical_abi_fingerprint
                                       : p.endpoint.kv_abi_fingerprint;
@@ -1600,7 +1681,12 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
             const std::uint32_t d_active = std::max(d.telemetry.active_requests, d_rs.decode_active);
             const double d_itl_excess =
                 std::max(0.0, d.telemetry.decode_step_ms - impl_->config.decode_itl_slo_ms);
-            const double total_cost = pc.base_cost_ms + impl_->config.pd_handoff_overhead_ms +
+            const auto extra_tail =
+                std::min(req.prompt_tokens, std::max({req.extra_decode_tail_tokens,
+                                                      p.endpoint.extra_decode_tail_tokens,
+                                                      d.endpoint.extra_decode_tail_tokens}));
+            const double tail_ms = extra_tail ? prefill_cost(d, extra_tail, 0) : 0.0;
+            const double total_cost = pc.base_cost_ms + tail_ms + impl_->config.pd_handoff_overhead_ms +
                                       transfer_ms +
                                       (same_clique ? 0.0 : impl_->config.cross_clique_penalty_ms) +
                                       static_cast<double>(d_active) *
@@ -1691,11 +1777,13 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
                     if (is_excluded(req.excluded_prefill_slots, p.slot_id)) continue;
                     if (!matches_basics(p)) continue;
                 }
+                if (!supports_request(p.endpoint)) continue;
                 const Hash128 p_abi = effective_abi(p.endpoint);
                 for (const auto& d : snap->replicas) {
                     if (d.endpoint.role != ServingRole::DecodeOnly) continue;
                     if (is_excluded(req.excluded_decode_slots, d.slot_id)) continue;
                     if (!matches_basics(d)) continue;
+                    if (p.endpoint.pd_handoff_mode != d.endpoint.pd_handoff_mode) continue;
                     const Hash128 d_abi = effective_abi(d.endpoint);
                     if (p_abi != Hash128{} && d_abi != Hash128{} && p_abi != d_abi) continue;
                     transient = true;
@@ -1703,6 +1791,12 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
                 }
                 if (transient) break;
             }
+        }
+        if (req.require_exact_swa && !transient) {
+            RouteDecision decision;
+            decision.reject_kind   = RouteRejectKind::UnsupportedCapability;
+            decision.reject_reason = "No compatible worker pool supports exact SWA";
+            return decision;
         }
         return RouteDecision{RouteMode::Rejected,
                              0,

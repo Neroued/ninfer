@@ -357,12 +357,23 @@ TEST_CASE("ControlBus CollectiveEnvelope and StepOutcome binary codec round-trip
     cmd.graph_bucket_rows            = 8;
     cmd.verify_width                 = 4;
     cmd.collective.domain_max_tokens = 32;
+    cmd.collective.encoder_domain_max_tokens = 13;
+    cmd.collective.decoder_domain_max_tokens = 9;
     cmd.collective.verify_width      = 4;
     cmd.collective.vocab_slot_cols   = 32;
     cmd.collective.vocab_mode        = ninfer::model::VocabMode::StochasticTopK;
     cmd.weight_epoch                 = 9;
 
     ninfer::model::SequenceStepWork sw;
+    sw.start_layer                 = 20;
+    sw.decoder_start_pos           = 100;
+    sw.encoder_swa_valid_floor     = 11;
+    sw.decoder_swa_valid_floor     = 12;
+    sw.dspark_swa_valid_floor      = 13;
+    sw.bridge_arena_offset         = 1ULL << 34;
+    sw.is_kv_readonly_replay       = true;
+    sw.require_exact_swa           = true;
+    sw.tail_image_mask[16]         = 32;
     sw.request_id                  = 99;
     sw.seq_id                      = 12;
     sw.kind                        = ninfer::model::SequenceWorkKind::Decode;
@@ -393,6 +404,16 @@ TEST_CASE("ControlBus CollectiveEnvelope and StepOutcome binary codec round-trip
     CHECK(decoded.replica_commands[0].work[0].sampling.top_k == 40);
     CHECK(decoded.replica_commands[0].work[0].lora_id == 555);
     CHECK(decoded.replica_commands[0].work[0].grammar_mask == sw.grammar_mask);
+    const auto& row = decoded.replica_commands[0].work[0];
+    CHECK(row.start_layer == 20);
+    CHECK(row.decoder_start_pos == 100);
+    CHECK(row.encoder_swa_valid_floor == 11);
+    CHECK(row.decoder_swa_valid_floor == 12);
+    CHECK(row.dspark_swa_valid_floor == 13);
+    CHECK(row.is_kv_readonly_replay);
+    CHECK(row.require_exact_swa);
+    CHECK(row.bridge_arena_offset == sw.bridge_arena_offset);
+    CHECK(row.tail_image_mask == sw.tail_image_mask);
 
     ninfer::model::StepOutcome out;
     out.step_id                         = 42;

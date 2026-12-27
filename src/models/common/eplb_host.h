@@ -82,7 +82,8 @@ struct EplbLayerBinding {
                               std::string_view gate_up, std::string_view down,
                               ops::ActivationPolicy gate_up_policy,
                               ops::ActivationPolicy down_policy,
-                              const ops::ExpertActivationCalibration& calibration);
+                              const ops::ExpertActivationCalibration& calibration,
+                              std::optional<std::uint32_t> top_k_override = std::nullopt);
 
     void apply(comm::MoeDispatchInput& input) const noexcept {
         if (!host) return;

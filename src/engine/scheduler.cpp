@@ -206,6 +206,8 @@ model::StepCommand build_prefill_command(model::StepId step_id, std::uint32_t fl
         std::min(policy.max_batch_size,
                  model_spec.max_batch_size > 0 ? model_spec.max_batch_size : policy.max_batch_size);
     auto budget = std::min(offer.prefill_budget, token_cap);
+    if (!offer.prefill_candidates.empty() && offer.prefill_candidates.front().indivisible_prefill)
+        budget = std::max(budget, offer.prefill_candidates.front().remaining_prefill());
     for (const auto& s : offer.prefill_candidates) {
         if (budget == 0 || cmd.work.size() >= max_batch) break;
         const auto chunk = s.prefill_chunk(budget);
@@ -381,6 +383,8 @@ ReplicaOffer StepScheduler::build_offer(std::uint32_t replica_id, std::uint32_t 
         if (remaining <= cap && remaining >= 0.75 * budget && remaining <= 1.25 * budget)
             budget = remaining;
     }
+    if (!offer.prefill_candidates.empty() && offer.prefill_candidates.front().indivisible_prefill)
+        budget = std::max(budget, offer.prefill_candidates.front().remaining_prefill());
     offer.prefill_budget = budget;
     return offer;
 }

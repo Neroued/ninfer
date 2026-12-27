@@ -278,6 +278,11 @@ PdRemapPlan compile_pd_remap(const PdInstanceLayout& src, const PdInstanceLayout
     plan.dst_ranks      = dst_ranks;
     plan.paged_ops.resize(dst_ranks.size() * period);
     plan.state_ops.resize(dst_ranks.size());
+    const bool encoder_only = opts.state_transfer_mode == PdStateTransferMode::EncoderRegion1Only;
+    if (encoder_only) {
+        if (!opts.bridge_row_bytes) throw std::invalid_argument("Missing bridge row size");
+        plan.bridge_row_bytes = opts.bridge_row_bytes;
+    }
 
     // -------------------------------------------------------------------------
     // 1. Paged tracks remap per (dst_rank, cp_phase)
@@ -286,6 +291,16 @@ PdRemapPlan compile_pd_remap(const PdInstanceLayout& src, const PdInstanceLayout
         const RankId dr       = dst_ranks[di];
         const auto& did       = dst.topology.rank(dr);
         const auto& d_layout  = dst.rank_layouts[dr];
+        plan.dst_cp_ranks.push_back(did.kv_cp.rank);
+        if (encoder_only) {
+            const auto source = std::ranges::find_if(src_ranks, [&](RankId sr) {
+                const auto& id = src.topology.rank(sr);
+                return id.pcp.rank + 1 == id.pcp.size && id.pp.rank + 1 == id.pp.size &&
+                       id.tp.rank == did.tp.rank % id.tp.size;
+            });
+            if (source == src_ranks.end()) throw std::invalid_argument("Missing bridge producer");
+            plan.bridge_sources.push_back(*source);
+        }
 
         for (std::uint32_t phase = 0; phase < period; ++phase) {
             if ((phase % dst_cp) != did.kv_cp.rank) continue;
@@ -406,14 +421,15 @@ PdRemapPlan compile_pd_remap(const PdInstanceLayout& src, const PdInstanceLayout
         // ---------------------------------------------------------------------
         // 2. StateImage fields remap per dst_rank (1D contiguous & 2D multi-segment!)
         // ---------------------------------------------------------------------
-        if (d_layout.state_persistence == context::StatePersistence::ExactBoundedReplay &&
-            d_layout.exact_receptive_tokens > 0U) {
-            continue;
-        }
+        if (opts.state_transfer_mode == PdStateTransferMode::None) continue;
         std::vector<PdRemapOp> st_ops;
         for (const auto& d_sf : d_layout.state_fields) {
             if (d_sf.optional_on_prefill && !use_draft) continue;
             if (d_sf.logical_layers.empty()) continue;
+            if (encoder_only && std::ranges::none_of(src_ranks, [&](RankId sr) {
+                    return find_state_field_by_name(src.rank_layouts[sr], d_sf.name);
+                }))
+                continue; // Decoder-only region is initialized by the first decode-side prefill.
 
             // Prefer source ranks matching kv_cp (then pcp) when replicated across CP, while
             // preserving coverage for TP-sharded StateImage fields distributed across DCP ranks
@@ -439,6 +455,8 @@ PdRemapPlan compile_pd_remap(const PdInstanceLayout& src, const PdInstanceLayout
                         };
                         std::vector<SCand> cands;
                         for (RankId sr : src_ranks) {
+                            const auto& sid = src.topology.rank(sr);
+                            if (encoder_only && sid.pcp.rank + 1 != sid.pcp.size) continue;
                             const auto* s_sf =
                                 find_state_field_by_name(src.rank_layouts[sr], d_sf.name);
                             if (!s_sf) continue;
@@ -478,7 +496,8 @@ PdRemapPlan compile_pd_remap(const PdInstanceLayout& src, const PdInstanceLayout
                             }
                         }
                         const auto& pool   = preferred.empty() ? cands : preferred;
-                        const auto& chosen = pool[(g_layer + di) % pool.size()];
+                        const auto& chosen = pool[encoder_only ? did.tp.rank % pool.size()
+                                                               : (g_layer + di) % pool.size()];
                         const std::uint32_t span_end =
                             std::min(d_seg.head_end, chosen.s_seg->head_end);
                         const std::uint32_t span_heads = span_end - g_head;
@@ -529,6 +548,8 @@ PdRemapPlan compile_pd_remap(const PdInstanceLayout& src, const PdInstanceLayout
             }
         }
         plan.state_ops[di] = coalesce_remap_ops(std::move(st_ops));
+        if (encoder_only && plan.state_ops[di].empty())
+            throw std::invalid_argument("Missing encoder state coverage");
     }
 
     return plan;
@@ -537,7 +558,20 @@ PdRemapPlan compile_pd_remap(const PdInstanceLayout& src, const PdInstanceLayout
 std::vector<PdRankPeerTransfer>
 materialize_pd_transfers(const PdRemapPlan& plan, const PdContextManifest& src_manifest,
                          std::span<const context::ExportedTrackBlocks> dst_tracks,
-                         std::optional<context::SlotRef> dst_state_slot) {
+                         std::optional<context::SlotRef> dst_state_slot,
+                         std::uint64_t dst_bridge_offset,
+                         std::span<const context::SlotRef> dst_cp_states) {
+    const bool bridge = src_manifest.pd_handoff_mode == PdHandoffMode::EncoderBridge;
+    if (bridge != !plan.bridge_sources.empty() ||
+        (bridge && (dst_bridge_offset == context::kInvalidByteOffset ||
+                    src_manifest.bridge_arena_offset == context::kInvalidByteOffset ||
+                    !src_manifest.bridge_tokens ||
+                    src_manifest.bridge_tokens > src_manifest.prompt_tokens_covered ||
+                    src_manifest.bridge_tokens > src_manifest.tail_image_mask.size() * 8 ||
+                    plan.bridge_row_bytes > SIZE_MAX / src_manifest.bridge_tokens)))
+        throw std::invalid_argument("Invalid PD bridge manifest");
+    if (!dst_cp_states.empty() && dst_cp_states.size() != plan.dst_kv_cp_size)
+        throw std::invalid_argument("Incomplete destination state bases");
     // Map (dst_rank, src_rank, src_tier, dst_tier) -> vector<PdTransferOp>
     using GroupKey = std::tuple<RankId, RankId, context::StorageTier, context::StorageTier>;
     std::map<GroupKey, std::vector<PdTransferOp>> grouped;
@@ -583,14 +617,19 @@ materialize_pd_transfers(const PdRemapPlan& plan, const PdContextManifest& src_m
             }
         }
 
-        // 2. Terminal StateImage (always transferred in full!)
-        if (dst_state_slot.has_value() && dst_state_slot->valid()) {
-            const auto sops = plan.state_ops_for(di);
+        // State and bridge are independent of the paged prefix hit.
+        if (!dst_cp_states.empty()) dst_state_slot = dst_cp_states[plan.dst_cp_ranks.at(di)];
+        const auto sops = plan.state_ops_for(di);
+        if (!sops.empty()) {
+            if (!dst_state_slot || !dst_state_slot->valid())
+                throw std::invalid_argument("Missing PD destination state");
             for (const auto& rop : sops) {
                 const std::uint32_t src_cp_idx = rop.src_kv_cp_rank;
-                if (src_cp_idx >= src_manifest.state_byte_offsets.size()) continue;
+                if (src_cp_idx >= src_manifest.state_byte_offsets.size())
+                    throw std::invalid_argument("Missing PD source CP state");
                 const std::uint64_t src_st_base = src_manifest.state_byte_offsets[src_cp_idx];
-                if (src_st_base == context::kInvalidByteOffset) continue;
+                if (src_st_base == context::kInvalidByteOffset)
+                    throw std::invalid_argument("Missing PD source state");
 
                 PdTransferOp concrete = rop.op;
                 concrete.src_offset += src_st_base;
@@ -598,6 +637,12 @@ materialize_pd_transfers(const PdRemapPlan& plan, const PdContextManifest& src_m
                 grouped[GroupKey{rop.dst_rank, rop.src_rank, rop.src_tier, dst_state_slot->tier}]
                     .push_back(concrete);
             }
+        }
+        if (bridge) {
+            grouped[{plan.dst_ranks[di], plan.bridge_sources[di], context::StorageTier::Device,
+                     context::StorageTier::Device}]
+                .push_back({src_manifest.bridge_arena_offset, dst_bridge_offset,
+                            src_manifest.bridge_tokens * plan.bridge_row_bytes});
         }
     }
 
@@ -622,7 +667,7 @@ materialize_pd_transfers(const PdRemapPlan& plan, const PdContextManifest& src_m
 // =============================================================================
 namespace {
 constexpr std::uint32_t kPdLayoutMagic   = 0x50444C32U; // "PDL2"
-constexpr std::uint32_t kPdManifestMagic = 0x50444D32U; // "PDM2"
+constexpr std::uint32_t kPdManifestMagic = 0x50444D33U; // "PDM3"
 } // namespace
 
 std::vector<std::byte> encode_pd_instance_layout(const PdInstanceLayout& l) {
@@ -829,6 +874,12 @@ std::vector<std::byte> encode_pd_context_manifest(const PdContextManifest& mf) {
     w.u32(mf.src_replica_id);
     w.u32(mf.src_kv_cp_size);
     w.u8(mf.has_draft_context ? 1U : 0U);
+    w.u8(static_cast<std::uint8_t>(mf.pd_handoff_mode));
+    w.u64(mf.bridge_arena_offset);
+    w.u32(mf.bridge_tokens);
+    w.u32(mf.encoder_swa_valid_floor);
+    for (auto bits : mf.tail_image_mask) w.u8(bits);
+    w.u8(mf.decoder_truncated);
     w.hash128(mf.logical_abi_hash);
     w.hash128(mf.draft_abi_hash);
 
@@ -902,6 +953,14 @@ PdContextManifest decode_pd_context_manifest(std::span<const std::byte> bytes) {
     mf.src_replica_id        = r.u32();
     mf.src_kv_cp_size        = r.u32();
     mf.has_draft_context     = (r.u8() != 0U);
+    mf.pd_handoff_mode       = static_cast<PdHandoffMode>(r.u8());
+    if (mf.pd_handoff_mode > PdHandoffMode::EncoderBridge)
+        throw std::invalid_argument("Invalid PD handoff mode");
+    mf.bridge_arena_offset     = r.u64();
+    mf.bridge_tokens           = r.u32();
+    mf.encoder_swa_valid_floor = r.u32();
+    for (auto& bits : mf.tail_image_mask) bits = r.u8();
+    mf.decoder_truncated     = r.u8() != 0;
     mf.logical_abi_hash      = r.hash128();
     mf.draft_abi_hash        = r.hash128();
 

@@ -30,12 +30,12 @@ inline constexpr std::uint32_t kSingleSequenceStateSlabs = 2U;
 // Empty-arena demand on the busiest CP rank, with each resident pool grown in whole slabs.
 [[nodiscard]] std::size_t zone3_bytes_for_blocks(const context::CompiledContextSchema& schema,
                                                  std::uint32_t blocks, std::uint32_t cp_size,
-                                                 std::uint32_t state_reserve_slabs) noexcept;
+                                                 std::uint32_t state_reserve_slots) noexcept;
 
 [[nodiscard]] std::uint32_t max_feasible_blocks(std::size_t device_arena_bytes,
                                                 const context::CompiledContextSchema& schema,
                                                 std::uint32_t cp_size,
-                                                std::uint32_t state_reserve_slabs) noexcept;
+                                                std::uint32_t state_reserve_slots) noexcept;
 
 // Scratch and live context use the same backing at different times.
 [[nodiscard]] std::size_t

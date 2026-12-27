@@ -80,13 +80,31 @@ public:
         std::uint32_t published_blocks       = 0;
         std::uint32_t cached_prompt_tokens   = 0;
         context::PrefixKey last_prefix_key{};
+        model::PdHandoffMode pd_handoff_mode = model::PdHandoffMode::FullState;
+        BridgeSlot bridge{};
+        std::uint32_t bridge_tokens           = 0;
+        std::uint32_t encoder_swa_valid_floor = 0;
+        model::TailImageMask tail_image_mask{};
+        bool decoder_truncated               = false;
         bool has_draft_context               = false;
         context::ContextStepPatch admit_patch{};
         std::vector<context::ContextStepPatch> cp_admit_patches{};
     };
 
     [[nodiscard]] model::RequestId submit(RequestSpec spec);
-    // Directly adopts an already-imported PD sequence into active Decoding (zero copy/re-match).
+
+    struct ImportLoad {
+        std::uint32_t active_pulls = 0;
+        std::size_t bytes          = 0;
+    };
+
+    [[nodiscard]] std::optional<std::uint32_t>
+    choose_decode_import_replica(std::span<const context::PrefixKey> keys,
+                                 std::span<const std::uint32_t> required_tracks,
+                                 std::span<const ImportLoad> loads) const;
+    [[nodiscard]] BridgeSlot acquire_bridge(std::uint32_t replica);
+    void release_bridge(std::uint32_t replica, BridgeSlot slot);
+    // Adopts the imported sequence without re-matching or reinitializing its state.
     [[nodiscard]] model::RequestId adopt_imported_sequence(RequestSpec spec,
                                                            AdoptedPdSequence adopted,
                                                            std::uint64_t now_ns = 0);

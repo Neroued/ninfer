@@ -15,7 +15,8 @@ namespace {
 
 } // namespace
 
-void recompute_collective_geometry(model::CollectiveEnvelope& env, bool coupled_domain) noexcept {
+void recompute_collective_geometry(model::CollectiveEnvelope& env, bool coupled_domain,
+                                   bool split) noexcept {
     std::uint32_t domain_verify_width = 1;
     bool any_decode_mode              = false;
     bool any_prefill_mode             = false;
@@ -88,6 +89,7 @@ void recompute_collective_geometry(model::CollectiveEnvelope& env, bool coupled_
 
     // Pass 2: compute final padded token dimensions using the NEGOTIATED domain_verify_width (F5).
     std::uint32_t domain_max_tokens = 0;
+    model::CollectiveGeometry geom;
     for (auto& cmd : env.replica_commands) {
         if (coupled_domain) { cmd.verify_width = domain_verify_width; }
         if (cmd.mode == model::StepMode::ZeroSource || cmd.mode == model::StepMode::Idle ||
@@ -104,9 +106,26 @@ void recompute_collective_geometry(model::CollectiveEnvelope& env, bool coupled_
                                        ? (cmd.graph_bucket_rows * eff_w)
                                        : local_tokens;
         domain_max_tokens = std::max(domain_max_tokens, rows);
+        if (split) {
+            std::uint32_t encoder = 0, decoder = 0;
+            for (const auto& w : cmd.work) {
+                if (w.kind != model::SequenceWorkKind::Prefill) {
+                    encoder += eff_w;
+                    decoder += eff_w;
+                    continue;
+                }
+                if (!w.start_layer) encoder += w.token_count;
+                const auto end = w.token_offset + w.token_count;
+                if (w.start_layer || w.bridge_arena_offset == context::kInvalidByteOffset)
+                    decoder += end - std::clamp(w.decoder_start_pos, w.token_offset, end);
+            }
+            if (encoder == local_tokens) encoder = rows;
+            if (decoder == local_tokens) decoder = rows;
+            geom.encoder_domain_max_tokens = std::max(geom.encoder_domain_max_tokens, encoder);
+            geom.decoder_domain_max_tokens = std::max(geom.decoder_domain_max_tokens, decoder);
+        }
     }
 
-    model::CollectiveGeometry geom;
     geom.domain_max_tokens = domain_max_tokens;
     geom.verify_width      = coupled_domain ? domain_verify_width : 1U;
     geom.vocab_slot_cols   = domain_max_tokens;
@@ -147,7 +166,29 @@ EngineCore::Impl::Impl(EngineConfig cfg, model::ExecutionBackend& be, text::Gram
         coupled_domain  = dom.coupled_ep || dom.coupled_vocab || (dom.replica_ids.size() > 1);
         pp_size         = config.topology.config.pp_size;
         block_tokens    = config.model_spec.context_schema.block_tokens;
-        has_durable_fixed_state = config.model_spec.context_schema.has_durable_state;
+        const auto& spec  = config.model_spec;
+        const bool bridge = spec.pd_handoff_mode == model::PdHandoffMode::EncoderBridge;
+        const auto& image = spec.context_schema.state_image;
+        hybrid_replay =
+            image && image->spec.persistence == context::StatePersistence::HybridBoundedReplay;
+        has_durable_fixed_state   = spec.context_schema.has_durable_state || hybrid_replay;
+        std::size_t bridge_stride = 0;
+        if (bridge) {
+            if (!hybrid_replay || !spec.bridge_row_bytes || !config.bridge_pool_slots ||
+                !spec.decoder_start_layer || !spec.tail_tokens() ||
+                spec.tail_tokens() > model::TailImageMask{}.size() * 8 ||
+                spec.bridge_row_bytes > (SIZE_MAX - 255) / spec.tail_tokens() ||
+                (role != ServingRole::PrefillOnly &&
+                 config.scheduler.max_prefill_tokens_per_step < spec.tail_tokens()))
+                throw std::invalid_argument("Invalid encoder bridge dimensions or prefill budget");
+            bridge_stride = (spec.bridge_row_bytes * spec.tail_tokens() + 255) & ~std::size_t{255};
+            auto& bytes   = config.context_config.device_arena_bytes;
+            if (bridge_stride > bytes / config.bridge_pool_slots)
+                throw std::invalid_argument("Insufficient device arena for encoder bridge");
+            bytes -= bridge_stride * config.bridge_pool_slots;
+            bytes -= bytes % context::kChunkBytes;
+            if (!bytes) throw std::invalid_argument("Empty context arena after bridge reservation");
+        }
         // Host migrations have an independent transfer stream. They require
         // device retirement before publishing a newly checkpointed state image.
         if (config.scheduler.speculative.overlap_retirement &&
@@ -167,6 +208,11 @@ EngineCore::Impl::Impl(EngineConfig cfg, model::ExecutionBackend& be, text::Gram
             const std::uint32_t rid = dom.replica_ids[i];
             ReplicaState rs;
             rs.replica_id = rid;
+            if (bridge) {
+                rs.bridges.base   = config.context_config.device_arena_bytes;
+                rs.bridges.stride = bridge_stride;
+                rs.bridges.slots.resize(config.bridge_pool_slots);
+            }
             rs.cp_stores.reserve(cp_sz);
             for (std::uint32_t c = 0; c < cp_sz; ++c) {
                 auto ccfg   = config.context_config;
@@ -258,7 +304,11 @@ EngineCore::Impl::Impl(EngineConfig cfg, model::ExecutionBackend& be, text::Gram
 
             std::uint64_t hit_credit = 0;
             if (!prefix_keys.empty() && rep.store != nullptr) {
-                const auto matches = match_shards(rep, prefix_keys, true);
+                const auto matches = match_shards(
+                    rep,
+                    std::span(prefix_keys)
+                        .first(std::min(prefix_keys.size(), (prompt_len - 1) / block_tokens)),
+                    true, spec.require_exact_swa, static_cast<std::uint32_t>(prompt_len));
                 const auto& m = matches.front();
                 const std::uint64_t dev_hit =
                     static_cast<std::uint64_t>(m.device_only_blocks) * block_tokens;
@@ -268,6 +318,7 @@ EngineCore::Impl::Impl(EngineConfig cfg, model::ExecutionBackend& be, text::Gram
                               block_tokens / 2ULL
                         : 0ULL;
                 hit_credit = std::min<std::uint64_t>(prompt_len, dev_hit + host_only);
+                hit_credit -= std::min<std::uint64_t>(hit_credit, m.exact_replay_tokens);
             }
             new_prefill[i] = prompt_len > hit_credit ? (prompt_len - hit_credit) : 0ULL;
         }
@@ -485,6 +536,7 @@ void EngineCore::Impl::finalize_deferred_sequence_release(ReplicaState& rep, Req
 void EngineCore::Impl::release_sequences(ReplicaState& rep, RequestRecord& req,
                                           context::RetirementFence fence) {
     // Each store releases its own staged captures and unresolved borrows with the sequence.
+    rep.bridges.release(std::exchange(req.bridge, {}), fence.compute_epoch);
     req.pending_state_freezes.clear();
     req.pending_spec_capture.reset();
     if (req.seq_id == context::kInvalidId) return;
@@ -580,7 +632,16 @@ EngineCore::Impl::export_prefill_sequence(ReplicaState& rep, RequestRecord& req)
     mf.prompt_tokens_covered  = req.prompt_len;
     mf.src_replica_id         = rep.replica_id;
     mf.src_kv_cp_size         = kv_cp;
-    mf.has_draft_context      = (config.model_spec.max_draft_tokens > 0U);
+    mf.pd_handoff_mode         = config.model_spec.pd_handoff_mode;
+    mf.encoder_swa_valid_floor = req.encoder_swa_valid_floor;
+    mf.decoder_truncated       = req.decoder_truncated;
+    mf.has_draft_context       = !req.bridge.valid() && config.model_spec.max_draft_tokens > 0U;
+    if (req.bridge.valid()) {
+        out.bridge             = std::exchange(req.bridge, {});
+        mf.bridge_tokens       = std::min(req.prompt_len, config.model_spec.tail_tokens());
+        mf.bridge_arena_offset = out.bridge.arena_offset;
+        mf.tail_image_mask     = req.tail_image_mask;
+    }
     mf.logical_abi_hash       = rep.store->schema().logical_abi_fingerprint;
     mf.draft_abi_hash         = rep.store->schema().draft_abi_fingerprint;
     mf.tracks.resize(tc);
@@ -1189,6 +1250,13 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                         if (req.prefill_done_ns == 0U) req.prefill_done_ns = now_ns;
                         const bool exporting = role == ServingRole::PrefillOnly;
                         if (!exporting) req.phase = RequestPhase::Decoding;
+                        if (req.start_layer) {
+                            rep.bridges.release(std::exchange(req.bridge, {}), flight.step_id);
+                            req.start_layer = 0;
+                            req.spec_state.reset(
+                                std::min(config.scheduler.speculative.max_draft_tokens,
+                                         config.model_spec.max_draft_tokens));
+                        }
                         if (req.imported_from_pd && req.pd_first_token) continue;
                         const bool sampled = so_it != out_map.end() &&
                                              !so_it->second->generated_tokens.empty();
@@ -1229,7 +1297,13 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                                 events.push_back(std::move(ev));
                             }
                         }
-                        if (!sampled && config.model_spec.max_context_tokens &&
+                        if (exporting && req.bridge.valid()) {
+                            domain_batch_invalidated = true;
+                            pending_finishes.push_back({req.id, FinishReason::PrefillExported, {}});
+                        } else if (!sampled && w.start_layer) {
+                            pending_finishes.push_back(
+                                {req.id, FinishReason::Error, "Missing decoder bridge sample"});
+                        } else if (!sampled && config.model_spec.max_context_tokens &&
                             req.kv_computed_tokens >= config.model_spec.max_context_tokens) {
                             domain_batch_invalidated = true;
                             pending_finishes.push_back({req.id, FinishReason::Error,
@@ -1567,10 +1641,20 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                 }
 
                 kept_ids.insert(rid);
+                w_cur.start_layer             = req_cur.start_layer;
+                w_cur.decoder_start_pos       = req_cur.decoder_start_pos;
+                w_cur.encoder_swa_valid_floor = req_cur.encoder_swa_valid_floor;
+                w_cur.decoder_swa_valid_floor = req_cur.decoder_swa_valid_floor;
+                w_cur.dspark_swa_valid_floor  = req_cur.dspark_swa_valid_floor;
+                w_cur.is_kv_readonly_replay   = req_cur.replay_tokens_pending != 0;
+                w_cur.require_exact_swa       = req_cur.require_exact_swa;
+                w_cur.tail_image_mask         = req_cur.tail_image_mask;
+                w_cur.bridge_arena_offset     = req_cur.bridge.arena_offset;
 
                 // Populate input_tokens strictly based on SequenceWorkKind (zero all_tokens() copy!).
                 if (w_cur.kind == model::SequenceWorkKind::Prefill) {
-                    if (req_cur.imported_from_pd && req_cur.pd_first_token) {
+                    if ((req_cur.imported_from_pd && req_cur.pd_first_token) ||
+                        (role == ServingRole::PrefillOnly && req_cur.bridge.valid())) {
                         w_cur.sample = false;
                         w_cur.has_grammar_mask = false;
                     }
@@ -1604,7 +1688,7 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                     if (w_cur.token_offset > last.token_position + last.token_count)
                         w_cur.mrope.host_positions_handle = 0;
                 }
-                if (config.model_spec.ngram_history_tokens) {
+                if (!w_cur.start_layer && config.model_spec.ngram_history_tokens) {
                     populate_ngram_ids(req_cur, w_cur.token_offset, 0, w_cur.ngram_history_ids);
                 }
 
@@ -1726,7 +1810,7 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
         }
 
         // Realign CollectiveGeometry & verify_width across ALL coupled replicas AFTER pruning!
-        recompute_collective_geometry(env, coupled_domain);
+        recompute_collective_geometry(env, coupled_domain, hybrid_replay);
 
         // If AdaptiveHybrid demoted a SpeculativeVerify command to ordinary Decode (W=1) AFTER
         // synchronous grammar masks were skipped for SpecVerify, fill those masks synchronously now!
@@ -1755,7 +1839,7 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                 }
             }
             if (fill_sync_masks(demoted_gitems, demoted_gjobs)) {
-                recompute_collective_geometry(env, coupled_domain);
+                recompute_collective_geometry(env, coupled_domain, hybrid_replay);
             }
         }
 
@@ -2063,6 +2147,7 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                 }
             }
             if (config.model_spec.ngram_history_tokens && cmd.work.size() == 1 &&
+                !cmd.work.front().start_layer &&
                 cmd.work.front().kind == model::SequenceWorkKind::Prefill) {
                 auto& work = cmd.work.front();
                 populate_ngram_lookahead(requests.at(work.request_id), work);
@@ -2086,7 +2171,7 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
         }
 
         if (any_prep_pruned || !any_real_work) {
-            recompute_collective_geometry(env, coupled_domain);
+            recompute_collective_geometry(env, coupled_domain, hybrid_replay);
             const bool still_work =
                 std::ranges::any_of(env.replica_commands, [](const model::StepCommand& c) {
                     return c.mode != model::StepMode::ZeroSource &&
@@ -2302,6 +2387,7 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
                 s.seq_id        = req.seq_id;
                 s.arrival_ns    = req.arrival_ns;
                 s.replay_tokens = req.replay_tokens_pending;
+                s.indivisible_prefill = req.start_layer != 0;
                 if (has_unscheduled_prefill || req.replay_tokens_pending > 0) {
                     const std::uint32_t frontier =
                         (req.replay_tokens_pending > 0) ? req.kv_computed_tokens
@@ -2432,7 +2518,7 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
                             }
                         }
                     }
-                    recompute_collective_geometry(mb_env, coupled_domain);
+                    recompute_collective_geometry(mb_env, coupled_domain, hybrid_replay);
 
                     if (!mb_env.is_hybrid_step && !config.model_spec.graph_buckets.empty()) {
                         bool graph_ok                = true;
@@ -2470,7 +2556,8 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
                                         cmd.graph_bucket_rows = mb_bucket;
                                     }
                                 }
-                                recompute_collective_geometry(mb_env, coupled_domain);
+                                recompute_collective_geometry(mb_env, coupled_domain,
+                                                              hybrid_replay);
                             }
                         }
                     }
@@ -2612,6 +2699,10 @@ model::RequestId EngineCore::submit(RequestSpec spec) {
         throw std::invalid_argument("EngineCore::submit prompt_tokens cannot be empty");
     }
     const auto& cfg = impl_->config;
+    if (spec.require_exact_swa &&
+        (!cfg.model_spec.supports_exact_swa ||
+         cfg.model_spec.pd_handoff_mode == model::PdHandoffMode::EncoderBridge))
+        throw std::invalid_argument("Exact SWA unavailable");
     limit_output(spec, cfg.model_spec.max_context_tokens);
     if ((cfg.max_pending_requests && impl_->pending_count >= cfg.max_pending_requests) ||
         (cfg.max_pending_prompt_tokens &&
@@ -2631,6 +2722,7 @@ model::RequestId EngineCore::submit(RequestSpec spec) {
     auto& rep = impl_->replicas[local_idx];
 
     Impl::RequestRecord rec;
+    rec.require_exact_swa = spec.require_exact_swa;
     rec.id                = id;
     rec.replica_id        = rep.replica_id;
     rec.local_replica_idx = local_idx;
@@ -2712,6 +2804,7 @@ model::RequestId EngineCore::adopt_imported_sequence(RequestSpec spec,
         throw std::invalid_argument("EngineCore::adopt_imported_sequence: missing CP sequence");
     }
     Impl::RequestRecord rec;
+    rec.require_exact_swa         = spec.require_exact_swa;
     rec.id                        = id;
     rec.replica_id                = rep.replica_id;
     rec.local_replica_idx         = adopted.local_replica_idx;
@@ -2740,6 +2833,27 @@ model::RequestId EngineCore::adopt_imported_sequence(RequestSpec spec,
     rec.penalties_reset_pending   = true;
     rec.phase                     = RequestPhase::Decoding;
 
+    rec.decoder_truncated       = adopted.decoder_truncated;
+    rec.encoder_swa_valid_floor = adopted.encoder_swa_valid_floor;
+    const auto& model           = impl_->config.model_spec;
+    const auto window           = model.context_schema.exact_replay_tokens;
+    rec.dspark_swa_valid_floor  = rec.prompt_len - std::min(rec.prompt_len, window);
+    rec.decoder_swa_valid_floor = rec.dspark_swa_valid_floor;
+    if (adopted.pd_handoff_mode == model::PdHandoffMode::EncoderBridge) {
+        if (!adopted.bridge.valid() || !adopted.bridge_tokens ||
+            adopted.bridge_tokens != std::min(rec.prompt_len, model.tail_tokens()) ||
+            rec.require_exact_swa || rec.pd_first_token)
+            throw std::invalid_argument("Invalid encoder bridge adoption");
+        rec.phase                   = RequestPhase::Prefilling;
+        rec.start_layer             = model.decoder_start_layer;
+        rec.decoder_truncated       = true;
+        rec.decoder_start_pos       = rec.prompt_len - adopted.bridge_tokens;
+        rec.decoder_swa_valid_floor = rec.decoder_start_pos;
+        rec.kv_computed_tokens = rec.kv_scheduled_tokens = rec.decoder_start_pos;
+        rec.bridge                                       = adopted.bridge;
+        rec.tail_image_mask                              = adopted.tail_image_mask;
+        adopted.has_draft_context                        = false;
+    }
     rec.admitted = true;
     rec.grammar = request_grammar(spec, impl_->grammar_compiler);
     impl_->track_grammar(rec);
@@ -2840,6 +2954,71 @@ bool EngineCore::Impl::launch_maintenance(std::uint64_t now_ns) {
     }
     const std::uint64_t prep_start_ns = config.enable_step_timing ? steady_now_ns() : 0ULL;
     return prepare_and_launch_envelope(std::move(maint_env), false, now_ns, prep_start_ns);
+}
+
+BridgeSlot EngineCore::acquire_bridge(std::uint32_t replica) {
+    auto& rep = impl_->replicas.at(replica);
+    return rep.bridges.acquire(rep.completed_epochs.compute_epoch);
+}
+
+void EngineCore::release_bridge(std::uint32_t replica, BridgeSlot slot) {
+    if (slot.valid()) impl_->replicas.at(replica).bridges.release(slot);
+}
+
+std::optional<std::uint32_t>
+EngineCore::choose_decode_import_replica(std::span<const context::PrefixKey> keys,
+                                         std::span<const std::uint32_t> required_tracks,
+                                         std::span<const ImportLoad> loads) const {
+    struct Candidate {
+        std::uint32_t index;
+        std::size_t load;
+        double pressure;
+    };
+
+    std::vector<Candidate> candidates;
+    std::size_t min_load = SIZE_MAX, max_load = 0;
+    for (std::uint32_t i = 0; i < replica_count(); ++i) {
+        const auto& rep = impl_->replicas[i];
+        const auto load = rep.active_ids.size() + rep.pending_queue.size() +
+                          rep.promoting_ids.size() + rep.recovery_queue.size() +
+                          loads[i].active_pulls;
+        max_load        = std::max(max_load, load);
+        double pressure = 0;
+        for (const auto& store : rep.cp_stores) {
+            const auto& cap = store->capacity().device;
+            // In-flight destinations already contribute to pinned_bytes.
+            const auto used = cap.pinned_bytes + cap.retiring_bytes + cap.quarantined_bytes;
+            pressure = std::max(pressure, cap.usable_bytes ? double(used) / cap.usable_bytes : 1.);
+        }
+        if (pressure > .85 || load >= impl_->effective_max_batch) continue;
+        if (!rep.bridges.slots.empty() &&
+            !rep.bridges.available(rep.completed_epochs.compute_epoch))
+            continue;
+        min_load = std::min(min_load, load);
+        candidates.push_back({i, load, pressure});
+    }
+    if (candidates.empty()) return std::nullopt;
+    const auto& buckets = impl_->config.model_spec.graph_buckets;
+    // Only grow a domain when the least loaded admissible replica requires it.
+    const auto bucket = StepScheduler::select_graph_bucket(
+        static_cast<std::uint32_t>(std::max(max_load, min_load + 1)), buckets);
+    const auto skew_cap = std::max(1U, impl_->effective_max_batch / 8);
+    std::optional<std::uint32_t> best;
+    std::tuple<std::size_t, std::size_t, std::size_t, double> score{};
+    for (const auto& [i, load, pressure] : candidates) {
+        if ((impl_->coupled_domain && bucket && load + 1 > bucket) || load > min_load + skew_cap)
+            continue;
+        auto hit = keys.size();
+        for (const auto& store : impl_->replicas[i].cp_stores)
+            hit =
+                store->match_kv_prefix_for_import(keys.first(hit), required_tracks).matched_blocks;
+        const auto cost = std::tuple{keys.size() - hit, load, loads[i].bytes, pressure};
+        if (!best || cost < score) {
+            best  = i;
+            score = cost;
+        }
+    }
+    return best;
 }
 
 context::PrefixMatch EngineCore::match_export_prefix(

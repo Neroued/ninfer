@@ -392,10 +392,9 @@ RankWeightAssignment apply_core_rule(const WeightParamSpec& param, ShardingKind 
             }
         }
 
-        if (out.expert_ids.empty()) {
-            out.ownership = WeightOwnership::Omitted;
-            return out;
-        }
+        // No primary reads, but retain the matrix shape for EPLB replica slots.
+        // Unlike a non-owning pipeline stage, an empty EP shard still owns its bank.
+        if (out.expert_ids.empty()) out.ownership = WeightOwnership::Omitted;
 
         out.local_shape    = shape;
         out.local_shape[0] = out.expert_ids.size();

@@ -423,6 +423,51 @@ TEST_CASE("Unified mixed windows keep separate routing distributions and detect 
     CHECK(sim.rt.stats().fast_drifts == 1);
 }
 
+TEST_CASE("Unified 40+3 layers ignore unobserved Prefill banks and scale draft work") {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("ninfer-eplb-mixed-" + std::to_string(::getpid()));
+    std::filesystem::remove_all(dir);
+    EplbRuntimeConfig cfg;
+    cfg.ep_size                    = 4;
+    cfg.config.mode                = EplbMode::On;
+    cfg.config.calib_cache_dir     = dir;
+    cfg.config.fast_window_steps   = 2;
+    cfg.config.slow_window_steps   = 4;
+    cfg.config.max_moves_per_layer = 1;
+    int probes                     = 0;
+    EplbRuntime rt(cfg, nullptr, std::make_unique<Channel>(), std::make_unique<Backend>(probes));
+    std::vector<std::vector<U32>> hits;
+    for (U32 i = 0; i < 43; ++i) {
+        EplbLayerRegistration layer;
+        layer.layer_id                 = i;
+        layer.signature.global_experts = i < 40 ? 384 : 128;
+        layer.signature.top_k          = 6;
+        if (i >= 40) layer.top_k_override = 3;
+        REQUIRE(rt.register_layer(layer) == i);
+        hits.emplace_back(layer.signature.global_experts);
+    }
+    rt.finalize_and_calibrate();
+    CHECK(probes == 2);
+    for (U32 step = 1; step <= 4; ++step) {
+        const auto tokens = step == 4 ? 192U : 1024U;
+        std::vector<U32> valid(43, tokens);
+        for (U32 i = 0; i < 40; ++i) std::ranges::fill(hits[i], tokens * 6 / 384);
+        for (U32 i = 40; i < 43; ++i) {
+            valid[i] = step == 4 ? 160 : 0;
+            for (auto expert : {0U, 1U, 2U}) hits[i][expert] = valid[i];
+        }
+        rt.on_step_begin(step, tokens, {});
+        rt.inject_observed_step_for_test(hits, valid, tokens);
+        auto ack = rt.on_step_end(step);
+        if (step != 4) continue;
+        REQUIRE(ack.has_proposed_plan);
+        CHECK(ack.proposed_plan.layer_id >= 40);
+        CHECK(ack.proposed_plan.next_expert_owners.size() == 128);
+        CHECK(ack.proposed_plan.expected_gain_us <= 160 * 1.75);
+    }
+    std::filesystem::remove_all(dir);
+}
+
 TEST_CASE("Token windows count capped invocations, respect four steps and allow step-only mode") {
     struct Case {
         U32 cap, budget, steps;

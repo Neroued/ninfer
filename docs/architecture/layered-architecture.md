@@ -1,6 +1,6 @@
 # Layered Architecture & Build Boundaries
 
-NInfer is a pure C++20 inference engine engineered to scale seamlessly from a single workstation GPU to multi-node disaggregated clusters. One codebase, one CMake build graph, and one shared set of tokenization, prefix-hashing, and internal framing primitives serve both direct single-instance deployments and distributed clusters.
+NInfer is a pure C++ inference engine engineered to scale seamlessly from a single workstation GPU to multi-node disaggregated clusters. One codebase, one CMake build graph, and one shared set of tokenization, prefix-hashing, and internal framing primitives serve both direct single-instance deployments and distributed clusters.
 
 This document establishes the structural skeleton of the engine: its design philosophy, its logical five-layer model, the intentional inversion in its physical build graph, the compile-time walls that enforce each boundary, and the cross-layer invariants that govern every subsystem.
 
@@ -10,7 +10,7 @@ This document establishes the structural skeleton of the engine: its design phil
 
 Five principles shape how NInfer partitions code and defines interfaces:
 
-1. **Pure C++20 Single-Repository Stack**: Every runtime component—from GPU kernels and collective transports to the asynchronous HTTP/1.1 server and cluster router—lives in one C++20 repository. Host-side step overhead stays sub-millisecond, single-instance deployments execute in-process without serialization hops, and the serving engine and cluster router share exact tokenization, prefix-key, and binary-framing definitions.
+1. **Pure C++ Single-Repository Stack**: Every runtime component—from GPU kernels and collective transports to the asynchronous HTTP/1.1 server and cluster router—lives in one C++ repository. Host-side step overhead stays sub-millisecond, single-instance deployments execute in-process without serialization hops, and the serving engine and cluster router share exact tokenization, prefix-key, and binary-framing definitions.
 2. **Three Hard Walls, Flat Internals**: Structural enforcement focuses on the three boundaries dictated by hardware and deployment physics:
    - **Wall 1 — The Compile-Time Platform Wall** isolating hardware-specific kernels, device runtimes, and collective transports (L1) from platform-agnostic models, context management, scheduling, and serving (L2–L5).
    - **Wall 2 — The Pure-CPU Router Wall** keeping `ninfer-router` a lightweight, stateless CPU control-plane binary independent of GPU runtimes, media codecs, and grammar engines.
@@ -33,7 +33,7 @@ Conceptually, NInfer organizes responsibilities into five orthogonal layers on t
 flowchart TB
     GW["External Edge Gateway\n(TLS, HTTP/2, Auth, Rate Limiting)"]
 
-    subgraph L5["L5 · Serving & Cluster Orchestration (Pure C++20)"]
+    subgraph L5["L5 · Serving & Cluster Orchestration (Pure C++)"]
         direction LR
         NET["Network Plane\nAsync HTTP/1.1 Server\n12B Aligned Upgrade Mux Stream"]
         PROTO["Protocol & Text Frontends\nArena-Backed JSON + Zero-DOM SSE\nTokenizer, Templates, Tool Parsing, Grammar"]
@@ -91,7 +91,7 @@ flowchart TB
 | **L2 · Model Contracts & Implementations** | Pure-CPU parallel topology, declarative sharding, P/D remap compilation, reusable multi-rank/speculative execution tools, and pluggable model-family execution graphs. | Expresses model math strictly through L1 public contracts; independent of L4 scheduling, L5 protocols, and GPU SDK headers. |
 | **L3 · Context Storage** | Model-agnostic heterogeneous context allocator (e.g., combining paged KV caches with fixed-size recurrent state images), prefix radix tree, decoupled LRU eviction, host tiering, and safe retirement. | Pure-CPU metadata and address control plane; delegates device copies and page-table updates to L1 via `ContextStepPatch`. |
 | **L4 · Real-Time Engine & Distributed Control** | Continuous-batching scheduler, flight pipelining, recompute preemption, background maintenance, two-tier multi-rank control (`ShmControlBus` + `NodeProxy`), and process launching. | Owns one coupled communication generation per engine instance; invokes L2 exclusively through `model::ExecutionBackend`. |
-| **L5 · Serving & Cluster Orchestration** | Asynchronous HTTP/1.1 APIs, zero-DOM SSE streaming, 12-byte internal multiplexed binary framing, pure-text family frontends, and stateless `ninfer-router` cluster/P/D routing. | Terminates inference APIs and cluster routing in pure C++20; leaves TLS, HTTP/2, and edge auth to external gateways. |
+| **L5 · Serving & Cluster Orchestration** | Asynchronous HTTP/1.1 APIs, zero-DOM SSE streaming, 12-byte internal multiplexed binary framing, pure-text family frontends, and stateless `ninfer-router` cluster/P/D routing. | Terminates inference APIs and cluster routing in pure C++; leaves TLS, HTTP/2, and edge auth to external gateways. |
 
 ---
 

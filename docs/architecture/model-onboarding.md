@@ -26,7 +26,7 @@ flowchart LR
 
 Every L2 model library and L5 frontend library enforces strict build-time firewalls:
 
-- **Pure C++20 Against Semantic L1**: L2 model code consumes only public semantic headers under `include/ninfer/` (operators, collectives, EPLB, artifact loading, context schemas, and core execution abstractions). Every model CMake target declares `ninfer_assert_no_compile_dependency` against GPU SDK runtimes and target-internal operator headers, keeping every model family single-source across all hardware targets.
+- **Pure C++ Against Semantic L1**: L2 model code consumes only public semantic headers under `include/ninfer/` (operators, collectives, EPLB, artifact loading, context schemas, and core execution abstractions). Every model CMake target declares `ninfer_assert_no_compile_dependency` against GPU SDK runtimes and target-internal operator headers, keeping every model family single-source across all hardware targets.
 - **No Upward Coupling From L2**: Every model target declares `ninfer_assert_no_link_dependency` against all L4 and L5 libraries (engine, distributed control, frontends, protocol, grammar, serving, and networking). Models never parse HTTP requests, render chat templates, or run scheduling loops.
 - **Router Isolation From L2, L4 & GPU**: Pure-text frontends in `ninfer_frontends` remain zero-media, zero-grammar-engine, and CPU-only so `ninfer-router` links them directly for prompt rendering and prefix hashing while staying strictly walled off from `ninfer_model_contract`, `ninfer_frontend_grammar`, and all GPU libraries.
 

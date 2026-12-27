@@ -1,6 +1,7 @@
 #include <doctest.h>
 
 #include "ninfer/artifact/binder.h"
+#include "ninfer/artifact/layouts.h"
 #include "ninfer/artifact/materializer.h"
 #include "ninfer/artifact/reader.h"
 #include "ninfer/artifact/sharding_adapter.h"
@@ -317,4 +318,70 @@ TEST_CASE("MaterializationPlan reserves alignment padding for >256B device tenso
     const auto p4k = ninfer::artifact::plan_materialization(reader, r4k);
     CHECK(p4k.device_alignment == 4096U);
     CHECK(p4k.device_capacity_bytes == q8_geom.bytes + 4095U);
+}
+
+TEST_CASE("Tensor layout_parameters parse generically and validate lazily in describe_tensor") {
+    const std::string dir_json =
+        R"({"files":[{"path":null,"payload_bytes":4096}],)"
+        R"("objects":[)"
+        R"({"id":"w/future","kind":"tensor","shape":[32,32],"format":"future_codec","layout":"future_layout_v1","offset":0,"bytes":512,"layout_parameters":{"block_k":64,"codebook_entries":16}},)"
+        R"({"id":"w/empty","kind":"tensor","shape":[8,16],"format":"bf16","layout":"contiguous_le_v1","offset":512,"bytes":256,"layout_parameters":{}})"
+        R"(],)"
+        R"("components":{"text":{"config":{}}},)"
+        R"("bindings":{"empty":{"object":"w/empty"}},)"
+        R"("uses":[]})";
+    auto doc = std::make_shared<const ninfer::json::Doc>(
+        ninfer::artifact::parse_json(dir_json, "layout_parameters"));
+    const auto dir = ninfer::artifact::parse_directory(std::move(doc), "test.ninfer");
+    const auto& future_obj = dir.tensor(dir.object_index.at("w/future"));
+    REQUIRE(future_obj.layout_parameters.size() == 2U);
+    CHECK(future_obj.layout_parameters.at("block_k") == 64U);
+    CHECK(future_obj.layout_parameters.at("codebook_entries") == 16U);
+
+    // Empty layout_parameters on non-CSF tensor is accepted; non-empty is rejected on describe.
+    const auto& empty_obj = dir.tensor(dir.object_index.at("w/empty"));
+    CHECK(empty_obj.layout_parameters.empty());
+    CHECK(ninfer::artifact::describe_tensor(empty_obj).bytes == 256U);
+
+    auto bad_non_csf = empty_obj;
+    bad_non_csf.layout_parameters.emplace("block_k", 64U);
+    CHECK_THROWS_AS((void)ninfer::artifact::describe_tensor(bad_non_csf),
+                    ninfer::artifact::ArtifactError);
+
+    // CSF32 requires exactly {"exception_count": N}.
+    const auto csf_geom = ninfer::weight_geometry(
+        ninfer::QType::NVFP4_MUL, ninfer::QuantLayout::Csf32, std::array<std::uint64_t, 2>{32, 64},
+        ninfer::WeightLayoutParameters{7U});
+    ninfer::artifact::TensorObject csf_obj{
+        "w/csf", {32, 64}, "nvfp4_mul", "csf_32x2_v1", 0, csf_geom.bytes, {{"exception_count", 7U}}};
+    CHECK(ninfer::artifact::describe_tensor(csf_obj).csf.exception_count == 7U);
+
+    auto csf_missing = csf_obj;
+    csf_missing.layout_parameters.clear();
+    CHECK_THROWS_AS((void)ninfer::artifact::describe_tensor(csf_missing),
+                    ninfer::artifact::ArtifactError);
+
+    auto csf_extra = csf_obj;
+    csf_extra.layout_parameters.emplace("extra", 1U);
+    CHECK_THROWS_AS((void)ninfer::artifact::describe_tensor(csf_extra),
+                    ninfer::artifact::ArtifactError);
+
+    // Malformed layout_parameters values fail at parse_directory time.
+    const std::string bad_type_json =
+        R"({"files":[{"path":null,"payload_bytes":4096}],)"
+        R"("objects":[{"id":"w/a","kind":"tensor","shape":[8,16],"format":"bf16","layout":"contiguous_le_v1","offset":0,"bytes":256,"layout_parameters":123}],)"
+        R"("components":{"text":{"config":{}}},"bindings":{},"uses":[]})";
+    auto bad_type_doc = std::make_shared<const ninfer::json::Doc>(
+        ninfer::artifact::parse_json(bad_type_json, "bad_type"));
+    CHECK_THROWS_AS((void)ninfer::artifact::parse_directory(std::move(bad_type_doc), "test.ninfer"),
+                    ninfer::artifact::ArtifactError);
+
+    const std::string bad_val_json =
+        R"({"files":[{"path":null,"payload_bytes":4096}],)"
+        R"("objects":[{"id":"w/a","kind":"tensor","shape":[8,16],"format":"bf16","layout":"contiguous_le_v1","offset":0,"bytes":256,"layout_parameters":{"k":-1}}],)"
+        R"("components":{"text":{"config":{}}},"bindings":{},"uses":[]})";
+    auto bad_val_doc = std::make_shared<const ninfer::json::Doc>(
+        ninfer::artifact::parse_json(bad_val_json, "bad_val"));
+    CHECK_THROWS_AS((void)ninfer::artifact::parse_directory(std::move(bad_val_doc), "test.ninfer"),
+                    ninfer::artifact::ArtifactError);
 }

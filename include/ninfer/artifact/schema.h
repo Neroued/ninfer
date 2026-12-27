@@ -37,7 +37,7 @@ struct TensorObject {
     std::string layout;
     std::uint64_t offset = 0;
     std::uint64_t bytes  = 0;
-    std::optional<std::uint64_t> exception_count;
+    std::map<std::string, std::uint64_t, std::less<>> layout_parameters;
 };
 
 struct ResourceObject {

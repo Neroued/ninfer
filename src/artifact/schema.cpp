@@ -152,15 +152,20 @@ void parse_objects(Directory& out, json::Val objects) {
         }
         previous_end = end;
         if (kind == "tensor") {
-            std::optional<std::uint64_t> exception_count;
+            std::map<std::string, std::uint64_t, std::less<>> layout_parameters;
             if (value.contains("layout_parameters")) {
                 const auto parameters = value.at("layout_parameters");
-                require_members(parameters, {"exception_count"}, {}, "tensor layout parameters");
-                exception_count = require_u64(parameters.at("exception_count"), id);
+                if (!parameters.is_object()) {
+                    throw ArtifactError(id + ": layout_parameters must be an object");
+                }
+                for (const auto [key_sv, item] : parameters.object()) {
+                    const auto key = require_id_string(key_sv, id + " layout parameter");
+                    layout_parameters.emplace(key, require_u64(item, id + "/" + key));
+                }
             }
             out.objects.emplace_back(TensorObject{
                 std::move(id), parse_shape(value.at("shape"), id), require_id(value.at("format"), id),
-                require_id(value.at("layout"), id), offset, bytes, exception_count});
+                require_id(value.at("layout"), id), offset, bytes, std::move(layout_parameters)});
         } else {
             out.objects.emplace_back(
                 ResourceObject{std::move(id), require_id(value.at("encoding"), id), offset, bytes});

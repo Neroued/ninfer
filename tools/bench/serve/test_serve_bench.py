@@ -748,13 +748,20 @@ class ServeBenchUnitTests(unittest.IsolatedAsyncioTestCase):
                 results = json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
                 report = (run_dir / "report.md").read_text(encoding="utf-8")
 
-                # SLA Prefill: hit=0.93 verified within tolerance + cold hit=0.0 verified.
+                # SLA Prefill: hit=0.93 verified within tolerance + cold hit=0.0 verified,
+                # using leading `system` message for single-wave Tier-A SharedAnchor hit.
                 pf_pts = results["suites"]["sla_prefill"]["points"]
                 self.assertEqual(len(pf_pts), 2)
                 self.assertTrue(pf_pts[0]["summary"]["hit_ratio_ok"], pf_pts[0]["summary"])
                 self.assertGreaterEqual(pf_pts[0]["summary"]["actual_prefix_hit_rate"], 0.905)
                 self.assertTrue(pf_pts[1]["summary"]["hit_ratio_ok"])
                 self.assertEqual(pf_pts[1]["summary"]["actual_prefix_hit_rate"], 0.0)
+                sys_payloads = [
+                    p for p in srv.chat_payloads
+                    if isinstance(p.get("messages"), list) and len(p["messages"]) == 2
+                    and p["messages"][0].get("role") == "system" and p["messages"][1].get("role") == "user"
+                ]
+                self.assertGreater(len(sys_payloads), 0)
 
                 # SLA Decode: DP=8 expanded local_batches=[1,2] -> CC=[8,16], matched exact_global buckets!
                 dec_waves = results["suites"]["sla_decode"]["waves"]

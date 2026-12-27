@@ -637,7 +637,10 @@ class PrefixHitWorkloadBuilder:
                 txt = build_text_block(
                     num_sections=num_sec, seed=base_seed, header=prefix_header, trim_words=trim_words
                 )
-                return [{"role": "user", "content": txt}]
+                return [
+                    {"role": "system", "content": txt},
+                    {"role": "user", "content": "Acknowledge receipt with OK."},
+                ]
 
             prefix_msgs, prefix_toks, cal_method = await self.calibrator._calibrate_generic(
                 target_tokens=target_prefix,
@@ -656,7 +659,7 @@ class PrefixHitWorkloadBuilder:
                     rng = random.Random(f"ninfer-tiny:{wave_nonce}:{base_seed + lane_idx}")
                     words = [f"tok{rng.randint(1000, 9999)}_{i}" for i in range(max(8, target_suffix // 2))]
                     suffix = (
-                        f"\n\nLane-Nonce: {wave_nonce}-L{lane_idx}\n"
+                        f"Lane-Nonce: {wave_nonce}-L{lane_idx}\n"
                         + " ".join(words)
                         + "\nContinue the technical engineering analysis in full detail:"
                     )
@@ -668,11 +671,15 @@ class PrefixHitWorkloadBuilder:
                         trim_words=trim_words,
                     )
                     suffix = (
-                        "\n\n"
-                        + suffix_txt
+                        suffix_txt
                         + "\n\nProvide a detailed technical continuation addressing every checkpoint above:"
                     )
-                return [{"role": "user", "content": shared_prefix_text + suffix}]
+                # Put shared context in leading `system` turn so frontends mark is_system_or_tools_end=true
+                # and engines pin an exact Tier-A SharedAnchor on the very first warmup request.
+                return [
+                    {"role": "system", "content": shared_prefix_text},
+                    {"role": "user", "content": suffix},
+                ]
 
             return _b
 
@@ -686,7 +693,7 @@ class PrefixHitWorkloadBuilder:
                 timeout_s=60.0,
             )
             if measured_total is None:
-                measured_total = len(lane_messages[0][0]["content"]) // 4
+                measured_total = sum(len(m["content"]) for m in lane_messages[0]) // 4
         else:
             # Calibrate suffix length standalone, then attach to shared prefix verbatim.
             def _suffix_only(num_sec: int, trim_words: int) -> list[dict[str, str]]:
@@ -721,10 +728,11 @@ class PrefixHitWorkloadBuilder:
                 measured_total = prefix_toks + suf_toks
 
         warmup_messages = [
+            {"role": "system", "content": shared_prefix_text},
             {
                 "role": "user",
-                "content": shared_prefix_text + "\n\nAcknowledge receipt with OK.",
-            }
+                "content": "Warmup check: confirm the shared system context above is loaded by replying OK.",
+            },
         ]
         return {
             "shared_prefix_text": shared_prefix_text,

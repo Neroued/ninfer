@@ -37,66 +37,49 @@ async def _warm_shared_anchor(
     model_id: str,
     shared_prefix_text: str,
     dp_size: int,
-    target_hit_ratio: float,
     tag: str,
     timeout_s: float,
-) -> tuple[bool, str, float]:
-    """Promotes SharedAnchor checkpoints across all DP replicas via multi-wave distinct-tail warmup.
+) -> tuple[bool, str]:
+    """Seeds the shared `system` context across all DP replicas in a single warmup wave.
 
-    Hybrid linear-attention models require >=2 diverging hits on a prefix branch node before
-    pinning an exact 64-token recurrent state checkpoint; otherwise hits fall back to coarse
-    periodic strides. Runs up to 3 concurrent waves of max(2, 2 * dp_size) requests with
-    distinct tiny tails until every request meets the target hit threshold.
+    Because the shared prefix sits in a leading `system` message, model frontends emit
+    `is_system_or_tools_end=true` and the engine pins a Tier-A `SharedAnchor` checkpoint
+    at the exact 64-token boundary on this first warmup wave—so subsequent measured requests
+    hit immediately without multi-wave probing.
     """
-    warm_cc = max(2, 2 * max(1, int(dp_size)))
-    min_required_hit = max(0.0, min(0.985, target_hit_ratio - 0.015))
-    best_min_hit = 0.0
-
-    for wave_idx in range(3):
-        await wait_server_drained(client)
-        payloads = []
-        for lane in range(warm_cc):
-            tail = (
-                f"\n\nWarmup-Anchor-Probe: {tag}-w{wave_idx}-l{lane} "
-                f"salt={wave_idx * 997 + lane * 37}\nAcknowledge receipt with OK."
-            )
-            payloads.append(
+    warm_cc = max(1, int(dp_size))
+    await wait_server_drained(client)
+    payloads = [
+        {
+            "model": model_id,
+            "messages": [
+                {"role": "system", "content": shared_prefix_text},
                 {
-                    "model": model_id,
-                    "messages": [{"role": "user", "content": shared_prefix_text + tail}],
-                    "max_tokens": 1,
-                    "ignore_eos": True,
-                    "chat_template_kwargs": build_chat_template_kwargs(False),
-                    **build_sampling_params("greedy", seed=10 + wave_idx * 100 + lane),
-                }
-            )
-        res_list = await asyncio.gather(
-            *(client.stream_chat_completion(p, timeout_s=timeout_s) for p in payloads)
+                    "role": "user",
+                    "content": (
+                        f"Warmup check ({tag}, replica-probe {lane}): confirm the shared "
+                        "system context above is loaded by replying OK."
+                    ),
+                },
+            ],
+            "max_tokens": 1,
+            "ignore_eos": True,
+            "chat_template_kwargs": build_chat_template_kwargs(False),
+            **build_sampling_params("greedy", seed=10 + lane),
+        }
+        for lane in range(warm_cc)
+    ]
+    res_list = await asyncio.gather(
+        *(client.stream_chat_completion(p, timeout_s=timeout_s) for p in payloads)
+    )
+    bad = [r for r in res_list if r.http_status != 200 or r.error]
+    if bad:
+        return (
+            False,
+            f"prefix system warmup failed on {len(bad)}/{warm_cc} requests",
         )
-        bad = [r for r in res_list if r.http_status != 200 or r.error]
-        if bad:
-            return (
-                False,
-                f"prefix anchor warmup wave {wave_idx} failed on {len(bad)}/{warm_cc} requests",
-                best_min_hit,
-            )
-        ratios: list[float] = []
-        for r in res_list:
-            toks = (r.ninfer_metrics or {}).get("tokens") or {}
-            pt = int(toks.get("prompt") or 0)
-            ct = int(toks.get("cached_prompt") or 0)
-            if pt > 0:
-                ratios.append(ct / pt)
-        min_hit = min(ratios) if ratios else 0.0
-        best_min_hit = max(best_min_hit, min_hit)
-        _log(
-            f"anchor warmup [{tag}] wave={wave_idx} cc={warm_cc}: "
-            f"min_hit={min_hit * 100:.2f}% (target>={min_required_hit * 100:.1f}%)"
-        )
-        if wave_idx >= 1 and min_hit >= min_required_hit:
-            break
-
-    return True, "", best_min_hit
+    _log(f"system prefix warmup [{tag}]: seeded {warm_cc} replica(s) in 1 wave")
+    return True, ""
 
 
 async def run_sla_prefill_suite(
@@ -177,15 +160,14 @@ async def run_sla_prefill_suite(
             base_seed=4001 + idx * 100,
         )
 
-        # Promote SharedAnchor checkpoint once per (target_isl, hit_pct) across all replicas.
+        # Seed leading `system` SharedAnchor once per (target_isl, hit_pct) in 1 warmup wave.
         anchor_key = (target_isl, hit_pct)
         if hit_ratio > 0.0 and built.get("shared_prefix_text") and anchor_key not in warmed_anchors:
-            ok_w, err_w, _ = await _warm_shared_anchor(
+            ok_w, err_w = await _warm_shared_anchor(
                 client,
                 model_id=model_id,
                 shared_prefix_text=str(built["shared_prefix_text"]),
                 dp_size=dp_size,
-                target_hit_ratio=0.98,
                 tag=f"pf-L{target_isl}-H{hit_pct}",
                 timeout_s=timeout_s,
             )
@@ -377,14 +359,13 @@ async def run_sla_decode_suite(
             base_seed=5001 + idx * 1000,
         )
 
-        # Promote SharedAnchor checkpoint once across ALL DP replicas so >=99.9% hits cleanly.
+        # Seed leading `system` SharedAnchor once across all DP replicas in 1 warmup wave.
         if prefix_hit_ratio > 0.0 and built.get("shared_prefix_text") and not anchor_warmed:
-            ok_w, err_w, _ = await _warm_shared_anchor(
+            ok_w, err_w = await _warm_shared_anchor(
                 client,
                 model_id=model_id,
                 shared_prefix_text=str(built["shared_prefix_text"]),
                 dp_size=dp_size,
-                target_hit_ratio=prefix_hit_ratio,
                 tag=f"dec-L{target_isl}",
                 timeout_s=timeout_s,
             )

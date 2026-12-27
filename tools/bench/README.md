@@ -85,7 +85,7 @@ python3 -m unittest -v tools/bench/serve/test_serve_bench.py
 ### Track B (`--track sla`)
 
 - **`sla_prefill`**: High-hit business SLA (`110K @ 0.93` with strict server-reported hit-ratio verification) plus cold sweeps (`8K / 32K / 110K @ 0.0`, `max_tokens=1`), reporting total and per-rank computed prefill throughput, effective input throughput, and TTFT p50/p95.
-- **`sla_decode`**: Long-context simultaneous decode waves (`ISL = 112,640`, `decode = 224`, `ignore_eos=true`) with multi-wave `SharedAnchor` prefix warmup and exact global `decode_by_batch[CC]` lookup, reporting `step_ms`, `cadence_ms`, `norm_tps` (total & per rank), `norm_TPOT` with optional SLA `PASS`/`FAIL`, alongside real measured throughput and wave acceptance.
+- **`sla_decode`**: Long-context simultaneous decode waves (`ISL = 112,640`, `decode = 224`, `ignore_eos=true`) using a leading `system` shared context for single-wave `SharedAnchor` warmup and exact global `decode_by_batch[CC]` lookup, reporting `step_ms`, `cadence_ms`, `norm_tps` (total & per rank), `norm_TPOT` with optional SLA `PASS`/`FAIL`, alongside real measured throughput and wave acceptance.
 - **`sla_drift`**: Multi-stage real domain shift (`code -> math`, built-in or `--domain-file domain=/path`) evaluating online `EPLB` dynamic convergence.
 
 ## Artifacts

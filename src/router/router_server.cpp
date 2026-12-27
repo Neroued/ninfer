@@ -183,8 +183,10 @@ struct RouterRuntime::Impl {
         Binding binding;
         std::uint32_t max_context_tokens = 0;
         std::uint32_t replica_count      = 1;
+        Hash128 kv_abi_fingerprint{};
+        std::size_t kv_bytes_per_block   = 0;
+        std::size_t state_bytes          = 0;
         bool rejected                    = false;
-        std::atomic<std::uint32_t> next_replica_rr{0};
         std::atomic<bool> hello_received{false};
         router::ReplicaTelemetry initial_telemetry;
         std::vector<std::byte> pd_layout_blob{};
@@ -233,9 +235,12 @@ struct RouterRuntime::Impl {
         std::uint32_t effective_output  = 0;
         std::uint64_t last_heartbeat_ns = 0;
         std::vector<protocol::CanonicalStreamDelta> first_deltas;
-        std::uint32_t block_tokens = 64;
-        std::size_t est_kv_bytes   = 0;
-        std::size_t import_bytes   = 0;
+        std::uint32_t block_tokens        = 64;
+        std::size_t bytes_per_kv_block    = 0;
+        std::size_t state_bytes           = 0;
+        std::size_t est_kv_bytes          = 0;
+        std::size_t decode_reserved_bytes = 0;
+        std::size_t import_bytes          = 0;
         std::optional<Hash128> warming_key{};
         std::vector<Hash128> prefix_keys{};
         std::vector<Hash128> alt_prefix_keys{};
@@ -288,7 +293,8 @@ struct RouterRuntime::Impl {
                              Binding model_binding, std::shared_ptr<net::ResponseStream> st,
                              HttpApi http_api, std::vector<net::HttpHeader> hdrs, std::string tp,
                              std::string rid, std::int64_t ts, router::RouteDecision rdec,
-                             std::uint32_t btoks, std::size_t kv_b, std::optional<Hash128> wk,
+                             std::uint32_t btoks, std::size_t bpb, std::size_t st_b,
+                             std::size_t kv_b, std::optional<Hash128> wk,
                              std::vector<Hash128> pkeys, std::vector<Hash128> alt_pkeys,
                              std::vector<Hash128> mmh)
             : req_seq(seq), creq(std::move(req)), prepared(std::move(pp)), decoder(std::move(dec)),
@@ -297,7 +303,8 @@ struct RouterRuntime::Impl {
               emitter(creq.api, resp_id, creq.model, created_ts, creq.include_usage),
               decision(std::move(rdec)),
               prompt_tok_n(static_cast<std::uint32_t>(prepared.token_ids.size())),
-              block_tokens(btoks), est_kv_bytes(kv_b), warming_key(wk),
+              block_tokens(btoks), bytes_per_kv_block(bpb), state_bytes(st_b), est_kv_bytes(kv_b),
+              warming_key(wk),
               prefix_keys(std::move(pkeys)), alt_prefix_keys(std::move(alt_pkeys)),
               mm_hashes(std::move(mmh)), api(std::move(http_api)),
               binding(std::move(model_binding)) {
@@ -643,13 +650,33 @@ struct RouterRuntime::Impl {
         return it != peers.end() && it->second == peer;
     }
 
+    void rebuild_model_prefix_abis_locked(const std::string& model_id) {
+        SmallVector<Hash128, 2> active;
+        for (const auto& [_, p] : peers) {
+            if (!p->binding || p->binding->model_id != model_id) continue;
+            if (p->kv_abi_fingerprint == Hash128{}) continue;
+            if (std::find(active.begin(), active.end(), p->kv_abi_fingerprint) == active.end()) {
+                active.push_back(p->kv_abi_fingerprint);
+            }
+        }
+        if (active.empty()) {
+            model_prefix_abis.erase(model_id);
+        } else {
+            model_prefix_abis[model_id] = std::move(active);
+        }
+    }
+
     void retire_peer_locked(const std::shared_ptr<WorkerPeer>& peer) {
         peers.erase(peer->ep.instance_id);
         (void)replica_router.remove_instance(peer->ep.instance_id);
-        if (peer->binding && std::ranges::none_of(peers, [&](const auto& entry) {
-                return entry.second->binding == peer->binding;
-            })) {
-            models.erase(peer->binding->model_id);
+        if (peer->binding) {
+            const std::string mid = peer->binding->model_id;
+            rebuild_model_prefix_abis_locked(mid);
+            if (std::ranges::none_of(peers, [&](const auto& entry) {
+                    return entry.second->binding == peer->binding;
+                })) {
+                models.erase(mid);
+            }
         }
     }
 
@@ -712,28 +739,30 @@ struct RouterRuntime::Impl {
                     throw std::invalid_argument("inconsistent mux pool identity for " + id);
                 return;
             }
-            first_hello              = true;
-            peer->identity           = identity;
-            peer->max_context_tokens = h.max_context_tokens;
-            peer->replica_count      = std::max(1U, h.replica_count);
-            peer->pd_layout_blob     = h.pd_layout_blob;
-            peer->pd_transport_caps_blob     = h.pd_transport_caps_blob;
-            auto endpoint            = peer->ep;
-            endpoint.model_id        = model_id;
+            first_hello                  = true;
+            peer->identity               = identity;
+            peer->max_context_tokens     = h.max_context_tokens;
+            peer->replica_count          = std::max(1U, h.replica_count);
+            peer->kv_abi_fingerprint     = h.kv_abi_fingerprint;
+            peer->kv_bytes_per_block     = static_cast<std::size_t>(h.kv_bytes_per_block);
+            peer->state_bytes            = static_cast<std::size_t>(h.state_bytes);
+            peer->pd_layout_blob         = h.pd_layout_blob;
+            peer->pd_transport_caps_blob = h.pd_transport_caps_blob;
+            auto endpoint                = peer->ep;
+            endpoint.model_id            = model_id;
             if (h.kv_abi_fingerprint != Hash128{}) {
                 endpoint.kv_abi_fingerprint = h.kv_abi_fingerprint;
-                auto& abis                  = model_prefix_abis[model_id];
-                if (std::find(abis.begin(), abis.end(), h.kv_abi_fingerprint) == abis.end()) {
-                    abis.push_back(h.kv_abi_fingerprint);
-                }
             }
             if (h.logical_abi_fingerprint != Hash128{}) {
                 endpoint.logical_abi_fingerprint = h.logical_abi_fingerprint;
             }
+            endpoint.kv_bytes_per_block   = peer->kv_bytes_per_block;
+            endpoint.state_bytes          = peer->state_bytes;
             endpoint.locality             = h.locality;
             endpoint.coupled_ep_domain_id = h.coupled_ep_domain_id;
             models[model_id]              = binding;
             peer->binding                 = std::move(binding);
+            rebuild_model_prefix_abis_locked(model_id);
             (void)replica_router.register_instance(std::move(endpoint), peer->initial_telemetry);
             peer->hello_received.store(true, std::memory_order_release);
         }
@@ -1147,8 +1176,9 @@ struct RouterRuntime::Impl {
             s.import_outstanding = false;
         }
         if (s.decode_reserved) {
-            replica_router.release_decode(s.decision.decode_slot, s.est_kv_bytes);
-            s.decode_reserved = false;
+            replica_router.release_decode(s.decision.decode_slot, s.decode_reserved_bytes);
+            s.decode_reserved       = false;
+            s.decode_reserved_bytes = 0;
         }
         finish_export(s, allow_normal_lease_release);
     }
@@ -1304,6 +1334,7 @@ struct RouterRuntime::Impl {
         rreq.model_id               = s.creq.model;
         rreq.prompt_tokens          = s.prompt_tok_n;
         rreq.block_tokens           = s.block_tokens;
+        rreq.bytes_per_kv_block     = s.bytes_per_kv_block;
         rreq.estimated_kv_bytes     = s.est_kv_bytes;
         rreq.prefix_keys            = s.prefix_keys;
         rreq.alt_prefix_keys        = s.alt_prefix_keys;
@@ -1351,8 +1382,9 @@ struct RouterRuntime::Impl {
         if (is_pd && late_bind) {
             const auto lb = replica_router.route(make_route_request(*s, s->decision.prefill_slot));
             if (lb.mode == router::RouteMode::DisaggregatedPd) {
-                s->decision.decode_slot        = lb.decode_slot;
-                s->decision.decode_instance_id = lb.decode_instance_id;
+                s->decision.decode_slot          = lb.decode_slot;
+                s->decision.decode_instance_id   = lb.decode_instance_id;
+                s->decision.decode_cached_blocks = lb.decode_cached_blocks;
             } else {
                 // Keep previous candidate only if not excluded.
                 if (std::find(s->excluded_decode_slots.begin(), s->excluded_decode_slots.end(),
@@ -1378,10 +1410,11 @@ struct RouterRuntime::Impl {
                 auto alt_peer = find_peer(alt.decode_instance_id, s->binding);
                 if (alt_peer && alt_peer->pool) {
                     if (auto alt_sess = alt_peer->pool->pick_session()) {
-                        s->decision.decode_slot        = alt.decode_slot;
-                        s->decision.decode_instance_id = alt.decode_instance_id;
-                        s->decode_peer                 = std::move(alt_peer);
-                        dsess                          = std::move(alt_sess);
+                        s->decision.decode_slot          = alt.decode_slot;
+                        s->decision.decode_instance_id   = alt.decode_instance_id;
+                        s->decision.decode_cached_blocks = alt.decode_cached_blocks;
+                        s->decode_peer                   = std::move(alt_peer);
+                        dsess                            = std::move(alt_sess);
                     }
                 }
             }
@@ -1419,8 +1452,28 @@ struct RouterRuntime::Impl {
                                            std::nullopt, s->dispatch);
             s->prefill_reserved = true;
         }
-        s->import_bytes = is_pd ? s->est_kv_bytes : 0;
-        replica_router.reserve_decode(s->decision.decode_slot, s->est_kv_bytes, s->import_bytes);
+        const std::uint32_t bt = std::max<std::uint32_t>(1U, s->block_tokens);
+        const std::uint32_t total_blocks = (s->prompt_tok_n + bt - 1U) / bt;
+        const std::uint32_t uncached_dec_blocks =
+            total_blocks > s->decision.decode_cached_blocks
+                ? (total_blocks - s->decision.decode_cached_blocks)
+                : 0U;
+        const std::size_t dec_bpb =
+            s->decode_peer->kv_bytes_per_block > 0 ? s->decode_peer->kv_bytes_per_block
+                                                   : s->bytes_per_kv_block;
+        const std::size_t dec_state =
+            s->decode_peer->state_bytes > 0 ? s->decode_peer->state_bytes : s->state_bytes;
+        const std::size_t xfer_bpb =
+            std::max(s->prefill_peer ? s->prefill_peer->kv_bytes_per_block : std::size_t{0},
+                     dec_bpb);
+        const std::size_t xfer_state =
+            std::max(s->prefill_peer ? s->prefill_peer->state_bytes : std::size_t{0}, dec_state);
+        s->decode_reserved_bytes =
+            static_cast<std::size_t>(uncached_dec_blocks) * dec_bpb + dec_state;
+        s->import_bytes =
+            is_pd ? (static_cast<std::size_t>(uncached_dec_blocks) * xfer_bpb + xfer_state) : 0;
+        replica_router.reserve_decode(s->decision.decode_slot, s->decode_reserved_bytes,
+                                      s->import_bytes);
         s->decode_reserved    = true;
         s->import_outstanding = (s->import_bytes > 0);
         s->import_start_ns    = now_ns;
@@ -1477,10 +1530,8 @@ struct RouterRuntime::Impl {
                 dreq.prefill_transport_caps_blob = s->prefill_peer->pd_transport_caps_blob;
             }
         }
-        if (const std::uint32_t rcnt = s->decode_peer->replica_count; rcnt > 1U) {
-            dreq.target_replica_id =
-                s->decode_peer->next_replica_rr.fetch_add(1U, std::memory_order_relaxed) % rcnt;
-        }
+        // Leave target_replica_id unset so multi-replica workers select the optimal internal
+        // replica using exact per-replica Radix prefix hits and non-evictable KV pressure.
 
         if (is_pd) {
             const auto send_ns = steady_now_ns();
@@ -1503,8 +1554,9 @@ struct RouterRuntime::Impl {
                 s->import_outstanding = false;
             }
             if (s->decode_reserved) {
-                replica_router.release_decode(s->decision.decode_slot, s->est_kv_bytes);
-                s->decode_reserved = false;
+                replica_router.release_decode(s->decision.decode_slot, s->decode_reserved_bytes);
+                s->decode_reserved       = false;
+                s->decode_reserved_bytes = 0;
             }
             if (is_pd && s->decode_retries < 2U) {
                 s->excluded_decode_slots.push_back(s->decision.decode_slot);
@@ -1575,10 +1627,7 @@ struct RouterRuntime::Impl {
         // Leave decode_instance_id = 0 for true Phase-2 Late-Bind (bound via BindLeasePeer).
         preq.decode_instance_id = 0;
         preq.decode_epoch       = 0;
-        if (const std::uint32_t rcnt = s->prefill_peer->replica_count; rcnt > 1U) {
-            preq.target_replica_id =
-                s->prefill_peer->next_replica_rr.fetch_add(1U, std::memory_order_relaxed) % rcnt;
-        }
+        // Leave target_replica_id unset so multi-replica Prefill workers place via EngineCore.
 
         if (!psess->send_frame(psid, net::MuxTag::PrefillRequest,
                                serve::encode_mux_prefill_req(preq))) {
@@ -1757,8 +1806,10 @@ struct RouterRuntime::Impl {
                         s->import_outstanding = false;
                     }
                     if (s->decode_reserved) {
-                        replica_router.release_decode(s->decision.decode_slot, s->est_kv_bytes);
-                        s->decode_reserved = false;
+                        replica_router.release_decode(s->decision.decode_slot,
+                                                      s->decode_reserved_bytes);
+                        s->decode_reserved       = false;
+                        s->decode_reserved_bytes = 0;
                     }
                     imports.erase(s->lease_key());
                     s->excluded_decode_slots.push_back(s->decision.decode_slot);
@@ -1840,8 +1891,10 @@ struct RouterRuntime::Impl {
                 else if (!s->manifest.expanded_prompt_tokens.empty())
                     s->prompt_tok_n =
                         static_cast<std::uint32_t>(s->manifest.expanded_prompt_tokens.size());
-                s->est_kv_bytes =
-                    std::max<std::size_t>(4096, static_cast<std::size_t>(s->prompt_tok_n) * 1024);
+                const std::uint32_t bt = std::max<std::uint32_t>(1U, s->block_tokens);
+                const std::uint32_t tb = (s->prompt_tok_n + bt - 1U) / bt;
+                s->est_kv_bytes = std::max<std::size_t>(
+                    4096, static_cast<std::size_t>(tb) * s->bytes_per_kv_block + s->state_bytes);
                 s->effective_output =
                     output_capacity(s->creq, s->prepared, s->max_context, s->prompt_tok_n);
             } catch (const RequestError& e) {
@@ -2251,6 +2304,17 @@ struct RouterRuntime::Impl {
         return limit;
     }
 
+    std::pair<std::size_t, std::size_t> kv_geometry_locked(const Binding& binding) const {
+        std::size_t max_bpb   = 0;
+        std::size_t max_state = 0;
+        for (const auto& [_, peer] : peers) {
+            if (peer->binding != binding) continue;
+            max_bpb   = std::max(max_bpb, peer->kv_bytes_per_block);
+            max_state = std::max(max_state, peer->state_bytes);
+        }
+        return {max_bpb, max_state};
+    }
+
     void handle_http(net::HttpRequest req, std::shared_ptr<net::ResponseStream> stream) {
         const HttpApi api(req.path);
         if (req.method == "GET" && req.path == "/health") {
@@ -2455,6 +2519,8 @@ struct RouterRuntime::Impl {
         Binding binding;
         std::uint32_t context          = 0;
         std::uint32_t effective_output = 0;
+        std::size_t kv_bpb             = 0;
+        std::size_t kv_state_bytes     = 0;
         SmallVector<Hash128, 2> prefix_abis;
         bool known                     = creq.model.empty();
         {
@@ -2467,6 +2533,7 @@ struct RouterRuntime::Impl {
             if (auto it = models.find(creq.model); it != models.end()) {
                 binding = it->second;
                 context = context_limit_locked(binding);
+                std::tie(kv_bpb, kv_state_bytes) = kv_geometry_locked(binding);
                 if (auto ait = model_prefix_abis.find(creq.model); ait != model_prefix_abis.end()) {
                     prefix_abis = ait->second;
                 }
@@ -2530,7 +2597,12 @@ struct RouterRuntime::Impl {
         mm_hashes.reserve(prepared.mm_tags.size());
         for (const auto& t : prepared.mm_tags) mm_hashes.push_back(t.mm_hash);
 
-        const std::size_t est_kv_bytes   = std::max<std::size_t>(4096, prepared.token_ids.size() * 1024);
+        const std::size_t eff_bpb =
+            kv_bpb > 0 ? kv_bpb : std::max<std::size_t>(4096, static_cast<std::size_t>(block_toks) * 1024);
+        const std::size_t total_blocks =
+            block_toks > 0 ? (prepared.token_ids.size() + block_toks - 1U) / block_toks : 0;
+        const std::size_t est_kv_bytes =
+            std::max<std::size_t>(4096, total_blocks * eff_bpb + kv_state_bytes);
 
         const std::uint64_t rseq = next_req_seq.fetch_add(1, std::memory_order_relaxed);
         const std::string resp_id =
@@ -2544,8 +2616,8 @@ struct RouterRuntime::Impl {
         auto sess = std::make_shared<RoutedRequestSession>(
             rseq, std::move(creq), std::move(prepared), std::move(decoder), binding,
             std::move(stream), api, thdrs, http_req.trace.traceparent, resp_id, now_ts,
-            router::RouteDecision{}, block_toks, est_kv_bytes, warming_key, std::move(prefix_keys),
-            std::move(alt_prefix_keys), std::move(mm_hashes));
+            router::RouteDecision{}, block_toks, eff_bpb, kv_state_bytes, est_kv_bytes, warming_key,
+            std::move(prefix_keys), std::move(alt_prefix_keys), std::move(mm_hashes));
 
         sess->max_context      = context;
         sess->effective_output = effective_output;
@@ -2605,6 +2677,7 @@ void RouterRuntime::stop() {
         }
         impl_->peers.clear();
         impl_->models.clear();
+        impl_->model_prefix_abis.clear();
         impl_->configured_workers.clear();
     }
     for (auto& p : all) {

@@ -693,11 +693,14 @@ struct ServingRuntime::Impl {
         h.frontend_family      = frontend->family_name();
         h.sampling_defaults    = config.engine.model_spec.sampling_defaults;
         h.vocab_size            = config.engine.model_spec.vocab_size;
-        h.kv_abi_fingerprint      = engine_rt.context_schema().kv_abi_fingerprint;
-        h.logical_abi_fingerprint = engine_rt.context_schema().logical_abi_fingerprint;
+        const auto& sc            = engine_rt.context_schema();
+        h.kv_abi_fingerprint      = sc.kv_abi_fingerprint;
+        h.logical_abi_fingerprint = sc.logical_abi_fingerprint;
         h.locality             = config.locality;
         h.coupled_ep_domain_id  = config.coupled_ep_domain_id;
-        h.block_tokens          = engine_rt.context_schema().block_tokens;
+        h.block_tokens          = sc.block_tokens;
+        h.kv_bytes_per_block    = sc.device_paged_bytes_per_block + sc.host_direct_bytes_per_block;
+        h.state_bytes           = sc.device_state_bytes;
         h.tokenizer_json        = config.frontend_bootstrap.tokenizer_json;
         h.tokenizer_config_json = config.frontend_bootstrap.tokenizer_config_json;
         h.chat_template_jinja   = config.frontend_bootstrap.chat_template_jinja;

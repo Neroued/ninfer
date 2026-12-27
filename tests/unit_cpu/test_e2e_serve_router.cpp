@@ -3856,3 +3856,185 @@ TEST_CASE("Router auto-discovers worker model IDs when model_id is omitted and r
     w_a->stop();
     w_b->stop();
 }
+
+TEST_CASE("MuxHello preserves KV block geometry and Router delegates multi-replica placement to engine") {
+    // 1. Wire round-trip check for MuxHello KV block geometry fields.
+    serve::MuxHello hello;
+    hello.instance_id        = "w-geom";
+    hello.frontend_family    = "qwen";
+    hello.model_id           = "qwen3-test";
+    hello.block_tokens       = 64;
+    hello.kv_bytes_per_block = 3ULL * 1024 * 1024;
+    hello.state_bytes        = 16ULL * 1024 * 1024;
+    const auto decoded       = serve::decode_mux_hello(serve::encode_mux_hello(hello));
+    CHECK(decoded.kv_bytes_per_block == hello.kv_bytes_per_block);
+    CHECK(decoded.state_bytes == hello.state_bytes);
+
+    // 2. Coupled 2-replica Unified worker behind Router: repeated identical prompts must hit the
+    //    same warm replica via EngineCore::choose_replica() instead of blind round-robin misses.
+    auto scfg = make_serve_cfg("u-dp2", 81, ServingRole::Unified, "qwen3-test");
+    model::ParallelConfig pcfg;
+    pcfg.dp_size                     = 2;
+    pcfg.ep_size                     = 2; // Coupled 2-replica domain (replica_count == 2).
+    scfg.engine.topology             = model::build_topology(pcfg);
+    scfg.engine.enable_prefix_cache  = true;
+    scfg.engine.enable_decode_overlap = false;
+    scfg.frontend_bootstrap.tokenizer_json        = make_byte_bpe_tokenizer_json();
+    scfg.frontend_bootstrap.tokenizer_config_json = "{}";
+    scfg.frontend_bootstrap.chat_template_jinja   = "{{ messages[0].content }}";
+    scfg.frontend_bootstrap.eos_token_ids         = {256};
+
+    ScriptedCpuBackend backend("OK");
+    frontend::TextFrontendConfig fe_cfg;
+    fe_cfg.model_id             = "qwen3-test";
+    fe_cfg.chat_template_source = scfg.frontend_bootstrap.chat_template_jinja;
+    fe_cfg.tokenizer            = std::make_shared<text::Tokenizer>(
+        text::TokenizerResources{scfg.frontend_bootstrap.tokenizer_json, "{}", {}});
+    serve::ServingRuntime worker(
+        scfg, backend, frontend::FrontendRegistry::instance().get("qwen").create(fe_cfg));
+    worker.start();
+
+    auto rcfg                       = test_router_config();
+    rcfg.model_id                   = "qwen3-test";
+    rcfg.require_frontend_bootstrap = true;
+    router::RouterRuntime router(rcfg);
+    router.start();
+    router.register_worker(
+        {"u-dp2", 1, "127.0.0.1", worker.port(), ServingRole::Unified, "qwen3-test", {}, {}, 0, ""});
+    REQUIRE(wait_until([&] { return router.ready(); }));
+
+    // Verify MuxHello KV block geometry propagated into ReplicaRouter snapshot.
+    {
+        const auto snap = router.replica_router().snapshot();
+        REQUIRE(snap->replicas.size() == 1U);
+        CHECK(snap->replicas.front().endpoint.kv_bytes_per_block == 65536U);
+    }
+
+    const std::string prompt(64, 'A'); // 4 blocks (block_tokens = 16).
+    const std::string body =
+        std::string(R"({"model":"qwen3-test","max_tokens":2,"messages":[{"role":"user","content":")") +
+        prompt + R"("}]})";
+
+    for (int i = 0; i < 4; ++i) {
+        const auto resp = http_call(router.port(), "POST", "/v1/chat/completions", body);
+        REQUIRE(resp.status == 200);
+        const auto doc = json::Doc::parse(resp.body);
+        const auto cached =
+            doc.root().ptr("/usage/prompt_tokens_details/cached_tokens").try_u64().value_or(0);
+        if (i == 0) {
+            CHECK(cached == 0U);
+        } else {
+            // Blind round-robin would miss on i==1 (and every alternate replica); EngineCore
+            // replica-aware placement hits the warm replica on every repeat call!
+            CHECK(cached >= 48U);
+        }
+    }
+
+    router.stop();
+    worker.stop();
+}
+
+TEST_CASE("Router prunes retired worker KV ABIs across rolling upgrades so live prefix routing stays active") {
+    auto make_tagged_worker = [](const std::string& id, std::uint64_t nid, std::uint32_t abi_tag,
+                                 ScriptedCpuBackend& backend) {
+        auto scfg = make_serve_cfg(id, nid, ServingRole::Unified, "qwen3-roll");
+        context::ContextSchema raw;
+        raw.model_id     = "e2e_roll";
+        raw.kv_abi_tag   = abi_tag;
+        raw.paged_tracks = {{"kv", context::TrackResidency::DeviceResident, 16, 0, 256, {}, 65536}};
+        scfg.engine.model_spec.context_schema         = context::compile_schema(raw);
+        scfg.engine.enable_prefix_cache               = true;
+        scfg.engine.enable_decode_overlap             = false;
+        scfg.telemetry_interval_ms                    = 25;
+        scfg.frontend_bootstrap.tokenizer_json        = make_byte_bpe_tokenizer_json();
+        scfg.frontend_bootstrap.tokenizer_config_json = "{}";
+        scfg.frontend_bootstrap.chat_template_jinja   = "{{ messages[0].content }}";
+        scfg.frontend_bootstrap.eos_token_ids         = {256};
+
+        frontend::TextFrontendConfig fe_cfg;
+        fe_cfg.model_id             = "qwen3-roll";
+        fe_cfg.chat_template_source = scfg.frontend_bootstrap.chat_template_jinja;
+        fe_cfg.tokenizer            = std::make_shared<text::Tokenizer>(
+            text::TokenizerResources{scfg.frontend_bootstrap.tokenizer_json, "{}", {}});
+        auto srv = std::make_unique<serve::ServingRuntime>(
+            scfg, backend, frontend::FrontendRegistry::instance().get("qwen").create(fe_cfg));
+        srv->start();
+        return srv;
+    };
+
+    auto rcfg                       = test_router_config();
+    rcfg.model_id                   = "qwen3-roll";
+    rcfg.require_frontend_bootstrap = true;
+    router::RouterRuntime router(rcfg);
+    router.start();
+
+    // Roll through two retired KV ABIs (tags 1 and 2) before bringing up tag 3 workers.
+    {
+        ScriptedCpuBackend b1("1");
+        auto w1 = make_tagged_worker("w-old-1", 91, 1U, b1);
+        router.register_worker(
+            {"w-old-1", 1, "127.0.0.1", w1->port(), ServingRole::Unified, "qwen3-roll", {}, {}, 0, ""});
+        REQUIRE(wait_until([&] { return router.ready(); }));
+        REQUIRE(router.remove_worker("w-old-1"));
+        w1->stop();
+    }
+    {
+        ScriptedCpuBackend b2("2");
+        auto w2 = make_tagged_worker("w-old-2", 92, 2U, b2);
+        router.register_worker(
+            {"w-old-2", 1, "127.0.0.1", w2->port(), ServingRole::Unified, "qwen3-roll", {}, {}, 0, ""});
+        REQUIRE(wait_until([&] { return router.ready(); }));
+        REQUIRE(router.remove_worker("w-old-2"));
+        w2->stop();
+    }
+
+    // Now register cold w-cold FIRST (wins tie-break by lower slot_id) and warm w-warm SECOND,
+    // both on KV ABI tag 3. Warm w-warm directly so its PrefixDelta reaches Router.
+    ScriptedCpuBackend bcold("COLD"), bwarm("WARM");
+    auto w_cold = make_tagged_worker("w-cold", 93, 3U, bcold);
+    auto w_warm = make_tagged_worker("w-warm", 94, 3U, bwarm);
+    router.register_worker(
+        {"w-cold", 1, "127.0.0.1", w_cold->port(), ServingRole::Unified, "qwen3-roll", {}, {}, 0, ""});
+    router.register_worker(
+        {"w-warm", 1, "127.0.0.1", w_warm->port(), ServingRole::Unified, "qwen3-roll", {}, {}, 0, ""});
+    auto both_idle_and_funded = [&] {
+        const auto snap = router.replica_router().snapshot();
+        if (!router.ready() || snap->replicas.size() != 2U) return false;
+        for (const auto& r : snap->replicas) {
+            if (!r.telemetry.healthy || r.telemetry.device_avail_bytes == 0U ||
+                r.telemetry.active_requests != 0U) {
+                return false;
+            }
+        }
+        return true;
+    };
+    REQUIRE(wait_until(both_idle_and_funded));
+
+    const std::string prompt(64, 'Z'); // 4 blocks.
+    const std::string body =
+        std::string(R"({"model":"qwen3-roll","max_tokens":4,"messages":[{"role":"user","content":")") +
+        prompt + R"("}]})";
+    REQUIRE(http_call(w_warm->port(), "POST", "/v1/chat/completions", body).status == 200);
+    REQUIRE(wait_until([&] {
+        if (router.replica_router().prefix_index().total_entries() < 3U) return false;
+        if (!both_idle_and_funded()) return false;
+        const auto snap = router.replica_router().snapshot();
+        for (const auto& r : snap->replicas) {
+            if (r.endpoint.instance_id == "w-warm") {
+                return r.telemetry.device_evictable_bytes > 0U;
+            }
+        }
+        return false;
+    }));
+
+    // Router must score tag-3 prefix keys (not stale tags 1 & 2) and route to w-warm ("WARM").
+    const auto routed = http_call(router.port(), "POST", "/v1/chat/completions", body);
+    REQUIRE(routed.status == 200);
+    const auto doc = json::Doc::parse(routed.body);
+    CHECK(doc.root().ptr("/choices/0/message/content").as_string() == "WARM");
+    CHECK(doc.root().ptr("/usage/prompt_tokens_details/cached_tokens").try_u64().value_or(0) >= 48U);
+
+    router.stop();
+    w_cold->stop();
+    w_warm->stop();
+}

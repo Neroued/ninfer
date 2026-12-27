@@ -224,6 +224,8 @@ struct MuxHello {
     std::string default_chat_template_kwargs_json{};
     protocol::ToolStrictLevel tool_strict_level = protocol::ToolStrictLevel::Auto;
     Hash128 logical_abi_fingerprint{};
+    std::uint64_t kv_bytes_per_block = 0;
+    std::uint64_t state_bytes        = 0;
 };
 
 // The optional trailing prefill_ms_per_token follows all dispatch acknowledgements.

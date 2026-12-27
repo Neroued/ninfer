@@ -67,6 +67,8 @@ struct DiscoveredEndpoint {
     std::uint32_t coupled_ep_domain_id = 0;
     std::string length_pool_tag;
     Hash128 logical_abi_fingerprint{};
+    std::size_t kv_bytes_per_block = 0;
+    std::size_t state_bytes        = 0;
 };
 
 // Thin pluggable discovery seam (default StaticDiscoveryProvider; zero mandatory external daemon).

@@ -610,4 +610,66 @@ TEST_CASE("ReplicaRouter balances DirectUnified bursts across unified workers vi
     CHECK(dec_after.decode_slot == s0);
 }
 
+TEST_CASE("ReplicaRouter uses per-endpoint KV block geometry for heterogeneous PP/DP gating and Decode Prefix-Delta transfer cost") {
+    ReplicaRouterConfig rcfg;
+    rcfg.default_intra_clique_bw_bpms = 1.0 * 1024.0 * 1024.0; // 1 MiB/ms so 16 MiB delta = 16 ms
+    rcfg.decode_active_load_weight_ms = 4.0;
+    rcfg.optimistic_budget_scale      = 1.0;
+    ReplicaRouter router(rcfg);
+
+    // PP4-like Prefill stage: 1 MiB/block + 2 MiB state, tight 8 MiB arena (fits 4 blocks + state = 6 MiB,
+    // would fail if gated using full-model 4 MiB/block = 16 MiB).
+    ReplicaTelemetry p_tel;
+    p_tel.healthy                 = true;
+    p_tel.max_prefill_concurrency = 8;
+    p_tel.max_export_leases       = 8;
+    p_tel.device_avail_bytes      = 8ULL << 20;
+    DiscoveredEndpoint p_ep{"p0", 1, "127.0.0.1", 34000, ServingRole::PrefillOnly, "m", {}, {0, 0, 0, 0}, 0, ""};
+    p_ep.kv_bytes_per_block = 1ULL << 20;
+    p_ep.state_bytes        = 2ULL << 20;
+    const auto p0           = router.register_instance(p_ep, p_tel);
+
+    // Two full-model Decode instances (4 MiB/block + 2 MiB state):
+    // d0 is idle (0 active) with 0 prefix hits; d1 has 1 active request (+4 ms) but all 4 blocks cached
+    // locally (-16 ms Prefix-Delta skip). Even with req.bytes_per_kv_block == 0, d1 must win!
+    ReplicaTelemetry d0_tel;
+    d0_tel.healthy                = true;
+    d0_tel.max_concurrent_imports = 8;
+    d0_tel.device_avail_bytes     = 64ULL << 20;
+    d0_tel.active_requests        = 0;
+    DiscoveredEndpoint d0_ep{"d0", 1, "127.0.0.1", 34001, ServingRole::DecodeOnly, "m", {}, {0, 0, 0, 0}, 0, ""};
+    d0_ep.kv_bytes_per_block = 4ULL << 20;
+    d0_ep.state_bytes        = 2ULL << 20;
+    (void)router.register_instance(d0_ep, d0_tel);
+
+    ReplicaTelemetry d1_tel = d0_tel;
+    d1_tel.active_requests  = 1;
+    DiscoveredEndpoint d1_ep{"d1", 1, "127.0.0.1", 34002, ServingRole::DecodeOnly, "m", {}, {0, 0, 0, 0}, 0, ""};
+    d1_ep.kv_bytes_per_block = 4ULL << 20;
+    d1_ep.state_bytes        = 2ULL << 20;
+    const auto d1            = router.register_instance(d1_ep, d1_tel);
+
+    const std::array<Hash128, 4> keys{{{1, 10}, {2, 20}, {3, 30}, {4, 40}}};
+    std::vector<ninfer::context::PrefixDelta> deltas;
+    for (std::size_t i = 0; i < keys.size(); ++i) {
+        deltas.push_back({static_cast<std::uint64_t>(i + 1), ninfer::context::PrefixDeltaKind::Add,
+                          ninfer::context::StorageTier::Device, keys[i]});
+    }
+    router.apply_prefix_deltas("d1", deltas);
+
+    RouteRequest req;
+    req.model_id           = "m";
+    req.prompt_tokens      = 256;
+    req.block_tokens       = 64; // 4 blocks
+    req.bytes_per_kv_block = 0;  // Must use per-endpoint kv_bytes_per_block!
+    req.estimated_kv_bytes = 256ULL << 20; // Deliberately oversized fallback to prove endpoint geometry governs.
+    req.prefix_keys        = keys;
+
+    const auto dec = router.route(req);
+    REQUIRE(dec.mode == RouteMode::DisaggregatedPd);
+    CHECK(dec.prefill_slot == p0);
+    CHECK(dec.decode_slot == d1);
+    CHECK(dec.decode_cached_blocks == 4U);
+}
+
 } // namespace

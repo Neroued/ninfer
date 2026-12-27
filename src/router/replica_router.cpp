@@ -1315,7 +1315,11 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
 
     const double budget_scale = std::clamp(impl_->config.optimistic_budget_scale, 0.05, 1.0);
 
-    const auto decode_kv_feasible = [&](const ReplicaSnapshotEntry& d) -> bool {
+    const std::uint32_t total_blocks =
+        req.block_tokens > 0 ? (req.prompt_tokens + req.block_tokens - 1U) / req.block_tokens : 0;
+
+    const auto decode_kv_feasible = [&](const ReplicaSnapshotEntry& d,
+                                        std::uint32_t d_cached_blocks) -> bool {
         if (d.telemetry.importing_count >= d.telemetry.max_concurrent_imports) return false;
         const auto rs = load_res(d.slot_id);
         const std::size_t raw_usable =
@@ -1325,11 +1329,15 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
             static_cast<std::size_t>(static_cast<double>(raw_usable) * budget_scale);
         const std::size_t avail =
             scaled > rs.decode_reserved_bytes ? (scaled - rs.decode_reserved_bytes) : 0;
-        return avail >= req.estimated_kv_bytes;
+        std::size_t need_kv = req.estimated_kv_bytes;
+        if (d.endpoint.kv_bytes_per_block > 0 && total_blocks > 0) {
+            const std::uint32_t uncached_b =
+                total_blocks > d_cached_blocks ? (total_blocks - d_cached_blocks) : 0;
+            need_kv = static_cast<std::size_t>(uncached_b) * d.endpoint.kv_bytes_per_block +
+                      d.endpoint.state_bytes;
+        }
+        return avail >= need_kv;
     };
-
-    const std::uint32_t total_blocks =
-        req.block_tokens > 0 ? (req.prompt_tokens + req.block_tokens - 1U) / req.block_tokens : 0;
 
     const auto prefill_feasible = [&](const ReplicaSnapshotEntry& p,
                                       std::uint32_t p_cached_blocks) -> bool {
@@ -1341,18 +1349,20 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
         if (p.telemetry.active_export_leases + rs.export_leases >= p.telemetry.max_export_leases) {
             return false;
         }
-        if (req.estimated_kv_bytes > 0) {
+        const std::size_t bpb =
+            p.endpoint.kv_bytes_per_block > 0 ? p.endpoint.kv_bytes_per_block : req.bytes_per_kv_block;
+        std::size_t need_kv = req.estimated_kv_bytes;
+        if (bpb > 0 && total_blocks > 0) {
+            const std::uint32_t uncached_b =
+                total_blocks > p_cached_blocks ? (total_blocks - p_cached_blocks) : 0;
+            need_kv = static_cast<std::size_t>(uncached_b) * bpb + p.endpoint.state_bytes;
+        }
+        if (need_kv > 0) {
             const std::size_t raw_usable =
                 p.telemetry.device_avail_bytes + p.telemetry.device_evictable_bytes +
                 p.telemetry.host_avail_bytes;
             const std::size_t scaled =
                 static_cast<std::size_t>(static_cast<double>(raw_usable) * budget_scale);
-            std::size_t need_kv = req.estimated_kv_bytes;
-            if (req.bytes_per_kv_block > 0 && total_blocks > 0) {
-                const std::uint32_t uncached_b =
-                    total_blocks > p_cached_blocks ? (total_blocks - p_cached_blocks) : 0;
-                need_kv = static_cast<std::size_t>(uncached_b) * req.bytes_per_kv_block;
-            }
             if (scaled < need_kv) return false;
         }
         return true;
@@ -1419,7 +1429,7 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
         const std::uint32_t u_dev    = sc.dev_hits[u.slot_id];
         const std::uint32_t u_host   = sc.host_hits[u.slot_id];
         const std::uint32_t u_cached = u_dev + u_host;
-        if (!decode_kv_feasible(u)) continue;
+        if (!decode_kv_feasible(u, u_cached)) continue;
         if (!prefill_feasible(u, u_cached)) continue;
         if (u.telemetry.decode_step_ms > impl_->config.decode_itl_slo_ms) continue;
 
@@ -1484,9 +1494,9 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
             sc.prefill_cands.push_back(RouteScratch::PrefillCand{&r, p_cached, p_cost});
         } else if (r.endpoint.role == ServingRole::DecodeOnly) {
             if (is_excluded(req.excluded_decode_slots, r.slot_id)) continue;
-            if (!decode_kv_feasible(r)) continue;
-            const auto rs                = load_res(r.slot_id);
             const std::uint32_t d_cached = sc.dev_hits[r.slot_id] + sc.host_hits[r.slot_id];
+            if (!decode_kv_feasible(r, d_cached)) continue;
+            const auto rs                = load_res(r.slot_id);
             const std::size_t imp_bytes  = r.telemetry.importing_bytes + rs.importing_bytes;
             const std::uint32_t d_active = std::max(r.telemetry.active_requests, rs.decode_active);
             const double d_itl_excess =
@@ -1568,9 +1578,14 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
             }
             const std::uint32_t transfer_blocks =
                 total_blocks > dc.cached_blocks ? (total_blocks - dc.cached_blocks) : 0;
+            const std::size_t xfer_bpb = std::max(
+                {p.endpoint.kv_bytes_per_block, d.endpoint.kv_bytes_per_block,
+                 req.bytes_per_kv_block});
+            const std::size_t xfer_state =
+                std::max(p.endpoint.state_bytes, d.endpoint.state_bytes);
             const std::size_t transfer_bytes =
-                req.bytes_per_kv_block > 0
-                    ? static_cast<std::size_t>(transfer_blocks) * req.bytes_per_kv_block
+                xfer_bpb > 0
+                    ? (static_cast<std::size_t>(transfer_blocks) * xfer_bpb + xfer_state)
                     : req.estimated_kv_bytes;
 
             const double bw_bpms = impl_->estimate_bw_bpms(bw_snap.get(), p, d);
@@ -1618,7 +1633,7 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
             const std::uint32_t u_dev    = sc.dev_hits[u.slot_id];
             const std::uint32_t u_host   = sc.host_hits[u.slot_id];
             const std::uint32_t u_cached = u_dev + u_host;
-            if (!decode_kv_feasible(u)) continue;
+            if (!decode_kv_feasible(u, u_cached)) continue;
             if (!prefill_feasible(u, u_cached)) continue;
             const auto rs = load_res(u.slot_id);
             const std::uint32_t cached_toks =

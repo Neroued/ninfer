@@ -2173,13 +2173,14 @@ TEST_CASE("csa2_attention: PCP > 1 decoupled SWA (cp=1) + Compressed (cp=2) with
     };
 
     const std::vector<PcpCase> cases = {
-        // Ragged Q=60 (>= 48 -> fast p4 kernel!) with native_fp4_fp8 & fp8_g128_unified
+        // Ragged Q=60 (>= 48 -> fast p4 kernel!) with native_fp4_fp8
         {Csa2KvFormat::native_fp4_fp8(), true, {36, 24}, {160, 128}, false},
-        {Csa2KvFormat::fp8_g128_unified(), true, {36, 24}, {160, 128}, false},
         // Ragged small Q=6 (MMA/split path) + empty odd pages edge case (rank 1 sees 0 keys & 0 sink!)
         {Csa2KvFormat::native_fp4_fp8(), true, {4, 2}, {20, 16}, true},
-        // Batched B=2, T=4 with both formats
+        // Batched B=2, T=4 with native_fp4_fp8
         {Csa2KvFormat::native_fp4_fp8(), false, {4, 3}, {160, 96}, false},
+        {Csa2KvFormat::fp8_g128_unified(), true, {36, 24}, {160, 128}, false},
+        {Csa2KvFormat::fp8_g128_unified(), true, {4, 2}, {20, 16}, true},
         {Csa2KvFormat::fp8_g128_unified(), false, {4, 3}, {160, 96}, false},
     };
 

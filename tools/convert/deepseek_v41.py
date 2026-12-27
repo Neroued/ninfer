@@ -16,6 +16,7 @@ from collections import Counter
 from dataclasses import dataclass
 import hashlib
 from math import prod
+from pathlib import Path
 
 import torch
 
@@ -296,11 +297,15 @@ def build_model(base, *, components=COMPONENTS, companions=None, resource_overri
     cfg = dict(config["text_config"], architectures=[ARCH])
     for key in ("image_token_id", "bos_token_id", "eos_token_id", "pad_token_id"):
         cfg[key] = config[key]
+    merged_overrides = dict(resource_overrides or {})
+    default_template = Path(__file__).resolve().parents[1] / "chat_templates" / "deepseek_v41.jinja"
+    if "chat_template.jinja" not in merged_overrides and default_template.is_file():
+        merged_overrides["chat_template.jinja"] = default_template
     refs, data, count, special = load_resources(
         base.root,
         vocab_size=cfg["vocab_size"],
         roles={"text": (*TOKENIZER_RESOURCES, "chat_template.jinja")},
-        overrides=resource_overrides,
+        overrides=merged_overrides,
     )
     for role, raw in bake_engram_resources(cfg, data[refs["text"]["tokenizer.json"]]).items():
         refs["text"][role] = f"resource/text/{role}"

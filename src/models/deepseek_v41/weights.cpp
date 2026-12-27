@@ -516,6 +516,13 @@ load_weights(const artifact::Reader& reader, const DeepSeekV41Config& cfg,
     w->resources.tokenizer_json        = read_optional_resource_text(reader, "tokenizer.json");
     w->resources.tokenizer_config_json = read_optional_resource_text(reader, "tokenizer_config.json");
     w->resources.chat_template_jinja   = read_optional_resource_text(reader, "chat_template.jinja");
+    // The upstream HF chat_template.jinja (ported from encoding/encoding.py) uses Python kwargs
+    // unpacking (`**{...}`) and raw-message dict transforms incompatible with llama-jinja and
+    // deepseek_frontend's preprocessed block layout; fall back cleanly to NInfer's built-in
+    // tools/chat_templates/deepseek_v41.jinja when detected.
+    if (w->resources.chat_template_jinja.find("**{") != std::string::npos) {
+        w->resources.chat_template_jinja.clear();
+    }
     w->resources.generation_config_json =
         read_optional_resource_text(reader, "generation_config.json");
 

@@ -1842,14 +1842,34 @@ __global__ __launch_bounds__(256, (F == mx ? 3 : 2)) void stream_decode_q1_kerne
 
     if (!pruned_slots && !threadIdx.x) slot_size = n_iters * BK;
     __syncthreads();
-    if (!threadIdx.x) pdl::trigger_dependents();
 
-    // Single-CTA fast path (fan == 1, e.g. L <= 1K): finish directly in SMEM!
+    // Single-CTA fast path (fan == 1, e.g. L <= 1K or splits == 1): finish slots directly in SMEM!
+    // When Source && !dense (e.g. cp > 1 or block_keys != nullptr), publish block count for
+    // reduce_hist_kernel BEFORE triggering PDL dependents so candidate blocks are never skipped.
     if (fan == 1) {
+        if constexpr (Source) {
+            if (!dense) {
+                int bc = direct_blocks ? (hi - lo) : blk_size;
+                if (!direct_blocks && bc > kVerifyBlockCap) {
+                    bool vc = false;
+                    compact_global_buf_n<256>(blk_stage, blk_size, a.blocks.k, kVerifyBlockCap,
+                                              h_smem.hist, vc);
+                    bc = blk_size;
+                }
+                auto layout = StreamLayout::make(a.partial, a.b.n, a.splits, true, kQ1SlotCap,
+                                                 kVerifyBlockCap);
+                if (!threadIdx.x)
+                    store_retained_u32(layout.scnt_ptr(q, 1, a.splits), bc,
+                                       common::l2_retained_policy());
+                __syncthreads();
+            }
+        }
+        if (!threadIdx.x) pdl::trigger_dependents();
         finish_slots_in_smem<256>(slot_keys, slot_size, slot_keys + WorkCap, h_smem.hist,
                                   a.slots.row(q));
         return;
     }
+    if (!threadIdx.x) pdl::trigger_dependents();
 
     // 1-pass signed 512-bin filter + global ctrl->cut drop + zero-barrier L2 emit + SMEM-aggregated hist10!
     auto layout = StreamLayout::make(a.partial, a.b.n, a.splits, Source, kQ1SlotCap, kVerifyBlockCap);
@@ -2368,10 +2388,31 @@ __global__ __launch_bounds__(512, 1) void stream_verify_q8_kernel(Index a) {
 
     if (!pruned_any_q && threadIdx.x < q_cnt) s_cnt[threadIdx.x] = n_iters * BK;
     __syncthreads();
-    if (!threadIdx.x) pdl::trigger_dependents();
 
-    // Single-CTA fast path (fan == 1): finish all q_cnt queries directly from SMEM!
+    // Single-CTA fast path (fan == 1): finish all q_cnt queries' slots directly from SMEM, and
+    // publish scnt_ptr(q, 1, a.splits)[0] for any non-dense Source query (e.g. cp > 1 or
+    // block_keys != nullptr) BEFORE triggering PDL dependents so reduce_hist_kernel finishes blocks.
     if (fan == 1) {
+        if constexpr (Source) {
+#pragma unroll 1
+            for (int qi = 0; qi < q_cnt; ++qi) {
+                int q     = first + qi;
+                int vis_q = vis_q_arr[qi];
+                if (!vis_q || !a.length(q, vis_q) || dense_q_arr[qi]) continue;
+                Key* stg_b = layout.block_buf(q, split, a.splits);
+                int bc     = direct_blocks ? (hi - lo) : b_cnt[qi];
+                if (!direct_blocks && bc > kVerifyBlockCap) {
+                    bool vc = false;
+                    compact_global_buf_n<VThreads>(stg_b, b_cnt[qi], a.blocks.k, kVerifyBlockCap,
+                                                   hist, vc);
+                    bc = b_cnt[qi];
+                }
+                if (!threadIdx.x)
+                    store_retained_u32(layout.scnt_ptr(q, 1, a.splits), bc, retained);
+                __syncthreads();
+            }
+        }
+        if (!threadIdx.x) pdl::trigger_dependents();
         Key* final_keys = reinterpret_cast<Key*>(dyn_smem);
 #pragma unroll 1
         for (int qi = 0; qi < q_cnt; ++qi) {
@@ -2384,6 +2425,7 @@ __global__ __launch_bounds__(512, 1) void stream_verify_q8_kernel(Index a) {
         }
         return;
     }
+    if (!threadIdx.x) pdl::trigger_dependents();
 
     // 1-pass fixed-8bit filter + L2 emit + exact 1024-bin global hist10 for all q_cnt queries!
 #pragma unroll 1
@@ -2483,7 +2525,36 @@ __global__ void reduce_hist_kernel(Index a, size_t slot_cap, size_t block_cap, i
         }
     }
     int fan = Grouped ? stream_fanout_q8(fan_n, a.splits) : stream_fanout_q1(fan_n, a.splits);
-    if (fan <= 1) return; // Single-CTA fast path already finished slots (and blocks is dense)!
+    if (fan <= 1) {
+        if constexpr (HasBlocks) {
+            if (is_blk && r_idx == 0) {
+                auto layout = StreamLayout::make(a.partial, a.b.n, a.splits, HasBlocks, slot_cap,
+                                                 block_cap);
+                pdl::wait_for_dependencies();
+                int cnt        = load_l2_i32(layout.scnt_ptr(q, 1, a.splits));
+                const Key* src = layout.block_buf(q, 0, a.splits);
+                int tid        = threadIdx.x;
+                int lane       = tid & 31;
+                if (!tid) top_size = 0;
+                __syncthreads();
+#pragma unroll 1
+                for (int base = 0; base < cnt; base += threads) {
+                    int i           = base + tid;
+                    Key v           = i < cnt ? load_l2_u64(src + i) : 0;
+                    bool keep       = v != 0;
+                    unsigned ballot = __ballot_sync(0xffffffffu, keep);
+                    if (ballot) {
+                        int off = lane ? 0 : atomicAdd(&top_size, __popc(ballot));
+                        off     = __shfl_sync(0xffffffffu, off, 0);
+                        if (keep) smem.top_keys[off + __popc(ballot & ((1u << lane) - 1))] = v;
+                    }
+                }
+                __syncthreads();
+                fast_finish_blocks(smem.top_keys, top_size, hist, a.blocks.row(q));
+            }
+        }
+        return;
+    }
     int r_cnt = is_blk ? reduce_blk_ctas_for(fan, max_rb) : reduce_slot_ctas_for(fan, max_rs);
     if (r_idx >= r_cnt) return;
 

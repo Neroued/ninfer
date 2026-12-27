@@ -962,7 +962,11 @@ DeepSeekV41InstanceState::DeepSeekV41InstanceState(model::ModelLoadOptions opt)
 }
 
 DeepSeekV41InstanceState::~DeepSeekV41InstanceState() {
-    if (engram_driver) { engram_driver->drain(); }
+    if (engram_driver) {
+        try {
+            engram_driver->drain();
+        } catch (...) {}
+    }
     graph_suite.invalidate_all();
     comm::close_collective_groups(comm_groups, *comm_stop, dev_ctx,
                                   std::chrono::steady_clock::now() + std::chrono::seconds(2));

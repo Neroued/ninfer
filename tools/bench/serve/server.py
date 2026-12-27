@@ -1,13 +1,14 @@
-"""Server lifecycle manager, pre-flight VRAM guard, hardware snapshot, and /stats delta."""
+"""Server lifecycle manager, VRAM guard, runtime GPU telemetry, and DP-aware /stats delta."""
 
 from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import signal
 import socket
+import statistics
 import subprocess
-import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -49,14 +50,39 @@ def collect_git_metadata(repo_root: Path) -> dict[str, Any]:
     }
 
 
+def _parse_float(raw: str) -> float | None:
+    s = raw.strip()
+    if not s or s.upper() in ("N/A", "[N/A]", "[NOT SUPPORTED]", "NA", "-"):
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def _resolve_nvidia_smi() -> str | None:
+    """Finds nvidia-smi on native Linux or WSL2 (/usr/lib/wsl/lib/nvidia-smi)."""
+    found = shutil.which("nvidia-smi")
+    if found:
+        return found
+    wsl_path = Path("/usr/lib/wsl/lib/nvidia-smi")
+    if wsl_path.is_file():
+        return str(wsl_path)
+    return None
+
+
 def collect_gpu_snapshot(device_id: int = 0) -> dict[str, Any] | None:
+    """Captures one instantaneous GPU snapshot via nvidia-smi (or None if unavailable)."""
+    smi = _resolve_nvidia_smi()
+    if not smi:
+        return None
     try:
         cp = subprocess.run(
             [
-                "nvidia-smi",
+                smi,
                 f"--id={device_id}",
                 "--query-gpu=name,driver_version,memory.total,memory.used,memory.free,"
-                "clocks.sm,clocks.mem,temperature.gpu,power.draw",
+                "clocks.sm,clocks.mem,temperature.gpu,power.draw,utilization.gpu",
                 "--format=csv,noheader,nounits",
             ],
             capture_output=True,
@@ -80,9 +106,112 @@ def collect_gpu_snapshot(device_id: int = 0) -> dict[str, Any] | None:
             "mem_clock_mhz": parts[6],
             "temperature_c": parts[7],
             "power_draw_w": parts[8],
+            "gpu_util_pct": parts[9] if len(parts) >= 10 else "[N/A]",
         }
     except Exception:
         return None
+
+
+def _summarize_series(values: list[float]) -> dict[str, float] | None:
+    if not values:
+        return None
+    s = sorted(values)
+    return {
+        "min": round(s[0], 1),
+        "median": round(statistics.median(s), 1),
+        "max": round(s[-1], 1),
+    }
+
+
+class GpuTelemetrySampler:
+    """Lightweight async background sampler recording under-load GPU clocks, temp, and power."""
+
+    def __init__(
+        self,
+        *,
+        device_id: int = 0,
+        interval_s: float = 2.0,
+        enabled: bool = True,
+    ) -> None:
+        self.device_id = device_id
+        self.interval_s = max(0.5, float(interval_s))
+        self.enabled = enabled
+        self._samples: list[dict[str, Any]] = []
+        self._task: asyncio.Task[None] | None = None
+        self._stop_event = asyncio.Event()
+
+    async def _poll_loop(self) -> None:
+        while not self._stop_event.is_set():
+            snap = await asyncio.to_thread(collect_gpu_snapshot, self.device_id)
+            if snap is None:
+                # GPU CLI unavailable on this host; stop polling quietly.
+                return
+            self._samples.append(snap)
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=self.interval_s)
+            except asyncio.TimeoutError:
+                continue
+
+    async def __aenter__(self) -> GpuTelemetrySampler:
+        if self.enabled:
+            self._stop_event.clear()
+            self._task = asyncio.create_task(self._poll_loop())
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._task is not None:
+            self._stop_event.set()
+            try:
+                await asyncio.wait_for(self._task, timeout=5.0)
+            except Exception:
+                self._task.cancel()
+            self._task = None
+
+    def summary(self) -> dict[str, Any] | None:
+        if not self._samples:
+            return None
+        sm_vals = [v for s in self._samples if (v := _parse_float(str(s.get("sm_clock_mhz", "")))) is not None]
+        mem_vals = [v for s in self._samples if (v := _parse_float(str(s.get("mem_clock_mhz", "")))) is not None]
+        temp_vals = [v for s in self._samples if (v := _parse_float(str(s.get("temperature_c", "")))) is not None]
+        pwr_vals = [v for s in self._samples if (v := _parse_float(str(s.get("power_draw_w", "")))) is not None]
+
+        # Separate actively loaded samples: prefer utilization.gpu >= 50% (avoids WSL2 desktop
+        # mid-clock P-states ~1100 MHz during model loading triggering false throttle alarms),
+        # falling back to SM clock > 500 MHz when utilization.gpu is unsupported.
+        has_util = any(_parse_float(str(s.get("gpu_util_pct", ""))) is not None for s in self._samples)
+        loaded_sm: list[float] = []
+        loaded_pwr: list[float] = []
+        loaded_temp: list[float] = []
+        for s in self._samples:
+            sm_v = _parse_float(str(s.get("sm_clock_mhz", "")))
+            util_v = _parse_float(str(s.get("gpu_util_pct", "")))
+            is_loaded = (util_v is not None and util_v >= 50.0) if has_util else (sm_v is not None and sm_v > 500.0)
+            if is_loaded:
+                if sm_v is not None:
+                    loaded_sm.append(sm_v)
+                if (pv := _parse_float(str(s.get("power_draw_w", "")))) is not None:
+                    loaded_pwr.append(pv)
+                if (tv := _parse_float(str(s.get("temperature_c", "")))) is not None:
+                    loaded_temp.append(tv)
+
+        active_sm = loaded_sm if loaded_sm else sm_vals
+        active_pwr = loaded_pwr if loaded_pwr else pwr_vals
+        active_temp = loaded_temp if loaded_temp else temp_vals
+        throttle_warn = False
+        if len(loaded_sm) >= 3 and max(loaded_sm) > 0.0:
+            if min(loaded_sm) < 0.85 * max(loaded_sm):
+                throttle_warn = True
+
+        return {
+            "device_id": self.device_id,
+            "samples": len(self._samples),
+            "loaded_samples": len(loaded_sm),
+            "sm_clock_mhz": _summarize_series(active_sm),
+            "mem_clock_mhz": _summarize_series(mem_vals),
+            "temperature_c": _summarize_series(active_temp),
+            "power_draw_w": _summarize_series(active_pwr),
+            "clock_throttle_warning": throttle_warn,
+        }
 
 
 def check_vram_headroom(
@@ -143,6 +272,10 @@ def _bucket_delta(before: dict[str, Any] | None, after: dict[str, Any] | None) -
     steady_tokens = _d("steady_tokens")
     steady_ns = _d("steady_ns")
 
+    step_lat_ms = (total_latency_ns / 1e6 / steps) if steps > 0 else None
+    step_cad_ms = (busy_cadence_ns / 1e6 / steps) if steps > 0 else None
+    steady_cad_ms = (steady_ns / 1e6 / steady_steps) if steady_steps > 0 else None
+
     return {
         "steps": steps,
         "rows": rows,
@@ -152,12 +285,12 @@ def _bucket_delta(before: dict[str, Any] | None, after: dict[str, Any] | None) -
         "accepted_tokens": accepted_tokens,
         "total_latency_ns": total_latency_ns,
         "busy_cadence_ns": busy_cadence_ns,
-        "step_latency_mean_ms": (total_latency_ns / 1e6 / steps) if steps > 0 else None,
-        "step_cadence_ms": (busy_cadence_ns / 1e6 / steps) if steps > 0 else None,
+        "step_latency_mean_ms": step_lat_ms,
+        "step_cadence_ms": step_cad_ms,
         "steady_steps": steady_steps,
         "steady_tokens": steady_tokens,
         "steady_seconds": steady_ns / 1e9,
-        "steady_cadence_ms": (steady_ns / 1e6 / steady_steps) if steady_steps > 0 else None,
+        "steady_cadence_ms": steady_cad_ms,
         "steady_decode_tokens_per_second": (
             (steady_tokens * 1e9 / steady_ns) if steady_ns > 0 else None
         ),
@@ -220,6 +353,67 @@ def compute_stats_delta(before: dict[str, Any], after: dict[str, Any]) -> dict[s
             "decode_by_batch": by_batch,
         },
         "peak_kv_utilization": float(amem.get("peak_kv_utilization", 0.0)),
+    }
+
+
+def resolve_batch_bucket(
+    stats_delta: dict[str, Any],
+    concurrency: int,
+    *,
+    dp_size: int = 1,
+) -> tuple[dict[str, Any], int | None, str]:
+    """Resolves the exact full-batch decode bucket for both single-replica and DP > 1 servers.
+
+    Returns ``(bucket_dict, matched_batch_int, match_kind)`` where ``match_kind`` is one of
+    ``"exact_global"``, ``"dp_local"``, or ``"missing"``. Never silently substitutes an
+    unrelated batch size.
+    """
+    by_b = (stats_delta.get("steps") or {}).get("decode_by_batch") or {}
+    g_key = str(concurrency)
+    g_bucket = by_b.get(g_key)
+    if isinstance(g_bucket, dict) and (g_bucket.get("steady_steps", 0) > 0 or g_bucket.get("steps", 0) > 0):
+        # When dp_size > 1, check if local_b also exists and has steady_steps while global does not.
+        if dp_size > 1 and g_bucket.get("steady_steps", 0) == 0 and concurrency % dp_size == 0:
+            local_b = concurrency // dp_size
+            l_bucket = by_b.get(str(local_b))
+            if isinstance(l_bucket, dict) and l_bucket.get("steady_steps", 0) > 0:
+                return l_bucket, local_b, "dp_local"
+        return g_bucket, concurrency, "exact_global"
+
+    if dp_size > 1 and concurrency % dp_size == 0:
+        local_b = concurrency // dp_size
+        l_bucket = by_b.get(str(local_b))
+        if isinstance(l_bucket, dict) and (l_bucket.get("steady_steps", 0) > 0 or l_bucket.get("steps", 0) > 0):
+            return l_bucket, local_b, "dp_local"
+
+    return {}, None, "missing"
+
+
+def compute_normalized_decode(
+    *,
+    concurrency: int,
+    step_ms: float | None,
+    cadence_ms: float | None,
+    norm_tokens_per_step: float | None,
+    world_size: int = 1,
+) -> dict[str, float | None]:
+    """Computes acceptance-decoupled normalized throughput and TPOT for a fixed tokens/step anchor."""
+    eff_ms = cadence_ms if (cadence_ms is not None and cadence_ms > 0.0) else step_ms
+    if norm_tokens_per_step is None or norm_tokens_per_step <= 0.0 or eff_ms is None or eff_ms <= 0.0:
+        return {
+            "norm_tokens_per_step": norm_tokens_per_step,
+            "norm_decode_tokens_per_second": None,
+            "norm_decode_tokens_per_second_per_rank": None,
+            "norm_tpot_ms": None,
+        }
+    total_tps = (concurrency * norm_tokens_per_step * 1000.0) / eff_ms
+    per_rank_tps = total_tps / max(1, int(world_size))
+    tpot_ms = eff_ms / norm_tokens_per_step
+    return {
+        "norm_tokens_per_step": float(norm_tokens_per_step),
+        "norm_decode_tokens_per_second": total_tps,
+        "norm_decode_tokens_per_second_per_rank": per_rank_tps,
+        "norm_tpot_ms": tpot_ms,
     }
 
 

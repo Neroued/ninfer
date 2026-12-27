@@ -1,4 +1,4 @@
-"""Deterministic workload builders, fixtures, and /v1/responses/input_tokens calibrator."""
+"""Deterministic workload builders, calibrated prefix-hit generator, and domain-drift corpora."""
 
 from __future__ import annotations
 
@@ -14,8 +14,6 @@ FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 DEFAULT_NEEDLE_VALUE = "KESTREL-7429"
 
 # 32 heterogeneous systems / GPU / distributed inference technical passages.
-# Combined with deterministic per-section telemetry parameters to keep entropy high
-# across 8K..256K without repetitive patterns that distort attention or speculation.
 TECH_PASSAGES: tuple[str, ...] = (
     (
         "Paged KV cache allocation partitions sequence history into fixed-size blocks tracked by "
@@ -199,14 +197,77 @@ TECH_PASSAGES: tuple[str, ...] = (
     (
         "Micro-benchmarking engines directly in C++ with synthetic token IDs isolates scheduler "
         "overhead, CUDA Graph dispatch efficiency, and prefix-cache hit speedup from HTTP parsing, "
-        "chat-template rendering, and tokenizer variance, creating a clean target for Nsight Systems "
-        "range profiling."
+        "chat-template rendering, and tokenizer variance, creating a clean target for system "
+        "timeline profiling."
     ),
     (
         "Reproducible performance reports record git commit hashes, dirty tree status, hardware "
         "clocks, driver versions, quantization formats, speculative draft budgets, and exact raw "
         "sample outcomes—including any skipped capacity points or aborted requests—so regressions "
         "remain auditable months later."
+    ),
+)
+
+# Heterogeneous built-in domain corpora for sla_drift (EPLB domain-shift evaluation).
+_DOMAIN_CODE_SNIPPETS: tuple[str, ...] = (
+    (
+        "template <typename T, int BlockK>\n"
+        "__device__ __forceinline__ void load_tile_vec4(const T* __restrict__ src,\n"
+        "                                               T* __restrict__ smem,\n"
+        "                                               int stride, int lane) {\n"
+        "    const int row = lane >> 3;\n"
+        "    const int col = (lane & 7) * 4;\n"
+        "    *reinterpret_cast<uint4*>(smem + row * BlockK + col) =\n"
+        "        *reinterpret_cast<const uint4*>(src + row * stride + col);\n"
+        "}\n"
+    ),
+    (
+        "struct MigrationSlotPlan {\n"
+        "    uint32_t layer_id = 0;\n"
+        "    uint32_t src_rank = 0;\n"
+        "    uint32_t dst_rank = 0;\n"
+        "    uint32_t expert_id = 0;\n"
+        "    uint32_t dst_slot = 0;\n"
+        "    double expected_gain_us = 0.0;\n"
+        "};\n"
+    ),
+    (
+        "void RadixTree::evict_unpinned_leaves(std::size_t need_blocks, std::vector<uint32_t>& out) {\n"
+        "    while (out.size() < need_blocks && !lru_leaves_.empty()) {\n"
+        "        Node* leaf = lru_leaves_.pop_front();\n"
+        "        if (leaf->refcount != 0 || leaf->child_count != 0) continue;\n"
+        "        out.push_back(leaf->physical_block);\n"
+        "        Node* parent = leaf->parent;\n"
+        "        erase_node(leaf);\n"
+        "        if (parent && parent->refcount == 0 && --parent->child_count == 0) {\n"
+        "            lru_leaves_.push_back(parent);\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+    ),
+)
+
+_DOMAIN_MATH_SNIPPETS: tuple[str, ...] = (
+    (
+        "Theorem (Convexity of Makespan Under Heterogeneous Load). Let x_1, ..., x_m >= 0 denote "
+        "routed token counts across m expert ranks with sum_i x_i = N and piecewise-linear latency "
+        "f(x) = t_0 + alpha * max(0, x - n_split) + beta * min(x, n_split) where alpha > beta > 0. "
+        "Prove that max_i f(x_i) is minimized when max_i x_i - min_i x_i <= 1, and derive the exact "
+        "subdifferential of Phi(x) = max_i f(x_i) at boundary points where multiple ranks tie."
+    ),
+    (
+        "Problem (Spectral Gap of Expander Routing Graphs). Consider a d-regular bipartite transfer "
+        "graph G = (U, V, E) with |U| = |V| = R ranks and edge capacities c(e) in {27.5, 54.5} GB/s. "
+        "Using Hall's marriage theorem and Birkhoff-von Neumann decomposition, show that any demand "
+        "matrix D with row and column sums bounded by Delta admits a conflict-free schedule of at "
+        "most Delta synchronous rounds, and bound the total transfer makespan via edge coloring."
+    ),
+    (
+        "Problem (Martingale Concentration for Adaptive Acceptance Windows). Let A_1, ..., A_T be "
+        "dependent Bernoulli acceptance indicators with conditional expectation E[A_t | F_{t-1}] = p_t. "
+        "Derive a sharp Azuma-Hoeffding and empirical Bernstein bound for the exponentially weighted "
+        "moving average E_t = (1 - lambda) E_{t-1} + lambda A_t, and determine the optimal decay "
+        "parameter lambda minimizing mean-squared tracking error under a step change Delta_p."
     ),
 )
 
@@ -306,9 +367,10 @@ def build_context_document_messages(
 
     if with_needle_instruction:
         footer = (
-            "\n\nTask: First report the exact AUDIT_TOKEN recorded in the Compliance Checkpoint "
-            "above, then provide a concise ~100-word technical summary covering the key "
-            "memory, scheduling, and transport mechanisms described in the archive."
+            "\n\nTask: On the very first line, output the exact AUDIT_TOKEN recorded in the "
+            "Compliance Checkpoint above. Then write a detailed 200-word technical synthesis "
+            "explaining the memory hierarchy, CUDA Graph batching, prefix caching, and "
+            "scheduling trade-offs described across this archive."
         )
     else:
         footer = (
@@ -319,6 +381,20 @@ def build_context_document_messages(
 
     body = "\n\n".join(sections) + footer
     return [{"role": "user", "content": body}]
+
+
+def build_text_block(*, num_sections: int, seed: int, header: str, trim_words: int = 0) -> str:
+    """Builds a deterministic high-entropy text block of `num_sections` sections."""
+    n = max(1, int(num_sections))
+    rng = random.Random(f"ninfer-block:{header}:{seed}")
+    parts = [header]
+    for idx in range(1, n + 1):
+        parts.append(_format_section(idx, rng))
+    if trim_words > 0 and len(parts) > 1:
+        words = parts[-1].split()
+        if trim_words < len(words):
+            parts[-1] = " ".join(words[:-trim_words])
+    return "\n\n".join(parts)
 
 
 async def count_input_tokens(
@@ -341,7 +417,7 @@ async def count_input_tokens(
 
 
 class ContextPromptCalibrator:
-    """Binary-searches exact section count via POST /v1/responses/input_tokens (±16 tokens)."""
+    """Binary-searches exact section count via POST /v1/responses/input_tokens (±tolerance)."""
 
     def __init__(self, client: AsyncHttpClient, model_id: str) -> None:
         self.client = client
@@ -350,38 +426,25 @@ class ContextPromptCalibrator:
         self._tokens_per_section: float = 135.0
         self._endpoint_supported: bool | None = None
 
-    async def build_calibrated_messages(
+    async def _calibrate_generic(
         self,
         *,
         target_tokens: int,
-        seed: int,
-        nonce: str,
-        with_needle_instruction: bool = False,
+        builder: Any,
+        cache_key: Any,
         tolerance: int = 16,
     ) -> tuple[list[dict[str, str]], int, str]:
-        key = (target_tokens, with_needle_instruction)
         est_sec = self._hint_sections.get(
-            key, max(2, int(round(target_tokens / max(self._tokens_per_section, 40.0))))
+            cache_key, max(1, int(round(target_tokens / max(self._tokens_per_section, 40.0))))
         )
 
         if self._endpoint_supported is False:
-            msgs = build_context_document_messages(
-                num_sections=est_sec,
-                seed=seed,
-                nonce=nonce,
-                with_needle_instruction=with_needle_instruction,
-            )
+            msgs = builder(est_sec, 0)
             approx = len(msgs[0]["content"]) // 4
             return msgs, approx, "char_heuristic"
 
         async def _measure(num_sec: int, trim_words: int = 0) -> tuple[list[dict[str, str]], int | None]:
-            msgs = build_context_document_messages(
-                num_sections=num_sec,
-                seed=seed,
-                nonce=nonce,
-                with_needle_instruction=with_needle_instruction,
-                trim_words=trim_words,
-            )
+            msgs = builder(num_sec, trim_words)
             toks = await count_input_tokens(
                 self.client,
                 model_id=self.model_id,
@@ -401,7 +464,6 @@ class ContextPromptCalibrator:
         if est_sec > 0 and best_toks > 0:
             self._tokens_per_section = best_toks / est_sec
 
-        # Refine section count using secant / binary search (bounded iterations).
         lo_sec, hi_sec = 1, max(est_sec * 2 + 8, int(target_tokens / 30) + 16)
         cur_sec, cur_toks = est_sec, best_toks
         for _ in range(8):
@@ -413,7 +475,6 @@ class ContextPromptCalibrator:
             else:
                 hi_sec = min(hi_sec, cur_sec)
 
-            # Secant step clamped inside [lo_sec, hi_sec].
             tps = cur_toks / max(cur_sec, 1)
             if tps > 10.0:
                 self._tokens_per_section = tps
@@ -436,13 +497,11 @@ class ContextPromptCalibrator:
             if hi_sec - lo_sec <= 1:
                 break
 
-        # If we overshot by more than `tolerance`, trim words from the last section.
         if best_toks > target_tokens + tolerance:
             excess_toks = best_toks - target_tokens
             trim_lo = 0
             trim_hi = max(1, int(excess_toks * 1.4))
             chosen_sec = cur_sec if best_toks == cur_toks else est_sec
-            # Use the section count that produced best_msgs if it was > target_tokens.
             if cur_toks > target_tokens and abs(cur_toks - target_tokens) <= abs(best_toks - target_tokens):
                 chosen_sec = cur_sec
             elif cur_toks < target_tokens:
@@ -461,7 +520,6 @@ class ContextPromptCalibrator:
                 else:
                     trim_hi = max(trim_lo, mid - 1)
         elif best_toks < target_tokens - tolerance:
-            # Step up by 1 section and trim down to hit within ±tolerance.
             up_sec = max(1, cur_sec + 1 if cur_toks < target_tokens else cur_sec)
             msgs_up, toks_up = await _measure(up_sec, trim_words=0)
             if toks_up is not None:
@@ -484,8 +542,239 @@ class ContextPromptCalibrator:
                         else:
                             trim_hi = max(trim_lo, mid - 1)
 
-        self._hint_sections[key] = cur_sec
+        self._hint_sections[cache_key] = cur_sec
         return best_msgs, best_toks, "input_tokens_api"
+
+    async def build_calibrated_messages(
+        self,
+        *,
+        target_tokens: int,
+        seed: int,
+        nonce: str,
+        with_needle_instruction: bool = False,
+        tolerance: int = 16,
+    ) -> tuple[list[dict[str, str]], int, str]:
+        def _builder(num_sec: int, trim_words: int) -> list[dict[str, str]]:
+            return build_context_document_messages(
+                num_sections=num_sec,
+                seed=seed,
+                nonce=nonce,
+                with_needle_instruction=with_needle_instruction,
+                trim_words=trim_words,
+            )
+
+        return await self._calibrate_generic(
+            target_tokens=target_tokens,
+            builder=_builder,
+            cache_key=(target_tokens, with_needle_instruction),
+            tolerance=tolerance,
+        )
+
+
+class PrefixHitWorkloadBuilder:
+    """Builds exact calibrated shared-prefix + unique-suffix prompts for SLA benchmarks.
+
+    Guarantees byte-identical prefixes across all lanes of a wave while varying every suffix
+    independently, so Radix prefix cache achieves a controllable target hit ratio (e.g. 0.93
+    for business Prefill SLA or 0.999 for rapid 110K Decode loading).
+    """
+
+    def __init__(self, calibrator: ContextPromptCalibrator) -> None:
+        self.calibrator = calibrator
+
+    async def build_wave_prompts(
+        self,
+        *,
+        target_isl: int,
+        hit_ratio: float,
+        wave_nonce: str,
+        lanes: int,
+        base_seed: int = 3001,
+    ) -> dict[str, Any]:
+        if hit_ratio < 0.0 or hit_ratio >= 1.0:
+            raise ValueError(f"hit_ratio must be in [0.0, 1.0), got {hit_ratio}")
+
+        # Pure cold prefill: no shared prefix warmup needed.
+        if hit_ratio == 0.0:
+            lane_messages: list[list[dict[str, str]]] = []
+            measured_toks = target_isl
+            cal_method = "input_tokens_api"
+            for lane in range(lanes):
+                msgs, toks, cal_method = await self.calibrator.build_calibrated_messages(
+                    target_tokens=target_isl,
+                    seed=base_seed + lane,
+                    nonce=f"{wave_nonce}-cold-L{lane}",
+                    with_needle_instruction=False,
+                    tolerance=max(16, target_isl // 500),
+                )
+                lane_messages.append(msgs)
+                measured_toks = toks
+            return {
+                "warmup_messages": None,
+                "lane_messages": lane_messages,
+                "target_prefix_tokens": 0,
+                "measured_prefix_tokens": 0,
+                "measured_total_tokens": measured_toks,
+                "calibration_method": cal_method,
+            }
+
+        target_prefix = max(64, int(round(target_isl * hit_ratio)))
+        target_suffix = max(16, target_isl - target_prefix)
+        prefix_tol = max(16, target_prefix // 400)
+        suffix_tol = max(16, target_suffix // 100)
+
+        # Calibrate shared prefix block once.
+        prefix_header = f"Shared-Prefix-ID: {wave_nonce}\nArchive-Scope: SLA Shared Context"
+
+        def _prefix_builder(num_sec: int, trim_words: int) -> list[dict[str, str]]:
+            txt = build_text_block(
+                num_sections=num_sec, seed=base_seed, header=prefix_header, trim_words=trim_words
+            )
+            return [{"role": "user", "content": txt}]
+
+        prefix_msgs, prefix_toks, cal_method = await self.calibrator._calibrate_generic(
+            target_tokens=target_prefix,
+            builder=_prefix_builder,
+            cache_key=("sla_prefix", target_prefix),
+            tolerance=prefix_tol,
+        )
+        shared_prefix_text = prefix_msgs[0]["content"]
+
+        # Calibrate suffix section count on lane 0, then reuse section/trim geometry for all lanes.
+        def _full_builder(lane_idx: int) -> Any:
+            def _b(num_sec: int, trim_words: int) -> list[dict[str, str]]:
+                if target_suffix <= 96:
+                    # Tiny unique suffix for near-100% full-hit decode seeding.
+                    rng = random.Random(f"ninfer-tiny:{wave_nonce}:{base_seed + lane_idx}")
+                    words = [f"tok{rng.randint(1000, 9999)}_{i}" for i in range(max(8, target_suffix // 2))]
+                    suffix = (
+                        f"\n\nLane-Nonce: {wave_nonce}-L{lane_idx}\n"
+                        + " ".join(words)
+                        + "\nContinue the technical engineering analysis in full detail:"
+                    )
+                else:
+                    suffix_txt = build_text_block(
+                        num_sections=num_sec,
+                        seed=base_seed + 1000 + lane_idx,
+                        header=f"Lane-Suffix-ID: {wave_nonce}-L{lane_idx}",
+                        trim_words=trim_words,
+                    )
+                    suffix = (
+                        "\n\n"
+                        + suffix_txt
+                        + "\n\nProvide a detailed technical continuation addressing every checkpoint above:"
+                    )
+                return [{"role": "user", "content": shared_prefix_text + suffix}]
+
+            return _b
+
+        if target_suffix <= 96:
+            lane_messages = [_full_builder(lane)(1, 0) for lane in range(lanes)]
+            measured_total = await count_input_tokens(
+                self.calibrator.client,
+                model_id=self.calibrator.model_id,
+                messages=lane_messages[0],
+                enable_thinking=False,
+                timeout_s=60.0,
+            )
+            if measured_total is None:
+                measured_total = len(lane_messages[0][0]["content"]) // 4
+        else:
+            # Calibrate suffix length standalone, then attach to shared prefix verbatim.
+            def _suffix_only(num_sec: int, trim_words: int) -> list[dict[str, str]]:
+                txt = build_text_block(
+                    num_sections=num_sec,
+                    seed=base_seed + 1000,
+                    header=f"Lane-Suffix-ID: {wave_nonce}-L0",
+                    trim_words=trim_words,
+                )
+                return [{"role": "user", "content": txt}]
+
+            _, suf_toks, cal_method = await self.calibrator._calibrate_generic(
+                target_tokens=target_suffix,
+                builder=_suffix_only,
+                cache_key=("sla_suffix", target_suffix),
+                tolerance=suffix_tol,
+            )
+            chosen_sec = self.calibrator._hint_sections.get(("sla_suffix", target_suffix), 1)
+            # Adjust trim slightly if needed on lane 0, then generate all lanes deterministically.
+            trim_w = 0
+            if suf_toks > target_suffix + suffix_tol:
+                trim_w = max(0, int((suf_toks - target_suffix) * 0.75))
+            lane_messages = [_full_builder(lane)(chosen_sec, trim_w) for lane in range(lanes)]
+            measured_total = await count_input_tokens(
+                self.calibrator.client,
+                model_id=self.calibrator.model_id,
+                messages=lane_messages[0],
+                enable_thinking=False,
+                timeout_s=60.0,
+            )
+            if measured_total is None:
+                measured_total = prefix_toks + suf_toks
+
+        warmup_messages = [
+            {
+                "role": "user",
+                "content": shared_prefix_text + "\n\nAcknowledge receipt with OK.",
+            }
+        ]
+        return {
+            "warmup_messages": warmup_messages,
+            "lane_messages": lane_messages,
+            "target_prefix_tokens": target_prefix,
+            "measured_prefix_tokens": prefix_toks,
+            "measured_total_tokens": measured_total,
+            "calibration_method": cal_method,
+        }
+
+
+def build_drift_domain_prompts(
+    *,
+    domain: str,
+    count: int,
+    seed: int,
+    wave_nonce: str,
+    custom_text: str | None = None,
+    target_chars: int = 8000,
+) -> list[list[dict[str, str]]]:
+    """Builds heterogeneous prompts for one domain stage of sla_drift (e.g. code vs math)."""
+    prompts: list[list[dict[str, str]]] = []
+    for idx in range(count):
+        rng = random.Random(f"ninfer-drift:{domain}:{seed}:{idx}")
+        if custom_text:
+            chunks = custom_text.splitlines()
+            if len(chunks) > 40:
+                start = rng.randrange(0, max(1, len(chunks) - 40))
+                excerpt = "\n".join(chunks[start : start + 120])[:target_chars]
+            else:
+                excerpt = custom_text[:target_chars]
+            body = (
+                f"Drift-ID: {wave_nonce}-{domain}-{idx}\n"
+                f"Analyze the following `{domain}` artifact and produce an in-depth technical breakdown:\n\n"
+                f"{excerpt}"
+            )
+        elif domain.lower().startswith("math"):
+            blocks = [f"Drift-ID: {wave_nonce}-math-{idx}"]
+            while sum(len(b) for b in blocks) < target_chars:
+                s = _DOMAIN_MATH_SNIPPETS[rng.randrange(len(_DOMAIN_MATH_SNIPPETS))]
+                k_val = rng.randint(2, 64)
+                n_val = rng.randint(128, 8192)
+                blocks.append(f"### Lemma {len(blocks)} (n={n_val}, k={k_val})\n{s}")
+            blocks.append("Provide rigorous step-by-step proofs for every lemma above.")
+            body = "\n\n".join(blocks)
+        else:
+            blocks = [f"Drift-ID: {wave_nonce}-code-{idx}"]
+            while sum(len(b) for b in blocks) < target_chars:
+                s = _DOMAIN_CODE_SNIPPETS[rng.randrange(len(_DOMAIN_CODE_SNIPPETS))]
+                ver = rng.randint(1, 999)
+                blocks.append(f"// Revision r{ver}\n```cpp\n{s}```")
+            blocks.append(
+                "Audit every kernel and data structure above for race conditions, alignment bugs, "
+                "and bandwidth bottlenecks, and write optimized C++ implementations."
+            )
+            body = "\n\n".join(blocks)
+        prompts.append([{"role": "user", "content": body}])
+    return prompts
 
 
 def load_agentic_fixtures() -> dict[str, Any]:

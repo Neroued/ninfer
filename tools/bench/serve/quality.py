@@ -1,4 +1,4 @@
-"""Deterministic output quality, format, repetition, and token accounting checks."""
+"""Deterministic output quality, format, repetition, prefix-hit, and token accounting checks."""
 
 from __future__ import annotations
 
@@ -37,7 +37,6 @@ def check_jsonl(text: str) -> dict[str, Any]:
     lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
     if not lines:
         return {"valid": False, "total_lines": 0, "bad_lines": 0}
-    # Last line may be truncated when finish_reason == "length"; check all complete lines.
     to_check = lines[:-1] if len(lines) > 1 else lines
     bad = 0
     for ln in to_check:
@@ -52,7 +51,6 @@ def check_jsonl(text: str) -> dict[str, Any]:
 
 def check_json_object(text: str) -> dict[str, Any]:
     cleaned = strip_code_fences(text).strip()
-    # Allow locating outermost JSON object if brief prose wraps it.
     candidate = cleaned
     if not candidate.startswith("{"):
         m = re.search(r"\{[\s\S]*\}", cleaned)
@@ -73,6 +71,7 @@ def audit_stream_result(
     expect_reasoning: bool = False,
     expect_cache_hit: bool | None = None,
     expect_cold_prefill: bool = False,
+    expected_hit_ratio_range: tuple[float, float] | None = None,
 ) -> dict[str, Any]:
     """Produces a structured, non-destructive audit record for one request."""
     flags: list[str] = []
@@ -112,13 +111,21 @@ def audit_stream_result(
     if expect_reasoning and reasoning_toks <= 0:
         flags.append("zero_reasoning_tokens")
 
+    detail: dict[str, Any] = {}
+    if expected_hit_ratio_range is not None and prompt_toks > 0:
+        lo_hit, hi_hit = expected_hit_ratio_range
+        actual_hit = cached_toks / prompt_toks
+        detail["prefix_hit_ratio"] = round(actual_hit, 4)
+        detail["expected_hit_ratio_range"] = [lo_hit, hi_hit]
+        if actual_hit < lo_hit or actual_hit > hi_hit:
+            flags.append("hit_ratio_mismatch")
+
     full_text = (result.reasoning or "") + "\n" + (result.content or "")
     rep_content = detect_repetitive_suffix(result.content or "")
     rep_reasoning = detect_repetitive_suffix(result.reasoning or "")
     if rep_content or rep_reasoning:
         flags.append("repetitive_suffix")
 
-    detail: dict[str, Any] = {}
     if check_kind == "jsonl":
         jinfo = check_jsonl(result.content)
         detail["jsonl"] = jinfo

@@ -12,7 +12,8 @@ Each document owns one concern so design invariants, configuration rules, and op
 | [artifact-format.md](artifact-format.md) | Portable `.ninfer v3` binary framing, directory schema, persistent formats and layouts, sharded loading, and load-time preparation |
 | [weight-conversion.md](weight-conversion.md) | Format selection, offline conversion CLI and recipes, empirical quantization principles, diagnostics, and quantizer plugin ABI |
 | [../examples/configs/README.md](../examples/configs/README.md) | Target-layered starting-point TOML configurations |
-| [../tools/bench/README.md](../tools/bench/README.md) | Three-tier benchmarking methodology and linear cost calibration |
+| [performance/methodology.md](performance/methodology.md) | Dual-track serving benchmark methodology, fixed-K step rulers, SLA protocols, and archiving rules |
+| [../tools/bench/README.md](../tools/bench/README.md) | Benchmark CLI reference, artifact schemas, and linear cost calibration |
 
 ## Architecture
 

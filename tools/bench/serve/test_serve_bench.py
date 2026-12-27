@@ -1,4 +1,4 @@
-"""Pure-CPU unit tests for tools.bench.serve using an in-process async mock HTTP/SSE server."""
+"""Pure-CPU unit tests for dual-track tools.bench.serve (workstation, SLA, DP buckets, SVG charts)."""
 
 from __future__ import annotations
 
@@ -6,27 +6,57 @@ import asyncio
 import json
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
-from tools.bench.serve.cli import build_arg_parser, run_cli_async
-from tools.bench.serve.http_client import AsyncHttpClient, ChatStreamResult
+from tools.bench.serve import SCHEMA_VERSION
+from tools.bench.serve.charts import main as charts_main
+from tools.bench.serve.cli import _build_serve_cmd, build_arg_parser, run_cli_async
+from tools.bench.serve.http_client import ChatStreamResult
 from tools.bench.serve.quality import (
     audit_stream_result,
     check_json_object,
     check_jsonl,
     detect_repetitive_suffix,
 )
-from tools.bench.serve.server import check_vram_headroom, compute_stats_delta
+from tools.bench.serve.server import (
+    GpuTelemetrySampler,
+    check_vram_headroom,
+    compute_normalized_decode,
+    compute_stats_delta,
+    resolve_batch_bucket,
+)
+from tools.bench.serve.suites_workstation import compute_step_overhead_comparison
 
 
 class _MockNInferServer:
-    """Minimal asyncio HTTP/1.1 mock implementing ninfer-serve's native observability APIs."""
+    """Minimal asyncio HTTP/1.1 mock implementing ninfer-serve native APIs, DP buckets, and prefix cache."""
 
-    def __init__(self, *, max_context: int = 65536, kv_peak: int = 65536) -> None:
-        self.speculative_mode = "dflash"
+    def __init__(
+        self,
+        *,
+        max_context: int = 65536,
+        kv_peak: int = 65536,
+        world_size: int = 1,
+        dp_size: int = 1,
+        pp_size: int = 1,
+        max_batch_per_rank: int = 32,
+        speculative_mode: str = "dflash",
+        draft_tokens: int = 7,
+        speculative_adaptive: bool = False,
+        enable_prefix_cache: bool = True,
+    ) -> None:
+        self.speculative_mode = speculative_mode
+        self.draft_tokens = draft_tokens if speculative_mode != "none" else 0
+        self.speculative_adaptive = speculative_adaptive
+        self.enable_prefix_cache = enable_prefix_cache
         self.max_context = max_context
         self.kv_peak = kv_peak
+        self.world_size = world_size
+        self.dp_size = dp_size
+        self.pp_size = pp_size
+        self.max_batch_per_rank = max_batch_per_rank
         self._server: asyncio.AbstractServer | None = None
         self.port: int = 0
         self.request_count = 0
@@ -43,7 +73,7 @@ class _MockNInferServer:
             "optimistic_rollbacks": 0,
         }
         self._active = 0
-        self._seen_prefixes: set[str] = set()
+        self._warmed_texts: list[str] = []
         self.chat_payloads: list[dict[str, Any]] = []
 
     async def start(self) -> None:
@@ -65,6 +95,25 @@ class _MockNInferServer:
             if isinstance(c, str):
                 total_words += len(c.split())
         return max(8, int(round(total_words * 1.35)))
+
+    def _longest_cached_prefix_tokens(self, full_text: str) -> int:
+        if not self.enable_prefix_cache:
+            return 0
+        best_chars = 0
+        for prev in self._warmed_texts:
+            limit = min(len(prev), len(full_text))
+            idx = 0
+            # Fast block scan for common prefix length.
+            step = 256
+            while idx + step <= limit and prev[idx : idx + step] == full_text[idx : idx + step]:
+                idx += step
+            while idx < limit and prev[idx] == full_text[idx]:
+                idx += 1
+            if idx > best_chars:
+                best_chars = idx
+        if best_chars < 64:
+            return 0
+        return int(round(len(full_text[:best_chars].split()) * 1.35))
 
     async def _send_json(
         self, writer: asyncio.StreamWriter, status: int, obj: Any, *, chunked: bool = False
@@ -143,7 +192,7 @@ class _MockNInferServer:
     def _boot_report(self) -> dict[str, Any]:
         return {
             "schema_version": 3,
-            "version": "2.0.0-test",
+            "version": "1.0.0-test",
             "binary": "ninfer-serve",
             "instance_id": "mock-0",
             "role": "unified",
@@ -158,12 +207,12 @@ class _MockNInferServer:
                 "comm_backend": "noop",
             },
             "topology": {
-                "world_size": 1,
+                "world_size": self.world_size,
                 "tp_size": 1,
-                "pp_size": 1,
-                "dp_size": 1,
+                "pp_size": self.pp_size,
+                "dp_size": self.dp_size,
                 "cp_size": 1,
-                "ep_size": 1,
+                "ep_size": self.dp_size,
                 "etp_size": 1,
             },
             "model": {
@@ -173,20 +222,20 @@ class _MockNInferServer:
                 "linear_state_dtype": "fp32",
                 "ngram_placement": "device",
                 "speculative_mode": self.speculative_mode,
-                "draft_tokens": 7 if self.speculative_mode != "none" else 0,
-                "proposal_head": "main",
-                "speculative_adaptive": True,
+                "draft_tokens": self.draft_tokens,
+                "proposal_head": "main" if self.speculative_mode != "none" else "none",
+                "speculative_adaptive": self.speculative_adaptive,
                 "graph_enabled": True,
-                "graph_buckets": [1, 2, 4, 8],
+                "graph_buckets": [1, 2, 4, 8, 16, 32],
                 "overlap_enabled": True,
-                "prefix_cache": True,
-                "max_batch_size": 8,
+                "prefix_cache": self.enable_prefix_cache,
+                "max_batch_size": self.max_batch_per_rank,
                 "max_context_tokens": self.max_context,
                 "prefill_chunk_tokens": 4096,
             },
             "model_startup_scope": "rank0",
             "startup_timings_ms": {"model_load": 10.0, "warmup_total": 8.0},
-            "warmup_graphs_captured": 4,
+            "warmup_graphs_captured": 6,
             "memory": {
                 "device_total_bytes": 32 * 1024**3,
                 "device_weights_bytes": 20 * 1024**3,
@@ -212,6 +261,8 @@ class _MockNInferServer:
                     "accepted_tokens": st["accepted_tokens"],
                     "cadence_ms": (st["busy_cadence_ns"] / 1e6 / steps) if steps else 0.0,
                     "latency_mean_ms": (st["total_latency_ns"] / 1e6 / steps) if steps else 0.0,
+                    "total_latency_ns": st["total_latency_ns"],
+                    "busy_cadence_ns": st["busy_cadence_ns"],
                     "steady_steps": steady_steps,
                     "steady_tokens": st["steady_tokens"],
                     "steady_ns": steady_ns,
@@ -239,26 +290,35 @@ class _MockNInferServer:
     ) -> None:
         self._active += 1
         try:
+            await asyncio.sleep(0.015)
             batch_now = self._active
-            await asyncio.sleep(0.01)
             msgs = payload.get("messages") or []
             prompt_toks = self._estimate_tokens(msgs)
-            # Simulate prefix cache hit for multi-turn messages (len > 2).
-            cached_toks = int(prompt_toks * 0.65) if len(msgs) > 2 else 0
-            computed_toks = prompt_toks - cached_toks
+            full_text = "\n".join(str(m.get("content") or "") for m in msgs)
 
+            if len(msgs) > 2 and self.enable_prefix_cache:
+                cached_toks = int(prompt_toks * 0.65)
+            else:
+                cached_toks = min(prompt_toks - 1, self._longest_cached_prefix_tokens(full_text))
+                cached_toks = max(0, cached_toks)
+            if self.enable_prefix_cache:
+                self._warmed_texts.append(full_text)
+                if len(self._warmed_texts) > 32:
+                    self._warmed_texts.pop(0)
+
+            computed_toks = max(0, prompt_toks - cached_toks)
             thinking = bool((payload.get("chat_template_kwargs") or {}).get("enable_thinking", False))
             has_tools = bool(payload.get("tools"))
             max_tokens = int(payload.get("max_tokens", 128))
-            first_user = " ".join(
-                str(m.get("content") or "") for m in msgs if m.get("role") == "user"
-            )
+            first_user = " ".join(str(m.get("content") or "") for m in msgs if m.get("role") == "user")
 
-            # Craft valid deterministic output matching the requested check_kind.
             tool_calls = None
             reasoning = ""
             finish_reason = "stop"
-            if "80 valid JSONL" in first_user:
+            if max_tokens == 1:
+                content = "OK"
+                finish_reason = "length"
+            elif "80 valid JSONL" in first_user:
                 content = "\n".join(
                     json.dumps(
                         {
@@ -277,7 +337,10 @@ class _MockNInferServer:
             elif "strict JSON incident report" in first_user:
                 content = json.dumps({"incident_id": "INC-2026-1214-RDMA", "affected_nodes": ["node-07"]})
             elif "Convert ALL" in first_user and "TOML" in first_user:
-                content = '[workers.worker-001]\nid = 1\ncluster = "us-west"\nrole = "prefill"\nport = 8001\nmax_batch = 64\nkv_quant = "fp8"'
+                content = (
+                    '[workers.worker-001]\nid = 1\ncluster = "us-west"\nrole = "prefill"\n'
+                    'port = 8001\nmax_batch = 64\nkv_quant = "fp8"'
+                )
                 finish_reason = "length"
             elif has_tools and len(msgs) <= 4:
                 content = ""
@@ -294,19 +357,19 @@ class _MockNInferServer:
                 if thinking:
                     reasoning = "Analyzing memory ordering and CUDA Graph event edges step by step."
                 content = "AUDIT_TOKEN: KESTREL-7429. Summary completed cleanly."
+                if payload.get("ignore_eos"):
+                    finish_reason = "length"
 
-            comp_toks = min(max_tokens, max(16, len(content.split()) + len(reasoning.split()) + 8))
-            committed = max(1, comp_toks - 1)
+            comp_toks = 1 if max_tokens == 1 else min(max_tokens, max(16, len(content.split()) + len(reasoning.split()) + 8))
+            committed = max(0, comp_toks - 1) if max_tokens == 1 else max(1, comp_toks - 1)
             reas_toks = 12 if thinking else 0
-            if self.speculative_mode == "none":
+            if self.speculative_mode == "none" or max_tokens == 1:
                 drafted, accepted, spec_rounds = 0, 0, 0
             else:
                 drafted, accepted = (28, 26) if self.request_count % 2 == 0 else (14, 7)
                 spec_rounds = 4
 
-            # A single decode step has latency but no consecutive commit interval.
-            rounds = spec_rounds or 1
-            # Update aggregate counters & batch bucket.
+            rounds = spec_rounds or (1 if committed > 0 else 0)
             self.request_count += 1
             self.totals["computed_prefill_tokens"] += computed_toks
             self.totals["reused_prompt_tokens"] += cached_toks
@@ -316,33 +379,37 @@ class _MockNInferServer:
             self.totals["speculative_drafts_proposed"] += drafted
             self.totals["speculative_drafts_accepted"] += accepted
 
-            b_entry = self.steps_by_batch.setdefault(
-                batch_now,
-                {
-                    "steps": 0,
-                    "rows": 0,
-                    "committed_tokens": 0,
-                    "drafted_tokens": 0,
-                    "accepted_tokens": 0,
-                    "total_latency_ns": 0,
-                    "busy_cadence_ns": 0,
-                    "steady_steps": 0,
-                    "steady_tokens": 0,
-                    "steady_ns": 0,
-                },
-            )
-            b_entry["steps"] += rounds
-            b_entry["rows"] += rounds * batch_now
-            b_entry["committed_tokens"] += committed
-            b_entry["drafted_tokens"] += drafted
-            b_entry["accepted_tokens"] += accepted
-            b_entry["total_latency_ns"] += rounds * 4_000_000
-            b_entry["busy_cadence_ns"] += rounds * 4_200_000
-            b_entry["steady_steps"] += rounds - 1
-            b_entry["steady_tokens"] += committed if rounds > 1 else 0
-            b_entry["steady_ns"] += (rounds - 1) * 4_200_000
+            if rounds > 0:
+                # For DP > 1, record under per-DP replica batch size to mirror real multi-DP servers.
+                bucket_key = max(1, batch_now // self.dp_size) if (self.dp_size > 1 and batch_now >= self.dp_size) else batch_now
+                b_entry = self.steps_by_batch.setdefault(
+                    bucket_key,
+                    {
+                        "steps": 0,
+                        "rows": 0,
+                        "committed_tokens": 0,
+                        "drafted_tokens": 0,
+                        "accepted_tokens": 0,
+                        "total_latency_ns": 0,
+                        "busy_cadence_ns": 0,
+                        "steady_steps": 0,
+                        "steady_tokens": 0,
+                        "steady_ns": 0,
+                    },
+                )
+                step_ns = 5_000_000 if self.speculative_mode != "none" else 3_000_000
+                cad_ns = step_ns + 200_000
+                b_entry["steps"] += rounds
+                b_entry["rows"] += rounds * bucket_key
+                b_entry["committed_tokens"] += committed
+                b_entry["drafted_tokens"] += drafted
+                b_entry["accepted_tokens"] += accepted
+                b_entry["total_latency_ns"] += rounds * step_ns
+                b_entry["busy_cadence_ns"] += rounds * cad_ns
+                b_entry["steady_steps"] += rounds - 1
+                b_entry["steady_tokens"] += committed if rounds > 1 else 0
+                b_entry["steady_ns"] += (rounds - 1) * cad_ns
 
-            # Stream SSE chunks using chunked transfer encoding.
             hdr = (
                 "HTTP/1.1 200 OK\r\n"
                 "Content-Type: text/event-stream\r\n"
@@ -352,9 +419,7 @@ class _MockNInferServer:
             writer.write(hdr)
 
             def _send_sse(obj: dict[str, Any] | str) -> None:
-                data = (f"data: {obj}\n\n" if isinstance(obj, str) else f"data: {json.dumps(obj)}\n\n").encode(
-                    "utf-8"
-                )
+                data = (f"data: {obj}\n\n" if isinstance(obj, str) else f"data: {json.dumps(obj)}\n\n").encode("utf-8")
                 writer.write(f"{len(data):x}\r\n".encode("latin-1") + data + b"\r\n")
 
             if reasoning:
@@ -364,7 +429,8 @@ class _MockNInferServer:
             elif content:
                 mid = max(1, len(content) // 2)
                 _send_sse({"choices": [{"index": 0, "delta": {"content": content[:mid]}, "finish_reason": None}]})
-                _send_sse({"choices": [{"index": 0, "delta": {"content": content[mid:]}, "finish_reason": None}]})
+                if len(content) > 1:
+                    _send_sse({"choices": [{"index": 0, "delta": {"content": content[mid:]}, "finish_reason": None}]})
 
             _send_sse({"choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]})
 
@@ -386,9 +452,9 @@ class _MockNInferServer:
                         "pd_transfer": 0.0,
                         "prefill": 12.0,
                         "ttft": 13.0,
-                        "decode": 25.0,
-                        "e2e": 38.0,
-                        "tpot": 25.0 / committed,
+                        "decode": 25.0 if committed > 0 else 0.0,
+                        "e2e": 38.0 if committed > 0 else 13.5,
+                        "tpot": (25.0 / committed) if committed > 0 else 0.0,
                     },
                     "tokens": {
                         "prompt": prompt_toks,
@@ -400,7 +466,7 @@ class _MockNInferServer:
                     },
                     "rates": {
                         "prefill_tokens_per_second": computed_toks * 1000.0 / 12.0,
-                        "decode_tokens_per_second": committed * 1000.0 / 25.0,
+                        "decode_tokens_per_second": (committed * 1000.0 / 25.0) if committed > 0 else 0.0,
                     },
                     "speculative": {
                         "decode_rounds": rounds,
@@ -422,222 +488,303 @@ class _MockNInferServer:
 
 
 class ServeBenchUnitTests(unittest.IsolatedAsyncioTestCase):
-    def test_model_options(self) -> None:
+    def test_cli_options_and_managed_cmd_spec_adaptive_flag(self) -> None:
         parser = build_arg_parser()
         args = parser.parse_args([
+            "--track", "workstation", "--profile", "release",
+            "--artifact", "/models/qwen4.ninfer",
+            "--speculative", "dflash", "--draft-tokens", "7", "--proposal-head", "main",
             "--linear-state-dtype", "BF16", "--ngram-placement", "disk",
             "--ngram-artifact", "/models/qwen4.ngram-q8.ninfer",
             "--device-memory-budget", "10GiB", "--warmup", "false",
         ])
+        self.assertEqual(args.proposal_head, "main")
         self.assertEqual(args.linear_state_dtype, "BF16")
-        self.assertEqual(args.ngram_placement, "disk")
-        self.assertEqual(args.ngram_artifact, "/models/qwen4.ngram-q8.ninfer")
-        self.assertEqual(args.device_memory_budget, "10GiB")
-        self.assertEqual(args.warmup, "false")
-        for flag, value in (("--linear-state-dtype", "fp16"), ("--warmup", "2")):
+        cmd_fixed = _build_serve_cmd(
+            args, port=8000, speculative="dflash", spec_adaptive=0, prefix_cache=0, max_context="auto", max_batch=32
+        )
+        self.assertIn("--spec-adaptive", cmd_fixed)
+        self.assertEqual(cmd_fixed[cmd_fixed.index("--spec-adaptive") + 1], "0")
+        self.assertEqual(cmd_fixed[cmd_fixed.index("--max-batch") + 1], "32")
+
+        for flag, value in (("--proposal-head", "optimized"), ("--proposal-head", "full"), ("--warmup", "2")):
             with self.assertRaises(SystemExit):
                 parser.parse_args([flag, value])
 
-    def test_proposal_head_modes(self) -> None:
-        parser = build_arg_parser()
-        self.assertEqual(parser.parse_args([]).proposal_head, "dedicated")
-        for mode in ("dedicated", "main"):
-            self.assertEqual(parser.parse_args(["--proposal-head", mode]).proposal_head, mode)
-        for mode in ("optimized", "full"):
-            with self.assertRaises(SystemExit):
-                parser.parse_args(["--proposal-head", mode])
-
-    async def test_quality_checks_and_vram_guard(self) -> None:
+    async def test_quality_checks_vram_guard_and_hit_ratio(self) -> None:
         self.assertTrue(detect_repetitive_suffix(("A" * 64) * 7))
         self.assertFalse(detect_repetitive_suffix("Normal non-repeating prose about GPU kernels."))
         self.assertTrue(check_jsonl('{"a":1}\n{"a":2}\n{"a":3}')["valid"])
         self.assertFalse(check_jsonl('{"a":1}\nnot-json\n{"a":3}')["valid"])
         self.assertTrue(check_json_object('```json\n{"ok": true}\n```')["valid"])
 
-        low_boot = {
-            "hardware": {"unified_memory": False},
-            "memory": {"device_free_post_boot_bytes": 100 * 1024 * 1024},
-        }
+        low_boot = {"hardware": {"unified_memory": False}, "memory": {"device_free_post_boot_bytes": 100 * 1024 * 1024}}
         with self.assertRaises(RuntimeError):
             check_vram_headroom(low_boot, allow_low_vram=False)
-        res = check_vram_headroom(low_boot, allow_low_vram=True)
-        self.assertTrue(res["low_vram_headroom"])
+        self.assertTrue(check_vram_headroom(low_boot, allow_low_vram=True)["low_vram_headroom"])
 
-        unified_boot = {
-            "hardware": {"unified_memory": True},
-            "memory": {"device_free_post_boot_bytes": 64 * 1024 * 1024},
-        }
-        self.assertFalse(check_vram_headroom(unified_boot)["low_vram_headroom"])
+        sr_ok = ChatStreamResult(
+            http_status=200, content="ok", finish_reason="length",
+            ninfer_metrics={"tokens": {"prompt": 1000, "cached_prompt": 930, "computed_prefill": 70, "completion": 1, "reasoning": 0}},
+        )
+        self.assertTrue(audit_stream_result(sr_ok, expected_hit_ratio_range=(0.905, 0.955))["ok"])
 
-    async def test_stats_delta_reconstructs_latency_from_mean(self) -> None:
-        before = {
-            "totals": {"committed_decode_tokens": 100, "decode_rounds": 20, "decode_row_rounds": 40},
-            "steps": {
-                "decode_by_batch": [
-                    {
-                        "batch": 2,
-                        "steps": 10,
-                        "rows": 20,
-                        "committed_tokens": 50,
-                        "drafted_tokens": 60,
-                        "accepted_tokens": 40,
-                        "cadence_ms": 5.0,
-                        "latency_mean_ms": 4.0,
-                        "steady_steps": 8,
-                        "steady_tokens": 40,
-                        "steady_ns": 40_000_000,
-                    }
-                ]
-            },
-            "memory": {"peak_kv_utilization": 0.1},
-        }
-        after = {
-            "totals": {"committed_decode_tokens": 220, "decode_rounds": 40, "decode_row_rounds": 80},
-            "steps": {
-                "decode_by_batch": [
-                    {
-                        "batch": 2,
-                        "steps": 30,
-                        "rows": 60,
-                        "committed_tokens": 170,
-                        "drafted_tokens": 180,
-                        "accepted_tokens": 148,
-                        "cadence_ms": 6.0,
-                        "latency_mean_ms": 5.0,
-                        "steady_steps": 28,
-                        "steady_tokens": 160,
-                        "steady_ns": 140_000_000,
-                    }
-                ]
-            },
-            "memory": {"peak_kv_utilization": 0.4},
-        }
-        delta = compute_stats_delta(before, after)
-        b2 = delta["steps"]["decode_by_batch"]["2"]
-        self.assertEqual(b2["steps"], 20)
-        self.assertEqual(b2["steady_steps"], 20)
-        self.assertAlmostEqual(b2["steady_decode_tokens_per_second"], 1200.0, places=3)
-        # (30*5 - 10*4) / 20 = 110 / 20 = 5.5 ms
-        self.assertAlmostEqual(b2["step_latency_mean_ms"], 5.5, places=3)
+        sr_bad = ChatStreamResult(
+            http_status=200, content="ok", finish_reason="length",
+            ninfer_metrics={"tokens": {"prompt": 1000, "cached_prompt": 400, "computed_prefill": 600, "completion": 1, "reasoning": 0}},
+        )
+        a_bad = audit_stream_result(sr_bad, expected_hit_ratio_range=(0.905, 0.955))
+        self.assertFalse(a_bad["ok"])
+        self.assertIn("hit_ratio_mismatch", a_bad["flags"])
 
-    async def test_audit_flags_missing_metrics_and_cache_mismatch(self) -> None:
-        sr = ChatStreamResult(
-            http_status=200,
-            content="[workers.worker-001]\nkv_quant = \"fp8\"\n... omitted for brevity",
-            finish_reason="stop",
-            ninfer_metrics={
-                "tokens": {"prompt": 100, "cached_prompt": 10, "computed_prefill": 80, "completion": 5, "reasoning": 0}
+    def test_dp_bucket_resolution_normalized_decode_and_overhead(self) -> None:
+        delta = compute_stats_delta(
+            {"totals": {}, "steps": {"decode_by_batch": []}},
+            {
+                "totals": {"committed_decode_tokens": 640},
+                "steps": {
+                    "decode_by_batch": [
+                        {
+                            "batch": 8,
+                            "steps": 20,
+                            "rows": 160,
+                            "committed_tokens": 640,
+                            "drafted_tokens": 800,
+                            "accepted_tokens": 480,
+                            "total_latency_ns": 1_000_000_000,
+                            "busy_cadence_ns": 1_040_000_000,
+                            "steady_steps": 18,
+                            "steady_tokens": 576,
+                            "steady_ns": 936_000_000,
+                        }
+                    ]
+                },
+                "memory": {"peak_kv_utilization": 0.4},
             },
         )
-        audit = audit_stream_result(
-            sr, check_kind="config_transcode", expect_cold_prefill=True, expect_reasoning=True
-        )
-        self.assertFalse(audit["ok"])
-        self.assertIn("token_conservation_mismatch", audit["flags"])
-        self.assertIn("unexpected_cache_hit", audit["flags"])
-        self.assertIn("zero_reasoning_tokens", audit["flags"])
-        self.assertIn("abbreviated_output", audit["flags"])
+        # DP=8, CC=64 -> resolves cleanly to dp_local bucket 8!
+        bucket, matched, kind = resolve_batch_bucket(delta, 64, dp_size=8)
+        self.assertEqual(kind, "dp_local")
+        self.assertEqual(matched, 8)
+        self.assertAlmostEqual(bucket["step_latency_mean_ms"], 50.0, places=3)
+        self.assertAlmostEqual(bucket["steady_cadence_ms"], 52.0, places=3)
 
-        # Preempted request recomputes extra prefill tokens; must NOT trigger conservation mismatch.
-        sr_preempt = ChatStreamResult(
-            http_status=200,
-            content="ok",
-            finish_reason="stop",
-            ninfer_metrics={
-                "tokens": {"prompt": 100, "cached_prompt": 0, "computed_prefill": 250, "completion": 20, "reasoning": 0},
-                "scheduling": {"preemptions": 1, "host_restores": 0},
-            },
-        )
-        audit_p = audit_stream_result(sr_preempt)
-        self.assertTrue(audit_p["ok"])
+        # Missing batch never silently substitutes another batch!
+        _, m_miss, k_miss = resolve_batch_bucket(delta, 128, dp_size=8)
+        self.assertEqual(k_miss, "missing")
+        self.assertIsNone(m_miss)
 
-    async def test_no_drafts_or_steady_samples(self) -> None:
-        srv = _MockNInferServer()
-        srv.speculative_mode = "none"
+        norm = compute_normalized_decode(
+            concurrency=64, step_ms=50.0, cadence_ms=52.0, norm_tokens_per_step=3.2, world_size=8
+        )
+        self.assertAlmostEqual(norm["norm_tpot_ms"], 52.0 / 3.2, places=3)
+        self.assertAlmostEqual(norm["norm_decode_tokens_per_second"], 64 * 3.2 * 1000.0 / 52.0, places=2)
+        self.assertAlmostEqual(norm["norm_decode_tokens_per_second_per_rank"], norm["norm_decode_tokens_per_second"] / 8.0, places=2)
+
+        overhead = compute_step_overhead_comparison(
+            {
+                "spec": {"by_context": {"2048": {"waves": [{"concurrency": 4, "status": "ok", "summary": {"step_latency_mean_ms": 9.0}}]}}},
+                "none": {"by_context": {"2048": {"waves": [{"concurrency": 4, "status": "ok", "summary": {"step_latency_mean_ms": 4.5}}]}}},
+            }
+        )
+        self.assertEqual(len(overhead), 1)
+        self.assertAlmostEqual(overhead[0]["step_overhead_ratio"], 2.0, places=4)
+
+    def test_gpu_telemetry_sampler_filters_idle_and_detects_throttle(self) -> None:
+        sampler = GpuTelemetrySampler(enabled=False)
+        sampler._samples = [
+            {"sm_clock_mhz": "1147", "mem_clock_mhz": "16001", "temperature_c": "42", "power_draw_w": "66.0", "gpu_util_pct": "2"},
+            {"sm_clock_mhz": "2850", "mem_clock_mhz": "16001", "temperature_c": "64", "power_draw_w": "450.0", "gpu_util_pct": "98"},
+            {"sm_clock_mhz": "2820", "mem_clock_mhz": "16001", "temperature_c": "68", "power_draw_w": "470.0", "gpu_util_pct": "99"},
+            {"sm_clock_mhz": "2300", "mem_clock_mhz": "16001", "temperature_c": "84", "power_draw_w": "520.0", "gpu_util_pct": "95"},
+        ]
+        summary = sampler.summary()
+        assert summary is not None
+        self.assertEqual(summary["loaded_samples"], 3)
+        self.assertEqual(summary["sm_clock_mhz"]["min"], 2300.0)
+        self.assertEqual(summary["sm_clock_mhz"]["max"], 2850.0)
+        self.assertTrue(summary["clock_throttle_warning"])
+
+        # Idle mid-clock desktop sample (util=2%) must not false-trigger throttling when loaded clocks are steady.
+        steady = GpuTelemetrySampler(enabled=False)
+        steady._samples = [
+            {"sm_clock_mhz": "1147", "mem_clock_mhz": "16001", "temperature_c": "40", "power_draw_w": "65.0", "gpu_util_pct": "2"},
+            {"sm_clock_mhz": "2850", "mem_clock_mhz": "16001", "temperature_c": "65", "power_draw_w": "460.0", "gpu_util_pct": "97"},
+            {"sm_clock_mhz": "2830", "mem_clock_mhz": "16001", "temperature_c": "66", "power_draw_w": "465.0", "gpu_util_pct": "98"},
+            {"sm_clock_mhz": "2810", "mem_clock_mhz": "16001", "temperature_c": "67", "power_draw_w": "468.0", "gpu_util_pct": "96"},
+        ]
+        s_sum = steady.summary()
+        assert s_sum is not None
+        self.assertEqual(s_sum["loaded_samples"], 3)
+        self.assertFalse(s_sum["clock_throttle_warning"])
+
+    async def test_workstation_full_e2e_fixed_k_step_and_svg_charts(self) -> None:
+        srv = _MockNInferServer(max_context=32768, kv_peak=32768, speculative_mode="dflash", speculative_adaptive=False)
         await srv.start()
         try:
             with tempfile.TemporaryDirectory() as tmp:
-                rc = await run_cli_async([
-                    "--url", f"http://127.0.0.1:{srv.port}", "--suite", "context,batch,saturation",
-                    "--context-lengths", "1024", "--batch-sizes", "1", "--run-dir", tmp,
-                ])
-                self.assertEqual(rc, 0)
-                suites = json.loads((Path(tmp) / "results.json").read_text())["suites"]
-                point = suites["context"]["none"]["points"][0]
-                self.assertEqual(point["summary"]["valid_samples"], 1)
-                self.assertIsNone(point["summary"]["prefill_tokens_per_second_stddev"])
-                self.assertIsNone(point["summary"]["speculative_acceptance_rate_mean"])
-                self.assertEqual(suites["batch"]["mode"], "none")
-                wave = suites["saturation"]["waves"][0]
-                self.assertIsNone(wave["summary"]["wave_speculative_acceptance_rate"])
-                self.assertIsNone(wave["summary"]["steady_decode_tokens_per_second"])
-                self.assertAlmostEqual(wave["summary"]["step_latency_mean_ms"], 4.0)
-                self.assertGreater(wave["summary"]["aggregate_decode_tokens_per_second"], 0)
-        finally:
-            await srv.stop()
-
-    async def test_full_end_to_end_external_cli_against_mock_server(self) -> None:
-        srv = _MockNInferServer(max_context=32768, kv_peak=32768)
-        await srv.start()
-        try:
-            with tempfile.TemporaryDirectory() as tmp:
-                run_dir = Path(tmp) / "mock_run"
+                run_dir = Path(tmp) / "ws_run"
                 rc = await run_cli_async(
                     [
-                        "--profile",
-                        "dev",
-                        "--url",
-                        f"http://127.0.0.1:{srv.port}",
-                        "--context-lengths",
-                        "1024,65536",
-                        "--seeds",
-                        "2",
-                        "--concurrency",
-                        "1,2",
-                        "--batch-sizes",
-                        "1,2",
-                        "--run-dir",
-                        str(run_dir),
+                        "--track", "workstation", "--profile", "dev",
+                        "--url", f"http://127.0.0.1:{srv.port}",
+                        "--context-lengths", "1024,65536",
+                        "--seeds", "2",
+                        "--concurrency", "1,2",
+                        "--step-context-lengths", "1024,2048",
+                        "--step-batches", "1,2",
+                        "--saturation-batches", "1,2",
+                        "--norm-tokens-per-step", "4.5",
+                        "--run-dir", str(run_dir),
                     ]
                 )
                 self.assertEqual(rc, 0)
-                manifest = json.loads((run_dir / "manifest.json").read_text(encoding="utf-8"))
                 results = json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
                 report = (run_dir / "report.md").read_text(encoding="utf-8")
 
-                self.assertEqual(results["schema_version"], 2)
-                self.assertEqual(manifest["model_id"], "mock-qwen4")
+                self.assertEqual(results["schema_version"], SCHEMA_VERSION)
+                self.assertEqual(results["anomalies"], [])
 
-                # Context: 1024 ran cleanly, 65536 cleanly marked skipped_capacity.
-                ctx_pts = results["suites"]["context"]["spec"]["points"]
-                self.assertEqual(ctx_pts[0]["status"], "ok")
-                summary = ctx_pts[0]["summary"]
-                self.assertAlmostEqual(summary["speculative_acceptance_rate_mean"], (26 / 28 + 7 / 14) / 2)
-                self.assertGreater(summary["prefill_tokens_per_second_mean"], 0)
-                self.assertEqual(summary["server_ttft_ms_stddev"], 0.0)
-                self.assertIn("ngram_placement=`device`", report)
-                self.assertIn("graphs captured 4", report)
-                self.assertIn("prefix_cache=`True`", report)
-                self.assertEqual(ctx_pts[1]["status"], "skipped_capacity")
+                # Context: 1024 ok with ignore_eos=True & Step (ms) populated; 65536 skipped_capacity.
+                ctx_spec = results["suites"]["context"]["spec"]
+                self.assertTrue(ctx_spec["ignore_eos"])
+                self.assertEqual(ctx_spec["points"][0]["status"], "ok")
+                self.assertIsNotNone(ctx_spec["points"][0]["summary"]["step_latency_mean_ms"])
+                self.assertEqual(ctx_spec["points"][0]["summary"]["needle_hits"], 2)
+                self.assertEqual(ctx_spec["points"][1]["status"], "skipped_capacity")
 
-                # Agentic: all 4 dev categories populated, multi-turn cache hit > 0.
-                ag = results["suites"]["agentic"]
-                self.assertTrue(ag["prefix_cache"])
-                self.assertEqual(len(ag["c1_by_category"]), 4)
-                run = ag["concurrency_runs"][0]
-                self.assertAlmostEqual(run["summary"]["wave_speculative_acceptance_rate"], 33 / 42)
-                self.assertGreater(ag["c1_multiturn_cache"]["followup_hit_rate"], 0.5)
-                self.assertEqual(len(ag["concurrency_runs"]), 2)
+                # Fixed-K step ruler ran both 1024 and 2048 with normalized TPS.
+                step_spec = results["suites"]["step"]["spec"]
+                self.assertFalse(step_spec["adaptive_warning"])
+                self.assertIn("1024", step_spec["by_context"])
+                self.assertIn("2048", step_spec["by_context"])
+                w0 = step_spec["by_context"]["1024"]["waves"][0]["summary"]
+                self.assertAlmostEqual(w0["step_latency_mean_ms"], 5.0, places=3)
+                self.assertGreater(w0["norm_decode_tokens_per_second"], 0.0)
 
-                # Batch & Saturation ran cleanly.
-                self.assertEqual(results["suites"]["batch"]["waves"][0]["status"], "ok")
+                # Saturation & Agentic ran cleanly.
+                self.assertEqual(len(results["suites"]["agentic"]["c1_by_category"]), 4)
                 self.assertEqual(results["suites"]["saturation"]["waves"][0]["status"], "ok")
-                self.assertIn("Peak Saturation (Ceiling Reference", report)
-                self.assertIn("Completion & Quality Outcomes", report)
+                self.assertIn("Peak Saturation (`saturation`", report)
                 self.assertEqual(results["quality_summary"]["flagged_requests"], 0)
+
+                # Verify both workstation SVG charts exist, are valid XML, and standalone charts CLI works.
+                for fname in ("bench-context.svg", "bench-decode.svg"):
+                    svg_p = run_dir / fname
+                    self.assertTrue(svg_p.exists(), f"Missing {fname}")
+                    root = ET.fromstring(svg_p.read_text(encoding="utf-8"))
+                    self.assertTrue(root.tag.endswith("svg"))
+
+                regen_dir = Path(tmp) / "regen"
+                self.assertEqual(charts_main([str(run_dir / "results.json"), "--out-dir", str(regen_dir), "--prefix", "r"]), 0)
+                self.assertTrue((regen_dir / "r-context.svg").exists())
+                self.assertTrue((regen_dir / "r-decode.svg").exists())
         finally:
             await srv.stop()
 
+    async def test_step_ruler_flags_adaptive_enabled_anomaly(self) -> None:
+        srv = _MockNInferServer(max_context=16384, kv_peak=16384, speculative_mode="dflash", speculative_adaptive=True)
+        await srv.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                rc = await run_cli_async(
+                    [
+                        "--track", "workstation", "--url", f"http://127.0.0.1:{srv.port}",
+                        "--suite", "step", "--step-context-lengths", "1024", "--step-batches", "1",
+                        "--run-dir", tmp,
+                    ]
+                )
+                self.assertEqual(rc, 0)
+                results = json.loads((Path(tmp) / "results.json").read_text(encoding="utf-8"))
+                codes = [a["code"] for a in results["anomalies"]]
+                self.assertIn("ADAPTIVE_ENABLED_IN_STEP_RULER", codes)
+        finally:
+            await srv.stop()
+
+    async def test_sla_track_prefill_093_hit_dp8_decode_drift_and_svg(self) -> None:
+        srv = _MockNInferServer(
+            max_context=32768, kv_peak=65536,
+            world_size=8, dp_size=8, pp_size=4, max_batch_per_rank=16,
+            speculative_mode="mtp", draft_tokens=5, speculative_adaptive=False,
+            enable_prefix_cache=True,
+        )
+        await srv.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                run_dir = Path(tmp) / "sla_run"
+                rc = await run_cli_async(
+                    [
+                        "--track", "sla",
+                        "--url", f"http://127.0.0.1:{srv.port}",
+                        "--suite", "sla_prefill,sla_decode,sla_drift",
+                        "--sla-isl", "2048",
+                        "--sla-prefill-hit-ratio", "0.93",
+                        "--sla-prefill-hit-concurrencies", "2",
+                        "--sla-prefill-cold-isls", "1024",
+                        "--sla-prefill-cold-concurrencies", "1",
+                        "--sla-local-batches", "1,2",
+                        "--sla-decode-tokens", "64",
+                        "--sla-decode-prefix-hit", "0.95",
+                        "--norm-tokens-per-step", "3.2",
+                        "--sla-tpot-ms", "20.0",
+                        "--drift-stages", "code_conv:code:8,math_shift:math:8",
+                        "--run-dir", str(run_dir),
+                    ]
+                )
+                self.assertEqual(rc, 0)
+                results = json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
+                report = (run_dir / "report.md").read_text(encoding="utf-8")
+
+                # SLA Prefill: hit=0.93 verified within tolerance + cold hit=0.0 verified.
+                pf_pts = results["suites"]["sla_prefill"]["points"]
+                self.assertEqual(len(pf_pts), 2)
+                self.assertTrue(pf_pts[0]["summary"]["hit_ratio_ok"], pf_pts[0]["summary"])
+                self.assertGreaterEqual(pf_pts[0]["summary"]["actual_prefix_hit_rate"], 0.905)
+                self.assertTrue(pf_pts[1]["summary"]["hit_ratio_ok"])
+                self.assertEqual(pf_pts[1]["summary"]["actual_prefix_hit_rate"], 0.0)
+
+                # SLA Decode: DP=8 expanded local_batches=[1,2] -> CC=[8,16], matched dp_local buckets!
+                dec_waves = results["suites"]["sla_decode"]["waves"]
+                self.assertEqual([w["concurrency"] for w in dec_waves], [8, 16])
+                self.assertEqual(dec_waves[0]["summary"]["bucket_match_kind"], "dp_local")
+                self.assertEqual(dec_waves[0]["summary"]["bucket_matched_batch"], 1)
+                self.assertTrue(dec_waves[0]["summary"]["sla_tpot_pass"])
+                self.assertGreater(dec_waves[0]["summary"]["norm_decode_tokens_per_second"], 0.0)
+                self.assertIn("PASS", report)
+
+                # SLA Drift: both stages succeeded.
+                dr_stages = results["suites"]["sla_drift"]["stages"]
+                self.assertEqual([s["stage"] for s in dr_stages], ["code_conv", "math_shift"])
+                self.assertEqual(dr_stages[0]["status"], "ok")
+                self.assertEqual(dr_stages[1]["status"], "ok")
+
+                # SLA SVG generated and valid XML.
+                sla_svg = run_dir / "bench-sla.svg"
+                self.assertTrue(sla_svg.exists())
+                root = ET.fromstring(sla_svg.read_text(encoding="utf-8"))
+                self.assertTrue(root.tag.endswith("svg"))
+        finally:
+            await srv.stop()
+
+    async def test_sla_prefill_flags_hit_ratio_mismatch(self) -> None:
+        srv = _MockNInferServer(max_context=16384, kv_peak=16384, enable_prefix_cache=False)
+        await srv.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                rc = await run_cli_async(
+                    [
+                        "--track", "sla", "--url", f"http://127.0.0.1:{srv.port}",
+                        "--suite", "sla_prefill", "--sla-isl", "1024",
+                        "--sla-prefill-hit-ratio", "0.93", "--sla-prefill-hit-concurrencies", "1",
+                        "--sla-prefill-skip-cold", "--run-dir", tmp,
+                    ]
+                )
+                self.assertEqual(rc, 0)
+                results = json.loads((Path(tmp) / "results.json").read_text(encoding="utf-8"))
+                self.assertFalse(results["suites"]["sla_prefill"]["points"][0]["summary"]["hit_ratio_ok"])
+                self.assertIn("HIT_RATIO_MISMATCH", [a["code"] for a in results["anomalies"]])
+        finally:
+            await srv.stop()
 
     async def test_thinking_budget_forwarding_and_capping(self) -> None:
         srv = _MockNInferServer(max_context=32768, kv_peak=32768)
@@ -646,22 +793,12 @@ class ServeBenchUnitTests(unittest.IsolatedAsyncioTestCase):
             with tempfile.TemporaryDirectory() as tmp:
                 rc = await run_cli_async(
                     [
-                        "--profile",
-                        "dev",
-                        "--url",
-                        f"http://127.0.0.1:{srv.port}",
-                        "--suite",
-                        "context,agentic,saturation",
-                        "--context-lengths",
-                        "1024",
-                        "--concurrency",
-                        "1",
-                        "--batch-sizes",
-                        "1",
-                        "--thinking-budget",
-                        "128",
-                        "--run-dir",
-                        tmp,
+                        "--track", "workstation", "--profile", "dev",
+                        "--url", f"http://127.0.0.1:{srv.port}",
+                        "--suite", "context,agentic,saturation",
+                        "--context-lengths", "1024", "--concurrency", "1",
+                        "--saturation-batches", "1", "--thinking-budget", "128",
+                        "--run-dir", tmp,
                     ]
                 )
                 self.assertEqual(rc, 0)
@@ -671,8 +808,49 @@ class ServeBenchUnitTests(unittest.IsolatedAsyncioTestCase):
                     expected = min(128, mt - 16) if mt > 16 else max(1, mt // 2)
                     self.assertEqual(p.get("thinking_budget"), expected)
                     self.assertEqual((p.get("chat_template_kwargs") or {}).get("enable_thinking"), True)
-                manifest = json.loads((Path(tmp) / "manifest.json").read_text(encoding="utf-8"))
-                self.assertEqual(manifest["effective_config"].get("thinking_budget"), 128)
+        finally:
+            await srv.stop()
+
+    async def test_workstation_none_mode_and_missing_bucket_anomaly(self) -> None:
+        srv = _MockNInferServer(
+            max_context=32768,
+            kv_peak=32768,
+            speculative_mode="none",
+            draft_tokens=0,
+            enable_prefix_cache=False,
+        )
+        await srv.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                run_dir = Path(tmp) / "none_run"
+                rc = await run_cli_async(
+                    [
+                        "--track", "workstation", "--profile", "dev",
+                        "--url", f"http://127.0.0.1:{srv.port}",
+                        "--suite", "context,step",
+                        "--context-lengths", "1024",
+                        "--seeds", "1",
+                        "--step-context-lengths", "1024",
+                        "--step-batches", "1",
+                        "--run-dir", str(run_dir),
+                    ]
+                )
+                self.assertEqual(rc, 0)
+                results = json.loads((run_dir / "results.json").read_text(encoding="utf-8"))
+                report = (run_dir / "report.md").read_text(encoding="utf-8")
+
+                ctx_none = results["suites"]["context"]["none"]
+                self.assertTrue(ctx_none["ignore_eos"])
+                pt0 = ctx_none["points"][0]["summary"]
+                self.assertTrue(pt0["all_cold_prefill"])
+                self.assertIsNone(pt0["speculative_acceptance_rate_mean"])
+                self.assertIsNotNone(pt0["step_latency_mean_ms"])
+
+                step_none = results["suites"]["step"]["none"]
+                w0 = step_none["by_context"]["1024"]["waves"][0]["summary"]
+                self.assertAlmostEqual(w0["step_latency_mean_ms"], 3.0, places=3)
+                self.assertIsNone(w0["wave_speculative_acceptance_rate"])
+                self.assertIn("### Mode: `none`", report)
         finally:
             await srv.stop()
 

@@ -55,7 +55,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 ## Benchmarks
 
-Evaluation covers cold-cache operator microbenchmarks, direct engine sweeps (`ninfer-bench`), and native end-to-end serving suites (`python3 -m tools.bench.serve`). See [tools/bench/README.md](tools/bench/README.md) for methodology and measurement rules; locked-clock target reports live under `docs/performance/<target>/`.
+Evaluation covers cold-cache operator microbenchmarks, direct engine sweeps (`ninfer-bench`), and native end-to-end serving suites (`python3 -m tools.bench.serve`). See [docs/performance/methodology.md](docs/performance/methodology.md) and [tools/bench/README.md](tools/bench/README.md) for methodology and CLI usage; locked-clock target reports live under `docs/performance/<target>/`.
 
 ## Documentation
 

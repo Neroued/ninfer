@@ -31,6 +31,74 @@ from .workloads import (
 )
 
 
+async def _warm_shared_anchor(
+    client: AsyncHttpClient,
+    *,
+    model_id: str,
+    shared_prefix_text: str,
+    dp_size: int,
+    target_hit_ratio: float,
+    tag: str,
+    timeout_s: float,
+) -> tuple[bool, str, float]:
+    """Promotes SharedAnchor checkpoints across all DP replicas via multi-wave distinct-tail warmup.
+
+    Hybrid linear-attention models require >=2 diverging hits on a prefix branch node before
+    pinning an exact 64-token recurrent state checkpoint; otherwise hits fall back to coarse
+    periodic strides. Runs up to 3 concurrent waves of max(2, 2 * dp_size) requests with
+    distinct tiny tails until every request meets the target hit threshold.
+    """
+    warm_cc = max(2, 2 * max(1, int(dp_size)))
+    min_required_hit = max(0.0, min(0.985, target_hit_ratio - 0.015))
+    best_min_hit = 0.0
+
+    for wave_idx in range(3):
+        await wait_server_drained(client)
+        payloads = []
+        for lane in range(warm_cc):
+            tail = (
+                f"\n\nWarmup-Anchor-Probe: {tag}-w{wave_idx}-l{lane} "
+                f"salt={wave_idx * 997 + lane * 37}\nAcknowledge receipt with OK."
+            )
+            payloads.append(
+                {
+                    "model": model_id,
+                    "messages": [{"role": "user", "content": shared_prefix_text + tail}],
+                    "max_tokens": 1,
+                    "ignore_eos": True,
+                    "chat_template_kwargs": build_chat_template_kwargs(False),
+                    **build_sampling_params("greedy", seed=10 + wave_idx * 100 + lane),
+                }
+            )
+        res_list = await asyncio.gather(
+            *(client.stream_chat_completion(p, timeout_s=timeout_s) for p in payloads)
+        )
+        bad = [r for r in res_list if r.http_status != 200 or r.error]
+        if bad:
+            return (
+                False,
+                f"prefix anchor warmup wave {wave_idx} failed on {len(bad)}/{warm_cc} requests",
+                best_min_hit,
+            )
+        ratios: list[float] = []
+        for r in res_list:
+            toks = (r.ninfer_metrics or {}).get("tokens") or {}
+            pt = int(toks.get("prompt") or 0)
+            ct = int(toks.get("cached_prompt") or 0)
+            if pt > 0:
+                ratios.append(ct / pt)
+        min_hit = min(ratios) if ratios else 0.0
+        best_min_hit = max(best_min_hit, min_hit)
+        _log(
+            f"anchor warmup [{tag}] wave={wave_idx} cc={warm_cc}: "
+            f"min_hit={min_hit * 100:.2f}% (target>={min_required_hit * 100:.1f}%)"
+        )
+        if wave_idx >= 1 and min_hit >= min_required_hit:
+            break
+
+    return True, "", best_min_hit
+
+
 async def run_sla_prefill_suite(
     client: AsyncHttpClient,
     *,
@@ -46,10 +114,11 @@ async def run_sla_prefill_suite(
     Supports both cold sweeps (hit_ratio=0.0) and business high-hit SLA (e.g. 110K @ 0.93 hit).
     Explicitly verifies server-reported cached_prompt / prompt matches target hit_ratio.
     """
-    world_size, _, pp_size = _topology_dims(boot_info)
+    world_size, dp_size, pp_size = _topology_dims(boot_info)
     max_ctx, kv_peak, max_batch = _capacity_limits(boot_info)
     calibrator = ContextPromptCalibrator(client, model_id)
     builder = PrefixHitWorkloadBuilder(calibrator)
+    warmed_anchors: set[tuple[int, int]] = set()
 
     points: list[dict[str, Any]] = []
     for idx, (target_isl, hit_ratio, conc) in enumerate(cases):
@@ -96,7 +165,9 @@ async def run_sla_prefill_suite(
             )
             continue
 
-        wave_nonce = f"{run_id}-slapf-{idx}-L{target_isl}-H{int(round(hit_ratio*100))}-C{conc}"
+        hit_pct = int(round(hit_ratio * 100))
+        prefix_tag = f"{run_id}-slapf-L{target_isl}-H{hit_pct}"
+        wave_nonce = f"{prefix_tag}|i{idx}-C{conc}"
         _log(f"sla_prefill ISL={target_isl} hit={hit_ratio:.2f} C={conc}...")
         built = await builder.build_wave_prompts(
             target_isl=target_isl,
@@ -106,29 +177,31 @@ async def run_sla_prefill_suite(
             base_seed=4001 + idx * 100,
         )
 
-        # Warm shared prefix into Radix cache if hit_ratio > 0.
-        if built["warmup_messages"] is not None:
-            warm_payload = {
-                "model": model_id,
-                "messages": built["warmup_messages"],
-                "max_tokens": 1,
-                "ignore_eos": True,
-                "chat_template_kwargs": build_chat_template_kwargs(False),
-                **build_sampling_params("greedy", seed=1),
-            }
-            w_res = await client.stream_chat_completion(warm_payload, timeout_s=timeout_s)
-            if w_res.http_status != 200 or w_res.error:
+        # Promote SharedAnchor checkpoint once per (target_isl, hit_pct) across all replicas.
+        anchor_key = (target_isl, hit_pct)
+        if hit_ratio > 0.0 and built.get("shared_prefix_text") and anchor_key not in warmed_anchors:
+            ok_w, err_w, _ = await _warm_shared_anchor(
+                client,
+                model_id=model_id,
+                shared_prefix_text=str(built["shared_prefix_text"]),
+                dp_size=dp_size,
+                target_hit_ratio=0.98,
+                tag=f"pf-L{target_isl}-H{hit_pct}",
+                timeout_s=timeout_s,
+            )
+            if not ok_w:
                 points.append(
                     {
                         "target_isl": target_isl,
                         "target_hit_ratio": hit_ratio,
                         "concurrency": conc,
                         "status": "failed",
-                        "reason": f"prefix warmup failed: status={w_res.http_status} err={w_res.error}",
+                        "reason": err_w,
                         "samples": [],
                     }
                 )
                 continue
+            warmed_anchors.add(anchor_key)
 
         stats_before = await wait_server_drained(client)
         payloads = [
@@ -251,7 +324,7 @@ async def run_sla_decode_suite(
     """Suite B2: Long-context high-concurrency Cluster Decode SLA (DP8/DP16+EP+VTP+MTP).
 
     Reports acceptance-decoupled step_ms, norm_tps (total & per-rank), and norm_TPOT alongside
-    actual measured real_tps, real_TPOT, acceptance %, and DP-aware decode_by_batch bucket.
+    actual measured real_tps, real_TPOT, acceptance %, and exact global decode_by_batch bucket.
     """
     model_info = boot_info.get("model") or {}
     spec_mode = str(model_info.get("speculative_mode") or "none")
@@ -263,6 +336,8 @@ async def run_sla_decode_suite(
     max_ctx, kv_peak, max_batch = _capacity_limits(boot_info)
     calibrator = ContextPromptCalibrator(client, model_id)
     builder = PrefixHitWorkloadBuilder(calibrator)
+    anchor_warmed = False
+    prefix_tag = f"{run_id}-sladec-L{target_isl}"
 
     waves: list[dict[str, Any]] = []
     for idx, cc in enumerate(concurrencies):
@@ -289,7 +364,7 @@ async def run_sla_decode_suite(
             )
             continue
 
-        wave_nonce = f"{run_id}-sladec-{idx}-L{target_isl}-CC{cc}"
+        wave_nonce = f"{prefix_tag}|i{idx}-CC{cc}"
         _log(
             f"sla_decode ISL={target_isl} CC={cc} (B_local={cc/dp_size:.1f}, "
             f"decode={decode_tokens}, prefix_hit={prefix_hit_ratio:.3f})..."
@@ -302,35 +377,29 @@ async def run_sla_decode_suite(
             base_seed=5001 + idx * 1000,
         )
 
-        # Seed shared prefix once across DP replicas if prefix_hit_ratio > 0.
-        if built["warmup_messages"] is not None:
-            warm_count = max(1, dp_size)
-            warm_payloads = [
-                {
-                    "model": model_id,
-                    "messages": built["warmup_messages"],
-                    "max_tokens": 1,
-                    "ignore_eos": True,
-                    "chat_template_kwargs": build_chat_template_kwargs(False),
-                    **build_sampling_params("greedy", seed=10 + r),
-                }
-                for r in range(warm_count)
-            ]
-            warm_res = await asyncio.gather(
-                *(client.stream_chat_completion(p, timeout_s=timeout_s) for p in warm_payloads)
+        # Promote SharedAnchor checkpoint once across ALL DP replicas so >=99.9% hits cleanly.
+        if prefix_hit_ratio > 0.0 and built.get("shared_prefix_text") and not anchor_warmed:
+            ok_w, err_w, _ = await _warm_shared_anchor(
+                client,
+                model_id=model_id,
+                shared_prefix_text=str(built["shared_prefix_text"]),
+                dp_size=dp_size,
+                target_hit_ratio=prefix_hit_ratio,
+                tag=f"dec-L{target_isl}",
+                timeout_s=timeout_s,
             )
-            bad_warm = [r for r in warm_res if r.http_status != 200 or r.error]
-            if bad_warm:
+            if not ok_w:
                 waves.append(
                     {
                         "concurrency": cc,
                         "local_batch": (cc / dp_size) if dp_size > 0 else cc,
                         "status": "failed",
-                        "reason": f"prefix warmup failed on {len(bad_warm)}/{warm_count} requests",
+                        "reason": err_w,
                         "samples": [],
                     }
                 )
                 continue
+            anchor_warmed = True
 
         stats_before = await wait_server_drained(client)
         payloads = [
@@ -378,12 +447,7 @@ async def run_sla_decode_suite(
         step_ms = b_bucket.get("step_latency_mean_ms")
         cadence_ms = b_bucket.get("steady_cadence_ms")
         steady_tps = b_bucket.get("steady_decode_tokens_per_second")
-        # If DP > 1 and the bucket came from per-replica local_b, scale steady_tps to cluster total.
-        cluster_steady_tps = (
-            (float(steady_tps) * dp_size)
-            if (steady_tps is not None and match_kind == "dp_local")
-            else steady_tps
-        )
+        cluster_steady_tps = steady_tps
         agg_tps = (tot_committed / makespan_s) if valid else None
         real_tps = cluster_steady_tps if cluster_steady_tps is not None else agg_tps
         real_tps_per_rank = (real_tps / world_size) if real_tps is not None else None
@@ -525,12 +589,7 @@ async def run_sla_drift_suite(
         step_ms = b_bucket.get("step_latency_mean_ms")
         cadence_ms = b_bucket.get("steady_cadence_ms")
         steady_tps = b_bucket.get("steady_decode_tokens_per_second")
-        cluster_steady_tps = (
-            (float(steady_tps) * dp_size)
-            if (steady_tps is not None and match_kind == "dp_local")
-            else steady_tps
-        )
-        real_tps = cluster_steady_tps if cluster_steady_tps is not None else (tot_committed / makespan_s if valid else None)
+        real_tps = steady_tps if steady_tps is not None else (tot_committed / makespan_s if valid else None)
         norm = compute_normalized_decode(
             concurrency=cc,
             step_ms=step_ms,

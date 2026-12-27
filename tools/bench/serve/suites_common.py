@@ -413,7 +413,7 @@ def collect_anomalies(*, manifest: dict[str, Any], suites_data: dict[str, Any]) 
                     {
                         "code": "BATCH_BUCKET_MISSING",
                         "scope": f"sla_decode/CC={w.get('concurrency')}",
-                        "detail": "No matching global or DP-local decode_by_batch bucket in /stats.",
+                        "detail": "No matching global decode_by_batch[CC] bucket in /stats.",
                     }
                 )
             if w.get("status") == "ok" and int(s.get("preemptions") or 0) > 0:

@@ -1,4 +1,4 @@
-"""Server lifecycle manager, VRAM guard, runtime GPU telemetry, and DP-aware /stats delta."""
+"""Server lifecycle manager, VRAM guard, runtime GPU telemetry, and exact /stats delta."""
 
 from __future__ import annotations
 
@@ -362,30 +362,18 @@ def resolve_batch_bucket(
     *,
     dp_size: int = 1,
 ) -> tuple[dict[str, Any], int | None, str]:
-    """Resolves the exact full-batch decode bucket for both single-replica and DP > 1 servers.
+    """Resolves the exact global full-batch decode bucket from GET /stats decode_by_batch.
 
-    Returns ``(bucket_dict, matched_batch_int, match_kind)`` where ``match_kind`` is one of
-    ``"exact_global"``, ``"dp_local"``, or ``"missing"``. Never silently substitutes an
-    unrelated batch size.
+    ninfer-serve's StepMetricsTable always indexes decode_by_batch by global active decode
+    rows across all replicas (CC). Returns ``(bucket_dict, matched_batch_int, match_kind)``
+    where ``match_kind`` is ``"exact_global"`` or ``"missing"``—never silently substituting
+    a smaller transient ramp-up bucket (such as CC // dp_size).
     """
+    _ = dp_size
     by_b = (stats_delta.get("steps") or {}).get("decode_by_batch") or {}
-    g_key = str(concurrency)
-    g_bucket = by_b.get(g_key)
+    g_bucket = by_b.get(str(concurrency))
     if isinstance(g_bucket, dict) and (g_bucket.get("steady_steps", 0) > 0 or g_bucket.get("steps", 0) > 0):
-        # When dp_size > 1, check if local_b also exists and has steady_steps while global does not.
-        if dp_size > 1 and g_bucket.get("steady_steps", 0) == 0 and concurrency % dp_size == 0:
-            local_b = concurrency // dp_size
-            l_bucket = by_b.get(str(local_b))
-            if isinstance(l_bucket, dict) and l_bucket.get("steady_steps", 0) > 0:
-                return l_bucket, local_b, "dp_local"
         return g_bucket, concurrency, "exact_global"
-
-    if dp_size > 1 and concurrency % dp_size == 0:
-        local_b = concurrency // dp_size
-        l_bucket = by_b.get(str(local_b))
-        if isinstance(l_bucket, dict) and (l_bucket.get("steady_steps", 0) > 0 or l_bucket.get("steps", 0) > 0):
-            return l_bucket, local_b, "dp_local"
-
     return {}, None, "missing"
 
 

@@ -581,6 +581,8 @@ class PrefixHitWorkloadBuilder:
 
     def __init__(self, calibrator: ContextPromptCalibrator) -> None:
         self.calibrator = calibrator
+        self._prefix_cache: dict[tuple[int, int, str], tuple[str, int, str]] = {}
+        self._suffix_geom_cache: dict[tuple[int, int], tuple[int, int, int, str]] = {}
 
     async def build_wave_prompts(
         self,
@@ -623,22 +625,28 @@ class PrefixHitWorkloadBuilder:
         prefix_tol = max(16, target_prefix // 400)
         suffix_tol = max(16, target_suffix // 100)
 
-        # Calibrate shared prefix block once.
-        prefix_header = f"Shared-Prefix-ID: {wave_nonce}\nArchive-Scope: SLA Shared Context"
+        # Reuse calibrated byte-identical shared prefix across waves sharing prefix_tag (or wave_nonce).
+        prefix_tag = wave_nonce.split("|")[0]
+        p_cache_key = (target_isl, target_prefix, prefix_tag)
+        if p_cache_key in self._prefix_cache:
+            shared_prefix_text, prefix_toks, cal_method = self._prefix_cache[p_cache_key]
+        else:
+            prefix_header = f"Shared-Prefix-ID: {prefix_tag}\nArchive-Scope: SLA Shared Context"
 
-        def _prefix_builder(num_sec: int, trim_words: int) -> list[dict[str, str]]:
-            txt = build_text_block(
-                num_sections=num_sec, seed=base_seed, header=prefix_header, trim_words=trim_words
+            def _prefix_builder(num_sec: int, trim_words: int) -> list[dict[str, str]]:
+                txt = build_text_block(
+                    num_sections=num_sec, seed=base_seed, header=prefix_header, trim_words=trim_words
+                )
+                return [{"role": "user", "content": txt}]
+
+            prefix_msgs, prefix_toks, cal_method = await self.calibrator._calibrate_generic(
+                target_tokens=target_prefix,
+                builder=_prefix_builder,
+                cache_key=("sla_prefix", target_prefix),
+                tolerance=prefix_tol,
             )
-            return [{"role": "user", "content": txt}]
-
-        prefix_msgs, prefix_toks, cal_method = await self.calibrator._calibrate_generic(
-            target_tokens=target_prefix,
-            builder=_prefix_builder,
-            cache_key=("sla_prefix", target_prefix),
-            tolerance=prefix_tol,
-        )
-        shared_prefix_text = prefix_msgs[0]["content"]
+            shared_prefix_text = prefix_msgs[0]["content"]
+            self._prefix_cache[p_cache_key] = (shared_prefix_text, prefix_toks, cal_method)
 
         # Calibrate suffix section count on lane 0, then reuse section/trim geometry for all lanes.
         def _full_builder(lane_idx: int) -> Any:
@@ -719,6 +727,7 @@ class PrefixHitWorkloadBuilder:
             }
         ]
         return {
+            "shared_prefix_text": shared_prefix_text,
             "warmup_messages": warmup_messages,
             "lane_messages": lane_messages,
             "target_prefix_tokens": target_prefix,

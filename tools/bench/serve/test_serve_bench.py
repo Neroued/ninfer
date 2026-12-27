@@ -380,8 +380,8 @@ class _MockNInferServer:
             self.totals["speculative_drafts_accepted"] += accepted
 
             if rounds > 0:
-                # For DP > 1, record under per-DP replica batch size to mirror real multi-DP servers.
-                bucket_key = max(1, batch_now // self.dp_size) if (self.dp_size > 1 and batch_now >= self.dp_size) else batch_now
+                # Mirror ninfer-serve's StepMetricsTable: always indexed by global active rows.
+                bucket_key = batch_now
                 b_entry = self.steps_by_batch.setdefault(
                     bucket_key,
                     {
@@ -545,32 +545,45 @@ class ServeBenchUnitTests(unittest.IsolatedAsyncioTestCase):
                 "steps": {
                     "decode_by_batch": [
                         {
-                            "batch": 8,
+                            "batch": 24,
+                            "steps": 5,
+                            "rows": 120,
+                            "committed_tokens": 180,
+                            "drafted_tokens": 200,
+                            "accepted_tokens": 120,
+                            "total_latency_ns": 190_000_000,
+                            "busy_cadence_ns": 195_000_000,
+                            "steady_steps": 4,
+                            "steady_tokens": 144,
+                            "steady_ns": 156_000_000,
+                        },
+                        {
+                            "batch": 64,
                             "steps": 20,
-                            "rows": 160,
-                            "committed_tokens": 640,
-                            "drafted_tokens": 800,
-                            "accepted_tokens": 480,
+                            "rows": 1280,
+                            "committed_tokens": 4096,
+                            "drafted_tokens": 6400,
+                            "accepted_tokens": 3840,
                             "total_latency_ns": 1_000_000_000,
                             "busy_cadence_ns": 1_040_000_000,
                             "steady_steps": 18,
-                            "steady_tokens": 576,
+                            "steady_tokens": 3686,
                             "steady_ns": 936_000_000,
-                        }
+                        },
                     ]
                 },
                 "memory": {"peak_kv_utilization": 0.4},
             },
         )
-        # DP=8, CC=64 -> resolves cleanly to dp_local bucket 8!
+        # DP=8, CC=64 -> matches exact global active batch 64!
         bucket, matched, kind = resolve_batch_bucket(delta, 64, dp_size=8)
-        self.assertEqual(kind, "dp_local")
-        self.assertEqual(matched, 8)
+        self.assertEqual(kind, "exact_global")
+        self.assertEqual(matched, 64)
         self.assertAlmostEqual(bucket["step_latency_mean_ms"], 50.0, places=3)
         self.assertAlmostEqual(bucket["steady_cadence_ms"], 52.0, places=3)
 
-        # Missing batch never silently substitutes another batch!
-        _, m_miss, k_miss = resolve_batch_bucket(delta, 128, dp_size=8)
+        # Missing CC=192 on DP=8 must NEVER silently grab transient ramp-up bucket 24 (192 // 8)!
+        _, m_miss, k_miss = resolve_batch_bucket(delta, 192, dp_size=8)
         self.assertEqual(k_miss, "missing")
         self.assertIsNone(m_miss)
 
@@ -743,11 +756,11 @@ class ServeBenchUnitTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(pf_pts[1]["summary"]["hit_ratio_ok"])
                 self.assertEqual(pf_pts[1]["summary"]["actual_prefix_hit_rate"], 0.0)
 
-                # SLA Decode: DP=8 expanded local_batches=[1,2] -> CC=[8,16], matched dp_local buckets!
+                # SLA Decode: DP=8 expanded local_batches=[1,2] -> CC=[8,16], matched exact_global buckets!
                 dec_waves = results["suites"]["sla_decode"]["waves"]
                 self.assertEqual([w["concurrency"] for w in dec_waves], [8, 16])
-                self.assertEqual(dec_waves[0]["summary"]["bucket_match_kind"], "dp_local")
-                self.assertEqual(dec_waves[0]["summary"]["bucket_matched_batch"], 1)
+                self.assertEqual(dec_waves[0]["summary"]["bucket_match_kind"], "exact_global")
+                self.assertEqual(dec_waves[0]["summary"]["bucket_matched_batch"], 8)
                 self.assertTrue(dec_waves[0]["summary"]["sla_tpot_pass"])
                 self.assertGreater(dec_waves[0]["summary"]["norm_decode_tokens_per_second"], 0.0)
                 self.assertIn("PASS", report)

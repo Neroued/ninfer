@@ -41,3 +41,7 @@ if(TARGET ninfer_glm5next)
   add_test(NAME test_glm5next_synthetic COMMAND test_glm5next_synthetic)
   set_tests_properties(test_glm5next_synthetic PROPERTIES TIMEOUT 300 LABELS "gpu;model_synthetic")
 endif()
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/targets/${NINFER_TARGET}.cmake")
+  include("${CMAKE_CURRENT_SOURCE_DIR}/targets/${NINFER_TARGET}.cmake")
+endif()

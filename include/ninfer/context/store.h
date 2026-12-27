@@ -14,24 +14,34 @@
 
 namespace ninfer::context {
 
+struct PrefixMatchOptions {
+    bool allow_host_hit             = true;
+    bool require_exact              = false;
+    std::uint32_t prompt_tokens     = 0; // Total prompt length (used for cold tail-window cap)
+    std::uint32_t min_uncached_tail = 0; // Minimum uncached tail required when tip lacks FullYoCo/FullExact
+};
+
 struct PrefixMatch {
-    std::uint32_t matched_blocks      = 0; // Effective reusable blocks (state + SWA tail verified)
-    std::uint32_t raw_kv_blocks       = 0; // Longest KV chain before state/SWA constraint
-    std::vector<NodeId> node_ids;          // Length == matched_blocks
+    std::uint32_t matched_blocks                 = 0; // Effective reusable blocks (state + SWA tail verified)
+    std::uint32_t raw_kv_blocks                  = 0; // Longest KV chain before state/SWA constraint
+    std::vector<NodeId> node_ids;                     // Length == matched_blocks
     std::optional<NodeId> checkpoint_node;
-    StorageTier checkpoint_tier       = StorageTier::Device;
-    std::uint32_t host_only_blocks    = 0; // DeviceResident track blocks needing H2D promote
-    std::uint32_t exact_replay_tokens = 0; // Non-zero only when matched_blocks > 0 & replay state
-    bool wants_checkpoint_hint        = false;
+    StorageTier checkpoint_tier                  = StorageTier::Device;
+    CheckpointScope checkpoint_scope             = CheckpointScope::None;
+    KvProvenance provenance                      = KvProvenance::Exact;
+    std::uint32_t host_only_blocks               = 0; // DeviceResident track blocks needing H2D promote
+    std::uint32_t exact_replay_tokens            = 0; // Non-zero only when matched_blocks > 0 & replay state
+    bool wants_checkpoint_hint                   = false;
 
     // Cost-aware Host vs Device match breakdown:
     //   device_only_blocks: deepest reusable match requiring 0 bytes of H2D promotion.
     //   host_promote_bytes: exact total H2D bytes (Host KV blocks + Host StateImage) required for
     //                       matched_blocks beyond what is already resident on Device.
     //   fork_hint_blocks:   exact logical block indices along raw_kv_blocks needing a checkpoint.
-    std::uint32_t device_only_blocks = 0;
+    std::uint32_t device_only_blocks             = 0;
     std::optional<NodeId> device_only_checkpoint_node;
-    std::size_t host_promote_bytes = 0;
+    CheckpointScope device_only_checkpoint_scope = CheckpointScope::None;
+    std::size_t host_promote_bytes               = 0;
     std::vector<std::uint32_t> fork_hint_blocks;
     std::vector<NodeId> promote_kv_nodes;
 };
@@ -145,6 +155,8 @@ public:
     [[nodiscard]] bool owns_block(std::uint32_t logical_block_index) const noexcept;
 
     [[nodiscard]] PrefixMatch match_prefix(std::span<const PrefixKey> keys,
+                                           PrefixMatchOptions options) const;
+    [[nodiscard]] PrefixMatch match_prefix(std::span<const PrefixKey> keys,
                                            bool allow_host_hit = true) const;
 
     // Active sequence lifecycle (single active StateImage slot + stable table_row).
@@ -191,20 +203,23 @@ public:
     // resulting copy in the next compute patch, before any dependent page-table use.
     [[nodiscard]] BlockPublishResult
     publish_full_block(SequenceId seq, std::uint32_t block_index, PrefixKey key,
-                       RetirementFence dedup_fence = {}, ContextStepPatch* patch = nullptr);
+                       RetirementFence dedup_fence = {}, ContextStepPatch* patch = nullptr,
+                       KvProvenance provenance = KvProvenance::Exact);
 
     // Zero-copy publishes seq's current active StateImage as an immutable Device checkpoint on
     // node_id (seq transitions to borrowing it and auto-CoWs on next prepare_step).
     bool publish_state_checkpoint(SequenceId seq, NodeId node_id,
                                   RetirementFence replace_fence = {},
-                                  CheckpointTier tier           = CheckpointTier::TurnAnchor);
+                                  CheckpointTier tier           = CheckpointTier::TurnAnchor,
+                                  CheckpointScope scope         = CheckpointScope::FullExact);
 
     // Zero-copy publishes the source slot frozen by prepare_step(CowFreezeSource, freeze_step_id)
     // as an immutable Device checkpoint on node_id (used under Overlap=1 when step k commits
     // while step k+1 is still in flight reading that frozen slot).
     bool publish_frozen_checkpoint(SequenceId seq, std::uint64_t freeze_step_id, NodeId node_id,
                                    RetirementFence replace_fence = {},
-                                   CheckpointTier tier           = CheckpointTier::TurnAnchor);
+                                   CheckpointTier tier           = CheckpointTier::TurnAnchor,
+                                   CheckpointScope scope         = CheckpointScope::FullExact);
 
     void discard_frozen_checkpoint(SequenceId seq, std::uint64_t freeze_step_id,
                                    RetirementFence fence = {});
@@ -218,7 +233,8 @@ public:
 
     bool commit_spec_checkpoint_slot(SequenceId seq, std::uint64_t step_id, NodeId node_id,
                                      RetirementFence replace_fence = {},
-                                     CheckpointTier tier           = CheckpointTier::TurnAnchor);
+                                     CheckpointTier tier           = CheckpointTier::TurnAnchor,
+                                     CheckpointScope scope         = CheckpointScope::FullExact);
 
     void release_spec_checkpoint_slot(SequenceId seq, std::uint64_t step_id,
                                       RetirementFence fence = {});
@@ -343,7 +359,8 @@ public:
     [[nodiscard]] TieredCapacity capacity() const;
     [[nodiscard]] bool can_admit(const AdmissionDemand& demand) const noexcept;
     [[nodiscard]] DeltaPollResult poll_prefix_deltas(std::uint64_t after_seq) const;
-    [[nodiscard]] std::vector<PrefixKey> snapshot_prefix_keys(StorageTier tier) const;
+    [[nodiscard]] std::vector<PrefixKey> snapshot_prefix_keys(StorageTier tier,
+                                                              bool exact_only = false) const;
 
     [[nodiscard]] std::size_t node_count() const noexcept;
     [[nodiscard]] std::size_t sequence_count() const noexcept;
@@ -352,6 +369,9 @@ public:
     [[nodiscard]] std::optional<SlotRef> node_checkpoint(NodeId node_id, StorageTier tier) const;
     [[nodiscard]] bool node_wants_checkpoint(NodeId node_id) const noexcept;
     [[nodiscard]] CheckpointTier node_checkpoint_tier(NodeId node_id) const noexcept;
+    [[nodiscard]] CheckpointScope node_checkpoint_scope(NodeId node_id,
+                                                        StorageTier tier) const noexcept;
+    [[nodiscard]] KvProvenance node_provenance(NodeId node_id) const noexcept;
     [[nodiscard]] std::uint16_t node_checkpoint_hits(NodeId node_id) const noexcept;
 
 private:

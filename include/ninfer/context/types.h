@@ -80,8 +80,21 @@ enum class KvQuantFormat : std::uint8_t {
 };
 
 enum class StatePersistence : std::uint8_t {
-    Durable,            // Infinite/deep receptive field; checkpoint must be preserved (GDN/KDA/deep SWA).
-    ExactBoundedReplay, // Small exact receptive field; may skip cold persistence and replay tail tokens.
+    Durable,             // Infinite/deep receptive field; checkpoint must be preserved (GDN/KDA/deep SWA).
+    ExactBoundedReplay,  // Small exact receptive field; may skip cold persistence and replay tail tokens.
+    HybridBoundedReplay, // Hybrid long-range paged KV + bounded SWA state; keeps warm checkpoints without DeadTailKv.
+};
+
+enum class KvProvenance : std::uint8_t {
+    Exact               = 0, // Produced from exact history or FullExact checkpoint (safe for Exact & PD import).
+    ApproxEncoderReplay = 1, // Produced after cold empty-ring SWA replay (Bounded Replay only, never Exact).
+};
+
+enum class CheckpointScope : std::uint8_t {
+    None               = 0, // No StateImage checkpoint stored on this node.
+    EncoderRegion1Only = 1, // Only Region 1 (encoder SWA + compressor state) is valid.
+    FullYoCo           = 2, // Full Region 1 + Region 2 state from YoCo Bounded Replay (warm multi-turn, non-Exact).
+    FullExact          = 3, // Full Region 1 + Region 2 state from exact execution (strictly monotonic top tier).
 };
 
 enum class CheckpointTier : std::uint8_t {
@@ -303,10 +316,11 @@ enum class PrefixDeltaKind : std::uint8_t {
 };
 
 struct PrefixDelta {
-    std::uint64_t seq_no = 0;
-    PrefixDeltaKind kind = PrefixDeltaKind::Add;
-    StorageTier tier     = StorageTier::Device;
+    std::uint64_t seq_no    = 0;
+    PrefixDeltaKind kind    = PrefixDeltaKind::Add;
+    StorageTier tier        = StorageTier::Device;
     PrefixKey key{};
+    KvProvenance provenance = KvProvenance::Exact;
 };
 
 struct ContextStoreConfig {

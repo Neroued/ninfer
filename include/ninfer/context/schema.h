@@ -111,11 +111,18 @@ struct CompiledStateFieldLayout {
 struct CompiledStateImageLayout {
     StateImageSpec spec;
     std::vector<CompiledStateFieldLayout> fields;
-    std::size_t image_bytes     = 0;
-    std::size_t stride_bytes    = 0;
-    std::uint32_t slab_chunks   = 0;
-    std::size_t slab_bytes      = 0;
-    double internal_waste_ratio = 0.0;
+    std::size_t image_bytes      = 0;
+    std::size_t stride_bytes     = 0;
+    std::uint32_t slab_chunks    = 0;
+    std::size_t slab_bytes       = 0;
+    std::uint32_t slots_per_slab = 1;
+    double internal_waste_ratio  = 0.0;
+
+    // Amortized chunk-backed reservation per single StateImage slot (equals slab_bytes when 1 slot/slab).
+    [[nodiscard]] constexpr std::size_t per_slot_reserved_bytes() const noexcept {
+        return slots_per_slab > 1U ? ((slab_bytes + slots_per_slab - 1U) / slots_per_slab)
+                                   : slab_bytes;
+    }
 };
 
 struct CompiledContextSchema {
@@ -135,6 +142,7 @@ struct CompiledContextSchema {
     std::size_t host_state_bytes                = 0;
 
     bool has_durable_state            = false;
+    bool has_hybrid_bounded_replay    = false;
     bool has_host_direct_tracks       = false;
     bool has_windowed_tracks          = false;
     std::uint32_t exact_replay_tokens = 0;

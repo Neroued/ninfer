@@ -661,6 +661,15 @@ bool ContextStore::owns_block(std::uint32_t logical_block_index) const noexcept 
 }
 
 PrefixMatch ContextStore::match_prefix(std::span<const PrefixKey> keys, bool allow_host_hit) const {
+    return match_prefix(keys, PrefixMatchOptions{.allow_host_hit = allow_host_hit});
+}
+
+PrefixMatch ContextStore::match_prefix(std::span<const PrefixKey> keys,
+                                       PrefixMatchOptions options) const {
+    const bool allow_host_hit = options.allow_host_hit;
+    (void)options.require_exact;
+    (void)options.prompt_tokens;
+    (void)options.min_uncached_tail;
     PrefixMatch out;
     if (keys.empty() || impl_->schema.paged_tracks.empty()) return out;
 
@@ -1312,7 +1321,9 @@ bool ContextStore::rollback_step(SequenceId seq_id, RetirementFence discard_fenc
 
 BlockPublishResult ContextStore::publish_full_block(SequenceId seq_id, std::uint32_t block_index,
                                                     PrefixKey key, RetirementFence dedup_fence,
-                                                    ContextStepPatch* patch) {
+                                                    ContextStepPatch* patch,
+                                                    KvProvenance provenance) {
+    (void)provenance;
     auto sit = impl_->sequences.find(seq_id);
     if (sit == impl_->sequences.end()) {
         throw std::invalid_argument("ContextStore::publish_full_block unknown sequence");
@@ -1432,7 +1443,9 @@ BlockPublishResult ContextStore::Impl::publish_block(SequenceRecord& seq, std::u
 }
 
 bool ContextStore::publish_state_checkpoint(SequenceId seq_id, NodeId node_id,
-                                            RetirementFence replace_fence, CheckpointTier tier) {
+                                            RetirementFence replace_fence, CheckpointTier tier,
+                                            CheckpointScope scope) {
+    (void)scope;
     if (!impl_->schema.has_state_image()) return false;
     auto sit = impl_->sequences.find(seq_id);
     if (sit == impl_->sequences.end()) {
@@ -1483,7 +1496,8 @@ bool ContextStore::publish_state_checkpoint(SequenceId seq_id, NodeId node_id,
 
 bool ContextStore::publish_frozen_checkpoint(SequenceId seq_id, std::uint64_t freeze_step_id,
                                              NodeId node_id, RetirementFence replace_fence,
-                                             CheckpointTier tier) {
+                                             CheckpointTier tier, CheckpointScope scope) {
+    (void)scope;
     if (!impl_->schema.has_state_image()) return false;
     auto sit = impl_->sequences.find(seq_id);
     auto nit = impl_->nodes.find(node_id);
@@ -1586,7 +1600,8 @@ ContextStore::allocate_spec_checkpoint_slot(SequenceId seq_id, std::uint64_t ste
 
 bool ContextStore::commit_spec_checkpoint_slot(SequenceId seq_id, std::uint64_t step_id,
                                                NodeId node_id, RetirementFence replace_fence,
-                                               CheckpointTier tier) {
+                                               CheckpointTier tier, CheckpointScope scope) {
+    (void)scope;
     if (!impl_->schema.has_state_image()) return false;
     auto sit = impl_->sequences.find(seq_id);
     auto nit = impl_->nodes.find(node_id);
@@ -2145,7 +2160,9 @@ DeltaPollResult ContextStore::poll_prefix_deltas(std::uint64_t after_seq) const 
     return res;
 }
 
-std::vector<PrefixKey> ContextStore::snapshot_prefix_keys(StorageTier tier) const {
+std::vector<PrefixKey> ContextStore::snapshot_prefix_keys(StorageTier tier,
+                                                          bool exact_only) const {
+    (void)exact_only;
     std::vector<PrefixKey> keys;
     keys.reserve(impl_->nodes.size());
     for (const auto& [nid, n] : impl_->nodes) {
@@ -2185,6 +2202,20 @@ bool ContextStore::node_wants_checkpoint(NodeId node_id) const noexcept {
 CheckpointTier ContextStore::node_checkpoint_tier(NodeId node_id) const noexcept {
     const auto it = impl_->nodes.find(node_id);
     return it != impl_->nodes.end() ? it->second.ckpt_tier : CheckpointTier::SparseStride;
+}
+
+CheckpointScope ContextStore::node_checkpoint_scope(NodeId node_id,
+                                                    StorageTier tier) const noexcept {
+    const auto it = impl_->nodes.find(node_id);
+    if (it == impl_->nodes.end()) return CheckpointScope::None;
+    const bool valid = tier == StorageTier::Device ? it->second.device_checkpoint.valid()
+                                                   : it->second.host_checkpoint.valid();
+    return valid ? CheckpointScope::FullExact : CheckpointScope::None;
+}
+
+KvProvenance ContextStore::node_provenance(NodeId node_id) const noexcept {
+    (void)node_id;
+    return KvProvenance::Exact;
 }
 
 std::uint16_t ContextStore::node_checkpoint_hits(NodeId node_id) const noexcept {

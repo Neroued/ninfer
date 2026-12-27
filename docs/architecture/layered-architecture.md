@@ -188,5 +188,5 @@ Each subsystem introduced above has a dedicated, functionally orthogonal specifi
   - [speculative-decoding.md](speculative-decoding.md) — Unified draft-and-verify execution (MTP and DFlash), state checkpoint rollback, and adaptive draft length control.
   - [eplb.md](eplb.md) — Cross-model `ReplicaGated` MoE load balancing, self-calibration, and lockstep zero-graph-miss expert migration.
 - **Extension Guides**
-  - `model-onboarding.md` — Adding a new model family across L2 contracts, reusable execution tools, pure-text frontends, and offline converters.
+  - [model-onboarding.md](model-onboarding.md) — Adding a new model family across L2 contracts, reusable execution tools, pure-text frontends, and offline converters.
   - `op-and-platform-extension.md` — Adding a new hardware `NINFER_TARGET` and developing Roofline-verified L1 operators.

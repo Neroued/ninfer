@@ -186,7 +186,7 @@ Each subsystem introduced above has a dedicated, functionally orthogonal specifi
   - [distributed-and-pd.md](distributed-and-pd.md) — 9-axis parallel topology, two-tier multi-rank control plane, open communication registries, and `AfterImport` P/D disaggregation.
   - [serving-and-router.md](serving-and-router.md) — Async HTTP/1.1 & 12-byte Mux framing, zero-DOM protocol/SSE, pure-text frontends, prefix-aware replica routing, and stateless `ninfer-router` HA.
   - [speculative-decoding.md](speculative-decoding.md) — Unified draft-and-verify execution (MTP and DFlash), state checkpoint rollback, and adaptive draft length control.
-  - `eplb.md` — Cross-model `ReplicaGated` MoE load balancing, self-calibration, and lockstep zero-graph-miss expert migration.
+  - [eplb.md](eplb.md) — Cross-model `ReplicaGated` MoE load balancing, self-calibration, and lockstep zero-graph-miss expert migration.
 - **Extension Guides**
   - `model-onboarding.md` — Adding a new model family across L2 contracts, reusable execution tools, pure-text frontends, and offline converters.
   - `op-and-platform-extension.md` — Adding a new hardware `NINFER_TARGET` and developing Roofline-verified L1 operators.

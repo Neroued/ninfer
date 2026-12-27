@@ -900,6 +900,21 @@ TEST_CASE("Graph reservations follow replica domains and pipeline stage ownershi
     CHECK(plan_batched_graphs(ep_input, kSegmentedPolicy).memory.lightweight_head_graphs == 7U);
     CHECK(plan_batched_graphs(ep_input, {}).memory.lightweight_head_graphs == 6U);
 
+    // Coupled DP+VTP DFlash reserves the ZeroSource proposal head graph only when
+    // zero_source_dflash_proposal is set; DP+EP without coupled VTP never reserves it.
+    auto dflash_cfg        = cfg;
+    dflash_cfg.speculative = model::SpeculativeKind::DFlash;
+    auto df_policy         = kSegmentedPolicy;
+    df_policy.zero_source_dflash_proposal = true;
+    const auto df_vtp_on  = plan_batched_graphs({dflash_cfg, coupled, 32U, true, buckets}, df_policy);
+    const auto df_vtp_off =
+        plan_batched_graphs({dflash_cfg, coupled, 32U, true, buckets}, kSegmentedPolicy);
+    CHECK(df_vtp_on.memory.lightweight_head_graphs == df_vtp_off.memory.lightweight_head_graphs + 1U);
+    const auto df_ep_only = plan_batched_graphs({dflash_cfg, ep_only, 32U, true, buckets}, df_policy);
+    const auto df_ep_off =
+        plan_batched_graphs({dflash_cfg, ep_only, 32U, true, buckets}, kSegmentedPolicy);
+    CHECK(df_ep_only.memory.lightweight_head_graphs == df_ep_off.memory.lightweight_head_graphs);
+
     cfg.parallel         = {};
     cfg.parallel.pp_size = 2U;
     const auto pipeline  = model::build_topology(cfg.parallel);

@@ -959,7 +959,7 @@ bool EngineCore::Impl::poll_and_process_outcomes(std::uint64_t now_ns) {
         // exactly once without advancing any compute epoch or recycling a slot.
         // A later target joins background state work even for mapping-only steps.
         if (auto* flight = flight_window.speculative_commit_candidate();
-            flight && role == ServingRole::Unified &&
+            flight && role != ServingRole::PrefillOnly &&
             std::ranges::all_of(flight->envelope.replica_commands, [](const auto& cmd) {
                 return cmd.mode == model::StepMode::SpeculativeVerify ||
                        cmd.mode == model::StepMode::ZeroSource;

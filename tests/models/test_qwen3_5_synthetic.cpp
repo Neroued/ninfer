@@ -2081,11 +2081,16 @@ TEST_CASE("Qwen3.5 binds activation metadata by consumer and logical expert") {
     const auto layout = build_context_layout(cfg, topo, 0, {.enable_dflash = true});
     const auto df     = bind_dflash(cfg, layout, w, topo.rank(0), {});
     REQUIRE(df.context_policies.size() == 1);
+    CHECK(df.geometry.vtp_replicas == 1U);
     CHECK(df.proposal.head.policy == Policy::A16Only);
     CHECK(df.context_policies.front()[0] == Policy::AllowA8);
     CHECK(df.context_policies.front()[1] == Policy::A16Only);
     CHECK(df.weights.layers[0].context_k.input_scale == 8.F);
     CHECK(df.weights.layers[0].context_v.input_scale == 4.F);
+    model::ParallelConfig coupled_p{};
+    coupled_p.dp_size = coupled_p.ep_size = coupled_p.vocab_tp_size = 2U;
+    const auto coupled_topo = model::build_topology(coupled_p);
+    CHECK(bind_dflash(cfg, layout, w, coupled_topo.rank(0), {}).geometry.vtp_replicas == 2U);
 }
 
 TEST_CASE("Qwen3.5 rejects conflicting fused uses and missing required calibration") {

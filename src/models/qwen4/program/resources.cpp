@@ -149,13 +149,14 @@ common::dflash::DFlashBindings
 bind_dflash(const Qwen4Config& config, const Qwen4ContextLayout& layout,
             const Qwen4Weights& weights, const model::RankIdentity& rank,
             const ParallelCommBindings& comm, std::uint32_t public_vocab_size,
-            model::ProposalHeadMode mode) {
+            model::ProposalHeadMode mode, std::uint32_t vtp_replicas) {
     common::dflash::DFlashGeometry geometry{
         .hidden_size       = config.text.hidden_size,
         .vocab_size        = public_vocab_size,
         .vocab_shard_begin = weights.vocab_shard_begin,
         .swa_capacity      = layout.dflash_swa_capacity,
         .swa_padded_cap    = layout.dflash_swa_padded_cap,
+        .vtp_replicas      = vtp_replicas,
     };
     if (layout.dflash_swa_k_field_idx != UINT32_MAX &&
         layout.dflash_swa_v_field_idx != UINT32_MAX) {
@@ -685,7 +686,7 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     if (has_dflash_weights) {
         dflash_exec = std::make_unique<common::dflash::DFlashExecutor>(
             bind_dflash(model_cfg, ctx_layout, weights, rid, comm_bindings, public_vocab_size,
-                        config.proposal_head));
+                        config.proposal_head, vcfg.vtp_replicas));
     }
 
     // Account for simultaneously live ragged outputs + vision chunk alongside inner executor peaks.

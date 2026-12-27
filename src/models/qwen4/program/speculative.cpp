@@ -19,8 +19,12 @@ void Qwen4StepExecutor::run_spec_proposal_stage(const model::StepCommand& /*cmd*
         b.use_graph && !(st.offload_moe && st.config.speculative == model::SpeculativeKind::Mtp);
 
     if (b.is_zero_src) {
-        if (st.weights.owns_lm_head && st.config.speculative == model::SpeculativeKind::Mtp &&
-            st.mtp_exec != nullptr && K > 0) {
+        const bool mtp_zero =
+            st.config.speculative == model::SpeculativeKind::Mtp && st.mtp_exec != nullptr;
+        const bool dflash_vtp =
+            st.config.speculative == model::SpeculativeKind::DFlash &&
+            st.dflash_exec != nullptr && vtp_replicas > 1U;
+        if (st.weights.owns_lm_head && (mtp_zero || dflash_vtp) && K > 0) {
             const common::DecodeGraphKey z_prop_key{
                 static_cast<std::uint32_t>(B),
                 static_cast<std::uint32_t>(W),
@@ -31,8 +35,12 @@ void Qwen4StepExecutor::run_spec_proposal_stage(const model::StepCommand& /*cmd*
             };
             auto z_prop_fn = [&]() {
                 auto sc = ws.scope();
-                st.mtp_exec->propose_chain_zero_source(B, K, st.config.proposal_head, ws, exec,
-                                                       cap_prop);
+                if (dflash_vtp) {
+                    st.dflash_exec->propose_zero_source(B, W, st.config.proposal_head, ws, exec);
+                } else {
+                    st.mtp_exec->propose_chain_zero_source(B, K, st.config.proposal_head, ws, exec,
+                                                           cap_prop);
+                }
             };
             if (cap_prop) {
                 (void)st.graph_suite.run_phase(z_prop_key, exec, z_prop_fn);

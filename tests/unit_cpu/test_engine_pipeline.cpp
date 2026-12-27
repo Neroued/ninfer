@@ -258,36 +258,66 @@ TEST_CASE("EngineCore uses pipeline order only when the user leaves order automa
 }
 
 TEST_CASE("Speculative next proposal can start before device retirement without slot reuse") {
-    for (const bool overlap : {false, true}) {
-        auto config = hybrid_config(1);
-        config.model_spec.max_draft_tokens = 3;
-        config.scheduler.speculative.enabled = true;
-        config.scheduler.speculative.max_draft_tokens = 3;
-        config.scheduler.speculative.overlap_retirement = overlap;
-        SplitBackend backend;
-        EngineCore engine(config, backend);
-        RequestSpec req;
-        req.prompt_tokens = {1, 2, 3, 4};
-        req.max_output_tokens = 16;
-        const auto id = engine.submit(std::move(req));
-        REQUIRE(engine.tick(1000));
-        backend.complete(0, true, true);
-        REQUIRE(engine.tick(2000));
-        REQUIRE(backend.commands.size() == 2U);
-        REQUIRE(backend.commands[1].replica_commands.front().mode == StepMode::SpeculativeVerify);
-        backend.complete(1, true, false);
-        REQUIRE(engine.tick(3000));
-        CHECK(backend.commands.size() == (overlap ? 3U : 2U));
-        CHECK_FALSE(engine.is_drained());
-        if (overlap) CHECK(backend.commands[2].flight_slot != backend.commands[1].flight_slot);
-        backend.complete(1, false, true);
-        REQUIRE(engine.tick(4000));
-        REQUIRE(backend.commands.size() == 3U);
-        REQUIRE(engine.cancel(id));
-        backend.complete(2, true, true);
-        (void)engine.tick(5000);
-        CHECK(engine.is_drained());
-        CHECK(engine.context_store(0).sequence_count() == 0U);
+    for (const auto role : {ServingRole::Unified, ServingRole::DecodeOnly}) {
+        for (const bool overlap : {false, true}) {
+            CAPTURE(static_cast<int>(role));
+            CAPTURE(overlap);
+            auto config = hybrid_config(1);
+            config.initial_role = role;
+            config.model_spec.max_draft_tokens = 3;
+            config.scheduler.speculative.enabled = true;
+            config.scheduler.speculative.max_draft_tokens = 3;
+            config.scheduler.speculative.overlap_retirement = overlap;
+            SplitBackend backend;
+            EngineCore engine(config, backend);
+            RequestSpec req;
+            req.prompt_tokens = {1, 2, 3, 4};
+            req.max_output_tokens = 16;
+            RequestId id = 0;
+            std::size_t first_spec_idx = 0;
+            if (role == ServingRole::Unified) {
+                id = engine.submit(std::move(req));
+                REQUIRE(engine.tick(1000));
+                backend.complete(0, true, true);
+                REQUIRE(engine.tick(2000));
+                first_spec_idx = 1;
+            } else {
+                auto& store = engine.context_store(0);
+                const std::uint32_t target[] = {1};
+                auto alloc = store.begin_pd_import_sequence({}, target, true);
+                REQUIRE(alloc);
+                store.set_sequence_importing(alloc->seq_id, false);
+                EngineCore::AdoptedPdSequence adopted;
+                adopted.seq_id = alloc->seq_id;
+                adopted.table_row = alloc->table_row;
+                adopted.has_draft_context = true;
+                req.pd_first_token = 42;
+                id = engine.adopt_imported_sequence(std::move(req), std::move(adopted));
+                REQUIRE(engine.tick(2000));
+                first_spec_idx = 0;
+            }
+            const std::size_t expected_after_first = first_spec_idx + 1U;
+            REQUIRE(backend.commands.size() == expected_after_first);
+            REQUIRE(backend.commands[first_spec_idx].replica_commands.front().mode ==
+                    StepMode::SpeculativeVerify);
+            backend.complete(first_spec_idx, true, false);
+            REQUIRE(engine.tick(3000));
+            CHECK(backend.commands.size() == (overlap ? expected_after_first + 1U
+                                                      : expected_after_first));
+            CHECK_FALSE(engine.is_drained());
+            if (overlap) {
+                CHECK(backend.commands[first_spec_idx + 1U].flight_slot !=
+                      backend.commands[first_spec_idx].flight_slot);
+            }
+            backend.complete(first_spec_idx, false, true);
+            REQUIRE(engine.tick(4000));
+            REQUIRE(backend.commands.size() == expected_after_first + 1U);
+            REQUIRE(engine.cancel(id));
+            backend.complete(first_spec_idx + 1U, true, true);
+            (void)engine.tick(5000);
+            CHECK(engine.is_drained());
+            CHECK(engine.context_store(0).sequence_count() == 0U);
+        }
     }
 }
 

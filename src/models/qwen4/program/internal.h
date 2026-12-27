@@ -339,7 +339,11 @@ struct Qwen4InstanceState {
     model::ModelRuntimeDescriptor runtime_desc{};
 
     [[nodiscard]] common::GraphCapturePolicy graph_policy(model::NgramPlacement placement) const {
-        return {.ngram_placement = placement, .has_ngram_table = model_cfg.text.ple.has_value()};
+        return {
+            .zero_source_dflash_proposal = true,
+            .ngram_placement             = placement,
+            .has_ngram_table             = model_cfg.text.ple.has_value(),
+        };
     }
 
     [[nodiscard]] std::size_t ple_dflash_buffer_bytes(bool split_ple) const noexcept;

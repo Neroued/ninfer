@@ -24,9 +24,12 @@ void Qwen35StepExecutor::run_spec_proposal_stage(const model::StepCommand& /*cmd
     const bool cap_prop =
         b.use_graph && !(st.offload_moe && st.config.speculative == model::SpeculativeKind::Mtp);
 
-    if (b.is_zero_src &&
-        (st.config.speculative != model::SpeculativeKind::Mtp || st.mtp_exec == nullptr ||
-         !st.weights.owns_lm_head)) {
+    const bool mtp_zero =
+        st.config.speculative == model::SpeculativeKind::Mtp && st.mtp_exec != nullptr;
+    const bool dflash_vtp =
+        st.config.speculative == model::SpeculativeKind::DFlash && st.dflash_exec != nullptr &&
+        vtp_replicas > 1U;
+    if (b.is_zero_src && (!st.weights.owns_lm_head || K <= 0 || (!mtp_zero && !dflash_vtp))) {
         return;
     }
 
@@ -42,6 +45,10 @@ void Qwen35StepExecutor::run_spec_proposal_stage(const model::StepCommand& /*cmd
     auto prop_fn = [&]() {
         auto phase_scope = ws.scope();
         if (b.is_zero_src) {
+            if (dflash_vtp) {
+                st.dflash_exec->propose_zero_source(B, W, st.config.proposal_head, ws, exec);
+                return;
+            }
             Tensor z_norm{};
             Tensor z_out{};
             if (vtp_replicas > 1U) {

@@ -177,3 +177,12 @@ ninfer_add_unit_test(test_eplb_runtime_lockstep
   SOURCES test_eplb_runtime_lockstep.cpp
   LIBS ninfer_eplb
 )
+
+# CPU builds omit src/models. Reuse the production ngram target and its boundary checks.
+if(NOT TARGET ninfer_ngram)
+  add_subdirectory("${PROJECT_SOURCE_DIR}/src/models" ngram EXCLUDE_FROM_ALL)
+endif()
+ninfer_add_unit_test(test_ngram
+  SOURCES test_ngram.cpp
+  LIBS ninfer_ngram
+)

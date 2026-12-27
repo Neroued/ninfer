@@ -67,6 +67,7 @@ struct PrefixNode {
     NodeId id                 = kInvalidId;
     NodeId parent_id          = kInvalidId;
     PrefixKey key{};
+    KvProvenance provenance   = KvProvenance::Exact;
     std::uint32_t depth       = 0; // 0-indexed logical block index
     std::uint32_t child_count = 0;
 
@@ -79,6 +80,19 @@ struct PrefixNode {
     // Decoupled StateImage checkpoint slots.
     SlotRef device_checkpoint{};
     SlotRef host_checkpoint{};
+    CheckpointScope device_ckpt_scope = CheckpointScope::None;
+    CheckpointScope host_ckpt_scope   = CheckpointScope::None;
+
+    [[nodiscard]] bool can_publish(CheckpointScope scope) const noexcept {
+        return scope != CheckpointScope::None &&
+               (provenance == KvProvenance::Exact || scope != CheckpointScope::FullExact) &&
+               scope >= device_ckpt_scope && scope >= host_ckpt_scope && !migrating_state_to_host &&
+               !migrating_state_to_dev;
+    }
+
+    [[nodiscard]] bool device_checkpoint_pinned() const noexcept {
+        return state_active_refs || remote_readers[0] || quarantined_readers[0];
+    }
 
     // Checkpoint retention metadata (O(1) tiered LRU classification, zero solver).
     CheckpointTier ckpt_tier          = CheckpointTier::SparseStride;
@@ -139,6 +153,7 @@ struct PrefixNode {
 struct ParentChildKey {
     NodeId parent = kInvalidId;
     PrefixKey key{};
+    KvProvenance provenance = KvProvenance::Exact;
 
     friend constexpr bool operator==(const ParentChildKey&, const ParentChildKey&) noexcept = default;
 };
@@ -148,7 +163,8 @@ struct ParentChildHasher {
 
     std::size_t operator()(const ParentChildKey& k) const noexcept {
         std::uint64_t x = k.key.lo ^ (k.key.hi * 0x9E3779B97F4A7C15ULL) ^
-                          (k.parent * 0xBF58476D1CE4E5B9ULL);
+                          (k.parent * 0xBF58476D1CE4E5B9ULL) ^
+                          static_cast<std::uint64_t>(k.provenance);
         x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
         x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
         return static_cast<std::size_t>(x ^ (x >> 31));

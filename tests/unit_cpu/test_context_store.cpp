@@ -1833,3 +1833,238 @@ TEST_CASE("commit_spec_checkpoint_slot advances node last_compute_epoch for safe
     store.advance_completed_epochs(CompletedEpochs{5, 0, 0});
     check_capacity_invariant(store.capacity().device);
 }
+
+TEST_CASE("Admission distinguishes reusable state slots from space reclaimable for KV") {
+    auto schema = make_hybrid_schema(32, kChunkBytes, kMiB);
+    ContextStore store(schema, {.device_arena_bytes = 2 * kChunkBytes});
+    const auto a = store.create_sequence();
+    const auto b = store.create_sequence();
+    ContextStepPatch patch;
+    REQUIRE(store.attach_prefix(a, {}, &patch));
+    auto cap = store.capacity().device;
+    CHECK(cap.state.allocated_bytes == kChunkBytes);
+    CHECK(cap.state.free_slots == 1);
+    CHECK(cap.avail_bytes == kChunkBytes);
+    AdmissionDemand demand{.total_sequence_blocks = 1, .need_state_slot = true};
+    CHECK(store.can_admit(demand));
+    demand.total_sequence_blocks = 2;
+    CHECK_FALSE(store.can_admit(demand));
+    demand.need_state_slot = false;
+    CHECK_FALSE(store.can_admit(demand));
+    REQUIRE(store.attach_prefix(b, {}, &patch));
+    REQUIRE(store.allocate_tail_block(b));
+    auto tip = store.publish_full_block(b, 0, {1, 1}).node_id;
+    REQUIRE(store.publish_state_checkpoint(b, tip));
+    store.release_sequence(b);
+    cap = store.capacity().device;
+    CHECK(cap.state.evictable_slots == 1);
+    CHECK(cap.avail_bytes == kChunkBytes);
+    CHECK_FALSE(store.can_admit(demand));
+    demand.total_sequence_blocks = 1;
+    demand.need_state_slot       = true;
+    CHECK(store.can_admit(demand));
+    CHECK(store.step_state_reclaim_bytes(a, StateStepAction::Normal, true) == kMiB);
+    CHECK(store.reclaim_for_allocation(StorageTier::Device, kMiB, {}, {}, true) ==
+          ReclaimResult::Retry);
+    CHECK(store.capacity().device.state.free_slots == 1);
+    CHECK(store.node_block(tip, 0, StorageTier::Device));
+    store.release_sequence(a);
+    CHECK(store.capacity().device.avail_bytes == 2 * kChunkBytes);
+    demand.total_sequence_blocks = 2;
+    CHECK_FALSE(store.can_admit(demand));
+    demand.need_state_slot = false;
+    CHECK(store.can_admit(demand));
+}
+
+TEST_CASE("Hybrid replay separates KV ancestry from warm checkpoint scope and PD import") {
+    ContextSchema schema;
+    schema.model_id     = "hybrid";
+    schema.paged_tracks = {
+        {"main_compressed", TrackResidency::DeviceResident, 32, 0, 256, {}, 28 * kKiB}};
+    schema.state_image =
+        StateImageSpec{"swa", StatePersistence::HybridBoundedReplay, 0, 256, {}, 2961 * kKiB};
+    CHECK_THROWS_AS((void)compile_schema(schema), std::invalid_argument);
+    schema.state_image->exact_receptive_tokens = 134;
+    ContextStore store(compile_schema(schema),
+                       {.device_arena_bytes = 128 * kMiB, .host_arena_bytes = 64 * kMiB});
+    REQUIRE(store.schema().has_hybrid_bounded_replay);
+    REQUIRE_FALSE(store.schema().has_durable_state);
+    const auto keys = store.compute_prefix_keys(10, make_tokens(10 * 32));
+    ContextStepPatch patch;
+    const auto begin = [&] {
+        const auto id = store.create_sequence();
+        REQUIRE(store.attach_prefix(id, {}, &patch));
+        return id;
+    };
+    const auto append = [&](SequenceId id, std::uint32_t b, KvProvenance p = KvProvenance::Exact) {
+        REQUIRE(store.allocate_tail_block(id));
+        return store.publish_full_block(id, b, keys[b], {}, &patch, p).node_id;
+    };
+    constexpr auto approx = KvProvenance::ApproxEncoderReplay;
+    constexpr auto region = CheckpointScope::EncoderRegion1Only;
+    constexpr auto warm   = CheckpointScope::FullYoCo;
+    constexpr auto full   = CheckpointScope::FullExact;
+    constexpr auto turn   = CheckpointTier::TurnAnchor;
+    constexpr auto dev    = StorageTier::Device;
+    constexpr auto host   = StorageTier::Host;
+    constexpr auto state  = MigrationTarget::StateCheckpoint;
+    const auto exact      = PrefixMatchOptions{.require_exact = true};
+    const auto bounded    = PrefixMatchOptions{.prompt_tokens = 322, .min_uncached_tail = 134};
+    auto seq              = begin();
+    const auto root       = append(seq, 0);
+    REQUIRE(store.publish_state_checkpoint(seq, root));
+    store.release_sequence(seq);
+
+    SUBCASE("Same-key fork, cold cap, warm suffix and strict ancestry") {
+        seq = begin();
+        REQUIRE(append(seq, 0) == root);
+        auto branch = append(seq, 1);
+        REQUIRE(store.publish_state_checkpoint(seq, branch, {}, turn, warm));
+        store.release_sequence(seq);
+        seq = begin();
+        REQUIRE(append(seq, 0) == root);
+        const auto alt = append(seq, 1, approx);
+        REQUIRE(alt != branch);
+        CHECK(store.node_provenance(alt) == approx);
+        CHECK_FALSE(store.publish_state_checkpoint(seq, alt, {}, turn, full));
+        REQUIRE(store.allocate_tail_block(seq));
+        CHECK_THROWS_AS((void)store.publish_full_block(seq, 2, keys[2]), std::invalid_argument);
+        (void)store.publish_full_block(seq, 2, keys[2], {}, &patch, approx);
+        for (auto b = 3U; b < 10; ++b) append(seq, b, approx);
+        const auto cold = store.match_prefix(keys, bounded);
+        CHECK(cold.raw_kv_blocks == 10);
+        CHECK(cold.matched_blocks == 5);
+        CHECK(cold.exact_replay_tokens == 134);
+        CHECK(cold.provenance == approx);
+        CHECK(cold.node_ids[1] == alt);
+        auto short_prompt          = bounded;
+        short_prompt.prompt_tokens = 123;
+        CHECK(store.match_prefix(std::span(keys).first(3), short_prompt).checkpoint_node == branch);
+        const auto warm_tip = store.sequence_node_at(seq, 8);
+        auto scratch        = store.allocate_spec_checkpoint_slot(seq, 7, patch);
+        REQUIRE(scratch);
+        REQUIRE(store.commit_spec_checkpoint_slot(seq, 7, warm_tip, {}, turn, warm));
+        CHECK_FALSE(store.publish_state_checkpoint(seq, warm_tip, {}, turn, region));
+        store.release_sequence(seq);
+        const auto hit = store.match_prefix(keys, bounded);
+        CHECK(hit.matched_blocks == 9);
+        CHECK(hit.exact_replay_tokens == 0);
+        CHECK(hit.provenance == approx);
+        CHECK(hit.checkpoint_scope == warm);
+        CHECK(hit.device_only_checkpoint_scope == warm);
+        CHECK(hit.device_only_blocks == 9);
+        CHECK(store.match_prefix(keys, exact).checkpoint_node == root);
+        CHECK(store.match_prefix(keys, exact).raw_kv_blocks == 2);
+        const auto pd = store.match_kv_prefix_for_import(keys);
+        REQUIRE(pd.matched_blocks == 2);
+        CHECK(pd.node_ids.back() == branch);
+        CHECK(store.snapshot_prefix_keys(dev, true).size() == 2);
+        CHECK(store.snapshot_prefix_keys(dev).size() == 11);
+        auto kv = store.begin_demote_to_host(alt, MigrationTarget::PagedBlock);
+        REQUIRE(kv);
+        store.complete_demote_to_host(kv->id);
+        CHECK(store.snapshot_prefix_keys(host, true).empty());
+        const auto mixed = store.match_prefix(keys, bounded);
+        CHECK(mixed.matched_blocks == 9);
+        CHECK(mixed.host_only_blocks == 1);
+        CHECK(mixed.device_only_blocks == 2);
+        CHECK(mixed.device_only_checkpoint_node == branch);
+        CHECK(mixed.device_only_checkpoint_scope == warm);
+        auto promote = store.begin_promote_to_device(alt, MigrationTarget::PagedBlock);
+        REQUIRE(promote);
+        store.complete_promote_to_device(promote->id);
+        (void)store.evict_to_free(dev, 128 * kMiB);
+        auto deltas      = store.poll_prefix_deltas(0);
+        std::size_t adds = 0, removes = 0, migrations = 0;
+        for (const auto& delta : deltas.deltas) {
+            if (delta.provenance != approx) continue;
+            if (delta.kind == PrefixDeltaKind::Add)
+                ++adds;
+            else if (delta.kind == PrefixDeltaKind::Remove)
+                ++removes;
+            else
+                ++migrations;
+        }
+        CHECK(adds == 9);
+        CHECK(removes == 9);
+        CHECK(migrations == 2);
+    }
+
+    SUBCASE("Checkpoint-free compressed KV can be demoted and replayed") {
+        seq = begin();
+        (void)append(seq, 0);
+        const auto tip = append(seq, 1);
+        store.release_sequence(seq);
+        REQUIRE(store.evict_node_checkpoint(root, dev));
+        const auto candidates = store.pick_demote_candidates(kMiB);
+        REQUIRE_FALSE(candidates.empty());
+        CHECK(candidates.front().target == MigrationTarget::PagedBlock);
+        CHECK(candidates.front().node_id == tip);
+        auto migration = store.begin_demote_to_host(tip, MigrationTarget::PagedBlock);
+        REQUIRE(migration);
+        store.complete_demote_to_host(migration->id);
+        auto hit = store.match_prefix(keys, bounded);
+        CHECK(hit.matched_blocks == 2);
+        CHECK(hit.exact_replay_tokens == 64);
+        CHECK(hit.host_only_blocks == 1);
+        CHECK(store.match_prefix(keys, exact).matched_blocks == 0);
+    }
+
+    SUBCASE("Independent tier upgrades, frozen and speculative captures, Host FullExact") {
+        seq = begin();
+        (void)append(seq, 0);
+        const auto tip = append(seq, 1);
+        CHECK(store.node_checkpoint_scope(tip, dev) == CheckpointScope::None);
+        REQUIRE(store.publish_state_checkpoint(seq, tip, {}, turn, region));
+        store.release_sequence(seq);
+        const auto reg_hit = store.match_prefix(keys);
+        CHECK(reg_hit.checkpoint_scope == region);
+        CHECK(reg_hit.exact_replay_tokens == 0);
+        CHECK(store.match_prefix(keys, exact).matched_blocks == 1);
+        auto demote = store.begin_demote_to_host(tip, state);
+        REQUIRE(demote);
+        store.complete_demote_to_host(demote->id, {}, false);
+        seq                          = begin();
+        const std::uint32_t target[] = {0};
+        REQUIRE(store.prepare_step(seq, target, StateStepAction::CowFreezeSource, patch, {}, 4));
+        REQUIRE(store.publish_frozen_checkpoint(seq, 4, tip, {}, turn, warm));
+        store.commit_step(seq, {}, 4);
+        CHECK(store.node_checkpoint_scope(tip, dev) == warm);
+        CHECK(store.node_checkpoint_scope(tip, host) == region);
+        REQUIRE(store.allocate_spec_checkpoint_slot(seq, 5, patch));
+        REQUIRE(store.commit_spec_checkpoint_slot(seq, 5, tip, {}, turn, full));
+        CHECK_FALSE(store.publish_state_checkpoint(seq, tip, {}, turn, warm));
+        store.release_sequence(seq);
+        CHECK(store.node_checkpoint_scope(tip, dev) == full);
+        demote = store.begin_demote_to_host(tip, state);
+        REQUIRE(demote);
+        store.complete_demote_to_host(demote->id);
+        CHECK(store.node_checkpoint_scope(tip, dev) == CheckpointScope::None);
+        CHECK(store.node_checkpoint_scope(tip, host) == full);
+        auto hit = store.match_prefix(keys, exact);
+        CHECK(hit.matched_blocks == 2);
+        CHECK(hit.checkpoint_tier == host);
+        CHECK(hit.checkpoint_scope == full);
+        CHECK(hit.device_only_blocks == 1);
+        CHECK(hit.device_only_checkpoint_node == root);
+        CHECK(hit.device_only_checkpoint_scope == full);
+        CHECK(hit.host_promote_bytes == store.schema().host_state_bytes);
+        CHECK(store
+                  .match_prefix(keys,
+                                PrefixMatchOptions{.allow_host_hit = false, .require_exact = true})
+                  .matched_blocks == 1);
+        seq = store.create_sequence();
+        patch.clear();
+        auto attached = store.attach_prefix(seq, hit, &patch);
+        REQUIRE(attached);
+        CHECK(attached->needs_state_promote);
+        REQUIRE(patch.record_ops.size() == 1);
+        CHECK(patch.record_ops[0].kind == RecordOp::Kind::PromoteH2D);
+        store.release_sequence(seq);
+        auto promote = store.begin_promote_to_device(tip, state);
+        REQUIRE(promote);
+        store.complete_promote_to_device(promote->id);
+        CHECK(store.node_checkpoint_scope(tip, dev) == full);
+        CHECK(store.match_prefix(keys, exact).device_only_blocks == 2);
+    }
+}

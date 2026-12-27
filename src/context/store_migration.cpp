@@ -24,8 +24,8 @@ std::vector<DemoteCandidate> ContextStore::Impl::pick_demote_candidates_impl(
         while (cur != kInvalidId && accum < max_bytes && scanned < 16U) {
             ++scanned;
             const PrefixNode& n = nodes.at(cur);
-            if (n.device_checkpoint.valid() && !n.host_checkpoint.valid() &&
-                !n.migrating_state_to_host && !n.migrating_state_to_dev) {
+            if (n.device_ckpt_scope > n.host_ckpt_scope && !n.migrating_state_to_host &&
+                !n.migrating_state_to_dev) {
                 const bool skip_sparse = !allow_cold_sparse_state &&
                                          n.ckpt_tier == CheckpointTier::SparseStride &&
                                          n.ckpt_hit_count == 0;
@@ -449,9 +449,10 @@ std::optional<MigrationPlan> ContextStore::begin_demote_to_host(NodeId node_id,
         if (plan.copies.empty()) return std::nullopt;
         n.migrating_kv_to_host = true;
     } else {
-        if (!impl_->schema.has_durable_state || n.migrating_state_to_host ||
-            n.migrating_state_to_dev || !n.device_checkpoint.valid() ||
-            n.host_checkpoint.valid()) {
+        if (!impl_->host_tier->state_pool || n.migrating_state_to_host ||
+            n.migrating_state_to_dev || n.device_ckpt_scope <= n.host_ckpt_scope ||
+            (n.host_checkpoint.valid() &&
+             (n.remote_readers[1] || n.quarantined_readers[1] || n.state_active_refs))) {
             return std::nullopt;
         }
         auto hs = impl_->alloc_state_slot_raw(StorageTier::Host);
@@ -513,21 +514,26 @@ void ContextStore::complete_demote_to_host(MigrationId id, RetirementFence trans
         // and DemoteToHost only when Device blocks were actually dropped.
         impl_->record_delta(n.has_any_device_block() ? PrefixDeltaKind::Add
                                                      : PrefixDeltaKind::DemoteToHost,
-                            StorageTier::Host, n.key);
+                            StorageTier::Host, n);
     } else {
         n.migrating_state_to_host = false;
-        if (mig.staged_state.valid()) {
-            if (n.host_checkpoint.valid()) {
-                impl_->retire_slot(mig.staged_state, transfer_fence);
-            } else {
-                n.host_checkpoint = mig.staged_state;
-            }
+        // A stronger Device capture may replace a weaker Host copy. Preserve readers
+        // acquired after the transfer started and retry the upgrade on a later scan.
+        if (n.host_checkpoint.valid() &&
+            (n.state_active_refs || n.remote_readers[1] || n.quarantined_readers[1])) {
+            impl_->retire_slot(mig.staged_state, transfer_fence);
+            impl_->refresh_node(n.id);
+            return;
         }
+        impl_->retire_slot(n.host_checkpoint, transfer_fence);
+        n.host_checkpoint = mig.staged_state;
+        n.host_ckpt_scope = n.device_ckpt_scope;
         if (drop_device && n.device_checkpoint.valid() && n.state_active_refs == 0 &&
             n.remote_readers[0] == 0 && n.quarantined_readers[0] == 0 &&
             !n.migrating_state_to_dev) {
             impl_->retire_slot(n.device_checkpoint, transfer_fence);
             n.device_checkpoint = SlotRef{};
+            n.device_ckpt_scope = CheckpointScope::None;
         }
     }
     impl_->maybe_prune_empty_node(mig.node_id);
@@ -656,7 +662,7 @@ void ContextStore::complete_promote_to_device(MigrationId id, RetirementFence tr
                 }
             }
         }
-        impl_->record_delta(PrefixDeltaKind::PromoteToDevice, StorageTier::Device, n.key);
+        impl_->record_delta(PrefixDeltaKind::PromoteToDevice, StorageTier::Device, n);
     } else {
         n.migrating_state_to_dev = false;
         if (mig.staged_state.valid()) {
@@ -664,6 +670,7 @@ void ContextStore::complete_promote_to_device(MigrationId id, RetirementFence tr
                 impl_->retire_slot(mig.staged_state, transfer_fence);
             } else {
                 n.device_checkpoint = mig.staged_state;
+                n.device_ckpt_scope = n.host_ckpt_scope;
             }
         }
     }

@@ -40,6 +40,7 @@ struct NodeAccounted {
     std::size_t evictable_bytes[2]{0, 0};
     std::size_t quarantined_bytes[2]{0, 0};
     SmallVector<std::uint8_t, 4> track_cat[2]; // 0=none/pinned, 1=evictable, 2=quarantined
+    std::uint32_t evictable_slab[2]{kInvalidIndex, kInvalidIndex};
     std::uint8_t state_cat[2]{0, 0};           // 0=none/pinned, 1=evictable, 2=quarantined
 };
 
@@ -260,7 +261,7 @@ struct ContextStore::Impl {
         return is_windowed_track(static_cast<std::uint32_t>(slot)) && !n.track_active_refs[slot];
     }
 
-    void record_delta(PrefixDeltaKind kind, StorageTier tier, PrefixKey key);
+    void record_delta(PrefixDeltaKind kind, StorageTier tier, const PrefixNode& node);
     void register_slot_owner(SlotRef slot, SlotOwner owner);
     std::uint64_t unregister_slot_owner(SlotRef slot);
     void free_unowned_slot(SlotRef slot);
@@ -280,6 +281,7 @@ struct ContextStore::Impl {
     TableRow ensure_table_row(SequenceRecord& seq);
     BlockPublishResult publish_block(SequenceRecord& seq, std::uint32_t depth, PrefixKey key,
                                      RetirementFence fence, ContextStepPatch* patch,
+                                     KvProvenance provenance,
                                      std::span<const std::uint32_t> import_limits = {});
     [[nodiscard]] bool tip_intact(const std::vector<NodeId>& path, std::uint32_t length,
                                   bool allow_host_hit) const;

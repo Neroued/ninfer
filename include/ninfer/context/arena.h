@@ -131,53 +131,67 @@ private:
 };
 
 // High-end uniform slot pool for one contiguous StateImage class.
-// Freed slots are retained highest-address-first for O(1) fragmentation-free reuse and can be
-// trimmed from the lowest-address tail back to ChunkArena whenever Paged tracks need room.
+// Refill high partial slabs first. Only whole empty slabs can rejoin the shared arena.
 class StatePool {
 public:
     StatePool(ChunkArena& arena, StorageTier tier, const CompiledStateImageLayout& layout);
 
     [[nodiscard]] std::optional<SlotRef> allocate();
     void free(SlotRef slot);
-
-    // Returns lowest-address free state slots back to ChunkArena until at least min_chunks are
-    // released (or no free slots remain). Returns chunks actually returned.
+    // Release whole empty slabs from low to high. Zero requests all empty slabs.
     std::uint32_t trim_lowest_free(std::uint32_t min_chunks);
 
     [[nodiscard]] StorageTier tier() const noexcept { return tier_; }
     [[nodiscard]] const CompiledStateImageLayout& layout() const noexcept { return layout_; }
     [[nodiscard]] std::size_t live_slots() const noexcept { return live_slots_; }
-    [[nodiscard]] std::size_t free_slots() const noexcept { return free_slot_ids_.size(); }
+
+    [[nodiscard]] std::size_t free_slots() const noexcept { return total_slots() - live_slots_; }
     [[nodiscard]] std::size_t total_slots() const noexcept {
-        return live_slots_ + free_slot_ids_.size();
+        return active_slabs_ * layout_.slots_per_slab;
     }
     [[nodiscard]] std::size_t allocated_bytes() const noexcept {
-        return total_slots() * layout_.slab_bytes;
+        return active_slabs_ * layout_.slab_bytes;
     }
     [[nodiscard]] std::size_t live_bytes() const noexcept {
         return live_slots_ * layout_.stride_bytes;
     }
     [[nodiscard]] std::size_t free_slot_bytes() const noexcept {
-        return free_slot_ids_.size() * layout_.stride_bytes;
+        return free_slots() * layout_.stride_bytes;
     }
+
+    [[nodiscard]] std::size_t trimmable_bytes() const noexcept {
+        return empty_.size() * layout_.slab_bytes;
+    }
+
+    // Admission can reclaim slabs containing only free or evictable slots.
+    void update_evictable(std::uint32_t slab_id, bool add) noexcept;
+
+    [[nodiscard]] std::size_t reclaimable_slabs() const noexcept { return reclaimable_slabs_; }
     [[nodiscard]] std::uint32_t lowest_live_chunk() const noexcept;
 
 private:
-    struct SlotEntry {
+    struct Slab {
         ChunkRange chunks;
-        bool active   = false;
-        bool occupied = false;
+        std::uint32_t live      = 0;
+        std::uint32_t evictable = 0;
+        std::uint32_t heap_pos  = kInvalidIndex;
+        std::vector<std::uint64_t> free_words;
     };
+
+    void sift_up(std::uint32_t pos);
+    void remove_partial(std::uint32_t id);
+    void update_counts(Slab& slab, std::uint32_t live, std::uint32_t evictable) noexcept;
 
     ChunkArena* arena_;
     StorageTier tier_;
     CompiledStateImageLayout layout_;
     std::size_t live_slots_ = 0;
-    std::vector<SlotEntry> entries_;
-    std::vector<std::uint32_t> recycled_entry_ids_;
-    // Retained free entries sorted by chunks.start ascending: back() is highest address (preferred
-    // for allocation), front() is lowest address (preferred for trimming back to ChunkArena).
-    std::vector<std::uint32_t> free_slot_ids_;
+    std::size_t active_slabs_      = 0;
+    std::size_t reclaimable_slabs_ = 0;
+    std::vector<Slab> slabs_;
+    std::vector<std::uint32_t> recycled_;
+    std::vector<std::uint32_t> partial_; // Indexed max heap by start chunk
+    std::vector<std::uint32_t> empty_;   // Ascending by start chunk
 };
 
 } // namespace ninfer::context

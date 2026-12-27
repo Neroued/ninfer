@@ -1,3 +1,18 @@
+add_library(ninfer_ngram STATIC
+  common/ngram/table.cpp
+  common/ngram/host_table.cpp
+  common/ngram/disk_table.cpp
+  common/ngram/device_table.cpp
+  common/ngram/placement.cpp
+  common/ngram/driver.cpp)
+target_include_directories(ninfer_ngram PUBLIC "${PROJECT_SOURCE_DIR}/src/models")
+target_link_libraries(ninfer_ngram
+  PUBLIC ninfer_artifact ninfer_comm ninfer_io
+  PRIVATE ninfer_internal_containers)
+ninfer_apply_warnings(ninfer_ngram)
+ninfer_assert_no_compile_dependency(ninfer_ngram
+  ninfer_gpu_runtime ninfer_gpu_internal ninfer_ops_target_hw ninfer_ops_common)
+
 if(TARGET ninfer_ops_base AND TARGET ninfer_ops_linear AND TARGET ninfer_ops_moe)
   add_library(ninfer_models_common STATIC
     common/parallel_weights.cpp

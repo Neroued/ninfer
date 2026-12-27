@@ -249,7 +249,8 @@ TEST_CASE("Compound RecordClass packs all 6 mainline & future models at < 2% tot
         }
         if (compiled.state_image.has_value() && p.n_states > 0) {
             total_payload += p.n_states * compiled.state_image->stride_bytes;
-            total_alloc += p.n_states * compiled.state_image->slab_bytes;
+            const auto slots = compiled.state_image->slots_per_slab;
+            total_alloc += ((p.n_states + slots - 1) / slots) * compiled.state_image->slab_bytes;
         }
 
         const double total_waste =
@@ -436,3 +437,69 @@ TEST_CASE("ChunkArena, PagedSlabPool low-address heap, and StatePool high-end tr
 }
 
 } // namespace
+
+TEST_CASE("State images pack in high slabs and only empty slabs can be trimmed") {
+    // Full FP8 g128, two-way DCP FP8 g32, and the encoder-only handoff.
+    struct Ring {
+        std::uint32_t slots, group, decoder_layers;
+        std::size_t bytes;
+    };
+
+    for (const auto ring : {Ring{134, 128, 23, 3'032'320}, Ring{67, 32, 23, 1'579'264},
+                            Ring{134, 128, 0, 1'436'672}}) {
+        CAPTURE(ring.bytes);
+        const auto per_layer = ring.slots * (512 + 512 / ring.group);
+        StateImageSpec image{"ring", StatePersistence::HybridBoundedReplay, 134};
+        image.fields = {{"encoder", DType::FP8_E4M3FN, 20, per_layer},
+                        {"compressor", DType::FP32, 1, 48 * kKiB}};
+        if (ring.decoder_layers)
+            image.fields.push_back({"decoder", DType::FP8_E4M3FN, ring.decoder_layers, per_layer});
+        ContextSchema schema;
+        schema.model_id    = "state";
+        schema.state_image = std::move(image);
+        const auto layout  = *compile_schema(schema, 40 * kGiB).state_image;
+        CHECK(layout.stride_bytes == ring.bytes);
+        CHECK(layout.internal_waste_ratio < 0.05);
+        CHECK(layout.slab_bytes == layout.slab_chunks * kChunkBytes);
+        CHECK(layout.stride_bytes * layout.slots_per_slab <= layout.slab_bytes);
+        CHECK(layout.per_slot_reserved_bytes() * layout.slots_per_slab >= layout.slab_bytes);
+        CHECK((layout.per_slot_reserved_bytes() - 1) * layout.slots_per_slab < layout.slab_bytes);
+        CHECK(layout.slots_per_slab > 1);
+        CHECK(layout.slab_chunks <= 8);
+        CHECK(compile_schema(schema, kGiB).state_image->slab_chunks <= 4);
+        ChunkArena arena(3 * layout.slab_bytes);
+        StatePool pool(arena, StorageTier::Device, layout);
+        std::vector<SlotRef> slots;
+        const auto n = layout.slots_per_slab;
+        for (auto i = 0U; i < 3 * n; ++i) {
+            auto slot = pool.allocate();
+            REQUIRE(slot);
+            if (i) CHECK(slot->byte_offset + slot->bytes <= slots.back().byte_offset);
+            slots.push_back(*slot);
+        }
+        CHECK_FALSE(pool.allocate());
+        pool.free(slots[2 * n]);
+        pool.free(slots[0]);
+        pool.free(slots[n]);
+        CHECK(pool.trim_lowest_free(0) == 0);
+        CHECK(pool.allocate() == slots[0]);
+        for (auto i = 1U; i < n; ++i) pool.free(slots[2 * n + i]);
+        for (auto i = 0U; i < n; ++i) pool.free(slots[i]);
+        CHECK(pool.trimmable_bytes() == 2 * layout.slab_bytes);
+        CHECK(pool.allocate() == slots[n]); // Partial slab before either empty one.
+        CHECK(pool.trim_lowest_free(1) == layout.slab_chunks);
+        CHECK(arena.high_water_chunk() == layout.slab_chunks);
+        CHECK(pool.allocated_bytes() == 2 * layout.slab_bytes);
+        CHECK(pool.allocate() == slots[0]);
+    }
+
+    auto large = make_glm5next_ep8_schema();
+    CHECK(compile_schema(large).state_image->slots_per_slab == 1);
+    for (const auto mib : {8U, 68U}) {
+        large.state_image =
+            StateImageSpec{"kda", StatePersistence::Durable, 0, 256, {}, mib * kMiB};
+        const auto layout = *compile_schema(large).state_image;
+        CHECK(layout.slots_per_slab == 1);
+        CHECK(layout.slab_bytes == mib * kMiB);
+    }
+}

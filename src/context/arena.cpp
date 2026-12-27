@@ -483,87 +483,150 @@ std::vector<SlotRef> PagedSlabPool::live_slots_in_slab(std::uint32_t slab_id) co
 
 StatePool::StatePool(ChunkArena& arena, StorageTier tier, const CompiledStateImageLayout& layout)
     : arena_(&arena), tier_(tier), layout_(layout) {
-    if (layout_.slab_chunks == 0 || layout_.stride_bytes == 0) {
+    if (!layout_.slab_chunks || !layout_.slots_per_slab || !layout_.stride_bytes ||
+        layout_.stride_bytes > layout_.slab_bytes / layout_.slots_per_slab) {
         throw std::invalid_argument("StatePool requires valid CompiledStateImageLayout");
     }
 }
 
+void StatePool::sift_up(std::uint32_t pos) {
+    const auto id = partial_[pos];
+    while (pos) {
+        const auto parent = (pos - 1) / 2;
+        if (slabs_[partial_[parent]].chunks.start >= slabs_[id].chunks.start) break;
+        partial_[pos]                  = partial_[parent];
+        slabs_[partial_[pos]].heap_pos = pos;
+        pos                            = parent;
+    }
+    partial_[pos]       = id;
+    slabs_[id].heap_pos = pos;
+}
+
+void StatePool::remove_partial(std::uint32_t id) {
+    auto pos = slabs_[id].heap_pos;
+    if (pos == kInvalidIndex) return;
+    slabs_[id].heap_pos = kInvalidIndex;
+    const auto last     = partial_.back();
+    partial_.pop_back();
+    if (pos == partial_.size()) return;
+    while (2 * pos + 1 < partial_.size()) {
+        auto child = 2 * pos + 1;
+        if (child + 1 < partial_.size() &&
+            slabs_[partial_[child + 1]].chunks.start > slabs_[partial_[child]].chunks.start)
+            ++child;
+        if (slabs_[last].chunks.start >= slabs_[partial_[child]].chunks.start) break;
+        partial_[pos]                  = partial_[child];
+        slabs_[partial_[pos]].heap_pos = pos;
+        pos                            = child;
+    }
+    partial_[pos] = last;
+    sift_up(pos);
+}
+
+void StatePool::update_counts(Slab& slab, std::uint32_t live, std::uint32_t evictable) noexcept {
+    if (slab.live == slab.evictable) --reclaimable_slabs_;
+    slab.live      = live;
+    slab.evictable = evictable;
+    if (live == evictable) ++reclaimable_slabs_;
+}
+
+void StatePool::update_evictable(std::uint32_t id, bool add) noexcept {
+    auto& slab = slabs_[id];
+    update_counts(slab, slab.live, add ? slab.evictable + 1 : slab.evictable - 1);
+}
+
 std::optional<SlotRef> StatePool::allocate() {
-    if (!free_slot_ids_.empty()) {
-        // Reuse highest-address retained free slot so active states stay packed at the high end.
-        const std::uint32_t id = free_slot_ids_.back();
-        free_slot_ids_.pop_back();
-        auto& e    = entries_[id];
-        e.occupied = true;
-        ++live_slots_;
-        return SlotRef{tier_, kStateTrackId, id, 0, e.chunks.byte_offset(), layout_.stride_bytes};
-    }
-
-    const auto range = arena_->alloc_high(layout_.slab_chunks);
-    if (!range.has_value()) return std::nullopt;
-
-    std::uint32_t id = 0;
-    if (!recycled_entry_ids_.empty()) {
-        id = recycled_entry_ids_.back();
-        recycled_entry_ids_.pop_back();
+    std::uint32_t id;
+    if (!partial_.empty()) {
+        id = partial_.front();
+    } else if (!empty_.empty()) {
+        id = empty_.back();
+        empty_.pop_back();
     } else {
-        id = static_cast<std::uint32_t>(entries_.size());
-        entries_.emplace_back();
+        const auto range = arena_->alloc_high(layout_.slab_chunks);
+        if (!range) return std::nullopt;
+        if (recycled_.empty()) {
+            id = static_cast<std::uint32_t>(slabs_.size());
+            slabs_.emplace_back();
+        } else {
+            id = recycled_.back();
+            recycled_.pop_back();
+        }
+        auto& slab  = slabs_[id];
+        slab.chunks = *range;
+        slab.free_words.resize((layout_.slots_per_slab + 63U) / 64U);
+        for (std::size_t w = 0; w < slab.free_words.size(); ++w)
+            slab.free_words[w] = word_valid_mask(layout_.slots_per_slab, w);
+        ++active_slabs_;
+        ++reclaimable_slabs_;
     }
-
-    auto& e    = entries_[id];
-    e.chunks   = *range;
-    e.active   = true;
-    e.occupied = true;
+    auto& slab = slabs_[id];
+    auto w     = slab.free_words.size() - 1;
+    while (!slab.free_words[w]) --w;
+    const auto slot = static_cast<std::uint32_t>(w * 64 + std::bit_width(slab.free_words[w]) - 1);
+    clear_bit(slab.free_words, slot);
+    update_counts(slab, slab.live + 1, slab.evictable);
     ++live_slots_;
-    return SlotRef{tier_, kStateTrackId, id, 0, e.chunks.byte_offset(), layout_.stride_bytes};
+    if (slab.live == layout_.slots_per_slab) {
+        remove_partial(id);
+    } else if (slab.live == 1) {
+        partial_.push_back(id);
+        slab.heap_pos = 0; // Heap was empty.
+    }
+    return SlotRef{tier_,
+                   kStateTrackId,
+                   id,
+                   slot,
+                   slab.chunks.byte_offset() + slot * layout_.stride_bytes,
+                   layout_.stride_bytes};
 }
 
 void StatePool::free(SlotRef slot) {
-    if (slot.tier != tier_ || slot.track_id != kStateTrackId || slot.slab_id >= entries_.size() ||
-        slot.slot_index != 0) {
+    if (slot.tier != tier_ || slot.track_id != kStateTrackId || slot.slab_id >= slabs_.size() ||
+        slot.slot_index >= layout_.slots_per_slab) {
         throw std::invalid_argument("StatePool::free invalid slot reference");
     }
-    auto& e = entries_[slot.slab_id];
-    if (!e.active || !e.occupied) { throw std::logic_error("StatePool::free double-free detected"); }
-    if (slot.byte_offset != e.chunks.byte_offset()) {
+    auto& slab = slabs_[slot.slab_id];
+    if (!slab.chunks.valid() || test_bit(slab.free_words, slot.slot_index))
+        throw std::logic_error("StatePool::free double-free detected");
+    if (slot.byte_offset != slab.chunks.byte_offset() + slot.slot_index * layout_.stride_bytes)
         throw std::invalid_argument("StatePool::free byte offset mismatch");
-    }
-    e.occupied = false;
-    --live_slots_;
 
-    // Keep free_slot_ids_ sorted ascending by chunks.start: front = lowest (trim), back = highest (alloc).
-    const std::uint32_t start = e.chunks.start;
-    const auto it = std::lower_bound(
-        free_slot_ids_.begin(), free_slot_ids_.end(), start,
-        [this](std::uint32_t id, std::uint32_t s) { return entries_[id].chunks.start < s; });
-    free_slot_ids_.insert(it, slot.slab_id);
+    set_bit(slab.free_words, slot.slot_index);
+    update_counts(slab, slab.live - 1, slab.evictable);
+    --live_slots_;
+    if (!slab.live) {
+        remove_partial(slot.slab_id);
+        const auto it = std::lower_bound(
+            empty_.begin(), empty_.end(), slab.chunks.start,
+            [this](auto id, auto start) { return slabs_[id].chunks.start < start; });
+        empty_.insert(it, slot.slab_id);
+    } else if (slab.heap_pos == kInvalidIndex) {
+        partial_.push_back(slot.slab_id);
+        sift_up(static_cast<std::uint32_t>(partial_.size() - 1));
+    }
 }
 
 std::uint32_t StatePool::trim_lowest_free(std::uint32_t min_chunks) {
     std::uint32_t released = 0;
-    std::size_t popped     = 0;
-    while (popped < free_slot_ids_.size() && (min_chunks == 0 || released < min_chunks)) {
-        const std::uint32_t id = free_slot_ids_[popped++];
-        auto& e                = entries_[id];
-        released += e.chunks.count;
-        arena_->free(e.chunks);
-        e.chunks   = ChunkRange{};
-        e.active   = false;
-        e.occupied = false;
-        recycled_entry_ids_.push_back(id);
+    auto it                = empty_.begin();
+    while (it != empty_.end() && (!min_chunks || released < min_chunks)) {
+        auto& slab = slabs_[*it];
+        released += slab.chunks.count;
+        arena_->free(slab.chunks);
+        slab.chunks = {};
+        recycled_.push_back(*it++);
+        --active_slabs_;
+        --reclaimable_slabs_;
     }
-    if (popped > 0) {
-        free_slot_ids_.erase(free_slot_ids_.begin(),
-                             free_slot_ids_.begin() + static_cast<std::ptrdiff_t>(popped));
-    }
+    empty_.erase(empty_.begin(), it);
     return released;
 }
 
 std::uint32_t StatePool::lowest_live_chunk() const noexcept {
-    std::uint32_t best = arena_->total_chunks();
-    for (const auto& e : entries_) {
-        if (e.active && e.occupied && e.chunks.start < best) { best = e.chunks.start; }
+    auto best = arena_->total_chunks();
+    for (const auto& slab : slabs_) {
+        if (slab.live) best = std::min(best, slab.chunks.start);
     }
     return best;
 }

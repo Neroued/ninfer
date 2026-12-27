@@ -48,7 +48,7 @@ ContextStore::Impl::Impl(CompiledContextSchema s, ContextStoreConfig cfg)
             device_tier->state_pool =
                 std::make_unique<StatePool>(device_tier->arena, StorageTier::Device, sl);
         }
-        if (schema.has_durable_state && host_tier->arena.total_chunks() >= sl.slab_chunks) {
+        if (schema.host_state_bytes && host_tier->arena.total_chunks() >= sl.slab_chunks) {
             host_tier->state_pool =
                 std::make_unique<StatePool>(host_tier->arena, StorageTier::Host, sl);
         }
@@ -63,15 +63,16 @@ ContextStore::Impl::Impl(CompiledContextSchema s, ContextStoreConfig cfg)
     for (std::uint32_t r = config.max_active_seqs; r-- > 0;) { free_table_rows.push_back(r); }
 }
 
-void ContextStore::Impl::record_delta(PrefixDeltaKind kind, StorageTier tier, PrefixKey key) {
+void ContextStore::Impl::record_delta(PrefixDeltaKind kind, StorageTier tier,
+                                      const PrefixNode& node) {
     if (config.delta_ring_capacity == 0) return;
     const std::uint64_t seq = next_delta_seq++;
     if (delta_ring.size() < config.delta_ring_capacity) {
-        delta_ring.push_back(PrefixDelta{seq, kind, tier, key});
+        delta_ring.push_back(PrefixDelta{seq, kind, tier, node.key, node.provenance});
     } else {
         const std::size_t idx =
             static_cast<std::size_t>((seq - 1) % config.delta_ring_capacity);
-        delta_ring[idx]  = PrefixDelta{seq, kind, tier, key};
+        delta_ring[idx]  = PrefixDelta{seq, kind, tier, node.key, node.provenance};
         oldest_delta_seq = seq - config.delta_ring_capacity + 1;
     }
 }
@@ -175,7 +176,7 @@ std::optional<SlotRef> ContextStore::Impl::alloc_track_slot_raw(StorageTier tier
     auto& tp = tier_pools(tier);
     if (track_id >= tp.track_pools.size() || !tp.track_pools[track_id]) return std::nullopt;
     if (auto s = tp.track_pools[track_id]->allocate()) return s;
-    if (tp.state_pool && tp.state_pool->free_slots() > 0) {
+    if (tp.state_pool && tp.state_pool->trimmable_bytes() > 0) {
         const std::uint32_t need = schema.paged_tracks[track_id].slab_chunks;
         if (tp.state_pool->trim_lowest_free(need) > 0) {
             if (auto s = tp.track_pools[track_id]->allocate()) return s;
@@ -286,7 +287,7 @@ void ContextStore::Impl::refresh_node(NodeId id) {
         }
         if (dev_state_evict) {
             LruKind dk = LruKind::DevStateCold;
-            if (n.host_checkpoint.valid()) {
+            if (n.host_ckpt_scope >= n.device_ckpt_scope) {
                 dk = LruKind::DevStateBacked;
             } else if (n.ckpt_tier == CheckpointTier::SharedAnchor) {
                 dk = LruKind::DevStateAnchor;
@@ -389,6 +390,14 @@ void ContextStore::Impl::refresh_node(NodeId id) {
                     new_evict_bytes += ckpt.bytes;
                 }
             }
+            const auto slab = new_sc == 1 ? ckpt.slab_id : kInvalidIndex;
+            auto& old_slab  = acc.evictable_slab[ti];
+            if (slab != old_slab) {
+                auto& pool = ti == 0 ? device_tier->state_pool : host_tier->state_pool;
+                if (old_slab != kInvalidIndex) pool->update_evictable(old_slab, false);
+                if (slab != kInvalidIndex) pool->update_evictable(slab, true);
+                old_slab = slab;
+            }
             const std::uint8_t old_sc = acc.state_cat[ti];
             if (old_sc != new_sc) {
                 if (old_sc == 1 && stats[ti].evictable_state_slots > 0) {
@@ -476,7 +485,7 @@ void ContextStore::Impl::maybe_prune_empty_node(NodeId id) {
             if (k != kNoLruKind) { lrus[k].remove(nodes, id, static_cast<LruKind>(k)); }
         }
         refresh_node(id);
-        children_index.erase(ParentChildKey{parent_id, key});
+        children_index.erase(ParentChildKey{parent_id, key, n.provenance});
         accounted.erase(id);
         nodes.erase(id);
 
@@ -596,10 +605,13 @@ TierCapacity ContextStore::Impl::build_tier_capacity(StorageTier tier) const {
     const std::size_t non_pinned = out.evictable_bytes + out.quarantined_bytes;
     out.pinned_bytes = out.live_bytes >= non_pinned ? (out.live_bytes - non_pinned) : 0;
 
-    const std::size_t trimmable_state_bytes =
-        tp.state_pool ? (tp.state_pool->free_slots() * tp.state_pool->layout().slab_bytes) : 0;
-    const std::size_t shared_reclaimable =
-        out.shared_free_chunk_bytes + trimmable_state_bytes + out.evictable_bytes;
+    // Logical evictable payload includes state, but only complete slabs can fund KV.
+    std::size_t shared_reclaimable = out.shared_free_chunk_bytes + out.evictable_bytes;
+    if (tp.state_pool) {
+        const auto& sp = *tp.state_pool;
+        shared_reclaimable -= st.evictable_state_slots * sp.layout().stride_bytes;
+        shared_reclaimable += sp.reclaimable_slabs() * sp.layout().slab_bytes;
+    }
 
     out.avail_bytes = shared_reclaimable + paged_free_slot_bytes;
 
@@ -667,118 +679,152 @@ PrefixMatch ContextStore::match_prefix(std::span<const PrefixKey> keys, bool all
 PrefixMatch ContextStore::match_prefix(std::span<const PrefixKey> keys,
                                        PrefixMatchOptions options) const {
     const bool allow_host_hit = options.allow_host_hit;
-    (void)options.require_exact;
-    (void)options.prompt_tokens;
-    (void)options.min_uncached_tail;
     PrefixMatch out;
     if (keys.empty() || impl_->schema.paged_tracks.empty()) return out;
 
-    const std::uint32_t tc = impl_->schema.track_count();
+    const auto& schema      = impl_->schema;
+    const auto tc           = schema.track_count();
+    const bool allow_approx = schema.has_hybrid_bounded_replay && !options.require_exact;
+    auto cold_limit         = std::numeric_limits<std::uint32_t>::max();
+    if (allow_approx && options.prompt_tokens && options.min_uncached_tail) {
+        cold_limit = options.prompt_tokens > options.min_uncached_tail
+                         ? (options.prompt_tokens - options.min_uncached_tail) / schema.block_tokens
+                         : 0;
+    }
+    auto eligible = [&](std::uint32_t len, CheckpointScope scope) {
+        if (!schema.has_state_image()) return true;
+        if (options.require_exact || schema.has_durable_state)
+            return scope == CheckpointScope::FullExact;
+        return scope >= CheckpointScope::FullYoCo || len <= cold_limit;
+    };
+
+    // Each Exact edge can fork into a single approximate suffix. Visit the Exact
+    // spine first, then each suffix once, retaining the common path in place.
     std::vector<NodeId> path;
     path.reserve(keys.size());
 
-    std::uint32_t device_raw_kv_blocks = 0;
-    bool device_chain_intact           = true;
+    struct Candidate {
+        std::uint32_t blocks  = 0;
+        NodeId tip            = kInvalidId;
+        CheckpointScope scope = CheckpointScope::None;
+        StorageTier tier      = StorageTier::Device;
+    };
 
-    NodeId cur = kInvalidId;
-    for (std::uint32_t b = 0; b < keys.size(); ++b) {
-        const auto cit = impl_->children_index.find(ParentChildKey{cur, keys[b]});
-        if (cit == impl_->children_index.end()) break;
-        const NodeId nid    = cit->second;
-        const PrefixNode& n = impl_->nodes.at(nid);
-        bool available      = true;
-        for (std::uint32_t t = 0; t < tc; ++t) {
-            const auto delay = impl_->seal_delay(t);
-            if (b < delay || !impl_->owns_block(b - delay) || impl_->is_windowed_track(t)) continue;
-            const bool direct = impl_->native_tier_for_track(t) == StorageTier::Host;
-            if (!direct && n.device_blocks[t].valid()) continue;
-            if ((!direct && !allow_host_hit) || !n.host_blocks[t].valid()) {
-                available = false;
-                break;
-            }
-            if (!direct) device_chain_intact = false;
+    Candidate best, device;
+    // A shorter warm ancestor may exceed the cold tail cap. At equal depth
+    // prefer stronger state, then the first (Exact) path.
+    auto consider = [&](Candidate& candidate, std::uint32_t limit, std::uint32_t base, bool host) {
+        for (auto len = limit; len > base && len >= candidate.blocks; --len) {
+            const auto& n       = impl_->nodes.at(path[len - 1]);
+            const bool use_host = host && n.host_ckpt_scope > n.device_ckpt_scope;
+            const auto scope    = use_host ? n.host_ckpt_scope : n.device_ckpt_scope;
+            if (len == candidate.blocks && scope <= candidate.scope) break;
+            if (!eligible(len, scope) || !impl_->tip_intact(path, len, host)) continue;
+            candidate = {len, n.id, scope, use_host ? StorageTier::Host : StorageTier::Device};
+            break;
         }
-        if (!available) break;
-        path.push_back(nid);
-        if (device_chain_intact) device_raw_kv_blocks = static_cast<std::uint32_t>(path.size());
-        cur = nid;
-    }
+    };
 
-    out.raw_kv_blocks = static_cast<std::uint32_t>(path.size());
-    if (out.raw_kv_blocks == 0) return out;
+    struct Fork {
+        NodeId id;
+        std::uint32_t device_limit;
+    };
 
-    // Collect exact fork_hint_blocks along the entire matched KV chain (even past effective_blocks).
-    for (std::uint32_t b = 0; b < out.raw_kv_blocks; ++b) {
-        const PrefixNode& n = impl_->nodes.at(path[b]);
+    SmallVector<Fork, 4> forks;
+    NodeId raw_tip    = kInvalidId;
+    NodeId next       = kInvalidId;
+    auto device_limit = std::numeric_limits<std::uint32_t>::max();
+    do {
+        const auto base  = next ? impl_->nodes.at(next).depth : 0U;
+        bool approximate = next != kInvalidId;
+        path.resize(base);
+        while (path.size() < keys.size()) {
+            const auto b = static_cast<std::uint32_t>(path.size());
+            if (!next) {
+                const auto parent = b ? path.back() : kInvalidId;
+                auto child        = [&](KvProvenance provenance) {
+                    const auto it = impl_->children_index.find({parent, keys[b], provenance});
+                    return it == impl_->children_index.end() ? kInvalidId : it->second;
+                };
+                if (!approximate) {
+                    next = child(KvProvenance::Exact);
+                    if (allow_approx) {
+                        const auto alt = child(KvProvenance::ApproxEncoderReplay);
+                        if (next && alt) forks.push_back(Fork{alt, device_limit});
+                        if (!next) next = alt;
+                    }
+                } else {
+                    next = child(KvProvenance::ApproxEncoderReplay);
+                }
+                if (!next) break;
+            }
+            const auto& n  = impl_->nodes.at(next);
+            next           = kInvalidId;
+            approximate    = n.provenance == KvProvenance::ApproxEncoderReplay;
+            bool available = true;
+            for (std::uint32_t t = 0; t < tc; ++t) {
+                const auto delay = impl_->seal_delay(t);
+                if (b < delay || !impl_->owns_block(b - delay) || impl_->is_windowed_track(t))
+                    continue;
+                const bool direct = impl_->native_tier_for_track(t) == StorageTier::Host;
+                if (!direct && n.device_blocks[t].valid()) continue;
+                if ((!direct && !allow_host_hit) || !n.host_blocks[t].valid()) {
+                    available = false;
+                    break;
+                }
+                if (!direct) device_limit = std::min(device_limit, b);
+            }
+            if (!available) break;
+            path.push_back(n.id);
+        }
+
+        const auto raw = static_cast<std::uint32_t>(path.size());
+        if (raw > out.raw_kv_blocks) {
+            out.raw_kv_blocks = raw;
+            raw_tip           = path.back();
+        }
+        consider(best, raw, base, allow_host_hit);
+        // The deepest device-only path can belong to a sibling of a Host hit.
+        if (allow_host_hit) consider(device, std::min(device_limit, raw), base, false);
+        if (forks.empty()) break;
+        next         = forks.back().id;
+        device_limit = forks.back().device_limit;
+        forks.pop_back();
+    } while (true);
+
+    // Hints include the raw suffix even when state or the tail window clips the hit.
+    for (auto id = raw_tip; id != kInvalidId;) {
+        const auto& n = impl_->nodes.at(id);
         if (n.wants_checkpoint && !n.device_checkpoint.valid() && !n.host_checkpoint.valid()) {
-            out.fork_hint_blocks.push_back(b);
+            out.fork_hint_blocks.push_back(n.depth);
             out.wants_checkpoint_hint = true;
         }
+        id = n.parent_id;
     }
+    std::reverse(out.fork_hint_blocks.begin(), out.fork_hint_blocks.end());
 
-    // 1. Find deepest Device-only match (0 bytes H2D promote).
-    if (impl_->schema.has_durable_state) {
-        for (std::uint32_t len = device_raw_kv_blocks; len > 0; --len) {
-            const PrefixNode& n = impl_->nodes.at(path[len - 1]);
-            if (!n.device_checkpoint.valid()) continue;
-            if (!impl_->tip_intact(path, len, /*allow_host_hit=*/false)) continue;
-            out.device_only_blocks          = len;
-            out.device_only_checkpoint_node = path[len - 1];
-            break;
-        }
-    } else {
-        for (std::uint32_t len = device_raw_kv_blocks; len > 0; --len) {
-            if (!impl_->tip_intact(path, len, /*allow_host_hit=*/false)) continue;
-            out.device_only_blocks = len;
-            break;
-        }
-        if (out.device_only_blocks > 0 && impl_->schema.has_state_image()) {
-            const PrefixNode& tip = impl_->nodes.at(path[out.device_only_blocks - 1]);
-            if (tip.device_checkpoint.valid()) {
-                out.device_only_checkpoint_node = path[out.device_only_blocks - 1];
-            }
-        }
+    if (!best.blocks) return out;
+    if (!allow_host_hit) device = best;
+    out.device_only_blocks           = device.blocks;
+    out.device_only_checkpoint_scope = device.scope;
+    if (device.scope != CheckpointScope::None) out.device_only_checkpoint_node = device.tip;
+    out.matched_blocks   = best.blocks;
+    out.checkpoint_scope = best.scope;
+    out.checkpoint_tier  = best.tier;
+    out.provenance       = impl_->nodes.at(best.tip).provenance;
+    if (best.scope != CheckpointScope::None) out.checkpoint_node = best.tip;
+    const auto effective_blocks = best.blocks;
+    auto best_tip               = best.tip;
+    if (out.checkpoint_scope == CheckpointScope::None)
+        out.exact_replay_tokens =
+            std::min(effective_blocks * schema.block_tokens, schema.exact_replay_tokens);
+
+    path.resize(effective_blocks);
+    for (auto len = effective_blocks; len && path[len - 1] != best_tip; --len) {
+        path[len - 1] = best_tip;
+        best_tip      = impl_->nodes.at(best_tip).parent_id;
     }
-
-    // 2. Find deepest effective match (Device or Host when allow_host_hit=true).
-    std::uint32_t effective_blocks = 0;
-    if (impl_->schema.has_durable_state) {
-        for (std::uint32_t len = out.raw_kv_blocks; len > 0; --len) {
-            const PrefixNode& n = impl_->nodes.at(path[len - 1]);
-            const bool has_dev  = n.device_checkpoint.valid();
-            const bool has_host = allow_host_hit && n.host_checkpoint.valid();
-            if (!has_dev && !has_host) continue;
-            if (!impl_->tip_intact(path, len, allow_host_hit)) continue;
-            effective_blocks    = len;
-            out.checkpoint_node = path[len - 1];
-            out.checkpoint_tier = has_dev ? StorageTier::Device : StorageTier::Host;
-            break;
-        }
-    } else {
-        for (std::uint32_t len = out.raw_kv_blocks; len > 0; --len) {
-            if (!impl_->tip_intact(path, len, allow_host_hit)) continue;
-            effective_blocks = len;
-            break;
-        }
-        if (effective_blocks > 0 && impl_->schema.has_state_image()) {
-            const PrefixNode& tip = impl_->nodes.at(path[effective_blocks - 1]);
-            if (tip.device_checkpoint.valid()) {
-                out.checkpoint_node     = path[effective_blocks - 1];
-                out.checkpoint_tier     = StorageTier::Device;
-                out.exact_replay_tokens = 0;
-            } else {
-                const std::uint32_t matched_toks = effective_blocks * impl_->schema.block_tokens;
-                out.exact_replay_tokens =
-                    std::min(matched_toks, impl_->schema.exact_replay_tokens);
-            }
-        }
-    }
-
-    out.matched_blocks = effective_blocks;
-    if (effective_blocks == 0) return out;
-
-    out.node_ids.assign(path.begin(), path.begin() + static_cast<std::ptrdiff_t>(effective_blocks));
-
+    out.node_ids = std::move(path);
     for (std::uint32_t b = 0; b < effective_blocks; ++b) {
         const PrefixNode& n = impl_->nodes.at(out.node_ids[b]);
         if (n.wants_checkpoint) out.wants_checkpoint_hint = true;
@@ -805,12 +851,8 @@ PrefixMatch ContextStore::match_prefix(std::span<const PrefixKey> keys,
         }
     }
 
-    if (out.checkpoint_node.has_value() && out.checkpoint_tier == StorageTier::Host) {
-        const PrefixNode& cn = impl_->nodes.at(*out.checkpoint_node);
-        if (!cn.device_checkpoint.valid() && cn.host_checkpoint.valid()) {
-            out.host_promote_bytes += cn.host_checkpoint.bytes;
-        }
-    }
+    if (out.checkpoint_tier == StorageTier::Host)
+        out.host_promote_bytes += impl_->nodes.at(*out.checkpoint_node).host_checkpoint.bytes;
     return out;
 }
 
@@ -884,14 +926,14 @@ std::optional<AttachResult> ContextStore::attach_prefix(SequenceId seq_id, const
             if (cn.ckpt_hit_count < std::numeric_limits<std::uint16_t>::max()) {
                 ++cn.ckpt_hit_count;
             }
-            if (cn.device_checkpoint.valid()) {
+            if (cn.device_checkpoint.valid() && cn.device_ckpt_scope >= match.checkpoint_scope) {
                 seq.state_slot               = cn.device_checkpoint;
                 seq.borrowed_checkpoint_node = *match.checkpoint_node;
                 seq.state_shared_immutable   = true;
                 ++cn.state_active_refs;
                 impl_->refresh_node(*match.checkpoint_node);
                 impl_->touch_node_lrus(*match.checkpoint_node);
-            } else if (cn.host_checkpoint.valid()) {
+            } else if (cn.host_checkpoint.valid() && cn.host_ckpt_scope >= match.checkpoint_scope) {
                 res.needs_state_promote = true;
                 auto fresh              = impl_->alloc_state_slot_raw(StorageTier::Device);
                 if (!fresh.has_value()) return fail();
@@ -1323,17 +1365,17 @@ BlockPublishResult ContextStore::publish_full_block(SequenceId seq_id, std::uint
                                                     PrefixKey key, RetirementFence dedup_fence,
                                                     ContextStepPatch* patch,
                                                     KvProvenance provenance) {
-    (void)provenance;
     auto sit = impl_->sequences.find(seq_id);
     if (sit == impl_->sequences.end()) {
         throw std::invalid_argument("ContextStore::publish_full_block unknown sequence");
     }
-    return impl_->publish_block(sit->second, block_index, key, dedup_fence, patch);
+    return impl_->publish_block(sit->second, block_index, key, dedup_fence, patch, provenance);
 }
 
 BlockPublishResult ContextStore::Impl::publish_block(SequenceRecord& seq, std::uint32_t depth,
                                                      PrefixKey key, RetirementFence fence,
                                                      ContextStepPatch* patch,
+                                                     KvProvenance provenance,
                                                      std::span<const std::uint32_t> import_limits) {
     if (depth > seq.pinned_nodes.size()) {
         throw std::invalid_argument(
@@ -1345,11 +1387,16 @@ BlockPublishResult ContextStore::Impl::publish_block(SequenceRecord& seq, std::u
     BlockPublishResult res;
     if (!extending) {
         res.node_id      = seq.pinned_nodes[depth];
+        if (nodes.at(res.node_id).provenance != provenance)
+            throw std::invalid_argument("KV provenance changed on an already published block");
         res.deduplicated = true;
     } else {
         const auto parent = depth ? seq.pinned_nodes.back() : kInvalidId;
+        if (provenance == KvProvenance::Exact && parent != kInvalidId &&
+            nodes.at(parent).provenance != KvProvenance::Exact)
+            throw std::invalid_argument("Exact KV cannot extend approximate replay");
         const auto [it, inserted] =
-            children_index.emplace(ParentChildKey{parent, key}, next_node_id);
+            children_index.emplace(ParentChildKey{parent, key, provenance}, next_node_id);
         res.node_id      = it->second;
         res.deduplicated = !inserted;
         if (inserted) {
@@ -1358,6 +1405,7 @@ BlockPublishResult ContextStore::Impl::publish_block(SequenceRecord& seq, std::u
             node.id        = res.node_id;
             node.parent_id = parent;
             node.key       = key;
+            node.provenance = provenance;
             node.depth     = depth;
             node.device_blocks.resize(node_slot_tracks.size());
             node.host_blocks.resize(node_slot_tracks.size());
@@ -1378,6 +1426,8 @@ BlockPublishResult ContextStore::Impl::publish_block(SequenceRecord& seq, std::u
 
     auto& node = nodes.at(res.node_id);
     node.last_compute_epoch = std::max(node.last_compute_epoch, fence.compute_epoch);
+    const bool had_device   = res.deduplicated && node.has_any_device_block();
+    const bool had_host     = res.deduplicated && node.has_any_host_block();
     if (res.deduplicated) res.wants_checkpoint = node.wants_checkpoint;
     for (std::uint32_t t = 0; t < tc; ++t) {
         auto& tail       = seq.tail_blocks[t];
@@ -1434,18 +1484,16 @@ BlockPublishResult ContextStore::Impl::publish_block(SequenceRecord& seq, std::u
     }
     refresh_node(node.id);
     touch_node_lrus(node.id);
-    if (!res.deduplicated) {
-        if (node.has_any_device_block())
-            record_delta(PrefixDeltaKind::Add, StorageTier::Device, key);
-        if (node.has_any_host_block()) record_delta(PrefixDeltaKind::Add, StorageTier::Host, key);
-    }
+    if (!had_device && node.has_any_device_block())
+        record_delta(PrefixDeltaKind::Add, StorageTier::Device, node);
+    if (!had_host && node.has_any_host_block())
+        record_delta(PrefixDeltaKind::Add, StorageTier::Host, node);
     return res;
 }
 
 bool ContextStore::publish_state_checkpoint(SequenceId seq_id, NodeId node_id,
                                             RetirementFence replace_fence, CheckpointTier tier,
                                             CheckpointScope scope) {
-    (void)scope;
     if (!impl_->schema.has_state_image()) return false;
     auto sit = impl_->sequences.find(seq_id);
     if (sit == impl_->sequences.end()) {
@@ -1457,9 +1505,10 @@ bool ContextStore::publish_state_checkpoint(SequenceId seq_id, NodeId node_id,
     }
     auto& seq     = sit->second;
     PrefixNode& n = nit->second;
-    if (!seq.state_slot.valid()) return false;
+    if (!seq.state_slot.valid() || !n.can_publish(scope)) return false;
 
-    if (seq.state_shared_immutable && seq.borrowed_checkpoint_node == node_id) {
+    if (seq.state_shared_immutable) {
+        if (seq.borrowed_checkpoint_node != node_id || scope != n.device_ckpt_scope) return false;
         n.ckpt_tier          = max_ckpt_tier(n.ckpt_tier, tier);
         n.last_compute_epoch = std::max(n.last_compute_epoch, replace_fence.compute_epoch);
         impl_->refresh_node(node_id);
@@ -1470,18 +1519,16 @@ bool ContextStore::publish_state_checkpoint(SequenceId seq_id, NodeId node_id,
     if (n.device_checkpoint.valid()) {
         n.ckpt_tier          = max_ckpt_tier(n.ckpt_tier, tier);
         n.last_compute_epoch = std::max(n.last_compute_epoch, replace_fence.compute_epoch);
-        if (n.state_active_refs > 0 || n.remote_readers[0] > 0 || n.quarantined_readers[0] > 0 ||
-            n.migrating_state_to_host || n.migrating_state_to_dev) {
+        if (n.device_checkpoint_pinned()) {
             impl_->refresh_node(node_id);
             impl_->touch_node_lrus(node_id);
-            return true;
+            return scope == n.device_ckpt_scope;
         }
         impl_->retire_slot(n.device_checkpoint, replace_fence);
         n.device_checkpoint = SlotRef{};
     }
 
-    if (seq.state_shared_immutable) { return false; }
-
+    n.device_ckpt_scope          = scope;
     n.device_checkpoint          = seq.state_slot;
     n.ckpt_tier                  = max_ckpt_tier(n.ckpt_tier, tier);
     n.wants_checkpoint           = false;
@@ -1497,13 +1544,16 @@ bool ContextStore::publish_state_checkpoint(SequenceId seq_id, NodeId node_id,
 bool ContextStore::publish_frozen_checkpoint(SequenceId seq_id, std::uint64_t freeze_step_id,
                                              NodeId node_id, RetirementFence replace_fence,
                                              CheckpointTier tier, CheckpointScope scope) {
-    (void)scope;
     if (!impl_->schema.has_state_image()) return false;
     auto sit = impl_->sequences.find(seq_id);
     auto nit = impl_->nodes.find(node_id);
     if (sit == impl_->sequences.end() || nit == impl_->nodes.end()) return false;
 
     auto& seq = sit->second;
+    if (!nit->second.can_publish(scope) ||
+        (nit->second.device_checkpoint.valid() && nit->second.device_checkpoint_pinned() &&
+         scope != nit->second.device_ckpt_scope))
+        return false;
     SlotRef frozen{};
     bool found = false;
     for (std::size_t i = 0; i < seq.pending_frozen_captures.size(); ++i) {
@@ -1524,8 +1574,7 @@ bool ContextStore::publish_frozen_checkpoint(SequenceId seq_id, std::uint64_t fr
 
     bool reused_existing = false;
     if (n.device_checkpoint.valid()) {
-        if (n.state_active_refs > 0 || n.remote_readers[0] > 0 || n.quarantined_readers[0] > 0 ||
-            n.migrating_state_to_host || n.migrating_state_to_dev) {
+        if (n.device_checkpoint_pinned()) {
             reused_existing = true;
         } else {
             impl_->retire_slot(n.device_checkpoint, replace_fence);
@@ -1533,6 +1582,7 @@ bool ContextStore::publish_frozen_checkpoint(SequenceId seq_id, std::uint64_t fr
         }
     }
     if (!reused_existing) {
+        n.device_ckpt_scope = scope;
         n.device_checkpoint = frozen;
     } else {
         // Step k+1 may still be reading `frozen` on GPU; retire it at replace_fence.
@@ -1601,7 +1651,6 @@ ContextStore::allocate_spec_checkpoint_slot(SequenceId seq_id, std::uint64_t ste
 bool ContextStore::commit_spec_checkpoint_slot(SequenceId seq_id, std::uint64_t step_id,
                                                NodeId node_id, RetirementFence replace_fence,
                                                CheckpointTier tier, CheckpointScope scope) {
-    (void)scope;
     if (!impl_->schema.has_state_image()) return false;
     auto sit = impl_->sequences.find(seq_id);
     auto nit = impl_->nodes.find(node_id);
@@ -1622,19 +1671,23 @@ bool ContextStore::commit_spec_checkpoint_slot(SequenceId seq_id, std::uint64_t 
     if (!found || !captured.valid()) return false;
 
     PrefixNode& n        = nit->second;
+    if (!n.can_publish(scope)) {
+        impl_->retire_slot(captured, replace_fence);
+        return false;
+    }
     n.ckpt_tier          = max_ckpt_tier(n.ckpt_tier, tier);
     n.wants_checkpoint   = false;
     n.last_compute_epoch = std::max(n.last_compute_epoch, replace_fence.compute_epoch);
     if (n.device_checkpoint.valid()) {
-        if (n.state_active_refs > 0 || n.remote_readers[0] > 0 || n.quarantined_readers[0] > 0 ||
-            n.migrating_state_to_host || n.migrating_state_to_dev) {
+        if (n.device_checkpoint_pinned()) {
             impl_->retire_slot(captured, replace_fence);
             impl_->refresh_node(node_id);
             impl_->touch_node_lrus(node_id);
-            return true;
+            return scope == n.device_ckpt_scope;
         }
         impl_->retire_slot(n.device_checkpoint, replace_fence);
     }
+    n.device_ckpt_scope = scope;
     n.device_checkpoint = captured;
     impl_->refresh_node(node_id);
     impl_->touch_node_lrus(node_id);
@@ -1818,7 +1871,8 @@ ImportKvMatch ContextStore::match_kv_prefix_for_import(
 
     NodeId parent = kInvalidId;
     for (std::uint32_t b = 0; b < keys.size(); ++b) {
-        const auto it = impl_->children_index.find(ParentChildKey{parent, keys[b]});
+        const auto it =
+            impl_->children_index.find(ParentChildKey{parent, keys[b], KvProvenance::Exact});
         if (it == impl_->children_index.end()) break;
         const NodeId nid    = it->second;
         const PrefixNode& n = impl_->nodes.at(nid);
@@ -1854,7 +1908,10 @@ std::optional<PdImportAllocation> ContextStore::begin_pd_import_sequence(
     }
     if (impl_->free_table_rows.empty()) return std::nullopt;
     for (NodeId nid : match.node_ids) {
-        if (!impl_->nodes.contains(nid)) return std::nullopt;
+        auto it = impl_->nodes.find(nid);
+        if (it == impl_->nodes.end()) return std::nullopt;
+        if (it->second.provenance != KvProvenance::Exact)
+            throw std::invalid_argument("PD imports require exact KV history");
     }
 
     const SequenceId seq_id = create_sequence();
@@ -1937,17 +1994,18 @@ std::optional<PdImportAllocation> ContextStore::begin_pd_import_sequence(
     };
 
     if (allocate_private_state && impl_->schema.has_state_image()) {
-        const std::size_t st_b = impl_->schema.state_image->slab_bytes;
+        const std::size_t st_b = impl_->schema.state_image->per_slot_reserved_bytes();
         auto st                = impl_->alloc_state_slot_raw(StorageTier::Device);
         while (!st.has_value() && impl_->retirement.pending_bytes(StorageTier::Device) == 0U) {
-            const std::size_t freed =
-                impl_->evict_impl(StorageTier::Device, std::max(st_b, kChunkBytes * 2U),
-                                  match.node_ids, evict_fence, /*for_allocation=*/true,
-                                  /*prefer_state_slot=*/true);
+            const std::size_t freed = impl_->evict_impl(StorageTier::Device, st_b, match.node_ids,
+                                                        evict_fence, /*for_allocation=*/true,
+                                                        /*prefer_state_slot=*/true);
             st = impl_->alloc_state_slot_raw(StorageTier::Device);
             if (freed == 0U) break;
         }
-        if (!st) return rollback_and_fail(StorageTier::Device, st_b);
+        // Maintenance must recover a contiguous slab if no existing slot can be reused.
+        if (!st)
+            return rollback_and_fail(StorageTier::Device, impl_->schema.state_image->slab_bytes);
         seq.state_slot             = *st;
         seq.state_shared_immutable = false;
         out.state_slot             = *st;
@@ -2006,7 +2064,7 @@ void ContextStore::finalize_pd_import_sequence(
         }
     }
     for (std::uint32_t b = 0; b < max_pub && b < full_block_keys.size(); ++b) {
-        impl_->publish_block(seq, b, full_block_keys[b], dedup_fence, patch,
+        impl_->publish_block(seq, b, full_block_keys[b], dedup_fence, patch, KvProvenance::Exact,
                              publish_blocks_per_track);
     }
 }
@@ -2064,7 +2122,7 @@ std::size_t ContextStore::step_state_reclaim_bytes(SequenceId seq_id, StateStepA
         tp.arena.largest_contiguous_chunks() >= layout.slab_chunks) {
         return 0;
     }
-    return layout.slab_bytes;
+    return layout.per_slot_reserved_bytes();
 }
 
 DeviceStepCapacity ContextStore::device_step_capacity() const noexcept {
@@ -2092,48 +2150,49 @@ bool ContextStore::can_admit(const AdmissionDemand& demand) const noexcept {
     auto check_tier = [&](StorageTier tier) -> bool {
         const auto& tp     = impl_->tier_pools(tier);
         const std::size_t ti = tier_idx(tier);
-        const std::size_t trimmable_state =
-            tp.state_pool ? (tp.state_pool->free_slots() * tp.state_pool->layout().slab_bytes) : 0;
-        // Cache accounting counts payload bytes. Each evictable state releases a full slab.
         const auto& stats = impl_->stats[ti];
-        const std::size_t state_padding =
-            tp.state_pool ? stats.evictable_state_slots * (tp.state_pool->layout().slab_bytes -
-                                                           tp.state_pool->layout().stride_bytes)
-                          : 0;
-        const std::size_t shared_budget =
-            tp.arena.free_bytes() + trimmable_state + stats.evictable_bytes + state_padding;
-
+        std::size_t shared_budget       = tp.arena.free_bytes();
         std::size_t needed_shared_bytes = 0;
+        const bool needs_state          = tier == StorageTier::Device && demand.need_state_slot &&
+                                 impl_->schema.has_state_image();
+        if (tp.state_pool) {
+            const auto& sp         = *tp.state_pool;
+            const auto reclaimable = sp.reclaimable_slabs();
+            shared_budget += reclaimable * sp.layout().slab_bytes;
+            // If a pinned slab has a reusable slot, no whole slab needs to be reserved.
+            if (needs_state && sp.free_slots() + stats.evictable_state_slots ==
+                                   reclaimable * sp.layout().slots_per_slab)
+                needed_shared_bytes += sp.layout().slab_bytes;
+        } else if (needs_state) {
+            return false;
+        }
         for (std::uint32_t t = 0; t < tc; ++t) {
             const auto& tl = impl_->schema.paged_tracks[t];
             const bool belongs =
                 (tier == StorageTier::Device &&
                  tl.spec.residency == TrackResidency::DeviceResident) ||
                 (tier == StorageTier::Host && tl.spec.residency == TrackResidency::HostDirect);
-            if (!belongs) continue;
-
-            std::uint32_t req_blocks =
-                t < demand.track_new_blocks.size() ? demand.track_new_blocks[t]
-                                                   : demand.total_sequence_blocks;
-            if (tl.spec.sliding_window_blocks > 0) {
+            if (!tp.track_pools[t]) {
+                if (belongs && (t < demand.track_new_blocks.size() ? demand.track_new_blocks[t]
+                                                                   : demand.total_sequence_blocks))
+                    return false;
+                continue;
+            }
+            auto req_blocks = t < demand.track_new_blocks.size() ? demand.track_new_blocks[t]
+                                                                 : demand.total_sequence_blocks;
+            if (tl.spec.sliding_window_blocks > 0)
                 req_blocks = std::min(req_blocks, tl.spec.sliding_window_blocks);
+            const std::size_t local_blocks =
+                belongs ? (req_blocks + impl_->config.cp_size - 1) / impl_->config.cp_size : 0;
+            const auto reusable =
+                tp.track_pools[t]->free_slots_in_slabs() + stats.evictable_track_pages[t];
+            if (local_blocks > reusable) {
+                const auto extra = local_blocks - reusable;
+                needed_shared_bytes +=
+                    ((extra + tl.slots_per_slab - 1) / tl.slots_per_slab) * tl.slab_bytes;
+            } else {
+                shared_budget += ((reusable - local_blocks) / tl.slots_per_slab) * tl.slab_bytes;
             }
-            const std::uint32_t local_blocks =
-                (req_blocks + impl_->config.cp_size - 1) / impl_->config.cp_size;
-            if (local_blocks == 0) continue;
-
-            const std::size_t free_in_slabs =
-                tp.track_pools[t] ? tp.track_pools[t]->free_slots_in_slabs() : 0;
-            if (local_blocks > free_in_slabs) {
-                const std::size_t extra = local_blocks - free_in_slabs;
-                const std::size_t slabs = (extra + tl.slots_per_slab - 1) / tl.slots_per_slab;
-                needed_shared_bytes += slabs * tl.slab_bytes;
-            }
-        }
-
-        if (tier == StorageTier::Device && demand.need_state_slot &&
-            impl_->schema.state_image.has_value()) {
-            needed_shared_bytes += impl_->schema.state_image->slab_bytes;
         }
         return needed_shared_bytes <= shared_budget;
     };
@@ -2162,14 +2221,13 @@ DeltaPollResult ContextStore::poll_prefix_deltas(std::uint64_t after_seq) const 
 
 std::vector<PrefixKey> ContextStore::snapshot_prefix_keys(StorageTier tier,
                                                           bool exact_only) const {
-    (void)exact_only;
     std::vector<PrefixKey> keys;
     keys.reserve(impl_->nodes.size());
     for (const auto& [nid, n] : impl_->nodes) {
         (void)nid;
         const bool present =
             (tier == StorageTier::Device) ? n.has_any_device_block() : n.has_any_host_block();
-        if (present) keys.push_back(n.key);
+        if (present && (!exact_only || n.provenance == KvProvenance::Exact)) keys.push_back(n.key);
     }
     return keys;
 }
@@ -2208,14 +2266,12 @@ CheckpointScope ContextStore::node_checkpoint_scope(NodeId node_id,
                                                     StorageTier tier) const noexcept {
     const auto it = impl_->nodes.find(node_id);
     if (it == impl_->nodes.end()) return CheckpointScope::None;
-    const bool valid = tier == StorageTier::Device ? it->second.device_checkpoint.valid()
-                                                   : it->second.host_checkpoint.valid();
-    return valid ? CheckpointScope::FullExact : CheckpointScope::None;
+    return tier == StorageTier::Device ? it->second.device_ckpt_scope : it->second.host_ckpt_scope;
 }
 
 KvProvenance ContextStore::node_provenance(NodeId node_id) const noexcept {
-    (void)node_id;
-    return KvProvenance::Exact;
+    const auto it = impl_->nodes.find(node_id);
+    return it == impl_->nodes.end() ? KvProvenance::Exact : it->second.provenance;
 }
 
 std::uint16_t ContextStore::node_checkpoint_hits(NodeId node_id) const noexcept {

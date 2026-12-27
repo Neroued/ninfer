@@ -43,7 +43,6 @@ std::size_t ContextStore::Impl::drop_node_kv_tier(NodeId id, StorageTier tier,
     auto& blocks        = (tier == StorageTier::Device) ? n.device_blocks : n.host_blocks;
     std::size_t freed   = 0;
     bool dropped_any    = false;
-    const PrefixKey key = n.key;
 
     const std::size_t ti = tier_idx(tier);
     const RetirementFence kv_fence =
@@ -64,17 +63,19 @@ std::size_t ContextStore::Impl::drop_node_kv_tier(NodeId id, StorageTier tier,
             retire_slot(n.device_checkpoint,
                         use_node_fence ? node_eviction_fence(n, fence) : fence);
             n.device_checkpoint = SlotRef{};
+            n.device_ckpt_scope = CheckpointScope::None;
         }
         if (n.host_checkpoint.valid() && state_is_unpinned_on_tier(n, 1)) {
             if (tier == StorageTier::Host) freed += n.host_checkpoint.bytes;
             retire_slot(n.host_checkpoint,
                         use_node_fence ? node_eviction_fence(n, fence) : fence);
             n.host_checkpoint = SlotRef{};
+            n.host_ckpt_scope = CheckpointScope::None;
         }
     }
 
     if (dropped_any && tier == StorageTier::Host) demote_cursors = {};
-    if (dropped_any && emit_delta) { record_delta(PrefixDeltaKind::Remove, tier, key); }
+    if (dropped_any && emit_delta) { record_delta(PrefixDeltaKind::Remove, tier, n); }
     maybe_prune_empty_node(id);
     return freed;
 }
@@ -94,6 +95,7 @@ std::size_t ContextStore::Impl::drop_node_state_tier(NodeId id, StorageTier tier
                                                              : fence;
     retire_slot(ckpt, st_fence);
     ckpt = SlotRef{};
+    (ti == 0 ? n.device_ckpt_scope : n.host_ckpt_scope) = CheckpointScope::None;
     maybe_prune_empty_node(id);
     return freed;
 }
@@ -137,15 +139,19 @@ std::size_t ContextStore::Impl::evict_impl(StorageTier tier, std::size_t target_
     };
 
     std::size_t freed = 0;
-    // A state record can be much smaller than its slab. As soon as a slot is
-    // released, let the allocator reuse it or trim it for pages before evicting more.
+    // A free slot is immediately useful for state. Only a completely empty slab
+    // can fund pages. Keep evict_to_free's logical byte contract independent.
     const auto* states               = for_allocation ? tier_pools(tier).state_pool.get() : nullptr;
     const auto free_states           = states ? states->free_slots() : 0;
+    const auto trimmable             = states ? states->trimmable_bytes() : 0;
     const auto pending_states_before = states ? retirement.pending_state_slots(tier) : 0;
     auto enough                      = [&] {
-        return freed >= target_bytes ||
-               (states && (states->free_slots() > free_states ||
-                           retirement.pending_state_slots(tier) > pending_states_before));
+        if (!states) return freed >= target_bytes;
+        if (retirement.pending_state_slots(tier) > pending_states_before) return true;
+        const auto released_slots = states->free_slots() - free_states;
+        if (released_slots && (prefer_state_slot || states->trimmable_bytes() > trimmable))
+            return true;
+        return freed - released_slots * states->layout().stride_bytes >= target_bytes;
     };
 
     auto peek_eligible = [&](LruKind kind) -> NodeId {
@@ -218,13 +224,13 @@ std::size_t ContextStore::Impl::evict_impl(StorageTier tier, std::size_t target_
         // Pass 2: Soft State-cache guardrail — if *evictable cached* Device State exceeds the
         // soft ratio of Device Arena, trim cold un-hit State checkpoints first (and immediately
         // sweep any newly exposed DeadTailKv leaves). Protects SharedAnchor & warm TurnAnchors!
-        const std::size_t state_slab =
-            schema.state_image.has_value() ? schema.state_image->slab_bytes : 0;
+        const std::size_t state_reservation =
+            schema.state_image.has_value() ? schema.state_image->per_slot_reserved_bytes() : 0;
         const double ratio = std::clamp(config.state_cache_soft_ratio, 0.05, 0.95);
         const std::size_t soft_state_limit =
             static_cast<std::size_t>(static_cast<double>(effective_device_bytes) * ratio);
-        while (!enough() && state_slab > 0 &&
-               stats[0].evictable_state_slots * state_slab > soft_state_limit) {
+        while (!enough() && state_reservation > 0 &&
+               stats[0].evictable_state_slots * state_reservation > soft_state_limit) {
             const NodeId id = peek_eligible(LruKind::DevStateCold);
             if (id == kInvalidId) break;
             const std::size_t f = drop_dev_state(id);
@@ -380,7 +386,7 @@ std::size_t ContextStore::Impl::retract_waterline_impl(StorageTier tier, std::si
     if (initial_gap >= min_gap_bytes) return 0;
 
     // Level 1: trim retained low-tail free slots from StatePool (O(1), 0 copy).
-    if (tp.state_pool && tp.state_pool->free_slots() > 0) {
+    if (tp.state_pool && tp.state_pool->trimmable_bytes() > 0) {
         const std::size_t deficit = min_gap_bytes - tp.arena.waterline_gap_bytes();
         const std::uint32_t need_chunks =
             static_cast<std::uint32_t>((deficit + kChunkBytes - 1) / kChunkBytes);
@@ -598,15 +604,21 @@ ReclaimResult ContextStore::reclaim_for_allocation(StorageTier tier, std::size_t
     const std::size_t pending_before = impl_->retirement.pending_bytes(tier);
     const auto* states               = impl_->tier_pools(tier).state_pool.get();
     const std::size_t free_st_before = states ? states->free_slots() : 0;
+    const std::size_t trimmable      = states ? states->trimmable_bytes() : 0;
+    if (prefer_state_slot && states)
+        target_bytes = std::min(target_bytes, states->layout().per_slot_reserved_bytes());
     const auto removed = impl_->evict_impl(tier, target_bytes, protected_path, fence,
                                            /*for_allocation=*/true, prefer_state_slot);
     const std::size_t pending_after  = impl_->retirement.pending_bytes(tier);
     const std::size_t added_pending =
         pending_after > pending_before ? (pending_after - pending_before) : 0;
-    const bool state_freed_now = states && (states->free_slots() > free_st_before);
-    if (removed > added_pending || state_freed_now) return ReclaimResult::Retry;
-    return (removed > 0 || pending_after > 0) ? ReclaimResult::PendingRetirement
-                                              : ReclaimResult::Exhausted;
+    auto reusable = removed - added_pending;
+    if (states && states->free_slots() > free_st_before) {
+        if (prefer_state_slot || states->trimmable_bytes() > trimmable) return ReclaimResult::Retry;
+        reusable -= (states->free_slots() - free_st_before) * states->layout().stride_bytes;
+    }
+    if (reusable) return ReclaimResult::Retry;
+    return pending_after ? ReclaimResult::PendingRetirement : ReclaimResult::Exhausted;
 }
 
 std::size_t ContextStore::evict_to_free(StorageTier tier, std::size_t target_bytes,

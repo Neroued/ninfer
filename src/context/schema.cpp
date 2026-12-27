@@ -337,10 +337,9 @@ CompiledContextSchema compile_schema(const ContextSchema& schema,
         if (sspec.name.empty()) {
             throw std::invalid_argument("StateImageSpec name must not be empty");
         }
-        if (sspec.persistence == StatePersistence::ExactBoundedReplay &&
-            sspec.exact_receptive_tokens == 0) {
+        if (sspec.persistence != StatePersistence::Durable && sspec.exact_receptive_tokens == 0) {
             throw std::invalid_argument(
-                "ExactBoundedReplay StateImage requires positive exact_receptive_tokens: " +
+                "Bounded replay StateImage requires positive exact_receptive_tokens: " +
                 sspec.name);
         }
         validate_alignment(sspec.alignment, sspec.name);
@@ -375,24 +374,23 @@ CompiledContextSchema compile_schema(const ContextSchema& schema,
             sl.image_bytes = sspec.explicit_image_bytes;
         }
 
-        sl.stride_bytes          = align_up(sl.image_bytes, state_align);
-        const std::size_t chunks = (sl.stride_bytes + kChunkBytes - 1) / kChunkBytes;
-        if (chunks > std::numeric_limits<std::uint32_t>::max()) {
-            throw std::overflow_error("StateImage exceeds chunk range");
-        }
-        sl.slab_chunks = static_cast<std::uint32_t>(chunks);
-        sl.slab_bytes  = static_cast<std::size_t>(sl.slab_chunks) * kChunkBytes;
-        sl.internal_waste_ratio =
-            static_cast<double>(sl.slab_bytes - sl.stride_bytes) /
-            static_cast<double>(sl.slab_bytes);
+        sl.stride_bytes = align_up(sl.image_bytes, state_align);
+        // At >= 8 MiB two slots cannot improve packing within the eight-chunk cap.
+        constexpr std::uint32_t state_max_k = 8;
+        const auto choice = choose_paged_slab_layout(sl.stride_bytes, std::min(max_k, state_max_k));
+        sl.slab_chunks    = choice.chunks;
+        sl.slab_bytes     = choice.bytes;
+        sl.slots_per_slab = choice.slots;
+        sl.internal_waste_ratio = choice.waste_ratio;
 
         compiled.device_state_bytes = sl.stride_bytes;
-        if (sspec.persistence == StatePersistence::Durable) {
-            compiled.has_durable_state = true;
-            compiled.host_state_bytes  = sl.stride_bytes;
-        } else {
+        compiled.has_durable_state  = sspec.persistence == StatePersistence::Durable;
+        compiled.has_hybrid_bounded_replay =
+            sspec.persistence == StatePersistence::HybridBoundedReplay;
+        if (compiled.has_durable_state || compiled.has_hybrid_bounded_replay)
+            compiled.host_state_bytes = sl.stride_bytes;
+        if (!compiled.has_durable_state)
             compiled.exact_replay_tokens = sspec.exact_receptive_tokens;
-        }
 
         hash_u64(fp, sspec.name.size());
         fp.update(sspec.name);

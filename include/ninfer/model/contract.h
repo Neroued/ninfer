@@ -187,7 +187,6 @@ struct StepCommand {
     bool split_head_decision   = false;
     std::uint32_t verify_width = 1;
     CollectiveGeometry collective{};
-    std::uint64_t eplb_epoch   = 0;
     std::uint64_t weight_epoch = 0;
     std::vector<SequenceStepWork> work;
     context::ContextStepPatch context_patch{};

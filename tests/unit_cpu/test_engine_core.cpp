@@ -824,7 +824,7 @@ TEST_CASE("Speculation recovers from a zero budget and large batches keep full w
         const auto offer = StepScheduler(policy).build_offer(0, 1, ServingRole::Unified, false,
                                                              false, active, model, 0);
         auto env =
-            DomainPlanner().plan_step(1, 0, std::span{&offer, 1}, model, policy, 0, 0, false);
+            DomainPlanner().plan_step(1, 0, std::span{&offer, 1}, model, policy, 0, false);
         REQUIRE(env.has_value());
         const auto& cmd = env->replica_commands.front();
         REQUIRE(cmd.work.size() == rows);
@@ -4222,7 +4222,7 @@ TEST_CASE("Pre-PD scheduler and coupled-DP routing invariants") {
         pc.is_decode_ready = false;
         offer.prefill_candidates.push_back(pc);
 
-        auto env = planner.plan_step(1, 0, offers, mspec, pol, 0, 0, false);
+        auto env = planner.plan_step(1, 0, offers, mspec, pol, 0, false);
         REQUIRE(env.has_value());
         REQUIRE(env->replica_commands.size() == 1U);
         const auto& cmd = env->replica_commands[0];
@@ -6100,7 +6100,7 @@ TEST_CASE("Scheduler fairness follows scheduled Prefill tokens while Decode is w
                                                  false, active, model, 0);
     };
     const auto plan = [&](std::span<const ReplicaOffer> offers) {
-        auto env = planner.plan_step(++step, 0, offers, model, policy, 0, 0, offers.size() > 1);
+        auto env = planner.plan_step(++step, 0, offers, model, policy, 0, offers.size() > 1);
         REQUIRE(env.has_value());
         REQUIRE(env->replica_commands.size() == offers.size());
         return std::move(*env);
@@ -6663,7 +6663,7 @@ TEST_CASE("Scheduler fairness: default 1:1 mixed alternation, unobstructed pure 
                     StepMode::Prefill, StepMode::Prefill, StepMode::Decode,
                 };
                 for (std::size_t s = 0; s < expected.size(); ++s) {
-                    auto env = planner.plan_step(s + 1, 0, offers, mspec, pol, 0, 0, false);
+                    auto env = planner.plan_step(s + 1, 0, offers, mspec, pol, 0, false);
                     REQUIRE(env.has_value());
                     CHECK(env->replica_commands[0].mode == expected[s]);
                 }
@@ -6678,7 +6678,7 @@ TEST_CASE("Scheduler fairness: default 1:1 mixed alternation, unobstructed pure 
                     StepMode::Prefill, StepMode::Prefill, StepMode::Decode,
                 };
                 for (std::size_t s = 0; s < expected.size(); ++s) {
-                    auto env = planner.plan_step(s + 1, 0, offers, mspec, pol, 0, 0, true);
+                    auto env = planner.plan_step(s + 1, 0, offers, mspec, pol, 0, true);
                     REQUIRE(env.has_value());
                     CHECK(env->replica_commands[0].mode == expected[s]);
                     CHECK(env->replica_commands[1].mode == expected[s]);

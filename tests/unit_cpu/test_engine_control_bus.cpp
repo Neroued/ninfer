@@ -360,7 +360,6 @@ TEST_CASE("ControlBus CollectiveEnvelope and StepOutcome binary codec round-trip
     cmd.collective.verify_width      = 4;
     cmd.collective.vocab_slot_cols   = 32;
     cmd.collective.vocab_mode        = ninfer::model::VocabMode::StochasticTopK;
-    cmd.eplb_epoch                   = 7;
     cmd.weight_epoch                 = 9;
 
     ninfer::model::SequenceStepWork sw;
@@ -508,7 +507,6 @@ TEST_CASE("ControlBus wire codec round-trips full ContextStepPatch, CP patches, 
     cmd.mode              = StepMode::Prefill;
     cmd.is_decode_step    = false;
     cmd.verify_width      = 3;
-    cmd.eplb_epoch        = 4;
     cmd.weight_epoch      = 9;
 
     SequenceStepWork w;

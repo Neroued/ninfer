@@ -123,8 +123,7 @@ public:
     [[nodiscard]] std::optional<model::CollectiveEnvelope>
     plan_step(model::StepId step_id, std::uint32_t flight_slot,
               std::span<const ReplicaOffer> offers, const model::ModelSpec& model_spec,
-              const SchedulerPolicy& policy, std::uint64_t eplb_epoch, std::uint64_t weight_epoch,
-              bool coupled_domain);
+              const SchedulerPolicy& policy, std::uint64_t weight_epoch, bool coupled_domain);
 
     [[nodiscard]] std::uint32_t consecutive_prefill_steps() const noexcept {
         return consecutive_prefill_steps_;

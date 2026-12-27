@@ -2355,7 +2355,7 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
         const std::uint32_t first_slot   = flight_window.allocate_slot();
         auto env_opt =
             domain_planner.plan_step(base_step_id, first_slot, offers, config.model_spec,
-                                     config.scheduler, eplb_epoch, weight_epoch, coupled_domain);
+                                     config.scheduler, weight_epoch, coupled_domain);
         if (!env_opt.has_value()) {
             if (!is_overlap_second && flight_window.empty()) {
                 const bool need_maint_flush =
@@ -2835,7 +2835,6 @@ bool EngineCore::Impl::launch_maintenance(std::uint64_t now_ns) {
         cmd.flight_slot  = first_slot;
         cmd.replica_id   = r.replica_id;
         cmd.mode         = model::StepMode::ZeroSource;
-        cmd.eplb_epoch   = eplb_epoch;
         cmd.weight_epoch = weight_epoch;
         maint_env.replica_commands.push_back(std::move(cmd));
     }

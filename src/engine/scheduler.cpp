@@ -73,14 +73,12 @@ bool is_prefill_higher_priority(const SchedulableSeq& a, const SchedulableSeq& b
 model::StepCommand
 build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const ReplicaOffer& offer,
                      const model::ModelSpec& model_spec, const SchedulerPolicy& policy,
-                     std::uint64_t eplb_epoch, std::uint64_t weight_epoch,
-                     std::uint32_t forced_graph_bucket = 0, bool force_eager = false,
-                     bool allow_mixed_pack = true) {
+                     std::uint64_t weight_epoch, std::uint32_t forced_graph_bucket = 0,
+                     bool force_eager = false, bool allow_mixed_pack = true) {
     model::StepCommand cmd;
     cmd.step_id      = step_id;
     cmd.flight_slot  = flight_slot;
     cmd.replica_id   = offer.replica_id;
-    cmd.eplb_epoch   = eplb_epoch;
     cmd.weight_epoch = weight_epoch;
 
     const std::uint32_t max_batch =
@@ -194,7 +192,7 @@ build_decode_command(model::StepId step_id, std::uint32_t flight_slot, const Rep
 model::StepCommand build_prefill_command(model::StepId step_id, std::uint32_t flight_slot,
                                          const ReplicaOffer& offer, std::uint32_t token_cap,
                                          const model::ModelSpec& model_spec,
-                                         const SchedulerPolicy& policy, std::uint64_t eplb_epoch,
+                                         const SchedulerPolicy& policy,
                                          std::uint64_t weight_epoch) {
     model::StepCommand cmd;
     cmd.step_id      = step_id;
@@ -202,7 +200,6 @@ model::StepCommand build_prefill_command(model::StepId step_id, std::uint32_t fl
     cmd.replica_id   = offer.replica_id;
     cmd.mode         = model::StepMode::Prefill;
     cmd.verify_width = 1;
-    cmd.eplb_epoch   = eplb_epoch;
     cmd.weight_epoch = weight_epoch;
 
     const std::uint32_t max_batch =
@@ -237,14 +234,13 @@ model::StepCommand build_prefill_command(model::StepId step_id, std::uint32_t fl
 
 model::StepCommand build_zero_source_command(model::StepId step_id, std::uint32_t flight_slot,
                                              std::uint32_t replica_id, std::uint32_t verify_width,
-                                             std::uint64_t eplb_epoch, std::uint64_t weight_epoch) {
+                                             std::uint64_t weight_epoch) {
     model::StepCommand cmd;
     cmd.step_id      = step_id;
     cmd.flight_slot  = flight_slot;
     cmd.replica_id   = replica_id;
     cmd.mode         = model::StepMode::ZeroSource;
     cmd.verify_width = verify_width;
-    cmd.eplb_epoch   = eplb_epoch;
     cmd.weight_epoch = weight_epoch;
     return cmd;
 }
@@ -397,8 +393,8 @@ DomainPlanner::effective_prefill_wait_steps(const SchedulerPolicy& policy) const
 std::optional<model::CollectiveEnvelope>
 DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
                          std::span<const ReplicaOffer> offers, const model::ModelSpec& model_spec,
-                         const SchedulerPolicy& policy, std::uint64_t eplb_epoch,
-                         std::uint64_t weight_epoch, bool coupled_domain) {
+                         const SchedulerPolicy& policy, std::uint64_t weight_epoch,
+                         bool coupled_domain) {
     if (offers.empty()) return std::nullopt;
 
     bool any_work    = false;
@@ -443,15 +439,14 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
         }
 
         if (run_prefill) {
-            env.replica_commands.push_back(build_prefill_command(step_id, flight_slot, o,
-                                                                 o.prefill_budget, model_spec,
-                                                                 policy, eplb_epoch, weight_epoch));
+            env.replica_commands.push_back(build_prefill_command(
+                step_id, flight_slot, o, o.prefill_budget, model_spec, policy, weight_epoch));
             required_decode_steps_ =
                 compute_decode_credit(prefill_token_count(env.replica_commands.back()), policy);
             ++consecutive_prefill_steps_;
             prefill_wait_steps_ = 0;
         } else {
-            auto cmd = build_decode_command(step_id, flight_slot, o, model_spec, policy, eplb_epoch,
+            auto cmd = build_decode_command(step_id, flight_slot, o, model_spec, policy,
                                             weight_epoch);
             bool any_packed_prefill  = false;
             std::uint32_t seq_tokens = 0;
@@ -595,15 +590,15 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
                 policy.batch_shape == BatchShapePolicy::MixedPacked &&
                 offers[i].can_accept_prefill && !offers[i].prefill_candidates.empty();
             built[i] = build_decode_command(step_id, flight_slot, offers[i], model_spec, policy,
-                                            eplb_epoch, weight_epoch, aligned_bucket,
-                                            force_eager || will_pack, adaptive);
+                                            weight_epoch, aligned_bucket, force_eager || will_pack,
+                                            adaptive);
             collective_verify_width = std::max(collective_verify_width, built[i]->verify_width);
             for (const auto& w : built[i]->work) {
                 if (w.kind == model::SequenceWorkKind::Prefill) any_packed_prefill = true;
             }
         } else if (choices[i] == Choice::Prefill) {
-            built[i] = build_prefill_command(step_id, flight_slot, offers[i], prefill_cap, model_spec, policy,
-                                             eplb_epoch, weight_epoch);
+            built[i] = build_prefill_command(step_id, flight_slot, offers[i], prefill_cap,
+                                             model_spec, policy, weight_epoch);
         }
     }
 
@@ -675,7 +670,7 @@ DomainPlanner::plan_step(model::StepId step_id, std::uint32_t flight_slot,
             built[i].has_value()
                 ? std::move(*built[i])
                 : build_zero_source_command(step_id, flight_slot, offers[i].replica_id,
-                                            collective_verify_width, eplb_epoch, weight_epoch);
+                                            collective_verify_width, weight_epoch);
         cmd.is_decode_step = domain_is_decode;
         cmd.collective     = geom;
         if (!graph_geometry_safe) {

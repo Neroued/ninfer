@@ -1,6 +1,5 @@
 #pragma once
 
-#include "ninfer/comm/collective.h"
 #include "ninfer/comm/transfer.h"
 #include "ninfer/eplb/types.h"
 
@@ -42,7 +41,6 @@ struct TransferChannelConfig {
         std::uint32_t, std::uint32_t, std::uint32_t, std::span<const std::byte>, int)>;
     EndpointExchangeFn endpoint_exchange{};
     std::uint32_t transfer_group_id  = 0;
-    comm::CollectiveGroup* eplb_sync_group = nullptr; // Optional Transfer-domain group for round barriers
 };
 
 namespace detail {

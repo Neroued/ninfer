@@ -210,7 +210,6 @@ std::vector<std::byte> encode_collective_envelope(const model::CollectiveEnvelop
         w.u32(cmd.collective.verify_width);
         w.u32(cmd.collective.vocab_slot_cols);
         w.u8(static_cast<std::uint8_t>(cmd.collective.vocab_mode));
-        w.u64(cmd.eplb_epoch);
         w.u64(cmd.weight_epoch);
         w.u32(static_cast<std::uint32_t>(cmd.work.size()));
         for (const auto& sw : cmd.work) {
@@ -368,7 +367,6 @@ model::CollectiveEnvelope decode_collective_envelope(std::span<const std::byte> 
         cmd.collective.verify_width      = r.u32();
         cmd.collective.vocab_slot_cols   = r.u32();
         cmd.collective.vocab_mode        = static_cast<model::VocabMode>(r.u8());
-        cmd.eplb_epoch                   = r.u64();
         cmd.weight_epoch                 = r.u64();
         const std::uint32_t n_work       = r.u32();
         r.require(n_work);

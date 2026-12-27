@@ -172,7 +172,7 @@ TEST_CASE("PP prefill packs repeat tails and shrinks on the first offer after a 
     DomainPlanner planner;
     const auto burst = offer(0);
     REQUIRE(burst.prefill_budget == 6720);
-    auto first = planner.plan_step(1, 0, std::span(&burst, 1), {}, policy, 0, 0, false);
+    auto first = planner.plan_step(1, 0, std::span(&burst, 1), {}, policy, 0, false);
     REQUIRE(first);
     const auto& work = first->replica_commands.front().work;
     REQUIRE(work.size() == 9);
@@ -183,7 +183,7 @@ TEST_CASE("PP prefill packs repeat tails and shrinks on the first offer after a 
     rows.erase(rows.begin());
     const auto tails = offer(64); // Still in flight, but the 128K request has drained.
     REQUIRE(tails.prefill_budget == 512);
-    auto next = planner.plan_step(2, 0, std::span(&tails, 1), {}, policy, 0, 0, false);
+    auto next = planner.plan_step(2, 0, std::span(&tails, 1), {}, policy, 0, false);
     REQUIRE(next);
     const auto& packed = next->replica_commands.front().work;
     REQUIRE(packed.size() == 8);
@@ -213,7 +213,7 @@ TEST_CASE("PP prefill fills the space after a sampling tail up to the next check
             0, 1, ServingRole::Unified, false, false, rows, {}, 0, 4);
         REQUIRE(offer.prefill_budget == c.budget);
         DomainPlanner planner;
-        auto step = planner.plan_step(1, 0, std::span(&offer, 1), {}, {}, 0, 0, false);
+        auto step = planner.plan_step(1, 0, std::span(&offer, 1), {}, {}, 0, false);
         REQUIRE(step);
         const auto& work = step->replica_commands.front().work;
         REQUIRE(work.size() == 2);

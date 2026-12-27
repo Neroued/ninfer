@@ -33,8 +33,6 @@ struct EplbLayerRegistration {
     ops::ExpertActivationCalibration calibration{};
     // Initial host logical -> physical mapping [E] (kInvalidSlot if absent on this rank).
     std::vector<std::uint32_t> initial_logical_to_physical;
-    // Optional routing group hint for Phase 2 hierarchical packing (0 = ungrouped).
-    std::uint32_t routing_group_count = 0;
 };
 
 struct EplbRuntimeConfig {

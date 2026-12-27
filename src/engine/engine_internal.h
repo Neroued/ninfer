@@ -332,8 +332,7 @@ struct EngineCore::Impl {
     std::uint64_t next_request_id    = 1;
     model::StepId next_step_id       = 1;
     model::StepId last_submitted_step = 0;
-    std::uint64_t eplb_epoch         = 0;
-    std::uint64_t weight_epoch       = 0;
+    std::uint64_t weight_epoch        = 0;
     context::CompletedEpochs completed_epochs{};
     EngineStats stats{};
 

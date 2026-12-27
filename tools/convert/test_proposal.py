@@ -58,9 +58,11 @@ class ProposalDomainTest(unittest.TestCase):
         self.assertEqual(job.method_name, "quantize_grouped")
         self.assertEqual(recipe.policies["proposal/head", "mtp/final_hidden"], "A16Only")
 
-    def test_fp8_rows_cover_the_full_vocabulary_for_both_drafts(self):
+    def test_fp8_rows_cover_the_full_vocabulary_for_all_drafts(self):
         recipe = make_recipe("full")
-        recipe.model.components["dflash2"] = {}
+        drafts = ("mtp", "dflash", "dflash2", "dspark")
+        for draft in drafts:
+            recipe.model.components[draft] = {}
         add_proposal(recipe, rows=None, format="fp8_e4m3fn_row_bf16")
         prepared = recipe.prepare(device="cpu")
         job = next(j for j in prepared.weights if "proposal/head" in j.parameters)
@@ -70,5 +72,5 @@ class ProposalDomainTest(unittest.TestCase):
         self.assertEqual(job.spec.format, "fp8_e4m3fn_row_bf16")
         self.assertEqual(job.spec.layout, "row_scale_v1")
         self.assertEqual(job.method_name, "quantize_fp8_row")
-        for draft in ("mtp", "dflash2"):
+        for draft in drafts:
             self.assertEqual(recipe.policies["proposal/head", draft + "/final_hidden"], "AllowA8")

@@ -12,6 +12,7 @@ from collections.abc import Mapping
 
 import torch
 
+from . import deepseek_v41
 from .official_recipes import RECIPES
 from .methods import SOURCE_CACHE_BYTES
 from .pipeline import convert
@@ -128,7 +129,8 @@ def main(argv=None):
     )
     parser.add_argument(
         "--components",
-        help="comma-separated text,vision,mtp,dflash,dflash2 or standalone ngram_table (default: text)",
+        help="comma-separated text,vision,mtp,dflash,dflash2,dspark or standalone ngram_table "
+             "(default: text, or text,vision,dspark for DeepSeek V4.1)",
     )
     parser.add_argument(
         "--resource",
@@ -193,7 +195,10 @@ def main(argv=None):
         base = stack.enter_context(SafetensorsSource(args.model))
         sources = SourceInputs(base, paths, stack)
         architectures = base.config.get("architectures", [])
-        components = tuple((args.components if args.components is not None else "text").split(","))
+        if args.components is None:
+            components = deepseek_v41.COMPONENTS if architectures == [deepseek_v41.ARCH] else ("text",)
+        else:
+            components = tuple(args.components.split(","))
         if len(components) != len(set(components)):
             raise ValueError("components must not repeat")
         companions = {
@@ -223,6 +228,7 @@ def main(argv=None):
             model = ngram_adapters[architectures[0]](base)
         else:
             adapters = {
+                deepseek_v41.ARCH: deepseek_v41.build_model,
                 "Glm5NextForCausalLM": build_glm5next,
                 "Glm5NextForConditionalGeneration": build_glm5next,
                 "Qwen3_5ForCausalLM": build_qwen3_5,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .deepseek_v41 import deepseek_v41_f4f8, deepseek_v41_spark_exl3
 from .methods import (
     AuxiliaryValue,
     cast_direct,
@@ -997,6 +998,8 @@ def glm5next_fp4_local(model, recipe, sources):
 
 
 RECIPES = {
+    "deepseek_v41_spark_exl3": deepseek_v41_spark_exl3,
+    "deepseek_v41_f4f8": deepseek_v41_f4f8,
     "glm5next": glm5next,
     "glm5next_fp8_orig": glm5next_fp8_orig,
     "glm5next_f4f8_perf": glm5next_f4f8_perf,

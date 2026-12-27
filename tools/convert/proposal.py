@@ -51,11 +51,11 @@ def add_proposal(
         raise ValueError("proposal head already configured")
     inputs = tuple(
         component + "/final_hidden"
-        for component in ("mtp", "dflash", "dflash2")
+        for component in ("mtp", "dflash", "dflash2", "dspark")
         if component in model.components
     )
     if not inputs:
-        raise ValueError("proposal head requires mtp, dflash or dflash2")
+        raise ValueError("proposal head requires mtp, dflash, dflash2 or dspark")
     if source is None:
         selections = recipe.selections["text/output_head"]
         if len(selections) != 1:

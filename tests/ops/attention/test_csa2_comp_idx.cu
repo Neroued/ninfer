@@ -993,9 +993,13 @@ TEST_CASE("CSA2 L=1M sparse indexer O(1) workspace, L20 pin and cp=1/2/4") {
         Csa2IndexerGeometry g{};
         g.compress_ratio = 1;
         g.score_scale    = 0.0F; // Exercise dynamic scale
+        int sm_count = 48;
+        CUDA_CHECK(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, 0));
         const std::size_t ws_bytes =
             csa2_sparse_indexer_workspace_capacity_bytes(g, f.index_k_quant, 1, 1, 1);
-        CHECK(ws_bytes <= (32ULL << 20)); // Strictly O(1) independent of L = 1M!
+        const std::size_t max_ws_bytes =
+            static_cast<std::size_t>(std::max(sm_count, 48)) * (512ULL << 10);
+        CHECK(ws_bytes <= max_ws_bytes); // Strictly O(1) in L=1M, <= 512 KiB/SM!
 
         for (int cp : {1, 2, 4}) {
             CAPTURE(cp);

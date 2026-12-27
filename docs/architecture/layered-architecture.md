@@ -19,7 +19,7 @@ Five principles shape how NInfer partitions code and defines interfaces:
 3. **Polymorphism Earned by Multiple Implementations**: Abstract interfaces exist where the engine genuinely hosts two or more concrete implementations—collective transports, MoE execution backends, P/D transfer backends, model factories, model-family frontends, and local/distributed execution drivers. Narrow single-method inversions use lightweight callbacks rather than inheritance frameworks.
 4. **Single Source of Truth for Configuration**: Startup configuration structures (such as `model::ModelLoadOptions` and `model::ParallelConfig`) pass directly through the layers that consume them, preserving one canonical schema and strict validation at entry points.
 5. **Three-Phase Lifecycle Separation**:
-   - **Offline (`tools/convert/`)**: Performs all platform-independent mathematics, quantization, static folding, and bundling into portable `.ninfer` artifacts (see [weight_formats.md](../weight_formats.md)).
+   - **Offline (`tools/convert/`)**: Performs all platform-independent mathematics, quantization, static folding, and bundling into portable `.ninfer` artifacts (see [artifact-format.md](../artifact-format.md) and [weight-conversion.md](../weight-conversion.md)).
    - **Load-Time (`src/artifact/` + L1 `WeightStoragePreparer`)**: Loads only the tensor shards required by the local rank's `ShardingRule` and performs target-private layout packing into immutable device memory.
    - **Runtime (L1–L5)**: Executes against startup-validated contracts and pre-partitioned memory zones, validating external inputs once at API and load boundaries so per-step hot paths remain lean and predictable.
 

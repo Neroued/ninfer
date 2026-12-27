@@ -12,7 +12,7 @@ ninfer 是纯 C++20 的多硬件高性能推理系统，面向从单机（1× RT
 
 下层实现细节与支持范围严禁向上层渗透。禁止下层模块向上暴露 `supports_*()`、`has_*_capability()` 等能力探测接口或编译期功能开关供上层分支决策；上层只表达目标语义并直接按公开合同调用，不支持的组合由无法履约的下层在启动规划/构造或首次调用时显式报错失败，严禁静默降级、测试静默跳过或在上层复制下层支持矩阵。
 
-权重格式选择、磁盘布局与加载期重排的边界见[权重格式与设备布局](docs/weight_formats.md)。
+容器格式规范见 [artifact-format.md](docs/artifact-format.md)，权重格式选择、离线量化与加载期重排边界见 [weight-conversion.md](docs/weight-conversion.md)。
 
 ## 跨架构命名与边界
 

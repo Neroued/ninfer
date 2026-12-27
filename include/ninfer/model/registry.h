@@ -92,6 +92,7 @@ struct ModelLoadOptions {
     std::string ep_wire_format         = "bf16";
     eplb::EplbConfig eplb{};
     ServingRole serving_role          = ServingRole::Unified;
+    PdHandoffMode pd_handoff_mode     = PdHandoffMode::FullState;
     PdTransferConfig pd_transfer{};
     // Optional rendezvous callback (group_id, group_size, local_rank, local_endpoint, timeout_ms)
     // returning ordered peer endpoints [0..group_size-1]. Required when world_size > 1.

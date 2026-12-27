@@ -2153,3 +2153,320 @@ TEST_CASE("csa2_attention: fused out_packet (all tags, +/- inverse_rope, empty o
         CUDA_CHECK(cudaGraphDestroy(graph));
     }
 }
+
+// ============================================================================
+// 11. PCP > 1 Decoupled SWA (before_swa.cp_size=1) + Compressed (comp.cp_size=2):
+//     Rank 0 owns full SWA + sink + even compressed pages;
+//     Rank 1 sets swa_valid_floor=0x3fffffff + no sink + odd compressed pages;
+//     Merged via attention_cp_pack_o_lse + attention_lse_merge_packed == cp=1 ref!
+// ============================================================================
+TEST_CASE("csa2_attention: PCP > 1 decoupled SWA (cp=1) + Compressed (cp=2) with swa_valid_floor skip matches cp=1") {
+    DeviceContext dev(0);
+    const auto exec = dev.compute_view();
+
+    struct PcpCase {
+        Csa2KvFormat fmt;
+        bool is_ragged;
+        std::vector<std::int32_t> seq_lens;
+        std::vector<std::int32_t> frontiers;
+        bool empty_rank1_comp;
+    };
+
+    const std::vector<PcpCase> cases = {
+        // Ragged Q=60 (>= 48 -> fast p4 kernel!) with native_fp4_fp8 & fp8_g128_unified
+        {Csa2KvFormat::native_fp4_fp8(), true, {36, 24}, {160, 128}, false},
+        {Csa2KvFormat::fp8_g128_unified(), true, {36, 24}, {160, 128}, false},
+        // Ragged small Q=6 (MMA/split path) + empty odd pages edge case (rank 1 sees 0 keys & 0 sink!)
+        {Csa2KvFormat::native_fp4_fp8(), true, {4, 2}, {20, 16}, true},
+        // Batched B=2, T=4 with both formats
+        {Csa2KvFormat::native_fp4_fp8(), false, {4, 3}, {160, 96}, false},
+        {Csa2KvFormat::fp8_g128_unified(), false, {4, 3}, {160, 96}, false},
+    };
+
+    for (std::size_t ci = 0; ci < cases.size(); ++ci) {
+        const auto& tc = cases[ci];
+        CAPTURE(ci);
+        Csa2Geometry geom{};
+        geom.query_heads    = 64;
+        geom.head_dim       = 512;
+        geom.rope_dim       = 64;
+        geom.compress_ratio = 2;
+        geom.index_topk     = 32;
+
+        const std::int32_t B     = static_cast<std::int32_t>(tc.seq_lens.size());
+        const std::int32_t Hq    = geom.query_heads;
+        const std::int32_t D     = geom.head_dim;
+        const std::size_t slot_b = tc.fmt.swa_slot_bytes(D);
+
+        std::vector<std::int32_t> cu(B + 1, 0);
+        std::int32_t max_sl = 0;
+        for (int s = 0; s < B; ++s) {
+            cu[s + 1] = cu[s] + tc.seq_lens[s];
+            max_sl    = std::max(max_sl, tc.seq_lens[s]);
+        }
+        const std::int32_t T       = tc.is_ragged ? 1 : max_sl;
+        const std::int32_t total_q = tc.is_ragged ? cu.back() : (T * B);
+
+        // Contiguous SWA ring (cp_size = 1) shared by cp=1 reference AND both PCP ranks!
+        auto ring = SwaRingFixture::create(B, geom.swa_ring_slots, D, tc.fmt.swa_kv_quant, 0, 1);
+        DevBuf<std::uint8_t> temp_swa(static_cast<std::size_t>(total_q) * slot_b);
+        DevBuf<std::int32_t> pos(static_cast<std::size_t>(total_q));
+        std::fill(pos.host.begin(), pos.host.end(), -1);
+        for (int s = 0; s < B; ++s) {
+            const int F    = tc.frontiers[s];
+            const int h_lo = std::max(0, F - geom.swa_ring_slots);
+            if (F > h_lo) {
+                const int h_cnt = F - h_lo;
+                std::vector<std::uint8_t> ht(static_cast<std::size_t>(h_cnt) * slot_b);
+                std::vector<std::int32_t> hp(h_cnt);
+                for (int k = 0; k < h_cnt; ++k) {
+                    hp[k] = h_lo + k;
+                    std::vector<double> v(D);
+                    for (int d = 0; d < D; ++d) {
+                        v[d] = uniform_f32(static_cast<std::uint64_t>(s * 12000 + hp[k] * D + d),
+                                           9500ULL + ci, -0.6F, 0.6F);
+                    }
+                    csa2_encode_swa_slot(v, tc.fmt.swa_kv_quant,
+                                         std::span(ht).subspan(k * slot_b, slot_b));
+                }
+                reference_csa2_swa_commit_host(ring.host_ring(s), ht, hp, h_cnt,
+                                               geom.swa_ring_slots, slot_b, 0, 1,
+                                               ring.host_ring(s));
+            }
+            const int base_q = tc.is_ragged ? cu[s] : (s * T);
+            for (int t = 0; t < tc.seq_lens[s]; ++t) {
+                pos.host[base_q + t] = F + t;
+                std::vector<double> v(D);
+                for (int d = 0; d < D; ++d) {
+                    v[d] = uniform_f32(static_cast<std::uint64_t>(s * 22000 + (F + t) * D + d),
+                                       9600ULL + ci, -0.6F, 0.6F);
+                }
+                csa2_encode_swa_slot(v, tc.fmt.swa_kv_quant,
+                                     std::span(temp_swa.host).subspan((base_q + t) * slot_b, slot_b));
+            }
+        }
+        ring.arena.upload();
+        temp_swa.upload();
+        pos.upload();
+
+        // Populate compressed KV pages across 4 global pages (even pages 0,2 -> r0; odd pages 1,3 -> r1).
+        const std::uint32_t spp   = tc.fmt.page_tokens / static_cast<std::uint32_t>(geom.compress_ratio);
+        const std::int32_t nslots = tc.empty_rank1_comp ? static_cast<std::int32_t>(spp) : static_cast<std::int32_t>(4U * spp);
+        auto comp_ref = CompressedTrackFixture::create(tc.fmt, D, geom.index_dim, geom.compress_ratio, 0, 1, B, 4);
+        auto comp_r0  = CompressedTrackFixture::create(tc.fmt, D, geom.index_dim, geom.compress_ratio, 0, 2, B, 2);
+        auto comp_r1  = CompressedTrackFixture::create(tc.fmt, D, geom.index_dim, geom.compress_ratio, 1, 2, B, 2);
+
+        std::vector<std::int32_t> h_trows(B);
+        std::iota(h_trows.begin(), h_trows.end(), 0);
+        DevBuf<std::int32_t> d_trows(h_trows);
+
+        for (int s = 0; s < B; ++s) {
+            std::vector<double> rv(D), dummy(D);
+            for (int sl = 0; sl < nslots; ++sl) {
+                for (int d = 0; d < D; ++d) {
+                    rv[d] = uniform_f32(static_cast<std::uint64_t>(s * 50000 + sl * D + d),
+                                        9700ULL + ci, -0.5F, 0.5F);
+                }
+                comp_ref.write_slot(s, sl, rv, dummy);
+                comp_r0.write_slot(s, sl, rv, dummy);
+                comp_r1.write_slot(s, sl, rv, dummy);
+            }
+        }
+        comp_ref.arena.upload();
+        comp_r0.arena.upload();
+        comp_r1.arena.upload();
+
+        // Build full selection table first, then partition the EXACT same selected slots
+        // by page parity (even global pages -> rank 0, odd global pages -> rank 1)!
+        DevBuf<std::int32_t> sel_ref_ids(static_cast<std::size_t>(total_q) * geom.index_topk);
+        DevBuf<std::int32_t> sel_ref_cnt(static_cast<std::size_t>(total_q));
+        DevBuf<std::int32_t> sel_r0_ids(static_cast<std::size_t>(total_q) * geom.index_topk);
+        DevBuf<std::int32_t> sel_r0_cnt(static_cast<std::size_t>(total_q));
+        DevBuf<std::int32_t> sel_r1_ids(static_cast<std::size_t>(total_q) * geom.index_topk);
+        DevBuf<std::int32_t> sel_r1_cnt(static_cast<std::size_t>(total_q));
+        std::fill(sel_ref_ids.host.begin(), sel_ref_ids.host.end(), -1);
+        std::fill(sel_ref_cnt.host.begin(), sel_ref_cnt.host.end(), 0);
+        std::fill(sel_r0_ids.host.begin(), sel_r0_ids.host.end(), -1);
+        std::fill(sel_r0_cnt.host.begin(), sel_r0_cnt.host.end(), 0);
+        std::fill(sel_r1_ids.host.begin(), sel_r1_ids.host.end(), -1);
+        std::fill(sel_r1_cnt.host.begin(), sel_r1_cnt.host.end(), 0);
+        for (int s = 0; s < B; ++s) {
+            const int base_q = tc.is_ragged ? cu[s] : (s * T);
+            for (int t = 0; t < tc.seq_lens[s]; ++t) {
+                const int qi   = base_q + t;
+                const int maxc = std::min(nslots, (pos.host[qi] + 1) / geom.compress_ratio);
+                int n_ref = 0, n_r0 = 0, n_r1 = 0;
+                // Stride by 2 across all 4 pages [0..nslots) so all pages 0,1,2,3 are covered!
+                const int step = (maxc > geom.index_topk) ? 2 : 1;
+                for (int sl = 0; sl < maxc && n_ref < geom.index_topk; sl += step) {
+                    sel_ref_ids.host[static_cast<std::size_t>(qi) * geom.index_topk + n_ref++] = sl;
+                    const std::uint32_t gp = static_cast<std::uint32_t>(sl) / spp;
+                    if ((gp % 2U) == 0U) {
+                        sel_r0_ids.host[static_cast<std::size_t>(qi) * geom.index_topk + n_r0++] =
+                            sl;
+                    } else {
+                        sel_r1_ids.host[static_cast<std::size_t>(qi) * geom.index_topk + n_r1++] =
+                            sl;
+                    }
+                }
+                sel_ref_cnt.host[qi] = n_ref;
+                sel_r0_cnt.host[qi]  = n_r0;
+                sel_r1_cnt.host[qi]  = n_r1;
+            }
+        }
+        sel_ref_ids.upload();
+        sel_ref_cnt.upload();
+        sel_r0_ids.upload();
+        sel_r0_cnt.upload();
+        sel_r1_ids.upload();
+        sel_r1_cnt.upload();
+
+        DevBuf<std::uint16_t> d_query(
+            make_host_bf16(static_cast<std::size_t>(total_q) * Hq * D, 9800ULL + ci, 0.35F));
+        DevBuf<float> d_sink(Hq);
+        for (int h = 0; h < Hq; ++h) { d_sink.host[h] = -0.5F + 0.02F * static_cast<float>(h); }
+        d_sink.upload();
+        Tensor sink_t = d_sink.tensor(DType::FP32, {Hq});
+
+        DevBuf<std::int32_t> d_floor_real(B);
+        DevBuf<std::int32_t> d_floor_skip(B);
+        for (int s = 0; s < B; ++s) {
+            d_floor_real.host[s] = std::max(0, tc.frontiers[s] - 64);
+            d_floor_skip.host[s] = 0x3fffffff;
+        }
+        d_floor_real.upload();
+        d_floor_skip.upload();
+        Tensor floor_real_t = d_floor_real.tensor(DType::I32, {B});
+        Tensor floor_skip_t = d_floor_skip.tensor(DType::I32, {B});
+
+        RopeSpec inv_rope{};
+        inv_rope.layout        = RopeLayout::Interleaved;
+        inv_rope.rotary_dim    = 64;
+        inv_rope.rotary_offset = 448;
+        inv_rope.theta         = 160000.0F;
+        inv_rope.inverse       = true;
+
+        const std::size_t ws_cap =
+            tc.is_ragged
+                ? csa2_attention_ragged_workspace_capacity_bytes(geom, tc.fmt, total_q, total_q, B, B)
+                : csa2_attention_workspace_capacity_bytes(geom, tc.fmt, B, T, T);
+        DeviceBuffer ws_buf(0, std::max<std::size_t>(256, ws_cap));
+        WorkspaceArena ws(ws_buf.span());
+
+        Csa2TempSwaBuffer tb{
+            tc.is_ragged ? temp_swa.tensor(DType::U8, {static_cast<std::int32_t>(slot_b), total_q})
+                         : temp_swa.tensor(DType::U8, {static_cast<std::int32_t>(slot_b), T, B}),
+            D, tc.fmt.swa_kv_quant};
+        DevBuf<std::int32_t> d_cu(cu);
+        DevBuf<std::int32_t> d_val(tc.seq_lens);
+
+        auto run_one = [&](const CompressedTrackFixture& cf, DevBuf<std::int32_t>& s_ids,
+                           DevBuf<std::int32_t>& s_cnt, const Tensor* floor_ptr,
+                           const Tensor* sink_ptr, DevBuf<std::uint16_t>& out_buf,
+                           DevBuf<float>* lse_buf) {
+            ws.reset();
+            Csa2CompressedTrackBinding cbind = cf.binding();
+            Csa2IndexerSelection sel{
+                tc.is_ragged ? s_ids.tensor(DType::I32, {geom.index_topk, total_q})
+                             : s_ids.tensor(DType::I32, {geom.index_topk, T, B}),
+                tc.is_ragged ? s_cnt.tensor(DType::I32, {total_q})
+                             : s_cnt.tensor(DType::I32, {T, B}),
+                {}, nullptr, nullptr};
+            Tensor lse_t;
+            Csa2AttentionOptions opts{};
+            opts.swa_valid_floor = floor_ptr;
+            opts.attn_sink       = sink_ptr;
+            opts.inverse_rope    = &inv_rope;
+            if (lse_buf != nullptr) {
+                lse_t = tc.is_ragged ? lse_buf->tensor(DType::FP32, {Hq, total_q})
+                                     : lse_buf->tensor(DType::FP32, {Hq, T, B});
+                opts.lse_out = &lse_t;
+            }
+            if (tc.is_ragged) {
+                RaggedBatchView rb{d_cu.tensor(DType::I32, {B + 1}),
+                                   d_trows.tensor(DType::I32, {B}),
+                                   pos.tensor(DType::I32, {total_q}), B, total_q, max_sl};
+                Tensor o_t = out_buf.tensor(DType::BF16, {D, Hq, total_q});
+                csa2_attention(d_query.tensor(DType::BF16, {D, Hq, total_q}), ring.view(), tb,
+                               &cbind, &sel, rb, geom, tc.fmt, ws, o_t, exec, opts);
+            } else {
+                Tensor o_t = out_buf.tensor(DType::BF16, {D, Hq, T, B});
+                csa2_attention(d_query.tensor(DType::BF16, {D, Hq, T, B}), ring.view(), tb,
+                               &cbind, &sel, pos.tensor(DType::I32, {T, B}),
+                               d_val.tensor(DType::I32, {B}), d_trows.tensor(DType::I32, {B}),
+                               geom, tc.fmt, ws, o_t, exec, opts);
+            }
+        };
+
+        DevBuf<std::uint16_t> o_ref(static_cast<std::size_t>(total_q) * Hq * D);
+        DevBuf<std::uint16_t> o_r0(static_cast<std::size_t>(total_q) * Hq * D);
+        DevBuf<std::uint16_t> o_r1(static_cast<std::size_t>(total_q) * Hq * D);
+        DevBuf<float> lse_r0(static_cast<std::size_t>(total_q) * Hq);
+        DevBuf<float> lse_r1(static_cast<std::size_t>(total_q) * Hq);
+
+        run_one(comp_ref, sel_ref_ids, sel_ref_cnt, &floor_real_t, &sink_t, o_ref, nullptr);
+        run_one(comp_r0, sel_r0_ids, sel_r0_cnt, &floor_real_t, &sink_t, o_r0, &lse_r0);
+        run_one(comp_r1, sel_r1_ids, sel_r1_cnt, &floor_skip_t, nullptr, o_r1, &lse_r1);
+
+        // Pack both PCP ranks using the exact production AllGather + attention_lse_merge_packed layout!
+        const auto pcp_layout = plan_attention_cp_packed_layout(D, Hq, total_q, 2);
+        DevBuf<std::uint8_t> packed_all(pcp_layout.total_bytes);
+        Tensor slot0(packed_all.span().subspan(0, pcp_layout.peer_stride_bytes), DType::U8,
+                     {static_cast<std::int32_t>(pcp_layout.peer_stride_bytes)});
+        Tensor slot1(
+            packed_all.span().subspan(pcp_layout.peer_stride_bytes, pcp_layout.peer_stride_bytes),
+            DType::U8, {static_cast<std::int32_t>(pcp_layout.peer_stride_bytes)});
+        attention_cp_pack_o_lse(o_r0.tensor(DType::BF16, {D, Hq, total_q}),
+                                lse_r0.tensor(DType::FP32, {Hq, total_q}),
+                                AttentionCpSplitAxis::Heads, 1, slot0, exec);
+        attention_cp_pack_o_lse(o_r1.tensor(DType::BF16, {D, Hq, total_q}),
+                                lse_r1.tensor(DType::FP32, {Hq, total_q}),
+                                AttentionCpSplitAxis::Heads, 1, slot1, exec);
+        DevBuf<std::uint16_t> o_merged(static_cast<std::size_t>(total_q) * Hq * D);
+        Tensor merged_t = o_merged.tensor(DType::BF16, {D, Hq, total_q});
+        attention_lse_merge_packed(
+            packed_all.tensor(DType::U8, {static_cast<std::int32_t>(pcp_layout.total_bytes)}), 2,
+            merged_t, exec);
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+
+        const auto got_ref    = o_ref.download();
+        const auto got_merged = o_merged.download();
+        std::vector<double> ref_f64(got_ref.size());
+        for (std::size_t i = 0; i < got_ref.size(); ++i) {
+            ref_f64[i] = static_cast<double>(bf16_bits_to_float(got_ref[i]));
+            CHECK(std::isfinite(static_cast<double>(bf16_bits_to_float(got_merged[i]))));
+        }
+        CHECK(compare_bf16_vs_f64(got_merged, ref_f64).rel_l2 < 0.015);
+    }
+
+    // Contract safety: before_swa.cp_size > 1 MUST still reject mismatched compressed_track.cp_size!
+    {
+        const Csa2Geometry geom{};
+        const auto fmt = Csa2KvFormat::fp8_g128_unified();
+        auto bad_ring  = SwaRingFixture::create(1, geom.swa_ring_slots, 512, fmt.swa_kv_quant, 0, 2);
+        auto comp_cp1  = CompressedTrackFixture::create(fmt, 512, 128, 2, 0, 1, 1, 2);
+        const std::size_t slot_b = fmt.swa_slot_bytes(512);
+        DevBuf<std::uint8_t> temp_swa(slot_b);
+        DevBuf<std::uint16_t> q(64 * 512);
+        DevBuf<std::uint16_t> o(64 * 512);
+        DevBuf<std::int32_t> pos(std::vector<std::int32_t>{10});
+        DevBuf<std::int32_t> val(std::vector<std::int32_t>{1});
+        DevBuf<std::int32_t> tr(std::vector<std::int32_t>{0});
+        DevBuf<std::int32_t> ids(geom.index_topk);
+        DevBuf<std::int32_t> cnt(std::vector<std::int32_t>{0});
+        DeviceBuffer ws_buf(0, std::max<std::size_t>(
+                                   256, csa2_attention_workspace_capacity_bytes(geom, fmt, 1, 1, 1)));
+        WorkspaceArena ws(ws_buf.span());
+        Csa2TempSwaBuffer tb{temp_swa.tensor(DType::U8, {static_cast<std::int32_t>(slot_b), 1, 1}),
+                             512, fmt.swa_kv_quant};
+        auto cbind = comp_cp1.binding();
+        Csa2IndexerSelection sel{ids.tensor(DType::I32, {geom.index_topk, 1, 1}),
+                                 cnt.tensor(DType::I32, {1, 1}), {}, nullptr, nullptr};
+        Tensor o_t = o.tensor(DType::BF16, {512, 64, 1, 1});
+        CHECK_THROWS_AS(
+            csa2_attention(q.tensor(DType::BF16, {512, 64, 1, 1}), bad_ring.view(), tb, &cbind,
+                           &sel, pos.tensor(DType::I32, {1, 1}), val.tensor(DType::I32, {1}),
+                           tr.tensor(DType::I32, {1}), geom, fmt, ws, o_t, exec),
+            std::invalid_argument);
+    }
+}

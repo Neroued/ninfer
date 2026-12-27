@@ -7399,3 +7399,145 @@ TEST_CASE("Engine governance: multi-replica prefix reuse across submit/refit and
         CHECK(elapsed_ms < 200);
     }
 }
+
+TEST_CASE("Prefill scheduler splits readonly replay from new prefill and Form I publishes seeds_draft_context") {
+    SUBCASE("DomainPlanner never batches replay_tokens > 0 with replay_tokens == 0 in one prefill step") {
+        ModelSpec mspec{};
+        mspec.max_batch_size = 8;
+        SchedulerPolicy pol{};
+        pol.max_prefill_tokens_per_step = 512;
+
+        SchedulableSeq replay_seq{};
+        replay_seq.request_id      = 10;
+        replay_seq.seq_id          = 10;
+        replay_seq.computed_tokens = 160;
+        replay_seq.total_tokens    = 320;
+        replay_seq.replay_tokens   = 128;
+
+        SchedulableSeq fresh_seq{};
+        fresh_seq.request_id      = 20;
+        fresh_seq.seq_id          = 20;
+        fresh_seq.computed_tokens = 0;
+        fresh_seq.total_tokens    = 64;
+        fresh_seq.replay_tokens   = 0;
+
+        // Order A: replay candidate first -> admits only replay_seq.
+        {
+            ReplicaOffer offer{};
+            offer.replica_id          = 0;
+            offer.free_flight_slots   = 1;
+            offer.can_accept_prefill  = true;
+            offer.prefill_budget      = 512;
+            offer.has_waiting_prefill = true;
+            offer.prefill_candidates  = {replay_seq, fresh_seq};
+
+            DomainPlanner planner;
+            const std::array<ReplicaOffer, 1> offers{offer};
+            const auto env = planner.plan_step(1, 0, offers, mspec, pol, 0, false);
+            REQUIRE(env.has_value());
+            REQUIRE(env->replica_commands.size() == 1U);
+            const auto& cmd = env->replica_commands[0];
+            REQUIRE(cmd.mode == StepMode::Prefill);
+            REQUIRE(cmd.work.size() == 1U);
+            CHECK(cmd.work[0].request_id == 10U);
+            CHECK(cmd.work[0].is_kv_readonly_replay);
+        }
+
+        // Order B: fresh candidate first -> admits only fresh_seq.
+        {
+            ReplicaOffer offer{};
+            offer.replica_id          = 0;
+            offer.free_flight_slots   = 1;
+            offer.can_accept_prefill  = true;
+            offer.prefill_budget      = 512;
+            offer.has_waiting_prefill = true;
+            offer.prefill_candidates  = {fresh_seq, replay_seq};
+
+            DomainPlanner planner;
+            const std::array<ReplicaOffer, 1> offers{offer};
+            const auto env = planner.plan_step(2, 0, offers, mspec, pol, 0, false);
+            REQUIRE(env.has_value());
+            REQUIRE(env->replica_commands.size() == 1U);
+            const auto& cmd = env->replica_commands[0];
+            REQUIRE(cmd.mode == StepMode::Prefill);
+            REQUIRE(cmd.work.size() == 1U);
+            CHECK(cmd.work[0].request_id == 20U);
+            CHECK_FALSE(cmd.work[0].is_kv_readonly_replay);
+        }
+    }
+
+    SUBCASE("EngineCore never emits a prefill command mixing readonly replay and new prefill") {
+        auto cfg                                  = split_layer_config(ServingRole::Unified);
+        cfg.scheduler.max_prefill_tokens_per_step = 512;
+        MockExecutionBackend backend;
+        backend.sample_final_prefill = true;
+        EngineCore engine(cfg, backend);
+        auto& store = engine.context_store(0);
+
+        // Pre-populate 5 prefix blocks (160 tokens) without state checkpoint -> triggers replay!
+        RequestSpec req_replay;
+        req_replay.prompt_tokens.assign(224, 5);
+        req_replay.max_output_tokens = 1;
+        const auto keys =
+            store.compute_prefix_keys(derive_prefix_namespace(0, 0, 0), req_replay.prompt_tokens);
+        auto seq = store.create_sequence();
+        REQUIRE(store.attach_prefix(seq, {}));
+        for (unsigned i = 0; i < 5; ++i) {
+            REQUIRE(store.allocate_tail_block(seq));
+            (void)store.publish_full_block(seq, i, keys[i]);
+        }
+        store.release_sequence(seq);
+
+        RequestSpec req_fresh;
+        req_fresh.prompt_tokens.assign(64, 9);
+        req_fresh.max_output_tokens = 1;
+
+        (void)engine.submit(std::move(req_replay));
+        (void)engine.submit(std::move(req_fresh));
+        for (unsigned i = 1; i <= 20; ++i) (void)engine.tick(i);
+
+        bool saw_replay = false;
+        bool saw_fresh  = false;
+        for (const auto& env : backend.submitted_envelopes) {
+            for (const auto& cmd : env.replica_commands) {
+                if (cmd.mode != StepMode::Prefill || cmd.work.empty()) continue;
+                const bool first_ro = cmd.work.front().is_kv_readonly_replay;
+                for (const auto& w : cmd.work) {
+                    CHECK(w.is_kv_readonly_replay == first_ro);
+                }
+                if (first_ro) saw_replay = true;
+                else saw_fresh = true;
+            }
+        }
+        CHECK(saw_replay);
+        CHECK(saw_fresh);
+    }
+
+    SUBCASE("Form I Light DSpark sets manifest.has_draft_context via seeds_draft_context") {
+        for (const bool seeds_draft : {false, true}) {
+            CAPTURE(seeds_draft);
+            auto pcfg                        = split_layer_config(ServingRole::PrefillOnly);
+            pcfg.model_spec.pd_handoff_mode  = PdHandoffMode::FullState;
+            pcfg.model_spec.bridge_row_bytes = 0;
+            pcfg.bridge_pool_slots           = 0;
+            pcfg.model_spec.max_draft_tokens = 0;
+            pcfg.model_spec.seeds_draft_context = seeds_draft;
+
+            MockExecutionBackend source;
+            source.sample_final_prefill = true;
+            EngineCore p(pcfg, source);
+
+            RequestSpec prompt;
+            prompt.prompt_tokens.assign(48, 7);
+            (void)p.submit(std::move(prompt));
+            for (unsigned i = 1; i <= 4; ++i) (void)p.tick(i);
+            const auto events = p.poll_events();
+            auto it           = std::ranges::find(events, FinishReason::PrefillExported,
+                                                  &RequestDeltaEvent::finish_reason);
+            REQUIRE(it != events.end());
+            REQUIRE(it->exported_prefill.has_value());
+            CHECK(it->exported_prefill->manifest.pd_handoff_mode == PdHandoffMode::FullState);
+            CHECK(it->exported_prefill->manifest.has_draft_context == seeds_draft);
+        }
+    }
+}

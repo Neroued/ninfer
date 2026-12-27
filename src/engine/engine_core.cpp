@@ -635,7 +635,9 @@ EngineCore::Impl::export_prefill_sequence(ReplicaState& rep, RequestRecord& req)
     mf.pd_handoff_mode         = config.model_spec.pd_handoff_mode;
     mf.encoder_swa_valid_floor = req.encoder_swa_valid_floor;
     mf.decoder_truncated       = req.decoder_truncated;
-    mf.has_draft_context       = !req.bridge.valid() && config.model_spec.max_draft_tokens > 0U;
+    mf.has_draft_context       = !req.bridge.valid() &&
+                                 (config.model_spec.max_draft_tokens > 0U ||
+                                  config.model_spec.seeds_draft_context);
     if (req.bridge.valid()) {
         out.bridge             = std::exchange(req.bridge, {});
         mf.bridge_tokens       = std::min(req.prompt_len, config.model_spec.tail_tokens());

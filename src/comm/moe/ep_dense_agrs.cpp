@@ -111,10 +111,11 @@ public:
         const std::size_t t_g  = static_cast<std::size_t>(max_g);
 
         std::size_t total = 0;
-        // Padding / direct-route scratch (pad_x, live_vcol, pad_vcol, pad_ids/route_ids, pad_wts/route_weights).
+        // Padding / direct-route scratch (pad_x, live_vcol, pad_vcol, pad_img_mask, pad_ids/route_ids, pad_wts/route_weights).
         total += align_up(t_c * h_sz * sizeof(std::uint16_t), 256U);
         total += align_up(t_c * sizeof(std::int32_t), 256U);
         total += align_up(t_c * sizeof(std::int32_t), 256U);
+        total += align_up(t_c * sizeof(std::uint8_t), 256U);
         total += align_up(t_c * k_sz * sizeof(std::int32_t), 256U);
         total += align_up(t_c * k_sz * sizeof(float), 256U);
         // Packed and precomputed routes have mutually exclusive AllGather buffers.
@@ -580,6 +581,37 @@ private:
             return ops::ExpertRoutes{ids_pad, wts_pad};
         };
 
+        // Slice and zero-pad optional routing image_token_mask to match chunk_slot.
+        std::optional<ops::MoeRoutingInputs> chunk_routing;
+        if (input.routing_weights.has_value()) {
+            chunk_routing.emplace(*input.routing_weights);
+            if (chunk_routing->image_token_mask.data != nullptr) {
+                if (take_local == 0U) {
+                    chunk_routing->image_token_mask = make_1d_tensor(
+                        d_zero_vcol_.data(), DType::U8, chunk_slot, MemoryKind::Device,
+                        exec.device_id());
+                } else if (take_local == chunk_slot) {
+                    chunk_routing->image_token_mask = Tensor(
+                        chunk_routing->image_token_mask.memory_span().subspan(
+                            static_cast<std::size_t>(off), static_cast<std::size_t>(chunk_slot)),
+                        DType::U8, {static_cast<std::int32_t>(chunk_slot)});
+                } else {
+                    Tensor mask_slot = alloc_1d(arena, DType::U8, chunk_slot);
+                    const std::size_t live_b = static_cast<std::size_t>(take_local);
+                    const std::size_t tail_b = static_cast<std::size_t>(chunk_slot - take_local);
+                    copy_bytes_async(mask_slot.memory_span().subspan(0U, live_b),
+                                     chunk_routing->image_token_mask.const_memory_span().subspan(
+                                         static_cast<std::size_t>(off), live_b),
+                                     exec);
+                    copy_bytes_async(mask_slot.memory_span().subspan(live_b, tail_b),
+                                     ConstMemorySpan{d_zero_vcol_.data(), tail_b,
+                                                     MemoryKind::Device, exec.device_id()},
+                                     exec);
+                    chunk_routing->image_token_mask = mask_slot;
+                }
+            }
+        }
+
         // RS consumes a uniform slot on every rank. A short local output cannot hold
         // the padded suffix, so stage that slot and copy just the live prefix below.
         const bool direct_routed = split && take_local == chunk_slot;
@@ -588,14 +620,14 @@ private:
 
         if (input.ep_input_replicated) {
             // Replicated input (single-replica TP x EP without SP): 0 AllGather, 1 AllReduce!
-            if (input.routing_weights.has_value()) {
+            if (chunk_routing.has_value()) {
                 Tensor route_ids     = alloc_2d(arena, DType::I32, spec_.top_k, chunk_slot);
                 Tensor route_weights = alloc_2d(arena, DType::FP32, spec_.top_k, chunk_slot);
                 ops::ExpertRoutes routes{route_ids, route_weights};
                 Tensor* sh_ptr = need_router_sh_coeff ? &shared_coeff_slot : nullptr;
                 {
                     auto rt_scope = arena.scope();
-                    ops::route_tokens(x_slot, rtspec, *input.routing_weights, routes, sh_ptr, arena,
+                    ops::route_tokens(x_slot, rtspec, *chunk_routing, routes, sh_ptr, arena,
                                       exec, route_opts);
                 }
                 observe(routes);
@@ -630,7 +662,7 @@ private:
             ops::MoeExecOptions global_opts{};
             global_opts.global_token_offset = input.exec_options.global_token_offset + off;
 
-            if (input.routing_weights.has_value()) {
+            if (chunk_routing.has_value()) {
                 const std::size_t local_pkt_bytes =
                     static_cast<std::size_t>(chunk_slot) * packet_plan.bytes_per_token;
                 const std::size_t global_pkt_bytes =
@@ -649,7 +681,7 @@ private:
                 // input quantization with the gather instead of the router.
                 const bool early_shared = reuse_packet && !need_router_sh_coeff && shared_view_;
                 if (early_shared) { launch_shared_expert(); }
-                ops::route_and_pack_tokens(x_slot, rtspec, *input.routing_weights, packet_plan,
+                ops::route_and_pack_tokens(x_slot, rtspec, *chunk_routing, packet_plan,
                                            local_pkt, sh_ptr, arena, exec, route_opts);
                 ops::observe_moe_routes(local_pkt, take_local, spec_.num_global_experts, live_val,
                                         counter, exec);

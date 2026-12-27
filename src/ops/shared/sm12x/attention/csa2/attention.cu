@@ -933,10 +933,16 @@ void launch_csa2_attention(const Tensor& query, const Csa2SwaRingStateView& befo
                                                geometry.index_dim, geometry.compress_ratio, dev,
                                                op_name);
         const auto& tr = compressed_track->track;
-        if (tr.cp_rank != before_swa.cp_rank || tr.cp_size != before_swa.cp_size) {
+        if (before_swa.cp_size > 1U &&
+            (tr.cp_rank != before_swa.cp_rank || tr.cp_size != before_swa.cp_size)) {
             throw std::invalid_argument(
                 std::string(op_name) + ": compressed_track cp_rank/cp_size mismatch with before_swa");
         }
+        args.comp_cp_size  = tr.cp_size;
+        args.comp_cp_pow2  = std::has_single_bit(tr.cp_size);
+        args.comp_cp_shift = args.comp_cp_pow2
+                                 ? static_cast<std::uint32_t>(std::countr_zero(tr.cp_size))
+                                 : 0U;
         const Tensor& tr_tensor = is_ragged ? ragged->table_rows : *table_rows;
         common::check_contiguous_dtype(tr_tensor, DType::I32, "table_rows", dev, op_name, false);
         if (tr_tensor.ne[0] != num_seqs || tr_tensor.ne[1] != 1) {

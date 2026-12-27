@@ -70,6 +70,9 @@ struct Csa2AttnArgs {
     std::uint32_t cp_size            = 1;
     std::uint32_t cp_shift           = 0; // valid when cp_pow2 == true
     bool cp_pow2                     = true;
+    std::uint32_t comp_cp_size       = 1;
+    std::uint32_t comp_cp_shift      = 0; // valid when comp_cp_pow2 == true
+    bool comp_cp_pow2                = true;
     float scale                      = 0.0F;
     bool bidirectional_temp_kv       = false;
     bool has_compressed              = false;
@@ -257,8 +260,9 @@ __device__ __forceinline__ CompSlotPtrs comp_slot_ptrs(const Csa2AttnArgs& a,
     const std::uint32_t uslot   = static_cast<std::uint32_t>(slot);
     const std::uint32_t gp      = uslot >> a.slots_per_page_shift;
     const std::uint32_t in_page = uslot & (a.slots_per_page - 1U);
-    std::uint32_t lp =
-        (a.cp_size > 1U) ? (a.cp_pow2 ? (gp >> a.cp_shift) : (gp / a.cp_size)) : gp;
+    std::uint32_t lp = (a.comp_cp_size > 1U)
+                           ? (a.comp_cp_pow2 ? (gp >> a.comp_cp_shift) : (gp / a.comp_cp_size))
+                           : gp;
     if (a.swa_blocks > 0U) { lp %= a.swa_blocks; }
     const std::uint32_t raw_off = static_cast<std::uint32_t>(__ldg(dom.page_row + lp));
     const std::uint64_t page_b  = static_cast<std::uint64_t>(raw_off) << 8;
@@ -295,8 +299,9 @@ __device__ __forceinline__ void resolve_comp_entry(const Csa2AttnArgs& a, const 
     const std::uint32_t uslot   = static_cast<std::uint32_t>(slot);
     const std::uint32_t gp      = uslot >> a.slots_per_page_shift;
     const std::uint32_t in_page = uslot & (a.slots_per_page - 1U);
-    std::uint32_t lp =
-        (a.cp_size > 1U) ? (a.cp_pow2 ? (gp >> a.cp_shift) : (gp / a.cp_size)) : gp;
+    std::uint32_t lp = (a.comp_cp_size > 1U)
+                           ? (a.comp_cp_pow2 ? (gp >> a.comp_cp_shift) : (gp / a.comp_cp_size))
+                           : gp;
     if (a.swa_blocks > 0U) { lp %= a.swa_blocks; }
     out_page    = static_cast<std::uint32_t>(__ldg(dom.page_row + lp));
     out_in_page = static_cast<std::uint8_t>(in_page);

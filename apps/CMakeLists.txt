@@ -24,6 +24,10 @@ if(TARGET ninfer_glm5next)
   target_link_libraries(ninfer_runtime PRIVATE ninfer_glm5next)
   target_compile_definitions(ninfer_runtime PRIVATE NINFER_HAS_MODEL_GLM5NEXT=1)
 endif()
+if(TARGET ninfer_deepseek_v41)
+  target_link_libraries(ninfer_runtime PRIVATE ninfer_deepseek_v41)
+  target_compile_definitions(ninfer_runtime PRIVATE NINFER_HAS_MODEL_DEEPSEEK_V41=1)
+endif()
 ninfer_apply_warnings(ninfer_runtime)
 ninfer_assert_no_compile_dependency(ninfer_runtime
   ninfer_gpu_runtime
@@ -77,6 +81,8 @@ ninfer_assert_no_link_dependency(ninfer-router
   ninfer_qwen3_5
   ninfer_qwen4
   ninfer_glm5next
+  ninfer_deepseek_v41
+  ninfer_deepseek_v41_cpu
   ninfer_gpu_driver
   ninfer_gpu_runtime
   ninfer_gpu_internal

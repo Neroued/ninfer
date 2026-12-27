@@ -948,6 +948,26 @@ TEST_CASE("WorkerRuntimeSpec and worker CLI preserve draft and ngram policies") 
     spec.model_options.ngram_placement = static_cast<NgramPlacement>(4);
     bytes                            = encode_worker_runtime_spec(spec);
     CHECK_THROWS_AS((void)decode_worker_runtime_spec(bytes), std::invalid_argument);
+    spec.model_options.ngram_placement = NgramPlacement::Auto;
+
+    for (const auto mode : {model::PdHandoffMode::FullState, model::PdHandoffMode::EncoderBridge}) {
+        spec.model_options.serving_role    = ServingRole::PrefillOnly;
+        spec.model_options.pd_handoff_mode = mode;
+        const auto decoded = decode_worker_runtime_spec(encode_worker_runtime_spec(spec));
+        CHECK(decoded.model_options.pd_handoff_mode == mode);
+        const auto args = build_worker_model_args(decoded.model_options, "127.0.0.1", 1234, 5000);
+        const auto it   = std::find(args.begin(), args.end(), "--pd-handoff-mode");
+        if (mode == model::PdHandoffMode::EncoderBridge) {
+            REQUIRE(it != args.end());
+            REQUIRE(it + 1 != args.end());
+            CHECK(*(it + 1) == "encoder-bridge");
+        } else {
+            CHECK(it == args.end());
+        }
+    }
+    spec.model_options.pd_handoff_mode = static_cast<model::PdHandoffMode>(2);
+    bytes                              = encode_worker_runtime_spec(spec);
+    CHECK_THROWS_AS((void)decode_worker_runtime_spec(bytes), std::invalid_argument);
 }
 
 TEST_CASE("Worker memory sizes preserve automatic, disabled and explicit values in wire and argv") {

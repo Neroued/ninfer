@@ -13,6 +13,9 @@
 #ifdef NINFER_HAS_MODEL_GLM5NEXT
 #include "glm5next/program/register.h"
 #endif
+#ifdef NINFER_HAS_MODEL_DEEPSEEK_V41
+#include "deepseek_v41/program/register.h"
+#endif
 
 #include "ninfer/core/config.h"
 #include "ninfer/distributed/deployment.h"
@@ -131,6 +134,9 @@ void register_builtin_models() {
 #ifdef NINFER_HAS_MODEL_GLM5NEXT
         models::glm5next::register_glm5next_model();
 #endif
+#ifdef NINFER_HAS_MODEL_DEEPSEEK_V41
+        models::deepseek_v41::register_deepseek_v41_model();
+#endif
     });
 }
 
@@ -228,6 +234,11 @@ model::ExecutionTopology resolve_launch_topology(distributed::DistributedDriverC
 }
 
 std::unique_ptr<model::ModelInstance> load_model_instance(const model::ModelLoadOptions& options) {
+    if (options.serving_role == ServingRole::Unified &&
+        options.pd_handoff_mode == model::PdHandoffMode::EncoderBridge) {
+        throw std::invalid_argument(
+            "pd_handoff_mode=encoder-bridge is invalid under serving role unified");
+    }
     const std::string arch = detect_artifact_architecture(options.artifact_path);
     const auto* factory    = model::ModelRegistry::instance().find(arch);
     if (factory == nullptr) {
@@ -548,6 +559,19 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
     }
     if (arg == "--ngram-placement") {
         opt.ngram_placement = model::parse_ngram_placement(next());
+        return true;
+    }
+    if (arg == "--pd-handoff-mode") {
+        const auto mode = next();
+        if (mode == "full-state" || mode == "full_state") {
+            opt.pd_handoff_mode = model::PdHandoffMode::FullState;
+        } else if (mode == "encoder-bridge" || mode == "encoder_bridge") {
+            opt.pd_handoff_mode = model::PdHandoffMode::EncoderBridge;
+        } else {
+            throw std::invalid_argument(
+                "--pd-handoff-mode expects full-state or encoder-bridge, got '" +
+                std::string(mode) + "'");
+        }
         return true;
     }
     if (arg == "--vision") {
@@ -1178,19 +1202,36 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
     }
 
     if (const auto pd_tbl = root.table("pd"); pd_tbl.valid()) {
-        constexpr std::array<std::string_view, 20> kAllowedPd = {
+        constexpr std::array<std::string_view, 21> kAllowedPd = {
             "transfer_backends",      "intra_node_backends", "inter_node_backends",
             "data_bind_host",         "advertised_host",     "rdma_hcas",
             "rdma_gid_index",         "rdma_traffic_class",  "rdma_sl",
             "rdma_qps_per_rail",      "staging_ring_mb",     "transfer_timeout_ms",
             "disconnect_deadline_ms", "enabled", "staging_chunk_kb", "max_concurrent_staged_lanes",
             "rdma_ctrl_srq_slots", "rdma_shared_cq_entries", "rdma_max_inflight_per_peer",
-            "max_inflight_ipc_transfers",
+            "max_inflight_ipc_transfers", "handoff_mode",
         };
         pd_tbl.reject_unknown_keys(kAllowedPd);
         auto& pt = out.driver.rank0_options.pd_transfer;
         pt.enabled = pd_tbl.bool_or("enabled", true);
         out.pd_explicitly_disabled = !pt.enabled;
+        if (pd_tbl.contains("handoff_mode")) {
+            const auto mode = pd_tbl.string_or("handoff_mode", "full-state");
+            if (mode == "full-state" || mode == "full_state") {
+                out.driver.rank0_options.pd_handoff_mode = model::PdHandoffMode::FullState;
+            } else if (mode == "encoder-bridge" || mode == "encoder_bridge") {
+                out.driver.rank0_options.pd_handoff_mode = model::PdHandoffMode::EncoderBridge;
+            } else {
+                throw ConfigError("invalid pd.handoff_mode '" + mode +
+                                      "' (expected: full-state | encoder-bridge)",
+                                  "pd.handoff_mode");
+            }
+        }
+        if (out.driver.rank0_options.serving_role == ServingRole::Unified &&
+            out.driver.rank0_options.pd_handoff_mode == model::PdHandoffMode::EncoderBridge) {
+            throw ConfigError("pd.handoff_mode=encoder-bridge is invalid under role=unified",
+                              "pd.handoff_mode");
+        }
         pt.staging_chunk_kb = pd_tbl.u32_or("staging_chunk_kb", pt.staging_chunk_kb);
         pt.max_concurrent_staged_lanes = pd_tbl.u32_or("max_concurrent_staged_lanes", pt.max_concurrent_staged_lanes);
         pt.rdma_ctrl_srq_slots = pd_tbl.u32_or("rdma_ctrl_srq_slots", pt.rdma_ctrl_srq_slots);

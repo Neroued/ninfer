@@ -208,10 +208,14 @@ model::StepCommand build_prefill_command(model::StepId step_id, std::uint32_t fl
     auto budget = std::min(offer.prefill_budget, token_cap);
     if (!offer.prefill_candidates.empty() && offer.prefill_candidates.front().indivisible_prefill)
         budget = std::max(budget, offer.prefill_candidates.front().remaining_prefill());
+    bool batch_is_replay = false;
     for (const auto& s : offer.prefill_candidates) {
         if (budget == 0 || cmd.work.size() >= max_batch) break;
+        const bool is_replay = (s.replay_tokens > 0U);
+        if (!cmd.work.empty() && is_replay != batch_is_replay) continue;
         const auto chunk = s.prefill_chunk(budget);
         if (chunk == 0) continue;
+        if (cmd.work.empty()) batch_is_replay = is_replay;
         model::SequenceStepWork w;
         w.request_id = s.request_id;
         w.seq_id     = s.seq_id;
@@ -219,8 +223,9 @@ model::StepCommand build_prefill_command(model::StepId step_id, std::uint32_t fl
         if (s.replay_tokens > 0) {
             w.token_offset =
                 s.computed_tokens >= s.replay_tokens ? (s.computed_tokens - s.replay_tokens) : 0;
-            w.token_count = chunk;
-            w.sample      = false;
+            w.token_count           = chunk;
+            w.sample                = false;
+            w.is_kv_readonly_replay = true;
         } else {
             w.token_offset = s.computed_tokens;
             w.token_count  = chunk;

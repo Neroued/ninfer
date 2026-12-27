@@ -108,6 +108,7 @@ struct ModelSpec {
     PdHandoffMode pd_handoff_mode     = PdHandoffMode::FullState;
     std::size_t bridge_row_bytes      = 0;
     bool supports_exact_swa           = true;
+    bool seeds_draft_context          = false;
 
     [[nodiscard]] std::uint32_t tail_tokens() const noexcept {
         return decoder_tail_tokens ? decoder_tail_tokens

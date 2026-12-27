@@ -111,9 +111,20 @@ ninfer_add_unit_test(test_moe_common SOURCES test_moe_common.cpp LIBS ninfer_ops
 
 ninfer_add_unit_test(test_residual_common SOURCES test_residual_common.cpp LIBS ninfer_ops_test_support)
 
+# CPU builds omit src/models. Reuse the production ngram and deepseek_v41 CPU targets and their boundary checks.
+if(NOT TARGET ninfer_ngram)
+  add_subdirectory("${PROJECT_SOURCE_DIR}/src/models" ngram EXCLUDE_FROM_ALL)
+endif()
+
 ninfer_add_unit_test(test_deepseek_v41_contracts
   SOURCES test_deepseek_v41_contracts.cpp
-  LIBS ninfer_base ninfer_context ninfer_artifact ninfer_ops_test_support
+  LIBS ninfer_base ninfer_context ninfer_artifact ninfer_ops_test_support ninfer_deepseek_v41_cpu
+)
+
+ninfer_add_unit_test(test_deepseek_v41_vision_preprocess
+  SOURCES test_deepseek_v41_vision_preprocess.cpp
+          "${PROJECT_SOURCE_DIR}/src/models/common/vision/output_pool.cpp"
+  LIBS ninfer_base ninfer_media ninfer_text ninfer_deepseek_v41_cpu
 )
 
 ninfer_add_unit_test(test_runtime
@@ -178,10 +189,6 @@ ninfer_add_unit_test(test_eplb_runtime_lockstep
   LIBS ninfer_eplb
 )
 
-# CPU builds omit src/models. Reuse the production ngram target and its boundary checks.
-if(NOT TARGET ninfer_ngram)
-  add_subdirectory("${PROJECT_SOURCE_DIR}/src/models" ngram EXCLUDE_FROM_ALL)
-endif()
 ninfer_add_unit_test(test_ngram
   SOURCES test_ngram.cpp
   LIBS ninfer_ngram

@@ -235,6 +235,7 @@ std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec)
     append_str(buf, o.moe_prefill_backend);
     append_str(buf, o.ep_wire_format);
     append_u8(buf, static_cast<std::uint8_t>(o.serving_role));
+    append_u8(buf, static_cast<std::uint8_t>(o.pd_handoff_mode));
     const auto& e = o.eplb;
     append_u8(buf, static_cast<std::uint8_t>(e.mode));
     append_u8(buf, static_cast<std::uint8_t>(e.pool_mode));
@@ -383,6 +384,7 @@ WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes) {
     o.moe_prefill_backend      = read_str(bytes, pos);
     o.ep_wire_format           = read_str(bytes, pos);
     o.serving_role             = static_cast<ServingRole>(read_u8(bytes, pos));
+    o.pd_handoff_mode          = static_cast<model::PdHandoffMode>(read_u8(bytes, pos));
     auto& e                    = o.eplb;
     e.mode                     = static_cast<eplb::EplbMode>(read_u8(bytes, pos));
     e.pool_mode                = static_cast<eplb::EplbPoolMode>(read_u8(bytes, pos));
@@ -400,10 +402,12 @@ WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes) {
     e.calib_cache_dir          = read_str(bytes, pos);
     e.enable_calibration       = read_flag();
     e.slot_tax_us_override     = read_f64(bytes, pos);
-    if (o.serving_role > ServingRole::DecodeOnly || e.mode > eplb::EplbMode::On ||
+    if (o.serving_role > ServingRole::DecodeOnly ||
+        o.pd_handoff_mode > model::PdHandoffMode::EncoderBridge || e.mode > eplb::EplbMode::On ||
         e.pool_mode > eplb::EplbPoolMode::PdDecode || e.extra_slots_per_rank < -1 ||
         !e.slow_window_steps || !e.fast_window_steps) {
-        throw std::invalid_argument("WorkerRuntimeSpec: invalid serving role or EPLB options");
+        throw std::invalid_argument(
+            "WorkerRuntimeSpec: invalid serving role, PD handoff mode, or EPLB options");
     }
 
     q.dp_size          = read_u32(bytes, pos);
@@ -555,6 +559,8 @@ std::vector<std::string> build_worker_model_args(const model::ModelLoadOptions& 
 
     if (opt.serving_role != ServingRole::Unified)
         push("--role", opt.serving_role == ServingRole::PrefillOnly ? "prefill" : "decode");
+    if (opt.pd_handoff_mode != model::PdHandoffMode::FullState)
+        push("--pd-handoff-mode", "encoder-bridge");
     const auto& e = opt.eplb;
     const eplb::EplbConfig defaults;
     if (e.mode != defaults.mode) push("--eplb", std::string(model::eplb_mode_name(e.mode)));

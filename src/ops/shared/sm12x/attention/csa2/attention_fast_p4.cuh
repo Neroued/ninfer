@@ -178,7 +178,9 @@ __device__ __forceinline__ void resolve_comp_batched(const Csa2AttnArgs& a, cons
             const std::uint32_t gp    = uslot >> a.slots_per_page_shift;
             ip                        = static_cast<std::uint8_t>(uslot & (a.slots_per_page - 1U));
             std::uint32_t lp =
-                (a.cp_size > 1U) ? (a.cp_pow2 ? (gp >> a.cp_shift) : (gp / a.cp_size)) : gp;
+                (a.comp_cp_size > 1U)
+                    ? (a.comp_cp_pow2 ? (gp >> a.comp_cp_shift) : (gp / a.comp_cp_size))
+                    : gp;
             if (a.swa_blocks > 0U) { lp %= a.swa_blocks; }
             return static_cast<int>(lp);
         };

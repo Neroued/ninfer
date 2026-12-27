@@ -120,3 +120,5 @@ if(TARGET ninfer_ops_base AND TARGET ninfer_ops_linear AND TARGET ninfer_ops_moe
     endif()
   endif()
 endif()
+
+add_subdirectory(deepseek_v41)

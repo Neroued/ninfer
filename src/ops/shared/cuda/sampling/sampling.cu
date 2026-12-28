@@ -2500,12 +2500,12 @@ std::size_t path_transition_bytes(int min_steps, int max_steps, int min_batch, i
 
 // One warp per successor. Short walks share a hidden/predecessor product
 // across the CTA. Longer direct Q8 walks can form it in each warp instead.
-template <bool Gathered, bool Q8, bool Single, bool WarpProduct>
+template <bool Gathered, bool Q8, bool Single, bool WarpProduct, class Params>
 __global__ __launch_bounds__(kPathCands * 32, 1) void candidate_selector_walk_kernel(
     const unsigned long long* __restrict__ keys, const int* __restrict__ in_ids,
     const float* __restrict__ in_unary, const __nv_bfloat16* __restrict__ hidden,
     const int* __restrict__ anchors, PathCodebook pred_cb, PathCodebook succ_cb,
-    const int* __restrict__ base_positions, const SamplingConfig* __restrict__ configs,
+    const int* __restrict__ base_positions, const Params* __restrict__ configs,
     int* __restrict__ merged_ids, int* __restrict__ drafts, float* __restrict__ proposal_q,
     float* __restrict__ confidence, const int* __restrict__ live_rows, int step_count, int batch,
     int ranks) {
@@ -2681,12 +2681,12 @@ __global__ __launch_bounds__(kPathCands * 32, 1) void candidate_selector_walk_ke
     }
 }
 
-template <bool Gathered, bool Q8>
+template <bool Gathered, bool Q8, class Params>
 __global__ __launch_bounds__(kPathCands * 32) void path_score_kernel(
     const unsigned long long* keys, const int* ids, const float* unary, int* merged,
     const __nv_bfloat16* hidden, const int* anchors, PathCodebook pred, PathCodebook succ,
     const int* live, int steps, int batch, int ranks, const int* positions,
-    const SamplingConfig* configs, PathTransition* transitions) {
+    const Params* configs, PathTransition* transitions) {
     const int col = blockIdx.x;
     const int row = col / steps;
     const int step = col % steps;
@@ -3026,17 +3026,18 @@ void select_candidates_impl(const Tensor& logits, int token_begin, int token_dom
     CUDA_CHECK(cudaGetLastError());
 }
 
+template <class Params>
 void launch_selector_path_impl(bool gathered, const Tensor* keys, const Tensor* in_ids,
                                const Tensor* in_unary, const Tensor& projected_hidden,
                                const Tensor& anchors, const Weight& predecessor_codebook,
                                const Weight& successor_codebook, std::int32_t token_domain,
-                               const Tensor& base_positions, const SamplingConfig* configs,
+                               const Tensor& base_positions, const Params* configs,
                                Tensor* merged_ids, Tensor& drafts, Tensor& proposal_q,
                                Tensor* confidence, const Tensor& live_rows,
                                WorkspaceArena& workspace, const ExecutionView& exec) {
     constexpr const char* kOp = "candidate_selector_path";
     if (!exec.valid()) { throw std::invalid_argument("candidate_selector_path: invalid ExecutionView"); }
-    if (!configs || !is_aligned_ptr(configs, alignof(SamplingConfig))) {
+    if (!configs || !is_aligned_ptr(configs, alignof(Params))) {
         throw std::invalid_argument("candidate_selector_path: invalid configs");
     }
     const auto dev = exec.device_id();
@@ -3534,6 +3535,58 @@ void candidate_selector_path(const Tensor& keys, const Tensor& projected_hidden,
                              const Tensor& anchors, const Weight& predecessor_codebook,
                              const Weight& successor_codebook, std::int32_t token_domain,
                              const Tensor& base_positions, const SamplingConfig* configs,
+                             Tensor& candidate_ids, Tensor& drafts, Tensor& proposal_q,
+                             Tensor& confidence, const Tensor& live_rows, WorkspaceArena& workspace,
+                             const ExecutionView& exec) {
+    launch_selector_path_impl(true, &keys, nullptr, nullptr, projected_hidden, anchors,
+                              predecessor_codebook, successor_codebook, token_domain,
+                              base_positions, configs, &candidate_ids, drafts, proposal_q,
+                              &confidence, live_rows, workspace, exec);
+}
+
+void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_scores,
+                             const Tensor& projected_hidden, const Tensor& anchors,
+                             const Weight& predecessor_codebook, const Weight& successor_codebook,
+                             std::int32_t token_domain, const Tensor& base_positions,
+                             const SamplingRowDesc* configs, Tensor& drafts, Tensor& proposal_q,
+                             const Tensor& live_rows, WorkspaceArena& workspace,
+                             const ExecutionView& exec) {
+    launch_selector_path_impl(false, nullptr, &candidate_ids, &unary_scores, projected_hidden,
+                              anchors, predecessor_codebook, successor_codebook, token_domain,
+                              base_positions, configs, nullptr, drafts, proposal_q, nullptr,
+                              live_rows, workspace, exec);
+}
+
+void candidate_selector_path(const Tensor& keys, const Tensor& projected_hidden,
+                             const Tensor& anchors, const Weight& predecessor_codebook,
+                             const Weight& successor_codebook, std::int32_t token_domain,
+                             const Tensor& base_positions, const SamplingRowDesc* configs,
+                             Tensor& candidate_ids, Tensor& drafts, Tensor& proposal_q,
+                             const Tensor& live_rows, WorkspaceArena& workspace,
+                             const ExecutionView& exec) {
+    launch_selector_path_impl(true, &keys, nullptr, nullptr, projected_hidden, anchors,
+                              predecessor_codebook, successor_codebook, token_domain,
+                              base_positions, configs, &candidate_ids, drafts, proposal_q, nullptr,
+                              live_rows, workspace, exec);
+}
+
+void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_scores,
+                             const Tensor& projected_hidden, const Tensor& anchors,
+                             const Weight& predecessor_codebook, const Weight& successor_codebook,
+                             std::int32_t token_domain, const Tensor& base_positions,
+                             const SamplingRowDesc* configs, Tensor& drafts, Tensor& proposal_q,
+                             Tensor& confidence, const Tensor& live_rows, WorkspaceArena& workspace,
+                             const ExecutionView& exec) {
+    launch_selector_path_impl(false, nullptr, &candidate_ids, &unary_scores, projected_hidden,
+                              anchors, predecessor_codebook, successor_codebook, token_domain,
+                              base_positions, configs, nullptr, drafts, proposal_q, &confidence,
+                              live_rows, workspace, exec);
+}
+
+void candidate_selector_path(const Tensor& keys, const Tensor& projected_hidden,
+                             const Tensor& anchors, const Weight& predecessor_codebook,
+                             const Weight& successor_codebook, std::int32_t token_domain,
+                             const Tensor& base_positions, const SamplingRowDesc* configs,
                              Tensor& candidate_ids, Tensor& drafts, Tensor& proposal_q,
                              Tensor& confidence, const Tensor& live_rows, WorkspaceArena& workspace,
                              const ExecutionView& exec) {
@@ -5315,10 +5368,10 @@ __device__ __forceinline__ int exact_draw_fast(int token, float weight, double u
 }
 
 // Zero-SMEM, single-memory-wave register-only kernel for R in {1, 2}.
-template <bool RelativeLse, int FixedRanks>
+template <bool RelativeLse, int FixedRanks, class Params>
 __launch_bounds__(32) __global__
     void sample_proposal_kernel_small(const unsigned long long* __restrict__ keys, int cap,
-                                      int batch, const SamplingConfig* __restrict__ configs,
+                                      int batch, const Params* __restrict__ configs,
                                       const int* __restrict__ base_positions,
                                       const std::uint64_t* __restrict__ step_nonces,
                                       int step_index, const int* __restrict__ live,
@@ -5436,10 +5489,10 @@ __launch_bounds__(32) __global__
     if (lane == 0) { *draft_dst = drawn; }
 }
 
-template <bool RelativeLse>
+template <bool RelativeLse, class Params>
 __launch_bounds__(32) __global__
     void sample_proposal_kernel(const unsigned long long* __restrict__ keys, int cap, int batch,
-                                int ranks, const SamplingConfig* __restrict__ configs,
+                                int ranks, const Params* __restrict__ configs,
                                 const int* __restrict__ base_positions,
                                 const std::uint64_t* __restrict__ step_nonces, int step_index,
                                 const int* __restrict__ live, int* __restrict__ drafts,
@@ -5471,7 +5524,14 @@ __launch_bounds__(32) __global__
     }
 
     __shared__ Support s;
-    const SamplingConfig cfg = configs ? configs[row] : SamplingConfig{};
+    SamplingConfig cfg{};
+    if (configs) {
+        cfg.temperature = configs[row].temperature;
+        cfg.top_k       = configs[row].top_k;
+        cfg.top_p       = configs[row].top_p;
+        cfg.min_p       = configs[row].min_p;
+        cfg.seed        = configs[row].seed;
+    }
     build_distribution<RelativeLse, false, /*ParallelFilter=*/true>(keys, cap, 1, batch, ranks, row,
                                                                     0, cfg, s);
     const int support = s.size;
@@ -5506,7 +5566,8 @@ __launch_bounds__(32) __global__
 std::size_t markov_logits_candidates_workspace_capacity_bytes(std::int32_t rows, std::int32_t batch,
                                                               std::int32_t cap,
                                                               CandidateFormat format) {
-    return markov_plan(rows, batch, cap, format).bytes();
+    const auto plan = markov_plan(rows, batch, cap, format);
+    return plan.bytes() + ((sizeof(SamplingConfig) * batch + 255) & ~std::size_t{255});
 }
 
 void markov_logits_candidates(const Tensor& base, const Tensor& embed, const Weight& head,
@@ -5681,19 +5742,91 @@ void markov_logits_candidates(const Tensor& base_logits, const Tensor& prev_toke
     launch_markov_logits_candidates<true>(args, plan, batch, out.ne[0], out, workspace, exec);
 }
 
-void sample_proposal_candidates(const Tensor& keys, CandidateFormat format,
-                                const SamplingConfig* configs, const Tensor& base_positions,
-                                const Tensor& step_nonces, std::int32_t step_index,
-                                const Tensor& live_rows, Tensor& drafts,
-                                Tensor& proposal_candidate_ids, Tensor& proposal_probs,
-                                const ExecutionView& exec) {
+namespace {
+
+// Both Markov projection kernels consume the same call-local view. Resolve device mask slots
+// during replay, so a captured call can be reused after the mask table or row bindings change.
+// The proposal has draft overlay only. The target reduction owns committed penalty state.
+__global__ void bind_markov_rows(const SamplingRowDesc* rows, ShardedGrammarMaskTable masks,
+                                 SamplingConfig* dst, int batch) {
+    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= batch) { return; }
+    const auto& row = rows[b];
+    SamplingConfig cfg{};
+    cfg.temperature          = row.temperature;
+    cfg.top_k                = row.top_k;
+    cfg.presence_penalty     = row.presence_penalty;
+    cfg.frequency_penalty    = row.frequency_penalty;
+    cfg.repetition_penalty   = row.repetition_penalty;
+    cfg.logprob_top_k        = row.logprob_top_k;
+    cfg.min_tokens_remaining = row.min_tokens_remaining;
+    cfg.num_banned_tokens    = row.num_banned_tokens;
+#pragma unroll
+    for (int i = 0; i < SamplingRowDesc::kMaxBannedTokens; ++i) {
+        cfg.banned_tokens[i] = row.banned_tokens[i];
+    }
+    if (row.flags & SamplingRowDesc::kFlagHasMask) {
+        cfg.mask = {masks.words + std::int64_t(row.mask_slot) * masks.stride_words,
+                    masks.stride_words, masks.vocab_origin};
+    }
+    dst[b] = cfg;
+}
+
+const SamplingConfig* bind_markov(const SamplingRowDesc* rows, const ShardedGrammarMaskTable& masks,
+                                  int batch, WorkspaceArena& workspace, const ExecutionView& exec) {
+    if (!rows || !is_aligned_ptr(rows, alignof(SamplingRowDesc)) || !exec.valid() || batch < 1 ||
+        (masks.words && (masks.device_id != exec.device_id() || masks.stride_words <= 0 ||
+                         masks.total_cols <= 0))) {
+        throw std::invalid_argument("markov_logits_candidates: invalid rows or masks");
+    }
+    const auto buf = workspace.alloc_bytes(sizeof(SamplingConfig) * batch);
+    if (!is_device_memory(buf.kind) || buf.device_id != exec.device_id()) {
+        throw std::invalid_argument("markov_logits_candidates: invalid workspace");
+    }
+    auto* bound = reinterpret_cast<SamplingConfig*>(buf.data);
+    bind_markov_rows<<<(batch + 63) / 64, 64, 0, cuda_stream_of(exec)>>>(rows, masks, bound, batch);
+    CUDA_CHECK(cudaGetLastError());
+    return bound;
+}
+} // namespace
+
+void markov_logits_candidates(const Tensor& base, const Tensor& embed, const Weight& head,
+                              std::int32_t begin, std::int32_t domain, const SamplingRowDesc* rows,
+                              const ShardedGrammarMaskTable& masks, const Tensor& drafts,
+                              std::int32_t step, const Tensor& live, CandidateFormat format,
+                              Tensor& out, WorkspaceArena& workspace, const ExecutionView& exec) {
+    auto scope        = workspace.scope();
+    const auto* bound = bind_markov(rows, masks, base.ne[1], workspace, exec);
+    markov_logits_candidates(base, embed, head, begin, domain, bound, drafts, step, live, format,
+                             out, workspace, exec);
+}
+
+void markov_logits_candidates(const Tensor& base, const Tensor& prev_tokens, const Weight& table,
+                              const Weight& head, std::int32_t begin, std::int32_t domain,
+                              const SamplingRowDesc* rows, const ShardedGrammarMaskTable& masks,
+                              const Tensor& drafts, std::int32_t step, const Tensor& live,
+                              CandidateFormat format, Tensor& out, Tensor* embed_out,
+                              WorkspaceArena& workspace, const ExecutionView& exec) {
+    auto scope        = workspace.scope();
+    const auto* bound = bind_markov(rows, masks, base.ne[1], workspace, exec);
+    markov_logits_candidates(base, prev_tokens, table, head, begin, domain, bound, drafts, step,
+                             live, format, out, embed_out, workspace, exec);
+}
+
+template <class Params>
+static void launch_sample_proposal(const Tensor& keys, CandidateFormat format,
+                                   const Params* configs, const Tensor& base_positions,
+                                   const Tensor& step_nonces, std::int32_t step_index,
+                                   const Tensor& live_rows, Tensor& drafts,
+                                   Tensor& proposal_candidate_ids, Tensor& proposal_probs,
+                                   const ExecutionView& exec) {
     constexpr const char* kOp = "sample_proposal_candidates";
     if (!exec.valid()) { throw std::invalid_argument(std::string(kOp) + ": invalid exec"); }
     if (format != CandidateFormat::Keys && format != CandidateFormat::KeysWithLse &&
         format != CandidateFormat::KeysWithLogprobLse) {
         throw std::invalid_argument(std::string(kOp) + ": invalid CandidateFormat");
     }
-    if (configs && !is_aligned_ptr(configs, alignof(SamplingConfig))) {
+    if (configs && !is_aligned_ptr(configs, alignof(Params))) {
         throw std::invalid_argument(std::string(kOp) + ": misaligned configs");
     }
     const int dev      = exec.device_id();
@@ -5790,6 +5923,27 @@ void sample_proposal_candidates(const Tensor& keys, CandidateFormat format,
     }
     CUDA_CHECK(cudaGetLastError());
 }
+
+void sample_proposal_candidates(const Tensor& keys, CandidateFormat format,
+                                const SamplingConfig* configs, const Tensor& base_positions,
+                                const Tensor& step_nonces, std::int32_t step_index,
+                                const Tensor& live_rows, Tensor& drafts,
+                                Tensor& proposal_candidate_ids, Tensor& proposal_probs,
+                                const ExecutionView& exec) {
+    launch_sample_proposal(keys, format, configs, base_positions, step_nonces, step_index,
+                           live_rows, drafts, proposal_candidate_ids, proposal_probs, exec);
+}
+
+void sample_proposal_candidates(const Tensor& keys, CandidateFormat format,
+                                const SamplingRowDesc* configs, const Tensor& base_positions,
+                                const Tensor& step_nonces, std::int32_t step_index,
+                                const Tensor& live_rows, Tensor& drafts,
+                                Tensor& proposal_candidate_ids, Tensor& proposal_probs,
+                                const ExecutionView& exec) {
+    launch_sample_proposal(keys, format, configs, base_positions, step_nonces, step_index,
+                           live_rows, drafts, proposal_candidate_ids, proposal_probs, exec);
+}
+
 
 namespace {
 

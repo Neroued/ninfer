@@ -18,6 +18,11 @@ ninfer_add_unit_test(test_media_decode
   LIBS ninfer_media JPEG::JPEG PNG::PNG
 )
 
+ninfer_add_unit_test(test_sampling_contract
+  SOURCES test_sampling_contract.cpp
+  LIBS ninfer_base
+)
+
 ninfer_add_unit_test(test_core
   SOURCES test_core_l0.cpp test_json.cpp test_hash.cpp test_core_cpu_io.cpp
   LIBS ninfer_base ninfer_io ninfer_internal_containers

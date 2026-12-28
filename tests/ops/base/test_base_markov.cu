@@ -686,7 +686,7 @@ TEST_CASE("DSpark sample_proposal_candidates matches CPU reference across R=1..1
         Tensor t_d(dd_e.span(), DType::I32, {ed, eb});
         Tensor t_i(di_e.span(), DType::I32, {ekq, ed, eb});
         Tensor t_q(dq_e.span(), DType::FP32, {ekq, ed, eb});
-        sample_proposal_candidates(t_k, CandidateFormat::KeysWithLogprobLse, nullptr, {}, {}, 2, {},
+        sample_proposal_candidates(t_k, CandidateFormat::KeysWithLogprobLse, static_cast<const SamplingConfig*>(nullptr), {}, {}, 2, {},
                                    t_d, t_i, t_q, exec);
         CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         const auto gd = download<int>(dd_e);

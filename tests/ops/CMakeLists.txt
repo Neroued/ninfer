@@ -22,6 +22,8 @@ if(TARGET ninfer_ops_base)
     LIBS ninfer_ops_base)
   ninfer_add_ops_test(test_ops_base_rope_kv base/test_base_rope_kv.cu
     LIBS ninfer_ops_base ninfer_ops_weight_preparer)
+  ninfer_add_ops_test(test_ops_unified_sampling base/test_unified_sampling.cu
+    LIBS ninfer_ops_base)
   ninfer_add_ops_test(test_ops_base_decode base/test_base_decode.cu
     LIBS ninfer_ops_base)
   ninfer_add_ops_test(test_ops_base_markov base/test_base_markov.cu

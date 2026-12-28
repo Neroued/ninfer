@@ -875,4 +875,149 @@ void commit_row_tokens(const Tensor& licensed_tokens, const Tensor& licensed_cou
     CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+
+__device__ void record_output(ShardedPenaltyTable table, int slot, int local, int n = 1) {
+    if (table.output_bits) {
+        atomicOr(table.output_bits + std::int64_t(slot) * table.shard_words + local / 32,
+                 1U << (local % 32));
+    }
+    if (table.output_counts) {
+        auto* count         = table.output_counts + std::int64_t(slot) * table.shard_rows + local;
+        unsigned short seen = 0;
+        while (seen != 65535) {
+            const auto expected = seen;
+            seen =
+                atomicCAS(count, expected, static_cast<unsigned short>(min(65535, expected + n)));
+            if (seen == expected) { break; }
+        }
+    }
+}
+
+__global__ void seed_outputs(const int* ids, int size, int slot, ShardedPenaltyTable table) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= size) { return; }
+    const int local  = ids[i];
+    const auto peers = __match_any_sync(__activemask(), local);
+    if ((threadIdx.x & 31) == __ffs(peers) - 1) {
+        record_output(table, slot, local, __popc(peers));
+    }
+}
+
+__device__ void apply_record(const int* tokens, int count, int slot, ShardedPenaltyTable table) {
+    if (slot < 0) { return; }
+    for (int j = 0; j < count; ++j) {
+        const int local = tokens[j] - table.shard_begin;
+        if (local >= 0 && local < table.shard_rows) { record_output(table, slot, local); }
+    }
+}
+
+__global__ void commit_outputs(const int* tokens, const int* counts, const int* indices,
+                               const int* live, const SamplingRowDesc* rows, int* last,
+                               ShardedPenaltyTable table, int* columns, int* accepted, int* records,
+                               int width, int batch) {
+    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= batch) { return; }
+    const int count = live && !live[b] ? 0 : (counts ? counts[b] : 1);
+    const int slot =
+        rows && (rows[b].flags & SamplingRowDesc::kFlagHasOutputPen) ? rows[b].penalty_slot : -1;
+    tokens += b * width;
+    if (count) { last[indices[b]] = tokens[count - 1]; }
+    if (columns) { columns[b] = count - 1; }
+    if (accepted) { accepted[b] = max(0, count - 1); }
+    if (records) {
+        records += b * (width + 2);
+        for (int j = 0; j < width; ++j) { records[j] = tokens[j]; }
+        records[width]     = count;
+        records[width + 1] = slot;
+    } else {
+        apply_record(tokens, count, slot, table);
+    }
+}
+
+__global__ void apply_gathered(const int* records, int stride, int size,
+                               ShardedPenaltyTable table) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= size) { return; }
+    const auto* r = records + i * stride;
+    apply_record(r, r[stride - 2], r[stride - 1], table);
+}
+
+void check_penalty_storage(const ShardedPenaltyTable& table, const ExecutionView& exec) {
+    if (!exec.valid() ||
+        (!table.empty() &&
+         (table.device_id != exec.device_id() || table.shard_begin < 0 || table.shard_rows < 1 ||
+          table.max_slots < 1 || table.shard_words != (table.shard_rows + 31) / 32))) {
+        throw std::invalid_argument("invalid sharded penalty storage or execution view");
+    }
+}
+
+} // namespace
+
+void seed_sharded_output_penalties(const Tensor& tokens, std::int32_t slot,
+                                   const ShardedPenaltyTable& penalties,
+                                   const ExecutionView& exec) {
+    check_penalty_storage(penalties, exec);
+    if (!tokens.data) { return; }
+    common::check_contiguous_dtype(tokens, DType::I32, "local_token_ids", exec.device_id(),
+                                   "seed_sharded_output_penalties", false);
+    if (slot < 0 || slot >= penalties.max_slots ||
+        (!penalties.output_bits && !penalties.output_counts)) {
+        throw std::invalid_argument("seed_sharded_output_penalties: invalid output slot");
+    }
+    const int n = static_cast<int>(tokens.numel());
+    seed_outputs<<<(n + 255) / 256, 256, 0, cuda_stream_of(exec)>>>(
+        static_cast<const int*>(tokens.data), n, slot, penalties);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void commit_tokens_and_penalties(const Tensor& tokens, const Tensor& counts, const Tensor& indices,
+                                 const Tensor& live, const SamplingRowDesc* rows, Tensor& last,
+                                 const ShardedPenaltyTable& penalties, Tensor columns,
+                                 Tensor accepted, Tensor records, const ExecutionView& exec) {
+    constexpr auto op = "commit_tokens_and_penalties";
+    check_penalty_storage(penalties, exec);
+    const int b = indices.ne[0];
+    const int w = counts.data ? tokens.ne[0] : 1;
+    auto check  = [&](const Tensor& x, const char* name, int n, int m = 1) {
+        common::check_contiguous_dtype(x, DType::I32, name, exec.device_id(), op, false);
+        if (x.ne[0] != n || x.ne[1] != m || x.ne[2] != 1 || x.ne[3] != 1) {
+            throw std::invalid_argument(std::string(op) + ": invalid " + name);
+        }
+    };
+    check(indices, "table_rows", b);
+    check(last, "last_tokens_by_row", last.ne[0]);
+    if (w == 1 && tokens.ne[0] == b) {
+        check(tokens, "licensed_tokens", b);
+    } else {
+        check(tokens, "licensed_tokens", w, b);
+    }
+    if (counts.data) { check(counts, "licensed_counts", b); }
+    if (live.data) { check(live, "live_rows", b); }
+    if (columns.data) { check(columns, "commit_col_out", b); }
+    if (accepted.data) { check(accepted, "accept_count_out", b); }
+    if (records.data) { check(records, "commit_record_out", w + 2, b); }
+    commit_outputs<<<(b + 63) / 64, 64, 0, cuda_stream_of(exec)>>>(
+        static_cast<const int*>(tokens.data), static_cast<const int*>(counts.data),
+        static_cast<const int*>(indices.data), static_cast<const int*>(live.data), rows,
+        static_cast<int*>(last.data), penalties, static_cast<int*>(columns.data),
+        static_cast<int*>(accepted.data), static_cast<int*>(records.data), w, b);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void update_sharded_penalties_from_gathered(const Tensor& records,
+                                            const ShardedPenaltyTable& penalties,
+                                            const ExecutionView& exec) {
+    check_penalty_storage(penalties, exec);
+    common::check_contiguous_dtype(records, DType::I32, "gathered_records", exec.device_id(),
+                                   "update_sharded_penalties_from_gathered", false);
+    if (records.ne[0] < 3 || records.ne[3] != 1) {
+        throw std::invalid_argument("update_sharded_penalties_from_gathered: invalid records");
+    }
+    const int n = records.ne[1] * records.ne[2];
+    apply_gathered<<<(n + 63) / 64, 64, 0, cuda_stream_of(exec)>>>(
+        static_cast<const int*>(records.data), records.ne[0], n, penalties);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace ninfer::ops

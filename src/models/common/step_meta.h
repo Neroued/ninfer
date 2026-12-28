@@ -242,6 +242,9 @@ struct SamplingStage {
     std::int32_t padded_samples = 0;
     std::uint64_t nonce_base    = 0;
     bool defer_masks            = false;
+    // A compacted or bridged prefill can use a different logical origin. A
+    // negative result means this row has no projected output column.
+    int (*prefill_position)(const model::SequenceStepWork&) = nullptr;
 
     [[nodiscard]] SamplingDecisions decisions(const model::StepCommand& cmd, bool split_head) const;
 };

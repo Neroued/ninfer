@@ -22,13 +22,6 @@ class ExecutionView;
 
 namespace ninfer::models::deepseek_v41 {
 
-struct DeepSeekV41SamplingFlags {
-    bool any_penalties            = false;
-    bool any_masked_or_stochastic = false;
-    bool any_logprobs             = false;
-    std::int32_t max_top_logprobs = 0;
-};
-
 struct DeepSeekV41StepView {
     std::int32_t batch      = 0;
     std::int32_t width      = 0; // 0 for ragged
@@ -48,14 +41,11 @@ struct DeepSeekV41StepView {
     Tensor use_gpu_prev{};            // I32 [B]
     Tensor base_positions{};          // I32 [B]
     Tensor extents{};                 // I32 [B]
-    Tensor step_nonces{};             // U64 [B]
     Tensor encoder_swa_valid_floor{}; // I32 [B]
     Tensor decoder_swa_valid_floor{}; // I32 [B]
     Tensor dspark_swa_valid_floor{};  // I32 [B]
 
-    const ops::SamplingConfig* sampling_configs = nullptr;
-    const ops::SamplingConfig* proposal_configs = nullptr;
-    DeepSeekV41SamplingFlags sampling_flags{};
+    common::StagedSampling sampling{};
 
     // Ragged CED / YoCo / Form II / Vision / Engram metadata:
     std::uint32_t start_layer        = 0;
@@ -69,8 +59,6 @@ struct DeepSeekV41StepView {
     // Per-row output mapping for ragged sampling (in decoder token coordinates [0, dec_tokens)).
     std::vector<std::int32_t> samp_dec_cols;
     std::vector<std::int32_t> samp_table_rows;
-    std::vector<std::int32_t> samp_positions;
-    std::vector<std::int32_t> samp_work_indices;
 
     [[nodiscard]] ops::RaggedBatchView ragged() const noexcept {
         return ops::RaggedBatchView{
@@ -89,14 +77,12 @@ struct DeepSeekV41StepView {
 };
 
 struct DeepSeekV41StageOptions {
-    Tensor token_counts{};                         // Optional Device I32 [vocab_size, max_seqs]
+    common::SamplingStage sampling{};
     std::span<const std::uint8_t> vision_mask_host{}; // Host U8 [N] (1=vision, 0=text) for ragged
     std::int32_t padded_rows           = 0;
     std::uint32_t flight_slot          = 0;
-    std::uint64_t step_nonce_base      = 1;
     std::int32_t decoder_domain_max    = 0; // From CollectiveGeometry for YoCo coupled EP
     std::uint32_t decoder_tail_tokens  = 134;
-    bool skip_sampling_configs         = false;
     bool encoder_only_prefill          = false;
 };
 
@@ -107,7 +93,7 @@ public:
     DeepSeekV41StepMeta(const DeepSeekV41Config& cfg, const DeepSeekV41Weights& weights,
                         std::int32_t max_tokens, std::int32_t max_batch, std::int32_t max_width,
                         std::int32_t device_id, std::uint32_t max_flight_slots = 4U,
-                        bool force_full_vocab_mask = false, std::uint32_t public_vocab_size = 0U);
+                        std::int32_t peer_count = 1, std::uint32_t public_vocab_size = 0U);
 
     [[nodiscard]] DeepSeekV41StepView
     stage_ragged(std::span<const model::SequenceStepWork> rows, const ExecutionView& exec,
@@ -117,10 +103,10 @@ public:
     stage_batched(std::span<const model::SequenceStepWork> rows, std::int32_t width,
                   const ExecutionView& exec, const DeepSeekV41StageOptions& opts = {});
 
-    [[nodiscard]] DeepSeekV41SamplingFlags
-    stage_decision(std::span<const model::SequenceStepWork> rows, const DeepSeekV41StepView& view,
-                   const model::DecisionBatch& batch, bool is_spec, const Tensor& token_counts,
-                   std::uint32_t flight_slot, const ExecutionView& exec);
+    void stage_decision(std::span<const model::SequenceStepWork> rows,
+                        const DeepSeekV41StepView& view, const common::SamplingStage& stage,
+                        std::span<const model::DecisionBatch> replies, std::uint32_t flight_slot,
+                        const ExecutionView& exec);
 
     [[nodiscard]] const common::StepMetaLayout& layout() const noexcept { return base_layout_; }
     [[nodiscard]] std::size_t device_bytes() const noexcept { return device_.size(); }
@@ -132,8 +118,6 @@ private:
         std::size_t dec_floor_off       = 0;
         std::size_t dspark_floor_off    = 0;
         std::size_t dspark_valid_off    = 0;
-        std::size_t nonces_off          = 0;
-        std::size_t proposal_cfgs_off   = 0;
         std::size_t ragged_cu_off       = 0;
         std::size_t ragged_toks_off     = 0;
         std::size_t ragged_pos_off      = 0;
@@ -147,6 +131,7 @@ private:
         std::size_t dec_img_mask_off    = 0;
         std::size_t enc_img_mask_off    = 0;
         std::size_t eng_act_mask_off    = 0;
+        std::size_t ragged_masks_off    = 0;
         std::size_t total_bytes         = 0;
     };
 

@@ -97,27 +97,22 @@ void DeepSeekV41StepExecutor::execute_zero_source_non_spec(const GpuStepContext&
     if (st.weights->owns_output_head && vtp_replicas > 1U && si.max_samp > 0) {
         auto sc      = ws.scope();
         Tensor zh    = ws.alloc_tensor(DType::BF16, {H, si.max_samp});
-        Tensor zpos  = ws.alloc_tensor(DType::I32, {si.max_samp});
-        Tensor zlive = ws.alloc_tensor(DType::I32, {si.max_samp});
-        Tensor zout  = ws.alloc_tensor(DType::I32, {si.max_samp});
+        DeepSeekV41StageOptions opts{};
+        opts.sampling    = {&st.vtp_peers, ctx.envelope,
+                         st.penalties ? st.penalties->view() : ops::ShardedPenaltyTable{},
+                            st.topo.rank(st.config.rank).vocab_tp.rank};
+        opts.padded_rows = si.max_samp;
+        opts.flight_slot = cmd.flight_slot;
+        const auto view  = st.step_meta->stage_batched({}, 1, exec, opts);
+        Tensor zout      = ws.alloc_tensor(DType::I32, {si.max_samp});
         zero_device_bytes_kernel_async(zh.memory_span(), exec);
-        zero_device_bytes_kernel_async(zpos.memory_span(), exec);
-        zero_device_bytes_kernel_async(zlive.memory_span(), exec);
-        const auto* sc_dev = reinterpret_cast<const ops::SamplingConfig*>(
-            ws.alloc_bytes(static_cast<std::size_t>(si.max_samp) * sizeof(ops::SamplingConfig))
-                .data);
-        if (si.domain_any_ms) {
-            zero_device_bytes_kernel_async(
-                MemorySpan{const_cast<std::byte*>(reinterpret_cast<const std::byte*>(sc_dev)),
-                           static_cast<std::size_t>(si.max_samp) * sizeof(ops::SamplingConfig),
-                           MemoryKind::Device, st.config.device_id},
-                exec);
-        }
-        const auto lp = make_batched_logprob_outputs(si.max_samp, 1, si.domain_any_lp);
-        st.vocab_exec->sample_step(zh, st.weights->output_head.weight,
-                                   si.domain_any_ms ? sc_dev : nullptr, zpos, zlive, Tensor{},
-                                   Tensor{}, !si.domain_any_ms, ops::SamplePurpose::Prefill, zout,
-                                   Tensor{}, ws, exec, lp.enabled() ? &lp : nullptr);
+        const auto lp = make_batched_logprob_outputs(si.max_samp, 1, true);
+        st.vocab_exec->sample_step(zh, st.weights->output_head.weight, view.sampling.batch,
+                                   ops::SamplePurpose::Prefill, zout, {}, ws, exec, &lp);
+        Tensor last(st.last_tokens_dev.span(), DType::I32, {max_active_seqs});
+        st.vocab_exec->commit_and_sync_penalties(zout, {}, view.table_rows, view.sampling.batch,
+                                                 st.vtp_peers.is_replica_token_authority, last, {},
+                                                 {}, ws, exec);
     }
     slot_had_output[cmd.flight_slot]    = false;
     slot_output_layout[cmd.flight_slot] = OutputStagingLayout{};
@@ -143,7 +138,6 @@ StepSubmitStatus DeepSeekV41StepExecutor::execute_ragged(const GpuStepContext& c
         return StepSubmitStatus::Completed;
     }
 
-    prepare_penalty_rows(cmd.work, ws, exec);
     std::span<const model::SequenceStepWork> work_span(cmd.work);
 
     const std::uint32_t dec_start_layer = st.model_cfg.text.csa2.decoder_start_layer;
@@ -151,15 +145,13 @@ StepSubmitStatus DeepSeekV41StepExecutor::execute_ragged(const GpuStepContext& c
     const auto vis_mask_host =
         form2_d_entry ? std::vector<std::uint8_t>{} : build_vision_mask_host(work_span);
 
-    Tensor tcnt_t(st.token_counts_dev.span(), DType::I32,
-                  {static_cast<std::int32_t>(st.model_cfg.text.vocab_size), max_active_seqs});
-
     DeepSeekV41StageOptions sopts{};
-    sopts.token_counts        = tcnt_t;
+    sopts.sampling = {&st.vtp_peers, ctx.envelope,
+                      st.penalties ? st.penalties->view() : ops::ShardedPenaltyTable{},
+                      st.topo.rank(st.config.rank).vocab_tp.rank};
+    if (vtp_replicas > 1U) sopts.sampling.padded_samples = si.max_samp;
     sopts.vision_mask_host    = vis_mask_host;
     sopts.flight_slot         = cmd.flight_slot;
-    sopts.step_nonce_base     = next_nonce_;
-    next_nonce_ += static_cast<std::uint64_t>(work_span.size()) + 1U;
     sopts.decoder_domain_max  = static_cast<std::int32_t>(cmd.collective.decoder_domain_max_tokens);
     sopts.decoder_tail_tokens = st.ctx_layout.swa_ring_slots;
     sopts.encoder_only_prefill = st.ctx_layout.encoder_only_prefill;
@@ -513,30 +505,22 @@ StepSubmitStatus DeepSeekV41StepExecutor::finish_ragged_after_trunk(
     auto ssc = ws.scope();
     std::vector<std::int32_t> h_cols = view.samp_dec_cols;
     std::vector<std::int32_t> h_rows = view.samp_table_rows;
-    std::vector<std::int32_t> h_pos  = view.samp_positions;
-    std::vector<std::int32_t> h_live(static_cast<std::size_t>(B_samp), 1);
     if (B_eff > B_samp) {
         h_cols.resize(static_cast<std::size_t>(B_eff), -1);
         h_rows.resize(static_cast<std::size_t>(B_eff), 0);
-        h_pos.resize(static_cast<std::size_t>(B_eff), 0);
-        h_live.resize(static_cast<std::size_t>(B_eff), 0);
     }
 
     const std::size_t vec_bytes  = static_cast<std::size_t>(B_eff) * sizeof(std::int32_t);
-    const std::size_t pack_bytes = 4U * vec_bytes;
+    const std::size_t pack_bytes = 2U * vec_bytes;
     auto& samp_pin               = slot_ragged_samp_pinned[cmd.flight_slot];
     auto* p_base                 = reinterpret_cast<std::int32_t*>(samp_pin.data());
     std::memcpy(p_base + 0 * B_eff, h_cols.data(), vec_bytes);
     std::memcpy(p_base + 1 * B_eff, h_rows.data(), vec_bytes);
-    std::memcpy(p_base + 2 * B_eff, h_pos.data(), vec_bytes);
-    std::memcpy(p_base + 3 * B_eff, h_live.data(), vec_bytes);
     MemorySpan d_pack = ws.alloc_bytes(pack_bytes);
     copy_bytes_async(d_pack, samp_pin.span().subspan(0U, pack_bytes), exec);
 
     Tensor d_scols(d_pack.subspan(0U * vec_bytes, vec_bytes), DType::I32, {B_eff});
     Tensor d_srows(d_pack.subspan(1U * vec_bytes, vec_bytes), DType::I32, {B_eff});
-    Tensor d_spos(d_pack.subspan(2U * vec_bytes, vec_bytes), DType::I32, {B_eff});
-    Tensor d_slive(d_pack.subspan(3U * vec_bytes, vec_bytes), DType::I32, {B_eff});
 
     const std::int32_t dec_T = norm_h.ne[1];
     Tensor samp_h            = ws.alloc_tensor(DType::BF16, {H, B_eff});
@@ -548,50 +532,17 @@ StepSubmitStatus DeepSeekV41StepExecutor::finish_ragged_after_trunk(
         zero_device_bytes_kernel_async(samp_h.memory_span(), exec);
     }
 
-    bool any_ms = view.sampling_flags.any_masked_or_stochastic;
-    bool any_lp = view.sampling_flags.any_logprobs;
-    if (si.coupled && si.domain_any_ms) { any_ms = true; }
-    if (si.coupled && si.domain_any_lp) { any_lp = true; }
-    const std::int32_t eff_top_lp = any_lp ? view.sampling_flags.max_top_logprobs : 0;
-
-    const ops::SamplingConfig* sc_ptr = view.sampling_configs;
-    if (any_ms || any_lp) {
-        const bool identity = (B_samp == view.batch && B_eff == B_samp);
-        if (!identity) {
-            const std::size_t sc_sz = sizeof(ops::SamplingConfig);
-            MemorySpan compact_sc   = ws.alloc_bytes(static_cast<std::size_t>(B_eff) * sc_sz);
-            zero_device_bytes_kernel_async(compact_sc, exec);
-            const auto* src_base = reinterpret_cast<const std::byte*>(view.sampling_configs);
-            for (std::int32_t bi = 0; bi < B_samp; ++bi) {
-                const std::size_t src_off =
-                    static_cast<std::size_t>(view.samp_work_indices[static_cast<std::size_t>(bi)]) *
-                    sc_sz;
-                copy_bytes_async(compact_sc.subspan(static_cast<std::size_t>(bi) * sc_sz, sc_sz),
-                                 ConstMemorySpan{src_base + src_off, sc_sz, MemoryKind::Device,
-                                                 st.config.device_id},
-                                 exec);
-            }
-            sc_ptr = reinterpret_cast<const ops::SamplingConfig*>(compact_sc.data);
-        }
-    }
-
+    const bool any_lp     = view.sampling.any_logprobs;
+    const auto eff_top_lp = view.sampling.max_top_logprobs;
     Tensor sout_t = ws.alloc_tensor(DType::I32, {B_eff});
     const auto lp = make_batched_logprob_outputs(B_eff, 1, any_lp, eff_top_lp);
-    st.vocab_exec->sample_step(samp_h, st.weights->output_head.weight,
-                               (any_ms || any_lp) ? sc_ptr : nullptr, d_spos, d_slive, Tensor{},
-                               Tensor{}, !(any_ms || any_lp), ops::SamplePurpose::Prefill, sout_t,
-                               Tensor{}, ws, exec, lp.enabled() ? &lp : nullptr);
-
+    st.vocab_exec->sample_step(samp_h, st.weights->output_head.weight, view.sampling.batch,
+                               ops::SamplePurpose::Prefill, sout_t, {}, ws, exec, &lp);
+    Tensor last(st.last_tokens_dev.span(), DType::I32, {max_active_seqs});
+    st.vocab_exec->commit_and_sync_penalties(sout_t, {}, d_srows, view.sampling.batch,
+                                             st.vtp_peers.is_replica_token_authority, last, {}, {},
+                                             ws, exec);
     if (B_samp > 0) {
-        Tensor tcnt_t =
-            view.sampling_flags.any_penalties
-                ? Tensor(st.token_counts_dev.span(), DType::I32,
-                         {static_cast<std::int32_t>(st.model_cfg.text.vocab_size), max_active_seqs})
-                : Tensor{};
-        Tensor ltok_t(st.last_tokens_dev.span(), DType::I32, {max_active_seqs});
-        ops::commit_row_tokens(sout_t, Tensor{}, d_srows, d_slive, ltok_t, tcnt_t, Tensor{},
-                               Tensor{}, exec);
-
         const auto sl = OutputStagingLayout::compute(B_samp, 1, false, any_lp, eff_top_lp);
         slot_output_layout[cmd.flight_slot] = sl;
         copy_bytes_async(ctx.output_staging.subspan(sl.tok_off, sl.tok_bytes),

@@ -11,98 +11,37 @@ namespace {
 
 using common::align_up;
 
-ops::SamplingConfig build_sampling_cfg(const model::SequenceStepWork& row,
-                                       std::span<const TokenId> eos, const Tensor& token_counts,
-                                       DeepSeekV41SamplingFlags& flags) {
-    ops::SamplingConfig sc{};
-    const auto& s       = row.sampling;
-    sc.temperature      = s.temperature;
-    sc.top_k            = (s.top_k > 0) ? std::min(s.top_k, ops::kSamplerCandidateCap)
-                                        : ops::kSamplerCandidateCap;
-    sc.top_p            = s.top_p;
-    sc.min_p            = s.min_p;
-    sc.presence_penalty = s.presence_penalty;
-    sc.frequency_penalty  = s.frequency_penalty;
-    sc.repetition_penalty = s.repetition_penalty;
-    sc.seed               = static_cast<unsigned long long>(s.seed);
-    sc.logprob_top_k      = s.return_logprobs
-                                ? std::clamp<std::int32_t>(static_cast<std::int32_t>(s.top_logprobs),
-                                                           0, ops::kSamplerCandidateCap)
-                                : 0;
-    sc.min_tokens_remaining = static_cast<std::int32_t>(row.min_tokens_remaining);
-
-    if (sc.min_tokens_remaining > 0) {
-        std::int32_t nb = 0;
-        for (const TokenId tid : eos) {
-            if (nb >= ops::SamplingConfig::kMaxBannedTokens) { break; }
-            sc.banned_tokens[nb++] = tid;
-        }
-        for (const TokenId tid : s.stop_token_ids) {
-            if (nb >= ops::SamplingConfig::kMaxBannedTokens) { break; }
-            if (std::find(sc.banned_tokens, sc.banned_tokens + nb, tid) == sc.banned_tokens + nb) {
-                sc.banned_tokens[nb++] = tid;
-            }
-        }
-        sc.num_banned_tokens = nb;
-    }
-
-    const bool has_pen = (s.presence_penalty != 0.0F || s.frequency_penalty != 0.0F ||
-                          s.repetition_penalty != 1.0F);
-    if (has_pen && token_counts.data != nullptr && row.table_row != context::kInvalidIndex) {
-        const auto* base = static_cast<const std::int32_t*>(token_counts.data);
-        sc.token_counts =
-            base + static_cast<std::size_t>(row.table_row) * static_cast<std::size_t>(token_counts.ne[0]);
-        flags.any_penalties = true;
-    }
-    if (s.temperature > 0.0F || has_pen || row.has_grammar_mask || !row.grammar_mask.empty() ||
-        sc.min_tokens_remaining > 0) {
-        flags.any_masked_or_stochastic = true;
-    }
-    if (s.return_logprobs) {
-        flags.any_logprobs     = true;
-        flags.max_top_logprobs = std::max(flags.max_top_logprobs, sc.logprob_top_k);
-    }
-    return sc;
-}
-
-ops::SamplingConfig strip_for_proposal(ops::SamplingConfig sc) noexcept {
-    sc.token_counts         = nullptr;
-    sc.presence_penalty     = 0.0F;
-    sc.frequency_penalty    = 0.0F;
-    sc.repetition_penalty   = 1.0F;
-    sc.logprob_top_k        = 0;
-    sc.mask                 = {};
-    sc.min_tokens_remaining = 0;
-    sc.num_banned_tokens    = 0;
-    return sc;
+int projected_position(const model::SequenceStepWork& row) {
+    if (row.start_layer) return static_cast<int>(row.decoder_start_pos + row.token_count) - 1;
+    const int len = row.input_tokens.empty() ? static_cast<int>(row.token_count)
+                                             : static_cast<int>(row.input_tokens.size());
+    const int end = static_cast<int>(row.token_offset) + len;
+    if (!len || (!row.require_exact_swa && end <= static_cast<int>(row.decoder_start_pos)))
+        return -1;
+    return end - 1;
 }
 
 } // namespace
 
 DeepSeekV41StepMeta::DeepSeekV41StepMeta(const DeepSeekV41Config& cfg,
-                                         const DeepSeekV41Weights& weights,
-                                         std::int32_t max_tokens, std::int32_t max_batch,
-                                         std::int32_t max_width, std::int32_t device_id,
-                                         std::uint32_t max_flight_slots,
-                                         bool force_full_vocab_mask,
-                                         std::uint32_t public_vocab_size)
-    : cfg_(cfg),
-      eos_(cfg.eos_token_ids),
-      max_tokens_(std::max<std::int32_t>(1, max_tokens)),
+                                         const DeepSeekV41Weights& weights, std::int32_t max_tokens,
+                                         std::int32_t max_batch, std::int32_t max_width,
+                                         std::int32_t device_id, std::uint32_t max_flight_slots,
+                                         std::int32_t peer_count, std::uint32_t public_vocab_size)
+    : cfg_(cfg), eos_(cfg.eos_token_ids), max_tokens_(std::max<std::int32_t>(1, max_tokens)),
       max_batch_(std::max<std::int32_t>(1, max_batch)),
       max_width_(std::max<std::int32_t>(1, max_width)) {
     const std::int32_t vocab =
         public_vocab_size > 0U ? static_cast<std::int32_t>(public_vocab_size)
                                : static_cast<std::int32_t>(cfg.text.vocab_size);
-    const std::int32_t shard_begin =
-        (weights.owns_output_head && !force_full_vocab_mask) ? weights.vocab_shard_begin : 0;
-    const std::int32_t shard_rows =
-        (weights.owns_output_head && !force_full_vocab_mask) ? weights.vocab_shard_rows : vocab;
+    const std::int32_t shard_begin = weights.owns_output_head ? weights.vocab_shard_begin : 0;
+    const std::int32_t shard_rows  = weights.owns_output_head ? weights.vocab_shard_rows : vocab;
 
     base_layout_ = common::StepMetaLayout::build(max_batch_, max_width_, vocab, shard_begin,
-                                                 shard_rows);
+                                                 shard_rows, peer_count);
 
-    std::size_t off = align_up(base_layout_.total_bytes, 64U);
+    const auto mask_bytes = base_layout_.total_bytes - base_layout_.grammar_masks_off;
+    std::size_t off       = base_layout_.header_bytes;
     auto place      = [&](std::size_t bytes, std::size_t align = 64U) {
         off                 = align_up(off, align);
         const std::size_t r = off;
@@ -114,9 +53,9 @@ DeepSeekV41StepMeta::DeepSeekV41StepMeta(const DeepSeekV41Config& cfg,
     extra_.dec_floor_off      = place(static_cast<std::size_t>(max_batch_) * sizeof(std::int32_t));
     extra_.dspark_floor_off   = place(static_cast<std::size_t>(max_batch_) * sizeof(std::int32_t));
     extra_.dspark_valid_off   = place(static_cast<std::size_t>(max_batch_) * sizeof(std::int32_t));
-    extra_.nonces_off         = place(static_cast<std::size_t>(max_batch_) * sizeof(std::uint64_t));
-    extra_.proposal_cfgs_off =
-        place(static_cast<std::size_t>(max_batch_) * sizeof(ops::SamplingConfig));
+    // Batched masks overlap the ragged payload. Both layouts place masks last.
+    base_layout_.grammar_masks_off = align_up(off, 64U);
+    base_layout_.total_bytes       = base_layout_.grammar_masks_off + mask_bytes;
     extra_.ragged_cu_off      = place(static_cast<std::size_t>(max_batch_ + 1) * sizeof(std::int32_t));
     extra_.ragged_toks_off    = place(static_cast<std::size_t>(max_tokens_) * sizeof(std::int32_t));
     extra_.ragged_pos_off     = place(static_cast<std::size_t>(max_tokens_) * sizeof(std::int32_t));
@@ -130,7 +69,8 @@ DeepSeekV41StepMeta::DeepSeekV41StepMeta(const DeepSeekV41Config& cfg,
     extra_.dec_img_mask_off   = place(static_cast<std::size_t>(max_tokens_) * sizeof(std::uint8_t));
     extra_.enc_img_mask_off   = place(static_cast<std::size_t>(max_tokens_) * sizeof(std::uint8_t));
     extra_.eng_act_mask_off   = place(static_cast<std::size_t>(max_tokens_) * sizeof(std::uint8_t));
-    extra_.total_bytes        = align_up(off, 256U);
+    extra_.ragged_masks_off   = align_up(off, 64U);
+    extra_.total_bytes        = align_up(extra_.ragged_masks_off + mask_bytes, 256U);
 
     device_ = DeviceBuffer(device_id, extra_.total_bytes);
     const std::uint32_t slots = std::max<std::uint32_t>(1U, max_flight_slots);
@@ -164,7 +104,7 @@ DeepSeekV41StepView DeepSeekV41StepMeta::stage_ragged(
 
     auto h_i32 = [&](std::size_t off) { return reinterpret_cast<std::int32_t*>(h + off); };
     auto h_i64 = [&](std::size_t off) { return reinterpret_cast<std::int64_t*>(h + off); };
-    auto h_u64 = [&](std::size_t off) { return reinterpret_cast<std::uint64_t*>(h + off); };
+    std::memset(h, 0, base_layout_.header_bytes);
     auto h_u8  = [&](std::size_t off) { return reinterpret_cast<std::uint8_t*>(h + off); };
     auto d_span = [&](std::size_t off, std::size_t bytes) {
         return MemorySpan{d + off, bytes, MemoryKind::Device, d_id};
@@ -196,11 +136,6 @@ DeepSeekV41StepView DeepSeekV41StepMeta::stage_ragged(
     auto* p_enc_fl   = h_i32(extra_.enc_floor_off);
     auto* p_dec_fl   = h_i32(extra_.dec_floor_off);
     auto* p_dsp_fl   = h_i32(extra_.dspark_floor_off);
-    auto* p_nonces   = h_u64(extra_.nonces_off);
-    auto* p_scfgs    = reinterpret_cast<ops::SamplingConfig*>(h + base_layout_.sampling_cfgs_off);
-    auto* p_gmasks   = reinterpret_cast<std::uint32_t*>(h + base_layout_.grammar_masks_off);
-    std::size_t gmask_cursor = 0U;
-
     DeepSeekV41StepView view{};
     view.batch                 = B;
     view.width                 = 0;
@@ -273,15 +208,6 @@ DeepSeekV41StepView DeepSeekV41StepMeta::stage_ragged(
         p_enc_fl[i]  = static_cast<std::int32_t>(r.encoder_swa_valid_floor);
         p_dec_fl[i]  = static_cast<std::int32_t>(r.decoder_swa_valid_floor);
         p_dsp_fl[i]  = static_cast<std::int32_t>(r.dspark_swa_valid_floor);
-        p_nonces[i]  = opts.step_nonce_base + static_cast<std::uint64_t>(i);
-
-        auto sc = build_sampling_cfg(r, eos_, opts.token_counts, view.sampling_flags);
-        if (!r.grammar_mask.empty()) {
-            (void)common::pack_compact_grammar_mask_row(
-                base_layout_, d, sc, r.grammar_mask, 1, p_gmasks, gmask_cursor,
-                r.grammar_mask_word_begin);
-        }
-        p_scfgs[i] = sc;
     }
 
     view.tokens     = total_toks;
@@ -382,8 +308,6 @@ DeepSeekV41StepView DeepSeekV41StepMeta::stage_ragged(
             if (r.sample && keep_n > 0) {
                 view.samp_dec_cols.push_back(dec_toks + keep_n - 1);
                 view.samp_table_rows.push_back(static_cast<std::int32_t>(r.table_row));
-                view.samp_positions.push_back(static_cast<std::int32_t>(seq_end) - 1);
-                view.samp_work_indices.push_back(i);
             }
             dec_toks += keep_n;
             dec_maxlen = std::max(dec_maxlen, keep_n);
@@ -439,19 +363,22 @@ DeepSeekV41StepView DeepSeekV41StepMeta::stage_ragged(
             const auto& r      = rows[static_cast<std::size_t>(i)];
             const std::int32_t len = p_cu[i + 1] - p_cu[i];
             if (r.sample && len > 0) {
-                const std::int32_t base_pos =
-                    form2_d_entry ? static_cast<std::int32_t>(r.decoder_start_pos)
-                                  : static_cast<std::int32_t>(r.token_offset);
                 view.samp_dec_cols.push_back(p_cu[i + 1] - 1);
                 view.samp_table_rows.push_back(static_cast<std::int32_t>(r.table_row));
-                view.samp_positions.push_back(base_pos + len - 1);
-                view.samp_work_indices.push_back(i);
             }
         }
     }
 
-    // Single async H2D copy covering all ragged metadata.
-    copy_bytes_async(device_.span(), pin.span(), exec);
+    auto layout              = base_layout_;
+    layout.grammar_masks_off = extra_.ragged_masks_off;
+    auto stage               = opts.sampling;
+    stage.prefill_position   = projected_position;
+    if (!opts.encoder_only_prefill) {
+        view.sampling =
+            common::pack_sampling_rows(layout, h, device_.span(), rows, B, 0, stage, eos_);
+    }
+    const auto bytes = layout.grammar_masks_off + view.sampling.mask_bytes;
+    copy_bytes_async(device_.span().subspan(0, bytes), pin.span().subspan(0, bytes), exec);
 
     view.token_ids =
         Tensor(d_span(extra_.ragged_toks_off,
@@ -490,11 +417,6 @@ DeepSeekV41StepView DeepSeekV41StepMeta::stage_ragged(
     view.dspark_swa_valid_floor =
         Tensor(d_span(extra_.dspark_floor_off, static_cast<std::size_t>(B) * sizeof(std::int32_t)),
                DType::I32, {B});
-    view.step_nonces =
-        Tensor(d_span(extra_.nonces_off, static_cast<std::size_t>(B) * sizeof(std::uint64_t)),
-               DType::U64, {B});
-    view.sampling_configs =
-        reinterpret_cast<const ops::SamplingConfig*>(d + base_layout_.sampling_cfgs_off);
     return view;
 }
 
@@ -514,7 +436,7 @@ DeepSeekV41StepView DeepSeekV41StepMeta::stage_batched(
 
     auto h_i32 = [&](std::size_t off) { return reinterpret_cast<std::int32_t*>(h + off); };
     auto h_i64 = [&](std::size_t off) { return reinterpret_cast<std::int64_t*>(h + off); };
-    auto h_u64 = [&](std::size_t off) { return reinterpret_cast<std::uint64_t*>(h + off); };
+    std::memset(h, 0, base_layout_.header_bytes);
     auto d_span = [&](std::size_t off, std::size_t bytes) {
         return MemorySpan{d + off, bytes, MemoryKind::Device, d_id};
     };
@@ -533,12 +455,6 @@ DeepSeekV41StepView DeepSeekV41StepMeta::stage_batched(
     auto* p_dec_fl    = h_i32(extra_.dec_floor_off);
     auto* p_dsp_fl    = h_i32(extra_.dspark_floor_off);
     auto* p_dsp_val   = h_i32(extra_.dspark_valid_off);
-    auto* p_nonces    = h_u64(extra_.nonces_off);
-    auto* p_scfgs     = reinterpret_cast<ops::SamplingConfig*>(h + base_layout_.sampling_cfgs_off);
-    auto* p_pcfgs     = reinterpret_cast<ops::SamplingConfig*>(h + extra_.proposal_cfgs_off);
-    auto* p_gmasks    = reinterpret_cast<std::uint32_t*>(h + base_layout_.grammar_masks_off);
-    std::size_t gmask_cursor = 0U;
-
     const std::int32_t dspark_blk =
         static_cast<std::int32_t>(std::max<std::uint32_t>(1U, cfg_.dspark.block_size));
 
@@ -573,16 +489,6 @@ DeepSeekV41StepView DeepSeekV41StepMeta::stage_batched(
             p_dec_fl[i]  = static_cast<std::int32_t>(r.decoder_swa_valid_floor);
             p_dsp_fl[i]  = static_cast<std::int32_t>(r.dspark_swa_valid_floor);
             p_dsp_val[i] = dspark_blk;
-            p_nonces[i]  = opts.step_nonce_base + static_cast<std::uint64_t>(i);
-
-            auto sc = build_sampling_cfg(r, eos_, opts.token_counts, view.sampling_flags);
-            if (!opts.skip_sampling_configs && !r.grammar_mask.empty()) {
-                (void)common::pack_compact_grammar_mask_row(
-                    base_layout_, d, sc, r.grammar_mask, vcols, p_gmasks, gmask_cursor,
-                    r.grammar_mask_word_begin);
-            }
-            p_scfgs[i] = sc;
-            p_pcfgs[i] = strip_for_proposal(sc);
         } else {
             p_toks[i]     = 0;
             p_base_pos[i] = 0;
@@ -598,22 +504,14 @@ DeepSeekV41StepView DeepSeekV41StepMeta::stage_batched(
             p_dec_fl[i]   = 0;
             p_dsp_fl[i]   = 0;
             p_dsp_val[i]  = 0;
-            p_nonces[i]   = 0U;
-            p_scfgs[i]    = ops::SamplingConfig{};
-            p_pcfgs[i]    = ops::SamplingConfig{};
         }
     }
-
-    // Copy base header + compact masks + extra batched arrays to fixed device staging.
-    const std::size_t base_copy_bytes =
-        base_layout_.grammar_masks_off + gmask_cursor * sizeof(std::uint32_t);
-    copy_bytes_async(device_.span().subspan(0U, base_copy_bytes),
-                     pin.span().subspan(0U, base_copy_bytes), exec);
-    const std::size_t extra_begin = extra_.enc_floor_off;
-    const std::size_t extra_end   = extra_.proposal_cfgs_off +
-                                    static_cast<std::size_t>(B) * sizeof(ops::SamplingConfig);
-    copy_bytes_async(device_.span().subspan(extra_begin, extra_end - extra_begin),
-                     pin.span().subspan(extra_begin, extra_end - extra_begin), exec);
+    auto stage             = opts.sampling;
+    stage.prefill_position = projected_position;
+    view.sampling =
+        common::pack_sampling_rows(base_layout_, h, device_.span(), rows, B, width, stage, eos_);
+    const auto bytes = base_layout_.grammar_masks_off + view.sampling.mask_bytes;
+    copy_bytes_async(device_.span().subspan(0, bytes), pin.span().subspan(0, bytes), exec);
 
     view.anchors =
         Tensor(d_span(base_layout_.tokens_off, static_cast<std::size_t>(B) * sizeof(std::int32_t)),
@@ -666,85 +564,16 @@ DeepSeekV41StepView DeepSeekV41StepMeta::stage_batched(
     view.dspark_valid_columns =
         Tensor(d_span(extra_.dspark_valid_off, static_cast<std::size_t>(B) * sizeof(std::int32_t)),
                DType::I32, {B});
-    view.step_nonces =
-        Tensor(d_span(extra_.nonces_off, static_cast<std::size_t>(B) * sizeof(std::uint64_t)),
-               DType::U64, {B});
-    view.sampling_configs =
-        reinterpret_cast<const ops::SamplingConfig*>(d + base_layout_.sampling_cfgs_off);
-    view.proposal_configs =
-        reinterpret_cast<const ops::SamplingConfig*>(d + extra_.proposal_cfgs_off);
     return view;
 }
 
-DeepSeekV41SamplingFlags DeepSeekV41StepMeta::stage_decision(
-    std::span<const model::SequenceStepWork> rows, const DeepSeekV41StepView& view,
-    const model::DecisionBatch& batch, bool is_spec, const Tensor& token_counts,
-    std::uint32_t flight_slot, const ExecutionView& exec) {
-    const std::int32_t B_act = static_cast<std::int32_t>(rows.size());
-    const std::int32_t B     = view.batch;
-    const std::int32_t W     = std::max(1, view.width);
-    auto& dpin               = decision_slots_.at(flight_slot % decision_slots_.size());
-    std::byte* base_h        = dpin.data() - base_layout_.decision_begin_off;
-    std::byte* d             = device_.span().data;
-
-    auto h_i32 = [&](std::size_t off) { return reinterpret_cast<std::int32_t*>(base_h + off); };
-    auto* p_live   = h_i32(base_layout_.live_rows_off);
-    auto* p_ext    = h_i32(base_layout_.extents_off);
-    auto* p_valid  = h_i32(base_layout_.valid_cols_off);
-    auto* p_scfgs  = reinterpret_cast<ops::SamplingConfig*>(base_h + base_layout_.sampling_cfgs_off);
-    auto* p_gmasks = reinterpret_cast<std::uint32_t*>(base_h + base_layout_.grammar_masks_off);
-    std::size_t gmask_cursor = 0U;
-
-    DeepSeekV41SamplingFlags flags{};
-    for (std::int32_t i = 0; i < B; ++i) {
-        if (i >= B_act) {
-            p_live[i]  = 0;
-            p_ext[i]   = 0;
-            p_valid[i] = 0;
-            p_scfgs[i] = ops::SamplingConfig{};
-            continue;
-        }
-        const auto& r = rows[static_cast<std::size_t>(i)];
-        const model::SequenceDecisionInput* din = nullptr;
-        for (const auto& di : batch.inputs) {
-            if (di.request_id == r.request_id && di.seq_id == r.seq_id) {
-                din = &di;
-                break;
-            }
-        }
-        auto sc            = build_sampling_cfg(r, eos_, token_counts, flags);
-        std::int32_t ext   = is_spec ? std::min<std::int32_t>(static_cast<std::int32_t>(r.draft_budget), W - 1) : 0;
-        std::int32_t vcols = 1 + ext;
-        bool live          = true;
-        if (din != nullptr) {
-            if (din->dead_end) {
-                live  = false;
-                ext   = 0;
-                vcols = 0;
-            } else if (is_spec) {
-                ext = std::min<std::int32_t>(static_cast<std::int32_t>(din->approved_drafts.size()),
-                                             W - 1);
-                vcols               = 1 + ext;
-                sc.reject_at_extent = din->grammar_rejected_proposal;
-            }
-            if (din->mask_active && !din->grammar_mask.empty() && vcols > 0) {
-                flags.any_masked_or_stochastic = true;
-                (void)common::pack_compact_grammar_mask_row(
-                    base_layout_, d, sc, din->grammar_mask, vcols, p_gmasks, gmask_cursor,
-                    din->grammar_mask_word_begin);
-            }
-        }
-        p_live[i]  = live ? 1 : 0;
-        p_ext[i]   = ext;
-        p_valid[i] = vcols;
-        p_scfgs[i] = sc;
-    }
-
-    const std::size_t dec_bytes = (base_layout_.grammar_masks_off - base_layout_.decision_begin_off) +
-                                  gmask_cursor * sizeof(std::uint32_t);
-    copy_bytes_async(device_.span().subspan(base_layout_.decision_begin_off, dec_bytes),
-                     dpin.span().subspan(0U, dec_bytes), exec);
-    return flags;
+void DeepSeekV41StepMeta::stage_decision(std::span<const model::SequenceStepWork> rows,
+                                         const DeepSeekV41StepView& view,
+                                         const common::SamplingStage& stage,
+                                         std::span<const model::DecisionBatch> replies,
+                                         std::uint32_t flight_slot, const ExecutionView& exec) {
+    common::upload_sampling_decisions(base_layout_, decision_slots_.at(flight_slot), device_.span(),
+                                      rows, view.batch, view.width, stage, replies, eos_, exec);
 }
 
 } // namespace ninfer::models::deepseek_v41

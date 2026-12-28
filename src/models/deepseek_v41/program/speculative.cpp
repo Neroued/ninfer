@@ -21,21 +21,17 @@ void DeepSeekV41StepExecutor::run_spec_proposal_stage(const model::StepCommand& 
     if (b.is_zero_src) {
         const bool dspark_vtp = (vtp_replicas > 1U || st.topo.rank(st.config.rank).ep.size > 1U);
         if (st.weights->owns_output_head && dspark_vtp && K > 0) {
-            const common::DecodeGraphKey z_key{
-                static_cast<std::uint32_t>(B), static_cast<std::uint32_t>(W),
-                common::SamplingPathKind::FastGreedy, common::GraphPhaseKind::SpecProposal, -1,
-                true};
+            const common::DecodeGraphKey z_key{static_cast<std::uint32_t>(B),
+                                               static_cast<std::uint32_t>(W),
+                                               common::GraphPhaseKind::SpecProposal, -1, true};
             auto z_fn = [&]() {
                 auto sc = ws.scope();
                 Tensor anc_b(g_resolved_tok.memory_span(), DType::I32, {B});
                 zero_device_bytes_kernel_async(anc_b.memory_span(), exec);
                 DsparkProposeInput din{};
                 din.anchors          = anc_b;
-                din.base_positions   = b.view.base_positions;
-                din.step_nonces      = b.view.step_nonces;
                 din.valid_columns    = b.view.dspark_valid_columns;
-                din.live_rows        = b.view.live_rows;
-                din.proposal_configs = b.view.proposal_configs;
+                din.sampling           = b.view.sampling.batch;
                 din.ctx              = &b.ctx_views;
                 din.state            = b.view.state(b.ctx_views);
                 din.graph_capture_mode = b.use_graph;
@@ -46,9 +42,9 @@ void DeepSeekV41StepExecutor::run_spec_proposal_stage(const model::StepCommand& 
                 DsparkProposeOutputs dout{};
                 dout.drafts = ws.alloc_tensor(DType::I32, {K, B_eff});
                 dout.proposal_ids =
-                    ws.alloc_tensor(DType::I32, {ops::kSamplerCandidateCap, K, B_eff});
+                    ws.alloc_tensor(DType::I32, {ops::kMarkovProposalCandidates, K, B_eff});
                 dout.proposal_probs =
-                    ws.alloc_tensor(DType::FP32, {ops::kSamplerCandidateCap, K, B_eff});
+                    ws.alloc_tensor(DType::FP32, {ops::kMarkovProposalCandidates, K, B_eff});
                 st.dspark_exec->propose_block(din, *st.proposal_vocab_exec, dout, ws, exec);
             };
             if (b.use_graph) {
@@ -60,9 +56,9 @@ void DeepSeekV41StepExecutor::run_spec_proposal_stage(const model::StepCommand& 
         return;
     }
 
-    const common::DecodeGraphKey prop_key{
-        static_cast<std::uint32_t>(B), static_cast<std::uint32_t>(W),
-        common::SamplingPathKind::FastGreedy, common::GraphPhaseKind::SpecProposal, -1, false};
+    const common::DecodeGraphKey prop_key{static_cast<std::uint32_t>(B),
+                                          static_cast<std::uint32_t>(W),
+                                          common::GraphPhaseKind::SpecProposal, -1, false};
 
     auto prop_fn = [&]() {
         auto sc = ws.scope();
@@ -78,12 +74,9 @@ void DeepSeekV41StepExecutor::run_spec_proposal_stage(const model::StepCommand& 
 
         DsparkProposeInput din{};
         din.anchors            = anc_b;
-        din.base_positions     = b.view.base_positions;
-        din.step_nonces        = b.view.step_nonces;
         din.valid_columns      = b.view.dspark_valid_columns;
-        din.live_rows          = b.view.live_rows;
         din.swa_valid_floor    = b.view.dspark_swa_valid_floor;
-        din.proposal_configs   = b.view.proposal_configs;
+        din.sampling           = b.view.sampling.batch;
         din.ctx                = &b.ctx_views;
         din.state              = b.view.state(b.ctx_views);
         din.graph_capture_mode = b.use_graph;
@@ -93,15 +86,15 @@ void DeepSeekV41StepExecutor::run_spec_proposal_stage(const model::StepCommand& 
         if (cross) {
             dout.drafts = ws.alloc_tensor(DType::I32, {K, B_eff});
             dout.proposal_ids =
-                ws.alloc_tensor(DType::I32, {ops::kSamplerCandidateCap, K, B_eff});
+                ws.alloc_tensor(DType::I32, {ops::kMarkovProposalCandidates, K, B_eff});
             dout.proposal_probs =
-                ws.alloc_tensor(DType::FP32, {ops::kSamplerCandidateCap, K, B_eff});
+                ws.alloc_tensor(DType::FP32, {ops::kMarkovProposalCandidates, K, B_eff});
         } else {
             dout.drafts = Tensor(g_drafts.memory_span(), DType::I32, {K, B});
-            dout.proposal_ids =
-                Tensor(g_proposal_ids.memory_span(), DType::I32, {ops::kSamplerCandidateCap, K, B});
+            dout.proposal_ids   = Tensor(g_proposal_ids.memory_span(), DType::I32,
+                                         {ops::kMarkovProposalCandidates, K, B});
             dout.proposal_probs = Tensor(g_proposal_probs.memory_span(), DType::FP32,
-                                         {ops::kSamplerCandidateCap, K, B});
+                                         {ops::kMarkovProposalCandidates, K, B});
         }
 
         st.dspark_exec->propose_block(din, *st.proposal_vocab_exec, dout, ws, exec);
@@ -111,9 +104,9 @@ void DeepSeekV41StepExecutor::run_spec_proposal_stage(const model::StepCommand& 
             const std::int32_t r_off = static_cast<std::int32_t>(rid.vocab_tp.rank) * B;
             Tensor local_d(g_drafts.memory_span(), DType::I32, {K, B});
             Tensor local_ids(g_proposal_ids.memory_span(), DType::I32,
-                             {ops::kSamplerCandidateCap, K, B});
+                             {ops::kMarkovProposalCandidates, K, B});
             Tensor local_p(g_proposal_probs.memory_span(), DType::FP32,
-                           {ops::kSamplerCandidateCap, K, B});
+                           {ops::kMarkovProposalCandidates, K, B});
             copy_bytes_async(local_d.memory_span(), dout.drafts.slice(1, r_off, B).const_memory_span(),
                              exec);
             copy_bytes_async(local_ids.memory_span(),
@@ -170,7 +163,6 @@ void DeepSeekV41StepExecutor::run_spec_target_unified(
 
     const common::DecodeGraphKey target_key{
         static_cast<std::uint32_t>(B), static_cast<std::uint32_t>(W),
-        b.inline_decision ? b.spath : common::SamplingPathKind::FastGreedy,
         b.inline_decision ? common::GraphPhaseKind::SpecTargetWithDecision
                           : common::GraphPhaseKind::SpecTarget,
         -1, b.is_zero_src};
@@ -261,9 +253,9 @@ void DeepSeekV41StepExecutor::run_spec_target_prefix(
     Tensor v_ids(g_verify_ids.memory_span(), DType::I32, {W, B});
     Tensor v_pos(g_verify_pos.memory_span(), DType::I32, {W, B});
 
-    const common::DecodeGraphKey pre_key{
-        static_cast<std::uint32_t>(B), static_cast<std::uint32_t>(W),
-        common::SamplingPathKind::FastGreedy, common::GraphPhaseKind::SpecTarget, 0, false};
+    const common::DecodeGraphKey pre_key{static_cast<std::uint32_t>(B),
+                                         static_cast<std::uint32_t>(W),
+                                         common::GraphPhaseKind::SpecTarget, 0, false};
     auto pre_fn = [&]() {
         auto sc = ws.scope();
         BatchedTextStepInput bin{};
@@ -319,7 +311,6 @@ void DeepSeekV41StepExecutor::run_spec_target_suffix(
 
     const common::DecodeGraphKey suf_key{
         static_cast<std::uint32_t>(B), static_cast<std::uint32_t>(W),
-        b.inline_decision ? b.spath : common::SamplingPathKind::FastGreedy,
         b.inline_decision ? common::GraphPhaseKind::SpecTargetWithDecision
                           : common::GraphPhaseKind::SpecTarget,
         1, false};
@@ -361,27 +352,30 @@ void DeepSeekV41StepExecutor::run_spec_target_suffix(
 }
 
 void DeepSeekV41StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b,
-                                                      WorkspaceArena& ws,
-                                                      const ExecutionView& exec,
-                                                      bool capture_verify_head_only) {
+                                                      WorkspaceArena& ws, const ExecutionView& exec,
+                                                      bool inline_head) {
     const auto& rid      = st.topo.rank(st.config.rank);
     const std::int32_t B = b.B;
     const std::int32_t W = b.W;
     const std::int32_t H = b.H;
     const std::int32_t T = b.T;
     const std::int32_t K = static_cast<std::int32_t>(st.model_cfg.dspark.block_size);
-    const bool fast_g    = (b.spath == common::SamplingPathKind::FastGreedy);
 
     Tensor drafts_kb(g_drafts.memory_span(), DType::I32, {K, B});
     Tensor drafts_w = (W - 1 < K) ? drafts_kb.slice(0, 0, W - 1) : drafts_kb;
     Tensor prop_ids_full(g_proposal_ids.memory_span(), DType::I32,
-                         {ops::kSamplerCandidateCap, K, B});
+                         {ops::kMarkovProposalCandidates, K, B});
     Tensor prop_probs_full(g_proposal_probs.memory_span(), DType::FP32,
-                           {ops::kSamplerCandidateCap, K, B});
-    Tensor prop_ids =
-        (W - 1 < K) ? prop_ids_full.slice(1, 0, W - 1) : prop_ids_full;
-    Tensor prop_probs =
-        (W - 1 < K) ? prop_probs_full.slice(1, 0, W - 1) : prop_probs_full;
+                           {ops::kMarkovProposalCandidates, K, B});
+    // Short verify widths keep strided drafts but require contiguous conditional support.
+    const auto compact = [&](const Tensor& full) {
+        if (W - 1 == K) return full;
+        auto result      = ws.alloc_tensor(full.dtype, {ops::kMarkovProposalCandidates, W - 1, B});
+        const auto bytes = result.bytes() / B;
+        copy_rows_async(result.memory_span(), bytes, full.const_memory_span(), full.bytes() / B,
+                        bytes, B, exec);
+        return result;
+    };
 
     Tensor v_pos(g_verify_pos.memory_span(), DType::I32, {W, B});
     Tensor norm_wb(g_norm_h.memory_span(), DType::BF16, {H, T});
@@ -407,20 +401,16 @@ void DeepSeekV41StepExecutor::run_spec_decision_stage(const BatchedStepBinding& 
     auto run_body = [&]() {
         auto sc = ws.scope();
         if (st.weights->owns_output_head) {
-            const auto lp = make_batched_logprob_outputs(B, W, b.any_lp, kMaxTopLogprobs);
-            // Exact lossless speculative rejection sampling using top-20 proposal support + step_nonces!
-            st.vocab_exec->verify_and_accept(
-                norm_wb, st.weights->output_head.weight, b.view.sampling_configs, drafts_w,
-                b.view.extents, b.view.base_positions, b.view.valid_columns, b.view.live_rows,
-                lic_tok, lic_cnt, ws, exec, &prop_ids, &prop_probs, fast_g,
-                lp.enabled() ? &lp : nullptr, b.config_scope, b.view.step_nonces);
-            if (!b.is_zero_src) {
-                Tensor ltok_mut = b.ltok_t;
-                Tensor tcnt_mut = b.any_pen ? b.tcnt_t : Tensor{};
-                ops::commit_row_tokens(lic_tok, lic_cnt, b.view.table_rows, b.view.live_rows,
-                                       ltok_mut, tcnt_mut, commit_col, accept_cnt, exec,
-                                       b.any_pen ? b.view.sampling_configs : nullptr);
-            }
+            const auto prop_ids   = compact(prop_ids_full);
+            const auto prop_probs = compact(prop_probs_full);
+            const auto lp         = make_batched_logprob_outputs(B, W, true, kMaxTopLogprobs);
+            st.vocab_exec->verify_and_accept(norm_wb, st.weights->output_head.weight,
+                                             b.view.sampling.batch, drafts_w, b.view.extents,
+                                             lic_tok, lic_cnt, ws, exec, prop_ids, prop_probs, &lp);
+            Tensor last = b.ltok_t;
+            st.vocab_exec->commit_and_sync_penalties(
+                lic_tok, lic_cnt, b.view.table_rows, b.view.sampling.batch,
+                st.vtp_peers.is_replica_token_authority, last, commit_col, accept_cnt, ws, exec);
         }
         if (rid.pp.size > 1U && !b.is_zero_src) { pp_ctrl_broadcast_backward(lic_cnt, exec); }
 
@@ -437,14 +427,14 @@ void DeepSeekV41StepExecutor::run_spec_decision_stage(const BatchedStepBinding& 
         }
     };
 
-    if (capture_verify_head_only) {
+    if (inline_head) {
         run_body();
         return;
     }
 
-    const common::DecodeGraphKey dec_key{
-        static_cast<std::uint32_t>(B), static_cast<std::uint32_t>(W), b.spath,
-        common::GraphPhaseKind::SpecDecision, -1, b.is_zero_src};
+    const common::DecodeGraphKey dec_key{static_cast<std::uint32_t>(B),
+                                         static_cast<std::uint32_t>(W),
+                                         common::GraphPhaseKind::SpecDecision, -1, b.is_zero_src};
     if (b.use_graph) {
         (void)st.graph_suite.run_phase(dec_key, exec, run_body);
     } else {
@@ -459,7 +449,7 @@ StepSubmitStatus DeepSeekV41StepExecutor::finish_spec_after_target(const GpuStep
     const auto& exec = ctx.compute_stream;
     auto& ws         = ctx.workspace;
 
-    if (b.any_spec_grammar && !b.is_zero_src) {
+    if (b.any_spec_grammar) {
         auto& pd     = pending_decisions[cmd.flight_slot];
         pd.active    = true;
         pd.step_id   = cmd.step_id;

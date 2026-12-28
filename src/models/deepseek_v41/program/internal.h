@@ -60,10 +60,10 @@ using common::OutputStagingLayout;
 struct DeepSeekV41InstanceState;
 
 struct BatchedStepBinding {
+    common::SamplingStage sampling_stage{};
+    common::SamplingDecisions decisions{};
     bool is_zero_src                         = false;
     bool is_spec                             = false;
-    bool any_pen                             = false;
-    bool any_ms                              = false;
     bool any_lp                              = false;
     std::int32_t max_top_lp_k                = 0;
     bool any_spec_grammar                    = false;
@@ -79,13 +79,10 @@ struct BatchedStepBinding {
     std::int32_t encoder_domain_max_tokens = 0;
     std::int32_t decoder_domain_max_tokens = 0;
     comm::MoeRegime moe_regime             = comm::MoeRegime::Decode;
-    common::SamplingPathKind spath           = common::SamplingPathKind::FastGreedy;
-    common::SamplingConfigScope config_scope = common::SamplingConfigScope::Portable;
 
     DeepSeekV41StepView view{};
     DeepSeekV41ContextViews ctx_views{};
     Tensor ltok_t;
-    Tensor tcnt_t;
 };
 
 struct PendingDecisionState {
@@ -176,7 +173,6 @@ struct DeepSeekV41StepExecutor final : public GpuStepExecutor {
     std::uint32_t local_cp_size  = 1;
     std::uint32_t vtp_replicas   = 1;
     std::int32_t max_active_seqs = 0;
-    std::uint64_t next_nonce_    = 1U;
     CompletionEvent pp_ctrl_ev_a;
     CompletionEvent pp_ctrl_ev_b;
     std::vector<bool> slot_had_output;
@@ -186,7 +182,6 @@ struct DeepSeekV41StepExecutor final : public GpuStepExecutor {
     std::vector<PinnedHostBuffer> slot_draft_readback_pinned;
     std::vector<PinnedHostBuffer> slot_ragged_samp_pinned;
     std::vector<CompletionEvent> proposal_ready_events;
-    bool warmup_capture_extra_heads = false;
     mutable GpuStepFailure async_failure_{UINT32_MAX, {}};
 
     explicit DeepSeekV41StepExecutor(DeepSeekV41InstanceState& state);
@@ -208,8 +203,6 @@ struct DeepSeekV41StepExecutor final : public GpuStepExecutor {
     [[nodiscard]] EnvelopeSyncInfo analyze_envelope(const GpuStepContext& ctx) const noexcept;
     [[nodiscard]] bool use_single_engram_graph(std::int32_t tokens) const noexcept;
     void pp_ctrl_broadcast_backward(Tensor& t, const ExecutionView& compute_exec);
-    void prepare_penalty_rows(std::span<const model::SequenceStepWork> rows, WorkspaceArena& ws,
-                              const ExecutionView& exec);
     [[nodiscard]] ops::LogprobOutputs
     make_batched_logprob_outputs(std::int32_t B, std::int32_t W, bool enabled,
                                  std::int32_t top_lp_k = kMaxTopLogprobs) const;
@@ -250,7 +243,7 @@ struct DeepSeekV41StepExecutor final : public GpuStepExecutor {
                                 const ResidualContinuation& cont, const Tensor& engram_l1,
                                 WorkspaceArena& ws, const ExecutionView& exec);
     void run_spec_decision_stage(const BatchedStepBinding& b, WorkspaceArena& ws,
-                                 const ExecutionView& exec, bool capture_verify_head_only = false);
+                                 const ExecutionView& exec, bool inline_head = false);
     StepSubmitStatus finish_spec_after_target(const GpuStepContext& ctx, const EnvelopeSyncInfo& si,
                                               const BatchedStepBinding& b);
 
@@ -331,9 +324,8 @@ struct DeepSeekV41InstanceState {
     DeviceBuffer ws_dev;
     WorkspaceArena ws_arena;
     DeviceBuffer last_tokens_dev;
-    DeviceBuffer token_counts_dev;
-    std::optional<common::PenaltySeedStaging> penalty_seeds;
-    std::vector<bool> row_penalties_zeroed;
+    common::VtpPeerTopology vtp_peers;
+    std::optional<common::ShardedPenaltyState> penalties;
     std::unique_ptr<DeepSeekV41StepMeta> step_meta;
     DeviceBuffer graph_scratch_dev;
     // Fixed-address Zone-2 step-executor buffers accounted BEFORE Zone 3 planning (F-09 / F-15).
@@ -358,7 +350,8 @@ struct DeepSeekV41InstanceState {
     model::ModelRuntimeDescriptor runtime_desc{};
 
     [[nodiscard]] bool inline_spec_decision() const noexcept {
-        return dev_ctx.properties().prefer_eager_light_heads &&
+        return (dev_ctx.properties().prefer_eager_light_heads ||
+                vtp_peers.distinct_dp_ranks.size() > 1U) &&
                config.speculative == model::SpeculativeKind::DSpark &&
                topo.rank(config.rank).pp.size == 1U;
     }
@@ -366,13 +359,13 @@ struct DeepSeekV41InstanceState {
     [[nodiscard]] common::GraphCapturePolicy
     graph_policy(model::NgramPlacement placement) const noexcept {
         return common::GraphCapturePolicy{
-            .segmented_offload           = false,
-            .zero_source_vocab_verify    = false,
-            .zero_source_ep_mtp_head     = false,
-            .zero_source_vtp_proposal    = has_full_dspark,
-            .inline_spec_decision        = inline_spec_decision(),
-            .ngram_placement             = placement,
-            .has_ngram_table             = model_cfg.text.engram.present,
+            .segmented_offload        = false,
+            .zero_source_vocab_verify = true,
+            .zero_source_ep_mtp_head  = false,
+            .zero_source_vtp_proposal = has_full_dspark,
+            .inline_spec_decision     = inline_spec_decision(),
+            .ngram_placement          = placement,
+            .has_ngram_table          = model_cfg.text.engram.present,
         };
     }
 

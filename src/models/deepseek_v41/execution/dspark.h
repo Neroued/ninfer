@@ -25,15 +25,11 @@ namespace ninfer::models::deepseek_v41 {
 
 struct DsparkProposeInput {
     Tensor anchors{};              // Device I32 [B]
-    Tensor base_positions{};       // Device I32 [B]
-    Tensor step_nonces{};          // Device U64 [B]
     Tensor valid_columns{};        // Device I32 [B] (block_size for live rows, 0 for padded)
-    Tensor live_rows{};            // Device I32 [B] (0/1)
     Tensor swa_valid_floor{};      // Optional Device I32 [B] (dspark_swa_valid_floor)
-    const ops::SamplingConfig* proposal_configs = nullptr; // Device SamplingConfig[B_eff]
+    common::SamplingBatchView sampling{};
     const DeepSeekV41ContextViews* ctx          = nullptr;
     ops::StateImageBatchView state{};
-    const common::CoupledVocabExecutor::MarkovMasks* masks = nullptr;
     bool graph_capture_mode                                = false;
     bool zero_source                                       = false;
 };

@@ -52,8 +52,8 @@ std::size_t DeepSeekV41StepExecutor::required_graph_scratch_bytes(
         const std::int32_t K = static_cast<std::int32_t>(
             std::max<std::uint32_t>(static_cast<std::uint32_t>(max_w - 1), cfg.dspark.block_size));
         (void)a.alloc_tensor(DType::I32, {K, max_graph_b});
-        (void)a.alloc_tensor(DType::I32, {ops::kSamplerCandidateCap, K, max_graph_b});
-        (void)a.alloc_tensor(DType::FP32, {ops::kSamplerCandidateCap, K, max_graph_b});
+        (void)a.alloc_tensor(DType::I32, {ops::kMarkovProposalCandidates, K, max_graph_b});
+        (void)a.alloc_tensor(DType::FP32, {ops::kMarkovProposalCandidates, K, max_graph_b});
         (void)a.alloc_tensor(DType::I32, {max_w, max_graph_b});
         (void)a.alloc_tensor(DType::I32, {max_w, max_graph_b});
         (void)a.alloc_tensor(DType::I32, {max_w, max_graph_b});
@@ -79,10 +79,7 @@ DeepSeekV41StepExecutor::DeepSeekV41StepExecutor(DeepSeekV41InstanceState& state
       slot_output_layout(state.max_flight_slots),
       pending_decisions(state.max_flight_slots),
       pending_engram(state.max_flight_slots) {
-    const auto& rid               = st.topo.rank(st.config.rank);
-    const std::uint32_t rep_stage = std::max(1U, rid.tp.size * rid.pcp.size);
-    vtp_replicas = (rid.vocab_tp.size > rep_stage) ? (rid.vocab_tp.size / rep_stage) : 1U;
-
+    vtp_replicas = st.vtp_peers.distinct_dp_ranks.size();
     const std::int32_t max_w =
         std::max<std::int32_t>(1, static_cast<std::int32_t>(st.config.draft_tokens + 1U));
     const std::size_t draft_readback_bytes =
@@ -146,8 +143,10 @@ void DeepSeekV41StepExecutor::bind_graph_scratch() {
         const std::int32_t K = static_cast<std::int32_t>(std::max<std::uint32_t>(
             static_cast<std::uint32_t>(max_w - 1), st.model_cfg.dspark.block_size));
         g_drafts          = a.alloc_tensor(DType::I32, {K, max_graph_b});
-        g_proposal_ids    = a.alloc_tensor(DType::I32, {ops::kSamplerCandidateCap, K, max_graph_b});
-        g_proposal_probs  = a.alloc_tensor(DType::FP32, {ops::kSamplerCandidateCap, K, max_graph_b});
+        g_proposal_ids =
+            a.alloc_tensor(DType::I32, {ops::kMarkovProposalCandidates, K, max_graph_b});
+        g_proposal_probs =
+            a.alloc_tensor(DType::FP32, {ops::kMarkovProposalCandidates, K, max_graph_b});
         g_verify_ids      = a.alloc_tensor(DType::I32, {max_w, max_graph_b});
         g_verify_pos      = a.alloc_tensor(DType::I32, {max_w, max_graph_b});
         g_licensed_tokens = a.alloc_tensor(DType::I32, {max_w, max_graph_b});
@@ -282,14 +281,6 @@ void DeepSeekV41StepExecutor::pp_ctrl_broadcast_backward(Tensor& t,
     pp_ctrl_ev_b.wait(compute_exec);
 }
 
-void DeepSeekV41StepExecutor::prepare_penalty_rows(std::span<const model::SequenceStepWork> rows,
-                                                   WorkspaceArena& ws, const ExecutionView& exec) {
-    if (st.penalty_seeds) {
-        st.penalty_seeds->prepare_penalty_rows(rows, st.token_counts_dev.span(),
-                                               st.row_penalties_zeroed, ws, exec);
-    }
-}
-
 ops::LogprobOutputs DeepSeekV41StepExecutor::make_batched_logprob_outputs(
     std::int32_t B, std::int32_t W, bool enabled, std::int32_t top_lp_k) const {
     ops::LogprobOutputs lp{};
@@ -370,6 +361,7 @@ BatchedStepBinding DeepSeekV41StepExecutor::pack_batched_step(const GpuStepConte
             ? static_cast<std::int32_t>(cmd.graph_bucket_rows)
             : std::max<std::int32_t>(1, b.B_act);
     b.B = std::max(req_b, std::max<std::int32_t>(1, si.max_batch));
+    if (vtp_replicas > 1U && !is_spec) b.B = std::max(b.B, si.max_samp);
     if (is_spec && allow_graph && !si.domain_any_ragged) {
         W = static_cast<std::int32_t>(common::select_graph_verify_width(
             static_cast<std::uint32_t>(W), static_cast<std::uint32_t>(b.B), st.config.draft_tokens,
@@ -389,62 +381,38 @@ BatchedStepBinding DeepSeekV41StepExecutor::pack_batched_step(const GpuStepConte
     b.use_graph = allow_graph && (b.B <= st.max_graph_batch) &&
                   !(si.coupled &&
                     (si.domain_any_ragged || si.max_tokens > b.T || si.max_samp > b.B));
-    b.split_head_decision =
-        !is_spec &&
-        ((!b.is_zero_src && cmd.split_head_decision) ||
-         (b.is_zero_src && si.coupled && vtp_replicas > 1U &&
-          (cmd.split_head_decision || si.domain_any_split_head)));
+    b.sampling_stage             = {&st.vtp_peers, ctx.envelope,
+                        st.penalties ? st.penalties->view() : ops::ShardedPenaltyTable{},
+                                    st.topo.rank(st.config.rank).vocab_tp.rank};
+    b.decisions                  = b.sampling_stage.decisions(cmd, !is_spec);
+    b.sampling_stage.defer_masks = !b.decisions.expected.empty();
+    b.any_spec_grammar           = is_spec && b.sampling_stage.defer_masks;
+    b.split_head_decision        = !is_spec && b.sampling_stage.defer_masks;
+    // Step IDs are shared by all shards, even after uneven prefill histories.
+    if (is_spec) b.sampling_stage.nonce_base = (cmd.step_id << 32) | 1U;
     b.moe_regime = (si.coupled && si.domain_any_ragged) ? comm::MoeRegime::Prefill
                                                         : comm::MoeRegime::Decode;
 
-    if (!b.is_zero_src) {
-        prepare_penalty_rows(cmd.work, ctx.workspace, exec);
-    }
-
     b.ltok_t = Tensor(st.last_tokens_dev.span(), DType::I32, {max_active_seqs});
-    b.tcnt_t = Tensor(st.token_counts_dev.span(), DType::I32,
-                      {static_cast<std::int32_t>(st.model_cfg.text.vocab_size), max_active_seqs});
-
-    for (const auto& w : cmd.work) {
-        if (is_spec && (w.has_grammar_mask || !w.grammar_mask.empty())) {
-            b.any_spec_grammar = true;
-        }
-    }
-
     DeepSeekV41StageOptions sopts{};
-    sopts.token_counts          = b.tcnt_t;
-    sopts.padded_rows           = b.B;
-    sopts.flight_slot           = cmd.flight_slot;
-    sopts.step_nonce_base       = next_nonce_;
-    next_nonce_ += static_cast<std::uint64_t>(b.B) + 1U;
-    sopts.skip_sampling_configs = b.split_head_decision || b.any_spec_grammar;
+    sopts.sampling    = b.sampling_stage;
+    sopts.padded_rows = b.B;
+    sopts.flight_slot = cmd.flight_slot;
 
     b.view      = st.step_meta->stage_batched(cmd.work, b.W, exec, sopts);
     b.ctx_views = bind_context_views(st.ctx_layout, arena_span(ctx.device_arena), ctx.aux_pool,
                                      local_cp_rank);
 
-    b.any_pen      = b.view.sampling_flags.any_penalties;
-    b.any_ms       = b.view.sampling_flags.any_masked_or_stochastic || (si.coupled && si.domain_any_ms);
-    b.any_lp       = b.view.sampling_flags.any_logprobs || (si.coupled && si.domain_any_lp);
-    b.max_top_lp_k = b.view.sampling_flags.max_top_logprobs;
-
-    b.spath = b.any_lp   ? common::SamplingPathKind::CandidateLogprob
-              : b.any_ms ? common::SamplingPathKind::CandidateMasked
-                         : common::SamplingPathKind::FastGreedy;
-    b.config_scope =
-        ctx.envelope != nullptr
-            ? common::CoupledVocabExecutor::resolve_scope(
-                  *ctx.envelope, si.domain_any_ragged, si.domain_any_split_head, b.any_ms)
-            : (b.any_pen || b.split_head_decision || b.any_spec_grammar
-                   ? common::SamplingConfigScope::RankLocal
-                   : common::SamplingConfigScope::Portable);
-    b.inline_decision =
-        is_spec && st.inline_spec_decision() && !b.is_zero_src && !b.any_spec_grammar &&
-        !b.any_lp && b.config_scope == common::SamplingConfigScope::Portable &&
-        !(si.coupled && vtp_replicas > 1U &&
-          std::ranges::any_of(ctx.envelope->replica_commands, [](const auto& c) {
-              return c.mode == model::StepMode::ZeroSource || c.work.empty();
-          }));
+    b.any_lp       = b.view.sampling.any_logprobs;
+    b.max_top_lp_k = b.view.sampling.max_top_logprobs;
+    const bool any_peer_zero_source =
+        si.coupled && vtp_replicas > 1U &&
+        std::ranges::any_of(ctx.envelope->replica_commands, [&](const auto& c) {
+            return c.mode == model::StepMode::ZeroSource &&
+                   std::ranges::binary_search(st.vtp_peers.distinct_dp_ranks, c.replica_id);
+        });
+    b.inline_decision = is_spec && st.inline_spec_decision() && !b.is_zero_src &&
+                        !b.any_spec_grammar && !any_peer_zero_source;
     return b;
 }
 
@@ -466,30 +434,22 @@ void DeepSeekV41StepExecutor::run_decode_split_head(const EnvelopeSyncInfo& si,
 
     const std::int32_t B = b.B;
     const std::int32_t H = b.H;
-    const bool fast_g    = (b.spath == common::SamplingPathKind::FastGreedy);
 
     Tensor norm_b(g_norm_h.memory_span(), DType::BF16, {H, B});
     Tensor out_b(g_out_tokens.memory_span(), DType::I32, {B});
     if (b.is_zero_src) { zero_device_bytes_kernel_async(norm_b.memory_span(), exec); }
 
-    const common::DecodeGraphKey head_key{
-        static_cast<std::uint32_t>(B), 1U, b.spath, common::GraphPhaseKind::SplitHead, -1,
-        b.is_zero_src};
+    const common::DecodeGraphKey head_key{static_cast<std::uint32_t>(B), 1U,
+                                          common::GraphPhaseKind::SplitHead, -1, b.is_zero_src};
     auto head_fn = [&]() {
         auto sc       = ws.scope();
-        const auto lp = make_batched_logprob_outputs(B, 1, b.any_lp, kMaxTopLogprobs);
-        st.vocab_exec->sample_step(norm_b, st.weights->output_head.weight,
-                                   fast_g ? nullptr : b.view.sampling_configs,
-                                   b.view.base_positions, b.view.live_rows, Tensor{}, Tensor{},
-                                   fast_g, ops::SamplePurpose::Decode, out_b, Tensor{}, ws, exec,
-                                   lp.enabled() ? &lp : nullptr, b.config_scope);
-        if (!b.is_zero_src) {
-            Tensor ltok_mut = b.ltok_t;
-            Tensor tcnt_mut = b.any_pen ? b.tcnt_t : Tensor{};
-            ops::commit_row_tokens(out_b, Tensor{}, b.view.table_rows, b.view.live_rows, ltok_mut,
-                                   tcnt_mut, Tensor{}, Tensor{}, exec,
-                                   b.any_pen ? b.view.sampling_configs : nullptr);
-        }
+        const auto lp = make_batched_logprob_outputs(B, 1, true, kMaxTopLogprobs);
+        st.vocab_exec->sample_step(norm_b, st.weights->output_head.weight, b.view.sampling.batch,
+                                   ops::SamplePurpose::Decode, out_b, {}, ws, exec, &lp);
+        Tensor last = b.ltok_t;
+        st.vocab_exec->commit_and_sync_penalties(
+            out_b, {}, b.view.table_rows, b.view.sampling.batch,
+            st.vtp_peers.is_replica_token_authority, last, {}, {}, ws, exec);
     };
 
     if (b.use_graph) {
@@ -583,9 +543,8 @@ StepSubmitStatus DeepSeekV41StepExecutor::execute_batched_step(const GpuStepCont
         };
 
         if (b.is_zero_src) {
-            const common::DecodeGraphKey z_key{
-                static_cast<std::uint32_t>(B), 1U, common::SamplingPathKind::FastGreedy,
-                common::GraphPhaseKind::SplitBody, -1, true};
+            const common::DecodeGraphKey z_key{static_cast<std::uint32_t>(B), 1U,
+                                               common::GraphPhaseKind::SplitBody, -1, true};
             auto z_fn = [&]() {
                 auto sc  = ws.scope();
                 auto bin = make_bin(b.use_graph);
@@ -657,9 +616,8 @@ StepSubmitStatus DeepSeekV41StepExecutor::execute_batched_step(const GpuStepCont
             const std::array<MemorySpan, 2> fields{pp_res_in.memory_span(), pp_pre_in.memory_span()};
             st.stage_rt->recv_from_prev_stage_multi(cmd.microbatch_id, fields, p_exec, exec);
         }
-        const common::DecodeGraphKey body_key{
-            static_cast<std::uint32_t>(B), 1U, common::SamplingPathKind::FastGreedy,
-            common::GraphPhaseKind::SplitBody, -1, false};
+        const common::DecodeGraphKey body_key{static_cast<std::uint32_t>(B), 1U,
+                                              common::GraphPhaseKind::SplitBody, -1, false};
         auto body_fn = [&]() {
             auto sc = ws.scope();
             ops::resolve_prev_tokens(b.view.anchors, b.ltok_t, b.view.table_rows,
@@ -686,7 +644,7 @@ StepSubmitStatus DeepSeekV41StepExecutor::execute_batched_step(const GpuStepCont
 
     const std::int32_t K             = static_cast<std::int32_t>(st.model_cfg.dspark.block_size);
     const std::int32_t readback_rows = b.B_act;
-    if (b.any_spec_grammar && is_token_authority() && readback_rows > 0 && b.W > 1) {
+    if (cmd.needs_local_decision() && is_token_authority() && readback_rows > 0 && b.W > 1) {
         const std::size_t row_bytes = static_cast<std::size_t>(b.W - 1) * sizeof(std::int32_t);
         const std::size_t src_pitch = static_cast<std::size_t>(K) * sizeof(std::int32_t);
         copy_rows_async(
@@ -770,6 +728,15 @@ bool DeepSeekV41StepExecutor::is_step_retired(std::uint32_t flight_slot) const n
 }
 
 StepSubmitStatus DeepSeekV41StepExecutor::execute_step(const GpuStepContext& ctx) {
+    if (st.penalties) {
+        if (vtp_replicas > 1U) {
+            st.penalties->prepare_penalty_slots(*ctx.envelope, st.vtp_peers.distinct_dp_ranks,
+                                                ctx.workspace, ctx.compute_stream);
+        } else {
+            st.penalties->prepare_penalty_slots(ctx.command.work, ctx.workspace,
+                                                ctx.compute_stream);
+        }
+    }
     const auto si = analyze_envelope(ctx);
     const bool ragged_route =
         is_ragged_step(ctx.command) ||
@@ -1068,7 +1035,7 @@ StepSubmitStatus DeepSeekV41StepExecutor::poll_step_progress(const GpuStepContex
 
         PendingEngramState state = std::move(pe);
         pe.phase                 = PendingEngramPhase::None;
-        const auto& b            = state.binding;
+        auto& b                  = state.binding;
         const std::int32_t B     = b.B;
         const bool has_pp        = (rid.pp.size > 1U && st.stage_rt != nullptr && !b.is_zero_src);
         const ExecutionView& p_exec =
@@ -1096,9 +1063,8 @@ StepSubmitStatus DeepSeekV41StepExecutor::poll_step_progress(const GpuStepContex
             st.stage_rt->recv_from_prev_stage_multi(cmd.microbatch_id, fields, p_exec, exec);
         }
 
-        const common::DecodeGraphKey body_key{
-            static_cast<std::uint32_t>(B), 1U, common::SamplingPathKind::FastGreedy,
-            common::GraphPhaseKind::SplitBody, -1, false};
+        const common::DecodeGraphKey body_key{static_cast<std::uint32_t>(B), 1U,
+                                              common::GraphPhaseKind::SplitBody, -1, false};
         auto unified_fn = [&]() {
             auto sc = ws.scope();
             BatchedTextStepInput bin{};
@@ -1125,8 +1091,29 @@ StepSubmitStatus DeepSeekV41StepExecutor::poll_step_progress(const GpuStepContex
             st.text_exec->forward_batched(bin, norm_b, ws, exec);
             run_decode_post_trunk_state(b, dspark_b, ws, exec);
         };
+        const bool fused =
+            b.use_graph && st.resolved_engram_placement == model::NgramPlacement::Host &&
+            common::fuse_inline_ngram_head(has_pp, state.si.coupled, st.weights->owns_output_head,
+                                           st.dev_ctx.properties());
+        if (fused && !b.split_head_decision) {
+            if (!st.graph_suite.is_frozen() && !st.graph_suite.has_phase(body_key))
+                (void)st.graph_suite.run_phase(body_key, exec, unified_fn);
+            auto fused_key          = body_key;
+            fused_key.segment_index = -3;
+            (void)st.graph_suite.run_phase(fused_key, exec, [&] {
+                unified_fn();
+                auto head      = b;
+                head.use_graph = false;
+                run_decode_split_head(state.si, head, ws, exec);
+            });
+            st.engram_driver->mark_consumed(ctx.flight_slot, exec);
+            slot_had_output[cmd.flight_slot] = true;
+            enqueue_batched_output_d2h(cmd.flight_slot, b, ctx.output_staging, exec);
+            return StepSubmitStatus::Completed;
+        }
         if (b.use_graph) {
             (void)st.graph_suite.run_phase(body_key, exec, unified_fn);
+            if (fused) b.use_graph = false;
         } else {
             unified_fn();
         }
@@ -1165,9 +1152,8 @@ StepSubmitStatus DeepSeekV41StepExecutor::poll_step_progress(const GpuStepContex
             st.stage_rt->recv_from_prev_stage_multi(cmd.microbatch_id, fields, p_exec, exec);
         }
 
-        const common::DecodeGraphKey pre_key{
-            static_cast<std::uint32_t>(B), 1U, common::SamplingPathKind::FastGreedy,
-            common::GraphPhaseKind::SplitBody, 0, false};
+        const common::DecodeGraphKey pre_key{static_cast<std::uint32_t>(B), 1U,
+                                             common::GraphPhaseKind::SplitBody, 0, false};
         auto pre_fn = [&]() {
             auto sc = ws.scope();
             BatchedTextStepInput bin{};
@@ -1206,7 +1192,7 @@ StepSubmitStatus DeepSeekV41StepExecutor::poll_step_progress(const GpuStepContex
         if (!l1.has_value()) { return StepSubmitStatus::InProgress; }
         PendingEngramState state = std::move(pe);
         pe.phase                 = PendingEngramPhase::None;
-        const auto& b            = state.binding;
+        auto& b                  = state.binding;
         const std::int32_t B     = b.B;
         const bool has_pp        = (rid.pp.size > 1U && st.stage_rt != nullptr && !b.is_zero_src);
         const ExecutionView& p_exec =
@@ -1221,9 +1207,8 @@ StepSubmitStatus DeepSeekV41StepExecutor::poll_step_progress(const GpuStepContex
         Tensor pp_res_out = has_pp ? Tensor(g_pp_res_out.memory_span(), DType::BF16, {H, S, B}) : Tensor{};
         Tensor pp_pre_out = has_pp ? Tensor(g_pp_pre_out.memory_span(), DType::FP32, {S, B}) : Tensor{};
 
-        const common::DecodeGraphKey suf_key{
-            static_cast<std::uint32_t>(B), 1U, common::SamplingPathKind::FastGreedy,
-            common::GraphPhaseKind::SplitBody, 1, false};
+        const common::DecodeGraphKey suf_key{static_cast<std::uint32_t>(B), 1U,
+                                             common::GraphPhaseKind::SplitBody, 1, false};
         auto suf_fn = [&]() {
             auto sc = ws.scope();
             BatchedTextStepInput bin{};
@@ -1332,6 +1317,7 @@ DeepSeekV41StepExecutor::poll_decision(const model::StepCommand& command, std::u
     const auto& pd = pending_decisions[command.flight_slot];
     if (!pd.active || pd.step_id != command.step_id) { return std::nullopt; }
 
+    if (!is_token_authority() || !command.needs_local_decision()) return std::nullopt;
     model::DecisionNeeded dn{};
     dn.step_id     = command.step_id;
     dn.flight_slot = command.flight_slot;
@@ -1370,10 +1356,11 @@ DeepSeekV41StepExecutor::poll_decision(const model::StepCommand& command, std::u
 StepSubmitStatus DeepSeekV41StepExecutor::on_decision_batch(const GpuDecisionContext& ctx) {
     auto& pd = pending_decisions.at(ctx.flight_slot);
     if (!pd.active || pd.step_id != ctx.command.step_id) { return StepSubmitStatus::Completed; }
+    if (!pd.binding.decisions.collect(ctx.batch)) return StepSubmitStatus::AwaitingDecision;
     PendingDecisionState state = std::move(pd);
     pd.active                  = false;
 
-    if (ctx.batch.abort_discard) {
+    if (state.binding.decisions.aborted) {
         slot_had_output[ctx.flight_slot]    = false;
         slot_output_layout[ctx.flight_slot] = OutputStagingLayout{};
         return StepSubmitStatus::Completed;
@@ -1381,16 +1368,8 @@ StepSubmitStatus DeepSeekV41StepExecutor::on_decision_batch(const GpuDecisionCon
 
     auto& b          = state.binding;
     const bool spec  = (state.stage == model::DecisionStage::DraftProposal);
-    const auto flags = st.step_meta->stage_decision(ctx.command.work, b.view, ctx.batch, spec,
-                                                    b.tcnt_t, ctx.flight_slot, ctx.compute_stream);
-    b.any_pen      = flags.any_penalties;
-    b.any_ms       = flags.any_masked_or_stochastic || (state.sync_info.coupled && state.sync_info.domain_any_ms);
-    b.any_lp       = flags.any_logprobs || (state.sync_info.coupled && state.sync_info.domain_any_lp);
-    b.max_top_lp_k = flags.max_top_logprobs;
-    b.spath        = b.any_lp   ? common::SamplingPathKind::CandidateLogprob
-                     : b.any_ms ? common::SamplingPathKind::CandidateMasked
-                                : common::SamplingPathKind::FastGreedy;
-    b.config_scope = common::SamplingConfigScope::RankLocal;
+    st.step_meta->stage_decision(ctx.command.work, b.view, b.sampling_stage, b.decisions.replies,
+                                 ctx.flight_slot, ctx.compute_stream);
 
     if (spec) {
         run_spec_decision_stage(b, ctx.workspace, ctx.compute_stream);

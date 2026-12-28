@@ -172,9 +172,15 @@ StagedSampling pack_rows(const StepMetaLayout& l, std::byte* host, MemorySpan de
                          std::span<const model::DecisionBatch> replies) {
     const bool decision = !replies.empty();
     const bool ragged   = width == 0;
+    const auto position = [&](const model::SequenceStepWork& w) {
+        if (w.kind != model::SequenceWorkKind::Prefill) return static_cast<int>(w.token_offset);
+        if (stage.prefill_position) return stage.prefill_position(w);
+        return static_cast<int>(w.token_offset + w.input_tokens.size()) - 1;
+    };
     if (ragged) {
-        const int sampled = std::ranges::count_if(local_rows, &model::SequenceStepWork::sample);
-        batch             = std::max(sampled, stage.padded_samples);
+        const int sampled = std::ranges::count_if(
+            local_rows, [&](const auto& w) { return w.sample && position(w) >= 0; });
+        batch = std::max(sampled, stage.padded_samples);
     }
     if (!batch) return {};
     const auto base = decision ? l.decision_begin_off : 0U;
@@ -205,7 +211,8 @@ StagedSampling pack_rows(const StepMetaLayout& l, std::byte* host, MemorySpan de
         int b                = 0;
         for (const auto& w : rows) {
             const bool prefill = w.kind == model::SequenceWorkKind::Prefill;
-            if ((ragged || prefill) && !w.sample) continue;
+            const int pos      = position(w);
+            if ((ragged || prefill) && (!w.sample || pos < 0)) continue;
             const int i                               = p * batch + b++;
             const model::SequenceDecisionInput* input = nullptr;
             if (reply != replies.end()) {
@@ -227,10 +234,9 @@ StagedSampling pack_rows(const StepMetaLayout& l, std::byte* host, MemorySpan de
                 pack_compact_grammar_mask_row(l, desc, w.grammar_mask, cols, masks, cursor,
                                               w.grammar_mask_word_begin);
             }
-            const int last              = prefill ? static_cast<int>(w.input_tokens.size()) - 1 : 0;
-            i32(l.all_positions_off)[i] = static_cast<int>(w.token_offset) + last;
-            nonces[i]                   = stage.nonce_base ? stage.nonce_base + b - 1 : 0;
-            i32(l.all_live_rows_off)[i] = 1;
+            i32(l.all_positions_off)[i]  = pos;
+            nonces[i]                    = stage.nonce_base ? stage.nonce_base + b - 1 : 0;
+            i32(l.all_live_rows_off)[i]  = 1;
             i32(l.all_valid_cols_off)[i] = cols;
             if (p == local) {
                 if (decision) {

@@ -227,8 +227,8 @@ std::size_t DeepSeekV41DsparkExecutor::workspace_bytes(
         if (proposal_vcfg.vtp_replicas > 1U && proposal_vcfg.vtp_size > 1U) {
             const std::int32_t B_eff = B * static_cast<std::int32_t>(proposal_vcfg.vtp_size);
             (void)sa.alloc_tensor(DType::I32, {K, B_eff});
-            (void)sa.alloc_tensor(DType::I32, {ops::kSamplerCandidateCap, K, B_eff});
-            (void)sa.alloc_tensor(DType::FP32, {ops::kSamplerCandidateCap, K, B_eff});
+            (void)sa.alloc_tensor(DType::I32, {ops::kMarkovProposalCandidates, K, B_eff});
+            (void)sa.alloc_tensor(DType::FP32, {ops::kMarkovProposalCandidates, K, B_eff});
         }
         const ops::MhcGeometry mg{H, S};
         (void)sa.alloc_tensor(DType::I32, {K, B});
@@ -469,7 +469,7 @@ void DeepSeekV41DsparkExecutor::propose_block(
     Tensor block_ids = ws.alloc_tensor(DType::I32, {K, B});
     Tensor block_pos = ws.alloc_tensor(DType::I32, {K, B});
     if (!in.zero_source) {
-        ops::prepare_masked_block(in.anchors, in.base_positions, in.valid_columns,
+        ops::prepare_masked_block(in.anchors, in.sampling.positions_local, in.valid_columns,
                                   cfg_.dspark.noise_token_id, block_ids, block_pos, exec);
     } else {
         zero_device_bytes_kernel_async(block_ids.memory_span(), exec);
@@ -731,8 +731,9 @@ void DeepSeekV41DsparkExecutor::propose_block(
     // 6. 5-step Markov proposal via CoupledVocabExecutor (prefers FP8_ROW proposal/head when loaded).
     proposal_vocab.propose_markov_block(
         step_major, w_.dspark.dspark_head.weight, w_.dspark.markov_embed, w_.dspark.markov_head,
-        in.proposal_configs, in.anchors, in.base_positions, in.step_nonces, in.live_rows,
-        out.drafts, out.proposal_ids, out.proposal_probs, ws, exec, in.masks);
+        in.sampling.rows_all_dev, in.sampling.masks, in.anchors, in.sampling.positions_all,
+        in.sampling.nonces_all, in.sampling.live_rows_all, out.drafts, out.proposal_ids,
+        out.proposal_probs, ws, exec);
 }
 
 } // namespace ninfer::models::deepseek_v41

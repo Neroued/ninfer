@@ -2895,10 +2895,29 @@ TEST_CASE("dsv41 GPU: B=2 W=3/6 SpecVerify, Overlap warmup host-anchor decode, 0
         const auto mix_out = run_step_blocking(*st.gpu_backend, mix_cmd);
         REQUIRE(mix_out.size() == 1U);
         check_finite_logprobs(mix_out[0], 6U);
+        // The 140- and 204-token quantized encoder batches already differ before
+        // vocabulary projection. Use the cross-path logprob budget for this comparison.
+        const auto& mix_lp      = mix_out[0].token_logprobs[0];
         std::size_t shared_yoco = 0U;
-        CHECK(max_shared_top_logprob_diff(solo_out[0].token_logprobs[0],
-                                          mix_out[0].token_logprobs[0], shared_yoco) < 0.05F);
+        CHECK(max_shared_top_logprob_diff(solo_out[0].token_logprobs[0], mix_lp, shared_yoco) <
+              0.15F);
         CHECK(shared_yoco >= 5U);
+
+        // Hold the encoder shape and token order fixed. Retaining one decoder token in the
+        // unsampled row keeps both rows in the decoder batch and shifts the projected column.
+        auto retained                            = mix_cmd;
+        retained.step_id                         = 3U;
+        retained.flight_slot                     = 0U;
+        retained.work[0].decoder_start_pos       = 63U;
+        retained.work[0].decoder_swa_valid_floor = 63U;
+        const auto retained_out                  = run_step_blocking(*st.gpu_backend, retained);
+        REQUIRE(retained_out.size() == 1U);
+        CHECK(retained_out[0].seq_id == mix_out[0].seq_id);
+        check_finite_logprobs(retained_out[0], 6U);
+        std::size_t shared_retained = 0U;
+        CHECK(max_shared_top_logprob_diff(retained_out[0].token_logprobs[0], mix_lp,
+                                          shared_retained) < 0.05F);
+        CHECK(shared_retained >= 5U);
 
         // Mixed is_kv_readonly_replay in one ragged command MUST throw std::invalid_argument (F-10)!
         std::array<model::SequenceStepWork, 2> bad_work = {mix_cmd.work[0], mix_cmd.work[1]};

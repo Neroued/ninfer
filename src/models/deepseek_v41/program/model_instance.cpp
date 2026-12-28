@@ -125,8 +125,7 @@ void DeepSeekV41InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) 
         weights->owns_output_head ? static_cast<std::uint32_t>(step_meta->layout().shard_word_begin)
                                   : 0U;
     runtime_desc.local_mask_word_count =
-        weights->owns_output_head ? static_cast<std::uint32_t>(step_meta->layout().shard_mask_words)
-                                  : 0U;
+        weights->owns_output_head ? step_meta->layout().wire_mask_words() : 0U;
     runtime_desc.graph_enabled = config.enable_graph;
     runtime_desc.speculative_enabled =
         (config.speculative == model::SpeculativeKind::DSpark && config.draft_tokens > 0U &&
@@ -242,6 +241,15 @@ DeepSeekV41InstanceState::warmup_once(const model::ModelWarmupOptions& opts,
             env.replica_commands.push_back(std::move(rc));
         }
         gpu_backend->submit_envelope(env);
+        if (cmd.needs_local_decision()) {
+            for (const auto id : vtp_peers.distinct_dp_ranks) {
+                model::DecisionBatch reply{};
+                reply.step_id    = cmd.step_id;
+                reply.replica_id = id;
+                reply.stage      = model::DecisionStage::DraftProposal;
+                gpu_backend->submit_decisions(reply);
+            }
+        }
         const auto retire_deadline = Clock::now() + std::chrono::seconds(60);
         bool retired               = false;
         while (!retired) {
@@ -348,9 +356,7 @@ DeepSeekV41InstanceState::warmup_once(const model::ModelWarmupOptions& opts,
 
         for (const auto& batch : graphs.batches) {
             if (batch.verify_width > 1U && !warm_spec) { continue; }
-            step_executor->warmup_capture_extra_heads =
-                graphs.warmup_extra_heads || batch.fused_masked;
-            auto cmd = make_batched(batch.verify_width, batch.bucket, batch.fused_masked);
+            auto cmd = make_batched(batch.verify_width, batch.bucket, false);
             if (batch.zero_source) {
                 cmd.mode = model::StepMode::ZeroSource;
                 cmd.work.clear();
@@ -360,13 +366,11 @@ DeepSeekV41InstanceState::warmup_once(const model::ModelWarmupOptions& opts,
             }
             run_step(std::move(cmd));
             if (inline_spec_decision() && batch.verify_width > 1U && !batch.zero_source) {
-                run_step(make_batched(batch.verify_width, batch.bucket, true));
-                auto deferred = make_batched(batch.verify_width, batch.bucket, true);
-                for (auto& row : deferred.work) { row.sampling.return_logprobs = true; }
+                auto deferred = make_batched(batch.verify_width, batch.bucket, false);
+                deferred.work.front().has_grammar_mask = true;
                 run_step(std::move(deferred));
             }
         }
-        step_executor->warmup_capture_extra_heads = false;
         report.decode_graph_ms                    = ms_since(t0);
     }
 
@@ -384,8 +388,7 @@ DeepSeekV41InstanceState::warmup_once(const model::ModelWarmupOptions& opts,
                 zone3_device_arena.span().subspan(0U, touched_zone3_bytes), reset_exec);
         }
         zero_device_bytes_kernel_async(last_tokens_dev.span(), reset_exec);
-        zero_device_bytes_kernel_async(token_counts_dev.span(), reset_exec);
-        std::fill(row_penalties_zeroed.begin(), row_penalties_zeroed.end(), true);
+        if (penalties) penalties->clear(reset_exec);
         if (vision_output_pool.has_value()) { vision_output_pool->reset_all(); }
         dev_ctx.synchronize(StreamDomain::Compute);
         gpu_backend->reset_epoch_watermark();

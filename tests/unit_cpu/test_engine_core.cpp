@@ -1097,6 +1097,39 @@ TEST_CASE("EngineCore triggers Recompute preemption under tight VRAM and recover
     }
 }
 
+TEST_CASE("Chunked prefill sends full prompt membership only on a repetition reset") {
+    for (float repetition : {1.0F, 1.2F}) {
+        EngineConfig cfg;
+        cfg.model_spec.context_schema             = make_kv_only_schema(4, 4096);
+        cfg.model_spec.vocab_size                 = 97;
+        cfg.context_config.device_arena_bytes     = 16 * kChunkBytes;
+        cfg.scheduler.max_prefill_tokens_per_step = 4;
+        cfg.enable_decode_overlap                 = false;
+        MockExecutionBackend backend;
+        EngineCore engine(cfg, backend);
+        RequestSpec req;
+        req.prompt_tokens               = {0, 31, 32, 32, 63, 65, 96};
+        req.max_output_tokens           = 1;
+        req.sampling.repetition_penalty = repetition;
+        (void)engine.submit(std::move(req));
+        REQUIRE(engine.tick(100));
+        REQUIRE(engine.tick(200));
+        REQUIRE(backend.submitted_envelopes.size() >= 2);
+        const auto& first = backend.submitted_envelopes[0].replica_commands.at(0).work.at(0);
+        const auto& next  = backend.submitted_envelopes[1].replica_commands.at(0).work.at(0);
+        REQUIRE(first.reset_penalties);
+        REQUIRE(first.input_tokens.size() == 4);
+        if (repetition == 1.0F) {
+            CHECK(first.prompt_bitmap.empty());
+        } else {
+            CHECK(first.prompt_bitmap ==
+                  std::vector<std::uint32_t>{0x80000001U, 0x80000001U, 2U, 1U});
+        }
+        CHECK_FALSE(next.reset_penalties);
+        CHECK(next.prompt_bitmap.empty());
+    }
+}
+
 TEST_CASE("Recompute restores committed token frequencies across local and remote rows") {
     EngineConfig cfg;
     cfg.topology                          = build_topology(ParallelConfig{});

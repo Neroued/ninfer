@@ -238,6 +238,16 @@ struct GpuExecutionBackendConfig {
     bool execute_zero_source              = false;
     bool enable_step_timing               = false;
     GpuStepLifecycle* lifecycle             = nullptr; // Borrowed from the model instance.
+    // Distinct DP replicas sharing the local vocabulary group. Empty means local only.
+    std::vector<std::uint32_t> vtp_served_replicas{};
+
+    [[nodiscard]] bool is_served_replica(std::uint32_t replica) const noexcept {
+        if (vtp_served_replicas.empty()) return replica == local_replica_id;
+        for (const auto id : vtp_served_replicas) {
+            if (id == replica) return true;
+        }
+        return false;
+    }
 };
 
 struct GpuBackendStats {

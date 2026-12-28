@@ -604,6 +604,7 @@ GpuStepContext GpuExecutionBackend::step_context(FlightState& flight) {
 }
 
 void GpuExecutionBackend::handle_submit_status(FlightState& flight, StepSubmitStatus status) {
+    const bool was_awaiting  = flight.awaiting_decision;
     flight.in_progress       = status == StepSubmitStatus::InProgress;
     flight.awaiting_decision = status == StepSubmitStatus::AwaitingDecision;
     if (flight.in_progress) { return; }
@@ -613,7 +614,9 @@ void GpuExecutionBackend::handle_submit_status(FlightState& flight, StepSubmitSt
             flight.timing_end_event.record(compute_view);
             flight.timing_end_recorded = true;
         }
-        flight.decision_emitted = false;
+        // Partial peer replies keep this same decision open. Only the local
+        // replica can request its own grammar work from the engine.
+        if (!was_awaiting) flight.decision_emitted = !flight.command.needs_local_decision();
         return;
     }
 
@@ -695,11 +698,10 @@ void GpuExecutionBackend::submit_decisions(const model::DecisionBatch& batch) {
     if (const auto* failure = executor_.unrecoverable_error()) {
         throw std::runtime_error(describe_failure(*failure));
     }
-    if (!fatal_error_.empty()) { return; }
+    if (!fatal_error_.empty() || !config_.is_served_replica(batch.replica_id)) { return; }
     FlightState* target = nullptr;
     for (auto& f : flights_) {
-        if (f.active && f.command.step_id == batch.step_id &&
-            f.command.replica_id == batch.replica_id) {
+        if (f.active && f.command.step_id == batch.step_id) {
             target = &f;
             break;
         }

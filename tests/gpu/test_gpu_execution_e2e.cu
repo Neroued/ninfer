@@ -1130,6 +1130,7 @@ struct AsyncStepExecutor final : GpuStepExecutor {
     std::vector<model::StepId> dispatched;
     std::vector<std::uint32_t> cancelled;
     unsigned decision_polls       = 0;
+    std::vector<std::uint32_t> replies;
     bool hold_first_reader        = false;
     bool throw_on_progress        = false;
     mutable std::atomic<bool> hold_cancel_reader{false};
@@ -1180,6 +1181,7 @@ struct AsyncStepExecutor final : GpuStepExecutor {
     }
 
     StepSubmitStatus on_decision_batch(const GpuDecisionContext& ctx) override {
+        replies.push_back(ctx.batch.replica_id);
         CHECK(ctx.envelope == first_envelope);
         CHECK(ctx.workspace.used_bytes() == 0);
         (void)ctx.workspace.alloc_bytes(256);
@@ -1220,9 +1222,12 @@ TEST_CASE("GpuExecutionBackend orders continuations, decisions, patches and read
                h.ctx.compute_view());
 
     AsyncStepExecutor executor;
+    GpuExecutionBackendConfig config;
+    config.vtp_served_replicas = {0, 1};
     GpuExecutionBackend backend(h.ctx, h.device_arena, &h.host_arena, h.aux_pool, h.workspace,
-                                executor);
+                                executor, config);
     auto first = decode_envelope(10, 2);
+    first.replica_commands.front().split_head_decision = true;
     backend.submit_envelope(first);
     CHECK(executor.first_envelope != &first);
     first.step_id = 99;
@@ -1246,23 +1251,27 @@ TEST_CASE("GpuExecutionBackend orders continuations, decisions, patches and read
         backend.submit_envelope(second);
         terminal = StepSubmitStatus::TokensRecordedEarly;
     }
-    SUBCASE("A decision may require another decision and then asynchronous work") {
+    SUBCASE("A partial reply keeps the local decision closed while awaiting a peer") {
         executor.progress = StepSubmitStatus::AwaitingDecision;
         CHECK(backend.poll_outcomes(2).empty());
         backend.submit_envelope(second);
         CHECK(backend.poll_outcomes(3).empty());
-        for (const auto result : {StepSubmitStatus::AwaitingDecision, StepSubmitStatus::InProgress}) {
-            const auto needed = backend.poll_decisions(4);
-            REQUIRE(needed.size() == 1);
-            CHECK(needed.front().step_id == 10);
-            CHECK(backend.poll_decisions(4).empty());
-            model::DecisionBatch batch;
-            batch.step_id     = needed.front().step_id;
-            batch.flight_slot = needed.front().flight_slot;
-            executor.decision = result;
-            backend.submit_decisions(batch);
-        }
-        CHECK(executor.decision_polls == 2);
+        const auto needed = backend.poll_decisions(4);
+        REQUIRE(needed.size() == 1);
+        CHECK(needed.front().step_id == 10);
+        model::DecisionBatch batch;
+        batch.step_id     = needed.front().step_id;
+        batch.flight_slot = needed.front().flight_slot;
+        executor.decision = StepSubmitStatus::AwaitingDecision;
+        backend.submit_decisions(batch);
+        CHECK(backend.poll_decisions(4).empty());
+        CHECK(executor.decision_polls == 1);
+        executor.decision = StepSubmitStatus::InProgress;
+        batch.replica_id  = 2;
+        backend.submit_decisions(batch);
+        batch.replica_id = 1;
+        backend.submit_decisions(batch);
+        CHECK(executor.replies == std::vector<std::uint32_t>{0, 1});
         executor.progress = StepSubmitStatus::InProgress;
     }
 
@@ -1348,20 +1357,40 @@ TEST_CASE("GpuExecutionBackend queues early distributed decisions and reports co
 
     SUBCASE("Early decision arriving while InProgress is queued and applied upon AwaitingDecision") {
         AsyncStepExecutor executor;
+        GpuExecutionBackendConfig config;
+        config.vtp_served_replicas = {0, 1, 2};
         GpuExecutionBackend backend(h.ctx, h.device_arena, &h.host_arena, h.aux_pool, h.workspace,
-                                    executor);
-        backend.submit_envelope(decode_envelope(20, 1));
+                                    executor, config);
+        auto env = decode_envelope(20, 1);
+        auto& cmd = env.replica_commands.front();
+        cmd.mode = model::StepMode::SpeculativeVerify;
+        cmd.work.front().kind = model::SequenceWorkKind::SpecVerify;
+        for (unsigned i : {1U, 2U}) {
+            auto peer = env.replica_commands.front();
+            peer.replica_id = i;
+            peer.work.front().has_grammar_mask = true;
+            env.replica_commands.push_back(std::move(peer));
+        }
+        backend.submit_envelope(env);
         model::DecisionBatch early;
         early.step_id     = 20;
         early.flight_slot = 1;
+        early.replica_id  = 2;
+        early.stage       = model::DecisionStage::DraftProposal;
         // Arrives from authority rank BEFORE this rank transitions to AwaitingDecision.
-        executor.decision = StepSubmitStatus::InProgress;
+        executor.decision = StepSubmitStatus::AwaitingDecision;
         backend.submit_decisions(early);
 
-        // Transition InProgress -> AwaitingDecision immediately consumes queued decision -> InProgress.
+        // Consume the early peer reply, then wait without requesting local grammar work.
         executor.progress = StepSubmitStatus::AwaitingDecision;
         CHECK(backend.poll_outcomes(1).empty());
+        CHECK(executor.replies == std::vector<std::uint32_t>{2});
+        CHECK(backend.poll_decisions(1).empty());
         CHECK(executor.decision_polls == 0);
+        executor.decision = StepSubmitStatus::InProgress;
+        early.replica_id  = 1;
+        backend.submit_decisions(early);
+        CHECK(executor.replies == std::vector<std::uint32_t>{2, 1});
 
         // Final progress completes and emits the token.
         executor.progress = StepSubmitStatus::Completed;

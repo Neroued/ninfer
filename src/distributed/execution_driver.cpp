@@ -76,6 +76,19 @@ std::uint32_t read_u32(std::span<const std::byte> b, std::size_t& pos) {
     return v;
 }
 
+void read_mask_slice(std::span<const std::byte> bytes, std::size_t& pos, std::uint32_t origin,
+                     std::uint32_t& word_begin, std::vector<std::uint32_t>& words) {
+    const auto count = read_u32(bytes, pos);
+    if (count == 0) return;
+    if (count > (bytes.size() - pos) / sizeof(std::uint32_t)) {
+        throw std::runtime_error("distributed control frame truncated (bitmap)");
+    }
+    word_begin = origin;
+    words.resize(count);
+    std::memcpy(words.data(), bytes.data() + pos, count * sizeof(std::uint32_t));
+    pos += count * sizeof(std::uint32_t);
+}
+
 std::uint64_t read_u64(std::span<const std::byte> b, std::size_t& pos) {
     if (pos + 8U > b.size()) { throw std::runtime_error("distributed control frame truncated (u64)"); }
     std::uint64_t v = 0;
@@ -677,6 +690,11 @@ struct DistributedExecutionDriver::Impl {
         std::uint32_t dp_rank     = 0;
         std::uint32_t word_begin  = 0;
         std::uint32_t word_count  = 0;
+        std::vector<std::uint32_t> served_dp_ranks;
+
+        [[nodiscard]] bool serves_replica(std::uint32_t replica_id) const noexcept {
+            return replica_id == dp_rank || std::ranges::binary_search(served_dp_ranks, replica_id);
+        }
     };
     std::vector<RankMaskPlan> rank_mask_plans;
     std::uint32_t full_mask_words = 0;
@@ -737,7 +755,17 @@ struct DistributedExecutionDriver::Impl {
         for (std::uint32_t r = 0; r < world_size; ++r) {
             const auto& rid = topo.rank(r);
             replica_member_counts[rid.dp.rank] += 1U;
-            rank_mask_plans[r].dp_rank = rid.dp.rank;
+            auto& plan = rank_mask_plans[r];
+            plan.dp_rank = rid.dp.rank;
+            auto& served = plan.served_dp_ranks;
+            served.push_back(plan.dp_rank);
+            if (auto gid = topo.role_group("vocab_tp", r)) {
+                for (auto member : topo.group(*gid).members) {
+                    served.push_back(topo.rank(member).dp.rank);
+                }
+                std::ranges::sort(served);
+                served.erase(std::unique(served.begin(), served.end()), served.end());
+            }
         }
     }
 
@@ -1573,28 +1601,23 @@ struct DistributedExecutionDriver::Impl {
         return try_broadcast_control_locked(frame, deltas);
     }
 
-    static void slice_mask_columns(std::span<const std::uint32_t> full_mask, std::uint32_t cols,
-                                   std::uint32_t fallback_col_words, std::uint32_t word_begin,
-                                   std::uint32_t word_count, std::vector<std::byte>& out) {
-        const std::size_t cols_u = std::max<std::size_t>(1U, cols);
-        const std::size_t src_col_words =
-            (full_mask.size() >= cols_u && (full_mask.size() % cols_u) == 0U)
-                ? (full_mask.size() / cols_u)
-                : static_cast<std::size_t>(fallback_col_words);
-        append_u32(out, word_begin);
-        append_u32(out, static_cast<std::uint32_t>(cols_u * word_count));
-        for (std::size_t c = 0; c < cols_u; ++c) {
-            const std::size_t col_beg = c * src_col_words;
-            const std::size_t col_end = std::min(full_mask.size(), col_beg + src_col_words);
-            const std::size_t src_off = col_beg + word_begin;
-            const std::size_t avail =
-                (src_off < col_end) ? std::min<std::size_t>(word_count, col_end - src_off) : 0U;
-            for (std::size_t k = 0; k < avail; ++k) {
-                append_u32(out, full_mask[src_off + k]);
-            }
-            for (std::size_t k = avail; k < word_count; ++k) {
-                append_u32(out, 0U);
-            }
+    // Each bitmap in a delta is a length-prefixed sequence of shard-local words.
+    // The final shard may extend into vocabulary padding.
+    static void slice_mask_columns(std::span<const std::uint32_t> words, std::uint32_t cols,
+                                   const RankMaskPlan& plan, std::vector<std::byte>& out) {
+        if (words.empty()) {
+            append_u32(out, 0U);
+            return;
+        }
+        const auto stride = words.size() / cols;
+        const auto begin  = std::min<std::size_t>(plan.word_begin, stride);
+        const auto avail  = std::min<std::size_t>(plan.word_count, stride - begin);
+        append_u32(out, cols * plan.word_count);
+        for (std::size_t c = 0; c < cols; ++c) {
+            const auto off = out.size();
+            out.resize(off + plan.word_count * sizeof(std::uint32_t));
+            std::memcpy(out.data() + off, words.data() + c * stride + begin,
+                        avail * sizeof(std::uint32_t));
         }
     }
 
@@ -1706,65 +1729,63 @@ void DistributedExecutionDriver::submit_envelope(const model::CollectiveEnvelope
         for (auto& d : pending) updated->eplb_directives.push_back(std::move(d));
     }
     const auto& envelope = updated ? *updated : input;
-    bool any_mask = false;
+    bool any_mask = false, any_prompt_bitmap = false;
     for (const auto& rc : envelope.replica_commands) {
         for (const auto& w : rc.work) {
-            if (!w.grammar_mask.empty()) {
-                any_mask = true;
-                break;
-            }
+            any_mask |= !w.grammar_mask.empty();
+            any_prompt_bitmap |= !w.prompt_bitmap.empty();
         }
-        if (any_mask) break;
     }
 
     std::vector<std::byte> enc;
-    std::vector<std::vector<std::byte>> delta_storage;
     std::vector<engine::RankDelta> deltas;
 
-    if (any_mask && impl_->all_workers_reported_mask_plan()) {
-        // P0-4: Strip full-vocab grammar masks from shared broadcast; send exact sharded slices
-        // per worker rank (0 bytes to non-LM-head PP stages, 1/VTP to VTP ranks, DP-filtered).
+    if ((any_mask || any_prompt_bitmap) && impl_->all_workers_reported_mask_plan()) {
+        // Every vocabulary shard needs the masks of all replicas in its group.
         model::CollectiveEnvelope stripped = envelope;
         for (auto& rc : stripped.replica_commands) {
             for (auto& w : rc.work) {
                 w.grammar_mask.clear();
                 w.grammar_mask_word_begin = 0;
+                w.prompt_bitmap.clear();
+                w.prompt_bitmap_word_begin = 0;
             }
         }
         enc = engine::encode_collective_envelope(stripped);
 
-        delta_storage.reserve(impl_->worker_ranks.size());
         deltas.reserve(impl_->worker_ranks.size());
         for (std::uint32_t r : impl_->worker_ranks) {
             const auto& plan = impl_->rank_mask_plans[r];
             if (plan.word_count == 0U) continue;
             std::vector<std::byte> dbuf;
-            append_u8(dbuf, 1U); // tag 1 = Envelope grammar mask delta
+            append_u8(dbuf, 1U); // Envelope bitmaps share a shard origin.
+            append_u32(dbuf, plan.word_begin);
             const std::size_t count_off = dbuf.size();
             append_u32(dbuf, 0U);
             std::uint32_t entries = 0U;
             for (std::uint32_t ci = 0; ci < envelope.replica_commands.size(); ++ci) {
                 const auto& rc = envelope.replica_commands[ci];
-                if (rc.replica_id != plan.dp_rank) continue;
+                if (!plan.serves_replica(rc.replica_id)) continue;
                 const std::uint32_t w_cap = std::max<std::uint32_t>(1U, rc.verify_width);
                 for (std::uint32_t wi = 0; wi < rc.work.size(); ++wi) {
                     const auto& w = rc.work[wi];
-                    if (w.grammar_mask.empty()) continue;
-                    const std::uint32_t cols =
-                        (rc.mode == model::StepMode::SpeculativeVerify)
-                            ? (1U + std::min<std::uint32_t>(w.draft_budget, w_cap - 1U))
-                            : 1U;
+                    if (w.grammar_mask.empty() && w.prompt_bitmap.empty()) continue;
+                    const auto full_words = impl_->full_mask_words != 0U
+                                                ? impl_->full_mask_words
+                                                : w.prompt_bitmap.size();
+                    const auto cols = full_words && w.grammar_mask.size() >= full_words
+                                          ? static_cast<std::uint32_t>(w.grammar_mask.size() / full_words)
+                                          : 1U + std::min(w.draft_budget, w_cap - 1U);
                     append_u32(dbuf, ci);
                     append_u32(dbuf, wi);
-                    Impl::slice_mask_columns(w.grammar_mask, cols, impl_->full_mask_words,
-                                             plan.word_begin, plan.word_count, dbuf);
+                    Impl::slice_mask_columns(w.grammar_mask, cols, plan, dbuf);
+                    Impl::slice_mask_columns(w.prompt_bitmap, 1U, plan, dbuf);
                     ++entries;
                 }
             }
             if (entries > 0U) {
                 std::memcpy(dbuf.data() + count_off, &entries, sizeof(entries));
-                delta_storage.push_back(std::move(dbuf));
-                deltas.push_back(engine::RankDelta{r, delta_storage.back()});
+                deltas.push_back({r, std::move(dbuf)});
             }
         }
     } else {
@@ -1833,7 +1854,6 @@ void DistributedExecutionDriver::submit_decisions(const model::DecisionBatch& ba
     }
 
     std::vector<std::byte> enc;
-    std::vector<std::vector<std::byte>> delta_storage;
     std::vector<engine::RankDelta> deltas;
 
     if (any_mask && impl_->all_workers_reported_mask_plan()) {
@@ -1844,13 +1864,13 @@ void DistributedExecutionDriver::submit_decisions(const model::DecisionBatch& ba
         }
         enc = engine::encode_decision_batch(stripped);
 
-        delta_storage.reserve(impl_->worker_ranks.size());
         deltas.reserve(impl_->worker_ranks.size());
         for (std::uint32_t r : impl_->worker_ranks) {
             const auto& plan = impl_->rank_mask_plans[r];
-            if (plan.word_count == 0U || plan.dp_rank != batch.replica_id) continue;
+            if (plan.word_count == 0U || !plan.serves_replica(batch.replica_id)) continue;
             std::vector<std::byte> dbuf;
-            append_u8(dbuf, 2U); // tag 2 = DecisionBatch grammar mask delta
+            append_u8(dbuf, 2U); // DecisionBatch grammar mask delta
+            append_u32(dbuf, plan.word_begin);
             const std::size_t count_off = dbuf.size();
             append_u32(dbuf, 0U);
             std::uint32_t entries = 0U;
@@ -1860,14 +1880,12 @@ void DistributedExecutionDriver::submit_decisions(const model::DecisionBatch& ba
                 const std::uint32_t cols =
                     static_cast<std::uint32_t>(inp.approved_drafts.size()) + 1U;
                 append_u32(dbuf, ii);
-                Impl::slice_mask_columns(inp.grammar_mask, cols, impl_->full_mask_words,
-                                         plan.word_begin, plan.word_count, dbuf);
+                Impl::slice_mask_columns(inp.grammar_mask, cols, plan, dbuf);
                 ++entries;
             }
             if (entries > 0U) {
                 std::memcpy(dbuf.data() + count_off, &entries, sizeof(entries));
-                delta_storage.push_back(std::move(dbuf));
-                deltas.push_back(engine::RankDelta{r, delta_storage.back()});
+                deltas.push_back({r, std::move(dbuf)});
             }
         }
     } else {
@@ -2408,20 +2426,14 @@ int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionB
                     std::size_t pos = 0;
                     const std::uint8_t tag = read_u8(db, pos);
                     if (tag == 1U) {
-                        const std::uint32_t entries = read_u32(db, pos);
+                        const auto origin  = read_u32(db, pos);
+                        const auto entries = read_u32(db, pos);
                         for (std::uint32_t e = 0; e < entries; ++e) {
-                            const std::uint32_t ci = read_u32(db, pos);
-                            const std::uint32_t wi = read_u32(db, pos);
-                            const std::uint32_t wb = read_u32(db, pos);
-                            const std::uint32_t nw = read_u32(db, pos);
-                            std::vector<std::uint32_t> words(nw);
-                            for (std::uint32_t k = 0; k < nw; ++k) { words[k] = read_u32(db, pos); }
-                            if (ci < env.replica_commands.size() &&
-                                wi < env.replica_commands[ci].work.size()) {
-                                auto& w                   = env.replica_commands[ci].work[wi];
-                                w.grammar_mask_word_begin = wb;
-                                w.grammar_mask            = std::move(words);
-                            }
+                            const auto ci = read_u32(db, pos);
+                            const auto wi = read_u32(db, pos);
+                            auto& w = env.replica_commands.at(ci).work.at(wi);
+                            read_mask_slice(db, pos, origin, w.grammar_mask_word_begin, w.grammar_mask);
+                            read_mask_slice(db, pos, origin, w.prompt_bitmap_word_begin, w.prompt_bitmap);
                         }
                     }
                 }
@@ -2461,18 +2473,12 @@ int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionB
                     std::size_t pos = 0;
                     const std::uint8_t tag = read_u8(db, pos);
                     if (tag == 2U) {
-                        const std::uint32_t entries = read_u32(db, pos);
+                        const auto origin  = read_u32(db, pos);
+                        const auto entries = read_u32(db, pos);
                         for (std::uint32_t e = 0; e < entries; ++e) {
-                            const std::uint32_t ii = read_u32(db, pos);
-                            const std::uint32_t wb = read_u32(db, pos);
-                            const std::uint32_t nw = read_u32(db, pos);
-                            std::vector<std::uint32_t> words(nw);
-                            for (std::uint32_t k = 0; k < nw; ++k) { words[k] = read_u32(db, pos); }
-                            if (ii < batch.inputs.size()) {
-                                auto& inp                   = batch.inputs[ii];
-                                inp.grammar_mask_word_begin = wb;
-                                inp.grammar_mask            = std::move(words);
-                            }
+                            auto& inp = batch.inputs.at(read_u32(db, pos));
+                            read_mask_slice(db, pos, origin, inp.grammar_mask_word_begin,
+                                            inp.grammar_mask);
                         }
                     }
                 }

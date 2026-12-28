@@ -344,6 +344,142 @@ TEST_CASE("ProcessLauncher + ShmControlBus + NodeProxy SIGKILL fault injection &
     CHECK(shm_leftovers == 0);
 }
 
+TEST_CASE("Vocab groups receive peer prompt and grammar shards at submission and decision time") {
+    struct Backend final : model::ExecutionBackend {
+        std::promise<void> ready;
+        std::vector<model::CollectiveEnvelope> envelopes;
+        std::promise<model::DecisionBatch> decision;
+        void on_refit_weights(std::uint64_t) override { ready.set_value(); }
+        void submit_envelope(const model::CollectiveEnvelope& env) override {
+            envelopes.push_back(env);
+        }
+        void submit_decisions(const model::DecisionBatch& batch) override {
+            decision.set_value(batch);
+        }
+        std::vector<model::StepOutcome> poll_outcomes(std::uint64_t) override { return {}; }
+    };
+    struct Geometry {
+        std::uint32_t dp, tp, vtp;
+    };
+    for (const auto [dp, tp, vtp] : {Geometry{4, 2, 8}, Geometry{8, 1, 8}, Geometry{8, 1, 4}}) {
+        CAPTURE(dp);
+        CAPTURE(tp);
+        CAPTURE(vtp);
+        model::ParallelConfig pc;
+        pc.dp_size       = dp;
+        pc.tp_size       = tp;
+        pc.vocab_tp_size = vtp;
+        const auto topo = model::build_topology(pc);
+        std::vector<Backend> ranks(topo.world_size());
+        const std::vector<std::uint32_t> remote{1, 2, 3, 4, 5, 6, 7};
+        engine::ShmControlConfig sc;
+        sc.rank_count = remote.size();
+        engine::ShmControlBus shm(sc);
+        engine::HierarchicalControlBus bus(topo.world_size(), &shm, remote, nullptr, {});
+        std::atomic<bool> stop{false};
+        std::vector<std::jthread> workers;
+        for (auto r : remote) {
+            workers.emplace_back([&, r, fds = shm.take_worker_fds(r - 1)](std::stop_token token) {
+                std::stop_callback finish(token, [&] { stop = true; });
+                model::ModelRuntimeDescriptor desc;
+                desc.topology              = topo;
+                desc.rank                  = r;
+                desc.local_mask_word_begin = topo.rank(r).vocab_tp.rank * 2;
+                desc.local_mask_word_count = 2;
+                engine::ShmControlWorker worker(fds);
+                (void)run_rank_worker_loop(worker, ranks[r], stop, &desc);
+            });
+        }
+        DistributedExecutionDriver driver(topo, ranks[0], bus, remote);
+        // A control round trip ensures every worker has announced its shard before submission.
+        driver.on_refit_weights(1);
+        for (auto r : remote) {
+            REQUIRE(ranks[r].ready.get_future().wait_for(std::chrono::seconds(2)) ==
+                    std::future_status::ready);
+        }
+        CHECK(driver.poll_decisions(0).empty());
+
+        model::CollectiveEnvelope env;
+        env.step_id = 1;
+        for (unsigned replica = 0; replica < dp; ++replica) {
+            auto& cmd      = env.replica_commands.emplace_back();
+            cmd.step_id    = env.step_id;
+            cmd.replica_id = replica;
+            cmd.mode       = model::StepMode::Prefill;
+            auto& row      = cmd.work.emplace_back();
+            row.reset_penalties             = true;
+            row.sampling.repetition_penalty = 1.1F;
+            for (unsigned i = 0; i < vtp * 2; ++i)
+                row.prompt_bitmap.push_back(100 * replica + i);
+        }
+        driver.submit_envelope(env);
+        env.step_id = 2;
+        for (auto& cmd : env.replica_commands) {
+            cmd.step_id = env.step_id;
+            cmd.mode = model::StepMode::SpeculativeVerify;
+            cmd.verify_width = 4;
+            auto& row = cmd.work.front();
+            row.has_grammar_mask = true;
+            row.draft_budget = 1;
+            for (unsigned i = 0; i < vtp * 4; ++i)
+                row.grammar_mask.push_back(1000 + 100 * cmd.replica_id + i);
+        }
+        driver.submit_envelope(env);
+        model::DecisionBatch batch;
+        batch.step_id = env.step_id;
+        batch.replica_id = 0;
+        auto& input = batch.inputs.emplace_back();
+        input.approved_drafts = {3};
+        input.mask_active = true;
+        input.grammar_mask = env.replica_commands.front().work.front().grammar_mask;
+        driver.submit_decisions(batch);
+
+        for (auto r : remote) {
+            CAPTURE(r);
+            auto decision = ranks[r].decision.get_future();
+            REQUIRE(decision.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
+            const auto offset = topo.rank(r).vocab_tp.rank * 2;
+            const auto grammar = [&](unsigned replica) {
+                const auto start = 1000 + 100 * replica + offset;
+                return std::vector<std::uint32_t>{start, start + 1, start + 2 * vtp,
+                                                  start + 2 * vtp + 1};
+            };
+            const auto& received = ranks[r].envelopes;
+            REQUIRE(received.size() == 2);
+            for (const auto& packet : received) {
+                REQUIRE(packet.replica_commands.size() == dp);
+                for (const auto& cmd : packet.replica_commands) {
+                    const auto replica = cmd.replica_id;
+                    REQUIRE(cmd.work.size() == 1);
+                    const auto& row = cmd.work.front();
+                    if (r / vtp != (replica * tp) / vtp) {
+                        CHECK(row.prompt_bitmap.empty());
+                        CHECK(row.grammar_mask.empty());
+                        continue;
+                    }
+                    CHECK(row.prompt_bitmap_word_begin == offset);
+                    CHECK(row.prompt_bitmap == std::vector<std::uint32_t>{
+                        100 * replica + offset, 100 * replica + offset + 1});
+                    if (packet.step_id == 1) {
+                        CHECK(row.grammar_mask.empty());
+                    } else {
+                        CHECK(row.grammar_mask_word_begin == offset);
+                        CHECK(row.grammar_mask == grammar(replica));
+                    }
+                }
+            }
+            auto answer = decision.get();
+            REQUIRE(answer.inputs.size() == 1);
+            if (r < vtp) {
+                CHECK(answer.inputs[0].grammar_mask_word_begin == offset);
+                CHECK(answer.inputs[0].grammar_mask == grammar(0));
+            } else {
+                CHECK(answer.inputs[0].grammar_mask.empty());
+            }
+        }
+    }
+}
+
 TEST_CASE("Distributed CP workers apply their own state bindings and arena ranges") {
     struct Backend final : model::ExecutionBackend {
         std::promise<model::StepCommand> command;

@@ -56,8 +56,46 @@ struct Scratch {
         : buf(0, std::max<std::size_t>(256, bytes)), ws(buf.span()) {}
 };
 
-// Opt in with NINFER_SAMPLING_BENCH=all. The same graph timing and cold operand protocol
-// as bench/ops/base applies to both formats, with a fresh 256 MiB sweep before each sample.
+TEST_CASE("Draft top-1 reduces unsigned keys in rank order and ignores inactive rows") {
+    DeviceContext dev(0);
+    const auto exec     = dev.compute_view();
+    constexpr int batch = 37;
+    Data<int> result(batch);
+    auto out = result.view(DType::I32, {batch});
+    for (int ranks = 1; ranks <= 16; ++ranks) {
+        CAPTURE(ranks);
+        std::vector<std::uint64_t> keys(batch * ranks);
+        std::vector<int> expected(batch), live(batch);
+        for (int b = 0; b < batch; ++b) {
+            live[b]          = b % 4 != 1;
+            const int winner = b % ranks;
+            for (int r = 0; r < ranks; ++r) {
+                // Mix negative-only columns, ties and scores spanning the sign bit.
+                // On ties the smallest ID is deliberately in the final rank.
+                const float score =
+                    b % 3 == 0 ? 2.F : (r == winner ? (b % 3 == 1 ? 1.F : -1.F) : -4.F);
+                const int id        = 100 * (ranks - r) + b;
+                keys[r * batch + b] = pack_candidate_order_key(score, id);
+            }
+            expected[b] = 100 * (b % 3 == 0 ? 1 : ranks - winner) + b;
+        }
+        Data<std::uint64_t> input(keys);
+        Data<int> flags(live);
+        const auto candidates = input.view(DType::I64, {1, 1, batch, ranks});
+        reduce_top1_candidates(candidates, {}, out, exec);
+        CHECK(result.get() == expected);
+        for (int b = 0; b < batch; ++b) {
+            if (live[b]) continue;
+            for (int r = 0; r < ranks; ++r) keys[r * batch + b] = 0;
+            expected[b] = 0;
+        }
+        input.set(keys);
+        reduce_top1_candidates(candidates, flags.view(DType::I32, {batch}), out, exec);
+        CHECK(result.get() == expected);
+    }
+}
+
+// Opt in with NINFER_SAMPLING_BENCH=all for cold graph timing.
 TEST_CASE("Unified sampling cold roofline" * doctest::skip(!std::getenv("NINFER_SAMPLING_BENCH"))) {
     using namespace ninfer::ops::bench;
     const auto* requested         = std::getenv("NINFER_SAMPLING_BENCH");
@@ -71,14 +109,9 @@ TEST_CASE("Unified sampling cold roofline" * doctest::skip(!std::getenv("NINFER_
     auto exec = dev.compute_view();
     L2FlushContext flush(dev, 256ULL << 20);
     MeasureConfig cfg{.warmup = 5, .repeat = p95 ? 129 : spike ? 9 : 21};
-    constexpr const char* modes[]{"PureGreedy",
-                                  "Kc64_NoPen",
-                                  "Kc64_PresBitmap",
-                                  "Kc64_FreqBitmap",
-                                  "Kc64_RepPromptOutput",
-                                  "Kc64_LogprobsUnclipped",
-                                  "LegacyK20",
-                                  "LegacyI32"};
+    constexpr const char* modes[]{"PureGreedy",           "Kc64_NoPen",
+                                  "Kc64_PresBitmap",      "Kc64_FreqBitmap",
+                                  "Kc64_RepPromptOutput", "Kc64_LogprobsUnclipped"};
     const std::pair<int, int> shapes[]{{1, 1}, {1, 8}, {8, 1}, {32, 1}, {32, 6}, {32, 8}};
     for (int v : {248320, 154880, 77440, 9680}) {
         if (filter == "tail" && v != 248320 && v != 9680) { continue; }
@@ -97,14 +130,13 @@ TEST_CASE("Unified sampling cold roofline" * doctest::skip(!std::getenv("NINFER_
             std::vector<std::uint16_t> logits(v * n);
             for (auto& x : logits) { x = common::float_to_bf16_bits_rn(normal(rng)); }
             std::vector<unsigned> bits(b * words), prompt(b * words);
-            std::vector<int> old(b * v), drafts(b * w);
+            std::vector<int> drafts(b * w);
             std::vector<std::uint16_t> counts(b * v);
             for (int i = 0; i < b; ++i) {
                 for (int j = 0; j < 2048; ++j) {
                     const int id = rng() % v;
                     bits[i * words + id / 32] |= 1U << (id % 32);
                     counts[i * v + id]++;
-                    old[i * v + id]++;
                     const int p = rng() % v;
                     prompt[i * words + p / 32] |= 1U << (p % 32);
                 }
@@ -112,17 +144,13 @@ TEST_CASE("Unified sampling cold roofline" * doctest::skip(!std::getenv("NINFER_
             for (int& id : drafts) { id = rng() % v; }
             Data<std::uint16_t> dz(logits), dc(counts);
             Data<unsigned> db(bits), dp(prompt);
-            Data<int> dlegacy(old), dd(drafts);
+            Data<int> dd(drafts);
             Data<Summary> ds(n);
             Data<Row> dr(b);
-            Data<SamplingConfig> dcfg(b);
             Tensor x         = dz.view(DType::BF16, {v, w, b});
             Tensor draft     = w == 1 ? Tensor{} : dd.view(DType::I32, {w - 1, b});
             Tensor summaries = ds.view(DType::I64, {68, w, b});
-            Tensor keys      = ds.view(DType::I64, {21, w, b});
-            const auto fmt   = CandidateFormat::KeysWithLse;
-            Scratch ws(std::max(vocab_reduce_shards_workspace_bytes(v, n),
-                                vocabulary_candidates_workspace_capacity_bytes(v, n, 20, fmt)));
+            Scratch ws(vocab_reduce_shards_workspace_bytes(v, n));
             const ShardedPenaltyTable table{db.ptr(), dp.ptr(), dc.ptr(), 0, v, words, b, 0};
             const auto read = flush.wake_clocks(dev);
             std::printf("READ,%d,%d,%d,%.2f\n", v, b, w, read);
@@ -133,8 +161,8 @@ TEST_CASE("Unified sampling cold roofline" * doctest::skip(!std::getenv("NINFER_
                             s.median_us, bw, 100 * bw / read, s.min_us, s.p95_us);
                 std::fflush(stdout);
             };
-            for (int mode = 0; mode < (steady ? 6 : 8); ++mode) {
-                if (p95 && mode != 2 && mode != 7) { continue; }
+            for (int mode = 0; mode < 6; ++mode) {
+                if (p95 && mode != 2) { continue; }
                 if (filter == "presence" && mode != 2) { continue; }
                 if (filter == "profile" && mode != 1) { continue; }
                 if (filter == "logprobs" && mode != 5) { continue; }
@@ -142,7 +170,6 @@ TEST_CASE("Unified sampling cold roofline" * doctest::skip(!std::getenv("NINFER_
                 if (filter == "repetition" && mode != 4) { continue; }
                 if (filter == "greedy" && mode != 0) { continue; }
                 std::vector<Row> rows(b);
-                std::vector<SamplingConfig> legacy(b);
                 for (int i = 0; i < b; ++i) {
                     auto& r        = rows[i];
                     r.temperature  = mode ? 0.8f : 0;
@@ -165,14 +192,8 @@ TEST_CASE("Unified sampling cold roofline" * doctest::skip(!std::getenv("NINFER_
                         r.flags |= Row::kFlagWantLogprobs;
                         r.logprob_top_k = 20;
                     }
-                    legacy[i].temperature = r.temperature;
-                    if (mode == 7) {
-                        legacy[i].presence_penalty = 1.5f;
-                        legacy[i].token_counts     = dlegacy.ptr() + i * v;
-                    }
                 }
                 dr.set(rows);
-                dcfg.set(legacy);
                 // Count unique cold input bytes. All W columns share one history per row.
                 double bytes = 2.0 * v * n;
                 if (mode >= 2 && mode <= 4) { bytes += 4.0 * words * b * (mode == 4 ? 2 : 1); }
@@ -180,15 +201,9 @@ TEST_CASE("Unified sampling cold roofline" * doctest::skip(!std::getenv("NINFER_
                     bytes += 2.0 * std::count_if(counts.begin(), counts.end(),
                                                  [](auto x) { return x != 0; });
                 }
-                if (mode == 7) { bytes += 4.0 * v * b; }
                 record(modes[mode], bytes, [&] {
-                    if (mode >= 6) {
-                        vocabulary_candidates(x, 0, v, dcfg.ptr(), {}, draft, fmt, keys, ws.ws,
-                                              exec);
-                    } else {
-                        vocab_reduce_shards(x, 0, v, dr.ptr(), {}, draft, {}, {}, Purpose::Decode,
-                                            table, {}, summaries, ws.ws, exec);
-                    }
+                    vocab_reduce_shards(x, 0, v, dr.ptr(), {}, draft, {}, {}, Purpose::Decode,
+                                        table, {}, summaries, ws.ws, exec);
                 });
             }
             if (spike || p95) { continue; }

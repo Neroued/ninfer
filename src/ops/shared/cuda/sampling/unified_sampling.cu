@@ -1167,10 +1167,12 @@ __global__ void sample_columns(Requests a, std::uint8_t* flags) {
     if (t <= c.extent) { answer = summarize(a, c, list, s); }
     int last = 0;
     if constexpr (Verify) {
-        __shared__ bool stop[32], tail[32];
+        __shared__ unsigned char stop[32];
+        __shared__ bool tail[32];
         __shared__ int terminal;
         if (!lane) {
-            stop[t] = !answer.accepted;
+            // Empty grammar support emits the sentinel but licenses no terminal token.
+            stop[t] = answer.token < 0 ? 2 : !answer.accepted;
             tail[t] = answer.tail;
         }
         __syncthreads();
@@ -1186,7 +1188,7 @@ __global__ void sample_columns(Requests a, std::uint8_t* flags) {
             }
             if (!lane) {
                 terminal      = __ffs(failures) - 1;
-                out.counts[b] = terminal + 1;
+                out.counts[b] = terminal + (stop[terminal] != 2);
             }
         }
         __syncthreads();
@@ -1537,7 +1539,7 @@ __global__ void exact_tail(Vocab vocab, Requests a, const std::uint8_t* flags) {
         const bool stop = !result.accepted;
         if (!tid) {
             a.out.tokens[c.index] = result.token;
-            if (Verify && stop) { a.out.counts[b] = t + 1; }
+            if (Verify && stop) { a.out.counts[b] = t + (result.token >= 0); }
         }
         if (tid < 32 && (r.flags & Row::kFlagWantLogprobs)) {
             write_lp(a.out, c.index, r.logprob_top_k, summary.keys[tid], result.score,

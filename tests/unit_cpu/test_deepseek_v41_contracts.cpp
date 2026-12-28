@@ -1045,11 +1045,11 @@ TEST_CASE("dsv41: sample_proposal_candidates CPU reference & vision_unfold_3x3 C
         gathered[static_cast<std::size_t>(r * K_in + idx)] =
             pack_candidate_order_key(static_cast<float>(std::log(q_probs[i])), i);
     }
-    SamplingConfig cfg{};
+    SamplingRowDesc cfg{};
     cfg.temperature = 1.0F;
     cfg.top_k       = 20;
     cfg.seed        = 5555ULL;
-    const std::array<SamplingConfig, 1> cfgs = {cfg};
+    const std::array<SamplingRowDesc, 1> cfgs = {cfg};
     const std::array<std::int32_t, 1> pos    = {42};
     std::array<std::int64_t, 4> hist         = {0, 0, 0, 0};
     constexpr int kTrials                    = 20000;

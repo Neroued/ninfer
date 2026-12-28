@@ -363,12 +363,12 @@ ExactAcceptResult reference_accept_exact_f64(
 
 SampleProposalHostResult reference_sample_proposal_f64(
     std::span<const std::uint64_t> gathered_keys, std::int32_t k_in, std::int32_t batch_size,
-    std::int32_t ranks, CandidateFormat format, std::span<const SamplingConfig> configs,
+    std::int32_t ranks, CandidateFormat format, std::span<const SamplingRowDesc> rows,
     std::span<const std::int32_t> base_positions, std::span<const std::uint64_t> step_nonces,
     std::int32_t step_index, std::span<const std::int32_t> live_rows, std::int32_t k_q) {
     const std::int32_t has_lse = (format != CandidateFormat::Keys) ? 1 : 0;
     const std::int32_t cap     = k_in - has_lse;
-    if (cap <= 0 || cap > kSamplerCandidateCap || batch_size <= 0 || ranks <= 0 || ranks > 16 ||
+    if (cap <= 0 || cap > kMarkovProposalCandidates || batch_size <= 0 || ranks <= 0 || ranks > 16 ||
         k_q < cap || step_index < 0) {
         throw std::invalid_argument("reference_sample_proposal_f64: invalid dimensions");
     }
@@ -379,10 +379,10 @@ SampleProposalHostResult reference_sample_proposal_f64(
 
     for (std::int32_t b = 0; b < batch_size; ++b) {
         if (!live_rows.empty() && live_rows[static_cast<std::size_t>(b)] == 0) { continue; }
-        const bool has_cfg = !configs.empty();
-        const SamplingConfig cfg = has_cfg ? configs[static_cast<std::size_t>(b)] : SamplingConfig{};
-        const bool greedy        = !has_cfg || !(cfg.temperature > 0.0F);
-        int limit                = greedy ? 1 : kSamplerCandidateCap;
+        const bool has_cfg        = !rows.empty();
+        const SamplingRowDesc cfg = has_cfg ? rows[static_cast<std::size_t>(b)] : SamplingRowDesc{};
+        const bool greedy         = !has_cfg || !(cfg.temperature > 0.0F);
+        int limit                 = greedy ? 1 : kMarkovProposalCandidates;
         if (!greedy && cfg.top_k > 0 && cfg.top_k < limit) { limit = cfg.top_k; }
         limit = std::min(limit, cap);
 

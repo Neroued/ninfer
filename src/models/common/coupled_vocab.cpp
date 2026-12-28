@@ -264,8 +264,8 @@ void CoupledVocabExecutor::propose_top1(const Tensor& hidden, const Weight& lm_h
         ranks > 1 ? workspace.alloc_tensor(DType::I64, {1, input.ne[1]}) : keys.view({1, b});
     ops::linear_candidates(input, lm_head, local, top1_spec(cfg_), cfg_.policy, workspace, exec);
     if (ranks > 1) exchange(cfg_, local, keys, exec);
-    ops::sample_vocabulary_candidates(keys, nullptr, logical_positions, ops::SamplePurpose::Decode,
-                                      out_tokens, Tensor{}, live_rows, exec);
+    (void)logical_positions;
+    ops::reduce_top1_candidates(keys, live_rows, out_tokens, exec);
 }
 
 std::size_t CoupledVocabExecutor::markov_workspace_bytes(const CoupledVocabConfig& cfg) {

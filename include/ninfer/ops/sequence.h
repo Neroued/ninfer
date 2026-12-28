@@ -12,7 +12,6 @@ class ExecutionView;
 
 namespace ninfer::ops {
 
-struct SamplingConfig;
 struct SamplingRowDesc;
 struct ShardedPenaltyTable;
 
@@ -118,20 +117,6 @@ void device_lookahead_publish_and_advance(
 void resolve_prev_tokens(const Tensor& host_tokens, const Tensor& last_tokens_by_row,
                          const Tensor& table_rows, const Tensor& use_gpu_prev, Tensor& out_tokens,
                          const ExecutionView& exec);
-
-// Graph-safe step token commit (Decode W=1 or SpeculativeVerify W>=2):
-//   For each live row b (live_rows[b] != 0):
-//     cnt = licensed_counts.data ? licensed_counts[b] : 1
-//     last_tokens_by_row[table_rows[b]] = licensed_tokens[cnt - 1, b]
-//     optional commit_col_out[b]   = cnt - 1 (inactive => -1)
-//     optional accept_count_out[b] = max(0, cnt - 1) (inactive => 0)
-//     optional token_counts[tok, table_rows[b]] += 1 for j in [0, cnt)
-// When count_rows is supplied, update only rows with a bound penalty histogram.
-void commit_row_tokens(const Tensor& licensed_tokens, const Tensor& licensed_counts,
-                       const Tensor& table_rows, const Tensor& live_rows,
-                       Tensor& last_tokens_by_row, Tensor token_counts, Tensor commit_col_out,
-                       Tensor accept_count_out, const ExecutionView& exec,
-                       const SamplingConfig* count_rows = nullptr);
 
 // Graph-safe unified token commit + sharded penalty update (or cross-replica commit pack).
 //   licensed_tokens:    contiguous Device I32 [W, B] (or [B] for W = 1)

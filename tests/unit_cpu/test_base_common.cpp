@@ -63,8 +63,11 @@ TEST_CASE("Wave 1B/1C pure-CPU contracts: views, rope, kv_cache, reduction, samp
     RopeSpec rspec{};
     CHECK(rspec.layout == RopeLayout::SplitHalf);
     CHECK(rspec.attention_scale == doctest::Approx(1.0F));
-    SamplingMask mask{};
-    CHECK(mask.vocab_begin == 0);
+    ShardedGrammarMaskTable mask{};
+    CHECK(mask.vocab_origin == 0);
+    CHECK(mask.empty());
+    SamplingRowDesc row_desc{};
+    CHECK(sizeof(row_desc) == 96);
     LookaheadDeviceControl ctrl{};
     CHECK(sizeof(ctrl) == 16);
 }

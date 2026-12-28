@@ -94,7 +94,7 @@ struct SampleProposalHostResult {
 
 SampleProposalHostResult reference_sample_proposal_f64(
     std::span<const std::uint64_t> gathered_keys, std::int32_t k_in, std::int32_t batch_size,
-    std::int32_t ranks, CandidateFormat format, std::span<const SamplingConfig> configs,
+    std::int32_t ranks, CandidateFormat format, std::span<const SamplingRowDesc> rows,
     std::span<const std::int32_t> base_positions, std::span<const std::uint64_t> step_nonces,
     std::int32_t step_index, std::span<const std::int32_t> live_rows, std::int32_t k_q);
 

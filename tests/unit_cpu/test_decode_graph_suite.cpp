@@ -54,26 +54,40 @@ TEST_CASE("Frozen and full decode graph caches replay hits and execute misses ea
     }
 }
 
-TEST_CASE("Sampling policy bypasses cold heads even before freezing and keeps proposals") {
+TEST_CASE("All warmed decode phases replay across changes to sampling inputs") {
+    using namespace models::common;
+    DecodeGraphSuite suite;
+    ExecutionView exec;
+    int input = 1, output = 0;
+    const auto phases = {GraphPhaseKind::SplitBody, GraphPhaseKind::SplitHead,
+                             GraphPhaseKind::SpecProposal, GraphPhaseKind::SpecTarget,
+                             GraphPhaseKind::SpecDecision, GraphPhaseKind::SpecTargetWithDecision};
+    for (auto phase : phases) {
+        CHECK(suite.run_phase({.phase = phase}, exec, [&] { output += input; }));
+    }
+    CHECK(suite.cached_entries() == phases.size());
+    suite.freeze();
+    input = 2;
+    for (auto phase : phases) {
+        CHECK_FALSE(suite.run_phase({.phase = phase}, exec, [] { FAIL("unexpected eager call"); }));
+    }
+    CHECK(output == 3 * static_cast<int>(phases.size()));
+    CHECK(suite.cold_eager_fallbacks() == 0);
+}
+
+TEST_CASE("Eager light heads leave proposal graphs enabled") {
     using namespace models::common;
     DecodeGraphSuite suite;
     ExecutionView exec;
     int calls = 0;
-    for (auto phase : {GraphPhaseKind::SplitHead, GraphPhaseKind::SpecDecision}) {
-        DecodeGraphKey key{.sampling_path = SamplingPathKind::CandidateLogprob, .phase = phase};
-        CHECK_FALSE(suite.run_phase(key, exec, [&] { ++calls; }));
-        CHECK_FALSE(suite.has_phase(key));
-    }
-    CHECK(suite.cold_eager_fallbacks() == 2);
     suite.set_eager_light_heads(true);
     for (auto phase : {GraphPhaseKind::SplitHead, GraphPhaseKind::SpecDecision}) {
         CHECK_FALSE(suite.run_phase({.phase = phase}, exec, [&] { ++calls; }));
     }
-    CHECK(calls == 4);
+    CHECK(calls == 2);
     CHECK(suite.cached_entries() == 0);
-    suite.freeze();
-    suite.unfreeze();
     CHECK(suite.run_phase({.phase = GraphPhaseKind::SpecProposal}, exec, [] {}));
     CHECK(suite.cached_entries() == 1);
+    CHECK(suite.cold_eager_fallbacks() == 0);
 }
 } // namespace ninfer

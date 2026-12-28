@@ -7,9 +7,8 @@ bool DecodeGraphSuite::run_phase(const DecodeGraphKey& key, const ExecutionView&
     const bool body = is_body_phase(key.phase);
     const bool light = key.phase == GraphPhaseKind::SplitHead ||
                        key.phase == GraphPhaseKind::SpecDecision;
-    if (light && (eager_light_heads_ || key.sampling_path == SamplingPathKind::CandidateLogprob)) {
+    if (light && eager_light_heads_) {
         fn();
-        if (key.sampling_path == SamplingPathKind::CandidateLogprob) ++cold_eager_fallbacks_;
         return false;
     }
     if (const auto it = graphs_.find(key); it != graphs_.end()) {

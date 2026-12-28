@@ -295,10 +295,8 @@ void cap_memory_spec_to_budget(GraphCaptureMemorySpec& spec, std::uint32_t budge
     trim(spec.segmented_layer_graphs);
 }
 
-GraphCapturePlan enumerate_graphs(const GraphCaptureInputs& in, const GraphCapturePolicy& policy,
-                                  bool extra_heads) {
+GraphCapturePlan enumerate_graphs(const GraphCaptureInputs& in, const GraphCapturePolicy& policy) {
     GraphCapturePlan plan{};
-    plan.warmup_extra_heads = extra_heads && !in.device.prefer_eager_light_heads;
     auto& spec              = plan.memory;
     const auto& cfg         = in.config;
     const auto& rank        = in.topology.rank(cfg.rank);
@@ -316,8 +314,7 @@ GraphCapturePlan enumerate_graphs(const GraphCaptureInputs& in, const GraphCaptu
     const bool handoff =
         placement == model::NgramPlacement::Host || placement == model::NgramPlacement::Disk;
     const bool host = placement == model::NgramPlacement::Host;
-    const std::uint32_t sampling_paths =
-        in.device.prefer_eager_light_heads ? 0U : (extra_heads ? 2U : 1U);
+    const std::uint32_t sampling_paths = in.device.prefer_eager_light_heads ? 0U : 1U;
 
     std::uint32_t split_trunks = 0;
     auto add_batch = [&](std::uint32_t bucket, std::uint32_t width) {
@@ -326,11 +323,10 @@ GraphCapturePlan enumerate_graphs(const GraphCaptureInputs& in, const GraphCaptu
             host && in.owns_ngram_table && !verify && bucket <= kInlineHostMaxTokens;
         const bool fused =
             inline_ngram && fuse_inline_ngram_head(pipeline, coupled, in.owns_lm_head, in.device);
-        plan.batches.push_back({bucket, width, false, false});
+        plan.batches.push_back({bucket, width, false});
         if (fused) {
-            plan.batches.push_back({bucket, width, true, false});
-            // The masked pass also captures a shared body for deferred decisions and logprobs.
-            spec.full_trunk_graphs += 3U;
+            // The fused decode and the body for deferred decisions share one warmup batch.
+            spec.full_trunk_graphs += 2U;
             return;
         }
         if (offload) {
@@ -342,9 +338,8 @@ GraphCapturePlan enumerate_graphs(const GraphCaptureInputs& in, const GraphCaptu
         }
         if (in.owns_lm_head) spec.lightweight_head_graphs += sampling_paths;
         if (verify) {
-            // Two sampling paths capture SpecTargetWithDecision in addition to the shared
-            // target used for deferred decisions. Zero-source batches use only their own body.
-            if (policy.inline_spec_decision && in.owns_lm_head) spec.full_trunk_graphs += 2U;
+            // Inline verification needs one additional target graph per shape.
+            if (policy.inline_spec_decision && in.owns_lm_head) ++spec.full_trunk_graphs;
             // Proposal also resolves the anchor on non-head stages. Offloaded MTP runs it eagerly.
             if (!(offload && mtp)) ++spec.lightweight_head_graphs;
             if (pipeline && !in.device.prefer_eager_light_heads) ++spec.lightweight_head_graphs;
@@ -353,7 +348,7 @@ GraphCapturePlan enumerate_graphs(const GraphCaptureInputs& in, const GraphCaptu
         // The decode backend can vary by layer. Only the full (B,W) key is
         // safe for every collective, including fixed-size gather/scatter.
         if (coupled && !offload) {
-            plan.batches.push_back({bucket, width, false, true});
+            plan.batches.push_back({bucket, width, true});
             ++spec.zero_source_trunk_graphs;
             if (!in.owns_lm_head) return;
             if (verify && (mtp || (domain.coupled_vocab && policy.zero_source_vtp_proposal))) {
@@ -396,17 +391,6 @@ GraphCapturePlan enumerate_graphs(const GraphCaptureInputs& in, const GraphCaptu
     return plan;
 }
 
-// Bucket selection needs the uncapped cost, including any mandatory heads.
-GraphCapturePlan plan_with_optional_heads(const GraphCaptureInputs& in,
-                                          const GraphCapturePolicy& policy) {
-    auto plan = enumerate_graphs(in, policy, true);
-    const auto limit = in.device.max_graph_executables;
-    if (plan.warmup_extra_heads && limit && total_planned_graphs(plan.memory) > limit) {
-        return enumerate_graphs(in, policy, false);
-    }
-    return plan;
-}
-
 } // namespace
 
 std::vector<std::uint32_t> select_graph_buckets(const model::ModelLoadOptions& config,
@@ -429,7 +413,7 @@ std::vector<std::uint32_t> select_graph_buckets(const model::ModelLoadOptions& c
     while (buckets.size() > 2U) {
         const GraphCaptureInputs probe{config, topology, local_layers, true, buckets, device,
                                        policy.has_ngram_table};
-        if (total_planned_graphs(plan_with_optional_heads(probe, policy).memory) <= limit) break;
+        if (total_planned_graphs(enumerate_graphs(probe, policy).memory) <= limit) break;
 
         // A removed bucket rounds up to its successor. On equal ratios drop the smaller one.
         auto drop = buckets.begin() + 1;
@@ -443,7 +427,7 @@ std::vector<std::uint32_t> select_graph_buckets(const model::ModelLoadOptions& c
 
 GraphCapturePlan plan_batched_graphs(const GraphCaptureInputs& in,
                                      const GraphCapturePolicy& policy) {
-    auto plan = plan_with_optional_heads(in, policy);
+    auto plan = enumerate_graphs(in, policy);
     // Even just the endpoints can exceed the cache limit, e.g. with per-layer capture.
     cap_memory_spec_to_budget(plan.memory, in.device.max_graph_executables);
     return plan;

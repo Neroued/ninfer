@@ -13,12 +13,6 @@ class ExecutionView;
 
 namespace ninfer::models::common {
 
-enum class SamplingPathKind : std::uint8_t {
-    FastGreedy       = 0, // linear_candidates(Top1), unmasked, unpenalized, no logprobs
-    CandidateMasked  = 1, // linear + vocabulary_candidates(Keys), stochastic/masked/penalized
-    CandidateLogprob = 2, // linear + vocabulary_candidates(KeysWithLogprobLse), logprobs enabled
-};
-
 enum class GraphPhaseKind : std::uint8_t {
     SplitBody =
         0, // Heavy trunk: Decode layers (+ MTP/DFlash prefix state), shared across sampling modes
@@ -26,13 +20,12 @@ enum class GraphPhaseKind : std::uint8_t {
     SpecProposal = 2, // Light stage 1: MTP / DFlash draft proposal
     SpecTarget   = 3, // Heavy stage 2: Target layers + ReplayRecord, shared across sampling modes
     SpecDecision = 4, // Light stage 3+4: Verify/Accept + ReplayFold + Commit + Align
-    SpecTargetWithDecision = 5, // Target with portable verification and token commit
+    SpecTargetWithDecision = 5, // Target with inline verification and token commit
 };
 
 struct DecodeGraphKey {
     std::uint32_t batch_bucket     = 1;
     std::uint32_t verify_width     = 1;
-    SamplingPathKind sampling_path = SamplingPathKind::FastGreedy;
     GraphPhaseKind phase           = GraphPhaseKind::SplitBody;
     std::int32_t segment_index     = -1; // -1 = full phase, >= 0 = per-layer offload or PP sub-phase
     bool zero_source               = false;
@@ -44,7 +37,6 @@ struct DecodeGraphKeyHash {
     std::size_t operator()(const DecodeGraphKey& k) const noexcept {
         std::size_t h = static_cast<std::size_t>(k.batch_bucket);
         h             = (h * 1315423911ULL) ^ static_cast<std::size_t>(k.verify_width);
-        h             = (h * 2654435761ULL) ^ static_cast<std::size_t>(k.sampling_path);
         h             = (h * 2246822519ULL) ^ static_cast<std::size_t>(k.phase);
         h             = (h * 668265263ULL) ^ static_cast<std::size_t>(k.segment_index);
         h             = (h * 2246822519ULL) ^ static_cast<std::size_t>(k.zero_source ? 1U : 0U);

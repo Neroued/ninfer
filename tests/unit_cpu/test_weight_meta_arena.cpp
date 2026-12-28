@@ -739,7 +739,6 @@ TEST_CASE("Limited executable budgets retain the full grid with eager light head
             CHECK(total_planned_graphs(plan.memory) == graphs);
             CHECK(estimate_graph_driver_reserve(plan.memory) ==
                   graphs * device.min_graph_executable_bytes);
-            CHECK_FALSE(plan.warmup_extra_heads);
         }
     }
     GraphCaptureMemorySpec mixed{true, 100, 1, 1, 1, 1, 4 * MiB};
@@ -758,8 +757,8 @@ TEST_CASE("Inline and asynchronous embedding graph costs match the execution pat
         std::uint32_t heavy, light;
     };
     using enum model::NgramPlacement;
-    for (const Case& c : {Case{Host, 8, 0, false, 15, 0}, Case{Host, 16, 7, false, 41, 30},
-                          Case{Disk, 8, 0, false, 10, 10}, Case{Host, 65, 0, false, 41, 2},
+    for (const Case& c : {Case{Host, 8, 0, false, 10, 0}, Case{Host, 16, 7, false, 34, 20},
+                          Case{Disk, 8, 0, false, 10, 5}, Case{Host, 65, 0, false, 28, 1},
                           Case{Host, 8, 0, true, 5, 0}, Case{Disk, 16, 7, true, 34, 10}}) {
         cfg.max_batch_size = c.batch;
         cfg.draft_tokens   = c.drafts;
@@ -821,7 +820,7 @@ TEST_CASE("Graph plans reserve each reachable batched decode/verify variant befo
                   }) == 1);
         }
         CHECK(plan->memory.full_trunk_graphs == plan->batches.size());
-        CHECK(plan->memory.lightweight_head_graphs == 13U);
+        CHECK(plan->memory.lightweight_head_graphs == 8U);
     }
     const auto reserve = estimate_graph_driver_reserve(hybrid.memory);
     CHECK(estimate_graph_driver_reserve(resident.memory) == reserve);
@@ -864,18 +863,18 @@ TEST_CASE("Graph plans distinguish padded drafts, fixed-address PLE bodies and s
     CHECK(std::ranges::count_if(disk.batches, [](const auto& b) { return b.verify_width == 4U; }) ==
           1);
     CHECK(disk.memory.full_trunk_graphs == 6U);
-    CHECK(disk.memory.lightweight_head_graphs == 8U);
+    CHECK(disk.memory.lightweight_head_graphs == 5U);
     const auto host = plan_batched_graphs(
         table_input, {.ngram_placement = model::NgramPlacement::Host, .has_ngram_table = true});
-    CHECK(host.memory.full_trunk_graphs == 7U);
-    CHECK(host.memory.lightweight_head_graphs == 6U);
-    CHECK(std::ranges::count_if(host.batches, [](const auto& b) { return b.fused_masked; }) == 1);
+    CHECK(host.memory.full_trunk_graphs == 6U);
+    CHECK(host.memory.lightweight_head_graphs == 4U);
+    CHECK(host.batches.size() == 3U);
 
     cfg.memory.expert_cache_auto = true;
     cfg.speculative              = model::SpeculativeKind::Mtp;
     const auto offload           = plan_batched_graphs(in, kSegmentedPolicy);
     CHECK(offload.memory.segmented_layer_graphs == 96U);
-    CHECK(offload.memory.lightweight_head_graphs == 6U); // eager offloaded MTP proposal
+    CHECK(offload.memory.lightweight_head_graphs == 3U); // eager offloaded MTP proposal
     CHECK(plan_batched_graphs(in, {}).batches.empty());
     cfg.enable_graph = false;
     CHECK(estimate_graph_driver_reserve(plan_batched_graphs(in, kSegmentedPolicy).memory) == 0U);
@@ -924,12 +923,12 @@ TEST_CASE("Graph reservations follow replica domains and pipeline stage ownershi
     const auto dp      = plan_batched_graphs({cfg, coupled, 32U, true, buckets}, kSegmentedPolicy);
     CHECK(dp.memory.full_trunk_graphs == 2U);
     CHECK(dp.memory.zero_source_trunk_graphs == 2U);
-    CHECK(dp.memory.lightweight_head_graphs == 10U);
+    CHECK(dp.memory.lightweight_head_graphs == 6U);
     cfg.parallel.vocab_tp_size = 1;
     const auto ep_only         = model::build_topology(cfg.parallel);
     const GraphCaptureInputs ep_input{cfg, ep_only, 32U, true, buckets};
-    CHECK(plan_batched_graphs(ep_input, kSegmentedPolicy).memory.lightweight_head_graphs == 7U);
-    CHECK(plan_batched_graphs(ep_input, {}).memory.lightweight_head_graphs == 6U);
+    CHECK(plan_batched_graphs(ep_input, kSegmentedPolicy).memory.lightweight_head_graphs == 5U);
+    CHECK(plan_batched_graphs(ep_input, {}).memory.lightweight_head_graphs == 4U);
 
     // Coupled DP+VTP block speculative reserves the ZeroSource proposal head graph only when
     // zero_source_vtp_proposal is set; DP+EP without coupled VTP never reserves it.
@@ -960,11 +959,11 @@ TEST_CASE("Graph reservations follow replica domains and pipeline stage ownershi
     CHECK(prefix.memory.full_trunk_graphs == 4U);
     CHECK(head.memory.full_trunk_graphs == 2U);
     CHECK(prefix.memory.lightweight_head_graphs == 2U); // anchor and one fold
-    CHECK(head.memory.lightweight_head_graphs == 6U);
+    CHECK(head.memory.lightweight_head_graphs == 4U);
     CHECK(std::ranges::count_if(dp.batches, [](const auto& b) { return b.zero_source; }) == 2);
 }
 
-TEST_CASE("Graph budgets shed extra heads before merging buckets consistently across ranks") {
+TEST_CASE("Graph budgets merge buckets consistently across ranks") {
     using namespace models::common;
     model::ModelLoadOptions cfg{};
     cfg.max_batch_size = 64U;
@@ -976,18 +975,15 @@ TEST_CASE("Graph budgets shed extra heads before merging buckets consistently ac
     struct Case {
         std::uint32_t limit;
         std::vector<std::uint32_t> buckets;
-        bool extra_heads;
         std::uint32_t graphs;
     };
-    // With one width per speculative bucket the single-rank cost is 7 with both
-    // sampling paths and 5 with one. Ties for the next merge go to the smaller bucket.
+    // Decode uses two graphs, each verification width adds three.
     for (const auto& c : std::vector<Case>{
-             {0, fine, true, 103},
-             {91, fine, true, 91},
-             {80, fine, false, 65},
-             {50, {1, 2, 4, 8, 12, 16, 24, 32, 48, 64}, false, 50},
-             {32, {1, 4, 8, 16, 32, 64}, false, 30},
-             {10, {1, 64}, false, 10},
+             {0, fine, 74},
+             {65, fine, 65},
+             {50, {1, 2, 4, 8, 12, 16, 24, 32, 48, 64}, 50},
+             {32, {1, 4, 8, 16, 32, 64}, 30},
+             {10, {1, 64}, 10},
          }) {
         CAPTURE(c.limit);
         device.max_graph_executables = c.limit;
@@ -995,7 +991,6 @@ TEST_CASE("Graph budgets shed extra heads before merging buckets consistently ac
         const auto plan =
             plan_batched_graphs({cfg, single, 40U, true, buckets, device}, kSegmentedPolicy);
         CHECK(buckets == c.buckets);
-        CHECK(plan.warmup_extra_heads == c.extra_heads);
         CHECK(total_planned_graphs(plan.memory) == c.graphs);
     }
     cfg.enable_graph = false;

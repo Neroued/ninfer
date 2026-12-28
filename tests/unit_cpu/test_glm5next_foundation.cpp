@@ -1768,9 +1768,9 @@ TEST_CASE("GLM5Next accounts for inline decision graphs in each speculative buck
     device.min_graph_executable_bytes = 4U << 20;
     for (const auto& [batch, spec, drafts, graphs] : {
              std::tuple{64U, model::SpeculativeKind::None, 0U, 13U},
-             std::tuple{40U, model::SpeculativeKind::Mtp, 4U, 50U},
-             std::tuple{64U, model::SpeculativeKind::DFlash, 7U, 65U},
-             std::tuple{256U, model::SpeculativeKind::DFlash, 7U, 85U},
+             std::tuple{40U, model::SpeculativeKind::Mtp, 4U, 40U},
+             std::tuple{64U, model::SpeculativeKind::DFlash, 7U, 52U},
+             std::tuple{256U, model::SpeculativeKind::DFlash, 7U, 68U},
          }) {
         CAPTURE(batch);
         cfg.max_batch_size = batch;
@@ -1783,7 +1783,6 @@ TEST_CASE("GLM5Next accounts for inline decision graphs in each speculative buck
         const auto plan = plan_batched_graphs({cfg, topo, 45, true, buckets, device}, policy);
         CHECK(total_planned_graphs(plan.memory) == graphs);
         CHECK(plan.memory.min_graph_executable_bytes == device.min_graph_executable_bytes);
-        CHECK_FALSE(plan.warmup_extra_heads);
     }
 }
 
@@ -1846,8 +1845,8 @@ TEST_CASE("Coupled decode plans and dispatch agree on every captured width and b
                     CAPTURE(batch);
                     cfg.max_batch_size = batch;
                     auto expected      = make_fine_graph_buckets(batch);
-                    if (limited && batch >= 64U) {
-                        expected = {1, 2, 4, 6, 8, 12, 16, 24, 32, 40, 48, batch};
+                    if (limited && batch == 65U) {
+                        expected = {1, 2, 4, 6, 8, 12, 16, 24, 32, 40, 48, 56, batch};
                     }
                     const auto buckets = select_graph_buckets(cfg, topology, 45, device, policy);
                     REQUIRE(buckets == expected);
@@ -1866,12 +1865,11 @@ TEST_CASE("Coupled decode plans and dispatch agree on every captured width and b
                         shapes += 1 + widths.size();
                     }
                     CHECK(plan.batches.size() == 2 * shapes);
-                    const auto full = limited ? 4U * buckets.size() : shapes;
+                    const auto full = limited ? 3U * buckets.size() : shapes;
                     CHECK(plan.memory.full_trunk_graphs == full);
                     CHECK(plan.memory.zero_source_trunk_graphs == shapes);
                     const auto graphs = total_planned_graphs(plan.memory);
-                    CHECK(graphs == (limited ? 8U * buckets.size() : 6U * shapes));
-                    CHECK(plan.warmup_extra_heads == !limited);
+                    CHECK(graphs == (limited ? 7U * buckets.size() : 5U * shapes - buckets.size()));
                     if (limited) {
                         CHECK(graphs <= device.max_graph_executables);
                         for (const auto& entry : plan.batches) {

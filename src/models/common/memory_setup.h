@@ -105,14 +105,12 @@ struct GraphCapturePlan {
     struct Batch {
         std::uint32_t bucket;
         std::uint32_t verify_width;
-        bool fused_masked;
         bool zero_source;
     };
 
-    // One command can capture a shared body and several heads. Charge each key once.
+    // A batch can capture both inline and deferred decisions. Charge each key once.
     GraphCaptureMemorySpec memory;
     std::vector<Batch> batches;
-    bool warmup_extra_heads = true;
 };
 
 [[nodiscard]] std::vector<std::uint32_t>

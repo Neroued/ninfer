@@ -50,8 +50,13 @@ LocalNodeRankInfo compute_local_node_rank_info(const model::ExecutionTopology& t
 std::size_t zone3_bytes_for_blocks(const context::CompiledContextSchema& schema,
                                    std::uint32_t blocks, std::uint32_t cp_size,
                                    std::uint32_t state_reserve_slots) noexcept {
-    std::size_t bytes =
-        schema.state_image ? schema.state_image->per_slot_reserved_bytes() * state_reserve_slots : 0U;
+    std::size_t bytes = 0U;
+    if (schema.state_image && state_reserve_slots > 0U) {
+        const auto& st = *schema.state_image;
+        const auto slabs =
+            (std::size_t{state_reserve_slots} + st.slots_per_slab - 1U) / st.slots_per_slab;
+        bytes = slabs * st.slab_bytes;
+    }
     for (const auto& track : schema.paged_tracks) {
         if (track.spec.residency != context::TrackResidency::DeviceResident) continue;
         const auto window = track.spec.sliding_window_blocks;
@@ -531,8 +536,10 @@ ContextCapacitySummary resolve_context_capacity_and_validate(
 
     out.kv_capacity_tokens_peak = capacity(0U);
     if (schema.state_image) {
-        out.state_slab_bytes     = schema.state_image->per_slot_reserved_bytes();
-        out.max_state_slots_peak = clamp_u32(zone3_device_bytes / out.state_slab_bytes);
+        out.state_slab_bytes = schema.state_image->per_slot_reserved_bytes();
+        out.max_state_slots_peak =
+            clamp_u32((zone3_device_bytes / schema.state_image->slab_bytes) *
+                      schema.state_image->slots_per_slab);
         out.reference_active_states =
             std::min(std::max(1U, max_batch_size), std::max(1U, out.max_state_slots_peak / 2U));
         out.kv_capacity_tokens_at_max_batch = capacity(out.reference_active_states);

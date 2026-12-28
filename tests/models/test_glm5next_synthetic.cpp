@@ -3158,33 +3158,21 @@ void execute_pd_remap_runtime(std::span<Glm5NextInstanceState* const> p_ranks,
         }
     }
 
-    std::optional<context::SlotRef> dst_state;
-    if (d_cp == 1U) {
-        dst_state = context::SlotRef{
+    std::vector<context::SlotRef> dst_cp_states(d_cp);
+    for (std::size_t r = 0; r < d_ranks.size(); ++r) {
+        const auto cp     = d_inst.topology.rank(static_cast<model::RankId>(r)).kv_cp.rank;
+        dst_cp_states[cp] = context::SlotRef{
             .tier        = context::StorageTier::Device,
             .track_id    = context::kStateTrackId,
             .slab_id     = 0U,
             .slot_index  = d_state_slot,
-            .byte_offset = d_state_slot * d_pages[0].state_stride,
-            .bytes       = d_ranks[0]->ctx_layout.compiled.device_state_bytes,
+            .byte_offset = d_state_slot * d_pages[r].state_stride,
+            .bytes       = d_ranks[r]->ctx_layout.compiled.device_state_bytes,
         };
     }
 
-    auto transfers = model::materialize_pd_transfers(plan, mf, dst_tracks, dst_state);
-    if (d_cp > 1U) {
-        for (std::size_t i = 0; i < plan.dst_ranks.size(); ++i) {
-            const auto dst_r = plan.dst_ranks[i];
-            const auto d_off = d_state_slot * d_pages[dst_r].state_stride;
-            for (const auto& op : plan.state_ops_for(i)) {
-                const auto src_cp = p_inst.topology.rank(op.src_rank).kv_cp.rank;
-                auto copy         = op.op;
-                copy.src_offset += mf.state_byte_offsets.at(src_cp);
-                copy.dst_offset += d_off;
-                transfers.push_back(
-                    {dst_r, op.src_rank, op.src_tier, context::StorageTier::Device, {copy}});
-            }
-        }
-    }
+    auto transfers = model::materialize_pd_transfers(
+        plan, mf, dst_tracks, std::nullopt, context::kInvalidByteOffset, dst_cp_states);
 
     REQUIRE(!transfers.empty());
     const auto exec = d_ranks[0]->dev_ctx.compute_view();

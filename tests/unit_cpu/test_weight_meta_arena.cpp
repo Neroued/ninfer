@@ -652,6 +652,37 @@ TEST_CASE("Zone 3 stripes each resident track after applying its logical window"
     CHECK(max_feasible_blocks(22U * MiB, schema, 1U, 0U) == 6U);
 }
 
+TEST_CASE("Zone 3 accounts whole multi-slot state slabs and caps tiny-arena state slabs") {
+    using namespace models::common;
+    constexpr std::size_t MiB = std::size_t{1} << 20;
+    context::ContextSchema raw{};
+    raw.paged_tracks.push_back({.name = "kv", .explicit_record_bytes = 132096U});
+    raw.paged_tracks.push_back({.name = "idx", .explicit_record_bytes = 8192U});
+    raw.state_image =
+        context::StateImageSpec{.name = "gdn", .explicit_image_bytes = 1073152U};
+
+    // On a 64 MiB arena, state packs 7 slots into one 8 MiB slab. Reserving 1..7 state slots
+    // physically allocates one whole 8 MiB slab, and 8 slots requires two 8 MiB slabs.
+    const auto large = context::compile_schema(raw, 64U * MiB);
+    REQUIRE(large.state_image.has_value());
+    CHECK(large.state_image->slab_bytes == 8U * MiB);
+    CHECK(large.state_image->slots_per_slab == 7U);
+    CHECK(zone3_bytes_for_blocks(large, 0U, 1U, 0U) == 0U);
+    CHECK(zone3_bytes_for_blocks(large, 0U, 1U, 1U) == 8U * MiB);
+    CHECK(zone3_bytes_for_blocks(large, 0U, 1U, 7U) == 8U * MiB);
+    CHECK(zone3_bytes_for_blocks(large, 0U, 1U, 8U) == 16U * MiB);
+    const auto large_cap =
+        resolve_context_capacity_and_validate(large, 20U * MiB, 0U, 1U, 4U, 0U, 4096U, 0U);
+    CHECK(large_cap.max_state_slots_peak == 14U); // floor(20 / 8) * 7
+
+    // On a tiny 16 MiB arena, multi-slot state slabs stay <= arena / 8 (2 MiB) so state + KV + idx
+    // all fit with room for active sequences.
+    const auto tiny = context::compile_schema(raw, 16U * MiB);
+    REQUIRE(tiny.state_image.has_value());
+    CHECK(tiny.state_image->slab_bytes == 2U * MiB);
+    CHECK(zone3_bytes_for_blocks(tiny, 48U, 1U, kSingleSequenceStateSlabs) <= 16U * MiB);
+}
+
 TEST_CASE("Decode buckets cover every requested maximum and sparse verify rounds up") {
     using namespace models::common;
     const std::vector<std::uint32_t> grid{1,  2,  4,  6,   8,   12,  16,  24,  32,  40,  48,

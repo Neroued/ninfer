@@ -376,8 +376,16 @@ CompiledContextSchema compile_schema(const ContextSchema& schema,
 
         sl.stride_bytes = align_up(sl.image_bytes, state_align);
         // At >= 8 MiB two slots cannot improve packing within the eight-chunk cap.
+        // On tiny arenas, keep a single multi-slot state slab <= 1/8 of the arena
+        // so state packing never starves paged KV tracks.
         constexpr std::uint32_t state_max_k = 8;
-        const auto choice = choose_paged_slab_layout(sl.stride_bytes, std::min(max_k, state_max_k));
+        const std::uint32_t arena_state_k =
+            reference_arena_bytes > 0
+                ? std::max<std::uint32_t>(
+                      1U, static_cast<std::uint32_t>((reference_arena_bytes / 8U) / kChunkBytes))
+                : state_max_k;
+        const auto choice = choose_paged_slab_layout(
+            sl.stride_bytes, std::min({max_k, state_max_k, arena_state_k}));
         sl.slab_chunks    = choice.chunks;
         sl.slab_bytes     = choice.bytes;
         sl.slots_per_slab = choice.slots;

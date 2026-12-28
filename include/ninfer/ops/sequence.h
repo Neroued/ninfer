@@ -13,6 +13,8 @@ class ExecutionView;
 namespace ninfer::ops {
 
 struct SamplingConfig;
+struct SamplingRowDesc;
+struct ShardedPenaltyTable;
 
 struct CausalPairInputs {
     Tensor hidden;          // BF16 [D, W, B], 16B-aligned columns, D % 8 == 0
@@ -130,5 +132,35 @@ void commit_row_tokens(const Tensor& licensed_tokens, const Tensor& licensed_cou
                        Tensor& last_tokens_by_row, Tensor token_counts, Tensor commit_col_out,
                        Tensor accept_count_out, const ExecutionView& exec,
                        const SamplingConfig* count_rows = nullptr);
+
+// Graph-safe unified token commit + sharded penalty update (or cross-replica commit pack).
+//   licensed_tokens:    contiguous Device I32 [W, B] (or [B] for W = 1)
+//   licensed_counts:    empty (W = 1 => cnt = 1) or contiguous Device I32 [B] in [1, W]
+//   table_rows:         contiguous Device I32 [B]
+//   live_rows:          empty or contiguous Device I32 [B] (0/1)
+//   rows:               optional Device SamplingRowDesc[B] (reads penalty_slot & kFlagHasOutputPen)
+//   last_tokens_by_row: contiguous Device I32 [max_seqs]
+//   penalties:          rank-local ShardedPenaltyTable (updated locally iff commit_record_out is empty)
+//   commit_col_out:     optional Device I32 [B] (cnt - 1, inactive => -1)
+//   accept_count_out:   optional Device I32 [B] (max(0, cnt - 1), inactive => 0)
+//   commit_record_out:  optional Device I32 [W + 2, B] for VTP_replicas > 1 AllGather:
+//                       record[:, b] = {tok[0..W-1], live ? cnt : 0, (has_pen ? penalty_slot : -1)}
+//                       When non-empty, local penalties are deferred to update_sharded_penalties_from_gathered
+//                       after AllGather so every rank updates all R peers uniformly without double-counting.
+void commit_tokens_and_penalties(const Tensor& licensed_tokens, const Tensor& licensed_counts,
+                                 const Tensor& table_rows, const Tensor& live_rows,
+                                 const SamplingRowDesc* rows, Tensor& last_tokens_by_row,
+                                 const ShardedPenaltyTable& penalties, Tensor commit_col_out,
+                                 Tensor accept_count_out, Tensor commit_record_out,
+                                 const ExecutionView& exec);
+
+// Graph-safe cross-replica sharded penalty update after AllGather(commit_records).
+//   gathered_records: contiguous Device I32 [W + 2, B, R] or [W + 2, B * R]
+//   For each record with cnt > 0 and penalty_slot >= 0, sets penalties.output_bits[slot, lv] and
+//   saturate-increments penalties.output_counts[slot, lv] (up to 65535) for each token in
+//   [penalties.shard_begin, penalties.shard_begin + penalties.shard_rows).
+void update_sharded_penalties_from_gathered(const Tensor& gathered_records,
+                                            const ShardedPenaltyTable& penalties,
+                                            const ExecutionView& exec);
 
 } // namespace ninfer::ops

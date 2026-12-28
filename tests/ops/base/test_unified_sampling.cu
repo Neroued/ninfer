@@ -62,11 +62,15 @@ TEST_CASE("Unified sampling cold roofline" * doctest::skip(!std::getenv("NINFER_
     using namespace ninfer::ops::bench;
     const auto* requested         = std::getenv("NINFER_SAMPLING_BENCH");
     const std::string_view filter = requested ? requested : "all";
-    const bool spike = filter == "spike" || filter == "profile" || filter == "presence";
+    const bool profile = filter == "profile" || filter == "presence" || filter == "logprobs" ||
+                         filter == "frequency" || filter == "repetition" || filter == "greedy";
+    const bool p95    = filter == "p95";
+    const bool steady = filter == "steady";
+    const bool spike  = filter == "spike" || profile || steady;
     DeviceContext dev(0);
     auto exec = dev.compute_view();
     L2FlushContext flush(dev, 256ULL << 20);
-    MeasureConfig cfg{.warmup = 5, .repeat = spike ? 9 : 21};
+    MeasureConfig cfg{.warmup = 5, .repeat = p95 ? 129 : spike ? 9 : 21};
     constexpr const char* modes[]{"PureGreedy",
                                   "Kc64_NoPen",
                                   "Kc64_PresBitmap",
@@ -78,12 +82,15 @@ TEST_CASE("Unified sampling cold roofline" * doctest::skip(!std::getenv("NINFER_
     const std::pair<int, int> shapes[]{{1, 1}, {1, 8}, {8, 1}, {32, 1}, {32, 6}, {32, 8}};
     for (int v : {248320, 154880, 77440, 9680}) {
         if (filter == "tail" && v != 248320 && v != 9680) { continue; }
-        if (spike && v != 248320) { continue; }
+        if ((steady && v == 9680) || (!steady && spike && v != 248320)) { continue; }
         for (auto [b, w] : shapes) {
             const int n = b * w;
-            if (spike && n != 1 && n != 32 && n != 256) { continue; }
+            if ((steady && b != 32) || (!steady && spike && n != 1 && n != 32 && n != 256)) {
+                continue;
+            }
             if (filter == "tail" && n != 1 && n != 256) { continue; }
-            if ((filter == "profile" || filter == "presence") && n != 256) { continue; }
+            if (profile && n != 256) { continue; }
+            if (p95 && (n != 1 || v > 77440)) { continue; }
             const int words = (v + 31) / 32;
             std::mt19937 rng(457);
             std::normal_distribution<float> normal(0, 3);
@@ -126,9 +133,14 @@ TEST_CASE("Unified sampling cold roofline" * doctest::skip(!std::getenv("NINFER_
                             s.median_us, bw, 100 * bw / read, s.min_us, s.p95_us);
                 std::fflush(stdout);
             };
-            for (int mode = 0; mode < 8; ++mode) {
+            for (int mode = 0; mode < (steady ? 6 : 8); ++mode) {
+                if (p95 && mode != 2 && mode != 7) { continue; }
                 if (filter == "presence" && mode != 2) { continue; }
                 if (filter == "profile" && mode != 1) { continue; }
+                if (filter == "logprobs" && mode != 5) { continue; }
+                if (filter == "frequency" && mode != 3) { continue; }
+                if (filter == "repetition" && mode != 4) { continue; }
+                if (filter == "greedy" && mode != 0) { continue; }
                 std::vector<Row> rows(b);
                 std::vector<SamplingConfig> legacy(b);
                 for (int i = 0; i < b; ++i) {
@@ -179,7 +191,7 @@ TEST_CASE("Unified sampling cold roofline" * doctest::skip(!std::getenv("NINFER_
                     }
                 });
             }
-            if (spike) { continue; }
+            if (spike || p95) { continue; }
             // The verification trigger covers one reachable correction followed by
             // an unlicensed suffix. Sampling and verification both see cold logits.
             Data<int> dpos(std::vector<int>(b, 12)), extent(std::vector<int>(b, 1)), out(n), cnt(b);
@@ -517,6 +529,98 @@ TEST_CASE("Tiled reduction retains 64 global ties and exact FP64 normalizers") {
         }
     }
     check_samples(dev, rows, x, v, 1, true);
+    // Use the same tied distribution with a full-vocabulary Gumbel race.
+    // Varying the number of columns exercises the different shard partitions.
+    rows[1].top_k = 0;
+    rows.resize(32, rows[1]);
+    x.resize(v * rows.size(), 0);
+    check_samples(dev, rows, x, v, 1, true);
+    rows.resize(2);
+    check_samples(dev, rows, x, v, 1, true);
+}
+
+TEST_CASE("BF16 shard reductions match full-domain FP64 with mixed histories and draft prefixes") {
+    DeviceContext dev(0);
+    const auto exec = dev.compute_view();
+    constexpr int v = 65544, start = 128, w = 32, b = 7, d = 5, words = (v + 31) / 32;
+    constexpr auto output = Row::kFlagHasOutputPen, freq = Row::kFlagHasFreqPen,
+                   rep      = Row::kFlagHasRepPen;
+    const unsigned flags[b] = {0,
+                               0,
+                               output,
+                               output | freq,
+                               output | rep,
+                               rep,
+                               output | freq | rep | Row::kFlagWantLogprobs};
+    std::vector<Row> rows(b);
+    std::vector<int> drafts;
+    std::vector<unsigned> bits(words), prompt(words);
+    std::vector<std::uint16_t> counts(v), x(v * w * b);
+    for (int j = 0; j < v; ++j) {
+        if (j % 113 < 3 || j == v - 1) {
+            bits[j / 32] |= 1U << (j % 32);
+            counts[j] = 1 + j % 3;
+        }
+        if (j % 89 == 7) prompt[j / 32] |= 1U << (j % 32);
+    }
+    auto score = [](int j, int t) {
+        if (t == 0) return 1.0;
+        if (j == v - 1 || j == 7 || j < 3) return 12.0;
+        if (t == 1) return double((j / 512) - 64) / 8;
+        return double(int(mix(j + v * t) % 256) - 128) / 16;
+    };
+    for (int i = 0; i < b; ++i) {
+        Row& row               = rows[i];
+        row.flags              = flags[i];
+        row.temperature        = i ? 0.73f : 0;
+        row.top_k              = 20;
+        row.penalty_slot       = 0;
+        row.presence_penalty   = 0.5f;
+        row.frequency_penalty  = 0.125f;
+        row.repetition_penalty = 1.1f;
+        for (int j : {0, 0, 7, v - 1, 9}) drafts.push_back(j + start);
+        for (int t = 0; t < w; ++t)
+            for (int j = 0; j < v; ++j)
+                x[(i * w + t) * v + j] = common::float_to_bf16_bits_rn(float(score(j, t)));
+    }
+    Data<std::uint16_t> dz(x), dc(counts);
+    Data<unsigned> db(bits), dp(prompt);
+    Data<Row> dr(rows);
+    Data<int> dd(drafts);
+    Data<Summary> ds(w * b);
+    ShardedPenaltyTable table{db.ptr(), dp.ptr(), dc.ptr(), start, v, words, 1, 0};
+    Scratch ws(vocab_reduce_shards_workspace_bytes(v, b * w));
+    auto s = ds.view(DType::I64, {68, w, b});
+    vocab_reduce_shards(dz.view(DType::BF16, {v, w, b}), start, start + v, dr.ptr(), {},
+                        dd.view(DType::I32, {d, b}), {}, {}, Purpose::SpeculativeBonus, table, {},
+                        s, ws.ws, exec);
+    const auto result = ds.get();
+    for (int i = 0; i < b; ++i) {
+        auto history = counts;
+        for (int t = 0; t < w; ++t) {
+            INFO("row=" << i << " column=" << t);
+            std::vector<double> logits(v);
+            for (int j = 0; j < v; ++j) {
+                double z = score(j, t);
+                if ((flags[i] & rep) && (history[j] || j % 89 == 7)) {
+                    const double penalty = rows[i].repetition_penalty;
+                    z                    = z > 0 ? z / penalty : z * penalty;
+                }
+                if ((flags[i] & output) && history[j]) z -= 0.5;
+                if (flags[i] & freq) z -= 0.125 * history[j];
+                logits[j] = z;
+            }
+            const auto& rec = result[i * w + t];
+            check_summary(rec, rows[i], Reference(rows[i], logits), start);
+            if (t < d) {
+                const int j = drafts[i * d + t] - start;
+                close_to(rec.draft_score, logits[j]);
+                ++history[j];
+            } else {
+                close_to(rec.draft_score, neg_inf);
+            }
+        }
+    }
 }
 
 TEST_CASE("Output-only frequency and presence, prompt repetition, strided overlay and grammar") {
@@ -542,6 +646,9 @@ TEST_CASE("Output-only frequency and presence, prompt repetition, strided overla
     r.banned_tokens[1]     = start + 9;
     rows[1]                = r;
     rows[1].flags &= ~Row::kFlagHasMask;
+    rows[2]                      = r;
+    rows[2].flags                = Row::kFlagHasRepPen;
+    rows[2].min_tokens_remaining = 0;
     std::vector<int> lengths{w, 3, 2};
     std::vector<int> draft{start + 2,  start + 2,  start + 12, -1, -1,
                            start + 10, start + 9,  start + 10, -1, -1,
@@ -578,14 +685,12 @@ TEST_CASE("Output-only frequency and presence, prompt repetition, strided overla
                 const int id = start + j;
                 if (i == 0 && (t == 3 || (!t && j == 2))) continue;
                 if (i != 2 && t < 2 && (j == 9 || j == 12)) continue;
-                double z = x[(i * w + t) * v + j];
-                if (i != 2) {
-                    const auto first = draft.begin() + 5 * i;
-                    int n            = std::count(first, first + t, id);
-                    if (j == 2 || j == 10 || j == 33) n += j;
-                    if (n || j == 1 || j == 9) z = z > 0 ? z / 2 : 2 * z;
-                    if (n) z -= 0.5 + 0.25 * n;
-                }
+                double z         = x[(i * w + t) * v + j];
+                const auto first = draft.begin() + 5 * i;
+                int n            = std::count(first, first + t, id);
+                if (j == 2 || j == 10 || j == 33) n += j;
+                if (n || j == 1 || j == 9) z = z > 0 ? z / 2 : 2 * z;
+                if (i != 2 && n) z -= 0.5 + 0.25 * n;
                 logits[j] = z;
             }
             const auto& rec = result[i * w + t];
@@ -661,9 +766,10 @@ TEST_CASE("Sharded commit updates a live prefix once, defers peer records and sa
     Data<std::uint16_t> dc(initial_counts);
     ShardedPenaltyTable table{db.ptr(), nullptr, dc.ptr(), start, v, 2, 2, 0};
     std::vector<Row> rows(b);
-    rows[0].flags = rows[1].flags = Row::kFlagHasOutputPen;
-    rows[0].penalty_slot          = 1;
-    rows[1].penalty_slot          = 0;
+    rows[0].flags        = Row::kFlagHasRepPen;
+    rows[1].flags        = Row::kFlagHasOutputPen;
+    rows[0].penalty_slot = 1;
+    rows[1].penalty_slot = 0;
     Data<Row> dr(rows);
     Data<int> seed(std::vector<int>{1, 1, 1, 1, 2, 2, 34});
     seed_sharded_output_penalties(seed.view(DType::I32, {7}), 1, table, exec);
@@ -826,6 +932,35 @@ TEST_CASE("Verification uses exact P for out-of-list drafts and repairs the lice
     }
 }
 
+TEST_CASE(
+    "A definitive rejection clears unreachable tails and a provisional rejection retains them") {
+    DeviceContext dev(0);
+    auto exec       = dev.compute_view();
+    constexpr int v = 192, b = 2, w = 2;
+    Row row{};
+    row.temperature = 1;
+    row.top_p       = 0.9f;
+    std::vector<float> x(v * w * b, 0);
+    x[0] = 30; // Only the first column of the first row is fully resolved in the summary.
+    Data<float> dz(x);
+    Data<Row> rows(std::vector<Row>(b, row));
+    Data<int> dd(std::vector<int>(b, 127)), de(std::vector<int>(b, 1)), dp(std::vector<int>(b, 0));
+    Data<Summary> ds(w * b);
+    Data<int> dt(w * b), dc(b);
+    Data<std::uint8_t> df(w * b);
+    Scratch ws(vocab_reduce_shards_workspace_bytes(v, w * b));
+    auto s = ds.view(DType::I64, {68, w, b}), p = dp.view(DType::I32, {b}),
+         draft = dd.view(DType::I32, {1, b});
+    auto tok = dt.view(DType::I32, {w, b}), counts = dc.view(DType::I32, {b});
+    vocab_reduce_shards(dz.view(DType::FP32, {v, w, b}), 0, v, rows.ptr(), {}, draft, p, {},
+                        Purpose::SpeculativeBonus, {}, {}, s, ws.ws, exec);
+    verify_accept_from_summaries(s, rows.ptr(), draft, {}, {}, de.view(DType::I32, {b}), p, {}, tok,
+                                 counts, {}, {}, df.view(DType::U8, {w, b}), exec);
+    CHECK(dc.get() == std::vector<int>{1, 1});
+    CHECK(dt.get()[0] == 0);
+    CHECK(df.get() == std::vector<std::uint8_t>{0, 0, 1, 1});
+}
+
 TEST_CASE("Lossless MTP, DFlash and Markov rejection sampling against analytic target") {
     DeviceContext dev(0);
     auto exec       = dev.compute_view();
@@ -913,6 +1048,11 @@ TEST_CASE("Pointer-free Markov projection, mask resolution and proposal probabil
     rows[0].mask_slot            = 1;
     rows[0].flags                = Row::kFlagHasMask | Row::kFlagHasOutputPen;
     rows[0].presence_penalty     = 2;
+    rows[0].frequency_penalty    = 3; // Disabled fields must not affect Q.
+    rows[0].repetition_penalty   = 4;
+    rows[1].presence_penalty     = 3;
+    rows[1].frequency_penalty    = 3;
+    rows[1].repetition_penalty   = 3;
     rows[0].min_tokens_remaining = 2;
     rows[0].num_banned_tokens    = 1;
     rows[0].banned_tokens[0]     = 9;
@@ -923,7 +1063,7 @@ TEST_CASE("Pointer-free Markov projection, mask resolution and proposal probabil
     Data<float> dz(logits), dq(b * k * 2);
     Data<Row> dr(rows);
     Data<unsigned> dm(mask);
-    Data<int> dd(std::vector<int>{7, 0, 0, 0}), di(k * 2 * b), dp(std::vector<int>{0, 1});
+    Data<int> dd(std::vector<int>{7, 0, v - 1, 0}), di(k * 2 * b), dp(std::vector<int>{0, 1});
     Data<U64> keys(k * b);
     auto x = dz.view(DType::FP32, {v, b}), e = embed.view(DType::BF16, {rank, b}),
          p = dp.view(DType::I32, {b});

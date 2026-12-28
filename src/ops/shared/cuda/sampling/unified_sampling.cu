@@ -4,10 +4,12 @@
 #include "common/base/operands.h"
 #include "shared/cuda/primitives/reduce.cuh"
 
+#include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <math_constants.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -27,8 +29,13 @@ constexpr int kWarps     = kThreads / 32;
 constexpr unsigned kFull = 0xffffffffU;
 constexpr auto kEmpty    = -std::numeric_limits<float>::infinity();
 
+constexpr Key kPhi            = 0x9E3779B97F4A7C15ULL;
+constexpr float kLog2E        = 1.4426950408889634f;
+constexpr float kLn2          = 0.6931471805599453f;
+constexpr float kGumbelOffset = 0.3665129205816643f; // -ln(ln(2))
+
 __device__ __forceinline__ Key splitmix(Key x) {
-    x += 0x9E3779B97F4A7C15ULL;
+    x += kPhi;
     x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
     x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
     return x ^ (x >> 31);
@@ -42,11 +49,25 @@ __device__ Key random_key(Key seed, Key nonce, int position, SamplePurpose purpo
 
 __device__ double uniform(Key key) { return static_cast<double>(key >> 11) * 0x1p-53; }
 
+__device__ __forceinline__ float log2_fast(float x) {
+    float y;
+    asm("lg2.approx.ftz.f32 %0,%1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
+// Race in base two. Only the winning value needs conversion to natural units.
+// For u very close to 1, LG2's absolute error would be amplified by the outer
+// logarithm. Use the expansion of -log2(1-x) there (x<1/32).
+__device__ __forceinline__ float gumbel_base2(Key key, Key counter) {
+    const unsigned bits = unsigned(splitmix(key ^ counter) >> 40);
+    const float u       = fmaxf(__int2float_rn(int(bits)) * 0x1p-24f, 0x1p-25f);
+    const float x       = 1.0f - u;
+    const float small   = x * fmaf(x, fmaf(x, fmaf(x, kLog2E / 4, kLog2E / 3), kLog2E / 2), kLog2E);
+    return -log2_fast(x < 0.03125f ? small : -log2_fast(u));
+}
+
 __device__ float noise(Key key, int token) {
-    const auto bits = splitmix(key ^ (static_cast<Key>(token) * 0x9E3779B97F4A7C15ULL));
-    // All 24-bit integers are exact in float. Move the zero endpoint half a bin inward.
-    const float u = fmaxf(float(bits >> 40), 0.5f) * 0x1p-24f;
-    return -__logf(-logf(u));
+    return fmaf(gumbel_base2(key, Key(token) * kPhi), kLn2, kGumbelOffset);
 }
 
 struct Drafts {
@@ -70,12 +91,14 @@ struct Vocab {
 // draft overlay, sign-aware repetition, output penalties and grammar order.
 template <int N>
 __device__ __forceinline__ void adjust(float* z, int v, const Vocab& a, int b, int t) {
-    const Row& r      = a.rows[b];
-    const auto& table = a.penalties;
-    const int first   = a.begin + v;
-    const auto word   = std::int64_t(r.penalty_slot) * table.shard_words + (v >> 5);
-    const unsigned output =
-        (r.flags & Row::kFlagHasOutputPen) ? table.output_bits[word] >> (v & 31) : 0;
+    const Row& r          = a.rows[b];
+    const auto& table     = a.penalties;
+    const int first       = a.begin + v;
+    const auto word       = std::int64_t(r.penalty_slot) * table.shard_words + (v >> 5);
+    const unsigned output = (r.flags & (Row::kFlagHasOutputPen | Row::kFlagHasRepPen)) &&
+                                    table.output_bits && r.penalty_slot >= 0
+                                ? table.output_bits[word] >> (v & 31)
+                                : 0;
     const unsigned prompt =
         (r.flags & Row::kFlagHasRepPen) ? table.prompt_bits[word] >> (v & 31) : 0;
     int overlay[N]{};
@@ -108,7 +131,9 @@ __device__ __forceinline__ void adjust(float* z, int v, const Vocab& a, int b, i
 #pragma unroll
         for (int j = 0; j < N; ++j) {
             if ((output & (1U << j)) || overlay[j]) {
-                z[j] -= r.presence_penalty + r.frequency_penalty * float(overlay[j]);
+                z[j] -= r.presence_penalty + ((r.flags & Row::kFlagHasFreqPen)
+                                                  ? r.frequency_penalty * float(overlay[j])
+                                                  : 0.0f);
             }
         }
     }
@@ -256,191 +281,112 @@ __device__ void combine_lists(List list, std::uint64_t* dst) {
     if (!warp) { list.store(dst); }
 }
 
-struct Selection {
-    uint2 keys[kThreads];
-    float bounds[kWarps];
-    int count;
+constexpr int kPacket = 8;
+constexpr int kStripe = kPacket * kThreads;
+constexpr int kFlush  = 192;
+
+// One packet per lane can append at most 256 entries before the warp tests
+// the flush threshold. Two bounds let one warp start the next epoch before
+// all warps have finished reading this one.
+struct Window {
+    float bound[2][kWarps];
+    uint2 pending[kWarps][kFlush + 32 * kPacket];
 };
 
-__device__ __forceinline__ int tile_id(int start, int item) {
-    return start + int(threadIdx.x) * 8 + (item / 8) * kThreads * 8 + item % 8;
-}
+// A warp keeps the exact best 64 from its previous flushes. Candidates for
+// the next flush stay unsorted while the block tightens a common lower bound.
+struct Frontier {
+    List list;
+    int count;
+    float cutoff;
 
-// A highly concentrated tile (including a vocabulary of equal scores) can exceed
-// the compaction budget. Narrow its threshold by exact 8-bit radix digits, ending
-// with inverted local ID to preserve the public tie order.
-template <int Items>
-__device__ Key crowded_threshold(const float (&z)[Items], int start) {
-    __shared__ int hist[256], rank;
-    __shared__ Key pivot;
-    const int tid = threadIdx.x;
-    if (!tid) {
-        rank  = kCap;
-        pivot = 0;
-    }
-    __syncthreads();
-    Key mask = 0;
-    for (int shift = 56; shift >= 0; shift -= 8) {
-        const Key prefix = pivot;
-        hist[tid]        = 0;
-        __syncthreads();
-#pragma unroll
-        for (int j = 0; j < Items; ++j) {
-            const auto key = score_id_order_key(z[j], tile_id(start, j));
-            if ((key & mask) == prefix) { atomicAdd(&hist[(key >> shift) & 255], 1); }
+    __device__ __forceinline__ void drain(uint2* pending) {
+        const int lane = threadIdx.x & 31;
+        __syncwarp();
+        for (int base = 0; base < count; base += 64) {
+            auto read = [&](int idx) {
+                if (idx >= count) return Key(0);
+                const auto x = pending[idx];
+                return Key(score_id_order_key(__uint_as_float(x.x), x.y));
+            };
+            List next;
+            next.first = sort32(read(base + lane));
+            next.last  = 0;
+            if (base + 32 < count) {
+                next.last = sort32(read(base + lane + 32));
+                next.last = __shfl_xor_sync(kFull, next.last, 31);
+                next.order();
+            }
+            if (__shfl_sync(kFull, list.first, 0))
+                list.merge(next);
+            else
+                list = next;
         }
-        __syncthreads();
-        if (!tid) {
-            int k = rank;
-            for (int i = 255; i >= 0; --i) {
-                if (k <= hist[i]) {
-                    pivot |= Key(i) << shift;
-                    rank = k;
-                    break;
+        __syncwarp();
+        count          = 0;
+        const Key last = __shfl_sync(kFull, list.last, 31);
+        if (last) { cutoff = fmaxf(cutoff, score_from_order_key(last)); }
+    }
+
+    __device__ __forceinline__ void append(float (&z)[kPacket], float high, int first,
+                                           uint2* pending) {
+        const int lane = threadIdx.x & 31;
+        if (__any_sync(kFull, high > cutoff)) {
+#pragma unroll
+            for (int j = 0; j < kPacket; ++j) {
+                const bool keep = z[j] > cutoff;
+                const auto mask = __ballot_sync(kFull, keep);
+                if (keep) {
+                    const int index = count + __popc(mask & ((1U << lane) - 1U));
+                    pending[index]  = make_uint2(__float_as_uint(z[j]), first + j);
                 }
-                k -= hist[i];
+                count += __popc(mask);
+            }
+            if (count >= kFlush) {
+                compact(pending);
+                if (count >= kFlush) drain(pending);
             }
         }
-        mask |= Key(255) << shift;
+    }
+
+    __device__ __forceinline__ void compact(uint2* pending) {
+        if (count > 32) {
+            const int lane = threadIdx.x & 31;
+            int kept       = 0;
+            __syncwarp();
+            for (int base = 0; base < count; base += 32) {
+                const bool valid  = base + lane < count;
+                const uint2 entry = valid ? pending[base + lane] : make_uint2(0, 0);
+                const bool take   = valid && __uint_as_float(entry.x) >= cutoff;
+                const auto bits   = __ballot_sync(kFull, take);
+                __syncwarp();
+                if (take) pending[kept + __popc(bits & ((1U << lane) - 1))] = entry;
+                kept += __popc(bits);
+            }
+            count = kept;
+        }
+        __syncwarp();
+    }
+
+    __device__ __forceinline__ void tighten(float high, Window& window, int phase) {
+        const int lane = threadIdx.x & 31;
+        auto* bound    = window.bound[phase & 1];
+        // Each thread contributes the maximum of disjoint tokens. The second
+        // smallest of eight tenth-largest scores certifies at least 7*10
+        // earlier tokens at or above the bound, even on tied logits.
+        const float value = sort32(high);
+        if (lane == 9) bound[threadIdx.x / 32] = value;
         __syncthreads();
-    }
-    return pivot;
-}
-
-template <int Items>
-__device__ void select_tile(const float (&z)[Items], float high, int start, Summary& summary,
-                            Stats stat, bool unit, bool gumbel) {
-    auto* out = summary.keys;
-    __shared__ Selection s;
-    __shared__ Stats partial[kWarps];
-    const int tid     = threadIdx.x;
-    const int warp    = tid >> 5;
-    const int lane    = tid & 31;
-    const Stats local = warp_stats(stat, unit, gumbel);
-    if (!lane) { partial[warp] = local; }
-    // Seven warps with ten lane maxima each certify at least 70 scores.
-    // Ignore the weakest warp when setting a floor, to handle short last tiles.
-    const float sorted = sort32(high);
-    if (lane == 9) { s.bounds[warp] = sorted; }
-    if (!tid) { s.count = 0; }
-    __syncthreads();
-    float low   = fminf(s.bounds[0], s.bounds[1]);
-    float lower = fmaxf(s.bounds[0], s.bounds[1]);
+        float low   = fminf(bound[0], bound[1]);
+        float floor = fmaxf(bound[0], bound[1]);
 #pragma unroll
-    for (int i = 2; i < kWarps; ++i) {
-        lower = fminf(lower, fmaxf(low, s.bounds[i]));
-        low   = fminf(low, s.bounds[i]);
-    }
-    unsigned take = 0;
-#pragma unroll
-    for (int j = 0; j < Items; ++j) {
-        if (z[j] >= lower && z[j] != kEmpty) { take |= 1U << j; }
-    }
-    int offset = take ? atomicAdd(&s.count, __popc(take)) : 0;
-    __syncthreads();
-    int count = s.count;
-    if (count > kThreads) {
-        const Key threshold = crowded_threshold(z, start);
-        if (!tid) { s.count = 0; }
-        __syncthreads();
-        take = 0;
-#pragma unroll
-        for (int j = 0; j < Items; ++j) {
-            if (score_id_order_key(z[j], tile_id(start, j)) >= threshold) { take |= 1U << j; }
+        for (int i = 2; i < kWarps; ++i) {
+            floor = fminf(floor, fmaxf(low, bound[i]));
+            low   = fminf(low, bound[i]);
         }
-        offset = take ? atomicAdd(&s.count, __popc(take)) : 0;
-        count  = kCap;
+        cutoff = fmaxf(cutoff, floor);
     }
-#pragma unroll
-    for (int j = 0; j < Items; ++j) {
-        const int dst = offset + __popc(take & ((1U << j) - 1U));
-        if (take & (1U << j)) {
-            s.keys[dst] = make_uint2(__float_as_uint(z[j]), tile_id(start, j));
-        }
-    }
-    __syncthreads();
-    if (warp == kWarps - 1) {
-        const auto total = warp_stats(lane < kWarps ? partial[lane] : empty_stats(), unit, gumbel);
-        if (!lane) { write_stats(summary, total); }
-    }
-    List list{};
-    if (warp < kWarps / 2) {
-        const int idx = warp * 64 + lane;
-        auto read     = [&](int i) {
-            if (i >= count) { return Key(0); }
-            const auto entry = s.keys[i];
-            return Key(score_id_order_key(__uint_as_float(entry.x), entry.y));
-        };
-        list.first = sort32<Key>(read(idx));
-        list.last  = sort32<Key>(read(idx + 32));
-        list.last  = __shfl_xor_sync(kFull, list.last, 31);
-        list.order();
-    }
-    combine_lists<kWarps / 2>(list, out);
-}
-
-template <class T, int Items>
-__device__ __forceinline__ void load_tile(const T* src, int start, int valid, float (&z)[Items]) {
-    const int base = start + threadIdx.x * 8;
-    if (!(reinterpret_cast<std::uintptr_t>(src) & 15)) {
-        constexpr int vectors = 8 * sizeof(T) / 16;
-        const uint4 padding   = sizeof(T) == 2
-                                    ? make_uint4(0xff80ff80, 0xff80ff80, 0xff80ff80, 0xff80ff80)
-                                    : make_uint4(0xff800000, 0xff800000, 0xff800000, 0xff800000);
-        uint4 packs[Items * sizeof(T) / 16];
-#pragma unroll
-        for (int j = 0; j < Items / 8; ++j) {
-            const int v = base + j * kThreads * 8;
-#pragma unroll
-            for (int i = 0; i < vectors; ++i) {
-                packs[j * vectors + i] =
-                    v + 8 <= valid ? reinterpret_cast<const uint4*>(src + v)[i] : padding;
-            }
-        }
-        T raw[Items];
-        std::memcpy(raw, packs, sizeof(raw));
-#pragma unroll
-        for (int j = 0; j < Items; ++j) { z[j] = float(raw[j]); }
-        if (valid % 8 && start + kThreads * Items > valid) {
-#pragma unroll
-            for (int j = 0; j < Items; j += 8) {
-                const int v = tile_id(start, j);
-                if (v == valid - (valid % 8)) {
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        z[j + i] = v + i < valid ? float(src[v + i]) : kEmpty;
-                    }
-                }
-            }
-        }
-    } else {
-#pragma unroll
-        for (int j = 0; j < Items; ++j) {
-            const int v = tile_id(start, j);
-            z[j]        = v < valid ? float(src[v]) : kEmpty;
-        }
-    }
-}
-
-template <int Items>
-__device__ __forceinline__ unsigned presence_bits(const Vocab& a, int b, int t, int start) {
-    const Row& r = a.rows[b];
-    const auto* bits =
-        a.penalties.output_bits + std::int64_t(r.penalty_slot) * a.penalties.shard_words;
-    unsigned hits = 0;
-#pragma unroll
-    for (int j = 0; j < Items; j += 8) {
-        const int v = tile_id(start, j);
-        if (v < a.valid) { hits |= ((bits[v >> 5] >> (v & 31)) & 255U) << j; }
-    }
-    for (int i = 0; i < min(t, a.drafts.depth); ++i) {
-        const unsigned rel = a.drafts.at(b, i) - a.begin - start;
-        if (rel < kThreads * Items && ((rel >> 3) % kThreads) == threadIdx.x) {
-            hits |= 1U << ((rel / (8 * kThreads)) * 8 + rel % 8);
-        }
-    }
-    return hits;
-}
+};
 
 __device__ __forceinline__ float exp_shift(float x, float scale) {
     float out;
@@ -448,122 +394,371 @@ __device__ __forceinline__ float exp_shift(float x, float scale) {
     return out;
 }
 
-template <class T, int Items>
-__global__ __launch_bounds__(kThreads,
-                             3) void reduce_tiles(Vocab a, const int* valid, const int* pos,
-                                                  const std::uint64_t* nonce, SamplePurpose purpose,
-                                                  int parts, Summary* output) {
-    // The 32-value tile trades registers for load parallelism. Use otherwise
-    // idle shared memory for compiler temporaries on CUDA 13.
-    asm volatile(".pragma \"enable_smem_spilling\";");
-    const int index     = blockIdx.x;
-    const int col       = index / parts;
-    const int part      = index % parts;
-    constexpr int tile  = kThreads * Items;
-    int start           = part * tile;
-    const int remainder = a.valid - (parts - 1) * tile;
-    // Share a short last tile with its predecessor. Every participating warp
-    // then has data for the pruning bound, including on narrow VTP shards.
-    if (parts > 1 && remainder > 0 && remainder < kThreads * 8) {
-        const int split = (parts - 1) * tile - kThreads * 8;
-        if (part == parts - 2) { a.valid = split; }
-        if (part == parts - 1) { start = split; }
+__device__ __forceinline__ float packet_mass(const float (&z)[kPacket], float high, float scale) {
+    float s[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        s[i] = exp_shift(z[i] - high, scale) + exp_shift(z[i + 4] - high, scale);
     }
+    return (s[0] + s[1]) + (s[2] + s[3]);
+}
+
+struct Masks {
+    const unsigned char* output;
+    const unsigned char* prompt;
+    const unsigned short* count;
+};
+
+// The common aligned BF16 load uses the full width of a 128-bit memory instruction.
+// Scalar loads also cover the last partial packet of an unaligned shard.
+template <class T, bool Packed>
+struct Scores {
+    T raw[kPacket];
+
+    __device__ __forceinline__ void fetch(const T* src, int v, int end) {
+#pragma unroll
+        for (int j = 0; j < kPacket; ++j) raw[j] = v + j < end ? src[v + j] : T(kEmpty);
+    }
+
+    __device__ __forceinline__ void decode(float (&z)[kPacket]) const {
+#pragma unroll
+        for (int j = 0; j < kPacket; ++j) z[j] = float(raw[j]);
+    }
+};
+
+template <>
+struct Scores<__nv_bfloat16, true> {
+    uint4 bits;
+
+    __device__ __forceinline__ void fetch(const __nv_bfloat16* src, int v, int end) {
+        constexpr unsigned kEmptyPair = 0xff80ff80u;
+        bits                          = v < end ? *reinterpret_cast<const uint4*>(src + v)
+                                                : make_uint4(kEmptyPair, kEmptyPair, kEmptyPair, kEmptyPair);
+    }
+
+    __device__ __forceinline__ void decode(float (&z)[kPacket]) const {
+        __nv_bfloat16 data[kPacket];
+        std::memcpy(data, &bits, 16);
+#pragma unroll
+        for (int j = 0; j < kPacket; ++j) z[j] = float(data[j]);
+    }
+};
+
+template <class T, bool Packed>
+struct InputPacket : Scores<T, Packed> {
+    unsigned output, prompt, occurrences;
+
+    // Prefetch the common single hit one iteration before consumption.
+    // Multi-hit packets and draft overrides use the exact per-token counts.
+    __device__ __forceinline__ void gather(int v, int end, Masks masks) {
+        occurrences = 0;
+        if (masks.count && output) {
+            const int id = v + __ffs(output) - 1;
+            if (id < end) occurrences = masks.count[id];
+        }
+    }
+
+    __device__ __forceinline__ void prepare(const T* src, int v, int end, Masks mask) {
+        this->fetch(src, v, end);
+        output = mask.output && v < end ? mask.output[v / kPacket] : 0;
+        prompt = mask.prompt && v < end ? mask.prompt[v / kPacket] : 0;
+    }
+};
+
+__device__ __forceinline__ float packet_high(float (&z)[kPacket]) {
+    return fmaxf(fmaxf(fmaxf(z[0], z[1]), fmaxf(z[2], z[3])),
+                 fmaxf(fmaxf(z[4], z[5]), fmaxf(z[6], z[7])));
+}
+
+template <class T, bool Packed>
+__device__ __forceinline__ void stream_part(Vocab a, const int* valid, const int* pos,
+                                            const std::uint64_t* nonce, SamplePurpose purpose,
+                                            int parts, Summary& out) {
+    using Packet  = InputPacket<T, Packed>;
+    const int tid = threadIdx.x, warp = tid / 32;
+    const int col = blockIdx.x / parts, part = blockIdx.x % parts;
     const int b = col / a.width, t = col % a.width;
-    const Row& r  = a.rows[b];
-    const int tid = threadIdx.x;
-    Summary& out  = output[index];
-    if ((valid && t >= valid[b]) || start >= a.valid) {
-        if (tid < kCap) { out.keys[tid] = 0; }
-        if (!tid) { write_stats(out, empty_stats()); }
+    const int stripes = (a.valid + kStripe - 1) / kStripe;
+    const int start   = (stripes * part / parts) * kStripe;
+    const int end     = min(a.valid, (stripes * (part + 1) / parts) * kStripe);
+
+    if ((valid && t >= valid[b]) || start >= end) {
+        if (tid < 64) out.keys[tid] = 0;
+        if (!tid) write_stats(out, empty_stats());
         return;
     }
-    const bool greedy = r.is_pure_greedy_fast();
-    const bool unit   = (r.flags & Row::kFlagWantLogprobs) != 0;
-    const bool gumbel = r.is_unclipped_stochastic();
-    const int draft   = t < a.drafts.depth ? a.drafts.at(b, t) : -1;
-    const auto* src   = static_cast<const T*>(a.logits) + std::int64_t(col) * a.size;
-    float z[Items];
-
-    const int first = a.begin + start;
+    const auto* src = static_cast<const T*>(a.logits) + std::int64_t(col) * a.size;
+    const auto& r   = a.rows[b];
+    const int draft = t < a.drafts.depth ? a.drafts.at(b, t) : -1;
+    const int v0    = start + tid * kPacket;
     Stats s         = empty_stats();
-    const bool general =
-        (r.flags & (Row::kFlagHasMask | Row::kFlagHasRepPen | Row::kFlagHasFreqPen)) ||
-        t < r.min_tokens_remaining;
-    const auto hits =
-        !general && (r.flags & Row::kFlagHasOutputPen) ? presence_bits<Items>(a, b, t, start) : 0;
-    load_tile(src, start, a.valid, z);
-    if (general) {
+    const int n     = (end - start + kStripe - 1) / kStripe;
+    if (r.is_pure_greedy_fast()) {
+        float high = kEmpty;
+        int id     = v0 < end ? a.begin + v0 : -1;
+        for (int i = 0; i < n; i += 6) {
+            Packet p[6];
 #pragma unroll
-        for (int j = 0; j < Items; j += 8) {
-            const int v = tile_id(start, j);
-            if (v < a.valid) { adjust<8>(z + j, v, a, b, t); }
-        }
+            for (int j = 0; j < 6; ++j) p[j].fetch(src, v0 + (i + j) * kStripe, end);
 #pragma unroll
-        for (int j = 0; j < Items; ++j) { s.count += z[j] != kEmpty; }
-    } else {
-        if (r.flags & Row::kFlagHasOutputPen) {
-#pragma unroll
-            for (int j = 0; j < Items; ++j) {
-                if (hits & (1U << j)) { z[j] -= r.presence_penalty; }
+            for (int j = 0; j < 6; ++j) {
+                const int v = v0 + (i + j) * kStripe;
+                float z[kPacket];
+                p[j].decode(z);
+                const float m = packet_high(z);
+                if (m > high) id = a.begin + v;
+                high = fmaxf(high, m);
             }
-        }
-        s.count = tid == 0 ? min(a.valid - start, kThreads * Items) : 0;
-    }
-
-    float high = kEmpty;
-#pragma unroll
-    for (int j = 0; j < Items; ++j) { high = fmaxf(high, z[j]); }
-    if (draft >= first && draft < first + kThreads * Items) {
-#pragma unroll
-        for (int j = 0; j < Items; ++j) {
-            if (draft == tile_id(first, j)) { s.draft = z[j]; }
-        }
-    }
-    if (greedy) {
-        int id = INT_MAX;
-#pragma unroll
-        for (int j = Items - 1; j >= 0; --j) {
-            if (z[j] == high) { id = tile_id(first, j); }
         }
         __shared__ Key scratch[kWarps];
-        const auto best =
-            block_reduce_max_key(high == kEmpty ? 0 : score_id_order_key(high, id), scratch);
-        if (tid < kCap) { out.keys[tid] = tid ? 0 : best; }
-        if (draft >= first && draft < first + kThreads * Items) {
-            __shared__ float values[kWarps];
-            const float score = warp_max(s.draft);
-            if (!(tid & 31)) { values[tid / 32] = score; }
-            __syncthreads();
-            if (tid < 32) { s.draft = warp_max(tid < kWarps ? values[tid] : kEmpty); }
+        const auto best = block_reduce_max_key(id < 0 ? 0 : score_id_order_key(high, id), scratch);
+        if (tid && tid < 64) out.keys[tid] = 0;
+        if (!tid) {
+            const int packet_id = id_from_order_key(best);
+            const float value   = score_from_order_key(best);
+            Packet p;
+            p.fetch(src, packet_id - a.begin, end);
+            float z[kPacket];
+            p.decode(z);
+            int which = kPacket - 1;
+#pragma unroll
+            for (int j = kPacket - 2; j >= 0; --j)
+                if (z[j] == value) which = j;
+            out.keys[0] = best - which;
+            s.count     = end - start;
+            if (draft >= a.begin + start && draft < a.begin + end)
+                s.draft = float(src[draft - a.begin]);
+            write_stats(out, s);
         }
-        if (!tid) { write_stats(out, s); }
         return;
     }
-
-    const float tau = r.temperature > 0 ? r.temperature : 1.0f;
-    const float inv = 1.4426950408889634f / tau;
-    s.mt            = high / tau;
-    const float ref = high == kEmpty ? 0.0f : high;
-#pragma unroll
-    for (int j = 0; j < Items; ++j) { s.st += exp_shift(z[j] - ref, inv); }
-    if (unit) {
-        s.mu = high;
-#pragma unroll
-        for (int j = 0; j < Items; ++j) { s.su += exp_shift(z[j] - ref, 1.4426950408889634f); }
+    const auto& table     = a.penalties;
+    const bool wants_rep  = r.flags & Row::kFlagHasRepPen;
+    const bool wants_freq = (r.flags & Row::kFlagHasFreqPen) && (r.flags & Row::kFlagHasOutputPen);
+    const bool has_out    = (r.flags & (Row::kFlagHasOutputPen | Row::kFlagHasRepPen)) &&
+                         table.output_bits && r.penalty_slot >= 0;
+    const bool masked     = (r.flags & Row::kFlagHasMask) || t < r.min_tokens_remaining;
+    const bool wants_unit = r.flags & Row::kFlagWantLogprobs;
+    const bool unclipped  = r.is_unclipped_stochastic();
+    // All packets reuse the same preceding drafts. Width is bounded by the
+    // verification warp. A longer reduction can still use the strided input.
+    __shared__ int prefix[32];
+    const int prior = min(t, a.drafts.depth);
+    if ((has_out || wants_rep) && prior && prior <= 32) {
+        if (tid < prior) prefix[tid] = a.drafts.at(b, tid);
+        __syncthreads();
+        a.drafts = {prefix, 0, prior};
     }
-    if (gumbel) {
-        const auto key = random_key(r.seed, nonce ? nonce[b] : 0, (pos ? pos[b] : 0) + t, purpose);
+    __shared__ Window window;
+    // Uniform within the block. Keep row choices on the device under Graph replay.
+    enum class Mode { Unpenalized, Presence, Repetition, Frequency, Race, General };
+    auto stream = [&]<Mode mode>() {
+        constexpr bool simple = mode != Mode::General;
+        constexpr bool raw    = mode == Mode::Unpenalized || mode == Mode::Race;
+        const bool rep        = simple ? mode == Mode::Repetition : wants_rep;
+        const bool freq       = simple ? mode == Mode::Frequency : wants_freq;
+        const bool unit       = mode == Mode::Race || (!simple && wants_unit);
+        const bool gumbel     = mode == Mode::Race || (!simple && unclipped);
+        const bool filter     = !simple && masked;
+        const bool output     = !raw && has_out;
+        const auto word       = std::int64_t(r.penalty_slot) * table.shard_words;
+        const Masks masks{
+            output ? reinterpret_cast<const unsigned char*>(table.output_bits + word) : nullptr,
+            rep ? reinterpret_cast<const unsigned char*>(table.prompt_bits + word) : nullptr,
+            freq ? table.output_counts + std::int64_t(r.penalty_slot) * table.shard_rows : nullptr};
+        const float pres = (r.flags & Row::kFlagHasOutputPen) ? r.presence_penalty : 0;
+        // A bit marks stripes modulo 32 in this thread's packet stream. False
+        // positives only re-check the prefix. Unmarked packets need no draft work.
+        unsigned overlay = 0;
+        if (output || rep) {
+            for (int j = 0; j < min(t, a.drafts.depth); ++j) {
+                const unsigned delta = a.drafts.at(b, j) - a.begin - v0;
+                if (v0 < end && delta < unsigned(end - v0) && (delta % kStripe) < kPacket)
+                    overlay |= 1U << ((delta / kStripe) & 31);
+            }
+        }
+        const float tau   = r.temperature > 0 ? r.temperature : 1.0f;
+        const float scale = kLog2E / tau;
+        const Key key =
+            gumbel ? random_key(r.seed, nonce ? nonce[b] : 0, (pos ? pos[b] : 0) + t, purpose) : 0;
+        Frontier top{{}, 0, kEmpty};
+        float high = kEmpty;
+        // Pipeline independent 128-bit loads ahead of the dependent sparse gather.
+        Packet next, after, look;
+        next.prepare(src, v0, end, masks);
+        after.prepare(src, v0 + kStripe, end, masks);
+        look.prepare(src, v0 + 2 * kStripe, end, masks);
+        next.gather(v0, end, masks);
+        const float penalty    = r.repetition_penalty;
+        const float reciprocal = rep ? 1.0f / penalty : 1.0f;
+        float gmax             = kEmpty;
+        int gid                = -1;
+        int refresh = 2, epoch = 1;
+        Key random_base = Key(a.begin + v0) * kPhi;
+        for (int i = 0; i < n; ++i) {
+            const int v    = v0 + i * kStripe;
+            const Packet p = next;
+            next           = after;
+            after          = look;
+            look.prepare(src, v + 3 * kStripe, end, masks);
+            next.gather(v + kStripe, end, masks);
+            float z[kPacket];
+            p.decode(z);
+            if constexpr (!raw) {
+                if (filter || (overlay & (1U << (i & 31)))) {
+                    if constexpr (mode == Mode::Presence) {
+                        auto hit = p.output;
+                        for (int j = 0; j < min(t, a.drafts.depth); ++j) {
+                            unsigned d = a.drafts.at(b, j) - a.begin - v;
+                            if (d < kPacket) hit |= 1U << d;
+                        }
 #pragma unroll
-        for (int j = 0; j < Items; ++j) {
-            const int id = tile_id(first, j);
-            if (z[j] != kEmpty) {
-                const Key k = score_id_order_key(z[j] / tau + noise(key, id), id);
-                s.gumbel    = max(s.gumbel, k);
+                        for (int j = 0; j < kPacket; ++j)
+                            if (hit & (1U << j)) z[j] -= pres;
+                    } else if (v < end)
+                        adjust<kPacket>(z, v, a, b, t);
+                    if (filter) {
+#pragma unroll
+                        for (int j = 0; j < kPacket; ++j) s.count += z[j] != kEmpty;
+                    }
+                } else {
+                    const unsigned hit = p.output;
+                    if (rep) {
+#pragma unroll
+                        for (int j = 0; j < kPacket; ++j) {
+                            // One reciprocal per row with a fused residual correction.
+                            const float q        = __fmul_rn(z[j], reciprocal);
+                            const float quotient = fmaf(fmaf(-q, penalty, z[j]), reciprocal, q);
+                            if ((hit | p.prompt) & (1U << j))
+                                z[j] = z[j] > 0 ? quotient : z[j] * penalty;
+                        }
+                    }
+                    if (freq && (hit & (hit - 1))) {
+#pragma unroll
+                        for (int j = 0; j < kPacket; ++j) {
+                            if ((hit & (1U << j)) && v + j < end)
+                                z[j] -= pres + r.frequency_penalty * masks.count[v + j];
+                        }
+                    } else {
+                        const float sub = freq ? pres + r.frequency_penalty * p.occurrences : pres;
+#pragma unroll
+                        for (int j = 0; j < kPacket; ++j)
+                            if (hit & (1U << j)) z[j] -= sub;
+                    }
+                }
+            }
+            if (unsigned(draft - a.begin - v) < kPacket) {
+#pragma unroll
+                for (int j = 0; j < kPacket; ++j)
+                    if (draft == a.begin + v + j) s.draft = z[j];
+            }
+            const float m    = packet_high(z);
+            const float prev = high;
+            high             = fmaxf(high, m);
+            const float ref  = high == kEmpty ? 0.0f : high;
+            s.st             = fmaf(s.st, exp_shift(prev - ref, scale), packet_mass(z, ref, scale));
+            if (unit) s.su = fmaf(s.su, exp_shift(prev - ref, kLog2E), packet_mass(z, ref, kLog2E));
+            if (gumbel) {
+#pragma unroll
+                for (int j = 0; j < kPacket; ++j) {
+                    const int id = a.begin + v + j;
+                    const float sample =
+                        fmaf(z[j], scale, gumbel_base2(key, random_base + j * kPhi));
+                    if (sample > gmax) gid = id;
+                    gmax = fmaxf(sample, gmax);
+                }
+                random_base += Key(kStripe) * kPhi;
+            }
+            if (!i) { top.tighten(high, window, 0); }
+            // The first stripe furnished the bound itself, so include ties there.
+            // Later stripes have larger global IDs and lose all ties at the bound.
+            const float threshold = top.cutoff;
+            if (!i && threshold != kEmpty) top.cutoff = nextafterf(threshold, kEmpty);
+            top.append(z, m, a.begin + v, window.pending[warp]);
+            top.cutoff = fmaxf(top.cutoff, threshold);
+            if (i == refresh && i + 3 < n) {
+                top.tighten(high, window, epoch++);
+                refresh = 3 * refresh + 2;
+            }
+        }
+        top.compact(window.pending[warp]);
+        if (top.count) top.drain(window.pending[warp]);
+        if (gid >= 0) s.gumbel = score_id_order_key(fmaf(gmax, kLn2, kGumbelOffset), gid);
+        s.mt = high / tau;
+        if (unit) s.mu = high;
+        if (!filter) s.count = tid ? 0 : end - start;
+        return top.list;
+    };
+    List list;
+    if (Packed && unclipped && wants_unit && !masked && !has_out && !wants_rep)
+        list = stream.template operator()<Mode::Race>();
+    else if (!Packed || wants_unit || unclipped || masked || (wants_rep && wants_freq))
+        list = stream.template operator()<Mode::General>();
+    else if (wants_freq)
+        list = stream.template operator()<Mode::Frequency>();
+    else if (wants_rep)
+        list = stream.template operator()<Mode::Repetition>();
+    else if (has_out)
+        list = stream.template operator()<Mode::Presence>();
+    else
+        list = stream.template operator()<Mode::Unpenalized>();
+    block_stats(s, out, wants_unit, unclipped);
+    combine_lists<kWarps>(list, out.keys);
+}
+
+__host__ __device__ constexpr bool use_cluster(int parts) {
+    return parts == 2 || parts == 4 || parts == 8;
+}
+
+template <class T, bool Packed>
+__global__ void stream_tiles(Vocab a, const int* valid, const int* pos, const std::uint64_t* nonce,
+                             SamplePurpose purpose, int parts, Summary* output) {
+    // Small partitions merge over distributed shared memory. The last barrier
+    // keeps peer blocks resident until block zero completes the remote reads.
+    __shared__ Summary partial;
+    const bool clustered = use_cluster(parts);
+    stream_part<T, Packed>(a, valid, pos, nonce, purpose, parts,
+                           clustered ? partial : output[blockIdx.x]);
+    if (!clustered) return;
+    const auto cluster = cooperative_groups::this_cluster();
+    cluster.sync();
+    if (cluster.block_rank() == 0) {
+        const int tid = threadIdx.x, warp = tid / 32, col = blockIdx.x / parts;
+        auto& out         = output[col];
+        const auto& row   = a.rows[col / a.width];
+        const bool greedy = row.is_pure_greedy_fast();
+        if (tid < 32) {
+            const auto* p = cluster.map_shared_rank(&partial, tid < parts ? tid : 0);
+            const Stats stats =
+                warp_stats(tid < parts ? read_stats(*p) : empty_stats(),
+                           row.flags & Row::kFlagWantLogprobs, row.is_unclipped_stochastic());
+            if (!tid) write_stats(out, stats);
+            if (greedy) {
+                const Key best = max_key(tid < parts ? p->keys[0] : 0);
+                if (!tid) out.keys[0] = best;
+            }
+        }
+        if (greedy) {
+            if (tid > 0 && tid < 64) out.keys[tid] = 0;
+        } else {
+            if (parts == 2) {
+                if (warp == 1) {
+                    List list = load_list(partial.keys);
+                    list.merge(load_list(cluster.map_shared_rank(&partial, 1)->keys));
+                    list.store(out.keys);
+                }
+            } else {
+                const List list = warp < parts
+                                      ? load_list(cluster.map_shared_rank(&partial, warp)->keys)
+                                      : List{};
+                if (parts <= 4)
+                    combine_lists<4>(list, out.keys);
+                else
+                    combine_lists<8>(list, out.keys);
             }
         }
     }
-    select_tile(z, high, first, out, s, unit, gumbel);
+    cluster.sync();
 }
 
 __device__ void merge_mass(float& hi, float& mass, float m, float s) {
@@ -661,7 +856,7 @@ struct Check {
     }
 };
 
-int tile_count(int size, int items) { return 1 + (size - 1) / (items * kThreads); }
+int max_parts(int size) { return size ? 1 + (size - 1) / (2 * kStripe) : 1; }
 
 } // namespace
 
@@ -669,7 +864,7 @@ std::size_t vocab_reduce_shards_workspace_bytes(std::int32_t size, std::int64_t 
     if (size < 1 || columns < 1) {
         throw std::invalid_argument("invalid sampling workspace shape");
     }
-    const auto parts = tile_count(size, 16); // FP32 is the upper bound for every batch.
+    const auto parts = max_parts(size);
     return parts == 1 ? 0 : std::size_t(parts) * columns * sizeof(Summary);
 }
 
@@ -687,29 +882,44 @@ void vocab_reduce_shards(const Tensor& logits, std::int32_t begin, std::int32_t 
     auto* dst         = c.summaries(out, width, batch, 1);
     const auto stream = cuda_stream_of(exec);
     const int columns = batch * width;
-    const auto launch = [&]<class T, int N>() {
-        const int parts = tile_count(a.size, N);
-        auto scope      = workspace.scope();
-        auto* tmp       = dst;
-        if (parts > 1) {
-            const auto mem = workspace.alloc_bytes(sizeof(Summary) * parts * columns);
-            c.require(is_device_memory(mem.kind) && mem.device_id == c.dev, "workspace");
-            tmp = reinterpret_cast<Summary*>(mem.data);
-        }
-        reduce_tiles<T, N><<<parts * columns, kThreads, 0, stream>>>(
-            a, static_cast<const int*>(valid.data), static_cast<const int*>(positions.data),
-            static_cast<const std::uint64_t*>(nonces.data), purpose, parts, tmp);
-        if (parts > 1) {
-            merge_tiles<<<columns, kThreads, 0, stream>>>(tmp, parts, rows, width, dst);
-        }
-    };
-    if (logits.dtype == DType::FP32) {
-        launch.template operator()<float, 16>();
-    } else if (columns < 16) {
-        launch.template operator()<__nv_bfloat16, 16>();
-    } else {
-        launch.template operator()<__nv_bfloat16, 32>();
+    // At least one column per SM already fills a wave. Splitting those
+    // columns adds intermediate traffic, another launch and a dependency.
+    const int sms    = exec.multiprocessor_count();
+    const int target = columns >= sms ? 1 : std::max(2, sms / columns);
+    // Round within the portable cluster limit. More than eight blocks
+    // per column use an ordinary grid and a separate summary reduction.
+    const int parts =
+        std::min(max_parts(a.valid), target <= 8 ? int(std::bit_ceil(unsigned(target))) : target);
+    const bool merge = parts > 1 && !use_cluster(parts);
+    auto scope       = workspace.scope();
+    auto* tmp        = dst;
+    if (merge) {
+        const auto mem = workspace.alloc_bytes(sizeof(Summary) * parts * columns);
+        c.require(is_device_memory(mem.kind) && mem.device_id == c.dev, "workspace");
+        tmp = reinterpret_cast<Summary*>(mem.data);
     }
+    cudaLaunchAttribute cluster{};
+    cluster.id             = cudaLaunchAttributeClusterDimension;
+    cluster.val.clusterDim = {unsigned(parts), 1, 1};
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim       = dim3(parts * columns);
+    cfg.blockDim      = dim3(kThreads);
+    cfg.stream        = stream;
+    cfg.attrs         = &cluster;
+    cfg.numAttrs      = use_cluster(parts);
+    const auto launch = [&]<class T, bool Packed = false>() {
+        CUDA_CHECK(cudaLaunchKernelEx(
+            &cfg, stream_tiles<T, Packed>, a, static_cast<const int*>(valid.data),
+            static_cast<const int*>(positions.data), static_cast<const std::uint64_t*>(nonces.data),
+            purpose, parts, tmp));
+    };
+    if (logits.dtype == DType::FP32)
+        launch.template operator()<float>();
+    else if (a.size % kPacket == 0 && a.valid % kPacket == 0 && is_aligned_ptr(logits.data, 16))
+        launch.template operator()<__nv_bfloat16, true>();
+    else
+        launch.template operator()<__nv_bfloat16>();
+    if (merge) merge_tiles<<<columns, kThreads, 0, stream>>>(tmp, parts, rows, width, dst);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -950,14 +1160,25 @@ __global__ void sample_columns(Requests a, std::uint8_t* flags) {
     Stats s = empty_stats();
     Choice answer{0, kEmpty, false, false};
     if (t <= c.extent) { answer = summarize(a, c, list, s); }
-    if (!lane && flags) { flags[index] = answer.tail; }
     int last = 0;
     if constexpr (Verify) {
-        __shared__ int stop[32], terminal;
-        if (!lane) { stop[t] = !answer.accepted; }
+        __shared__ bool stop[32], tail[32];
+        __shared__ int terminal;
+        if (!lane) {
+            stop[t] = !answer.accepted;
+            tail[t] = answer.tail;
+        }
         __syncthreads();
         if (!t) {
             const unsigned failures = __ballot_sync(kFull, lane < a.width && stop[lane]);
+            if (flags) {
+                // A provisional rejection can turn into an acceptance in the exact rescan.
+                // Only a definitive stop makes subsequent tail work unreachable.
+                const unsigned exact =
+                    __ballot_sync(kFull, lane < a.width && stop[lane] && !tail[lane]);
+                const int limit = exact ? __ffs(exact) - 1 : a.width;
+                if (lane < a.width) { flags[index + lane] = lane < limit && tail[lane]; }
+            }
             if (!lane) {
                 terminal      = __ffs(failures) - 1;
                 out.counts[b] = terminal + 1;
@@ -965,8 +1186,11 @@ __global__ void sample_columns(Requests a, std::uint8_t* flags) {
         }
         __syncthreads();
         last = terminal;
-    } else if (!lane && out.top1 && (r.flags & Row::kFlagTop1Prob)) {
-        out.top1[b] = s.st > 0 ? 1.0f / s.st : 0;
+    } else if (!lane) {
+        if (flags) { flags[index] = answer.tail; }
+        if (out.top1 && (r.flags & Row::kFlagTop1Prob)) {
+            out.top1[b] = s.st > 0 ? 1.0f / s.st : 0;
+        }
     }
     if (!lane) { out.tokens[index] = t <= last ? answer.token : 0; }
     if (r.flags & Row::kFlagWantLogprobs) {

@@ -5753,11 +5753,17 @@ __global__ void bind_markov_rows(const SamplingRowDesc* rows, ShardedGrammarMask
     if (b >= batch) { return; }
     const auto& row = rows[b];
     SamplingConfig cfg{};
-    cfg.temperature          = row.temperature;
-    cfg.top_k                = row.top_k;
-    cfg.presence_penalty     = row.presence_penalty;
-    cfg.frequency_penalty    = row.frequency_penalty;
-    cfg.repetition_penalty   = row.repetition_penalty;
+    cfg.temperature = row.temperature;
+    cfg.top_k       = row.top_k;
+    if (row.flags & SamplingRowDesc::kFlagHasOutputPen) {
+        cfg.presence_penalty = row.presence_penalty;
+        if (row.flags & SamplingRowDesc::kFlagHasFreqPen) {
+            cfg.frequency_penalty = row.frequency_penalty;
+        }
+    }
+    if (row.flags & SamplingRowDesc::kFlagHasRepPen) {
+        cfg.repetition_penalty = row.repetition_penalty;
+    }
     cfg.logprob_top_k        = row.logprob_top_k;
     cfg.min_tokens_remaining = row.min_tokens_remaining;
     cfg.num_banned_tokens    = row.num_banned_tokens;

@@ -884,7 +884,7 @@ __device__ void record_output(ShardedPenaltyTable table, int slot, int local, in
     }
     if (table.output_counts) {
         auto* count         = table.output_counts + std::int64_t(slot) * table.shard_rows + local;
-        unsigned short seen = 0;
+        unsigned short seen = *count;
         while (seen != 65535) {
             const auto expected = seen;
             seen =
@@ -919,8 +919,8 @@ __global__ void commit_outputs(const int* tokens, const int* counts, const int* 
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= batch) { return; }
     const int count = live && !live[b] ? 0 : (counts ? counts[b] : 1);
-    const int slot =
-        rows && (rows[b].flags & SamplingRowDesc::kFlagHasOutputPen) ? rows[b].penalty_slot : -1;
+    constexpr auto history = SamplingRowDesc::kFlagHasOutputPen | SamplingRowDesc::kFlagHasRepPen;
+    const int slot         = rows && (rows[b].flags & history) ? rows[b].penalty_slot : -1;
     tokens += b * width;
     if (count) { last[indices[b]] = tokens[count - 1]; }
     if (columns) { columns[b] = count - 1; }
@@ -960,12 +960,13 @@ void seed_sharded_output_penalties(const Tensor& tokens, std::int32_t slot,
     check_penalty_storage(penalties, exec);
     if (!tokens.data) { return; }
     common::check_contiguous_dtype(tokens, DType::I32, "local_token_ids", exec.device_id(),
-                                   "seed_sharded_output_penalties", false);
+                                   "seed_sharded_output_penalties");
+    const int n = static_cast<int>(common::tensor_numel(tokens));
+    if (n <= 0) { return; }
     if (slot < 0 || slot >= penalties.max_slots ||
         (!penalties.output_bits && !penalties.output_counts)) {
         throw std::invalid_argument("seed_sharded_output_penalties: invalid output slot");
     }
-    const int n = static_cast<int>(tokens.numel());
     seed_outputs<<<(n + 255) / 256, 256, 0, cuda_stream_of(exec)>>>(
         static_cast<const int*>(tokens.data), n, slot, penalties);
     CUDA_CHECK(cudaGetLastError());

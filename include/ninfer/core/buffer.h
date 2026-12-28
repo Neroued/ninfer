@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 
 namespace ninfer {
 
@@ -123,9 +124,11 @@ enum class ArenaBackingKind : std::uint8_t {
 // Persistent contiguous virtual-address backing for ExecutionArena / L3 ContextStore.
 // DirectMalloc produces a single contiguous allocation compatible with IPC export and
 // static RDMA memory registration (ibv_reg_mr).
+// VmmReserved maps chunked physical device allocations into one contiguous virtual
+// address range so large unified-memory arenas retain 2 MiB large-page mappings.
 class ArenaBacking {
 public:
-    ArenaBacking() noexcept = default;
+    ArenaBacking() noexcept;
     ArenaBacking(MemoryKind memory_kind, std::int32_t device_id, std::size_t bytes,
                  ArenaBackingKind backing_kind = ArenaBackingKind::DirectMalloc);
     ~ArenaBacking();
@@ -150,11 +153,13 @@ public:
     void zero_fill();
 
 private:
+    struct VmmState;
     std::byte* data_               = nullptr;
     std::size_t bytes_             = 0;
     MemoryKind memory_kind_        = MemoryKind::Device;
     std::int32_t device_id_        = -1;
     ArenaBackingKind backing_kind_ = ArenaBackingKind::DirectMalloc;
+    std::unique_ptr<VmmState> vmm_;
 };
 
 } // namespace ninfer

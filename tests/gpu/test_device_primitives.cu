@@ -154,9 +154,59 @@ TEST_CASE("Buffers, ArenaBacking, and Transfer CopyBatch coalescing and overlap 
     CHECK(host_arena.span().kind == ninfer::MemoryKind::HostPinned);
     host_arena.zero_fill();
 
+#if defined(NINFER_HAS_GPU_VMM) && NINFER_HAS_GPU_VMM
+    {
+        // Zero-byte VmmReserved allocation succeeds cleanly without mapping pages.
+        ninfer::ArenaBacking empty_vmm(ninfer::MemoryKind::Device, 0, 0,
+                                       ninfer::ArenaBackingKind::VmmReserved);
+        CHECK(empty_vmm.backing_kind() == ninfer::ArenaBackingKind::VmmReserved);
+        CHECK(empty_vmm.data() == nullptr);
+        CHECK(empty_vmm.size() == 0);
+
+        // Multi-chunk VmmReserved device arena (>256 MiB) crosses physical handle boundary
+        // seamlessly under zero_fill, async H2D/D2H copies, and move semantics.
+        constexpr std::size_t kVmmBytes    = std::size_t{260} << 20;
+        constexpr std::size_t kCrossOffset = (std::size_t{256} << 20) - 2048;
+        ninfer::ArenaBacking vmm_arena(ninfer::MemoryKind::Device, 0, kVmmBytes,
+                                       ninfer::ArenaBackingKind::VmmReserved);
+        CHECK(vmm_arena.backing_kind() == ninfer::ArenaBackingKind::VmmReserved);
+        CHECK(vmm_arena.span().kind == ninfer::MemoryKind::Device);
+        CHECK(vmm_arena.span().device_id == 0);
+        CHECK(vmm_arena.size() == kVmmBytes);
+        REQUIRE(vmm_arena.data() != nullptr);
+        vmm_arena.zero_fill();
+
+        ninfer::PinnedHostBuffer vmm_src(4096);
+        ninfer::PinnedHostBuffer vmm_dst(4096);
+        for (std::size_t i = 0; i < 4096; ++i) {
+            vmm_src.data()[i] = static_cast<std::byte>((i * 53u + 19u) & 0xffu);
+        }
+        std::memset(vmm_dst.data(), 0, 4096);
+
+        // Write across the 256 MiB physical chunk boundary inside the contiguous VMM VA range.
+        ninfer::copy_bytes_async(vmm_arena.span().subspan(kCrossOffset, 4096), vmm_src.span(),
+                                 ctx.transfer_view());
+        ctx.synchronize(ninfer::StreamDomain::Transfer);
+
+        ninfer::ArenaBacking moved_vmm(std::move(vmm_arena));
+        CHECK(vmm_arena.data() == nullptr);
+        CHECK(vmm_arena.size() == 0);
+        CHECK(moved_vmm.backing_kind() == ninfer::ArenaBackingKind::VmmReserved);
+        CHECK(moved_vmm.size() == kVmmBytes);
+
+        ninfer::copy_bytes_async(vmm_dst.span(), moved_vmm.span().subspan(kCrossOffset, 4096),
+                                 ctx.transfer_view());
+        ctx.synchronize(ninfer::StreamDomain::Transfer);
+        CHECK(std::memcmp(vmm_dst.data(), vmm_src.data(), 4096) == 0);
+    }
+    CHECK_THROWS_AS((void)ninfer::ArenaBacking(ninfer::MemoryKind::HostPinned, -1, 4096,
+                                               ninfer::ArenaBackingKind::VmmReserved),
+                    std::invalid_argument);
+#else
     CHECK_THROWS_AS((void)ninfer::ArenaBacking(ninfer::MemoryKind::Device, 0, 4096,
                                                ninfer::ArenaBackingKind::VmmReserved),
                     std::logic_error);
+#endif
     CHECK_THROWS_AS((void)ninfer::ArenaBacking(ninfer::MemoryKind::Cpu, -1, 4096),
                     std::invalid_argument);
 

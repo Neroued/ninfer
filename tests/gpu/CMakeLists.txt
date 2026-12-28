@@ -18,6 +18,7 @@ endfunction()
 ninfer_add_gpu_test(test_device_primitives
   SOURCES test_device_primitives.cu
   LIBS ninfer_device
+  DEFS "NINFER_HAS_GPU_VMM=${NINFER_HAS_GPU_VMM}"
 )
 
 ninfer_add_gpu_test(test_artifact_gpu

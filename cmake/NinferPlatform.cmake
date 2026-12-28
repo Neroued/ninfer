@@ -29,6 +29,7 @@ set(NINFER_PROCESSOR_PATTERN "")
 set(NINFER_TARGET_PRIVATE_MACRO "")
 set(NINFER_HAS_PDL 0)
 set(NINFER_HAS_MEMCPY_BATCH_ASYNC 0)
+set(NINFER_HAS_GPU_VMM 0)
 set(NINFER_COMM_ENABLE_NCCL_DEVICE_API 1)
 
 include("${_ninfer_target_file}")
@@ -73,6 +74,7 @@ function(ninfer_apply_target_private_defines target)
     target_compile_definitions("${target}" PRIVATE
       "NINFER_HAS_PDL=${NINFER_HAS_PDL}"
       "NINFER_HAS_MEMCPY_BATCH_ASYNC=${NINFER_HAS_MEMCPY_BATCH_ASYNC}"
+      "NINFER_HAS_GPU_VMM=${NINFER_HAS_GPU_VMM}"
       "NINFER_COMM_ENABLE_NCCL_DEVICE_API=${NINFER_COMM_ENABLE_NCCL_DEVICE_API}")
   endif()
 endfunction()

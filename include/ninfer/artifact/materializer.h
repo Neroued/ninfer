@@ -22,7 +22,8 @@ namespace ninfer::artifact {
 class Reader;
 
 struct MaterializeOptions {
-    // When unset, resolves NINFER_WEIGHT_IO=auto|buffered|direct using page_cache_can_fit().
+    // When unset, resolves NINFER_WEIGHT_IO=auto|buffered|direct (Direct on unified memory,
+    // otherwise page_cache_can_fit()).
     std::optional<io::ReadMode> read_mode_override;
     const WeightStoragePreparer* storage_preparer = nullptr;
     std::function<void(std::uint64_t completed_bytes, std::uint64_t total_bytes)> progress_callback;
@@ -93,7 +94,8 @@ private:
 };
 
 [[nodiscard]] io::ReadMode resolve_weight_read_mode(std::uint64_t file_bytes,
-                                                    std::optional<io::ReadMode> override_mode = {});
+                                                    std::optional<io::ReadMode> override_mode = {},
+                                                    bool shared_physical_memory = false);
 
 [[nodiscard]] MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& plan,
                                                const ExecutionView* execution    = nullptr,

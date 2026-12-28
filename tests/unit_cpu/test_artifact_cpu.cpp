@@ -12,9 +12,11 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <unistd.h>
 #include <vector>
 
@@ -383,5 +385,43 @@ TEST_CASE("Tensor layout_parameters parse generically and validate lazily in des
     auto bad_val_doc = std::make_shared<const ninfer::json::Doc>(
         ninfer::artifact::parse_json(bad_val_json, "bad_val"));
     CHECK_THROWS_AS((void)ninfer::artifact::parse_directory(std::move(bad_val_doc), "test.ninfer"),
+                    ninfer::artifact::ArtifactError);
+}
+
+TEST_CASE("resolve_weight_read_mode honors overrides, env, and unified memory default") {
+    struct EnvGuard {
+        std::optional<std::string> saved;
+        EnvGuard() {
+            if (const char* v = std::getenv("NINFER_WEIGHT_IO")) { saved = v; }
+            ::unsetenv("NINFER_WEIGHT_IO");
+        }
+        ~EnvGuard() {
+            if (saved) {
+                ::setenv("NINFER_WEIGHT_IO", saved->c_str(), 1);
+            } else {
+                ::unsetenv("NINFER_WEIGHT_IO");
+            }
+        }
+    } guard;
+
+    CHECK(ninfer::artifact::resolve_weight_read_mode(4096, std::nullopt, true) ==
+          ninfer::io::ReadMode::Direct);
+    CHECK(ninfer::artifact::resolve_weight_read_mode(4096, ninfer::io::ReadMode::Buffered, true) ==
+          ninfer::io::ReadMode::Buffered);
+
+    ::setenv("NINFER_WEIGHT_IO", "buffered", 1);
+    CHECK(ninfer::artifact::resolve_weight_read_mode(4096, std::nullopt, true) ==
+          ninfer::io::ReadMode::Buffered);
+
+    ::setenv("NINFER_WEIGHT_IO", "direct", 1);
+    CHECK(ninfer::artifact::resolve_weight_read_mode(4096, std::nullopt, false) ==
+          ninfer::io::ReadMode::Direct);
+
+    ::setenv("NINFER_WEIGHT_IO", "auto", 1);
+    CHECK(ninfer::artifact::resolve_weight_read_mode(4096, std::nullopt, true) ==
+          ninfer::io::ReadMode::Direct);
+
+    ::setenv("NINFER_WEIGHT_IO", "invalid", 1);
+    CHECK_THROWS_AS((void)ninfer::artifact::resolve_weight_read_mode(4096, std::nullopt, true),
                     ninfer::artifact::ArtifactError);
 }

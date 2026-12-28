@@ -5,6 +5,7 @@
 #include "ninfer/core/buffer.h"
 #include "ninfer/core/cpu_topology.h"
 #include "ninfer/core/device.h"
+#include "ninfer/core/log.h"
 #include "ninfer/core/transfer.h"
 
 #include <algorithm>
@@ -323,7 +324,8 @@ void expand_bank(MemorySpan storage, const WeightParent& primary, const WeightGe
 } // namespace
 
 io::ReadMode resolve_weight_read_mode(std::uint64_t file_bytes,
-                                      std::optional<io::ReadMode> override_mode) {
+                                      std::optional<io::ReadMode> override_mode,
+                                      bool shared_physical_memory) {
     if (override_mode) { return *override_mode; }
     const auto* value           = std::getenv("NINFER_WEIGHT_IO");
     const std::string_view mode = value ? value : "auto";
@@ -332,6 +334,7 @@ io::ReadMode resolve_weight_read_mode(std::uint64_t file_bytes,
     if (mode != "auto") {
         throw ArtifactError("NINFER_WEIGHT_IO must be auto, buffered, or direct");
     }
+    if (shared_physical_memory) { return io::ReadMode::Direct; }
     return io::page_cache_can_fit(file_bytes) ? io::ReadMode::Buffered : io::ReadMode::Direct;
 }
 
@@ -628,18 +631,45 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         return std::tie(a.file, a.begin) < std::tie(b.file, b.begin);
     });
 
-    const auto mode      = resolve_weight_read_mode(reader.file_bytes(), options.read_mode_override);
-    out.stats_.read_mode = mode;
-
-    std::vector<std::unique_ptr<io::ReadOnlyFile>> files(reader.directory().files.size());
-    std::vector<io::FileView> file_views(files.size());
-    for (const auto& range : ranges) {
-        if (files[range.file]) { continue; }
-        files[range.file] =
-            std::make_unique<io::ReadOnlyFile>(reader.open_file(range.file, mode));
-        files[range.file]->advise_sequential();
-        file_views[range.file] = files[range.file]->view();
+    bool shared_physical_memory = false;
+#if NINFER_HAS_GPU
+    if (execution != nullptr && execution->valid()) {
+        shared_physical_memory =
+            probe_device_memory_profile(execution->device_id()).shared_physical_memory;
     }
+#endif
+    const auto* weight_io_env = std::getenv("NINFER_WEIGHT_IO");
+    const bool auto_read_mode =
+        !options.read_mode_override.has_value() &&
+        (weight_io_env == nullptr || std::string_view(weight_io_env) == "auto");
+    auto mode = resolve_weight_read_mode(reader.file_bytes(), options.read_mode_override,
+                                         shared_physical_memory);
+
+    const auto open_all_files = [&](io::ReadMode open_mode) {
+        std::vector<std::unique_ptr<io::ReadOnlyFile>> opened(reader.directory().files.size());
+        std::vector<io::FileView> views(opened.size());
+        for (const auto& range : ranges) {
+            if (opened[range.file]) { continue; }
+            opened[range.file] =
+                std::make_unique<io::ReadOnlyFile>(reader.open_file(range.file, open_mode));
+            opened[range.file]->advise_sequential();
+            views[range.file] = opened[range.file]->view();
+        }
+        return std::pair{std::move(opened), std::move(views)};
+    };
+
+    std::vector<std::unique_ptr<io::ReadOnlyFile>> files;
+    std::vector<io::FileView> file_views;
+    try {
+        std::tie(files, file_views) = open_all_files(mode);
+    } catch (const ArtifactError& err) {
+        if (!auto_read_mode || mode != io::ReadMode::Direct) { throw; }
+        log::warn("artifact", std::string("auto O_DIRECT weight open failed (") + err.what() +
+                                  "); falling back to buffered I/O");
+        mode                        = io::ReadMode::Buffered;
+        std::tie(files, file_views) = open_all_files(mode);
+    }
+    out.stats_.read_mode = mode;
 
     const auto spans           = plan_reads(ranges, file_views);
     std::uint64_t staged_bytes = 0;

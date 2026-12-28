@@ -28,8 +28,10 @@ void bind_device_arena(State& st, std::size_t bytes, std::size_t host_bytes) {
                                 std::to_string(st.effective_max_context_tokens) + " tokens");
     }
 
-    st.zone3_device_arena =
-        ArenaBacking(MemoryKind::Device, cfg.device_id, bytes, ArenaBackingKind::DirectMalloc);
+    const auto backing_kind = st.dev_ctx.properties().memory_profile.shared_physical_memory
+                                  ? ArenaBackingKind::VmmReserved
+                                  : ArenaBackingKind::DirectMalloc;
+    st.zone3_device_arena   = ArenaBacking(MemoryKind::Device, cfg.device_id, bytes, backing_kind);
     zero_device_bytes_kernel_async(st.zone3_device_arena.span(), st.dev_ctx.compute_view());
     st.dev_ctx.synchronize(StreamDomain::Compute);
 }

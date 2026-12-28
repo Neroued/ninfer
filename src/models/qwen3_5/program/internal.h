@@ -115,10 +115,10 @@ struct PrefillOutputs {
 };
 
 struct BatchedStepBinding {
+    common::SamplingStage sampling_stage{};
+    common::SamplingDecisions decisions{};
     bool is_zero_src            = false;
     bool is_spec                = false;
-    bool any_pen                = false;
-    bool any_ms                 = false;
     bool any_lp                 = false;
     std::int32_t max_top_lp_k   = 0;
     bool any_spec_grammar       = false;
@@ -131,8 +131,6 @@ struct BatchedStepBinding {
     std::int32_t T              = 1; // W * B
     std::int32_t collective_slot_tokens = 0;
     comm::MoeRegime moe_regime  = comm::MoeRegime::Decode;
-    common::SamplingPathKind spath = common::SamplingPathKind::FastGreedy;
-    common::SamplingConfigScope config_scope = common::SamplingConfigScope::Portable;
 
     Tensor d_host_tok;
     Tensor d_pos;
@@ -147,13 +145,12 @@ struct BatchedStepBinding {
     Tensor d_sst;
     Tensor d_dst;
     Tensor d_emben;
-    const ops::SamplingConfig* d_scfg = nullptr;
+    common::SamplingBatchView sampling{};
     ops::StateImageBatchView state_view{};
     ops::PagedKvTrackView main_kv{};
     ops::PagedKvTrackView mtp_kv{};
     std::optional<ops::PagedKvTrackView> df_full_kv;
     Tensor ltok_t;
-    Tensor tcnt_t;
     std::span<const model::SpecCaptureTarget> spec_capture_targets{};
 };
 
@@ -210,7 +207,6 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     std::unordered_map<common::DecodeGraphKey, comm::MoeBackend::OffloadStageState,
                        common::DecodeGraphKeyHash>
         offload_stages;
-    bool warmup_capture_extra_heads  = false;
 
     // P1-1: Reusable host scratch buffers for execute_ragged (0 heap allocs per steady-state step).
     struct RaggedHostScratch {
@@ -223,9 +219,6 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
         std::vector<std::int64_t> h_dst_st;
         std::vector<std::int32_t> h_sample_cols;
         std::vector<std::int32_t> h_sample_rows;
-        std::vector<std::int32_t> h_sample_pos;
-        std::vector<std::int32_t> h_sample_live;
-        std::vector<std::size_t> h_sample_work_idx;
         std::vector<std::int32_t> h_skip_first;
         std::vector<std::int32_t> h_prev_active;
         std::vector<std::int32_t> h_pair_cu;
@@ -249,23 +242,8 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
     [[nodiscard]] EnvelopeSyncInfo analyze_envelope(const GpuStepContext& ctx) noexcept;
     void pp_ctrl_broadcast_backward(Tensor& t, const ExecutionView& compute_exec);
 
-    void prepare_penalty_rows(std::span<const model::SequenceStepWork> rows,
-                              WorkspaceArena& ws, const ExecutionView& exec);
 
-    // Builds per-row SamplingConfig (excluding compact grammar mask pointer, bound via pack_compact_grammar_masks).
-    [[nodiscard]] ops::SamplingConfig build_row_sampling(const model::SequenceStepWork& w,
-                                                         bool& any_pen, bool& any_ms, bool& any_lp,
-                                                         std::int32_t& max_top_lp_k,
-                                                         const ExecutionView& exec);
-
-    // G-02: Compact shard-local grammar mask packer.
-    // Packs ONLY active columns (cols_per_row) of constrained rows sliced to [shard_word_begin, shard_word_end)
-    // contiguously into dst_pinned_words and sets scfg.mask.{words, stride, vocab_begin}.
-    // Returns total uint32_t words written to dst_pinned_words (so H2D uploads ONLY words * 4 bytes!).
-    [[nodiscard]] std::size_t pack_compact_grammar_mask_row(
-        ops::SamplingConfig& scfg, std::span<const std::uint32_t> full_mask, std::int32_t active_cols,
-        std::uint32_t* dst_pinned_words, std::size_t& compact_words_cursor,
-        std::uint32_t mask_word_begin = 0U) const;
+    common::StagedSampling stage_prefill_sampling(const GpuStepContext& ctx, std::int32_t batch);
 
     [[nodiscard]] ops::LogprobOutputs make_batched_logprob_outputs(
         std::int32_t B, std::int32_t W, bool enabled,
@@ -301,7 +279,7 @@ struct Qwen35StepExecutor final : public GpuStepExecutor {
                                          const Tensor& positions, WorkspaceArena& ws,
                                          const ExecutionView& exec);
     void run_spec_decision_stage(const BatchedStepBinding& b, WorkspaceArena& ws,
-                                 const ExecutionView& exec, bool capture_verify_head_only = false);
+                                 const ExecutionView& exec);
 
     StepSubmitStatus run_batched_step_pipeline(const GpuStepContext& ctx,
                                                const EnvelopeSyncInfo& si,
@@ -366,9 +344,8 @@ struct Qwen35InstanceState {
     ops::LinearReplayRecordLayout replay_layout{};
     DeviceBuffer replay_backing;
     DeviceBuffer last_tokens_dev;
-    DeviceBuffer token_counts_dev;
-    std::optional<common::PenaltySeedStaging> penalty_seeds;
-    std::vector<bool> row_penalties_zeroed;
+    common::VtpPeerTopology vtp_peers;
+    std::optional<common::ShardedPenaltyState> penalties;
     StepMetaLayout meta_layout{};
     std::vector<PinnedHostBuffer> slot_meta_pinned;
     std::vector<PinnedHostBuffer> slot_decision_pinned;

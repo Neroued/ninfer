@@ -718,7 +718,8 @@ void run_fullstack_exercise(bool is_moe, bool dflash_v2, model::KvQuantKind kv_k
 
     Qwen35TextExecutor text_exec(cfg, ctx_layout, weights, topo, 0, comm, 64, 4);
     Qwen35MtpExecutor mtp_exec(cfg, ctx_layout, weights, topo, 0, comm, 64, 4);
-    common::dflash::DFlashExecutor dflash_exec(bind_dflash(cfg, ctx_layout, weights, rid, comm));
+    common::dflash::DFlashExecutor dflash_exec(
+        bind_dflash(cfg, ctx_layout, weights, topo, 0, comm));
 
     common::CoupledVocabConfig vcfg{};
     vcfg.vocab_size     = static_cast<std::int32_t>(weights.token_domain());
@@ -813,9 +814,16 @@ void run_fullstack_exercise(bool is_moe, bool dflash_v2, model::KvQuantKind kv_k
         Tensor live1   = ws.alloc_tensor(DType::I32, {1});
         std::int32_t one = 1;
         copy_bytes(live1.memory_span(), ConstMemorySpan(reinterpret_cast<const std::byte*>(&one), 4, MemoryKind::Cpu), exec);
-        vocab_exec.sample_step(last_h, weights.output_head.weight, nullptr, Tensor{}, live1,
-                               Tensor{}, Tensor{}, true, ops::SamplePurpose::Prefill, out_tok,
-                               Tensor{}, ws, exec);
+        ops::SamplingRowDesc row{};
+        DeviceBuffer desc(0, sizeof(row));
+        desc.copy_from_host(&row, sizeof(row));
+        common::SamplingBatchView batch;
+        batch.rows_all_dev = batch.rows_local_dev =
+            reinterpret_cast<const ops::SamplingRowDesc*>(desc.data());
+        batch.live_rows_all = batch.live_rows_local = batch.valid_columns_all = live1;
+        batch.positions_all = batch.positions_local = rin.positions.slice(0, N - 1, 1);
+        vocab_exec.sample_step(last_h, weights.output_head.weight, batch,
+                               ops::SamplePurpose::Prefill, out_tok, {}, ws, exec);
         std::int32_t tok0 = -1;
         copy_bytes(MemorySpan(reinterpret_cast<std::byte*>(&tok0), 4, MemoryKind::Cpu),
                    out_tok.const_memory_span(), exec);
@@ -868,14 +876,14 @@ void run_fullstack_exercise(bool is_moe, bool dflash_v2, model::KvQuantKind kv_k
         din.live_rows            = d_lv;
         din.state                = sv;
         if (df_full_ptr != nullptr) { din.full_kv = df_full; }
-        ops::SamplingConfig h_sc{};
+        ops::SamplingRowDesc h_sc{};
         h_sc.temperature = 0.0F;
-        DeviceBuffer d_sc(0, sizeof(ops::SamplingConfig));
+        DeviceBuffer d_sc(0, sizeof(ops::SamplingRowDesc));
         copy_bytes(d_sc.span(), ConstMemorySpan(reinterpret_cast<const std::byte*>(&h_sc), sizeof(h_sc), MemoryKind::Cpu), exec);
-        const auto* d_sc_ptr = reinterpret_cast<const ops::SamplingConfig*>(d_sc.data());
+        const auto* d_sc_ptr = reinterpret_cast<const ops::SamplingRowDesc*>(d_sc.data());
         din.block_width      = W;
         din.proposal_head    = model::ProposalHeadMode::Dedicated;
-        din.sampling_configs = d_sc_ptr;
+        din.sampling_rows    = d_sc_ptr;
         DFlashProposeOutputs dout{};
         dout.drafts = drafts_kb;
         Tensor cids{}, pq{}, conf{};
@@ -918,10 +926,14 @@ void run_fullstack_exercise(bool is_moe, bool dflash_v2, model::KvQuantKind kv_k
 
         Tensor lic_tok = ws.alloc_tensor(DType::I32, {W, 1});
         Tensor lic_cnt = ws.alloc_tensor(DType::I32, {1});
-        vocab_exec.verify_and_accept(norm_wb, weights.output_head.weight, d_sc_ptr, drafts_kb, d_ext,
-                                     d_fp, d_vc, d_lv, lic_tok, lic_cnt, ws, exec,
-                                     dflash_v2 ? &cids : nullptr, dflash_v2 ? &pq : nullptr,
-                                     !dflash_v2);
+        common::SamplingBatchView batch;
+        batch.rows_all_dev = batch.rows_local_dev = d_sc_ptr;
+        batch.live_rows_all = batch.live_rows_local = d_lv;
+        batch.valid_columns_all                     = d_vc;
+        batch.positions_all = batch.positions_local = d_fp;
+        vocab_exec.verify_and_accept(norm_wb, weights.output_head.weight, batch, drafts_kb, d_ext,
+                                     lic_tok, lic_cnt, ws, exec, dflash_v2 ? cids : Tensor{},
+                                     dflash_v2 ? pq : Tensor{});
         text_exec.fold_speculative_state(rview, sv, lic_cnt, exec);
         dev.synchronize(StreamDomain::Compute);
 
@@ -991,8 +1003,8 @@ TEST_CASE("Qwen3.5 rejects missing draft components, invalid geometry and invali
     };
 
     for (const auto& test : std::array{
-             Case{"MTP", {.drafts = false}, Kind::Mtp},
-             Case{"DFlash", {.drafts = false}, Kind::DFlash},
+             Case{"mtp", {.drafts = false}, Kind::Mtp},
+             Case{"dflash", {.drafts = false}, Kind::DFlash},
              Case{"dedicated", {.proposal = false}, Kind::Mtp},
              Case{"dedicated", {.proposal = false}, Kind::DFlash},
              Case{"proposal ID", {.invalid_index = true}, Kind::Mtp},
@@ -1022,16 +1034,7 @@ TEST_CASE("Qwen3.5 rejects missing draft components, invalid geometry and invali
 
 TEST_CASE("Qwen3.5 rejects incompatible collectives and capture before attempting rendezvous") {
     const SyntheticArtifact file{build_synthetic_qwen35(true, false)};
-    auto opt                   = load_options(file);
-    opt.speculative            = model::SpeculativeKind::DFlash;
-    opt.parallel.dp_size       = 2;
-    opt.parallel.vocab_tp_size = 2;
-    // Without the planning guards the next error would be a missing endpoint exchange.
-    CHECK_THROWS_WITH_AS(static_cast<void>(create_qwen3_5_instance(opt)),
-                         doctest::Contains("DFlash"),
-                         std::invalid_argument);
-
-    opt                   = load_options(file);
+    auto opt              = load_options(file);
     opt.speculative       = model::SpeculativeKind::DFlash;
     opt.parallel.pcp_size = 2;
     CHECK_THROWS_WITH_AS(static_cast<void>(create_qwen3_5_instance(opt)),
@@ -1609,15 +1612,15 @@ TEST_CASE("Shared DFlash selects causal or symmetric drafts and resolves global 
         }
     }
 
-    ops::SamplingConfig sampling{};
+    ops::SamplingRowDesc sampling{};
     sampling.temperature = 0.F;
     DFlashProposeInput in{};
     in.anchors   = scalar(begin);
     in.frontiers = scalar(0);
     in.live_rows = scalar(1);
     in.state     = {ring.span(), offsets, offsets, ring.size(), 1};
-    in.sampling_configs =
-        reinterpret_cast<const ops::SamplingConfig*>(upload(std::array{sampling}).data);
+    in.sampling_rows =
+        reinterpret_cast<const ops::SamplingRowDesc*>(upload(std::array{sampling}).data);
     const common::CoupledVocabExecutor vocab(
         {.vocab_size = vocab_size, .shard_begin = begin, .shard_rows = rows, .hidden_size = H});
     const auto run = [&](int width, bool causal, model::ProposalHeadMode mode) {
@@ -1751,54 +1754,6 @@ TEST_CASE("MediaPreprocessCache enforces bounded LRU eviction and concurrent sin
         CHECK(rebuilt_k1 == 0);
         CHECK(rebuilt_k2 == 1);
     }
-}
-
-TEST_CASE("Penalty seed uploads preserve integer counts across chunks, rows and steps") {
-    constexpr std::size_t rows = 4, vocab = 97, width = 128;
-    DeviceContext dev(0);
-    const auto exec = dev.compute_view();
-    common::PenaltySeedStaging staging(dev, rows, vocab, width);
-    DeviceBuffer scratch(0, 64U << 10);
-    WorkspaceArena ws(scratch.span());
-    DeviceBuffer counts(0, rows * width * sizeof(std::int32_t));
-    DeviceBuffer snapshot(0, counts.size());
-    counts.fill(0xff);
-    std::vector<bool> initialized(rows, true);
-    std::array<std::vector<TokenId>, rows> histories;
-    std::array<model::SequenceStepWork, rows> work;
-    std::vector<std::int32_t> expected(rows * width);
-    for (std::size_t i = 0; i < rows; ++i) {
-        auto& w = work[i];
-        w.table_row = (i + 1) % rows;
-        w.sampling.frequency_penalty = 0.5F;
-        w.reset_penalties = true;
-        const std::size_t lengths[] = {53001, 0, 16384, 33000};
-        for (std::size_t j = 0; j < lengths[i]; ++j) {
-            const auto token = static_cast<TokenId>((j * 7 + i) % (i == 2 ? vocab : vocab + 5));
-            histories[i].push_back(token);
-            if (token < static_cast<TokenId>(vocab)) { ++expected[w.table_row * width + token]; }
-            if (j % 19 == 0) { histories[i].push_back(-1); }
-        }
-        w.generated_tokens = histories[i];
-    }
-    staging.prepare_penalty_rows(work, counts.span(), initialized, ws, exec);
-    CHECK(ws.used_bytes() == 0);
-    copy_bytes_async(snapshot.span(), counts.span(), exec);
-    const auto initial = expected;
-    // Reset only one row, leaving long histories on the device while slots wrap again.
-    for (auto& w : work) { w.reset_penalties = false; }
-    auto& changed = work[1];
-    changed.reset_penalties = true;
-    changed.generated_tokens = histories[0];
-    std::copy_n(expected.begin() + width, width, expected.begin() + changed.table_row * width);
-    staging.prepare_penalty_rows(work, counts.span(), initialized, ws, exec);
-    CHECK(ws.used_bytes() == 0);
-    dev.synchronize();
-    std::vector<std::int32_t> actual(rows * width);
-    snapshot.copy_to_host(actual.data(), snapshot.size());
-    CHECK(actual == initial);
-    counts.copy_to_host(actual.data(), counts.size());
-    CHECK(actual == expected);
 }
 
 TEST_CASE("Qwen3.5 penalty rows rebuild from explicit generated_tokens without counting prompt tails") {
@@ -2079,7 +2034,7 @@ TEST_CASE("Qwen3.5 binds activation metadata by consumer and logical expert") {
         CHECK(dn[i] == float(16 - i));
     }
     const auto layout = build_context_layout(cfg, topo, 0, {.enable_dflash = true});
-    const auto df     = bind_dflash(cfg, layout, w, topo.rank(0), {});
+    const auto df     = bind_dflash(cfg, layout, w, topo, 0, {});
     REQUIRE(df.context_policies.size() == 1);
     CHECK(df.geometry.vtp_replicas == 1U);
     CHECK(df.proposal.head.policy == Policy::A16Only);
@@ -2090,7 +2045,7 @@ TEST_CASE("Qwen3.5 binds activation metadata by consumer and logical expert") {
     model::ParallelConfig coupled_p{};
     coupled_p.dp_size = coupled_p.ep_size = coupled_p.vocab_tp_size = 2U;
     const auto coupled_topo = model::build_topology(coupled_p);
-    CHECK(bind_dflash(cfg, layout, w, coupled_topo.rank(0), {}).geometry.vtp_replicas == 2U);
+    CHECK(bind_dflash(cfg, layout, w, coupled_topo, 0, {}).geometry.vtp_replicas == 2U);
 }
 
 TEST_CASE("Qwen3.5 rejects conflicting fused uses and missing required calibration") {
@@ -2508,8 +2463,8 @@ TEST_CASE("Qwen3.5 PP replay commits count every licensed token across restores"
     for (bool penalties_first : {false, true}) {
         CAPTURE(penalties_first);
         st.graph_suite.invalidate_all();
-        zero_device_bytes_kernel_async(st.token_counts_dev.span(), exec);
-        std::vector<int> expected(st.weights.token_domain());
+        st.penalties->clear(exec);
+        std::vector<std::uint16_t> expected(st.weights.vocab_shard_rows);
         std::vector<TokenId> history{13, 13, 17};
         bool multiple = false;
         int counted   = 0;
@@ -2533,6 +2488,7 @@ TEST_CASE("Qwen3.5 PP replay commits count every licensed token across restores"
             }
             auto scope   = st.ws_arena.scope();
             auto ctx     = step_context(st, cmd);
+            st.penalties->prepare_penalty_slots(cmd.work, st.ws_arena, exec);
             const auto b = steps.pack_batched_step(ctx, {}, true);
             REQUIRE(b.use_graph);
             const std::array<int, 3> positions{3 * i, 3 * i + 1, 3 * i + 2};
@@ -2549,8 +2505,10 @@ TEST_CASE("Qwen3.5 PP replay commits count every licensed token across restores"
                 multiple |= n > 1;
                 ++counted;
             }
-            const auto actual =
-                download<int>(st.token_counts_dev.span().subspan(0, expected.size() * 4), exec);
+            const auto actual = download<std::uint16_t>(
+                {reinterpret_cast<const std::byte*>(st.penalties->view().output_counts),
+                 expected.size() * sizeof(std::uint16_t), MemoryKind::Device, 0},
+                exec);
             CHECK(actual == expected);
         }
         CHECK(multiple);
@@ -3422,21 +3380,30 @@ TEST_CASE("Qwen3.5 expert reductions keep SP slices aligned in prefill and decod
 
 namespace {
 void check_token_counts(Qwen35InstanceState& state, int row, std::span<const TokenId> history) {
-    std::vector<int> expected(state.weights.token_domain());
-    for (auto id : history) ++expected.at(id);
-    const std::size_t bytes = expected.size() * sizeof(int);
-    const auto actual = download<int>(state.token_counts_dev.span().subspan(row * bytes, bytes),
-                                      state.dev_ctx.compute_view());
+    const auto table = state.penalties->view();
+    std::vector<std::uint16_t> expected(table.shard_rows);
+    for (auto id : history) {
+        if (id >= table.shard_begin && id < table.shard_begin + table.shard_rows)
+            ++expected.at(id - table.shard_begin);
+    }
+    const auto actual = download<std::uint16_t>(
+        {reinterpret_cast<const std::byte*>(table.output_counts + row * table.shard_rows),
+         expected.size() * sizeof(std::uint16_t), MemoryKind::Device, table.device_id},
+        state.dev_ctx.compute_view());
     CHECK(actual == expected);
 }
 } // namespace
 
-TEST_CASE("Qwen3.5 VTP exchanges candidates only for portable decode and verification rows") {
-    const SyntheticArtifact file{build_synthetic_qwen35(false, false)};
+TEST_CASE("Qwen3.5 VTP exchanges fixed-size summaries for prefill, decode and verification") {
+    model::SpeculativeKind kind{};
+    SUBCASE("MTP") { kind = model::SpeculativeKind::Mtp; }
+    SUBCASE("DFlash") { kind = model::SpeculativeKind::DFlash; }
+    const SyntheticArtifact file{
+        build_synthetic_qwen35(false, kind == model::SpeculativeKind::DFlash)};
     auto opt                   = parallel_options(file);
     opt.parallel.dp_size       = 2;
     opt.parallel.vocab_tp_size = 2;
-    opt.speculative            = model::SpeculativeKind::Mtp;
+    opt.speculative            = kind;
     opt.proposal_head          = model::ProposalHeadMode::Main;
     opt.draft_tokens           = 1;
     Qwen35InstanceState idle(opt);
@@ -3452,7 +3419,7 @@ TEST_CASE("Qwen3.5 VTP exchanges candidates only for portable decode and verific
     zero.mode      = model::StepMode::ZeroSource;
     cmd.replica_id = 1;
     auto& row      = cmd.work.emplace_back(prompt_row(0, 0, 4));
-    auto run = [&](DType wire_type) {
+    auto run       = [&]() {
         zero.step_id = cmd.step_id = ++env.step_id;
         CAPTURE(env.step_id);
         on_pair(idle, active, [&](auto& st) { st.gpu_backend->submit_envelope(env); });
@@ -3467,30 +3434,28 @@ TEST_CASE("Qwen3.5 VTP exchanges candidates only for portable decode and verific
                 row.input_tokens = {ids.back()};
             }
             auto& group = dynamic_cast<PairGroup&>(*st->comm_bindings.vtp_group);
-            // MTP also exchanges proposal keys. Inspect the final sampling exchange.
+            // Proposal exchange precedes the final sampling exchange.
             const auto call = std::exchange(group.last_all_to_all, comm::CollectiveCall{});
             REQUIRE(call.operation == comm::Collective::AllToAll);
-            CHECK(call.dtype == wire_type);
-            if (wire_type == DType::I64) {
-                CHECK(call.count == cmd.verify_width * ops::kSamplerCandidateCap);
-            }
+            CHECK(call.dtype == DType::I64);
+            CHECK(call.count == std::max(cmd.verify_width, 1U) * ops::kShardSummaryI64Words);
         }
     };
 
     cmd.mode                 = model::StepMode::Prefill;
     row.sample               = true;
     row.sampling.temperature = 0.7F;
-    run(DType::BF16);
+    run();
 
     zero.is_decode_step = cmd.is_decode_step = true;
     cmd.mode            = model::StepMode::Decode;
     row.kind            = model::SequenceWorkKind::Decode;
     row.token_count     = 1;
     row.zero_init_state = false;
-    run(DType::I64);
+    run();
     row.has_grammar_mask = true;
     row.grammar_mask.assign((active.runtime_desc.model_spec.vocab_size + 31U) / 32U, 1U);
-    run(DType::BF16);
+    run();
 
     row.has_grammar_mask = false;
     row.grammar_mask.clear();
@@ -3498,9 +3463,79 @@ TEST_CASE("Qwen3.5 VTP exchanges candidates only for portable decode and verific
     zero.verify_width = cmd.verify_width = 2;
     row.kind          = model::SequenceWorkKind::SpecVerify;
     row.draft_budget  = 1;
-    run(DType::I64);
+    run();
     row.sampling.presence_penalty = 0.5F;
-    run(DType::BF16);
+    run();
+
+    const auto words = (active.weights.token_domain() + 31) / 32;
+    auto forced      = [&](Qwen35InstanceState& st, model::DecisionStage stage, TokenId id) {
+        st.dev_ctx.synchronize();
+        const auto needs = st.gpu_backend->poll_decisions(0);
+        REQUIRE(needs.size() == 1);
+        const auto& need = needs.front();
+        REQUIRE(need.stage == stage);
+        REQUIRE(need.requests.size() == 1);
+        model::DecisionBatch reply{};
+        reply.replica_id  = need.replica_id;
+        reply.step_id     = need.step_id;
+        reply.stage       = stage;
+        auto& input       = reply.inputs.emplace_back();
+        input.request_id  = need.requests.front().request_id;
+        input.seq_id      = need.requests.front().seq_id;
+        input.mask_active = true;
+        input.grammar_mask.resize(words);
+        input.grammar_mask[id / 32] = 1U << (id % 32);
+        return reply;
+    };
+
+    // Only replica 1 needs a draft decision. Its idle peer still contributes a vocabulary shard.
+    row.has_grammar_mask = true;
+    zero.step_id = cmd.step_id = ++env.step_id;
+    on_pair(idle, active, [&](auto& st) { st.gpu_backend->submit_envelope(env); });
+    const auto draft = forced(active, model::DecisionStage::DraftProposal, 19);
+    CHECK(idle.gpu_backend->poll_decisions(0).empty());
+    on_pair(idle, active, [&](auto& st) { st.gpu_backend->submit_decisions(draft); });
+    CHECK(finish_step(idle).empty());
+    const auto sampled = finish_step(active);
+    REQUIRE(sampled.size() == 1);
+    REQUIRE(sampled.front().generated_tokens.size() == 1);
+    CHECK(sampled.front().generated_tokens.front() == 19);
+
+    // Both replicas now have a row with the same sequence ID. Deliver replies in opposite
+    // orders and force IDs on opposite shards, including the last public token.
+    ++row.token_offset;
+    row.input_tokens             = {19};
+    row.kind                     = model::SequenceWorkKind::Decode;
+    row.draft_budget             = 0;
+    row.sampling.return_logprobs = true;
+    cmd.mode                     = model::StepMode::Decode;
+    cmd.verify_width             = 1;
+    cmd.split_head_decision      = true;
+    cmd.step_id                  = ++env.step_id;
+    zero                         = cmd;
+    zero.replica_id              = 0;
+    zero.work[0].zero_init_state = true;
+    zero.work[0].token_offset    = 0;
+    on_pair(idle, active, [&](auto& st) { st.gpu_backend->submit_envelope(env); });
+    const std::array replies{forced(idle, model::DecisionStage::HeadSampling, 23),
+                             forced(active, model::DecisionStage::HeadSampling, 256)};
+    for (unsigned i = 0; i < 2; ++i) {
+        on_pair(idle, active, [&](auto& st) {
+            st.gpu_backend->submit_decisions(replies[&st == &idle ? i : 1 - i]);
+        });
+        if (!i) {
+            CHECK(idle.gpu_backend->poll_outcomes(0).empty());
+            CHECK(active.gpu_backend->poll_outcomes(0).empty());
+        }
+    }
+    for (auto* st : {&idle, &active}) {
+        const auto out = finish_step(*st);
+        REQUIRE(out.size() == 1);
+        REQUIRE(out[0].generated_tokens.size() == 1);
+        CHECK(out[0].generated_tokens.front() == (st == &idle ? 23 : 256));
+        REQUIRE(out[0].token_logprobs.size() == 1);
+        CHECK(out[0].token_logprobs.front().logprob == doctest::Approx(0.0));
+    }
 }
 
 TEST_CASE("Qwen3.5 TP grammar commits follow sequence IDs across reordered rows") {

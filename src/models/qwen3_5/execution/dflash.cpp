@@ -1,17 +1,16 @@
 #include "qwen3_5/execution/dflash.h"
 
-#include <algorithm>
+#include "common/step_meta.h"
 
 namespace ninfer::models::qwen3_5 {
 
-common::dflash::DFlashBindings bind_dflash(const Qwen35Config& config,
-                                           const Qwen35ContextLayout& layout,
-                                           const Qwen35Weights& weights,
-                                           const model::RankIdentity& rank,
-                                           const ParallelCommBindings& comm) {
-    const std::uint32_t rep_stage = std::max(1U, rank.tp.size * rank.pcp.size);
+common::dflash::DFlashBindings
+bind_dflash(const Qwen35Config& config, const Qwen35ContextLayout& layout,
+            const Qwen35Weights& weights, const model::ExecutionTopology& topo,
+            model::RankId rank_id, const ParallelCommBindings& comm) {
+    const auto& rank = topo.rank(rank_id);
     const std::uint32_t vtp_replicas =
-        (rank.vocab_tp.size > rep_stage) ? (rank.vocab_tp.size / rep_stage) : 1U;
+        common::resolve_vtp_peer_replicas(topo, rank_id).distinct_dp_ranks.size();
     common::dflash::DFlashGeometry geometry{
         .hidden_size       = config.text.hidden_size,
         .vocab_size        = weights.token_domain(),

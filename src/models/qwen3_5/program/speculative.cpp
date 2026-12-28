@@ -36,7 +36,6 @@ void Qwen35StepExecutor::run_spec_proposal_stage(const model::StepCommand& /*cmd
     const common::DecodeGraphKey prop_key{
         static_cast<std::uint32_t>(B),
         static_cast<std::uint32_t>(W),
-        common::SamplingPathKind::FastGreedy,
         common::GraphPhaseKind::SpecProposal,
         -1,
         b.is_zero_src,
@@ -169,7 +168,7 @@ void Qwen35StepExecutor::run_spec_proposal_stage(const model::StepCommand& /*cmd
             if (b.df_full_kv) { din.full_kv = *b.df_full_kv; }
             din.block_width      = W;
             din.proposal_head    = st.config.proposal_head;
-            din.sampling_configs = b.d_scfg;
+            din.sampling_rows    = b.sampling.rows_local_dev;
 
             DFlashProposeOutputs dout{};
             dout.drafts = drafts_kb;
@@ -251,7 +250,7 @@ void Qwen35StepExecutor::run_spec_target_stage(const model::StepCommand& cmd,
     const common::DecodeGraphKey target_key{
         static_cast<std::uint32_t>(B),
         static_cast<std::uint32_t>(W),
-        common::SamplingPathKind::FastGreedy, // Shared across all sampling modes & grammar!
+        // Shared across all sampling modes & grammar!
         common::GraphPhaseKind::SpecTarget,
         -1,
         b.is_zero_src,
@@ -425,18 +424,14 @@ void Qwen35StepExecutor::capture_speculative_checkpoints(const BatchedStepBindin
 }
 
 void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, WorkspaceArena& ws,
-                                                 const ExecutionView& exec,
-                                                 bool capture_verify_head_only) {
+                                                 const ExecutionView& exec) {
     const auto& rid      = st.topo.rank(st.config.rank);
     const std::int32_t B = b.B;
     const std::int32_t W = b.W;
     const std::int32_t H = b.H;
     const std::int32_t T = b.T;
     const std::int32_t K = W - 1;
-    const bool fast_g    = (b.spath == common::SamplingPathKind::FastGreedy);
-
-    const bool use_dec_graph =
-        b.use_graph && b.config_scope == common::SamplingConfigScope::Portable;
+    const bool use_dec_graph = b.use_graph;
 
     Tensor drafts_kb(g_drafts.memory_span(), DType::I32, {K, B});
     Tensor v_pos(g_verify_pos.memory_span(), DType::I32, {W, B});
@@ -455,7 +450,6 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
         const common::DecodeGraphKey z_dec_key{
             static_cast<std::uint32_t>(B),
             static_cast<std::uint32_t>(W),
-            z_has_vtp ? b.spath : common::SamplingPathKind::FastGreedy,
             common::GraphPhaseKind::SpecDecision,
             -1,
             true,
@@ -463,14 +457,15 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
         auto z_dec_fn = [&]() {
             auto phase_scope = ws.scope();
             if (z_has_vtp) {
-                Tensor z_wb = ws.alloc_tensor(DType::BF16, {H, T});
-                zero_device_bytes_kernel_async(z_wb.memory_span(), exec);
-                const auto lp = make_batched_logprob_outputs(B, W, b.any_lp);
-                st.vocab_exec->verify_and_accept(z_wb, st.weights.output_head.weight, b.d_scfg,
-                                                 drafts_kb, b.d_ext, b.d_pos, b.d_vcol, b.d_live,
-                                                 lic_tok, lic_cnt, ws, exec, nullptr, nullptr,
-                                                 fast_g, lp.enabled() ? &lp : nullptr,
-                                                 b.config_scope);
+                zero_device_bytes_kernel_async(norm_wb.memory_span(), exec);
+                const auto lp = make_batched_logprob_outputs(B, W, true);
+                st.vocab_exec->verify_and_accept(norm_wb, st.weights.output_head.weight, b.sampling,
+                                                 drafts_kb, b.d_ext, lic_tok, lic_cnt, ws, exec, {},
+                                                 {}, &lp);
+                Tensor last = b.ltok_t;
+                st.vocab_exec->commit_and_sync_penalties(lic_tok, lic_cnt, b.d_rows, b.sampling,
+                                                         st.vtp_peers.is_replica_token_authority,
+                                                         last, {}, {}, ws, exec);
             }
             if (z_has_mtp) {
                 MtpStepInput ain{};
@@ -517,13 +512,10 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
 
     auto run_verify_head = [&]() {
         if (!st.weights.owns_lm_head) { return; }
-        const auto lp = make_batched_logprob_outputs(B, W, b.any_lp);
-        st.vocab_exec->verify_and_accept(
-            norm_wb, st.weights.output_head.weight, b.d_scfg, drafts_kb, b.d_ext, b.d_pos, b.d_vcol,
-            b.d_live, lic_tok, lic_cnt, ws, exec,
-            (df2_cids_v.data != nullptr) ? &df2_cids_v : nullptr,
-            (df2_pq_v.data != nullptr) ? &df2_pq_v : nullptr, fast_g,
-            lp.enabled() ? &lp : nullptr, b.config_scope);
+        const auto lp = make_batched_logprob_outputs(B, W, true);
+        st.vocab_exec->verify_and_accept(norm_wb, st.weights.output_head.weight, b.sampling,
+                                         drafts_kb, b.d_ext, lic_tok, lic_cnt, ws, exec, df2_cids_v,
+                                         df2_pq_v, &lp);
     };
 
     auto run_fold_and_commit = [&]() {
@@ -534,13 +526,9 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
         Tensor commit_col(g_commit_col.memory_span(), DType::I32, {B});
         Tensor accept_cnt(g_accept_cnt.memory_span(), DType::I32, {B});
         Tensor ltok_mut = b.ltok_t;
-        const Tensor fold_counts =
-            rid.pp.size > 1U
-                ? Tensor(st.token_counts_dev.span(), DType::I32,
-                         {static_cast<std::int32_t>(st.weights.token_domain()), max_active_seqs})
-                : b.tcnt_t;
-        ops::commit_row_tokens(lic_tok, lic_cnt, b.d_rows, b.d_live, ltok_mut, fold_counts,
-                               commit_col, accept_cnt, exec, rid.pp.size > 1U ? b.d_scfg : nullptr);
+        st.vocab_exec->commit_and_sync_penalties(lic_tok, lic_cnt, b.d_rows, b.sampling,
+                                                 st.vtp_peers.is_replica_token_authority, ltok_mut,
+                                                 commit_col, accept_cnt, ws, exec);
         if (st.mtp_exec != nullptr) {
             ops::scatter_state_batch_columns(
                 raw_wb.view({H, W, B}), commit_col, b.state_view,
@@ -589,7 +577,7 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
         st.mtp_exec->forward_batched(ain, dummy_norm, nullptr, ws, exec);
     };
 
-    if (!capture_verify_head_only && !b.spec_capture_targets.empty()) {
+    if (!b.spec_capture_targets.empty()) {
         capture_speculative_checkpoints(b, replay_ptr, raw_wb, dfc_wb, v_pos, ws, exec);
     }
 
@@ -600,7 +588,6 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
             const common::DecodeGraphKey dec_key{
                 static_cast<std::uint32_t>(B),
                 static_cast<std::uint32_t>(W),
-                b.spath,
                 common::GraphPhaseKind::SpecDecision,
                 -1,
             };
@@ -613,7 +600,6 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
             const common::DecodeGraphKey dec_key{
                 static_cast<std::uint32_t>(B),
                 static_cast<std::uint32_t>(W),
-                b.spath,
                 common::GraphPhaseKind::SpecDecision,
                 0,
             };
@@ -637,7 +623,6 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
             const common::DecodeGraphKey vh_key{
                 static_cast<std::uint32_t>(B),
                 static_cast<std::uint32_t>(W),
-                b.spath,
                 common::GraphPhaseKind::SpecDecision,
                 0,
             };
@@ -646,7 +631,6 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
             run_verify_head();
         }
     }
-    if (capture_verify_head_only) { return; }
 
     pp_ctrl_broadcast_backward(lic_cnt, exec);
 
@@ -654,7 +638,6 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
         const common::DecodeGraphKey fc_key{
             static_cast<std::uint32_t>(B),
             static_cast<std::uint32_t>(W),
-            common::SamplingPathKind::FastGreedy,
             common::GraphPhaseKind::SpecDecision,
             1,
         };
@@ -666,7 +649,6 @@ void Qwen35StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wo
         const common::DecodeGraphKey fc_key{
             static_cast<std::uint32_t>(B),
             static_cast<std::uint32_t>(W),
-            common::SamplingPathKind::FastGreedy,
             common::GraphPhaseKind::SpecDecision,
             1,
         };

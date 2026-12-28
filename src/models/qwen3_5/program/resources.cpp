@@ -83,13 +83,10 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
 
     const bool vision_active = config.enable_vision && model_cfg.vision.has_value();
 
-    const std::uint32_t rep_stage = rid.tp.size * rid.pcp.size;
+    vtp_peers = common::resolve_vtp_peer_replicas(topo, config.rank);
     if (enable_dflash && rid.kv_cp.size > 1U && model_cfg.dflash.num_full_layers() > 0U) {
         throw std::invalid_argument(
             "Qwen35Instance: full-attention DFlash requires unstriped KV (CP=1)");
-    }
-    if (enable_dflash && rid.vocab_tp.size > rep_stage) {
-        throw std::invalid_argument("Qwen35Instance: cross-replica VTP is unsupported with DFlash");
     }
     const bool dedicated =
         (enable_mtp || enable_dflash) && config.proposal_head == model::ProposalHeadMode::Dedicated;
@@ -295,26 +292,13 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     zero_device_bytes_kernel_async(last_tokens_dev.span(), upload_exec);
     mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta, last_tokens_dev.size());
 
-    const std::size_t tc_bytes =
-        static_cast<std::size_t>(token_domain) * max_seqs * sizeof(std::int32_t);
-    token_counts_dev = DeviceBuffer(config.device_id, tc_bytes);
-    zero_device_bytes_kernel_async(token_counts_dev.span(), upload_exec);
-    if (token_counts_dev.size() > 0U) {
-        penalty_seeds.emplace(dev_ctx, max_seqs, token_domain, token_domain);
-        mem_planner->record_host_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
-                                       common::PenaltySeedStaging::kSlots *
-                                           common::PenaltySeedStaging::kChunkBytes);
-    }
-    row_penalties_zeroed.assign(max_seqs, true);
-    mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta, token_counts_dev.size());
-
     common::CoupledVocabConfig vcfg{};
     vcfg.vocab_size   = static_cast<std::int32_t>(token_domain);
     vcfg.shard_begin  = weights.owns_lm_head ? weights.vocab_shard_begin : 0;
     vcfg.shard_rows   = weights.owns_lm_head ? weights.vocab_shard_rows : vcfg.vocab_size;
     vcfg.vtp_rank     = rid.vocab_tp.rank;
     vcfg.vtp_size     = rid.vocab_tp.size;
-    vcfg.vtp_replicas = std::max(1U, rid.vocab_tp.size / rep_stage);
+    vcfg.vtp_replicas = vtp_peers.distinct_dp_ranks.size();
     vcfg.hidden_size = static_cast<std::int32_t>(model_cfg.text.hidden_size);
     vcfg.max_batch   = max_graph_batch;
     vcfg.max_width   = max_w;
@@ -327,14 +311,19 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     vcfg.vtp_group = comm_bindings.vtp_group;
     vocab_exec     = std::make_unique<common::CoupledVocabExecutor>(vcfg);
 
-    const bool need_full_vocab_mask =
-        !weights.owns_lm_head || (vcfg.vtp_replicas > 1U && vcfg.vtp_size > 1U);
-    const auto mask_begin = need_full_vocab_mask ? 0 : vcfg.shard_begin;
-    const auto mask_rows  = need_full_vocab_mask
-                                ? vcfg.vocab_size
-                                : std::min(vcfg.shard_rows, vcfg.vocab_size - mask_begin);
+    if (weights.owns_lm_head) {
+        penalties.emplace(dev_ctx, max_seqs, vcfg.vtp_replicas, vcfg.shard_begin, vcfg.shard_rows,
+                          true, vcfg.vocab_size);
+        penalties->clear(upload_exec);
+        mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
+                                         common::ShardedPenaltyState::device_bytes(
+                                             max_seqs, vcfg.vtp_replicas, vcfg.shard_rows));
+        mem_planner->record_host_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
+                                       penalties->pinned_bytes());
+    }
     meta_layout =
-        StepMetaLayout::build(max_graph_batch, max_w, vcfg.vocab_size, mask_begin, mask_rows);
+        StepMetaLayout::build(max_graph_batch, max_w, vcfg.vocab_size, vcfg.shard_begin,
+                              vcfg.shard_rows, vcfg.vtp_replicas > 1U ? vcfg.vtp_size : 1U);
     fixed_meta_dev = DeviceBuffer(config.device_id, meta_layout.total_bytes);
     zero_device_bytes_kernel_async(fixed_meta_dev.span(), upload_exec);
     mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta, fixed_meta_dev.size());
@@ -457,7 +446,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     }
     if (has_dflash_weights) {
         dflash_exec = std::make_unique<common::dflash::DFlashExecutor>(
-            bind_dflash(model_cfg, ctx_layout, weights, rid, comm_bindings));
+            bind_dflash(model_cfg, ctx_layout, weights, topo, config.rank, comm_bindings));
     }
     if (weights.vision.has_value() && model_cfg.vision.has_value()) {
         vision_encoder = std::make_unique<qwen::vision::QwenVisionEncoder>(
@@ -483,11 +472,12 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     }
     if (weights.owns_lm_head) {
         auto scope = plan.scope();
-        (void)plan.alloc_tensor(DType::BF16, {hidden, max_b});
-        (void)plan.alloc_tensor(DType::I32, {max_b});
+        (void)plan.alloc_tensor(DType::BF16, {hidden, max_graph_batch});
+        (void)plan.alloc_tensor(DType::I32, {max_graph_batch});
         (void)plan.alloc_bytes(common::CoupledVocabExecutor::workspace_bytes(vcfg));
     }
-    const auto llm_ws_bytes = std::max(plan.peak_bytes(256U), common::PenaltySeedStaging::kChunkBytes);
+    const auto llm_ws_bytes =
+        std::max(plan.peak_bytes(256U), common::ShardedPenaltyState::kChunkBytes);
 
     const auto max_staging =
         OutputStagingLayout::compute(max_graph_batch, max_w, true, true, kMaxTopLogprobs);
@@ -609,6 +599,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     gcfg.scatter_capacity_per_slot = scatter_cap_per_slot;
     gcfg.state_image_bytes         = ctx_layout.compiled.device_state_bytes;
     gcfg.local_replica_id          = rid.dp.rank;
+    if (weights.owns_lm_head) gcfg.vtp_served_replicas = vtp_peers.distinct_dp_ranks;
     gcfg.local_cp_rank             = rid.kv_cp.rank;
     gcfg.lifecycle                 = eplb_host.enabled() ? &eplb_host : nullptr;
     gcfg.execute_zero_source       = (topo.world_size() > 1U);

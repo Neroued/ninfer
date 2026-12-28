@@ -130,8 +130,7 @@ Qwen35MtpExecutor::Qwen35MtpExecutor(const Qwen35Config& cfg, const Qwen35Contex
     ep_sharing_     = model::compute_ep_input_sharing_unsplit(topo, rank, true, true);
     sp_size_        = rid.sp.size;
 
-    const std::uint32_t rep_stage = std::max(1U, tp_size_ * rid.pcp.size);
-    vtp_replicas_                 = (vtp_size_ > rep_stage) ? (vtp_size_ / rep_stage) : 1U;
+    vtp_replicas_ = common::resolve_vtp_peer_replicas(topo, rank).distinct_dp_ranks.size();
 
     (void)max_batch;
     if (cfg_.text.is_moe && w_.mtp.loaded) {
@@ -593,9 +592,7 @@ void Qwen35MtpExecutor::propose_top1(const Tensor& norm_hidden,
             gathered_4d = local_keys.reshape({1, 1, B, 1});
         }
     }
-    ops::sample_vocabulary_candidates(gathered_4d, nullptr, logical_positions,
-                                      ops::SamplePurpose::Decode, out_tokens, Tensor{}, live_rows,
-                                      exec);
+    ops::reduce_top1_candidates(gathered_4d, live_rows, out_tokens, exec);
 }
 
 } // namespace ninfer::models::qwen3_5

@@ -60,7 +60,7 @@ Qwen35StepExecutor::Qwen35StepExecutor(Qwen35InstanceState& state)
     const auto& rid = st.topo.rank(st.config.rank);
     local_cp_rank   = rid.kv_cp.rank;
     local_cp_size   = rid.kv_cp.size;
-    vtp_replicas    = std::max(1U, rid.vocab_tp.size / (rid.tp.size * rid.pcp.size));
+    vtp_replicas    = st.vtp_peers.distinct_dp_ranks.size();
     slot_had_output.assign(st.max_flight_slots, false);
     slot_output_layout.assign(st.max_flight_slots, OutputStagingLayout{});
     pending_decisions.resize(st.max_flight_slots);
@@ -190,83 +190,22 @@ Tensor Qwen35StepExecutor::meta_tensor(std::size_t off, DType dt,
     return Tensor(st.fixed_meta_dev.span().subspan(off, st.fixed_meta_dev.size() - off), dt, dims);
 }
 
-void Qwen35StepExecutor::prepare_penalty_rows(std::span<const model::SequenceStepWork> rows,
-                                             WorkspaceArena& ws, const ExecutionView& exec) {
-    if (st.penalty_seeds) {
-        st.penalty_seeds->prepare_penalty_rows(rows, st.token_counts_dev.span(),
-                                               st.row_penalties_zeroed, ws, exec);
-    }
-}
-
-ops::SamplingConfig Qwen35StepExecutor::build_row_sampling(const model::SequenceStepWork& w,
-                                                           bool& any_penalty,
-                                                           bool& any_mask_or_stoch,
-                                                           bool& any_logprobs,
-                                                           std::int32_t& max_top_lp_k,
-                                                           const ExecutionView& exec) {
-    ops::SamplingConfig sc{};
-    sc.temperature       = w.sampling.temperature;
-    sc.top_k             = (w.sampling.top_k > 0)
-                               ? std::min(w.sampling.top_k, ops::kSamplerCandidateCap)
-                               : ops::kSamplerCandidateCap;
-    sc.top_p             = w.sampling.top_p;
-    sc.min_p             = w.sampling.min_p;
-    sc.presence_penalty   = w.sampling.presence_penalty;
-    sc.frequency_penalty  = w.sampling.frequency_penalty;
-    sc.repetition_penalty = w.sampling.repetition_penalty;
-    sc.seed               = w.sampling.seed;
-    if (w.sampling.return_logprobs) {
-        sc.logprob_top_k = std::clamp<std::int32_t>(static_cast<std::int32_t>(w.sampling.top_logprobs),
-                                                    0, kMaxTopLogprobs);
-        any_logprobs     = true;
-        max_top_lp_k     = std::max(max_top_lp_k, sc.logprob_top_k);
-    }
-
-    if (w.min_tokens_remaining > 0U && !w.sampling.ignore_eos) {
-        sc.min_tokens_remaining = static_cast<std::int32_t>(
-            std::min<std::uint32_t>(w.min_tokens_remaining, 65536U));
-        auto add_ban = [&](TokenId tid) {
-            if (tid < 0 || sc.num_banned_tokens >= ops::SamplingConfig::kMaxBannedTokens) return;
-            for (std::int32_t k = 0; k < sc.num_banned_tokens; ++k) {
-                if (sc.banned_tokens[k] == tid) return;
-            }
-            sc.banned_tokens[sc.num_banned_tokens++] = tid;
-        };
-        for (const TokenId tid : st.model_cfg.eos_token_ids) { add_ban(tid); }
-        for (const TokenId tid : w.sampling.stop_token_ids) { add_ban(tid); }
-    }
-
-    const bool has_pen = (sc.presence_penalty != 0.0F || sc.frequency_penalty != 0.0F ||
-                          sc.repetition_penalty != 1.0F);
-    if (has_pen && st.token_counts_dev.size() > 0U &&
-        w.table_row < static_cast<std::uint32_t>(max_active_seqs)) {
-        any_penalty = true;
-        const std::size_t row_bytes =
-            static_cast<std::size_t>(st.weights.token_domain()) * sizeof(std::int32_t);
-        const std::size_t row_off = static_cast<std::size_t>(w.table_row) * row_bytes;
-        if (!st.row_penalties_zeroed[w.table_row]) {
-            zero_device_bytes_kernel_async(st.token_counts_dev.span().subspan(row_off, row_bytes),
-                                           exec);
-            st.row_penalties_zeroed[w.table_row] = true;
-        }
-        sc.token_counts = reinterpret_cast<const std::int32_t*>(
-            static_cast<const std::byte*>(st.token_counts_dev.data()) + row_off);
-    }
-
-    if (sc.temperature > 0.0F || has_pen || w.sampling.return_logprobs ||
-        sc.num_banned_tokens > 0) {
-        any_mask_or_stoch = true;
-    }
-    return sc;
-}
-
-std::size_t Qwen35StepExecutor::pack_compact_grammar_mask_row(
-    ops::SamplingConfig& scfg, std::span<const std::uint32_t> full_mask, std::int32_t active_cols,
-    std::uint32_t* dst_pinned_words, std::size_t& compact_words_cursor,
-    std::uint32_t mask_word_begin) const {
-    return common::pack_compact_grammar_mask_row(
-        st.meta_layout, static_cast<const std::byte*>(st.fixed_meta_dev.data()), scfg, full_mask,
-        active_cols, dst_pinned_words, compact_words_cursor, mask_word_begin);
+common::StagedSampling Qwen35StepExecutor::stage_prefill_sampling(const GpuStepContext& ctx,
+                                                                  std::int32_t batch) {
+    const auto& l = st.meta_layout;
+    auto& pin     = st.slot_meta_pinned[ctx.flight_slot];
+    std::memset(pin.data(), 0, l.header_bytes);
+    common::SamplingStage stage{&st.vtp_peers, ctx.envelope,
+                                st.penalties ? st.penalties->view() : ops::ShardedPenaltyTable{},
+                                st.topo.rank(st.config.rank).vocab_tp.rank};
+    stage.padded_samples = batch;
+    auto sampling =
+        common::pack_sampling_rows(l, pin.data(), st.fixed_meta_dev.span(), ctx.command.work, batch,
+                                   0, stage, st.model_cfg.eos_token_ids);
+    const auto bytes = l.grammar_masks_off + sampling.mask_bytes;
+    copy_bytes_async(st.fixed_meta_dev.span().subspan(0, bytes), pin.span().subspan(0, bytes),
+                     ctx.compute_stream);
+    return sampling;
 }
 
 ops::LogprobOutputs Qwen35StepExecutor::make_batched_logprob_outputs(std::int32_t B, std::int32_t W,
@@ -354,39 +293,30 @@ void Qwen35StepExecutor::execute_zero_source_non_spec(const GpuStepContext& ctx,
     if (st.weights.owns_lm_head && vtp_replicas > 1U && si.max_samp > 0) {
         auto ssc     = ws.scope();
         Tensor zh    = ws.alloc_tensor(DType::BF16, {H, si.max_samp});
-        Tensor zpos  = ws.alloc_tensor(DType::I32, {si.max_samp});
-        Tensor zlive = ws.alloc_tensor(DType::I32, {si.max_samp});
         Tensor zout  = ws.alloc_tensor(DType::I32, {si.max_samp});
         zero_device_bytes_kernel_async(zh.memory_span(), exec);
-        zero_device_bytes_kernel_async(zpos.memory_span(), exec);
-        zero_device_bytes_kernel_async(zlive.memory_span(), exec);
-        const auto* sc_dev = reinterpret_cast<const ops::SamplingConfig*>(
-            static_cast<const std::byte*>(st.fixed_meta_dev.data()) +
-            st.meta_layout.sampling_cfgs_off);
-        if (si.domain_any_ms) {
-            auto* pin = static_cast<std::byte*>(st.slot_meta_pinned[ctx.command.flight_slot].data());
-            auto* scfgs =
-                reinterpret_cast<ops::SamplingConfig*>(pin + st.meta_layout.sampling_cfgs_off);
-            for (std::int32_t bi = 0; bi < si.max_samp; ++bi) {
-                scfgs[bi] = ops::SamplingConfig{};
-            }
-            const std::size_t sc_bytes =
-                static_cast<std::size_t>(si.max_samp) * sizeof(ops::SamplingConfig);
-            copy_bytes_async(
-                st.fixed_meta_dev.span().subspan(st.meta_layout.sampling_cfgs_off, sc_bytes),
-                st.slot_meta_pinned[ctx.command.flight_slot].span().subspan(
-                    st.meta_layout.sampling_cfgs_off, sc_bytes),
-                exec);
-        }
-        const auto lp = make_batched_logprob_outputs(si.max_samp, 1, si.domain_any_lp);
-        st.vocab_exec->sample_step(zh, st.weights.output_head.weight,
-                                   si.domain_any_ms ? sc_dev : nullptr, zpos, zlive, Tensor{},
-                                   Tensor{}, !si.domain_any_ms, ops::SamplePurpose::Prefill, zout,
-                                   Tensor{}, ws, exec, lp.enabled() ? &lp : nullptr);
+        const auto sampling = stage_prefill_sampling(ctx, si.max_samp);
+        const auto lp       = make_batched_logprob_outputs(si.max_samp, 1, true);
+        st.vocab_exec->sample_step(zh, st.weights.output_head.weight, sampling.batch,
+                                   ops::SamplePurpose::Prefill, zout, {}, ws, exec, &lp);
+        Tensor last(st.last_tokens_dev.span(), DType::I32, {max_active_seqs});
+        const auto rows = meta_tensor(st.meta_layout.table_rows_off, DType::I32, {si.max_samp});
+        st.vocab_exec->commit_and_sync_penalties(zout, {}, rows, sampling.batch,
+                                                 st.vtp_peers.is_replica_token_authority, last, {},
+                                                 {}, ws, exec);
     }
 }
 
 StepSubmitStatus Qwen35StepExecutor::execute_step(const GpuStepContext& ctx) {
+    if (st.penalties) {
+        if (vtp_replicas > 1U) {
+            st.penalties->prepare_penalty_slots(*ctx.envelope, st.vtp_peers.distinct_dp_ranks,
+                                                ctx.workspace, ctx.compute_stream);
+        } else {
+            st.penalties->prepare_penalty_slots(ctx.command.work, ctx.workspace,
+                                                ctx.compute_stream);
+        }
+    }
     const auto si = analyze_envelope(ctx);
     return is_ragged_step(ctx.command) ? execute_ragged(ctx, si) : execute_batched_step(ctx, si);
 }
@@ -396,7 +326,7 @@ Qwen35StepExecutor::poll_decision(const model::StepCommand& command, std::uint64
     if (command.flight_slot >= pending_decisions.size()) { return std::nullopt; }
     const auto& pd = pending_decisions[command.flight_slot];
     if (!pd.active || pd.step_id != command.step_id) { return std::nullopt; }
-    if (!is_token_authority()) { return std::nullopt; }
+    if (!is_token_authority() || !command.needs_local_decision()) { return std::nullopt; }
 
     if (pd.stage == model::DecisionStage::DraftProposal) {
         if (!st.proposal_ready_events[command.flight_slot].ready()) { return std::nullopt; }
@@ -442,10 +372,11 @@ StepSubmitStatus Qwen35StepExecutor::on_decision_batch(const GpuDecisionContext&
     if (!slot_pd.active || slot_pd.step_id != ctx.batch.step_id) {
         return StepSubmitStatus::Completed;
     }
-    PendingDecisionState pd = slot_pd;
+    if (!slot_pd.binding.decisions.collect(ctx.batch)) return StepSubmitStatus::AwaitingDecision;
+    PendingDecisionState pd = std::move(slot_pd);
     slot_pd.active          = false;
 
-    if (ctx.batch.abort_discard) {
+    if (pd.binding.decisions.aborted) {
         slot_had_output[ctx.flight_slot]    = false;
         slot_output_layout[ctx.flight_slot] = OutputStagingLayout{};
         return StepSubmitStatus::Completed;
@@ -457,87 +388,10 @@ StepSubmitStatus Qwen35StepExecutor::on_decision_batch(const GpuDecisionContext&
     auto& b          = pd.binding;
     const auto& si   = pd.sync_info;
 
-    // Pack all updated decision-mutable metadata + compact shard grammar masks into slot_decision_pinned.
-    auto* dpin      = static_cast<std::byte*>(st.slot_decision_pinned[ctx.flight_slot].data());
-    const std::size_t base_off = st.meta_layout.decision_begin_off;
-    auto* h_live    = reinterpret_cast<std::int32_t*>(dpin + (st.meta_layout.live_rows_off - base_off));
-    auto* h_ext     = reinterpret_cast<std::int32_t*>(dpin + (st.meta_layout.extents_off - base_off));
-    auto* h_vcol    = reinterpret_cast<std::int32_t*>(dpin + (st.meta_layout.valid_cols_off - base_off));
-    auto* h_scfg    = reinterpret_cast<ops::SamplingConfig*>(
-        dpin + (st.meta_layout.sampling_cfgs_off - base_off));
-    auto* h_gmask   = reinterpret_cast<std::uint32_t*>(
-        dpin + (st.meta_layout.grammar_masks_off - base_off));
-
-    for (std::int32_t s = 0; s < b.B; ++s) {
-        h_live[s] = 0;
-        h_ext[s]  = 0;
-        h_vcol[s] = 0;
-        h_scfg[s] = ops::SamplingConfig{};
-    }
-
-    auto find_decision = [&](context::SequenceId seq_id) -> const model::SequenceDecisionInput* {
-        for (const auto& inp : ctx.batch.inputs) {
-            if (inp.seq_id == seq_id) { return &inp; }
-        }
-        return nullptr;
-    };
-
-    bool any_pen = false, any_ms = false, any_lp = false;
-    std::int32_t max_top_lp_k = 0;
-    std::size_t compact_words = 0;
-    for (std::int32_t i = 0; i < b.B_act; ++i) {
-        const auto& w             = cmd.work[static_cast<std::size_t>(i)];
-        const std::int32_t slot_b = i;
-        const auto* dec           = find_decision(w.seq_id);
-        if (dec != nullptr && dec->dead_end) {
-            h_live[slot_b] = 0;
-            h_ext[slot_b]  = 0;
-            h_vcol[slot_b] = 0;
-            h_scfg[slot_b] = ops::SamplingConfig{};
-            continue;
-        }
-        h_live[slot_b] = 1;
-        std::int32_t k_eff = 0;
-        if (b.is_spec) {
-            const std::int32_t k_bud =
-                std::min<std::int32_t>(static_cast<std::int32_t>(w.draft_budget), b.W - 1);
-            k_eff = (dec != nullptr)
-                        ? std::min<std::int32_t>(static_cast<std::int32_t>(dec->approved_drafts.size()),
-                                                 k_bud)
-                        : k_bud;
-        }
-        h_ext[slot_b]  = k_eff;
-        h_vcol[slot_b] = 1 + k_eff;
-        h_scfg[slot_b] = build_row_sampling(w, any_pen, any_ms, any_lp, max_top_lp_k, exec);
-        h_scfg[slot_b].reject_at_extent = dec && dec->grammar_rejected_proposal;
-        if (dec != nullptr && dec->mask_active && !dec->grammar_mask.empty()) {
-            (void)pack_compact_grammar_mask_row(h_scfg[slot_b], dec->grammar_mask, 1 + k_eff,
-                                                h_gmask, compact_words,
-                                                dec->grammar_mask_word_begin);
-            any_ms = true;
-        }
-    }
-
-    if (si.coupled && si.domain_any_lp) { any_lp = true; }
-    if (si.coupled && si.domain_any_ms) { any_ms = true; }
-    b.any_pen      = any_pen;
-    b.any_ms       = any_ms;
-    b.any_lp       = any_lp;
-    b.max_top_lp_k = max_top_lp_k;
-    b.spath   = any_lp ? common::SamplingPathKind::CandidateLogprob
-                       : (any_ms ? common::SamplingPathKind::CandidateMasked
-                                 : common::SamplingPathKind::FastGreedy);
-    b.tcnt_t       = (b.spath != common::SamplingPathKind::FastGreedy)
-                         ? Tensor(st.token_counts_dev.span(), DType::I32,
-                                  {static_cast<std::int32_t>(st.weights.token_domain()), max_active_seqs})
-                         : Tensor{};
-
-    // Single compact async H2D uploading live_rows + extents + valid_cols + sampling_cfgs + shard masks!
-    const std::size_t dec_copy_bytes =
-        (st.meta_layout.grammar_masks_off - base_off) + compact_words * sizeof(std::uint32_t);
-    copy_bytes_async(st.fixed_meta_dev.span().subspan(base_off, dec_copy_bytes),
-                     st.slot_decision_pinned[ctx.flight_slot].span().subspan(0, dec_copy_bytes),
-                     exec);
+    common::upload_sampling_decisions(st.meta_layout, st.slot_decision_pinned[ctx.flight_slot],
+                                      st.fixed_meta_dev.span(), cmd.work, b.B, b.W,
+                                      b.sampling_stage, b.decisions.replies,
+                                      st.model_cfg.eos_token_ids, exec);
 
     if (pd.stage == model::DecisionStage::HeadSampling) {
         run_decode_split_head(si, b, ws, exec);

@@ -828,7 +828,7 @@ void DFlashExecutor::propose_block(const DFlashProposeInput& in,
     ops::candidate_selector_path(all_keys.view({K, g_tok, B, ranks}), proj_h.view({R, g_tok, B}),
                                  in.anchors, w_.selector_pred_codebook, w_.selector_succ_codebook,
                                  static_cast<std::int32_t>(geom_.vocab_size), in.frontiers,
-                                 in.sampling_configs, out.candidate_ids, out.drafts, out.proposal_q,
+                                 in.sampling_rows, out.candidate_ids, out.drafts, out.proposal_q,
                                  out.confidence, in.live_rows, workspace, exec);
 }
 

@@ -63,8 +63,8 @@ struct DFlashProposeInput {
     ops::PagedKvTrackView full_kv{};           // Required for full_attention layers
     std::int32_t block_width              = 8; // W = 1 anchor + (W-1) masks (e.g. K=7 => W=8)
     model::ProposalHeadMode proposal_head = model::ProposalHeadMode::Dedicated;
-    // Device SamplingConfig[B] required for DFlash2 (temperature zero for greedy)
-    const ops::SamplingConfig* sampling_configs = nullptr;
+    // Device SamplingRowDesc[B] required for DFlash2 (temperature zero for greedy)
+    const ops::SamplingRowDesc* sampling_rows = nullptr;
 };
 
 struct DFlashProposeOutputs {

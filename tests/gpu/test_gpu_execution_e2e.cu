@@ -723,14 +723,14 @@ TEST_CASE("GPU Execution E2E: 32 concurrent HTTP/1.1 SSE requests, Prefix Cache 
 
 TEST_CASE("GPU Execution Tight 32 MiB Arena: RelocatePage D2D, async DemoteD2H/PromoteH2D, and Recompute preemption") {
     // Deliberately tight 32 MiB Device Arena + 32 MiB Host Arena with 256 KiB KV pages and
-    // 512 KiB StateImage so concurrent long sequences force waterline pressure, RelocatePage,
-    // async Host demotion/promotion, and Recompute preemption!
+    // one whole chunk per StateImage so concurrent long sequences force waterline pressure,
+    // RelocatePage, async Host demotion/promotion, and Recompute preemption!
     constexpr std::uint32_t kMaxSeqs     = 32;
     constexpr std::uint32_t kMaxPages    = 48;
     constexpr std::size_t kDevArenaBytes = std::size_t{32} * 1024 * 1024;
     constexpr std::size_t kHostBytes     = std::size_t{32} * 1024 * 1024;
     constexpr std::size_t kKvPageBytes   = std::size_t{256} * 1024;
-    constexpr std::size_t kStateBytes    = std::size_t{512} * 1024;
+    constexpr std::size_t kStateBytes    = context::kChunkBytes;
 
     GpuExecutionHarness h(kDevArenaBytes, kHostBytes, kKvPageBytes, kStateBytes, kMaxSeqs, kMaxPages,
                    false);
@@ -774,7 +774,6 @@ TEST_CASE("GPU Execution Tight 32 MiB Arena: RelocatePage D2D, async DemoteD2H/P
         std::lock_guard lk(ev_mu);
         seen_deltas.insert(seen_deltas.end(), deltas.begin(), deltas.end());
     });
-    rt.start();
 
     auto wait_all = [&](const std::vector<model::RequestId>& ids, int timeout_ms) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
@@ -792,8 +791,8 @@ TEST_CASE("GPU Execution Tight 32 MiB Arena: RelocatePage D2D, async DemoteD2H/P
         return false;
     };
 
-    // Phase A: Submit 16 concurrent long requests (each 192 tokens = 12 blocks = 3 MiB KV + 0.5 MiB State
-    // => 16 * 3.5 MiB = 56 MiB > 32 MiB Device Arena!), forcing Recompute preemption / queueing / waterline!
+    // Sixteen 192-token prompts need 80 MiB in total (3 MiB of KV and 2 MiB of state
+    // per sequence), forcing preemption and page relocation in the 32 MiB arena.
     constexpr std::uint32_t kGenLen = 20;
     std::vector<model::RequestId> batch_ids;
     std::map<model::RequestId, std::string> expected;
@@ -813,6 +812,8 @@ TEST_CASE("GPU Execution Tight 32 MiB Arena: RelocatePage D2D, async DemoteD2H/P
         expected[id] = exp;
     }
 
+    // Admit the entire pressure burst together, independent of host scheduling.
+    rt.start();
     REQUIRE(wait_all(batch_ids, 30000));
     {
         std::lock_guard lk(ev_mu);

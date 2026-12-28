@@ -68,7 +68,7 @@ void bench_selector(const DeviceContext& dev, bool dense, const MeasureConfig& c
     };
     std::vector<int> ids(candidates * columns), anchors(max_batch), positions(max_batch);
     std::vector<float> unary(ids.size());
-    std::vector<SamplingConfig> configs(max_batch);
+    std::vector<SamplingRowDesc> configs(max_batch);
     for (std::size_t i = 0; i < ids.size(); ++i) {
         ids[i] = (i * 7919ULL + 17ULL) % domain;
         unary[i] = uniform_f32(i, 205, -1.0F, 1.0F);
@@ -109,14 +109,14 @@ void bench_selector(const DeviceContext& dev, bool dense, const MeasureConfig& c
                 auto launch_sel = [&] {
                     if (omit_opt) {
                         candidate_selector_path(input, scores, hidden, anchor, pred.weight,
-                                                succ.weight, domain, pos,
-                                                reinterpret_cast<const SamplingConfig*>(dc.data()),
-                                                drafts, q, opt_live, ws, exec);
+                                                    succ.weight, domain, pos,
+                                                    reinterpret_cast<const SamplingRowDesc*>(dc.data()),
+                                                    drafts, q, opt_live, ws, exec);
                     } else {
                         candidate_selector_path(input, scores, hidden, anchor, pred.weight,
-                                                succ.weight, domain, pos,
-                                                reinterpret_cast<const SamplingConfig*>(dc.data()),
-                                                drafts, q, conf, opt_live, ws, exec);
+                                                    succ.weight, domain, pos,
+                                                    reinterpret_cast<const SamplingRowDesc*>(dc.data()),
+                                                    drafts, q, conf, opt_live, ws, exec);
                     }
                 };
                 const auto st = measure_op(dev, cfg, flush, launch_sel);
@@ -165,14 +165,15 @@ void bench_dspark(const DeviceContext& dev, const MeasureConfig& cfg, L2FlushCon
                     work.read_bytes, work.write_bytes, work.flops, scratch, s.median_us, s.min_us,
                     s.p95_us, mandatory / (1e3 * s.median_us), chk.eff_bw_gbs, chk.eff_tflops);
     };
-    constexpr int h = 5120, rank = 256, k = 20, d = 5, w = d + 1, ranks = 2;
-    std::vector<SamplingConfig> configs(64);
+    constexpr int h = 5120, rank = 256, k = kMarkovProposalCandidates, d = 5, w = d + 1, ranks = 2;
+    std::vector<SamplingRowDesc> configs(64);
     for (int i = 0; i < 64; ++i) {
         configs[i].temperature = 0.8F;
+        configs[i].top_k       = k;
         configs[i].seed        = 181 + i;
     }
     auto dc            = upload(configs);
-    const auto* params = reinterpret_cast<const SamplingConfig*>(dc.data());
+    const auto* params = reinterpret_cast<const SamplingRowDesc*>(dc.data());
     for (int v : {64640, 129280}) {
         if (rows && rows != v) continue;
         auto head = make_test_weight(dev, QType::BF16, v, rank, 261, 0.1F, false);
@@ -186,11 +187,11 @@ void bench_dspark(const DeviceContext& dev, const MeasureConfig& cfg, L2FlushCon
             Tensor base(x.span(), DType::BF16, {v, b}), emb(e.span(), DType::BF16, {rank, b});
             Tensor out(o.span(), DType::I64, {k + 1, 1, b});
             run("markov", v, b,
-                {2. * (v * rank + (v + rank) * b) + b * sizeof(SamplingConfig), 8. * (k + 1) * b,
+                {2. * (v * rank + (v + rank) * b) + b * sizeof(SamplingRowDesc), 8. * (k + 1) * b,
                  2. * b * v * rank, rf.bf16_f32_tflops},
                 markov_logits_candidates_workspace_capacity_bytes(v, b, k, fmt), [&] {
-                    markov_logits_candidates(base, emb, head.weight, 0, 129280, params, {}, 0, {},
-                                             fmt, out, ws, exec);
+                    markov_logits_candidates(base, emb, head.weight, 0, 129280, params, {}, {}, 0,
+                                             {}, fmt, out, ws, exec);
                 });
         }
     }
@@ -210,32 +211,45 @@ void bench_dspark(const DeviceContext& dev, const MeasureConfig& cfg, L2FlushCon
     }
     for (int b : {1, 8, 32, 64}) {
         if (batch && b != batch) continue;
-        std::vector<std::uint64_t> keys(k * w * b * ranks), nonces(b);
+        std::vector<ShardSummary> summaries(w * b * ranks);
+        std::vector<std::uint64_t> nonces(b);
         std::vector<int> drafts(d * b), ids(k * d * b);
-        for (int i = 0; i < k * w * b * ranks; ++i) {
-            int tok = 2 * (i % k) + i / (k * w * b);
-            keys[i] = pack_candidate_order_key(-0.12F * tok, tok);
-        }
         for (int i = 0; i < k * d * b; ++i) ids[i] = i % k;
         for (int i = 0; i < d * b; ++i) drafts[i] = splitmix64(277 + i) % k;
         for (int i = 0; i < b; ++i) nonces[i] = splitmix64(278 + i);
-        auto kt = upload(keys), dt = upload(drafts), it = upload(ids),
+        for (int r = 0; r < ranks; ++r) {
+            for (int col = 0; col < w * b; ++col) {
+                auto& rec         = summaries[r * w * b + col];
+                rec.max_temp      = -.12F * r / .8F;
+                rec.draft_score   = -INFINITY;
+                rec.allowed_count = k;
+                for (int j = 0; j < k; ++j) {
+                    const int tok = j * ranks + r;
+                    rec.keys[j]   = pack_candidate_order_key(-.12F * tok, tok);
+                    rec.sum_temp += std::exp(-.12F * (tok - r) / .8F);
+                    if (col % w < d && drafts[(col / w) * d + col % w] == tok)
+                        rec.draft_score = -.12F * tok;
+                }
+            }
+        }
+        auto kt = upload(summaries), dt = upload(drafts), it = upload(ids),
              qt  = upload(std::vector<float>(ids.size(), 1.F / k));
         auto ext = upload(std::vector<int>(b, d)), pos = upload(std::vector<int>(b, 4096)),
              nn = upload(nonces);
         DeviceBuffer o(id, w * b * 4), c(id, b * 4);
         Tensor out(o.span(), DType::I32, {w, b}), counts(c.span(), DType::I32, {b});
-        Tensor target(kt.span(), DType::I64, {k, w, b, ranks}),
+        Tensor target(kt.span(), DType::I64, {kShardSummaryI64Words, w, b, ranks}),
             draft(dt.span(), DType::I32, {d, b});
         Tensor support(it.span(), DType::I32, {k, d, b}), q(qt.span(), DType::FP32, {k, d, b});
         Tensor extent(ext.span(), DType::I32, {b}), base(pos.span(), DType::I32, {b}),
             nonce(nn.span(), DType::U64, {b});
         run("exact", 0, b,
-            {double(b * (8 * k * w * ranks + 4 * d + 8 * k * d + 16 + sizeof(SamplingConfig))),
+            {double(b * (sizeof(ShardSummary) * w * ranks + 4 * d + 8 * k * d + 16 +
+                         sizeof(SamplingRowDesc))),
              4. * b * (w + 1)},
             0, [&] {
-                accept_vocabulary_candidates_exact(target, params, draft, support, q, extent, base,
-                                                   nonce, out, counts, {}, {}, exec);
+                verify_accept_from_summaries(target, params, draft, support, q, extent, base, nonce,
+                                             out, counts, {}, {}, {}, exec);
             });
     }
 }
@@ -777,43 +791,46 @@ int main(int argc, char** argv) {
     }
 
     // -------------------------------------------------------------------------
-    // 6. Vocabulary candidates (greedy and Top-20)
+    // 6. Unified vocabulary reduction (greedy and clipped stochastic)
     // -------------------------------------------------------------------------
     const auto vocabs = glm5next ? std::vector<int>{154880, 77440} : std::vector<int>{248320};
     for (int vocab : vocabs) {
         for (int b : {1, 16, 64, 128, 256}) {
             const std::size_t n = std::size_t(vocab) * b;
-            DeviceBuffer dl(dev0, n * 2), dcfgs(dev0, b * sizeof(SamplingConfig)),
-                dout_g(dev0, std::size_t(b) * 8), dout_k(dev0, std::size_t(20) * b * 8);
+            DeviceBuffer dl(dev0, n * 2), dcfgs(dev0, b * sizeof(SamplingRowDesc)),
+                greedy(dev0, b * sizeof(SamplingRowDesc)), output(dev0, b * sizeof(ShardSummary));
             fill_bf16_uniform_kernel<<<512, 256, 0, cuda_stream_of(exec)>>>(
                 reinterpret_cast<__nv_bfloat16*>(dl.data()), n, 177U, -8.0F, 8.0F);
-            std::vector<SamplingConfig> hcfgs(b);
+            std::vector<SamplingRowDesc> hcfgs(b);
+            greedy.copy_from_host(hcfgs.data(), greedy.size());
             for (int i = 0; i < b; ++i) {
                 hcfgs[i] = {.temperature = 0.8F, .top_k = 20, .top_p = 0.95F, .seed = 42ULL + i};
             }
-            CUDA_CHECK(cudaMemcpy(dcfgs.data(), hcfgs.data(), b * sizeof(SamplingConfig), cudaMemcpyHostToDevice)); CUDA_CHECK(cudaStreamSynchronize(nullptr));
+            CUDA_CHECK(cudaMemcpy(dcfgs.data(), hcfgs.data(), b * sizeof(SamplingRowDesc),
+                                  cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaStreamSynchronize(nullptr));
             CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
-            const std::size_t ws_cap = vocabulary_candidates_workspace_capacity_bytes(
-                vocab, b, 20, CandidateFormat::Keys);
+            const auto ws_cap = vocab_reduce_shards_workspace_bytes(vocab, b);
             DeviceBuffer ws_buf(dev0, std::max<std::size_t>(ws_cap, 256));
             WorkspaceArena ws(ws_buf.span());
 
             Tensor tl(dl.span(), DType::BF16, {vocab, 1, b});
-            Tensor tg(dout_g.span(), DType::I64, {1, 1, b});
-            Tensor tk(dout_k.span(), DType::I64, {20, 1, b});
+            Tensor summaries(output.span(), DType::I64, {kShardSummaryI64Words, 1, b});
             char shp[64];
             std::snprintf(shp, sizeof(shp), "V=%d,B=%d", vocab, b);
-
-            run_case("sampling", "vocab_candidates(greedy K=1)", shp, double(n * 2 + 8 * b), [&]() {
-                vocabulary_candidates(tl, 0, vocab, nullptr, {}, {}, CandidateFormat::Keys, tg, ws,
-                                      exec);
-            });
-            run_case("sampling", "vocab_candidates(top20 T=0.8)", shp, double(n * 2 + 160 * b), [&]() {
-                vocabulary_candidates(tl, 0, vocab,
-                                      reinterpret_cast<const SamplingConfig*>(dcfgs.data()), {}, {},
-                                      CandidateFormat::Keys, tk, ws, exec);
-            });
+            const double bytes = n * 2 + b * (sizeof(ShardSummary) + sizeof(SamplingRowDesc));
+            for (bool stochastic : {false, true}) {
+                auto* rows = reinterpret_cast<const SamplingRowDesc*>(stochastic ? dcfgs.data()
+                                                                                 : greedy.data());
+                run_case(
+                    "sampling",
+                    stochastic ? "vocab_reduce_shards(top20 T=0.8)" : "vocab_reduce_shards(greedy)",
+                    shp, bytes, [&] {
+                        vocab_reduce_shards(tl, 0, vocab, rows, {}, {}, {}, {},
+                                            SamplePurpose::Decode, {}, {}, summaries, ws, exec);
+                    });
+            }
         }
     }
 

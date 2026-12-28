@@ -1,5 +1,6 @@
 #include "../common/test_support.h"
 #include "common/testing/linear/weight_factory.h"
+#include "common/testing/base/reference.h"
 #include "ninfer/core/buffer.h"
 #include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
@@ -46,6 +47,31 @@ float cpu_sampling_uniform(unsigned long long seed, int position, SamplePurpose 
     return static_cast<float>(bits) * (1.0F / 16777216.0F);
 }
 
+struct PenaltyShard {
+    DeviceBuffer bits, counts;
+    ShardedPenaltyTable view;
+
+    PenaltyShard(std::span<const std::int32_t> history, int begin, int rows)
+        : bits(0, (rows + 31) / 32 * sizeof(unsigned)), counts(0, rows * sizeof(std::uint16_t)) {
+        std::vector<unsigned> seen((rows + 31) / 32);
+        std::vector<std::uint16_t> frequency(rows);
+        for (int i = 0; i < rows && begin + i < static_cast<int>(history.size()); ++i) {
+            frequency[i] = history[begin + i];
+            if (frequency[i]) seen[i / 32] |= 1U << (i % 32);
+        }
+        bits.copy_from_host(seen.data(), bits.size());
+        counts.copy_from_host(frequency.data(), counts.size());
+        view = {reinterpret_cast<unsigned*>(bits.data()),
+                nullptr,
+                reinterpret_cast<std::uint16_t*>(counts.data()),
+                begin,
+                rows,
+                (rows + 31) / 32,
+                1,
+                0};
+    }
+};
+
 struct CpuSupport {
     std::vector<int> ids;
     std::vector<float> scores;
@@ -53,10 +79,11 @@ struct CpuSupport {
 };
 
 CpuSupport cpu_build_support(const std::vector<std::uint64_t>& merged_keys,
-                             const SamplingConfig& cfg) {
+                             const SamplingRowDesc& cfg, double full_mass) {
     CpuSupport s;
-    const int cap = (cfg.top_k > 0 && cfg.top_k < kSamplerCandidateCap) ? cfg.top_k
-                                                                        : kSamplerCandidateCap;
+    const int cap = (cfg.top_k > 0 && cfg.top_k < kUnifiedShardSummaryCap)
+                        ? cfg.top_k
+                        : kUnifiedShardSummaryCap;
     for (int i = 0; i < std::min<int>(static_cast<int>(merged_keys.size()), cap); ++i) {
         if (merged_keys[i] == 0) break;
         s.ids.push_back(unpack_candidate_id(merged_keys[i]));
@@ -72,14 +99,12 @@ CpuSupport cpu_build_support(const std::vector<std::uint64_t>& merged_keys,
     const float inv_t = 1.0F / cfg.temperature;
     const float m     = s.scores[0] * inv_t;
     s.probs.resize(s.ids.size());
-    float sum = 0.0F;
     for (std::size_t i = 0; i < s.ids.size(); ++i) {
         s.probs[i] = std::exp(s.scores[i] * inv_t - m);
-        sum += s.probs[i];
     }
     const float min_p_th = cfg.min_p > 0.0F ? cfg.min_p * s.probs[0] : -1.0F;
     const bool use_top_p = cfg.top_p < 1.0F;
-    const float top_p_t  = cfg.top_p * sum;
+    const float top_p_t  = cfg.top_p * full_mass;
     float cum = 0.0F;
     int sup   = 0;
     for (int i = 0; i < static_cast<int>(s.ids.size()); ++i) {
@@ -259,14 +284,14 @@ TEST_CASE("reduction: target_logprobs + distributed vocabulary_logprob_stats/red
     }
 }
 
-TEST_CASE("sampling: streaming BF16 Top-20 ties, overflow, masks and bans") {
+TEST_CASE("sampling: streaming BF16 Top-64 ties, overflow, masks and bans") {
     DeviceContext dev(0);
     const auto exec = dev.compute_view();
-    constexpr int B = 64, V = 248320, K = 20, words = V / 32;
+    constexpr int B = 64, V = 248320, K = kUnifiedShardSummaryCap, words = V / 32;
     // A partial final vector also exercises the append after a possible retry.
     constexpr int domain = V - 3;
     std::vector<std::uint16_t> scores(B * V);
-    std::vector<SamplingConfig> configs(B);
+    std::vector<SamplingRowDesc> configs(B);
     std::vector<std::uint32_t> masks(2 * words, 0);
     std::fill_n(masks.begin(), words, 0xaaaaaaaaU);
     DeviceBuffer dm(0, masks.size() * 4);
@@ -278,8 +303,8 @@ TEST_CASE("sampling: streaming BF16 Top-20 ties, overflow, masks and bans") {
         cfg.temperature = 1.0F;
         cfg.top_k = K;
         if (pattern == 3 || pattern == 4) {
-            cfg.mask = {reinterpret_cast<const std::uint32_t*>(dm.data()) +
-                            (pattern == 4 ? words : 0), words, 0};
+            cfg.flags                = SamplingRowDesc::kFlagHasMask;
+            cfg.mask_slot            = pattern == 4 ? 1 : 0;
             cfg.min_tokens_remaining = 1;
             cfg.num_banned_tokens = 2;
             cfg.banned_tokens[0] = 1;
@@ -312,37 +337,39 @@ TEST_CASE("sampling: streaming BF16 Top-20 ties, overflow, masks and bans") {
         }
     }
 
-    DeviceBuffer dx(0, scores.size() * 2), dc(0, B * sizeof(SamplingConfig)), dy(0, B * K * 8);
+    DeviceBuffer dx(0, scores.size() * 2), dc(0, B * sizeof(SamplingRowDesc)),
+        dy(0, B * sizeof(ShardSummary));
     h2d_sync(dx.data(), scores.data(), dx.size());
     h2d_sync(dc.data(), configs.data(), dc.size());
-    Tensor x(dx.span(), DType::BF16, {V, 1, B}), y(dy.span(), DType::I64, {K, 1, B});
-    DeviceBuffer dw(0, vocabulary_candidates_workspace_capacity_bytes(V, B, K, CandidateFormat::Keys));
+    Tensor x(dx.span(), DType::BF16, {V, 1, B}),
+        y(dy.span(), DType::I64, {kShardSummaryI64Words, 1, B});
+    DeviceBuffer dw(0, std::max<std::size_t>(256, vocab_reduce_shards_workspace_bytes(V, B)));
     WorkspaceArena ws(dw.span());
-    vocabulary_candidates(x, 0, domain, reinterpret_cast<const SamplingConfig*>(dc.data()), {}, {},
-                          CandidateFormat::Keys, y, ws, exec);
+    const ShardedGrammarMaskTable table{reinterpret_cast<const unsigned*>(dm.data()), words, 0, 2,
+                                        0};
+    vocab_reduce_shards(x, 0, domain, reinterpret_cast<const SamplingRowDesc*>(dc.data()), {}, {},
+                        {}, {}, SamplePurpose::Decode, {}, table, y, ws, exec);
     dev.synchronize();
-    std::vector<std::uint64_t> got(B * K);
-    CUDA_CHECK(cudaMemcpy(got.data(), dy.data(), dy.size(), cudaMemcpyDeviceToHost));
+    std::vector<ShardSummary> got(B);
+    dy.copy_to_host(got.data(), dy.size());
     for (int b = 0; b < B; ++b) {
         INFO("batch row=" << b);
-        CHECK(std::equal(got.begin() + b * K, got.begin() + (b + 1) * K, expected.begin() + b * K));
+        CHECK(std::equal(got[b].keys, got[b].keys + K, expected.begin() + b * K));
     }
 }
 
-TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalties, drafts, LSE) + sample + accept + path + counts") {
+TEST_CASE("sampling: sharded vocabulary reduction (BF16/FP32, shard-local mask, penalties, drafts, "
+          "LSE) + sample + accept + path + counts") {
     DeviceContext dev(0);
     auto exec      = dev.compute_view();
     const int dev0 = dev.device_id();
 
-    // 1. Multi-shard vocabulary_candidates (R=2, V_shard=10000 > tile, domain=19500)
-    //    with shard-local SamplingMask, presence/frequency penalties, draft overlay, KeysWithLse,
-    //    and exact sample_vocabulary_candidates + top1_probabilities verification (BF16 & FP32)!
+    // Full-domain probability and sampled IDs for two shards with independent mask slices.
     for (bool use_fp32 : {false, true}) {
         const int shard_v = 10000, domain = 19500, ranks = 2, batch = 3, tokens = 1;
-        const int cap    = kSamplerCandidateCap;
-        const int rec_w  = cap + 1;
-        const std::size_t ws_cap = vocabulary_candidates_workspace_capacity_bytes(
-            shard_v, batch * tokens, cap, CandidateFormat::KeysWithLse);
+        const int cap     = kUnifiedShardSummaryCap;
+        const int rec_w   = kShardSummaryI64Words;
+        const auto ws_cap = vocab_reduce_shards_workspace_bytes(shard_v, batch * tokens);
         DeviceBuffer ws_buf(dev0, std::max<std::size_t>(ws_cap, 256));
         WorkspaceArena ws(ws_buf.span());
 
@@ -350,8 +377,7 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
         std::vector<std::int32_t> h_counts(domain, 0);
         h_counts[42]    = 3;
         h_counts[10050] = 2;
-        DeviceBuffer d_counts(dev0, domain * 4);
-        h2d_sync(d_counts.data(), h_counts.data(), domain * 4);
+        PenaltyShard penalties[] = {{h_counts, 0, shard_v}, {h_counts, shard_v, shard_v}};
 
         // Shard-local grammar masks: shard 0 masks out token 17; shard 1 masks out local 50 (global 10050)
         const int mask_words = (shard_v + 31) / 32;
@@ -365,22 +391,26 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
 
         // Row 0: greedy + mask + penalties; Row 1: stochastic (T=0.8, top_k=8, top_p=0.9, min_p=0.05);
         // Row 2: inactive via live_rows[2] = 0!
-        std::vector<SamplingConfig> h_cfgs0(batch), h_cfgs1(batch);
-        h_cfgs0[0] = {.temperature = 0.0F, .top_k = 20, .top_p = 1.0F, .min_p = 0.0F,
-                      .presence_penalty = 0.5F, .frequency_penalty = 0.4F, .seed = 111ULL,
-                      .token_counts = reinterpret_cast<const std::int32_t*>(d_counts.data()),
-                      .mask = {reinterpret_cast<const std::uint32_t*>(d_mask0.data()), mask_words, 0}};
-        h_cfgs0[1] = {.temperature = 0.8F, .top_k = 8, .top_p = 0.9F, .min_p = 0.05F, .seed = 222ULL,
-                      .mask = {reinterpret_cast<const std::uint32_t*>(d_mask0.data()), mask_words, 0}};
-        h_cfgs0[2] = {.temperature = 0.0F, .top_k = 20, .top_p = 1.0F, .seed = 333ULL};
-        h_cfgs1    = h_cfgs0;
-        h_cfgs1[0].mask = {reinterpret_cast<const std::uint32_t*>(d_mask1.data()), mask_words, shard_v};
-        h_cfgs1[1].mask = {reinterpret_cast<const std::uint32_t*>(d_mask1.data()), mask_words, shard_v};
-
-        DeviceBuffer d_cfgs0(dev0, batch * sizeof(SamplingConfig)),
-            d_cfgs1(dev0, batch * sizeof(SamplingConfig));
-        h2d_sync(d_cfgs0.data(), h_cfgs0.data(), batch * sizeof(SamplingConfig));
-        h2d_sync(d_cfgs1.data(), h_cfgs1.data(), batch * sizeof(SamplingConfig));
+        std::vector<SamplingRowDesc> h_cfgs0(batch);
+        constexpr auto flags = SamplingRowDesc::kFlagTop1Prob | SamplingRowDesc::kFlagHasMask;
+        h_cfgs0[0]           = {.top_k             = 20,
+                                .presence_penalty  = .5F,
+                                .frequency_penalty = .4F,
+                                .flags             = flags | SamplingRowDesc::kFlagHasOutputPen |
+                                         SamplingRowDesc::kFlagHasFreqPen,
+                                .seed         = 111,
+                                .penalty_slot = 0,
+                                .mask_slot    = 0};
+        h_cfgs0[1]           = {.temperature = .8F,
+                                .top_k       = 8,
+                                .top_p       = .9F,
+                                .min_p       = .05F,
+                                .flags       = flags,
+                                .seed        = 222,
+                                .mask_slot   = 0};
+        h_cfgs0[2].flags     = SamplingRowDesc::kFlagTop1Prob;
+        DeviceBuffer d_cfgs0(dev0, batch * sizeof(SamplingRowDesc));
+        d_cfgs0.copy_from_host(h_cfgs0.data(), d_cfgs0.size());
 
         // Build logits across 2 shards and plant spikes at masked token 17, penalized token 42, and clear winner 12345
         CanaryDeviceBuffer d_cands(dev0, static_cast<std::size_t>(rec_w) * tokens * batch * ranks * 8);
@@ -435,10 +465,12 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
             Tensor t_out(d_cands.span().subspan(static_cast<std::size_t>(r) * rec_w * tokens * batch * 8,
                                                 static_cast<std::size_t>(rec_w) * tokens * batch * 8),
                          DType::I64, {rec_w, tokens, batch});
-            vocabulary_candidates(t_l, begin, domain,
-                                  reinterpret_cast<const SamplingConfig*>(r == 0 ? d_cfgs0.data()
-                                                                                 : d_cfgs1.data()),
-                                  {}, {}, CandidateFormat::KeysWithLse, t_out, ws, exec);
+            ShardedGrammarMaskTable masks{
+                reinterpret_cast<const unsigned*>(r ? d_mask1.data() : d_mask0.data()), mask_words,
+                begin, 1, dev0};
+            vocab_reduce_shards(
+                t_l, begin, domain, reinterpret_cast<const SamplingRowDesc*>(d_cfgs0.data()), {},
+                {}, {}, {}, SamplePurpose::Decode, penalties[r].view, masks, t_out, ws, exec);
         }
         CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(d_cands.verify_guards());
@@ -454,11 +486,10 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
         Tensor t_top1p(d_top1p.span(), DType::FP32, {batch});
 
         capture_and_replay_graph(cuda_stream_of(exec), [&]() {
-            sample_vocabulary_candidates(t_all,
-                                         reinterpret_cast<const SamplingConfig*>(d_cfgs0.data()),
-                                         Tensor(d_lpos.span(), DType::I32, {batch}),
-                                         SamplePurpose::Decode, t_sampled, t_top1p,
-                                         Tensor(d_live.span(), DType::I32, {batch}), exec);
+            sample_from_summaries(t_all, reinterpret_cast<const SamplingRowDesc*>(d_cfgs0.data()),
+                                  Tensor(d_lpos.span(), DType::I32, {batch}), {},
+                                  SamplePurpose::Decode, t_sampled, t_top1p, {},
+                                  Tensor(d_live.span(), DType::I32, {batch}), {}, exec);
         });
         CHECK(d_sampled.verify_guards());
         CHECK(d_top1p.verify_guards());
@@ -494,27 +525,32 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
             const double expected_top1p = 1.0 / z;
             CHECK(std::abs(got_p[b] - expected_top1p) < 2e-3);
             if (b == 1) {
-                const auto sup = cpu_build_support(all_keys, h_cfgs0[1]);
-                const int exp_tok =
-                    cpu_pick(sup, -1, cpu_sampling_uniform(h_cfgs0[1].seed, h_lpos[1], SamplePurpose::Decode));
+                const auto sup    = cpu_build_support(all_keys, h_cfgs0[1], z);
+                const int exp_tok = cpu_pick(sup, -1,
+                                             reference_exact_uniform_f64(h_cfgs0[1].seed, h_lpos[1],
+                                                                         SamplePurpose::Decode, 0));
                 CHECK(got_ids[1] == exp_tok);
             }
         }
     }
 
-    // 2. accept_vocabulary_candidates & accept_vocabulary_candidates_sparse (W=4, B=2, R=2)
+    // Point-mass and conditional drafts over two ranks.
     {
-        const int cap = kSamplerCandidateCap, d = 3, w = d + 1, batch = 2, ranks = 2;
-        std::vector<std::uint64_t> h_keys(cap * w * batch * ranks, 0ULL);
+        const int d = 3, w = d + 1, batch = 2, ranks = 2;
+        std::vector<ShardSummary> h_keys(w * batch * ranks);
         // Row 0: greedy (T=0); Row 1: stochastic (T=1.0)
-        std::vector<SamplingConfig> h_cfgs(batch);
+        std::vector<SamplingRowDesc> h_cfgs(batch);
         h_cfgs[0] = {.temperature = 0.0F, .top_k = 20, .top_p = 1.0F, .seed = 777ULL};
         h_cfgs[1] = {.temperature = 1.0F, .top_k = 4, .top_p = 1.0F, .seed = 888ULL};
 
-        auto set_rank_keys = [&](int r, int b, int col, std::initializer_list<std::pair<int, float>> items) {
-            int idx = 0;
+        auto set_rank_keys = [&](int r, int b, int col,
+                                 std::initializer_list<std::pair<int, float>> items) {
+            auto& summary       = h_keys[(r * batch + b) * w + col];
+            summary.max_temp    = items.begin()->second;
+            summary.draft_score = -INFINITY;
             for (auto [id, sc] : items) {
-                h_keys[((r * batch + b) * w + col) * cap + idx++] = pack_candidate_order_key(sc, id);
+                summary.keys[summary.allowed_count++] = pack_candidate_order_key(sc, id);
+                summary.sum_temp += std::exp(sc - summary.max_temp);
             }
         };
         // Row 0 greedy: drafts = {10, 20, 30}; target top1 = {10, 20, 99, 40} -> accept 2, terminal 99!
@@ -535,24 +571,25 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
         const std::vector<std::int32_t> h_drafts = {10, 20, 30, 100, 101, 102};
         const std::vector<std::int32_t> h_ext    = {3, 3};
         const std::vector<std::int32_t> h_bpos   = {50, 60};
-        DeviceBuffer dk(dev0, h_keys.size() * 8), dc(dev0, batch * sizeof(SamplingConfig)),
-            dd(dev0, h_drafts.size() * 4), de(dev0, batch * 4), dp(dev0, batch * 4);
-        h2d_sync(dk.data(), h_keys.data(), h_keys.size() * 8);
-        h2d_sync(dc.data(), h_cfgs.data(), batch * sizeof(SamplingConfig));
+        DeviceBuffer dk(dev0, h_keys.size() * sizeof(ShardSummary)),
+            dc(dev0, batch * sizeof(SamplingRowDesc)), dd(dev0, h_drafts.size() * 4),
+            de(dev0, batch * 4), dp(dev0, batch * 4);
+        h2d_sync(dk.data(), h_keys.data(), h_keys.size() * sizeof(ShardSummary));
+        h2d_sync(dc.data(), h_cfgs.data(), batch * sizeof(SamplingRowDesc));
         h2d_sync(dd.data(), h_drafts.data(), h_drafts.size() * 4);
         h2d_sync(de.data(), h_ext.data(), batch * 4);
         h2d_sync(dp.data(), h_bpos.data(), batch * 4);
 
         CanaryDeviceBuffer d_ltok(dev0, w * batch * 4), d_lcnt(dev0, batch * 4);
-        Tensor tk(dk.span(), DType::I64, {cap, w, batch, ranks});
+        Tensor tk(dk.span(), DType::I64, {kShardSummaryI64Words, w, batch, ranks});
         Tensor td(dd.span(), DType::I32, {d, batch});
         Tensor te(de.span(), DType::I32, {batch});
         Tensor tp(dp.span(), DType::I32, {batch});
         Tensor tlt(d_ltok.span(), DType::I32, {w, batch});
         Tensor tlc(d_lcnt.span(), DType::I32, {batch});
 
-        accept_vocabulary_candidates(tk, reinterpret_cast<const SamplingConfig*>(dc.data()), td, te,
-                                     tp, tlt, tlc, {}, exec);
+        verify_accept_from_summaries(tk, reinterpret_cast<const SamplingRowDesc*>(dc.data()), td,
+                                     {}, {}, te, tp, {}, tlt, tlc, {}, {}, {}, exec);
         CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(d_ltok.verify_guards());
         CHECK(d_lcnt.verify_guards());
@@ -583,10 +620,10 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
         DeviceBuffer dcid(dev0, h_cids.size() * 4), dpq(dev0, h_pq.size() * 4);
         h2d_sync(dcid.data(), h_cids.data(), h_cids.size() * 4);
         h2d_sync(dpq.data(), h_pq.data(), h_pq.size() * 4);
-        accept_vocabulary_candidates_sparse(
-            tk, reinterpret_cast<const SamplingConfig*>(dc.data()), td,
-            Tensor(dcid.span(), DType::I32, {16, d, batch}),
-            Tensor(dpq.span(), DType::FP32, {16, d, batch}), te, tp, tlt, tlc, {}, exec);
+        verify_accept_from_summaries(tk, reinterpret_cast<const SamplingRowDesc*>(dc.data()), td,
+                                     Tensor(dcid.span(), DType::I32, {16, d, batch}),
+                                     Tensor(dpq.span(), DType::FP32, {16, d, batch}), te, tp, {},
+                                     tlt, tlc, {}, {}, {}, exec);
         CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(d_ltok.verify_guards());
         CUDA_CHECK(cudaMemcpy(got_cnt.data(), tlc.data, batch * 4, cudaMemcpyDeviceToHost));
@@ -606,7 +643,7 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
             h2d_sync(pred.dev_buf.data(), pred.host_bytes.data(), pred.host_bytes.size());
         }
         const std::vector<int> anchors{5, 7, 9}, positions{10, 20, 30}, live{1, 1, 0};
-        std::vector<SamplingConfig> cfgs(batch);
+        std::vector<SamplingRowDesc> cfgs(batch);
         cfgs[0].temperature = 0.0F;
         cfgs[1].temperature = 0.7F;
         cfgs[1].seed = 1000;
@@ -660,7 +697,7 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
             const Tensor ta(da.span(), DType::I32, {batch});
             const Tensor tpos(dbp.span(), DType::I32, {batch});
             const Tensor tlive(dlv.span(), DType::I32, {batch});
-            const auto* configs = reinterpret_cast<const SamplingConfig*>(dc.data());
+            const auto* configs = reinterpret_cast<const SamplingRowDesc*>(dc.data());
             const auto capacity = candidate_selector_path_workspace_capacity_bytes(
                 ranks ? CandidateSelectorInput::GatheredKeys : CandidateSelectorInput::Candidates,
                 1, steps, 1, batch);
@@ -796,7 +833,7 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
                     const Tensor ta(da.span(), DType::I32, {batch});
                     const Tensor tpos(dbp.span(), DType::I32, {batch});
                     const Tensor tlive(dlv.span(), DType::I32, {batch});
-                    const auto* configs = reinterpret_cast<const SamplingConfig*>(dc.data());
+                    const auto* configs = reinterpret_cast<const SamplingRowDesc*>(dc.data());
                     const auto capacity = candidate_selector_path_workspace_capacity_bytes(
                         ranks ? CandidateSelectorInput::GatheredKeys : CandidateSelectorInput::Candidates,
                         1, steps, 1, batch);
@@ -841,43 +878,51 @@ TEST_CASE("sampling: vocabulary_candidates (BF16/FP32, shard-local mask, penalti
         }
     }
 
-    // 4. increment_token_counts & increment_token_counts_batch
+    // Seed duplicates, commit a licensed prefix, and leave the inactive slot untouched.
     {
-        const std::vector<std::int32_t> h_ids = {3, 7, 3, 3, 12};
-        DeviceBuffer di(dev0, h_ids.size() * 4);
-        CanaryDeviceBuffer dc(dev0, 32 * 4);
-        memset_sync(dc.span().data, 0, 32 * 4);
-        h2d_sync(di.data(), h_ids.data(), h_ids.size() * 4);
-        Tensor tc(dc.span(), DType::I32, {32});
-        increment_token_counts(Tensor(di.span(), DType::I32, {5}), tc, exec);
-        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
-        CHECK(dc.verify_guards());
-        std::vector<std::int32_t> got(32);
-        CUDA_CHECK(cudaMemcpy(got.data(), tc.data, 32 * 4, cudaMemcpyDeviceToHost));
-        CHECK(got[3] == 3);
-        CHECK(got[7] == 1);
-        CHECK(got[12] == 1);
-
-        // Batch form with 2 slots and 1 zero-length row
-        const std::vector<std::int32_t> b_ids = {1, 1, 2, 5, 5, 5};
-        const std::vector<std::int32_t> b_len = {2, 0};
-        const std::vector<std::int32_t> b_slt = {1, 0};
-        DeviceBuffer dbi(dev0, 24), dbl(dev0, 8), dbs(dev0, 8);
-        CanaryDeviceBuffer dbc(dev0, 16 * 2 * 4);
-        memset_sync(dbc.span().data, 0, 16 * 2 * 4);
-        h2d_sync(dbi.data(), b_ids.data(), 24);
-        h2d_sync(dbl.data(), b_len.data(), 8);
-        h2d_sync(dbs.data(), b_slt.data(), 8);
-        Tensor tbc(dbc.span(), DType::I32, {16, 2});
-        increment_token_counts_batch(Tensor(dbi.span(), DType::I32, {3, 2}),
-                                     Tensor(dbl.span(), DType::I32, {2}),
-                                     Tensor(dbs.span(), DType::I32, {2}), tbc, exec);
-        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
-        CHECK(dbc.verify_guards());
-        std::vector<std::int32_t> got_b(32);
-        CUDA_CHECK(cudaMemcpy(got_b.data(), tbc.data, 32 * 4, cudaMemcpyDeviceToHost));
-        CHECK(got_b[16 + 1] == 2);
-        CHECK(got_b[5] == 0);
+        const std::array<int, 5> ids{3, 7, 3, 3, 12};
+        const std::array<int, 6> batch_ids{1, 1, 2, 5, 5, 5};
+        const std::array<int, 2> lens{2, 1}, slots{1, 0}, live{1, 0};
+        std::array<SamplingRowDesc, 2> rows{};
+        for (int b = 0; b < 2; ++b) {
+            rows[b].flags = SamplingRowDesc::kFlagHasOutputPen | SamplingRowDesc::kFlagHasFreqPen;
+            rows[b].penalty_slot = slots[b];
+        }
+        auto upload = [&](const auto& host) {
+            DeviceBuffer d(dev0, sizeof(host));
+            d.copy_from_host(host.data(), d.size());
+            return d;
+        };
+        auto di = upload(ids), db = upload(batch_ids), dl = upload(lens), ds = upload(slots),
+             da = upload(live), dr = upload(rows);
+        DeviceBuffer last(dev0, 8);
+        CanaryDeviceBuffer bits(dev0, 8), counts(dev0, 32 * 2 * 2);
+        memset_sync(bits.span().data, 0, 8);
+        memset_sync(counts.span().data, 0, 128);
+        const ShardedPenaltyTable table{reinterpret_cast<unsigned*>(bits.span().data),
+                                        nullptr,
+                                        reinterpret_cast<std::uint16_t*>(counts.span().data),
+                                        0,
+                                        32,
+                                        1,
+                                        2,
+                                        dev0};
+        seed_sharded_output_penalties(Tensor(di.span(), DType::I32, {5}), 0, table, exec);
+        Tensor previous(last.span(), DType::I32, {2});
+        commit_tokens_and_penalties(
+            Tensor(db.span(), DType::I32, {3, 2}), Tensor(dl.span(), DType::I32, {2}),
+            Tensor(ds.span(), DType::I32, {2}), Tensor(da.span(), DType::I32, {2}),
+            reinterpret_cast<const SamplingRowDesc*>(dr.data()), previous, table, {}, {}, {}, exec);
+        dev.synchronize();
+        CHECK(bits.verify_guards());
+        CHECK(counts.verify_guards());
+        std::array<std::uint16_t, 64> got{}, expected{};
+        CUDA_CHECK(
+            cudaMemcpy(got.data(), table.output_counts, sizeof(got), cudaMemcpyDeviceToHost));
+        expected[3] = 3;
+        expected[7] = expected[12] = 1;
+        expected[32 + 1]           = 2;
+        CHECK(got == expected);
     }
 }
 
@@ -1140,7 +1185,7 @@ TEST_CASE("DFlash2 sparse grammar rejection preserves the masked target law and 
     constexpr int k = kSparseSpeculativeCandidates;
     for (const int col : {0, 1}) {
         const int d = col + 1, w = d + 1;
-        std::vector<SamplingConfig> configs(batch);
+        std::vector<SamplingRowDesc> configs(batch);
         std::vector<int> drafts(batch * d, prefix), extents(batch), positions(batch, 9);
         std::vector<int> ids(batch * d * k, INT_MAX);
         std::vector<float> q(ids.size());
@@ -1150,7 +1195,8 @@ TEST_CASE("DFlash2 sparse grammar rejection preserves the masked target law and 
             const int draft             = r % 10 < 4 ? a : (r % 10 == 4 ? b : forbidden);
             configs[r].temperature      = 1.F;
             configs[r].seed             = 5000ULL + r;
-            configs[r].reject_at_extent = draft == forbidden;
+            configs[r].top_k            = 2;
+            if (draft == forbidden) configs[r].flags |= SamplingRowDesc::kFlagRejectAtExtent;
             extents[r]                  = draft == forbidden ? col : d;
             drafts[r * d + col]         = draft;
             if (col) {
@@ -1165,7 +1211,7 @@ TEST_CASE("DFlash2 sparse grammar rejection preserves the masked target law and 
             q[first + 1]    = .1F;
             q[first + 2]    = .5F;
         }
-        auto cfg = upload(configs), proposed = upload(drafts), ext = upload(extents);
+        auto proposed = upload(drafts), ext = upload(extents);
         auto pos = upload(positions), candidates = upload(ids), probs = upload(q);
         DeviceBuffer tokens(0, batch * w * sizeof(int)), counts(0, batch * sizeof(int));
         Tensor licensed(tokens.span(), DType::I32, {w, batch});
@@ -1173,32 +1219,32 @@ TEST_CASE("DFlash2 sparse grammar rejection preserves the masked target law and 
         for (const bool emit : {false, true}) {
             CAPTURE(col);
             CAPTURE(emit);
-            const int width = kSamplerCandidateCap + emit;
-            std::vector<std::uint64_t> keys(batch * w * width);
+            constexpr int width = kShardSummaryI64Words;
+            std::vector<ShardSummary> keys(batch * w);
             for (int r = 0; r < batch; ++r) {
-                // Gathered keys for the grammar-masked target. A true bonus has
-                // the same two legal tokens, with no proposal to subtract.
-                auto* row = keys.data() + r * w * width;
-                if (col) row[0] = pack_candidate_order_key(0.F, prefix);
-                for (int t = col; t <= extents[r]; ++t) {
-                    auto* rec = row + t * width;
-                    rec[0]    = pack_candidate_order_key(0.F, a);
-                    rec[1]    = pack_candidate_order_key(0.F, b);
-                    if (emit) rec[kSamplerCandidateCap] = std::bit_cast<unsigned>(std::log(2.F));
+                if (emit) configs[r].flags |= SamplingRowDesc::kFlagWantLogprobs;
+                for (int t = 0; t <= extents[r]; ++t) {
+                    auto& rec   = keys[r * w + t];
+                    rec.keys[0] = pack_candidate_order_key(0.F, t < col ? prefix : a);
+                    if (t >= col) rec.keys[1] = pack_candidate_order_key(0.F, b);
+                    rec.allowed_count = t < col ? 1 : 2;
+                    rec.sum_temp = rec.sum_unit = rec.allowed_count;
+                    rec.draft_score             = t < extents[r] ? 0.F : -INFINITY;
                 }
             }
+            auto cfg    = upload(configs);
             auto target = upload(keys);
             DeviceBuffer sampled(0, batch * w * sizeof(float));
             LogprobOutputs lp{};
             if (emit) lp.sampled_logprobs = Tensor(sampled.span(), DType::FP32, {w, batch});
-            accept_vocabulary_candidates_sparse(
-                Tensor(target.span(), DType::I64, {width, w, batch, 1}),
-                reinterpret_cast<const SamplingConfig*>(cfg.data()),
-                Tensor(proposed.span(), DType::I32, {d, batch}),
-                Tensor(candidates.span(), DType::I32, {k, d, batch}),
-                Tensor(probs.span(), DType::FP32, {k, d, batch}),
-                Tensor(ext.span(), DType::I32, {batch}), Tensor(pos.span(), DType::I32, {batch}),
-                licensed, lengths, lp, {}, exec);
+            verify_accept_from_summaries(Tensor(target.span(), DType::I64, {width, w, batch, 1}),
+                                         reinterpret_cast<const SamplingRowDesc*>(cfg.data()),
+                                         Tensor(proposed.span(), DType::I32, {d, batch}),
+                                         Tensor(candidates.span(), DType::I32, {k, d, batch}),
+                                         Tensor(probs.span(), DType::FP32, {k, d, batch}),
+                                         Tensor(ext.span(), DType::I32, {batch}),
+                                         Tensor(pos.span(), DType::I32, {batch}), {}, licensed,
+                                         lengths, lp, {}, {}, exec);
             dev.synchronize(StreamDomain::Compute);
             std::vector<int> out(batch * w), count(batch);
             std::vector<float> logprobs(batch * w);
@@ -1213,7 +1259,7 @@ TEST_CASE("DFlash2 sparse grammar rejection preserves the masked target law and 
                 if (col) REQUIRE(out[r * w] == prefix);
                 REQUIRE((out[idx] == a || out[idx] == b));
                 observed_a += out[idx] == a;
-                if (configs[r].reject_at_extent) {
+                if (configs[r].flags & SamplingRowDesc::kFlagRejectAtExtent) {
                     corrected_a += out[idx] == a;
                     REQUIRE(out[idx + 1] == 0);
                     if (emit) REQUIRE(logprobs[idx + 1] == -INFINITY);
@@ -1238,7 +1284,8 @@ TEST_CASE("DFlash2 sparse grammar rejection preserves the masked target law and 
     }
 }
 
-TEST_CASE("sampling: KeysWithLogprobLse + LogprobOutputs (greedy/stochastic/top_k-invariance/VTP/masked/SpecVerify)") {
+TEST_CASE("sampling: unit-temperature LogprobOutputs "
+          "(greedy/stochastic/top_k-invariance/VTP/masked/SpecVerify)") {
     DeviceContext ctx(0);
     auto exec = ctx.compute_view();
     const int dev0 = ctx.device_id();
@@ -1251,7 +1298,7 @@ TEST_CASE("sampling: KeysWithLogprobLse + LogprobOutputs (greedy/stochastic/top_
     constexpr int R       = 2;
     constexpr int shard_v = V / R;
     constexpr int B       = 3;
-    constexpr int cap     = kSamplerCandidateCap;
+    constexpr int width   = kShardSummaryI64Words;
     constexpr int k_lp    = 5;
 
     std::vector<float> h_logits_f32(static_cast<std::size_t>(V) * B);
@@ -1289,9 +1336,6 @@ TEST_CASE("sampling: KeysWithLogprobLse + LogprobOutputs (greedy/stochastic/top_
     h_counts[17]   = 2;
     h_counts[3301] = 1;
 
-    DeviceBuffer d_counts(dev0, V * sizeof(std::int32_t));
-    h2d_sync(d_counts.data(), h_counts.data(), V * sizeof(std::int32_t));
-
     // Per-shard masks sliced on 32-bit word boundary (matching G-02 compact shard packing)
     std::array<DeviceBuffer, R> d_shard_masks{
         DeviceBuffer(dev0, static_cast<std::size_t>(full_words) * 4),
@@ -1307,20 +1351,19 @@ TEST_CASE("sampling: KeysWithLogprobLse + LogprobOutputs (greedy/stochastic/top_
         h2d_sync(d_shard_masks[r].data(), h_mask.data() + wb, static_cast<std::size_t>(we - wb) * 4);
     }
 
-    const std::size_t ws_bytes = vocabulary_candidates_workspace_capacity_bytes(
-        shard_v, B, cap, CandidateFormat::KeysWithLogprobLse);
+    const auto ws_bytes = vocab_reduce_shards_workspace_bytes(shard_v, B);
     DeviceBuffer d_ws(dev0, std::max<std::size_t>(ws_bytes, 4096));
     WorkspaceArena ws(d_ws.span());
 
     for (bool use_bf16 : {false, true}) {
-        const int width = cap + 1;
         DeviceBuffer d_gathered(dev0, static_cast<std::size_t>(width) * B * R * sizeof(std::int64_t));
-        DeviceBuffer d_gathered_ref(dev0, static_cast<std::size_t>(cap) * B * R * sizeof(std::int64_t));
-        std::vector<SamplingConfig> cfgs_sample(B);
+        DeviceBuffer d_gathered_ref(dev0,
+                                    static_cast<std::size_t>(width) * B * R * sizeof(std::int64_t));
+        std::vector<SamplingRowDesc> cfgs_sample(B);
 
         for (int r = 0; r < R; ++r) {
             const int tb = r * shard_v;
-            std::vector<SamplingConfig> cfgs(B);
+            std::vector<SamplingRowDesc> cfgs(B);
             cfgs[0].temperature   = 0.0F;
             cfgs[0].logprob_top_k = 5;
 
@@ -1335,15 +1378,20 @@ TEST_CASE("sampling: KeysWithLogprobLse + LogprobOutputs (greedy/stochastic/top_
             cfgs[2].presence_penalty  = 1.2F;
             cfgs[2].frequency_penalty = 0.5F;
             cfgs[2].seed              = 999ULL;
-            cfgs[2].token_counts      = reinterpret_cast<const std::int32_t*>(d_counts.data());
-            cfgs[2].mask              = SamplingMask{
-                reinterpret_cast<const std::uint32_t*>(d_shard_masks[r].data()), shard_mw[r],
-                shard_wb[r] * 32};
+            cfgs[2].flags = SamplingRowDesc::kFlagHasMask | SamplingRowDesc::kFlagHasOutputPen |
+                            SamplingRowDesc::kFlagHasFreqPen;
+            cfgs[2].penalty_slot = 0;
+            cfgs[2].mask_slot    = 0;
+            const ShardedGrammarMaskTable masks{
+                reinterpret_cast<const unsigned*>(d_shard_masks[r].data()), shard_mw[r],
+                shard_wb[r] * 32, 1, dev0};
+            PenaltyShard penalties(h_counts, tb, shard_v);
+            for (auto& row : cfgs) row.flags |= SamplingRowDesc::kFlagWantLogprobs;
             cfgs[2].logprob_top_k = 4;
 
             if (r == 0) { cfgs_sample = cfgs; }
-            DeviceBuffer d_cfgs(dev0, B * sizeof(SamplingConfig));
-            h2d_sync(d_cfgs.data(), cfgs.data(), B * sizeof(SamplingConfig));
+            DeviceBuffer d_cfgs(dev0, B * sizeof(SamplingRowDesc));
+            h2d_sync(d_cfgs.data(), cfgs.data(), B * sizeof(SamplingRowDesc));
 
             const std::size_t es = use_bf16 ? 2U : 4U;
             DeviceBuffer d_shard(dev0, static_cast<std::size_t>(shard_v) * B * es);
@@ -1354,20 +1402,23 @@ TEST_CASE("sampling: KeysWithLogprobLse + LogprobOutputs (greedy/stochastic/top_
                 h2d_sync(d_shard.data() + static_cast<std::size_t>(b) * shard_v * es, src,
                          static_cast<std::size_t>(shard_v) * es);
             }
-            Tensor t_logits = wrap_dev(d_shard.data(), (static_cast<std::size_t>(shard_v) * (1) * (B) * (1)) * dtype_size(use_bf16 ? DType::BF16 : DType::FP32), use_bf16 ? DType::BF16 : DType::FP32, {shard_v, 1, B, 1}, dev0);
-            Tensor t_out = wrap_dev(d_gathered.data() + static_cast<std::size_t>(r) * width * B * sizeof(std::int64_t), (static_cast<std::size_t>(width) * (1) * (B) * (1)) * dtype_size(DType::I64), DType::I64, {width, 1, B, 1}, dev0);
-            vocabulary_candidates(t_logits, tb, V,
-                                  reinterpret_cast<const SamplingConfig*>(d_cfgs.data()), {}, {},
-                                  CandidateFormat::KeysWithLogprobLse, t_out, ws, exec);
-
-            Tensor t_out_ref = wrap_dev(d_gathered_ref.data() + static_cast<std::size_t>(r) * cap * B * sizeof(std::int64_t), (static_cast<std::size_t>(cap) * (1) * (B) * (1)) * dtype_size(DType::I64), DType::I64, {cap, 1, B, 1}, dev0);
-            vocabulary_candidates(t_logits, tb, V,
-                                  reinterpret_cast<const SamplingConfig*>(d_cfgs.data()), {}, {},
-                                  CandidateFormat::Keys, t_out_ref, ws, exec);
+            Tensor t_logits(d_shard.span(), use_bf16 ? DType::BF16 : DType::FP32, {shard_v, 1, B});
+            for (auto* target : {&d_gathered, &d_gathered_ref}) {
+                const auto bytes = sizeof(ShardSummary) * B;
+                Tensor t_out(target->span().subspan(r * bytes, bytes), DType::I64, {width, 1, B});
+                if (target == &d_gathered_ref) {
+                    for (auto& row : cfgs) row.flags &= ~SamplingRowDesc::kFlagWantLogprobs;
+                    d_cfgs.copy_from_host(cfgs.data(), d_cfgs.size());
+                }
+                vocab_reduce_shards(
+                    t_logits, tb, V, reinterpret_cast<const SamplingRowDesc*>(d_cfgs.data()), {},
+                    {}, {}, {}, SamplePurpose::Decode, penalties.view, masks, t_out, ws, exec);
+                ctx.synchronize();
+            }
         }
 
-        DeviceBuffer d_cfgs0(dev0, B * sizeof(SamplingConfig));
-        h2d_sync(d_cfgs0.data(), cfgs_sample.data(), B * sizeof(SamplingConfig));
+        DeviceBuffer d_cfgs0(dev0, B * sizeof(SamplingRowDesc));
+        h2d_sync(d_cfgs0.data(), cfgs_sample.data(), B * sizeof(SamplingRowDesc));
         std::vector<std::int32_t> h_pos{10, 20, 30};
         DeviceBuffer d_pos(dev0, B * 4);
         h2d_sync(d_pos.data(), h_pos.data(), B * 4);
@@ -1375,7 +1426,7 @@ TEST_CASE("sampling: KeysWithLogprobLse + LogprobOutputs (greedy/stochastic/top_
         DeviceBuffer d_tok(dev0, B * 4), d_tok_ref(dev0, B * 4);
         DeviceBuffer d_slp(dev0, B * 4), d_tids(dev0, k_lp * B * 4), d_tlps(dev0, k_lp * B * 4);
         Tensor t_all = wrap_dev(d_gathered.data(), (static_cast<std::size_t>(width) * (1) * (B) * (R)) * dtype_size(DType::I64), DType::I64, {width, 1, B, R}, dev0);
-        Tensor t_all_ref = wrap_dev(d_gathered_ref.data(), (static_cast<std::size_t>(cap) * (1) * (B) * (R)) * dtype_size(DType::I64), DType::I64, {cap, 1, B, R}, dev0);
+        Tensor t_all_ref(d_gathered_ref.span(), DType::I64, {width, 1, B, R});
         Tensor t_pos     = wrap_dev(d_pos.data(), (static_cast<std::size_t>(B) * (1) * (1) * (1)) * dtype_size(DType::I32), DType::I32, {B, 1, 1, 1}, dev0);
         Tensor t_tok     = wrap_dev(d_tok.data(), (static_cast<std::size_t>(B) * (1) * (1) * (1)) * dtype_size(DType::I32), DType::I32, {B, 1, 1, 1}, dev0);
         Tensor t_tok_ref = wrap_dev(d_tok_ref.data(), (static_cast<std::size_t>(B) * (1) * (1) * (1)) * dtype_size(DType::I32), DType::I32, {B, 1, 1, 1}, dev0);
@@ -1384,11 +1435,15 @@ TEST_CASE("sampling: KeysWithLogprobLse + LogprobOutputs (greedy/stochastic/top_
             wrap_dev(d_tids.data(), (static_cast<std::size_t>(k_lp) * (B) * (1) * (1)) * dtype_size(DType::I32), DType::I32, {k_lp, B, 1, 1}, dev0),
             wrap_dev(d_tlps.data(), (static_cast<std::size_t>(k_lp) * (B) * (1) * (1)) * dtype_size(DType::FP32), DType::FP32, {k_lp, B, 1, 1}, dev0),
         };
-        sample_vocabulary_candidates(t_all, reinterpret_cast<const SamplingConfig*>(d_cfgs0.data()),
-                                     t_pos, SamplePurpose::Decode, t_tok, lp_out, {}, exec);
-        sample_vocabulary_candidates(t_all_ref,
-                                     reinterpret_cast<const SamplingConfig*>(d_cfgs0.data()), t_pos,
-                                     SamplePurpose::Decode, t_tok_ref, Tensor{}, {}, exec);
+        const auto* rows = reinterpret_cast<const SamplingRowDesc*>(d_cfgs0.data());
+        sample_from_summaries(t_all, rows, t_pos, {}, SamplePurpose::Decode, t_tok, {}, lp_out, {},
+                              {}, exec);
+        auto ref_rows = cfgs_sample;
+        for (auto& row : ref_rows) row.flags &= ~SamplingRowDesc::kFlagWantLogprobs;
+        DeviceBuffer d_ref(dev0, B * sizeof(SamplingRowDesc));
+        d_ref.copy_from_host(ref_rows.data(), d_ref.size());
+        sample_from_summaries(t_all_ref, reinterpret_cast<const SamplingRowDesc*>(d_ref.data()),
+                              t_pos, {}, SamplePurpose::Decode, t_tok_ref, {}, {}, {}, {}, exec);
         CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
         std::vector<std::int32_t> h_tok(B), h_tok_ref(B), h_tids(k_lp * B);
@@ -1399,7 +1454,7 @@ TEST_CASE("sampling: KeysWithLogprobLse + LogprobOutputs (greedy/stochastic/top_
         CUDA_CHECK(cudaMemcpy(h_tids.data(), d_tids.data(), k_lp * B * 4, cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpy(h_tlps.data(), d_tlps.data(), k_lp * B * 4, cudaMemcpyDeviceToHost));
 
-        // Sampling invariance: turning on KeysWithLogprobLse must NEVER alter sampled token!
+        // Sampling invariance: the same clipped law and RNG apply with or without logprobs.
         CHECK(h_tok == h_tok_ref);
 
         // Verify against CPU FP64 exact log-softmax at tau = 1.0
@@ -1449,13 +1504,12 @@ TEST_CASE("sampling: KeysWithLogprobLse + LogprobOutputs (greedy/stochastic/top_
         }
     }
 
-    // 2. Speculative accept_vocabulary_candidates with LogprobOutputs (W=4, B=2, R=2)
+    // 2. Speculative verification with LogprobOutputs (W=4, B=2, R=2)
     {
         constexpr int W = 4;
         constexpr int D = W - 1;
         constexpr int Bs = 2;
         constexpr int k_s = 3;
-        const int width = cap + 1;
         std::vector<float> l_spec(static_cast<std::size_t>(V) * W * Bs, -2.0F);
         for (int b = 0; b < Bs; ++b) {
             for (int c = 0; c < W; ++c) {
@@ -1470,16 +1524,18 @@ TEST_CASE("sampling: KeysWithLogprobLse + LogprobOutputs (greedy/stochastic/top_
         std::vector<std::int32_t> h_drafts{100, 999, 102, 100, 101, 102};
         std::vector<std::int32_t> h_ext{D, D};
         std::vector<std::int32_t> h_pos{5, 9};
-        std::vector<SamplingConfig> cfgs(Bs);
+        std::vector<SamplingRowDesc> cfgs(Bs);
         for (int b = 0; b < Bs; ++b) {
             cfgs[b].temperature   = 0.0F;
             cfgs[b].logprob_top_k = k_s;
+            cfgs[b].flags         = SamplingRowDesc::kFlagWantLogprobs;
         }
-        DeviceBuffer d_cfgs(dev0, Bs * sizeof(SamplingConfig));
-        h2d_sync(d_cfgs.data(), cfgs.data(), Bs * sizeof(SamplingConfig));
+        DeviceBuffer d_cfgs(dev0, Bs * sizeof(SamplingRowDesc));
+        h2d_sync(d_cfgs.data(), cfgs.data(), Bs * sizeof(SamplingRowDesc));
         DeviceBuffer d_keys(dev0, static_cast<std::size_t>(width) * W * Bs * R * 8);
-        const std::size_t ws_s = vocabulary_candidates_workspace_capacity_bytes(
-            shard_v, W * Bs, cap, CandidateFormat::KeysWithLogprobLse);
+        const auto ws_s = vocab_reduce_shards_workspace_bytes(shard_v, W * Bs);
+        DeviceBuffer d_dr(dev0, D * Bs * 4);
+        d_dr.copy_from_host(h_drafts.data(), d_dr.size());
         DeviceBuffer d_wss(dev0, std::max<std::size_t>(ws_s, 4096));
         WorkspaceArena wss(d_wss.span());
         for (int r = 0; r < R; ++r) {
@@ -1491,14 +1547,15 @@ TEST_CASE("sampling: KeysWithLogprobLse + LogprobOutputs (greedy/stochastic/top_
             }
             Tensor t_l = wrap_dev(d_sh.data(), (static_cast<std::size_t>(shard_v) * (W) * (Bs) * (1)) * dtype_size(DType::FP32), DType::FP32, {shard_v, W, Bs, 1}, dev0);
             Tensor t_o = wrap_dev(d_keys.data() + static_cast<std::size_t>(r) * width * W * Bs * 8, (static_cast<std::size_t>(width) * (W) * (Bs) * (1)) * dtype_size(DType::I64), DType::I64, {width, W, Bs, 1}, dev0);
-            vocabulary_candidates(t_l, tb, V, reinterpret_cast<const SamplingConfig*>(d_cfgs.data()),
-                                  {}, {}, CandidateFormat::KeysWithLogprobLse, t_o, wss, exec);
+            vocab_reduce_shards(t_l, tb, V, reinterpret_cast<const SamplingRowDesc*>(d_cfgs.data()),
+                                {}, Tensor(d_dr.span(), DType::I32, {D, Bs}), {}, {},
+                                SamplePurpose::SpeculativeBonus, {}, {}, t_o, wss, exec);
+            ctx.synchronize();
         }
-        DeviceBuffer d_dr(dev0, D * Bs * 4), d_ex(dev0, Bs * 4), d_p(dev0, Bs * 4);
+        DeviceBuffer d_ex(dev0, Bs * 4), d_p(dev0, Bs * 4);
         DeviceBuffer d_lt(dev0, W * Bs * 4), d_lc(dev0, Bs * 4);
         DeviceBuffer d_slp(dev0, W * Bs * 4), d_ti(dev0, k_s * W * Bs * 4),
             d_tl(dev0, k_s * W * Bs * 4);
-        h2d_sync(d_dr.data(), h_drafts.data(), D * Bs * 4);
         h2d_sync(d_ex.data(), h_ext.data(), Bs * 4);
         h2d_sync(d_p.data(), h_pos.data(), Bs * 4);
         Tensor t_keys = wrap_dev(d_keys.data(), (static_cast<std::size_t>(width) * (W) * (Bs) * (R)) * dtype_size(DType::I64), DType::I64, {width, W, Bs, R}, dev0);
@@ -1512,8 +1569,9 @@ TEST_CASE("sampling: KeysWithLogprobLse + LogprobOutputs (greedy/stochastic/top_
             wrap_dev(d_ti.data(), (static_cast<std::size_t>(k_s) * (W) * (Bs) * (1)) * dtype_size(DType::I32), DType::I32, {k_s, W, Bs, 1}, dev0),
             wrap_dev(d_tl.data(), (static_cast<std::size_t>(k_s) * (W) * (Bs) * (1)) * dtype_size(DType::FP32), DType::FP32, {k_s, W, Bs, 1}, dev0),
         };
-        accept_vocabulary_candidates(t_keys, reinterpret_cast<const SamplingConfig*>(d_cfgs.data()),
-                                     t_dr, t_ex, t_p, t_lt, t_lc, lp, {}, exec);
+        verify_accept_from_summaries(t_keys,
+                                     reinterpret_cast<const SamplingRowDesc*>(d_cfgs.data()), t_dr,
+                                     {}, {}, t_ex, t_p, {}, t_lt, t_lc, lp, {}, {}, exec);
         CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
         std::vector<std::int32_t> h_lc(Bs), h_lt(W * Bs), h_ti(k_s * W * Bs);
@@ -1594,8 +1652,6 @@ TEST_CASE("all-zero grammar mask degrades safely without device trap") {
     using namespace ninfer;
     using namespace ninfer::ops;
 
-    int ndev = 0;
-    if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 1) { return; }
     DeviceContext ctx(0);
     const auto exec  = ctx.compute_view();
     const int dev0   = ctx.device_id();
@@ -1618,11 +1674,11 @@ TEST_CASE("all-zero grammar mask degrades safely without device trap") {
     DeviceBuffer d_live(dev0, 4);
     DeviceBuffer d_ext(dev0, 4);
     DeviceBuffer d_drafts(dev0, 4);
-    DeviceBuffer d_cfg(dev0, sizeof(SamplingConfig));
+    DeviceBuffer d_cfg(dev0, sizeof(SamplingRowDesc));
     DeviceBuffer d_out(dev0, 4);
     DeviceBuffer d_lic(dev0, W * 4);
     DeviceBuffer d_cnt(dev0, 4);
-    DeviceBuffer d_cands(dev0, static_cast<std::size_t>(kSamplerCandidateCap + 1) * W * B * 8);
+    DeviceBuffer d_cands(dev0, sizeof(ShardSummary) * W * B);
     DeviceBuffer d_ws(dev0, std::size_t{4} << 20);
     WorkspaceArena ws(d_ws.span());
 
@@ -1633,26 +1689,31 @@ TEST_CASE("all-zero grammar mask degrades safely without device trap") {
     h2d_sync(d_ext.data(), h_ext.data(), 4);
     h2d_sync(d_drafts.data(), h_drafts.data(), 4);
 
-    SamplingConfig sc{};
+    SamplingRowDesc sc{};
     sc.temperature      = 0.7F;
     sc.top_p            = 0.9F;
-    sc.mask.words       = reinterpret_cast<const std::uint32_t*>(d_mask.data());
-    sc.mask.stride      = MW;
-    sc.mask.vocab_begin = 0;
+    sc.flags            = SamplingRowDesc::kFlagHasMask;
+    sc.mask_slot        = 0;
+    const ShardedGrammarMaskTable masks{reinterpret_cast<const unsigned*>(d_mask.data()), MW, 0, W,
+                                        dev0};
+    DeviceBuffer flags(dev0, W * B);
     h2d_sync(d_cfg.data(), &sc, sizeof(sc));
 
     Tensor t_logits_1 = wrap_dev(d_logits.data(), V * 2, DType::BF16, {V, 1, B, 1}, dev0);
-    Tensor t_cands_1  = wrap_dev(d_cands.data(), static_cast<std::size_t>(kSamplerCandidateCap) * 8,
-                                 DType::I64, {kSamplerCandidateCap, 1, B, 1}, dev0);
+    Tensor t_cands_1 = wrap_dev(d_cands.data(), static_cast<std::size_t>(kShardSummaryI64Words) * 8,
+                                DType::I64, {kShardSummaryI64Words, 1, B, 1}, dev0);
     Tensor t_pos      = wrap_dev(d_pos.data(), 4, DType::I32, {B, 1, 1, 1}, dev0);
     Tensor t_live     = wrap_dev(d_live.data(), 4, DType::I32, {B, 1, 1, 1}, dev0);
     Tensor t_out      = wrap_dev(d_out.data(), 4, DType::I32, {B, 1, 1, 1}, dev0);
-    const auto* cfg_p = reinterpret_cast<const SamplingConfig*>(d_cfg.data());
+    const auto* cfg_p = reinterpret_cast<const SamplingRowDesc*>(d_cfg.data());
 
-    vocabulary_candidates(t_logits_1, 0, V, cfg_p, Tensor{}, Tensor{}, CandidateFormat::Keys,
-                          t_cands_1, ws, exec);
-    sample_vocabulary_candidates(t_cands_1.reshape({kSamplerCandidateCap, 1, B, 1}), cfg_p, t_pos,
-                                 SamplePurpose::Decode, t_out, Tensor{}, t_live, exec);
+    Tensor tail(flags.span(), DType::U8, {B});
+    vocab_reduce_shards(t_logits_1, 0, V, cfg_p, {}, {}, t_pos, {}, SamplePurpose::Decode, {},
+                        masks, t_cands_1, ws, exec);
+    sample_from_summaries(t_cands_1, cfg_p, t_pos, {}, SamplePurpose::Decode, t_out, {}, {}, t_live,
+                          tail, exec);
+    local_exact_tail_sample(t_logits_1, 0, V, cfg_p, t_pos, {}, SamplePurpose::Decode, {}, masks,
+                            t_cands_1, tail, t_out, {}, exec);
     int got_tok = 999;
     CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
     CUDA_CHECK(cudaMemcpy(&got_tok, d_out.data(), 4, cudaMemcpyDeviceToHost));
@@ -1660,17 +1721,21 @@ TEST_CASE("all-zero grammar mask degrades safely without device trap") {
 
     // Speculative accept with all-zero mask also exits cleanly (counts == 0, licensed[0] == -1).
     Tensor t_logits_w = wrap_dev(d_logits.data(), V * W * 2, DType::BF16, {V, W, B, 1}, dev0);
-    Tensor t_cands_w  = wrap_dev(d_cands.data(), static_cast<std::size_t>(kSamplerCandidateCap) * W * 8,
-                                 DType::I64, {kSamplerCandidateCap, W, B, 1}, dev0);
+    Tensor t_cands_w =
+        wrap_dev(d_cands.data(), static_cast<std::size_t>(kShardSummaryI64Words) * W * 8,
+                 DType::I64, {kShardSummaryI64Words, W, B, 1}, dev0);
     Tensor t_drafts   = wrap_dev(d_drafts.data(), 4, DType::I32, {1, B, 1, 1}, dev0);
     Tensor t_ext      = wrap_dev(d_ext.data(), 4, DType::I32, {B, 1, 1, 1}, dev0);
     Tensor t_lic      = wrap_dev(d_lic.data(), W * 4, DType::I32, {W, B, 1, 1}, dev0);
     Tensor t_cnt      = wrap_dev(d_cnt.data(), 4, DType::I32, {B, 1, 1, 1}, dev0);
 
-    vocabulary_candidates(t_logits_w, 0, V, cfg_p, Tensor{}, t_drafts, CandidateFormat::Keys,
-                          t_cands_w, ws, exec);
-    accept_vocabulary_candidates(t_cands_w.reshape({kSamplerCandidateCap, W, B, 1}), cfg_p, t_drafts,
-                                 t_ext, t_pos, t_lic, t_cnt, t_live, exec);
+    Tensor verify_tail(flags.span(), DType::U8, {W, B});
+    vocab_reduce_shards(t_logits_w, 0, V, cfg_p, {}, t_drafts, t_pos, {},
+                        SamplePurpose::SpeculativeBonus, {}, masks, t_cands_w, ws, exec);
+    verify_accept_from_summaries(t_cands_w, cfg_p, t_drafts, {}, {}, t_ext, t_pos, {}, t_lic, t_cnt,
+                                 {}, t_live, verify_tail, exec);
+    local_exact_tail_verify(t_logits_w, 0, V, cfg_p, t_drafts, {}, {}, t_ext, t_pos, {}, {}, masks,
+                            t_cands_w, verify_tail, t_lic, t_cnt, {}, exec);
     int got_cnt = 999, got_lic[W]{999, 999};
     CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
     CUDA_CHECK(cudaMemcpy(&got_cnt, d_cnt.data(), 4, cudaMemcpyDeviceToHost));

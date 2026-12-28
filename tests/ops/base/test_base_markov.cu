@@ -81,13 +81,14 @@ void check_markov(const DeviceContext& dev, int v, int begin, int rank, int batc
                                            static_cast<int>(hi - lo), result);
         std::copy(result.begin(), result.end(), raw.begin() + lo * v);
     });
-    std::vector<int> counts(domain), drafts(3 * batch), live(batch, 1);
+    std::vector<int> drafts(3 * batch), live(batch, 1);
     if (batch > 2) live[batch - 1] = 0;
-    for (int i = 0; i < domain; ++i) counts[i] = (i % 13 == 0 ? 2 : 0);
     std::vector<unsigned> mask(stride * (step + 1), 0);
     std::fill(mask.begin() + stride * step, mask.end(), 0xbfbfbfbfU);
-    auto dc = upload(counts), dm = upload(mask);
-    std::vector<SamplingConfig> cfg(batch);
+    auto dm = upload(mask);
+    const ShardedGrammarMaskTable masks{reinterpret_cast<const unsigned*>(dm.data()), stride, begin,
+                                        step + 1, 0};
+    std::vector<SamplingRowDesc> cfg(batch);
     for (int b = 0; b < batch; ++b) {
         auto& c         = cfg[b];
         c.temperature   = cap == 1 || b % 5 == 3 ? 0.F : 0.75F;
@@ -97,8 +98,9 @@ void check_markov(const DeviceContext& dev, int v, int begin, int rank, int batc
             c.repetition_penalty   = 2.F;
             c.frequency_penalty    = 0.125F;
             c.presence_penalty     = 0.25F;
-            c.token_counts         = reinterpret_cast<const int*>(dc.data());
-            c.mask                 = {reinterpret_cast<const unsigned*>(dm.data()), stride, begin};
+            c.flags = SamplingRowDesc::kFlagHasOutputPen | SamplingRowDesc::kFlagHasFreqPen |
+                      SamplingRowDesc::kFlagHasRepPen | SamplingRowDesc::kFlagHasMask;
+            c.mask_slot            = 0;
             c.num_banned_tokens    = 1;
             c.banned_tokens[0]     = begin + 3;
             c.min_tokens_remaining = 3;
@@ -108,7 +110,6 @@ void check_markov(const DeviceContext& dev, int v, int begin, int rank, int batc
     }
     auto db = fp32 ? upload(fbase) : upload(base), de = upload(emb), dd = upload(drafts),
          dl = upload(live), configs = upload(cfg);
-    const bool plain = !overlay && cap == 1;
     const auto size  = markov_logits_candidates_workspace_capacity_bytes(v, batch, cap, fmt);
     REQUIRE(size <= markov_logits_candidates_workspace_capacity_bytes(v, 64, cap, fmt));
     DeviceBuffer scratch(0, std::max<std::size_t>(256, size)), out(0, 8 * width * batch);
@@ -122,7 +123,7 @@ void check_markov(const DeviceContext& dev, int v, int begin, int rank, int batc
         [&] {
             markov_logits_candidates(
                 base_t, emb_t, head.weight, begin, domain,
-                plain ? nullptr : reinterpret_cast<const SamplingConfig*>(configs.data()),
+                reinterpret_cast<const SamplingRowDesc*>(configs.data()), masks,
                 overlay ? Tensor(dd.span(), DType::I32, {3, batch}) : Tensor{}, step,
                 Tensor(dl.span(), DType::I32, {batch}), fmt, output, ws, exec);
         },
@@ -141,7 +142,7 @@ void check_markov(const DeviceContext& dev, int v, int begin, int rank, int batc
             const int id = i + begin;
             if (overlay) {
                 if (i == 3 || i % 8 == 6) continue;
-                const int count = counts[id] + (i == 1 ? 2 : 0);
+                const int count = i == 1 ? 2 : 0;
                 if (count) score = (score > 0 ? score / 2 : score * 2) - 0.25 - count * 0.125;
             }
             allowed.emplace_back(score, -id);
@@ -164,6 +165,34 @@ void check_markov(const DeviceContext& dev, int v, int begin, int rank, int batc
                   2e-5);
         }
     }
+}
+
+// Use the actual FP32 reducer so every trial has its own draft score and
+// independent full-vocabulary bonus draw. The expected marginal stays analytic.
+void verify_marginal(const ExecutionView& exec, std::span<const double> p,
+                     const SamplingRowDesc* rows, const Tensor& drafts, const Tensor& ids,
+                     const Tensor& probs, const Tensor& extents, const Tensor& positions,
+                     const Tensor& nonces, Tensor& out, Tensor& counts) {
+    const int n = drafts.ne[1], v = static_cast<int>(p.size());
+    std::vector<float> logits(2 * n * v);
+    for (int col = 0; col < 2 * n; ++col) {
+        for (int i = 0; i < v; ++i) logits[col * v + i] = std::log(p[i]);
+    }
+    auto x = upload(logits);
+    DeviceBuffer data(0, 2 * n * sizeof(ShardSummary)), flags(0, 2 * n);
+    DeviceBuffer scratch(0,
+                         std::max<std::size_t>(256, vocab_reduce_shards_workspace_bytes(v, 2 * n)));
+    WorkspaceArena ws(scratch.span());
+    Tensor input(x.span(), DType::FP32, {v, 2, n});
+    Tensor target(data.span(), DType::I64, {kShardSummaryI64Words, 2, n});
+    Tensor tail(flags.span(), DType::U8, {2, n});
+    vocab_reduce_shards(input, 0, v, rows, {}, drafts, positions, nonces,
+                        SamplePurpose::SpeculativeBonus, {}, {}, target, ws, exec);
+    verify_accept_from_summaries(target, rows, drafts, ids, probs, extents, positions, nonces, out,
+                                 counts, {}, {}, tail, exec);
+    local_exact_tail_verify(input, 0, v, rows, drafts, ids, probs, extents, positions, nonces, {},
+                            {}, target, tail, out, counts, {}, exec);
+    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 }
 
 } // namespace
@@ -233,7 +262,7 @@ TEST_CASE("DSpark pre-norm confidence matches FP64 for flat and grouped columns"
 TEST_CASE("DSpark exact verify uses filtered P, unit-temperature logprobs and full-width nonces") {
     DeviceContext dev(0);
     const auto exec = dev.compute_view();
-    constexpr int d = 5, w = d + 1, batch = 49, cap = 20, lp = 5, v = 7;
+    constexpr int d = 5, w = d + 1, batch = 49, lp = 5, v = 7;
     constexpr std::array<double, v> p{.34, .25, .17, .11, .07, .04, .02};
     constexpr std::array<double, v> q{.16, .40, .08, .10, .05, .03, .18};
     constexpr float tau = .75F;
@@ -245,13 +274,14 @@ TEST_CASE("DSpark exact verify uses filtered P, unit-temperature logprobs and fu
     }
     for (int ranks : {1, 2, 4, 16})
         for (bool with_lp : {false, true}) {
-            const int width = cap + with_lp;
+            const int width = kShardSummaryI64Words;
             const int kq    = ranks == 16 ? 39 : 20;
-            std::vector<std::uint64_t> keys(width * w * batch * ranks), nonces(batch);
+            std::vector<ShardSummary> summaries(w * batch * ranks);
+            std::vector<std::uint64_t> nonces(batch);
             std::vector<int> drafts(d * batch), ext(batch), live(batch, 1), pos(batch, 92),
                 ids(kq * d * batch, -1);
             std::vector<float> probs(ids.size());
-            std::vector<SamplingConfig> configs(batch);
+            std::vector<SamplingRowDesc> configs(batch);
             std::vector<ExactAcceptResult> refs(batch);
             live.back() = 0;
             for (int b = 0; b < batch; ++b) {
@@ -263,7 +293,7 @@ TEST_CASE("DSpark exact verify uses filtered P, unit-temperature logprobs and fu
                 c.top_p            = mode == 1 ? .75F : 1.F;
                 c.min_p            = mode == 2 ? .60F : 0.F;
                 c.logprob_top_k    = lp;
-                c.reject_at_extent = true; // Only meaningful for sparse proposals.
+                if (with_lp) c.flags |= SamplingRowDesc::kFlagWantLogprobs;
                 nonces[b]          = ranks == 1 ? 0 : (std::uint64_t(b + 1) << 40);
                 ext[b]             = b % w;
                 // Known supports: greedy, nucleus (.76 of .98), relative threshold, top-4.
@@ -272,19 +302,25 @@ TEST_CASE("DSpark exact verify uses filtered P, unit-temperature logprobs and fu
                 std::vector<double> target(v * w), proposal(v * d);
                 for (int t = 0; t < w; ++t) {
                     for (int r = 0; r < ranks; ++r) {
-                        auto* rec   = keys.data() + ((r * batch + b) * w + t) * width;
-                        double mass = 0;
+                        auto& rec        = summaries[(r * batch + b) * w + t];
+                        rec.max_unit     = r < v ? scores[r] : -INFINITY;
+                        const float temp = c.temperature > 0 ? c.temperature : 1.F;
+                        rec.max_temp     = rec.max_unit / temp;
+                        rec.draft_score  = -INFINITY;
+                        rec.gumbel_id    = -1;
+                        rec.gumbel_max   = -INFINITY;
                         for (int i = r; i < v; i += ranks) {
-                            rec[i / ranks] = pack_candidate_order_key(scores[i], i);
-                            mass += std::exp(double(scores[i]) - scores[r]);
+                            rec.keys[rec.allowed_count++] = pack_candidate_order_key(scores[i], i);
+                            rec.sum_unit += std::exp(scores[i] - rec.max_unit);
+                            rec.sum_temp += std::exp(scores[i] / temp - rec.max_temp);
                         }
-                        if (with_lp && mass > 0)
-                            rec[cap] = std::bit_cast<unsigned>(float(std::log(mass)));
                     }
                     for (int i = 0; i < keep; ++i) target[t * v + i] = p[i] / sum;
                     if (t == d) continue;
                     const int index = b * d + t;
                     drafts[index]   = b < 24 ? 0 : ((b + t) % 3 == 1 ? 6 : 1);
+                    summaries[((drafts[index] % ranks) * batch + b) * w + t].draft_score =
+                        scores[drafts[index]];
                     for (int i = 0; i < v; ++i) {
                         const int ix        = index * kq + (kq - 1 - i);
                         ids[ix]             = i;
@@ -296,7 +332,7 @@ TEST_CASE("DSpark exact verify uses filtered P, unit-temperature logprobs and fu
                     target, proposal, std::span(drafts).subspan(b * d, d), v, ext[b], pos[b],
                     c.seed, nonces[b], mode == 0);
             }
-            auto tk = upload(keys), td = upload(drafts), ti = upload(ids), tq = upload(probs),
+            auto tk = upload(summaries), td = upload(drafts), ti = upload(ids), tq = upload(probs),
                  te = upload(ext), tb = upload(pos), tn = upload(nonces), tl = upload(live),
                  tc = upload(configs);
             DeviceBuffer o(0, 4 * w * batch), count(0, 4 * batch), sampled(0, 4 * w * batch),
@@ -311,16 +347,16 @@ TEST_CASE("DSpark exact verify uses filtered P, unit-temperature logprobs and fu
             replay(
                 exec,
                 [&] {
-                    accept_vocabulary_candidates_exact(
+                    verify_accept_from_summaries(
                         Tensor(tk.span(), DType::I64, {width, w, batch, ranks}),
-                        reinterpret_cast<const SamplingConfig*>(tc.data()),
+                        reinterpret_cast<const SamplingRowDesc*>(tc.data()),
                         Tensor(td.span(), DType::I32, {d, batch}),
                         Tensor(ti.span(), DType::I32, {kq, d, batch}),
                         Tensor(tq.span(), DType::FP32, {kq, d, batch}),
                         Tensor(te.span(), DType::I32, {batch}),
                         Tensor(tb.span(), DType::I32, {batch}),
                         ranks == 1 ? Tensor{} : Tensor(tn.span(), DType::U64, {batch}), out, counts,
-                        lps, Tensor(tl.span(), DType::I32, {batch}), exec);
+                        lps, Tensor(tl.span(), DType::I32, {batch}), {}, exec);
                 },
                 o);
             auto got = download<int>(o), lens = download<int>(count);
@@ -354,9 +390,20 @@ TEST_CASE("DSpark exact verify uses filtered P, unit-temperature logprobs and fu
 TEST_CASE("DSpark exact verify handles zero proposal mass and empty residual") {
     DeviceContext dev(0);
     auto exec = dev.compute_view();
-    std::vector<SamplingConfig> cfg(2);
-    for (auto& c : cfg) c.temperature = 1;
-    std::vector<std::uint64_t> keys(4, pack_candidate_order_key(1.F, 0));
+    std::vector<SamplingRowDesc> cfg(2);
+    for (auto& c : cfg) {
+        c.temperature = 1;
+        c.top_k       = 1;
+    }
+    std::vector<ShardSummary> keys(4);
+    for (auto& rec : keys) {
+        rec.keys[0]       = pack_candidate_order_key(1.F, 0);
+        rec.allowed_count = 1;
+        rec.max_temp      = 1;
+        rec.sum_temp      = 1;
+        rec.draft_score   = -INFINITY;
+    }
+    keys[0].draft_score = 1;
     // P is concentrated at 0. Draft 0 has Q=0 in row zero, while in row one
     // draft 1 has P=Q=0 and the residual is empty.
     auto tk = upload(keys), tc = upload(cfg), ti = upload(std::vector<int>{1, 0}),
@@ -364,12 +411,12 @@ TEST_CASE("DSpark exact verify handles zero proposal mass and empty residual") {
          te = upload(std::vector<int>{1, 1}), tb = upload(std::vector<int>{0, 0});
     DeviceBuffer o(0, 16), c(0, 8);
     Tensor out(o.span(), DType::I32, {2, 2}), counts(c.span(), DType::I32, {2});
-    accept_vocabulary_candidates_exact(
-        Tensor(tk.span(), DType::I64, {1, 2, 2, 1}),
-        reinterpret_cast<const SamplingConfig*>(tc.data()), Tensor(td.span(), DType::I32, {1, 2}),
+    verify_accept_from_summaries(
+        Tensor(tk.span(), DType::I64, {kShardSummaryI64Words, 2, 2, 1}),
+        reinterpret_cast<const SamplingRowDesc*>(tc.data()), Tensor(td.span(), DType::I32, {1, 2}),
         Tensor(ti.span(), DType::I32, {1, 1, 2}), Tensor(tq.span(), DType::FP32, {1, 1, 2}),
         Tensor(te.span(), DType::I32, {2}), Tensor(tb.span(), DType::I32, {2}), {}, out, counts, {},
-        {}, exec);
+        {}, {}, exec);
     CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
     CHECK(download<int>(c) == std::vector<int>{2, 1});
     CHECK(download<int>(o) == std::vector<int>(4, 0));
@@ -378,10 +425,10 @@ TEST_CASE("DSpark exact verify handles zero proposal mass and empty residual") {
 TEST_CASE("DSpark exact verify restores the target marginal over 200000 independent nonces") {
     DeviceContext dev(0);
     auto exec            = dev.compute_view();
-    constexpr int trials = 200000, v = 4, cap = 20;
+    constexpr int trials = 200000, v = 4;
     constexpr std::array<double, v> p{.10, .20, .30, .40}, q{.40, .30, .20, .10};
-    std::vector<SamplingConfig> cfg(trials);
-    std::vector<std::uint64_t> keys(cap * 2 * trials), nonces(trials);
+    std::vector<SamplingRowDesc> cfg(trials);
+    std::vector<std::uint64_t> nonces(trials);
     std::vector<int> drafts(trials), ids(v * trials);
     std::vector<float> probs(v * trials);
     for (int b = 0; b < trials; ++b) {
@@ -392,26 +439,23 @@ TEST_CASE("DSpark exact verify restores the target marginal over 200000 independ
             reference_exact_uniform_f64(999, 0, SamplePurpose::MarkovProposal, nonces[b]);
         double cdf = 0;
         for (int i = 0; i < v; ++i) {
-            const auto key                = pack_candidate_order_key(std::log(p[i]), i);
-            keys[2 * b * cap + v - 1 - i] = keys[(2 * b + 1) * cap + v - 1 - i] = key;
             ids[b * v + i]                                                      = i;
             probs[b * v + i]                                                    = q[i];
             cdf += q[i];
             if (u >= cdf && i + 1 < v) ++drafts[b];
         }
     }
-    auto tk = upload(keys), tc = upload(cfg), td = upload(drafts), ti = upload(ids),
-         tq = upload(probs), te = upload(std::vector<int>(trials, 1)),
-         tb = upload(std::vector<int>(trials, 10)), tn = upload(nonces);
+    auto tc = upload(cfg), td = upload(drafts), ti = upload(ids), tq = upload(probs),
+         te = upload(std::vector<int>(trials, 1)), tb = upload(std::vector<int>(trials, 10)),
+         tn = upload(nonces);
     DeviceBuffer o(0, 8 * trials), c(0, 4 * trials);
     Tensor out(o.span(), DType::I32, {2, trials}), counts(c.span(), DType::I32, {trials});
-    accept_vocabulary_candidates_exact(
-        Tensor(tk.span(), DType::I64, {cap, 2, trials, 1}),
-        reinterpret_cast<const SamplingConfig*>(tc.data()),
+    verify_marginal(
+        exec, p, reinterpret_cast<const SamplingRowDesc*>(tc.data()),
         Tensor(td.span(), DType::I32, {1, trials}), Tensor(ti.span(), DType::I32, {v, 1, trials}),
         Tensor(tq.span(), DType::FP32, {v, 1, trials}), Tensor(te.span(), DType::I32, {trials}),
         Tensor(tb.span(), DType::I32, {trials}), Tensor(tn.span(), DType::U64, {trials}), out,
-        counts, {}, {}, exec);
+        counts);
     CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
     const auto got = download<int>(o), lens = download<int>(c);
     std::array<int, v> hist{};
@@ -461,7 +505,7 @@ TEST_CASE("DSpark fused markov_logits_candidates lookup with strided prev_tokens
         std::copy_n(tbl_u16 + static_cast<std::size_t>(tok) * rank, rank, exp_emb.data() + b * rank);
     }
 
-    std::vector<SamplingConfig> cfgs(B);
+    std::vector<SamplingRowDesc> cfgs(B);
     for (int b = 0; b < B; ++b) {
         cfgs[b].temperature = (b % 3 == 0) ? 0.0F : 0.8F;
         cfgs[b].top_k       = 20;
@@ -494,14 +538,14 @@ TEST_CASE("DSpark fused markov_logits_candidates lookup with strided prev_tokens
     WorkspaceArena ws(ws_buf.span());
 
     markov_logits_candidates(base_t, emb_ref_t, head.weight, begin, V_full,
-                             reinterpret_cast<const SamplingConfig*>(dc.data()), drafts_t, step,
-                             live_t, fmt, out_ref, ws, exec);
+                             reinterpret_cast<const SamplingRowDesc*>(dc.data()), {}, drafts_t,
+                             step, live_t, fmt, out_ref, ws, exec);
     replay(
         exec,
         [&] {
             markov_logits_candidates(base_t, prev_strided, table.weight, head.weight, begin, V_full,
-                                     reinterpret_cast<const SamplingConfig*>(dc.data()), drafts_t,
-                                     step, live_t, fmt, out_fused, &emb_out, ws, exec);
+                                     reinterpret_cast<const SamplingRowDesc*>(dc.data()), {},
+                                     drafts_t, step, live_t, fmt, out_fused, &emb_out, ws, exec);
         },
         out_fused_buf);
 
@@ -509,7 +553,7 @@ TEST_CASE("DSpark fused markov_logits_candidates lookup with strided prev_tokens
     CHECK(download<std::uint64_t>(out_fused_buf) == download<std::uint64_t>(out_ref_buf));
 
     // Additional edge coverage: Generic rank=13, parts==1 (V_local=128), B=1/16/32 (Warp+MMA),
-    // FP32 base_logits, Keys/KeysWithLse/KeysWithLogprobLse, null/empty embed_out, greedy null configs,
+    // FP32 base_logits, Keys/KeysWithLse/KeysWithLogprobLse, null/empty embed_out, greedy rows,
     // and positive+negative poisoned prev_tokens on inactive rows.
     struct FusedEdgeCase {
         int v_local;
@@ -518,7 +562,7 @@ TEST_CASE("DSpark fused markov_logits_candidates lookup with strided prev_tokens
         int cap;
         CandidateFormat fmt;
         bool fp32;
-        bool null_cfg;
+        bool greedy;
         bool write_eout;
         bool pass_empty_eout;
     };
@@ -552,9 +596,9 @@ TEST_CASE("DSpark fused markov_logits_candidates lookup with strided prev_tokens
             std::copy_n(t_u16 + static_cast<std::size_t>(tok) * ec.rank, ec.rank,
                         ee.data() + b * ec.rank);
         }
-        std::vector<SamplingConfig> cf(ec.batch);
+        std::vector<SamplingRowDesc> cf(ec.batch);
         for (int b = 0; b < ec.batch; ++b) {
-            cf[b].temperature   = (ec.cap == 1 || b % 3 == 0) ? 0.0F : 0.75F;
+            cf[b].temperature   = (ec.greedy || b % 3 == 0) ? 0.0F : 0.75F;
             cf[b].top_k         = 20;
             cf[b].logprob_top_k = 5;
         }
@@ -581,11 +625,10 @@ TEST_CASE("DSpark fused markov_logits_candidates lookup with strided prev_tokens
         Tensor empty_t{};
         Tensor* eo_ptr = ec.write_eout ? &eo_t : (ec.pass_empty_eout ? &empty_t : nullptr);
         WorkspaceArena wsa(wsb_buf.span());
-        const SamplingConfig* cp =
-            ec.null_cfg ? nullptr : reinterpret_cast<const SamplingConfig*>(dc_e.data());
-        markov_logits_candidates(bt, ert, hd.weight, 0, vf, cp, dt, step, lt, ec.fmt, or_t, wsa,
+        const SamplingRowDesc* cp = reinterpret_cast<const SamplingRowDesc*>(dc_e.data());
+        markov_logits_candidates(bt, ert, hd.weight, 0, vf, cp, {}, dt, step, lt, ec.fmt, or_t, wsa,
                                  exec);
-        markov_logits_candidates(bt, ps, tbl.weight, hd.weight, 0, vf, cp, dt, step, lt, ec.fmt,
+        markov_logits_candidates(bt, ps, tbl.weight, hd.weight, 0, vf, cp, {}, dt, step, lt, ec.fmt,
                                  of_t, eo_ptr, wsa, exec);
         CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         CHECK(download<std::uint64_t>(of_buf) == download<std::uint64_t>(or_buf));
@@ -603,7 +646,7 @@ TEST_CASE("DSpark sample_proposal_candidates matches CPU reference across R=1..1
         for (const auto fmt : {CandidateFormat::Keys, CandidateFormat::KeysWithLse}) {
             const int k_in = cap + (fmt != CandidateFormat::Keys ? 1 : 0);
             std::vector<std::uint64_t> keys(static_cast<std::size_t>(k_in) * B * ranks, 0ULL);
-            std::vector<SamplingConfig> cfgs(B);
+            std::vector<SamplingRowDesc> cfgs(B);
             std::vector<int> pos(B, 100), live(B, 1);
             std::vector<std::uint64_t> nonces(B);
             live[B - 1] = 0;
@@ -644,7 +687,7 @@ TEST_CASE("DSpark sample_proposal_candidates matches CPU reference across R=1..1
                 exec,
                 [&] {
                     sample_proposal_candidates(
-                        t_keys, fmt, reinterpret_cast<const SamplingConfig*>(dc.data()),
+                        t_keys, fmt, reinterpret_cast<const SamplingRowDesc*>(dc.data()),
                         Tensor(dp.span(), DType::I32, {B}), Tensor(dn.span(), DType::U64, {B}),
                         step, Tensor(dl.span(), DType::I32, {B}), t_drafts, t_ids, t_probs, exec);
                 },
@@ -686,8 +729,9 @@ TEST_CASE("DSpark sample_proposal_candidates matches CPU reference across R=1..1
         Tensor t_d(dd_e.span(), DType::I32, {ed, eb});
         Tensor t_i(di_e.span(), DType::I32, {ekq, ed, eb});
         Tensor t_q(dq_e.span(), DType::FP32, {ekq, ed, eb});
-        sample_proposal_candidates(t_k, CandidateFormat::KeysWithLogprobLse, static_cast<const SamplingConfig*>(nullptr), {}, {}, 2, {},
-                                   t_d, t_i, t_q, exec);
+        sample_proposal_candidates(t_k, CandidateFormat::KeysWithLogprobLse,
+                                   static_cast<const SamplingRowDesc*>(nullptr), {}, {}, 2, {}, t_d,
+                                   t_i, t_q, exec);
         CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         const auto gd = download<int>(dd_e);
         const auto gi = download<int>(di_e);
@@ -713,25 +757,22 @@ TEST_CASE("DSpark sample_proposal_candidates matches CPU reference across R=1..1
         }
     }
 
-    // 2. End-to-end 200K GPU sample_proposal_candidates -> accept_vocabulary_candidates_exact unbiasedness
+    // 2. End-to-end 200K GPU sample_proposal_candidates -> verify_accept_from_summaries
+    // unbiasedness
     constexpr int trials = 200000, nv = 4;
     constexpr std::array<double, nv> p{.10, .20, .30, .40}, q{.40, .30, .20, .10};
-    std::vector<SamplingConfig> cfg(trials);
-    std::vector<std::uint64_t> p_keys(cap * 2 * trials, 0ULL), q_keys(cap * trials, 0ULL),
-        nonces(trials);
+    std::vector<SamplingRowDesc> cfg(trials);
+    std::vector<std::uint64_t> q_keys(cap * trials, 0ULL), nonces(trials);
     for (int b = 0; b < trials; ++b) {
         cfg[b].temperature = 1.0F;
         cfg[b].seed        = 8888ULL;
         nonces[b]          = (static_cast<std::uint64_t>(b) << 20) + 1ULL;
         for (int i = 0; i < nv; ++i) {
-            const auto pk = pack_candidate_order_key(static_cast<float>(std::log(p[i])), i);
             const auto qk = pack_candidate_order_key(static_cast<float>(std::log(q[i])), i);
-            p_keys[(2 * b) * cap + (nv - 1 - i)]     = pk;
-            p_keys[(2 * b + 1) * cap + (nv - 1 - i)] = pk;
             q_keys[b * cap + i]                      = qk;
         }
     }
-    auto dpk = upload(p_keys), dqk = upload(q_keys), dc = upload(cfg), tn = upload(nonces),
+    auto dqk = upload(q_keys), dc = upload(cfg), tn = upload(nonces),
          te = upload(std::vector<int>(trials, 1)), tb = upload(std::vector<int>(trials, 10));
     DeviceBuffer dd(0, sizeof(int) * trials), di(0, sizeof(int) * cap * trials),
         dq(0, sizeof(float) * cap * trials), o(0, sizeof(int) * 2 * trials),
@@ -741,17 +782,15 @@ TEST_CASE("DSpark sample_proposal_candidates matches CPU reference across R=1..1
     Tensor t_probs(dq.span(), DType::FP32, {cap, 1, trials});
     Tensor out(o.span(), DType::I32, {2, trials}), counts(c.span(), DType::I32, {trials});
 
-    sample_proposal_candidates(Tensor(dqk.span(), DType::I64, {cap, 1, trials, 1}),
-                               CandidateFormat::Keys,
-                               reinterpret_cast<const SamplingConfig*>(dc.data()),
-                               Tensor(tb.span(), DType::I32, {trials}),
-                               Tensor(tn.span(), DType::U64, {trials}), 0, {}, t_drafts, t_ids,
-                               t_probs, exec);
-    accept_vocabulary_candidates_exact(
-        Tensor(dpk.span(), DType::I64, {cap, 2, trials, 1}),
-        reinterpret_cast<const SamplingConfig*>(dc.data()), t_drafts, t_ids, t_probs,
-        Tensor(te.span(), DType::I32, {trials}), Tensor(tb.span(), DType::I32, {trials}),
-        Tensor(tn.span(), DType::U64, {trials}), out, counts, {}, {}, exec);
+    sample_proposal_candidates(
+        Tensor(dqk.span(), DType::I64, {cap, 1, trials, 1}), CandidateFormat::Keys,
+        reinterpret_cast<const SamplingRowDesc*>(dc.data()),
+        Tensor(tb.span(), DType::I32, {trials}), Tensor(tn.span(), DType::U64, {trials}), 0, {},
+        t_drafts, t_ids, t_probs, exec);
+    verify_marginal(exec, p, reinterpret_cast<const SamplingRowDesc*>(dc.data()), t_drafts, t_ids,
+                    t_probs, Tensor(te.span(), DType::I32, {trials}),
+                    Tensor(tb.span(), DType::I32, {trials}),
+                    Tensor(tn.span(), DType::U64, {trials}), out, counts);
     CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
     const auto got = download<int>(o), lens = download<int>(c);
@@ -763,8 +802,14 @@ TEST_CASE("DSpark sample_proposal_candidates matches CPU reference across R=1..1
         hist[got[2 * b]]++;
         accepted += (lens[b] == 2);
     }
-    double tv = 0.0;
-    for (int i = 0; i < nv; ++i) { tv += std::abs(hist[i] - trials * p[i]) / (2.0 * trials); }
+    double tv = 0.0, chi2 = 0.0;
+    for (int i = 0; i < nv; ++i) {
+        const double delta = hist[i] - trials * p[i];
+        tv += std::abs(delta) / (2.0 * trials);
+        chi2 += delta * delta / (trials * p[i]);
+    }
+    MESSAGE("TV=" << tv << " chi2=" << chi2 << " accepted=" << accepted);
+    CHECK(chi2 < 24.0);
     CHECK(tv < 0.006);
     CHECK(std::abs(accepted / double(trials) - 0.6) < 0.006);
 }

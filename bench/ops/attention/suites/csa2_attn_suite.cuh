@@ -115,7 +115,7 @@ struct Run {
         Tensor kv_raw_t(kv_raw_b.span(), DType::BF16, {D, c.t, c.b});
         Tensor kv_norm_t(kv_norm_b.span(), DType::BF16, {D});
         Csa2TempSwaBuffer tb{
-            Tensor(temp_b.span(), DType::U8, {static_cast<std::int32_t>(sb), c.t, c.b}), D,
+            Tensor(temp_b.span(), DType::U8, {static_cast<std::int32_t>(sb), c.t, c.b}), {}, D,
             fmt.swa_kv_quant};
         const auto exec = dev.compute_view();
 
@@ -173,7 +173,7 @@ struct Run {
         Csa2SwaRingStateView after_v{st_after, fld, 0, 0, static_cast<std::uint32_t>(cp),
                                      134,      D,   fmt.swa_kv_quant};
         Csa2TempSwaBuffer tb{
-            Tensor(temp_b.span(), DType::U8, {static_cast<std::int32_t>(sb), T, B}), D,
+            Tensor(temp_b.span(), DType::U8, {static_cast<std::int32_t>(sb), T, B}), {}, D,
             fmt.swa_kv_quant};
         const auto exec = dev.compute_view();
 
@@ -430,7 +430,7 @@ struct Run {
             Tensor(temp_buf.span(), DType::U8,
                    is_prefill ? std::initializer_list<int>{static_cast<int>(sb), total_q}
                               : std::initializer_list<int>{static_cast<int>(sb), T, B}),
-            D, fmt.swa_kv_quant};
+            {}, D, fmt.swa_kv_quant};
         Csa2CompressedTrackBinding cbind{tr, 0, 0};
         Csa2IndexerSelection sel{d_sel_ids.tensor, d_sel_cnt.tensor, {}, nullptr, nullptr};
 

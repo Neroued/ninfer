@@ -1,6 +1,7 @@
 #include <doctest.h>
 
 #include "common/coupled_vocab.h"
+#include "common/decode_graph_suite.h"
 #include "common/dflash/executor.h"
 #include "ninfer/ops/weight_preparer.h"
 #include "ninfer/core/context_bridge.h"
@@ -195,6 +196,86 @@ struct Fixture {
         return native_weight({g.shape, {{&parent, 0, g.elements}}});
     }
 };
+
+TEST_CASE("One frozen sampling graph replays mixed penalties, grammar, temperature and logprobs") {
+    constexpr int B = 3, H = 256, V = 256;
+    Fixture f;
+    const auto head = f.matrix(V, H, [](int token, int channel) {
+        if (channel != 0) return 0.F;
+        if (token == 23) return 10.F;
+        if (token == 5) return 8.F;
+        if (token == 11) return 5.F;
+        return token == 17 ? 3.F : 0.F;
+    });
+    std::vector<std::uint16_t> inputs(H * B);
+    std::array<model::SequenceStepWork, B> work{};
+    for (int i = 0; i < B; ++i) {
+        inputs[i * H]     = bf16(1);
+        work[i].kind      = model::SequenceWorkKind::Decode;
+        work[i].table_row = i;
+    }
+    const CoupledVocabConfig config{
+        .vocab_size = V, .shard_rows = V, .hidden_size = H, .max_batch = B};
+    CoupledVocabExecutor executor(config);
+    WorkspaceArena ws(f.allocate(
+        std::max(CoupledVocabExecutor::workspace_bytes(config), ShardedPenaltyState::kChunkBytes)));
+    ShardedPenaltyState penalties(f.device, B, 1, 0, V);
+    penalties.clear(f.exec);
+    const auto layout = StepMetaLayout::build(B, 1, V, 0, V);
+    PinnedHostBuffer pin(layout.total_bytes);
+    auto meta = f.allocate(layout.total_bytes);
+    Tensor hidden(f.upload(inputs), DType::BF16, {H, B});
+    Tensor slots(f.upload(std::array{0, 1, 2}), DType::I32, {B});
+    auto tokens = f.output(DType::I32, {B});
+    auto last   = f.output(DType::I32, {B});
+    const ops::LogprobOutputs lp{.sampled_logprobs = f.output(DType::FP32, {B})};
+    DecodeGraphSuite suite;
+    auto run = [&] {
+        std::fill_n(pin.data(), layout.header_bytes, std::byte{});
+        const auto staged = pack_sampling_rows(layout, pin.data(), meta, work, B, 1,
+                                               {.penalties = penalties.view()}, {});
+        const auto bytes  = layout.header_bytes + staged.mask_bytes;
+        copy_bytes(meta.subspan(0, bytes), pin.span().subspan(0, bytes), f.exec);
+        penalties.prepare_penalty_slots(work, ws, f.exec);
+        return suite.run_phase({B, 1, GraphPhaseKind::SplitHead}, f.exec, [&] {
+            executor.sample_step(hidden, head, staged.batch, ops::SamplePurpose::Decode, tokens, {},
+                                 ws, f.exec, &lp);
+            executor.commit_and_sync_penalties(tokens, {}, slots, staged.batch, true, last, {}, {},
+                                               ws, f.exec);
+        });
+    };
+    REQUIRE(run());
+    suite.freeze();
+    REQUIRE(f.read<int>(last.const_memory_span()) == std::vector<int>{23, 23, 23});
+
+    auto& row                       = work[1];
+    row.sampling.temperature        = 0.5F;
+    row.sampling.top_p              = 0.4F;
+    row.sampling.presence_penalty   = 1.5F;
+    row.sampling.frequency_penalty  = 0.5F;
+    row.sampling.repetition_penalty = 2.F;
+    row.sampling.return_logprobs    = true;
+    row.reset_penalties             = true;
+    row.own_generated_tokens({5, 5});
+    row.prompt_bitmap.assign(V / 32, 0U);
+    row.prompt_bitmap[0] = 1U << 11;
+    for (auto& w : std::span(work).subspan(1)) {
+        w.has_grammar_mask = true;
+        w.grammar_mask.assign(V / 32, 0U);
+    }
+    row.grammar_mask[0]              = (1U << 5) | (1U << 11) | (1U << 17);
+    work[2].grammar_mask[0]          = 1U << 11;
+    work[2].sampling.return_logprobs = true;
+    REQUIRE_FALSE(run());
+    CHECK(suite.cached_entries() == 1);
+    CHECK(suite.head_hits() == 1);
+    CHECK(suite.cold_eager_fallbacks() == 0);
+    CHECK(f.read<int>(last.const_memory_span()) == std::vector<int>{23, 17, 11});
+    const auto probs = f.read<float>(lp.sampled_logprobs.const_memory_span());
+    // The legal logits after penalties are 1.5, 2.5, 3. Top-p licenses only the last one.
+    CHECK(probs[1] == doctest::Approx(-std::log(1 + std::exp(-1.5) + std::exp(-0.5))));
+    CHECK(probs[2] == doctest::Approx(0.0));
+}
 
 TEST_CASE("Cross-replica VTP exchanges one summary per column for every sampling output") {
     constexpr int B = 3, H = 256, rows = 12288, K = ops::kUnifiedShardSummaryCap;

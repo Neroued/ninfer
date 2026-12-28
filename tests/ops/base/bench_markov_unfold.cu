@@ -136,7 +136,8 @@ void run_markov_suite(const DeviceContext& dev, L2FlushContext& flush, const Har
         tables.push_back(make_test_weight(dev, QType::BF16, kVFull, kRank, 9001ULL + s, 0.1F, false));
     }
 
-    // Build shared drafts, prev_tokens (strided view into drafts[kStep-1, :]), live_rows, token_counts, grammar mask
+    // Build shared drafts, prev_tokens (strided view into drafts[kStep-1, :]), live_rows, grammar
+    // mask
     std::vector<int> h_drafts(kD * kMaxB);
     std::vector<int> h_prev_contig(kMaxB);
     std::vector<int> h_live(kMaxB, 1);
@@ -150,15 +151,7 @@ void run_markov_suite(const DeviceContext& dev, L2FlushContext& flush, const Har
     auto d_prev_contig = upload_vec(dev_id, h_prev_contig);
     auto d_live        = upload_vec(dev_id, h_live);
 
-    // Token counts & grammar mask (realistic sparse counts + bitmask)
-    std::vector<int> h_counts(static_cast<std::size_t>(kMaxB) * kVFull, 0);
-    for (int b = 0; b < kMaxB; ++b) {
-        for (int i = 0; i < kVFull; i += 29) {
-            h_counts[static_cast<std::size_t>(b) * kVFull + ((i + b * 7) % kVFull)] = 1 + (i % 3);
-        }
-    }
-    auto d_counts = upload_vec(dev_id, h_counts);
-
+    // Markov proposal uses the draft prefix and a shared grammar mask.
     constexpr int kMaskStride = (kVFull + 31) / 32;
     std::vector<std::uint32_t> h_mask(static_cast<std::size_t>(kD) * kMaskStride, 0xFFFFFFFFU);
     for (std::size_t i = 0; i < h_mask.size(); ++i) {
@@ -166,8 +159,8 @@ void run_markov_suite(const DeviceContext& dev, L2FlushContext& flush, const Har
     }
     auto d_mask = upload_vec(dev_id, h_mask);
 
-    std::vector<SamplingConfig> h_cfg_stoch(kMaxB);
-    std::vector<SamplingConfig> h_cfg_full(kMaxB);
+    std::vector<SamplingRowDesc> h_cfg_stoch(kMaxB);
+    std::vector<SamplingRowDesc> h_cfg_full(kMaxB);
     for (int b = 0; b < kMaxB; ++b) {
         auto& c         = h_cfg_stoch[b];
         c.temperature   = 0.8F;
@@ -181,22 +174,22 @@ void run_markov_suite(const DeviceContext& dev, L2FlushContext& flush, const Har
         f.presence_penalty     = 0.2F;
         f.frequency_penalty    = 0.1F;
         f.repetition_penalty   = 1.15F;
-        f.token_counts         = reinterpret_cast<const int*>(d_counts.data()) +
-                                 static_cast<std::int64_t>(b) * kVFull;
-        f.mask                 = {reinterpret_cast<const std::uint32_t*>(d_mask.data()),
-                                  kMaskStride, 0};
+        f.flags = SamplingRowDesc::kFlagHasMask | SamplingRowDesc::kFlagHasOutputPen |
+                  SamplingRowDesc::kFlagHasFreqPen | SamplingRowDesc::kFlagHasRepPen;
+        f.mask_slot            = 0;
         f.num_banned_tokens    = 2;
         f.banned_tokens[0]     = 2;
         f.banned_tokens[1]     = 129279;
         f.min_tokens_remaining = kD;
     }
+    auto d_greedy    = upload_vec(dev_id, std::vector<SamplingRowDesc>(kMaxB));
     auto d_cfg_stoch = upload_vec(dev_id, h_cfg_stoch);
     auto d_cfg_full  = upload_vec(dev_id, h_cfg_full);
 
     struct ModeSpec {
         const char* name;
         int cap;
-        bool use_configs;
+        bool stochastic;
         bool penalties_mask;
     };
     const std::vector<ModeSpec> modes = {
@@ -232,9 +225,9 @@ void run_markov_suite(const DeviceContext& dev, L2FlushContext& flush, const Har
 
         DeviceBuffer d_emb_tmp(dev_id, static_cast<std::size_t>(kRank) * kMaxB * 2ULL);
         DeviceBuffer d_emb_out(dev_id, static_cast<std::size_t>(kRank) * kMaxB * 2ULL);
-        DeviceBuffer d_out(dev_id, sizeof(std::int64_t) * (kSamplerCandidateCap + 1) * kMaxB);
+        DeviceBuffer d_out(dev_id, sizeof(std::int64_t) * (kMarkovProposalCandidates + 1) * kMaxB);
         const std::size_t ws_bytes = markov_logits_candidates_workspace_capacity_bytes(
-            V, kMaxB, kSamplerCandidateCap, CandidateFormat::KeysWithLse);
+            V, kMaxB, kMarkovProposalCandidates, CandidateFormat::KeysWithLse);
         DeviceBuffer d_ws(dev_id, std::max<std::size_t>(256, ws_bytes));
         WorkspaceArena ws(d_ws.span());
 
@@ -265,11 +258,16 @@ void run_markov_suite(const DeviceContext& dev, L2FlushContext& flush, const Har
                         Tensor emb_tmp_t(d_emb_tmp.span(), DType::BF16, {kRank, B});
                         Tensor emb_out_t(d_emb_out.span(), DType::BF16, {kRank, B});
                         Tensor out_t(d_out.span(), DType::I64, {width, 1, B});
-                        const SamplingConfig* cfg_ptr =
-                            !mode.use_configs
-                                ? nullptr
-                                : reinterpret_cast<const SamplingConfig*>(
-                                      mode.penalties_mask ? d_cfg_full.data() : d_cfg_stoch.data());
+                        const auto* cfg_ptr = reinterpret_cast<const SamplingRowDesc*>(
+                            mode.penalties_mask ? d_cfg_full.data()
+                            : mode.stochastic   ? d_cfg_stoch.data()
+                                                : d_greedy.data());
+                        const ShardedGrammarMaskTable masks =
+                            mode.penalties_mask
+                                ? ShardedGrammarMaskTable{reinterpret_cast<const unsigned*>(
+                                                              d_mask.data()),
+                                                          kMaskStride, 0, kD, dev_id}
+                                : ShardedGrammarMaskTable{};
                         const Tensor& draft_arg = mode.penalties_mask ? drafts_t : Tensor{};
                         const int step_arg      = mode.penalties_mask ? kStep : 0;
 
@@ -279,7 +277,7 @@ void run_markov_suite(const DeviceContext& dev, L2FlushContext& flush, const Har
                             flush.evict(stream);
                             markov_logits_candidates(base_t, prev_strided, tables[0].weight,
                                                      heads[0].weight, token_begin, kVFull, cfg_ptr,
-                                                     draft_arg, step_arg, live_t, fmt, out_t,
+                                                     masks, draft_arg, step_arg, live_t, fmt, out_t,
                                                      eout ? &emb_out_t : nullptr, ws, exec);
                             CUDA_CHECK(cudaStreamSynchronize(stream));
                             std::printf("[NCU_CASE] %s done\n", case_id);
@@ -296,16 +294,16 @@ void run_markov_suite(const DeviceContext& dev, L2FlushContext& flush, const Har
                             fused_runners.push_back(CapturedGraphRunner::capture(dev, mcfg, [&] {
                                 markov_logits_candidates(
                                     base_t, prev_strided, tables[ts].weight, heads[s].weight,
-                                    token_begin, kVFull, cfg_ptr, draft_arg, step_arg, live_t, fmt,
-                                    out_t, eout ? &emb_out_t : nullptr, ws, exec);
+                                    token_begin, kVFull, cfg_ptr, masks, draft_arg, step_arg,
+                                    live_t, fmt, out_t, eout ? &emb_out_t : nullptr, ws, exec);
                             }));
                             sep_runners.push_back(CapturedGraphRunner::capture(dev, mcfg, [&] {
                                 embedding(prev_contig, tables[ts].weight,
                                           eout ? emb_out_t : emb_tmp_t, exec);
-                                markov_logits_candidates(
-                                    base_t, eout ? emb_out_t : emb_tmp_t, heads[s].weight,
-                                    token_begin, kVFull, cfg_ptr, draft_arg, step_arg, live_t, fmt,
-                                    out_t, ws, exec);
+                                markov_logits_candidates(base_t, eout ? emb_out_t : emb_tmp_t,
+                                                         heads[s].weight, token_begin, kVFull,
+                                                         cfg_ptr, masks, draft_arg, step_arg,
+                                                         live_t, fmt, out_t, ws, exec);
                             }));
                         }
 
@@ -317,17 +315,16 @@ void run_markov_suite(const DeviceContext& dev, L2FlushContext& flush, const Har
                         //   base_logits:  V * B * 2 B    (read once)
                         //   embed_rows:   B * rank * 2 B (gathered once from embed_table)
                         //   prev_tokens:  B * 4 B + live_rows B * 4 B
-                        //   configs:      use_configs ? B * sizeof(SamplingConfig) : 0
-                        //   penalties:    penalties_mask ? (B * V * 4 B counts + (V/8) B mask) : 0
-                        //   out:          B * width * 8 B + (eout ? B * rank * 2 B : 0)
+                        //   configs:      B * sizeof(SamplingRowDesc)
+                        //   penalties:    penalties_mask ? (B * step * 4 B drafts + (V/8) B mask) :
+                        //   0 out:          B * width * 8 B + (eout ? B * rank * 2 B : 0)
                         double read_b = 2.0 * static_cast<double>(V) * kRank +
                                         2.0 * static_cast<double>(V) * B +
                                         2.0 * static_cast<double>(kRank) * B +
                                         8.0 * B;
-                        if (mode.use_configs) { read_b += static_cast<double>(B) * sizeof(SamplingConfig); }
+                        read_b += static_cast<double>(B) * sizeof(SamplingRowDesc);
                         if (mode.penalties_mask) {
-                            read_b += 4.0 * static_cast<double>(V) * B +
-                                      static_cast<double>((V + 31) / 32) * 4.0;
+                            read_b += 4.0 * step_arg * B + static_cast<double>((V + 31) / 32) * 4.0;
                         }
                         const double write_b = 8.0 * width * B + (eout ? 2.0 * kRank * B : 0.0);
                         const double tot_b   = read_b + write_b;
@@ -361,7 +358,7 @@ void run_proposal_suite(const DeviceContext& dev, L2FlushContext& flush, const B
     const auto exec  = dev.compute_view();
     constexpr int D  = 5;
     constexpr int W  = D + 1;
-    constexpr int K  = 20;
+    constexpr int K  = kMarkovProposalCandidates;
 
     const MeasureConfig mcfg{
         .cache            = CacheProtocol::ColdPerCall,
@@ -381,8 +378,8 @@ void run_proposal_suite(const DeviceContext& dev, L2FlushContext& flush, const B
             for (auto fmt : {CandidateFormat::Keys, CandidateFormat::KeysWithLse}) {
                 const int k_in = K + (fmt != CandidateFormat::Keys ? 1 : 0);
                 std::vector<std::uint64_t> h_pkeys(static_cast<std::size_t>(k_in) * B * R, 0ULL);
-                std::vector<std::uint64_t> h_tkeys(static_cast<std::size_t>(K) * W * B * R, 0ULL);
-                std::vector<SamplingConfig> h_cfgs(B);
+                std::vector<ShardSummary> targets(W * B * R);
+                std::vector<SamplingRowDesc> h_cfgs(B);
                 std::vector<int> h_pos(B, 4096), h_ext(B, D), h_live(B, 1);
                 std::vector<std::uint64_t> h_nonces(B);
                 for (int b = 0; b < B; ++b) {
@@ -399,17 +396,19 @@ void run_proposal_suite(const DeviceContext& dev, L2FlushContext& flush, const B
                             prec[i]       = pack_candidate_order_key(4.0F - 0.15F * float(i), tok);
                         }
                         for (int t = 0; t < W; ++t) {
-                            auto* trec =
-                                h_tkeys.data() + ((static_cast<std::size_t>(r) * B + b) * W + t) * K;
+                            auto& rec         = targets[(r * B + b) * W + t];
+                            rec.max_temp      = 4.F / h_cfgs[b].temperature;
+                            rec.allowed_count = K;
+                            rec.draft_score   = -INFINITY;
                             for (int i = 0; i < K; ++i) {
-                                const int tok = i * R + r;
-                                trec[i]       = pack_candidate_order_key(4.0F - 0.15F * float(i), tok);
+                                rec.keys[i] = prec[i];
+                                rec.sum_temp += std::exp(-0.15F * i / h_cfgs[b].temperature);
                             }
                         }
                     }
                 }
                 auto d_pkeys = upload_vec(dev_id, h_pkeys);
-                auto d_tkeys = upload_vec(dev_id, h_tkeys);
+
                 auto d_cfgs  = upload_vec(dev_id, h_cfgs);
                 auto d_pos   = upload_vec(dev_id, h_pos);
                 auto d_ext   = upload_vec(dev_id, h_ext);
@@ -423,7 +422,7 @@ void run_proposal_suite(const DeviceContext& dev, L2FlushContext& flush, const B
                 DeviceBuffer d_cnt(dev_id, sizeof(int) * B);
 
                 Tensor t_pkeys(d_pkeys.span(), DType::I64, {k_in, 1, B, R});
-                Tensor t_tkeys(d_tkeys.span(), DType::I64, {K, W, B, R});
+
                 Tensor t_pos(d_pos.span(), DType::I32, {B});
                 Tensor t_ext(d_ext.span(), DType::I32, {B});
                 Tensor t_live(d_live.span(), DType::I32, {B});
@@ -433,7 +432,7 @@ void run_proposal_suite(const DeviceContext& dev, L2FlushContext& flush, const B
                 Tensor t_probs(d_probs.span(), DType::FP32, {K, D, B});
                 Tensor t_lic(d_lic.span(), DType::I32, {W, B});
                 Tensor t_cnt(d_cnt.span(), DType::I32, {B});
-                const auto* cfg_ptr = reinterpret_cast<const SamplingConfig*>(d_cfgs.data());
+                const auto* cfg_ptr = reinterpret_cast<const SamplingRowDesc*>(d_cfgs.data());
 
                 // Prime all D columns so accept sees valid proposals
                 for (int s = 0; s < D; ++s) {
@@ -441,6 +440,17 @@ void run_proposal_suite(const DeviceContext& dev, L2FlushContext& flush, const B
                                                t_drafts, t_ids, t_probs, exec);
                 }
                 CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+
+                std::vector<int> proposals(D * B);
+                d_drafts.copy_to_host(proposals.data(), d_drafts.size());
+                for (int b = 0; b < B; ++b) {
+                    for (int t = 0; t < D; ++t) {
+                        const int id                                    = proposals[b * D + t];
+                        targets[((id % R) * B + b) * W + t].draft_score = 4.F - 0.15F * (id / R);
+                    }
+                }
+                auto d_tkeys = upload_vec(dev_id, targets);
+                Tensor t_tkeys(d_tkeys.span(), DType::I64, {kShardSummaryI64Words, W, B, R});
 
                 char pcase[64];
                 std::snprintf(pcase, sizeof(pcase), "proposal_B%d_R%d_%s", B, R,
@@ -459,10 +469,10 @@ void run_proposal_suite(const DeviceContext& dev, L2FlushContext& flush, const B
                     sample_proposal_candidates(t_pkeys, fmt, cfg_ptr, t_pos, t_nonce, 2, t_live,
                                                t_drafts, t_ids, t_probs, exec);
                 });
-                const auto st_acc = measure_op(dev, mcfg, flush, [&] {
-                    accept_vocabulary_candidates_exact(t_tkeys, cfg_ptr, t_drafts, t_ids, t_probs,
-                                                       t_ext, t_pos, t_nonce, t_lic, t_cnt, {},
-                                                       t_live, exec);
+                const auto st_acc  = measure_op(dev, mcfg, flush, [&] {
+                    verify_accept_from_summaries(t_tkeys, cfg_ptr, t_drafts, t_ids, t_probs, t_ext,
+                                                  t_pos, t_nonce, t_lic, t_cnt, {}, t_live, {},
+                                                  exec);
                 });
 
                 const bool gate_applies = (B <= 16 && R <= 2);

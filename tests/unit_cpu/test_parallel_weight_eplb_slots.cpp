@@ -1,7 +1,7 @@
 #include <doctest.h>
 
 #include "common/parallel_weights.h"
-#include "common/coupled_vocab.h"
+#include "common/step_meta.h"
 #include "ninfer/core/memory_planner.h"
 
 #include <array>
@@ -160,26 +160,69 @@ TEST_CASE("An EP rank without primaries allocates writable expert slots with zer
     CHECK(layout.tensors[0].copies.empty());
 }
 
-TEST_CASE("Markov proposal masks use local shards and exclude target token counts") {
-    using Executor = models::common::CoupledVocabExecutor;
-    std::array<std::uint32_t, 40> words{};
-    Executor::MarkovMasks masks;
-    masks.receive.data  = words.data();
-    masks.receive.ne[0] = 4;
-    ops::SamplingConfig cfg;
-    int count              = 0;
-    cfg.token_counts       = &count;
-    cfg.presence_penalty   = 1;
-    cfg.repetition_penalty = 2;
-    cfg.seed               = 71;
-    const auto p           = masks.bind(cfg, 1, 128);
-    CHECK(!p.token_counts);
-    CHECK(p.seed == 71);
-    CHECK(p.mask.words == words.data() + 20);
-    CHECK(p.mask.stride == 4);
-    CHECK(p.mask.vocab_begin == 128);
-    CHECK(p.presence_penalty == 0);
-    CHECK(p.repetition_penalty == 1);
+TEST_CASE("Peer sampling metadata packs full and sharded masks by active column") {
+    using namespace models::common;
+    using Row = ops::SamplingRowDesc;
+    // Two physical peers per replica, with room for three columns per row.
+    const auto layout = StepMetaLayout::build(2, 3, 193, 128, 128, 4);
+    REQUIRE(layout.max_eff_batch == 8);
+    CHECK(layout.sampling_descs_off % alignof(Row) == 0);
+    CHECK(layout.decision_begin_off <= layout.sampling_descs_off);
+    CHECK(layout.all_positions_off >= layout.sampling_descs_off + 8 * sizeof(Row));
+    CHECK(layout.all_nonces_off >= layout.all_positions_off + 8 * sizeof(std::int32_t));
+    CHECK(layout.all_live_rows_off >= layout.all_nonces_off + 8 * sizeof(std::uint64_t));
+    CHECK(layout.all_valid_cols_off >= layout.all_live_rows_off + 8 * sizeof(std::int32_t));
+    CHECK(layout.grammar_masks_off >= layout.all_valid_cols_off + 8 * sizeof(std::int32_t));
+    REQUIRE(layout.total_bytes >= layout.grammar_masks_off + 24 * 4 * sizeof(std::uint32_t));
+
+    std::vector<std::uint32_t> staging(layout.total_bytes / sizeof(std::uint32_t), 0xFFFFFFFFU);
+    auto* base = reinterpret_cast<const std::byte*>(staging.data());
+    MemorySpan storage{reinterpret_cast<std::byte*>(staging.data()), layout.total_bytes,
+                       MemoryKind::Cpu, -1};
+    const auto batch = layout.sampling_view(storage, 1, 2, {});
+    CHECK(batch.rows_local_dev == batch.rows_all_dev + 2);
+    CHECK(batch.positions_all.ne[0] == 4);
+    CHECK(batch.positions_local.data == static_cast<std::int32_t*>(batch.positions_all.data) + 2);
+    CHECK(batch.nonces_local.data == static_cast<std::uint64_t*>(batch.nonces_all.data) + 2);
+    CHECK(batch.live_rows_local.data == static_cast<std::int32_t*>(batch.live_rows_all.data) + 2);
+    CHECK(batch.valid_columns_all.ne[0] == 4);
+    CHECK(batch.masks.total_cols == 24);
+    const auto local = StepMetaLayout::build(2, 3, 193, 128, 128).sampling_view(storage, 2, 2, {});
+    CHECK(local.rows_local_dev == local.rows_all_dev);
+    CHECK(local.positions_all.ne[0] == 2);
+    auto* words = staging.data() + layout.grammar_masks_off / sizeof(std::uint32_t);
+    const std::array full{0U, 1U, 2U, 3U, 4U, 5U, 1U, 7U, 8U, 9U, 10U, 11U, 12U, 0U};
+    const std::array sliced{15U, 16U, 1U, 0U};
+    Row first{}, second{};
+    std::int32_t cols = 0;
+    pack_compact_grammar_mask_row(layout, first, full, 2, words, cols);
+    CHECK(first.mask_slot == 0);
+    CHECK((first.flags & Row::kFlagHasMask) != 0);
+    pack_compact_grammar_mask_row(layout, second, sliced, 1, words, cols, 4);
+    CHECK(second.mask_slot == 2);
+    REQUIRE(cols == 3);
+    const auto table = layout.mask_table(base, cols, 7);
+    CHECK(table.device_id == 7);
+    CHECK(table.total_cols == 3);
+    CHECK(table.vocab_origin == 128);
+    REQUIRE(table.stride_words == 4);
+    REQUIRE(table.words == words);
+    CHECK(std::ranges::equal(std::span(table.words, 12),
+                             std::array{4U, 5U, 1U, 0U, 11U, 12U, 0U, 0U, 15U, 16U, 1U, 0U}));
+    second.flags |= Row::kFlagWantLogprobs;
+    pack_compact_grammar_mask_row(layout, second, {}, 1, words, cols);
+    CHECK(second.mask_slot == -1);
+    CHECK(second.flags == Row::kFlagWantLogprobs);
+    CHECK(cols == 3);
+    for (int i = 0; i < 7; ++i) {
+        pack_compact_grammar_mask_row(layout, second, full, 2, words, cols);
+        pack_compact_grammar_mask_row(layout, second, sliced, 1, words, cols, 4);
+    }
+    CHECK(cols == 24);
+    CHECK(second.mask_slot == 23);
+    CHECK_THROWS_AS(pack_compact_grammar_mask_row(layout, second, sliced, 1, words, cols, 4),
+                    std::length_error);
+    CHECK(layout.mask_table(base, 0, 7).empty());
 }
 
 TEST_CASE("EPLB complete matrix payloads include every fixed-stride plane") {

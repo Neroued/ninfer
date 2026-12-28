@@ -154,6 +154,7 @@ ninfer_add_unit_test(test_linear_cost_model
 
 ninfer_add_unit_test(test_glm5next_foundation
   SOURCES test_glm5next_foundation.cpp
+          "${PROJECT_SOURCE_DIR}/src/models/common/step_meta_layout.cpp"
           "${PROJECT_SOURCE_DIR}/src/models/glm5next/config.cpp"
           "${PROJECT_SOURCE_DIR}/src/models/glm5next/sharding.cpp"
           "${PROJECT_SOURCE_DIR}/src/models/glm5next/context_schema.cpp"
@@ -180,6 +181,7 @@ ninfer_add_unit_test(test_exl3_slice
 
 ninfer_add_unit_test(test_parallel_weight_eplb_slots
   SOURCES test_parallel_weight_eplb_slots.cpp
+          "${PROJECT_SOURCE_DIR}/src/models/common/step_meta_layout.cpp"
   PRIVATE_INCLUDES "${PROJECT_SOURCE_DIR}/src/models"
   LIBS ninfer_artifact ninfer_weight_meta ninfer_model_contract
 )

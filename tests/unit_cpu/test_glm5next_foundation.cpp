@@ -1,6 +1,6 @@
 #include <doctest.h>
 
-#include "common/coupled_vocab.h"
+#include "common/step_meta.h"
 #include "common/memory_setup.h"
 #include "glm5next/config.h"
 #include "glm5next/context_schema.h"
@@ -1786,40 +1786,119 @@ TEST_CASE("GLM5Next accounts for inline decision graphs in each speculative buck
     }
 }
 
-TEST_CASE("Coupled vocabulary sampling scope is shared by all replicas, including zero source") {
-    using models::common::CoupledVocabExecutor;
-    using enum models::common::SamplingConfigScope;
+TEST_CASE("Vocabulary peers preserve rank order and share one penalty slot per replica row") {
+    using namespace ninfer::models::common;
+    model::ParallelConfig pc;
+    pc.dp_size       = 8;
+    pc.tp_size       = 2;
+    pc.vocab_tp_size = 8;
+    auto topo        = model::build_topology(pc);
+    for (auto rank : {8U, 9U}) {
+        const auto peers = resolve_vtp_peer_replicas(topo, rank);
+        CHECK(peers.peer_dp_ranks == std::vector<unsigned>{4, 4, 5, 5, 6, 6, 7, 7});
+        CHECK(peers.distinct_dp_ranks == std::vector<unsigned>{4, 5, 6, 7});
+        CHECK(peers.peer_replica_ordinal == std::vector<unsigned>{0, 0, 1, 1, 2, 2, 3, 3});
+        CHECK(peers.is_replica_token_authority == (rank == 8U));
+    }
+    pc.tp_size  = 1;
+    pc.pcp_size = 2;
+    topo        = model::build_topology(pc);
+    CHECK_FALSE(resolve_vtp_peer_replicas(topo, 1).is_replica_token_authority);
+    pc.pcp_size   = 1;
+    topo          = model::build_topology(pc);
+    const auto dp = resolve_vtp_peer_replicas(topo, 5);
+    CHECK(dp.distinct_dp_ranks == std::vector<unsigned>{0, 1, 2, 3, 4, 5, 6, 7});
+    CHECK(dp.peer_replica_ordinal == dp.distinct_dp_ranks);
+    CHECK(dp.is_replica_token_authority);
 
-    model::CollectiveEnvelope envelope;
-    envelope.replica_commands.resize(2);
-    envelope.replica_commands.front().mode = model::StepMode::ZeroSource;
-    auto& peer      = envelope.replica_commands.back();
-    peer.replica_id = 1;
-    peer.mode       = model::StepMode::Decode;
-    peer.work.resize(2);
-    for (auto& row : peer.work) { row.kind = model::SequenceWorkKind::Decode; }
+    pc.vocab_tp_size = 1;
+    const auto local = resolve_vtp_peer_replicas(model::build_topology(pc), 5);
+    CHECK(local.peer_dp_ranks == std::vector<unsigned>{5});
+    CHECK(local.distinct_dp_ranks == local.peer_dp_ranks);
+    CHECK(local.peer_replica_ordinal == std::vector<unsigned>{0});
+    // 65 tokens occupy three words per plane. Four replicas, each with 17 slots.
+    CHECK(ShardedPenaltyState::device_bytes(17, 4, 65) == 68 * (24 + 130));
+    CHECK(ShardedPenaltyState::device_bytes(17, 4, 65, false) == 68 * 24);
+}
 
-    CHECK(CoupledVocabExecutor::resolve_scope(envelope, false, false, false) == Portable);
-    CHECK(CoupledVocabExecutor::resolve_scope(envelope, true, false, false) == RankLocal);
-    CHECK(CoupledVocabExecutor::resolve_scope(envelope, false, true, false) == RankLocal);
+TEST_CASE("Decision sets distinguish peer grammar waits from local requests and split heads") {
+    using namespace ninfer::models::common;
+    constexpr std::array served{2U, 3U, 4U, 5U};
+    model::CollectiveEnvelope env;
+    for (auto id : {5U, 4U, 3U, 2U, 1U}) {
+        auto& cmd      = env.replica_commands.emplace_back();
+        cmd.replica_id = id;
+        cmd.mode       = model::StepMode::SpeculativeVerify;
+        if (id == 4) {
+            cmd.mode = model::StepMode::ZeroSource;
+        } else {
+            auto& row            = cmd.work.emplace_back();
+            row.kind             = model::SequenceWorkKind::SpecVerify;
+            row.has_grammar_mask = id != 3;
+        }
+    }
+    CHECK_FALSE(env.replica_commands[2].needs_local_decision());
+    CHECK(vtp_expected_decision_replicas(env, served, false) == std::vector<unsigned>{2, 5});
+    CHECK(vtp_expected_decision_replicas(env, served, true).empty());
+    for (auto& cmd : env.replica_commands) {
+        if (!cmd.work.empty()) cmd.mode = model::StepMode::Decode;
+        cmd.split_head_decision = true;
+    }
+    CHECK(vtp_expected_decision_replicas(env, served, true) == std::vector<unsigned>{2, 3, 4, 5});
+    env.replica_commands[1].mode = model::StepMode::Idle;
+    CHECK(vtp_expected_decision_replicas(env, served, true) == std::vector<unsigned>{2, 3, 5});
+}
 
-    auto& row                = peer.work.back();
-    row.sampling.temperature = 0.7F;
-    row.sampling.top_k       = 32;
-    const auto scope = [&] {
-        return CoupledVocabExecutor::resolve_scope(envelope, false, false, true);
-    };
-    CHECK(scope() == Portable);
-    row.min_tokens_remaining     = 3;
-    row.sampling.return_logprobs = true;
-    CHECK(scope() == Portable);
+TEST_CASE("Sampling descriptors preserve unclipped and wide support and isolate penalty flags") {
+    using ninfer::models::common::build_sampling_row_desc;
+    using Row = ops::SamplingRowDesc;
+    model::SequenceStepWork w;
+    auto& s           = w.sampling;
+    const auto greedy = build_sampling_row_desc(w, -1, -1);
+    CHECK(greedy.is_pure_greedy_fast());
+    CHECK(greedy.flags == 0);
+    CHECK(greedy.penalty_slot == -1);
+    s.temperature = 0.8F;
+    s.top_k       = -1;
+    s.top_p       = 1.2F;
+    s.min_p       = -1;
+    CHECK(build_sampling_row_desc(w, -1, -1).is_unclipped_stochastic());
 
-    SUBCASE("deferred grammar mask") { row.has_grammar_mask = true; }
-    SUBCASE("packed grammar words") { row.grammar_mask = {1U}; }
-    SUBCASE("presence penalty") { row.sampling.presence_penalty = -0.25F; }
-    SUBCASE("frequency penalty") { row.sampling.frequency_penalty = 0.5F; }
-    SUBCASE("repetition penalty") { row.sampling.repetition_penalty = 1.1F; }
-    CHECK(scope() == RankLocal);
+    s.top_k              = 1000;
+    s.top_p              = 0.8F;
+    s.min_p              = 0.1F;
+    s.seed               = 0x123456789abcdef0ULL;
+    s.repetition_penalty = 1.3F;
+    CHECK(build_sampling_row_desc(w, 7, -1).flags == Row::kFlagHasRepPen);
+    s.presence_penalty = -0.5F;
+    CHECK(build_sampling_row_desc(w, 7, -1).flags ==
+          (Row::kFlagHasRepPen | Row::kFlagHasOutputPen));
+    s.presence_penalty     = 0;
+    s.frequency_penalty    = 0.25F;
+    s.return_logprobs      = true;
+    s.top_logprobs         = 100;
+    s.stop_token_ids       = {-1, 7, 9, 9, 20, 21, 22, 23, 24, 25};
+    w.min_tokens_remaining = 3;
+    constexpr std::array<TokenId, 2> eos{7, 10};
+    const auto desc = build_sampling_row_desc(w, 17, 0, true, true, eos);
+    CHECK(desc.temperature == s.temperature);
+    CHECK(desc.top_k == 1000);
+    CHECK(desc.top_p == s.top_p);
+    CHECK(desc.min_p == s.min_p);
+    CHECK(desc.seed == s.seed);
+    CHECK(desc.repetition_penalty == s.repetition_penalty);
+    CHECK(desc.frequency_penalty == s.frequency_penalty);
+    CHECK(desc.penalty_slot == 17);
+    CHECK(desc.mask_slot == 0);
+    CHECK(desc.logprob_top_k == ops::kMaxTopLogprobs);
+    CHECK(desc.min_tokens_remaining == 3);
+    CHECK(desc.flags ==
+          (Row::kFlagHasFreqPen | Row::kFlagHasOutputPen | Row::kFlagHasRepPen | Row::kFlagHasMask |
+           Row::kFlagWantLogprobs | Row::kFlagTop1Prob | Row::kFlagRejectAtExtent));
+    REQUIRE(desc.num_banned_tokens == Row::kMaxBannedTokens);
+    CHECK(std::ranges::equal(desc.banned_tokens, std::array{7, 10, 9, 20, 21, 22, 23, 24}));
+    s.ignore_eos = true;
+    CHECK(build_sampling_row_desc(w, 17, -1).num_banned_tokens == 0);
 }
 
 TEST_CASE("Coupled decode plans and dispatch agree on every captured width and batch") {

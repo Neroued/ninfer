@@ -4,6 +4,7 @@
 #include "ninfer/core/device.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/model/contract.h"
+#include "ninfer/model/topology.h"
 #include "ninfer/ops/sampling.h"
 
 #include <array>
@@ -19,34 +20,54 @@ inline constexpr std::size_t align_up(std::size_t n, std::size_t a) noexcept {
 }
 
 inline constexpr std::int32_t kMaxGraphWidth  = 8;
-inline constexpr std::int32_t kMaxTopLogprobs = ops::kSamplerCandidateCap; // 20
+inline constexpr std::int32_t kMaxTopLogprobs = ops::kMaxTopLogprobs;
+
+// Device views shared by the projection, summary reduction and local sampler.
+// All-peer tensors have B * peers entries. Local tensors refer to B of those.
+struct SamplingBatchView {
+    const ops::SamplingRowDesc* rows_all_dev   = nullptr;
+    const ops::SamplingRowDesc* rows_local_dev = nullptr;
+    ops::ShardedPenaltyTable penalties{};
+    ops::ShardedGrammarMaskTable masks{};
+    Tensor positions_all, positions_local;
+    Tensor nonces_all, nonces_local;
+    Tensor live_rows_all, live_rows_local;
+    Tensor valid_columns_all;
+};
 
 // Fixed per-step Device metadata layout.
 // Body-immutable fields precede `decision_begin_off`; decision-mutable fields
-// (live_rows, extents, valid_cols, sampling_cfgs, compact grammar_masks) sit contiguously
+// (live_rows, extents, valid_cols, peer descriptors, compact grammar_masks) sit contiguously
 // from `decision_begin_off` so Phase 2 (`on_decision_batch`) updates everything in 1 async DMA.
 struct StepMetaLayout {
-    std::size_t tokens_off          = 0;
-    std::size_t positions_off       = 0;
-    std::size_t prev_pos_off        = 0;
-    std::size_t rope_positions_off  = 0;
-    std::size_t prev_rope_pos_off   = 0;
-    std::size_t table_rows_off      = 0;
-    std::size_t use_gpu_prev_off    = 0;
-    std::size_t state_src_off       = 0;
-    std::size_t state_dst_off       = 0;
-    std::size_t emb_enabled_off     = 0;
-    std::size_t draft_valid_off     = 0;
-    std::size_t decision_begin_off  = 0;
-    std::size_t live_rows_off       = 0;
-    std::size_t extents_off         = 0;
-    std::size_t valid_cols_off      = 0;
-    std::size_t sampling_cfgs_off   = 0;
+    std::size_t tokens_off         = 0;
+    std::size_t positions_off      = 0;
+    std::size_t prev_pos_off       = 0;
+    std::size_t rope_positions_off = 0;
+    std::size_t prev_rope_pos_off  = 0;
+    std::size_t table_rows_off     = 0;
+    std::size_t use_gpu_prev_off   = 0;
+    std::size_t state_src_off      = 0;
+    std::size_t state_dst_off      = 0;
+    std::size_t emb_enabled_off    = 0;
+    std::size_t draft_valid_off    = 0;
+    std::size_t decision_begin_off = 0;
+    std::size_t live_rows_off      = 0;
+    std::size_t extents_off        = 0;
+    std::size_t valid_cols_off     = 0;
+    // Peer-major [batch, vtp_peer_count] with the active padded batch as stride.
+    std::size_t sampling_descs_off  = 0;
+    std::size_t all_positions_off   = 0;
+    std::size_t all_nonces_off      = 0;
+    std::size_t all_live_rows_off   = 0;
+    std::size_t all_valid_cols_off  = 0;
     std::size_t header_bytes        = 0;
     std::size_t grammar_masks_off   = 0;
     std::size_t total_bytes         = 0;
     std::size_t decision_bytes      = 0; // total_bytes - decision_begin_off
     std::int32_t max_batch          = 0;
+    std::int32_t vtp_peer_count     = 1;
+    std::int32_t max_eff_batch      = 0;
     std::int32_t max_w              = 0;
     std::int32_t mask_words         = 0; // Full-vocab words: ceil(vocab / 32)
     std::int32_t shard_word_begin   = 0; // vocab_shard_begin / 32
@@ -56,15 +77,24 @@ struct StepMetaLayout {
     [[nodiscard]] static StepMetaLayout build(std::int32_t max_b, std::int32_t max_width,
                                               std::int32_t vocab_size,
                                               std::int32_t vocab_shard_begin,
-                                              std::int32_t vocab_shard_rows);
+                                              std::int32_t vocab_shard_rows,
+                                              std::int32_t vtp_peer_count = 1);
+    [[nodiscard]] ops::ShardedGrammarMaskTable mask_table(const std::byte* dev_base,
+                                                          std::int32_t total_cols,
+                                                          std::int32_t device_id) const noexcept;
+    // Bind the full mask capacity for replay, even when the capture batch is unmasked.
+    [[nodiscard]] SamplingBatchView sampling_view(MemorySpan meta, std::int32_t batch,
+                                                  std::uint32_t vtp_rank,
+                                                  const ops::ShardedPenaltyTable& penalties) const;
 };
 
-// Deterministic byte offsets inside GpuStepContext::output_staging for tokens, counts, and logprobs.
+// Deterministic byte offsets inside GpuStepContext::output_staging for tokens, counts, and
+// logprobs.
 struct OutputStagingLayout {
-    std::int32_t rows   = 0;
-    std::int32_t width  = 1;
-    bool has_counts     = false;
-    bool has_logprobs   = false;
+    std::int32_t rows     = 0;
+    std::int32_t width    = 1;
+    bool has_counts       = false;
+    bool has_logprobs     = false;
     std::int32_t top_lp_k = 0;
 
     std::size_t tok_off     = 0;
@@ -84,32 +114,66 @@ struct OutputStagingLayout {
                                                      std::int32_t top_lp_k) noexcept;
 };
 
-class PenaltySeedStaging {
+// Physical peers follow collective order. Penalty slots and decision batches
+// instead use distinct replicas, even when several peers compute the same rows.
+struct VtpPeerTopology {
+    std::vector<std::uint32_t> peer_dp_ranks;
+    std::vector<std::uint32_t> distinct_dp_ranks;
+    std::vector<std::uint32_t> peer_replica_ordinal;
+    bool is_replica_token_authority = false;
+};
+
+[[nodiscard]] VtpPeerTopology resolve_vtp_peer_replicas(const model::ExecutionTopology& topo,
+                                                        std::uint32_t rank);
+
+[[nodiscard]] std::vector<std::uint32_t>
+vtp_expected_decision_replicas(const model::CollectiveEnvelope& env,
+                               std::span<const std::uint32_t> distinct_dp_ranks,
+                               bool is_split_head);
+
+// One group-local shard per rank. Resets, history seeding, sampling and commit
+// must be ordered on the same stream. The owner drains it before destruction.
+class ShardedPenaltyState {
 public:
     static constexpr std::size_t kChunkTokens = 16384;
-    static constexpr std::size_t kSlots = 2;
-    static constexpr std::size_t kChunkBytes = kChunkTokens * sizeof(std::int32_t);
+    static constexpr std::size_t kChunkBytes  = kChunkTokens * sizeof(std::int32_t);
 
-    PenaltySeedStaging(const DeviceContext& ctx, std::size_t max_rows,
-                       std::uint32_t token_domain, std::uint32_t row_width);
+    ShardedPenaltyState(const DeviceContext& ctx, std::int32_t max_seqs_per_replica,
+                        std::int32_t vtp_replicas, std::int32_t shard_begin,
+                        std::int32_t shard_rows, bool enable_output_counts = true);
 
-    void prepare_penalty_rows(std::span<const model::SequenceStepWork> rows, MemorySpan counts,
-                              std::vector<bool>& row_penalties_zeroed, WorkspaceArena& ws,
-                              const ExecutionView& exec);
+    [[nodiscard]] static std::size_t device_bytes(std::int32_t max_seqs_per_replica,
+                                                  std::int32_t vtp_replicas,
+                                                  std::int32_t shard_rows,
+                                                  bool enable_output_counts = true) noexcept;
+    [[nodiscard]] std::size_t pinned_bytes() const noexcept;
+
+    [[nodiscard]] ops::ShardedPenaltyTable view() const noexcept { return table_; }
+
+    // Reset all state after graph warmup. Normal row reuse is driven by reset_penalties.
+    void clear(const ExecutionView& exec);
+    void prepare_penalty_slots(std::span<const model::SequenceStepWork> rows, WorkspaceArena& ws,
+                               const ExecutionView& exec, std::uint32_t peer_replica_idx = 0);
+    void prepare_penalty_slots(const model::CollectiveEnvelope& env,
+                               std::span<const std::uint32_t> distinct_dp_ranks, WorkspaceArena& ws,
+                               const ExecutionView& exec);
 
 private:
-    struct Rebuild {
-        std::uint32_t table_row;
-        std::span<const TokenId> history;
-        std::size_t seed_count;
+    struct Upload {
+        PinnedHostBuffer host;
+        CompletionEvent copied;
+        bool in_use = false;
     };
-    std::uint32_t token_domain_;
-    std::uint32_t row_width_;
-    std::vector<Rebuild> rebuilds_;
-    std::array<PinnedHostBuffer, kSlots> pinned_;
-    std::array<CompletionEvent, kSlots> events_;
-    std::array<bool, kSlots> slot_in_use_{};
-    std::size_t next_slot_ = 0;
+
+    Upload& acquire_upload();
+    static void upload(Upload& src, MemorySpan dst, const ExecutionView& exec);
+
+    std::int32_t max_seqs_;
+    DeviceBuffer storage_;
+    ops::ShardedPenaltyTable table_;
+    std::vector<bool> slot_zeroed_;
+    std::array<Upload, 2> uploads_;
+    std::size_t next_upload_ = 0;
 };
 
 struct EnvelopeSyncInfo {
@@ -117,8 +181,6 @@ struct EnvelopeSyncInfo {
     bool domain_use_graph      = true;
     bool domain_is_spec        = false;
     bool domain_any_ragged     = false;
-    bool domain_any_ms         = false;
-    bool domain_any_lp         = false;
     bool domain_any_split_head = false;
     std::int32_t max_tokens    = 0;
     std::int32_t max_batch     = 0;
@@ -132,15 +194,20 @@ struct EnvelopeSyncInfo {
 [[nodiscard]] EnvelopeSyncInfo analyze_envelope_sync(const model::CollectiveEnvelope* envelope,
                                                      bool is_coupled_dp) noexcept;
 
-// G-02: Compact shard-local grammar mask packer.
-// Slices active columns (cols_per_row) of constrained rows to [shard_word_begin, shard_word_end)
-// contiguously into dst_pinned_words and sets scfg.mask.{words, stride, vocab_begin}.
-// Supports both full-vocab (mask_word_begin == 0) and pre-sharded masks from DistributedExecutionDriver.
-[[nodiscard]] std::size_t pack_compact_grammar_mask_row(
-    const StepMetaLayout& layout, const std::byte* fixed_meta_dev_base,
-    ops::SamplingConfig& scfg, std::span<const std::uint32_t> full_mask, std::int32_t active_cols,
-    std::uint32_t* dst_pinned_words, std::size_t& compact_words_cursor,
-    std::uint32_t mask_word_begin = 0U);
+// Include model EOS IDs before request-specific stop IDs for minimum-length bans.
+[[nodiscard]] ops::SamplingRowDesc
+build_sampling_row_desc(const model::SequenceStepWork& w, std::int32_t penalty_slot,
+                        std::int32_t mask_slot, bool want_top1_prob = false,
+                        bool reject_at_extent                  = false,
+                        std::span<const TokenId> eos_token_ids = {}) noexcept;
+
+// Pack active columns into the local shard. Both mask_slot and the cursor are
+// measured in columns. Source words may be full-vocabulary or already sharded.
+void pack_compact_grammar_mask_row(const StepMetaLayout& layout, ops::SamplingRowDesc& desc,
+                                   std::span<const std::uint32_t> mask, std::int32_t active_cols,
+                                   std::uint32_t* dst_pinned_words,
+                                   std::int32_t& compact_cols_cursor,
+                                   std::uint32_t mask_word_begin = 0U);
 
 [[nodiscard]] model::TokenLogprob unpack_token_logprob(const model::SequenceStepWork& w,
                                                        const OutputStagingLayout& sl,

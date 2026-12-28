@@ -196,9 +196,9 @@ struct Fixture {
     }
 };
 
-TEST_CASE("Cross-replica VTP exchanges one list of keys per column for all sampling formats") {
-    constexpr int B = 3, H = 256, rows = 12288, K = ops::kSamplerCandidateCap;
-    using enum ops::CandidateFormat;
+TEST_CASE("Cross-replica VTP exchanges one summary per column for every sampling output") {
+    constexpr int B = 3, H = 256, rows = 12288, K = ops::kUnifiedShardSummaryCap;
+    using Row = ops::SamplingRowDesc;
     for (const auto ranks : {2U, 4U}) {
         Fixture f;
         const int domain = rows * static_cast<int>(ranks);
@@ -215,7 +215,7 @@ TEST_CASE("Cross-replica VTP exchanges one list of keys per column for all sampl
                 rows, H, [&](int v, int h) { return score(v + static_cast<int>(r) * rows, h); }));
         }
         std::vector<std::uint16_t> inputs(H * B * ranks);
-        std::vector<ops::SamplingConfig> configs(B * ranks);
+        std::vector<Row> configs(B * ranks);
         for (int i = 0; i < static_cast<int>(configs.size()); ++i) {
             inputs[i * H + i]        = bf16(1);
             auto& cfg                = configs[i];
@@ -228,15 +228,17 @@ TEST_CASE("Cross-replica VTP exchanges one list of keys per column for all sampl
             cfg.banned_tokens[0]     = (i % static_cast<int>(ranks)) * rows;
         }
         Tensor hidden(f.upload(inputs), DType::BF16, {H, B * static_cast<int>(ranks)});
-        auto* dev_cfg = reinterpret_cast<const ops::SamplingConfig*>(f.upload(configs).data);
-        Tensor pos(f.upload(std::array{11, 13, 17}), DType::I32, {B});
-        Tensor valid(f.upload(std::array{1, 1, 1}), DType::I32, {B});
-        Tensor drafts(f.upload(std::array{7, 8, 9}), DType::I32, {B});
-        for (auto format : {Keys, KeysWithLse, KeysWithLogprobLse}) {
+        const int eff = B * static_cast<int>(ranks);
+        std::vector<int> positions(eff);
+        for (int i = 0; i < eff; ++i) positions[i] = 11 + i;
+        Tensor pos(f.upload(positions), DType::I32, {eff});
+        Tensor valid(f.upload(std::vector<int>(eff, 1)), DType::I32, {eff});
+        for (auto flags : {0U, Row::kFlagTop1Prob, Row::kFlagWantLogprobs}) {
             CAPTURE(ranks);
-            CAPTURE(static_cast<int>(format));
+            CAPTURE(flags);
+            for (auto& row : configs) row.flags = flags;
+            const auto* dev_cfg = reinterpret_cast<const Row*>(f.upload(configs).data);
             SimulatedVtp group(ranks);
-            const int width = K + (format == Keys ? 0 : 1);
             const CoupledVocabConfig base{.vocab_size   = domain,
                                           .shard_rows   = rows,
                                           .vtp_size     = ranks,
@@ -261,24 +263,25 @@ TEST_CASE("Cross-replica VTP exchanges one list of keys per column for all sampl
                 Tensor out = reference ? ref_ids : ids.slice(1, rank, 1);
                 Tensor p   = reference ? ref_probs : probs.slice(1, rank, 1);
                 ops::LogprobOutputs lp{.sampled_logprobs = p};
+                SamplingBatchView batch;
+                batch.rows_local_dev    = dev_cfg + rank * B;
+                batch.positions_local   = pos.slice(0, rank * B, B);
+                batch.rows_all_dev      = reference ? batch.rows_local_dev : dev_cfg;
+                batch.positions_all     = reference ? batch.positions_local : pos;
+                batch.valid_columns_all = reference ? valid.slice(0, rank * B, B) : valid;
                 CoupledVocabExecutor(cfg).sample_step(
-                    hidden.slice(1, rank * B, B), reference ? full : heads[rank],
-                    dev_cfg + rank * B, pos, {}, valid, drafts, false, ops::SamplePurpose::Decode,
-                    out, format == KeysWithLse ? p : Tensor{}, reference ? ref_ws : ws, f.exec,
-                    format == KeysWithLogprobLse ? &lp : nullptr, SamplingConfigScope::Portable);
+                    hidden.slice(1, rank * B, B), reference ? full : heads[rank], batch,
+                    ops::SamplePurpose::Decode, out, flags == Row::kFlagTop1Prob ? p : Tensor{},
+                    reference ? ref_ws : ws, f.exec,
+                    flags == Row::kFlagWantLogprobs ? &lp : nullptr);
             };
             group.run(f.exec, [&](unsigned rank) { run(rank, false); });
-            REQUIRE(group.rounds.size() == 5);
+            REQUIRE(group.rounds.size() == 2);
             CHECK(group.rounds[0].call ==
                   CollectiveCall{Collective::AllGather, DType::BF16, H * B});
-            CHECK(group.rounds[1].call == CollectiveCall{Collective::AllGather, DType::U8,
-                                                         B * sizeof(ops::SamplingConfig)});
-            for (int i : {2, 3})
-                CHECK(group.rounds[i].call == CollectiveCall{Collective::AllGather, DType::I32, B});
             const auto& last = group.rounds.back();
-            REQUIRE(last.call == CollectiveCall{Collective::AllToAll, DType::I64,
-                                                static_cast<std::size_t>(width * B)});
-            CHECK(rows * B * sizeof(std::uint16_t) > 100 * last.call.count * sizeof(std::uint64_t));
+            constexpr int width = ops::kShardSummaryI64Words;
+            REQUIRE(last.call == CollectiveCall{Collective::AllToAll, DType::I64, width * B});
             for (unsigned r = 0; r < ranks; ++r) {
                 const auto wire = f.read<std::uint64_t>(last.sends[r].span());
                 for (int col = 0; col < static_cast<int>(configs.size()); ++col) {
@@ -293,7 +296,7 @@ TEST_CASE("Cross-replica VTP exchanges one list of keys per column for all sampl
                 run(r, true);
                 CHECK(f.read<int>(ids.slice(1, r, 1).const_memory_span()) ==
                       f.read<int>(ref_ids.const_memory_span()));
-                if (format != Keys) {
+                if (flags != 0) {
                     const auto got = f.read<float>(probs.slice(1, r, 1).const_memory_span());
                     const auto ref = f.read<float>(ref_probs.const_memory_span());
                     for (int i = 0; i < B; ++i) CHECK(std::abs(got[i] - ref[i]) < 1.e-5F);
@@ -349,7 +352,7 @@ TEST_CASE("DFlash2 exchanges masked embeddings and distributed BF16 or FP8 row p
     zero_device_bytes_kernel_async(ring, f.exec);
     const Tensor offsets(f.upload(std::array<std::int64_t, 1>{0}), DType::I64, {1});
     const auto sampling =
-        f.upload(std::array{ops::SamplingConfig{.temperature = 0.6F, .seed = 19}});
+        f.upload(std::array{ops::SamplingRowDesc{.temperature = 0.6F, .seed = 19}});
     std::array<DFlashProposeInput, 2> inputs;
     for (int r = 0; r < 2; ++r) {
         auto& in            = inputs[r];
@@ -359,7 +362,7 @@ TEST_CASE("DFlash2 exchanges masked embeddings and distributed BF16 or FP8 row p
         in.live_rows        = scalar(1);
         in.state            = {ring, offsets, offsets, ring.bytes, 1};
         in.block_width      = W;
-        in.sampling_configs = reinterpret_cast<const ops::SamplingConfig*>(sampling.data);
+        in.sampling_rows    = reinterpret_cast<const ops::SamplingRowDesc*>(sampling.data);
     }
     const auto outputs = [&] {
         return DFlashProposeOutputs{
@@ -464,19 +467,134 @@ TEST_CASE("DFlash2 exchanges masked embeddings and distributed BF16 or FP8 row p
     }
 }
 
-TEST_CASE(
-    "VTP keeps pointer-bearing rows on the owner and exchanges portable verification columns") {
+TEST_CASE("Sharded penalties restore distinct peer histories and both prompt bitmap encodings") {
+    Fixture f;
+    constexpr int rows = 64, slots = 2;
+    ShardedPenaltyState state(f.device, 1, slots, 64, rows);
+    const auto table = state.view();
+    WorkspaceArena ws(f.allocate(ShardedPenaltyState::kChunkBytes));
+    constexpr std::array served{3U, 5U};
+    model::CollectiveEnvelope env;
+    for (auto replica : {5U, 3U, 1U}) {
+        auto& cmd                     = env.replica_commands.emplace_back();
+        cmd.replica_id                = replica;
+        cmd.mode                      = model::StepMode::Prefill;
+        auto& w                       = cmd.work.emplace_back();
+        w.reset_penalties             = true;
+        w.table_row                   = 0;
+        w.sampling.frequency_penalty  = 0.25F;
+        w.sampling.repetition_penalty = 1.2F;
+        if (replica == 3) {
+            w.prompt_bitmap = {7, 8, 0x80000001U, 3, 4};
+            std::vector<TokenId> tokens(66000, 95);
+            tokens.insert(tokens.end(), {19, 64, 127, 128});
+            w.own_generated_tokens(std::move(tokens));
+        } else {
+            w.prompt_bitmap_word_begin = 2;
+            w.prompt_bitmap            = {42, 43};
+            w.own_generated_tokens({7, 65, 65, 129});
+        }
+    }
+    const auto bits = [&](std::uint32_t* plane) {
+        return f.read<std::uint32_t>({reinterpret_cast<const std::byte*>(plane),
+                                      slots * 2 * sizeof(std::uint32_t), MemoryKind::Device, 0});
+    };
+    const auto counts = [&] {
+        return f.read<std::uint16_t>({reinterpret_cast<const std::byte*>(table.output_counts),
+                                      slots * rows * sizeof(std::uint16_t), MemoryKind::Device, 0});
+    };
+    state.prepare_penalty_slots(env, served, ws, f.exec);
+    CHECK(ws.used_bytes() == 0);
+    CHECK(bits(table.prompt_bits) == std::vector<std::uint32_t>{0x80000001U, 3, 42, 43});
+    CHECK(bits(table.output_bits) == std::vector<std::uint32_t>{0x80000001U, 0x80000000U, 2, 0});
+    std::vector<std::uint16_t> expected(slots * rows);
+    expected[0] = expected[63] = 1;
+    expected[31]               = 65535;
+    expected[rows + 1]         = 2;
+    CHECK(counts() == expected);
+
+    auto& reused = env.replica_commands.front().work.front();
+    reused.own_generated_tokens({});
+    reused.prompt_bitmap                            = {11};
+    env.replica_commands[1].work[0].reset_penalties = false;
+    state.prepare_penalty_slots(env, served, ws, f.exec);
+    CHECK(bits(table.prompt_bits) == std::vector<std::uint32_t>{0x80000001U, 3, 11, 0});
+    CHECK(bits(table.output_bits) == std::vector<std::uint32_t>{0x80000001U, 0x80000000U, 0, 0});
+    expected[rows + 1] = 0;
+    CHECK(counts() == expected);
+}
+
+TEST_CASE("Only one authority per replica publishes penalty slots for replicated commits") {
+    Fixture f;
+    constexpr int rows = 64, ranks = 4, width = 3;
+    SimulatedVtp group(ranks);
+    CoupledVocabConfig cfg{.vocab_size   = rows * ranks,
+                           .shard_rows   = rows,
+                           .vtp_size     = ranks,
+                           .vtp_replicas = 2,
+                           .hidden_size  = 256,
+                           .max_batch    = 1,
+                           .max_width    = width,
+                           .vtp_group    = &group};
+    WorkspaceArena ws(f.allocate(CoupledVocabExecutor::workspace_bytes(cfg)));
+    const Tensor licensed(f.upload(std::array{2, 2, 65, 130, 195, 195}), DType::I32, {width, 2});
+    const Tensor counts(f.upload(std::array{3}), DType::I32, {1});
+    const Tensor indices(f.upload(std::array{0}), DType::I32, {1});
+    std::array<ops::SamplingRowDesc, 2> descs;
+    for (int i = 0; i < 2; ++i) {
+        descs[i].flags =
+            ops::SamplingRowDesc::kFlagHasFreqPen | ops::SamplingRowDesc::kFlagHasOutputPen;
+        descs[i].frequency_penalty = 0.25F;
+        descs[i].penalty_slot      = i;
+    }
+    const auto* device_rows = reinterpret_cast<const ops::SamplingRowDesc*>(f.upload(descs).data);
+    std::vector<ShardedPenaltyState> states;
+    for (int i = 0; i < ranks; ++i) states.emplace_back(f.device, 1, 2, i * rows, rows);
+    auto last = f.output(DType::I32, {1, ranks});
+    group.run(f.exec, [&](unsigned r) {
+        // The simulator runs each prefix repeatedly before the captured replay.
+        states[r].clear(f.exec);
+        cfg.vtp_rank    = r;
+        cfg.shard_begin = r * rows;
+        SamplingBatchView batch;
+        batch.rows_local_dev = device_rows + r / 2;
+        batch.penalties      = states[r].view();
+        Tensor last_token    = last.slice(1, r, 1);
+        CoupledVocabExecutor(cfg).commit_and_sync_penalties(licensed.slice(1, r / 2, 1), counts,
+                                                            indices, batch, r % 2 == 0, last_token,
+                                                            {}, {}, ws, f.exec);
+    });
+    REQUIRE(group.rounds.size() == 1);
+    CHECK(group.rounds.front().call ==
+          CollectiveCall{Collective::AllGather, DType::I32, width + 2});
+    CHECK(f.read<int>(last.const_memory_span()) == std::vector<int>{65, 65, 195, 195});
+    for (int r = 0; r < ranks; ++r) {
+        const auto* data = states[r].view().output_counts;
+        const auto actual =
+            f.read<std::uint16_t>({reinterpret_cast<const std::byte*>(data),
+                                   2 * rows * sizeof(std::uint16_t), MemoryKind::Device, 0});
+        std::vector<std::uint16_t> expected(2 * rows);
+        constexpr std::array offsets{2, 1, rows + 2, rows + 3};
+        constexpr std::array occurrences{2, 1, 1, 2};
+        expected[offsets[r]] = occurrences[r];
+        CHECK(actual == expected);
+    }
+}
+
+TEST_CASE("Peer grammar shards and strided drafts use the same VTP summary exchange") {
     constexpr int B = 3, H = 256, rows = 256, W = 3;
     Fixture f;
     const auto input = f.upload(std::vector<std::uint16_t>(B * W * H, bf16(1)));
     const Tensor hidden(input, DType::BF16, {H, W * B});
     const std::array heads{f.matrix(rows, H, [](int v, int h) { return v == 1 && !h ? 4 : 0; }),
                            f.matrix(rows, H, [](int v, int h) { return v == 2 && !h ? 8 : 0; })};
-    const Tensor pos(f.upload(std::array{0, 8, 4}), DType::I32, {B});
+    const Tensor pos(f.upload(std::array{0, 8, 4, 5, 2, 9}), DType::I32, {2 * B});
     const Tensor ext(f.upload(std::array{2, 1, 0}), DType::I32, {B});
-    const Tensor valid(f.upload(std::array{3, 2, 1}), DType::I32, {B});
-    const auto draft = f.upload(std::vector<int>((W - 1) * B, rows + 2));
-    const Tensor drafts(draft, DType::I32, {W - 1, B});
+    const Tensor valid(f.upload(std::array{3, 2, 1, 3, 2, 1}), DType::I32, {2 * B});
+    constexpr int target = rows + 2;
+    const auto draft =
+        f.upload(std::array{target, target, -1, target, target, -1, target, target, -1});
+    const Tensor drafts = Tensor(draft, DType::I32, {W, B}).slice(0, 0, W - 1);
     Tensor tokens = f.output(DType::I32, {W, B, 2});
     Tensor counts = f.output(DType::I32, {B, 2});
     Tensor prob   = f.output(DType::FP32, {B, 2});
@@ -495,45 +613,56 @@ TEST_CASE(
                                .max_width    = W,
                                .vtp_group    = &group};
         WorkspaceArena ws(f.allocate(CoupledVocabExecutor::workspace_bytes(cfg)));
-        std::array<ops::SamplingConfig, B * 2> params{};
+        std::array<ops::SamplingRowDesc, B * 2> params{};
+        std::array<ops::ShardedGrammarMaskTable, 2> masks{};
         if (mode == Mode::Grammar) {
-            // Only the first replica has a grammar mask. All peers must keep configs local.
-            std::vector<std::uint32_t> mask(2 * rows / 32);
-            mask[0]     = 2;
-            auto* words = reinterpret_cast<const std::uint32_t*>(f.upload(mask).data);
-            for (int i = 0; i < B; ++i) params[i].mask = {words, 2 * rows / 32, 0};
+            // The first replica allows only token 1. The second has no grammar.
+            for (int r = 0; r < 2; ++r) {
+                std::vector<std::uint32_t> mask(rows / 32);
+                if (r == 0) mask[0] = 2;
+                masks[r] = {reinterpret_cast<const std::uint32_t*>(f.upload(mask).data), rows / 32,
+                            r * rows, 1, 0};
+            }
+            for (int i = 0; i < B; ++i) {
+                params[i].flags     = ops::SamplingRowDesc::kFlagHasMask;
+                params[i].mask_slot = 0;
+            }
+        } else if (raw) {
+            for (auto& row : params) row.flags = ops::SamplingRowDesc::kFlagTop1Prob;
         }
-        const auto* configs = reinterpret_cast<const ops::SamplingConfig*>(f.upload(params).data);
+        const auto* descs = reinterpret_cast<const ops::SamplingRowDesc*>(f.upload(params).data);
         group.run(f.exec, [&](unsigned r) {
             cfg.shard_begin = r * rows;
             cfg.vtp_rank    = r;
             CoupledVocabExecutor executor(cfg);
+            SamplingBatchView batch;
+            batch.rows_all_dev    = descs;
+            batch.rows_local_dev  = descs + B * r;
+            batch.positions_all   = pos;
+            batch.positions_local = pos.slice(0, r * B, B);
+            batch.masks           = masks[r];
             Tensor out = tokens.slice(2, r, 1);
             if (verify) {
+                batch.valid_columns_all = valid;
                 Tensor n = counts.slice(1, r, 1);
-                executor.verify_and_accept(hidden, heads[r], configs + B * r, drafts, ext, pos,
-                                           valid, {}, out, n, ws, f.exec, nullptr, nullptr, false,
-                                           nullptr, SamplingConfigScope::Portable);
+                executor.verify_and_accept(hidden, heads[r], batch, drafts, ext, out, n, ws,
+                                           f.exec);
             } else {
                 out = out.view({W * B}).slice(0, 0, B);
-                executor.sample_step(hidden.slice(1, 0, B), heads[r],
-                                     raw ? nullptr : configs + B * r, pos, {}, {}, {}, false,
+                executor.sample_step(hidden.slice(1, 0, B), heads[r], batch,
                                      ops::SamplePurpose::Decode, out,
                                      raw ? prob.slice(1, r, 1) : Tensor{}, ws, f.exec);
             }
         });
+        REQUIRE(group.rounds.size() == (verify ? 3U : 2U));
+        const auto width = verify ? W : 1;
+        CHECK(group.rounds.back().call ==
+              CollectiveCall{Collective::AllToAll, DType::I64,
+                             sizeof(ops::ShardSummary) / sizeof(std::uint64_t) * width * B});
         if (verify) {
-            REQUIRE(group.rounds.size() == 5);
-            CHECK(group.rounds[3].call.count == (W - 1) * B);
-            CHECK(group.rounds.back().call == CollectiveCall{Collective::AllToAll, DType::I64,
-                                                             ops::kSamplerCandidateCap * W * B});
+            CHECK(group.rounds[1].call ==
+                  CollectiveCall{Collective::AllGather, DType::I32, (W - 1) * B});
             CHECK(f.read<int>(counts.const_memory_span()) == std::vector<int>{3, 2, 1, 3, 2, 1});
-        } else if (raw) {
-            REQUIRE(group.rounds.size() == 2);
-            CHECK(group.rounds.back().call ==
-                  CollectiveCall{Collective::AllToAll, DType::I64, 2 * B});
-        } else {
-            for (const auto& round : group.rounds) CHECK(round.call.dtype == DType::BF16);
         }
         const auto ids = f.read<int>(tokens.const_memory_span());
         for (int r = 0; r < 2; ++r) {

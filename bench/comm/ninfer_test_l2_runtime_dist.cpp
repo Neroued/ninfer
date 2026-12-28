@@ -4,7 +4,6 @@
 #include "ninfer/comm/collective.h"
 #include "ninfer/comm/pipeline_link.h"
 #include "ninfer/core/buffer.h"
-#include "cuda_bridge.h"
 #include "ninfer/core/execution_arena.h"
 #include "ninfer/core/transfer.h"
 #include "ninfer/distributed/bootstrap.h"
@@ -14,7 +13,6 @@
 #include "ninfer/distributed/mux_control_transport.h"
 #include "ninfer/net/mux.h"
 
-#include <cuda_runtime.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -217,8 +215,8 @@ int main(int argc, char** argv) {
         vtp_group->warmup(&compute_exec);
         pp_group->warmup(&pipeline_exec);
         bcli.barrier(100, 10000);
-        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(compute_exec)));
-        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(pipeline_exec)));
+        synchronize_execution(compute_exec);
+        synchronize_execution(pipeline_exec);
 
         if (rank == 0) {
             std::cout << "=== L2 Runtime Suite backend=" << vtp_group->backend_name() << " ===\n";
@@ -261,13 +259,30 @@ int main(int argc, char** argv) {
             Tensor t_h1(d_h1.span(), DType::BF16, {H, B});
             Tensor t_hw(d_hw.span(), DType::BF16, {H, W * B});
 
-            // Committed token counts & XGrammar bitmask (allow ~35% of tokens, mixed across both shards!)
-            std::vector<std::int32_t> h_counts(static_cast<std::size_t>(B) * V, 0);
+            // Seed the full table and each shard from identical committed histories.
+            std::vector<model::SequenceStepWork> work(B);
+            std::vector<ops::SamplingRowDesc> rows(B);
             for (std::int32_t b = 0; b < B; ++b) {
-                for (std::int32_t v = 0; v < V; v += 7) { h_counts[b * V + v] = (v + b) % 4; }
+                auto& row                  = work[b];
+                row.table_row              = b;
+                row.reset_penalties        = true;
+                auto& sampling             = row.sampling;
+                sampling.temperature       = b == 0 ? 0.0F : 0.75F;
+                sampling.top_k             = 12;
+                sampling.top_p             = 0.9F;
+                sampling.min_p             = 0.05F;
+                sampling.presence_penalty  = 1.2F;
+                sampling.frequency_penalty = 0.35F;
+                sampling.seed              = 1000ULL + b;
+                std::vector<TokenId> history;
+                for (int v = 0; v < V; v += 7) history.insert(history.end(), (v + b) % 4, v);
+                row.own_generated_tokens(std::move(history));
+                rows[b] = build_sampling_row_desc(row, b, b * W, true);
             }
-            DeviceBuffer d_counts(0, h_counts.size() * sizeof(std::int32_t));
-            d_counts.copy_from_host(h_counts.data(), d_counts.size());
+            ShardedPenaltyState full_state(ctx, B, 1, 0, V);
+            ShardedPenaltyState shard_state(ctx, B, 1, shard_begin, V_loc);
+            DeviceBuffer d_rows(0, B * sizeof(ops::SamplingRowDesc));
+            d_rows.copy_from_host(rows.data(), d_rows.size());
 
             std::vector<std::uint32_t> h_mask_full(static_cast<std::size_t>(B) * W * kWordsFull, 0U);
             for (std::int32_t b = 0; b < B; ++b) {
@@ -324,30 +339,19 @@ int main(int argc, char** argv) {
             Tensor t_ext(d_ext.span(), DType::I32, {B});
             Tensor t_drafts(d_drafts.span(), DType::I32, {W - 1, B});
 
-            std::vector<ops::SamplingConfig> cfg_full(B), cfg_shard(B);
-            for (std::int32_t b = 0; b < B; ++b) {
-                ops::SamplingConfig c{};
-                c.temperature       = (b == 0) ? 0.0F : 0.75F;
-                c.top_k             = 12;
-                c.top_p             = 0.9F;
-                c.min_p             = 0.05F;
-                c.presence_penalty  = 1.2F;
-                c.frequency_penalty = 0.35F;
-                c.seed              = 1000ULL + static_cast<unsigned long long>(b);
-                c.token_counts      = reinterpret_cast<const std::int32_t*>(d_counts.data()) + b * V;
-                cfg_full[b]         = c;
-                cfg_full[b].mask    = ops::SamplingMask{
-                    reinterpret_cast<const std::uint32_t*>(d_mask_full.data()) + b * W * kWordsFull,
-                    kWordsFull, 0};
-                cfg_shard[b]      = c;
-                cfg_shard[b].mask = ops::SamplingMask{
-                    reinterpret_cast<const std::uint32_t*>(d_mask_shard.data()) + b * W * kWordsShard,
-                    kWordsShard, shard_begin};
-            }
-            DeviceBuffer d_cfg_full(0, B * sizeof(ops::SamplingConfig));
-            DeviceBuffer d_cfg_shard(0, B * sizeof(ops::SamplingConfig));
-            d_cfg_full.copy_from_host(cfg_full.data(), d_cfg_full.size());
-            d_cfg_shard.copy_from_host(cfg_shard.data(), d_cfg_shard.size());
+            SamplingBatchView full_batch;
+            full_batch.rows_all_dev = full_batch.rows_local_dev =
+                reinterpret_cast<const ops::SamplingRowDesc*>(d_rows.data());
+            full_batch.positions_all = full_batch.positions_local = t_pos;
+            full_batch.live_rows_all = full_batch.live_rows_local = t_live;
+            full_batch.valid_columns_all                          = t_val1;
+            full_batch.penalties                                  = full_state.view();
+            full_batch.masks      = {reinterpret_cast<const std::uint32_t*>(d_mask_full.data()),
+                                     kWordsFull, 0, W * B, ctx.device_id()};
+            auto shard_batch      = full_batch;
+            shard_batch.penalties = shard_state.view();
+            shard_batch.masks     = {reinterpret_cast<const std::uint32_t*>(d_mask_shard.data()),
+                                     kWordsShard, shard_begin, W * B, ctx.device_id()};
 
             // Reference VTP=1 executor + Distributed VTP=2 executor
             CoupledVocabConfig v1_cfg{};
@@ -369,10 +373,14 @@ int main(int argc, char** argv) {
             v2_cfg.vtp_group          = vtp_group.get();
             CoupledVocabExecutor dist_exec(v2_cfg);
 
-            DeviceBuffer ws_ref_buf(0, CoupledVocabExecutor::workspace_bytes(v1_cfg));
-            DeviceBuffer ws_dist_buf(0, CoupledVocabExecutor::workspace_bytes(v2_cfg));
+            DeviceBuffer ws_ref_buf(0, std::max(CoupledVocabExecutor::workspace_bytes(v1_cfg),
+                                                ShardedPenaltyState::kChunkBytes));
+            DeviceBuffer ws_dist_buf(0, std::max(CoupledVocabExecutor::workspace_bytes(v2_cfg),
+                                                 ShardedPenaltyState::kChunkBytes));
             WorkspaceArena ws_ref(ws_ref_buf.span());
             WorkspaceArena ws_dist(ws_dist_buf.span());
+            full_state.prepare_penalty_slots(work, ws_ref, compute_exec);
+            shard_state.prepare_penalty_slots(work, ws_dist, compute_exec);
 
             DeviceBuffer d_tok_ref(0, B * sizeof(std::int32_t));
             DeviceBuffer d_tok_dist(0, B * sizeof(std::int32_t));
@@ -383,10 +391,10 @@ int main(int argc, char** argv) {
             Tensor t_prob_ref(d_prob_ref.span(), DType::FP32, {B});
             Tensor t_prob_dist(d_prob_dist.span(), DType::FP32, {B});
 
-            // 1a. Fast greedy unmasked path (linear_candidates Top1 -> 8 B/tok AllGather)
+            // 1a. Greedy draft head (linear_candidates Top1 -> 8 B/tok AllGather)
             ref_exec.propose_top1(t_h1, w_lm_full, t_pos, t_live, t_tok_ref, ws_ref, compute_exec);
             dist_exec.propose_top1(t_h1, w_lm_shard, t_pos, t_live, t_tok_dist, ws_dist, compute_exec);
-            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(compute_exec)));
+            synchronize_execution(compute_exec);
             std::vector<std::int32_t> tok_r(B), tok_d(B);
             d_tok_ref.copy_to_host(tok_r.data(), d_tok_ref.size());
             d_tok_dist.copy_to_host(tok_d.data(), d_tok_dist.size());
@@ -395,32 +403,25 @@ int main(int argc, char** argv) {
             }
             if (rank == 0) { std::cout << "  PASS coupled_vocab_fast_greedy_vtp2\n"; }
 
-            // 1b. Masked + Penalized + Stochastic + ZeroSource + KeysWithLse + DecodeGraphSuite (Body+Head split!)
-            ref_exec.sample_step(t_h1, w_lm_full,
-                                 reinterpret_cast<const ops::SamplingConfig*>(d_cfg_full.data()),
-                                 t_pos, t_live, t_val1, Tensor{}, false, ops::SamplePurpose::Decode,
-                                 t_tok_ref, t_prob_ref, ws_ref, compute_exec);
+            // 1b. Mixed sampling, masks, penalties and inactive rows under graph replay.
+            ref_exec.sample_step(t_h1, w_lm_full, full_batch, ops::SamplePurpose::Decode, t_tok_ref,
+                                 t_prob_ref, ws_ref, compute_exec);
 
             DecodeGraphSuite suite;
-            const DecodeGraphKey bkey{static_cast<std::uint32_t>(B), 1U,
-                                      SamplingPathKind::FastGreedy, GraphPhaseKind::SplitBody};
-            const DecodeGraphKey hkey{static_cast<std::uint32_t>(B), 1U,
-                                      SamplingPathKind::CandidateMasked, GraphPhaseKind::SplitHead};
+            const DecodeGraphKey bkey{static_cast<std::uint32_t>(B), 1U, GraphPhaseKind::SplitBody};
+            const DecodeGraphKey hkey{static_cast<std::uint32_t>(B), 1U, GraphPhaseKind::SplitHead};
             auto body_fn = [&]() {
                 // Lightweight body placeholder (e.g. token position ready)
             };
             auto head_fn = [&]() {
-                dist_exec.sample_step(
-                    t_h1, w_lm_shard,
-                    reinterpret_cast<const ops::SamplingConfig*>(d_cfg_shard.data()), t_pos,
-                    t_live, t_val1, Tensor{}, false, ops::SamplePurpose::Decode, t_tok_dist,
-                    t_prob_dist, ws_dist, compute_exec);
+                dist_exec.sample_step(t_h1, w_lm_shard, shard_batch, ops::SamplePurpose::Decode,
+                                      t_tok_dist, t_prob_dist, ws_dist, compute_exec);
             };
             for (unsigned r = 0; r < graph_rounds; ++r) {
                 (void)suite.run_phase(bkey, compute_exec, body_fn);
                 (void)suite.run_phase(hkey, compute_exec, head_fn);
             }
-            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(compute_exec)));
+            synchronize_execution(compute_exec);
             if (suite.body_hits() < graph_rounds - 1 || suite.head_hits() < graph_rounds - 1) {
                 throw std::runtime_error("DecodeGraphSuite did not hit cache on replay");
             }
@@ -449,15 +450,13 @@ int main(int argc, char** argv) {
                 h_mask_shard[loc / 32] &= ~(1U << (loc % 32));
                 d_mask_shard.copy_from_host(h_mask_shard.data(), d_mask_shard.size());
             }
-            ref_exec.sample_step(t_h1, w_lm_full,
-                                 reinterpret_cast<const ops::SamplingConfig*>(d_cfg_full.data()),
-                                 t_pos, t_live, t_val1, Tensor{}, false, ops::SamplePurpose::Decode,
-                                 t_tok_ref, t_prob_ref, ws_ref, compute_exec);
+            ref_exec.sample_step(t_h1, w_lm_full, full_batch, ops::SamplePurpose::Decode, t_tok_ref,
+                                 t_prob_ref, ws_ref, compute_exec);
             // Replay existing cached HeadDecisionGraph with mutated mask (ZERO recapture!)
             const auto misses_before = suite.head_misses();
             (void)suite.run_phase(bkey, compute_exec, body_fn);
             (void)suite.run_phase(hkey, compute_exec, head_fn);
-            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(compute_exec)));
+            synchronize_execution(compute_exec);
             if (suite.head_misses() != misses_before) {
                 throw std::runtime_error("DecodeGraphSuite recaptured unexpectedly");
             }
@@ -482,22 +481,19 @@ int main(int argc, char** argv) {
             Tensor t_lc_ref(d_lic_cnt_ref.span(), DType::I32, {B});
             Tensor t_lc_dist(d_lic_cnt_dist.span(), DType::I32, {B});
 
-            ref_exec.verify_and_accept(
-                t_hw, w_lm_full, reinterpret_cast<const ops::SamplingConfig*>(d_cfg_full.data()),
-                t_drafts, t_ext, t_pos, t_valw, t_live, t_lt_ref, t_lc_ref, ws_ref, compute_exec);
+            full_batch.valid_columns_all = shard_batch.valid_columns_all = t_valw;
+            ref_exec.verify_and_accept(t_hw, w_lm_full, full_batch, t_drafts, t_ext, t_lt_ref,
+                                       t_lc_ref, ws_ref, compute_exec);
 
             const DecodeGraphKey vkey{static_cast<std::uint32_t>(B), static_cast<std::uint32_t>(W),
-                                      SamplingPathKind::CandidateMasked,
                                       GraphPhaseKind::SpecDecision};
             for (unsigned r = 0; r < graph_rounds; ++r) {
                 (void)suite.run_phase(vkey, compute_exec, [&]() {
-                    dist_exec.verify_and_accept(
-                        t_hw, w_lm_shard,
-                        reinterpret_cast<const ops::SamplingConfig*>(d_cfg_shard.data()), t_drafts,
-                        t_ext, t_pos, t_valw, t_live, t_lt_dist, t_lc_dist, ws_dist, compute_exec);
+                    dist_exec.verify_and_accept(t_hw, w_lm_shard, shard_batch, t_drafts, t_ext,
+                                                t_lt_dist, t_lc_dist, ws_dist, compute_exec);
                 });
             }
-            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(compute_exec)));
+            synchronize_execution(compute_exec);
             std::vector<std::int32_t> lt_r(W * B), lt_d(W * B), lc_r(B), lc_d(B);
             d_lic_tok_ref.copy_to_host(lt_r.data(), d_lic_tok_ref.size());
             d_lic_tok_dist.copy_to_host(lt_d.data(), d_lic_tok_dist.size());
@@ -546,16 +542,14 @@ int main(int argc, char** argv) {
                                  {512, static_cast<std::int32_t>(kSlotBytes / 1024U)});
                     stage.send_to_next_stage(m, t_src, compute_exec, pipeline_exec);
                     // Sync every kSlots microbatches to respect ring slot reuse.
-                    if ((m + 1U) % kSlots == 0U) {
-                        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(pipeline_exec)));
-                    }
+                    if ((m + 1U) % kSlots == 0U) { synchronize_execution(pipeline_exec); }
                 } else {
                     MemorySpan rspan = link.recv_slot_span(slot);
                     Tensor t_dst(rspan, DType::BF16,
                                  {512, static_cast<std::int32_t>(kSlotBytes / 1024U)});
                     stage.recv_from_prev_stage(m, t_dst, pipeline_exec, compute_exec);
                     copy_bytes_async(h_stage.span(), rspan, compute_exec);
-                    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(compute_exec)));
+                    synchronize_execution(compute_exec);
                     const std::uint8_t exp = static_cast<std::uint8_t>((m * 37U + 13U) & 0xFFU);
                     const auto* got        = reinterpret_cast<const std::uint8_t*>(h_stage.data());
                     for (std::size_t idx : {std::size_t{0}, kSlotBytes / 3, kSlotBytes - 1}) {
@@ -566,8 +560,8 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(compute_exec)));
-            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(pipeline_exec)));
+            synchronize_execution(compute_exec);
+            synchronize_execution(pipeline_exec);
             bcli.barrier(200, 10000);
             if (rank == 0) {
                 std::cout << "  PASS pp_stage_link_P_plus_2_dual_frontier microbatches=" << kMicros

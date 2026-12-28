@@ -25,7 +25,6 @@ void Glm5NextStepExecutor::run_spec_proposal_stage(const model::StepCommand& /*c
             const common::DecodeGraphKey z_prop_key{
                 static_cast<std::uint32_t>(B),
                 static_cast<std::uint32_t>(W),
-                common::SamplingPathKind::FastGreedy,
                 common::GraphPhaseKind::SpecProposal,
                 -1,
                 true,
@@ -51,7 +50,6 @@ void Glm5NextStepExecutor::run_spec_proposal_stage(const model::StepCommand& /*c
     const common::DecodeGraphKey prop_key{
         static_cast<std::uint32_t>(B),
         static_cast<std::uint32_t>(W),
-        common::SamplingPathKind::FastGreedy,
         common::GraphPhaseKind::SpecProposal,
         -1,
         false,
@@ -80,7 +78,7 @@ void Glm5NextStepExecutor::run_spec_proposal_stage(const model::StepCommand& /*c
             din.state            = b.view.state(b.ctx_views);
             din.block_width      = W;
             din.proposal_head    = st.config.proposal_head;
-            din.sampling_configs = b.view.sampling_configs;
+            din.sampling_rows    = b.view.sampling.batch.rows_local_dev;
 
             common::dflash::DFlashProposeOutputs dout{};
             dout.drafts = drafts_kb;
@@ -155,7 +153,6 @@ void Glm5NextStepExecutor::run_spec_target_stage(const model::StepCommand& cmd,
     const common::DecodeGraphKey target_key{
         static_cast<std::uint32_t>(B),
         static_cast<std::uint32_t>(W),
-        b.inline_decision ? b.spath : common::SamplingPathKind::FastGreedy,
         b.inline_decision ? common::GraphPhaseKind::SpecTargetWithDecision
                           : common::GraphPhaseKind::SpecTarget,
         -1,
@@ -245,15 +242,13 @@ void Glm5NextStepExecutor::run_spec_target_stage(const model::StepCommand& cmd,
 
 void Glm5NextStepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, WorkspaceArena& ws,
                                                    const ExecutionView& exec,
-                                                   std::uint32_t flight_slot,
-                                                   bool capture_verify_head_only) {
+                                                   std::uint32_t flight_slot, bool inline_head) {
     const auto& rid      = st.topo.rank(st.config.rank);
     const std::int32_t B = b.B;
     const std::int32_t W = b.W;
     const std::int32_t H = b.H;
     const std::int32_t T = b.T;
     const std::int32_t K = W - 1;
-    const bool fast_g    = (b.spath == common::SamplingPathKind::FastGreedy);
 
     Tensor drafts_kb(g_drafts.memory_span(), DType::I32, {K, B});
     Tensor v_ids(g_verify_ids.memory_span(), DType::I32, {W, B});
@@ -292,44 +287,46 @@ void Glm5NextStepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, 
 
     auto run_verify_head = [&]() {
         if (!st.weights.owns_lm_head) { return; }
-        const auto lp = make_batched_logprob_outputs(B, W, b.any_lp);
-        st.vocab_exec->verify_and_accept(
-            norm_wb, st.weights.output_head.weight, b.view.sampling_configs, drafts_kb,
-            b.view.extents, b.view.base_positions, b.view.valid_columns, b.view.live_rows, lic_tok,
-            lic_cnt, ws, exec, (df2_cids_v.data != nullptr) ? &df2_cids_v : nullptr,
-            (df2_pq_v.data != nullptr) ? &df2_pq_v : nullptr, fast_g, lp.enabled() ? &lp : nullptr,
-            b.config_scope);
+        const auto lp = make_batched_logprob_outputs(B, W, true);
+        st.vocab_exec->verify_and_accept(norm_wb, st.weights.output_head.weight,
+                                         b.view.sampling.batch, drafts_kb, b.view.extents, lic_tok,
+                                         lic_cnt, ws, exec, df2_cids_v, df2_pq_v, &lp);
     };
 
     Tensor commit_col(g_commit_col.memory_span(), DType::I32, {B});
     auto commit_rows = [&]() {
         Tensor accept_cnt(g_accept_cnt.memory_span(), DType::I32, {B});
         Tensor ltok_mut = b.ltok_t;
-        const Tensor fold_counts =
-            rid.pp.size > 1U
-                ? Tensor(st.token_counts_dev.span(), DType::I32,
-                         {static_cast<std::int32_t>(st.model_cfg.text.vocab_size), max_active_seqs})
-                : b.tcnt_t;
-        ops::commit_row_tokens(lic_tok, lic_cnt, b.view.table_rows, b.view.live_rows, ltok_mut,
-                               fold_counts, commit_col, accept_cnt, exec,
-                               rid.pp.size > 1U ? b.view.sampling_configs : nullptr);
+        st.vocab_exec->commit_and_sync_penalties(
+            lic_tok, lic_cnt, b.view.table_rows, b.view.sampling.batch,
+            st.vtp_peers.is_replica_token_authority, ltok_mut, commit_col, accept_cnt, ws, exec);
     };
 
-    if (capture_verify_head_only && b.inline_decision) {
+    if (inline_head) {
         run_verify_head();
         commit_rows();
         return;
     }
     if (b.is_zero_src) {
-        run_verify_head();
-        if (st.mtp_exec) st.mtp_exec->materialize_history_zero_source(T, ws, exec);
+        const common::DecodeGraphKey key{static_cast<std::uint32_t>(B),
+                                         static_cast<std::uint32_t>(W),
+                                         common::GraphPhaseKind::SpecDecision, -1, true};
+        auto verify = [&] {
+            run_verify_head();
+            commit_rows();
+            if (st.mtp_exec) st.mtp_exec->materialize_history_zero_source(T, ws, exec);
+        };
+        if (b.use_graph)
+            (void)st.graph_suite.run_phase(key, exec, verify);
+        else
+            verify();
         return;
     }
 
     // 1. Atomic 64-token boundary checkpoint folding BEFORE live state mutation overwrites
     // src_state_offset! (MTP checkpoint KPool tail + mtp_conditioning are likewise extracted
     // from untouched src_state_offsets inside materialize_history_batched before live MTP update.)
-    if (!capture_verify_head_only && !b.view.captures.empty()) {
+    if (!b.view.captures.empty()) {
         sync_background_state_work(exec);
         for (const auto& cap : b.view.captures) {
             st.text_exec->fold_speculative_checkpoint_row(
@@ -449,16 +446,13 @@ void Glm5NextStepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, 
         return;
     }
     // Never leave a fork open across end-capture.
-    const bool use_dec_graph =
-        !kda_fold_stream_ && b.use_graph && b.view.captures.empty() &&
-        b.config_scope == common::SamplingConfigScope::Portable;
+    const bool use_dec_graph = !kda_fold_stream_ && b.use_graph && b.view.captures.empty();
 
     if (rid.pp.size == 1U) {
         if (use_dec_graph) {
             const common::DecodeGraphKey dec_key{
                 static_cast<std::uint32_t>(B),
                 static_cast<std::uint32_t>(W),
-                b.spath,
                 common::GraphPhaseKind::SpecDecision,
                 -1,
                 false,
@@ -481,7 +475,6 @@ void Glm5NextStepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, 
             const common::DecodeGraphKey vh_key{
                 static_cast<std::uint32_t>(B),
                 static_cast<std::uint32_t>(W),
-                b.spath,
                 common::GraphPhaseKind::SpecDecision,
                 0,
                 false,
@@ -494,7 +487,6 @@ void Glm5NextStepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, 
             run_verify_head();
         }
     }
-    if (capture_verify_head_only) { return; }
 
     pp_ctrl_broadcast_backward(lic_cnt, exec);
 
@@ -502,7 +494,6 @@ void Glm5NextStepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, 
         const common::DecodeGraphKey fc_key{
             static_cast<std::uint32_t>(B),
             static_cast<std::uint32_t>(W),
-            common::SamplingPathKind::FastGreedy,
             common::GraphPhaseKind::SpecDecision,
             1,
             false,
@@ -540,17 +531,6 @@ StepSubmitStatus Glm5NextStepExecutor::finish_spec_after_target(const GpuStepCon
         ctx.tokens_event->record(exec);
     }
     run_spec_decision_stage(b, ws, exec, cmd.flight_slot);
-    if (warmup_capture_extra_heads && b.use_graph && st.weights.owns_lm_head && !b.is_zero_src &&
-        b.B_act > 0) {
-        BatchedStepBinding extra = b;
-        extra.tcnt_t             = Tensor(st.token_counts_dev.span(), DType::I32,
-                                          {static_cast<std::int32_t>(st.model_cfg.text.vocab_size),
-                                           max_active_seqs});
-        extra.any_ms             = true;
-        extra.any_lp             = false;
-        extra.spath              = common::SamplingPathKind::CandidateMasked;
-        run_spec_decision_stage(extra, ws, exec, cmd.flight_slot, true);
-    }
     slot_had_output[cmd.flight_slot] = (st.weights.owns_lm_head && b.B_act > 0);
     if (early) return StepSubmitStatus::TokensRecordedEarly;
     enqueue_batched_output_d2h(cmd.flight_slot, b, ctx.output_staging, exec);

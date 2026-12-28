@@ -3173,7 +3173,6 @@ void execute_pd_remap_runtime(std::span<Glm5NextInstanceState* const> p_ranks,
 
     auto transfers = model::materialize_pd_transfers(
         plan, mf, dst_tracks, std::nullopt, context::kInvalidByteOffset, dst_cp_states);
-
     REQUIRE(!transfers.empty());
     const auto exec = d_ranks[0]->dev_ctx.compute_view();
     for (const auto& tr : transfers) {
@@ -3732,9 +3731,11 @@ TEST_CASE("GLM5Next single-rank core, dual-recipe equivalence, GroupLimitedTopK,
             REQUIRE(outs.size() == 1U);
             CHECK(outs[0].generated_tokens[0] != greedy_next);
 
-            // Check token_counts_dev[row 0, outs[0].generated_tokens[0]] was incremented (>=1)
-            const auto counts = download_dev<std::int32_t>(
-                st.token_counts_dev.span().subspan(0U, SyntheticGlm5NextGpuArtifact::kV * 4U),
+            const auto table  = st.penalties->view();
+            const auto counts = download_dev<std::uint16_t>(
+                {reinterpret_cast<const std::byte*>(table.output_counts),
+                 SyntheticGlm5NextGpuArtifact::kV * sizeof(std::uint16_t), MemoryKind::Device,
+                 table.device_id},
                 st.dev_ctx.compute_view());
             CHECK(counts.at(static_cast<std::size_t>(greedy_next)) == 16);
             CHECK(counts.at(static_cast<std::size_t>(outs[0].generated_tokens[0])) == 1);

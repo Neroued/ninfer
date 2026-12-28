@@ -1,5 +1,6 @@
 #include "glm5next/execution/mtp.h"
 
+#include "common/step_meta.h"
 #include "glm5next/execution/ffn.h"
 #include "glm5next/execution/mla.h"
 #include "glm5next/execution/text.h"
@@ -98,9 +99,9 @@ Glm5NextMtpExecutor::Glm5NextMtpExecutor(const Glm5NextConfig& cfg,
             ? public_vocab_size
             : static_cast<std::int32_t>(text_.vocab_size);
 
+    const std::uint32_t replicas =
+        common::resolve_vtp_peer_replicas(topo, rank).distinct_dp_ranks.size();
     const auto make_vocab = [&](const ProjWeight& head) {
-        const std::uint32_t replicas =
-            std::max<std::uint32_t>(1U, rank_.vocab_tp.size / (rank_.tp.size * rank_.pcp.size));
         return common::CoupledVocabExecutor(common::CoupledVocabConfig{
             .vocab_size     = eff_vocab,
             .shard_begin    = w_.vocab_shard_begin,

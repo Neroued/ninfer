@@ -37,13 +37,6 @@ struct Glm5NextCapture {
     Tensor destination{};  // Device I64 [1], dst_state_offset
 };
 
-struct Glm5NextSamplingFlags {
-    bool any_penalties            = false;
-    bool any_masked_or_stochastic = false;
-    bool any_logprobs             = false;
-    std::int32_t max_top_logprobs = 0;
-};
-
 struct Glm5NextStepView {
     std::int32_t batch      = 0;
     std::int32_t width      = 0; // width == 0 for ragged
@@ -63,9 +56,8 @@ struct Glm5NextStepView {
     Tensor extents{};            // I32 [B]
     Tensor last_columns{};       // I32 [B] (per-row local last column index, -1 inactive)
     Tensor sample_cols{};        // I32 [B] (flattened column index of each row's last token, -1 inactive)
-    const ops::SamplingConfig* sampling_configs = nullptr;
+    common::StagedSampling sampling{};
     std::size_t grammar_masks_off               = 0;
-    Glm5NextSamplingFlags sampling_flags{};
 
     // MTP causal-pair & draft staging metadata
     std::int32_t pairs     = 0;
@@ -83,11 +75,10 @@ struct Glm5NextStepView {
 };
 
 struct Glm5NextStageOptions {
-    Tensor token_counts{}; // Optional Device I32 [vocab_size, table_rows]
+    common::SamplingStage sampling{};
     std::span<const model::SpecCaptureTarget> captures{};
     std::int32_t padded_rows   = 0;     // Batched graph/collective envelope
     std::uint32_t flight_slot  = 0;     // Pinned host staging slot index
-    bool skip_sampling_configs = false; // True on SplitHead / SpecGrammar Phase 1
 };
 
 // Pre-allocated single DeviceBuffer + per-flight pinned host staging buffers.
@@ -97,7 +88,7 @@ public:
     Glm5NextStepMeta(const Glm5NextConfig& cfg, const Glm5NextWeights& weights,
                      std::int32_t max_tokens, std::int32_t max_batch, std::int32_t max_width,
                      std::int32_t device_id, std::uint32_t max_flight_slots = 1U,
-                     bool force_full_vocab_mask = false, std::uint32_t public_vocab_size = 0U);
+                     std::int32_t peer_count = 1, std::uint32_t public_vocab_size = 0U);
 
     [[nodiscard]] Glm5NextStepView stage_ragged(std::span<const model::SequenceStepWork> rows,
                                                 const ExecutionView& exec,
@@ -107,12 +98,10 @@ public:
                                                  std::int32_t width, const ExecutionView& exec,
                                                  const Glm5NextStageOptions& opts = {});
 
-    // Phase 2 decision staging for SplitHead (HeadSampling) and SpecVerify (DraftProposal):
-    // uploads updated live_rows/extents/valid_cols/sampling_cfgs and compact shard grammar masks.
-    [[nodiscard]] Glm5NextSamplingFlags
-    stage_decision(std::span<const model::SequenceStepWork> rows, const Glm5NextStepView& view,
-                   const model::DecisionBatch& batch, bool is_spec, const Tensor& token_counts,
-                   std::uint32_t flight_slot, const ExecutionView& exec);
+    void stage_decision(std::span<const model::SequenceStepWork> rows, const Glm5NextStepView& view,
+                        const common::SamplingStage& stage,
+                        std::span<const model::DecisionBatch> replies, std::uint32_t flight_slot,
+                        const ExecutionView& exec);
 
     [[nodiscard]] const common::StepMetaLayout& layout() const noexcept { return layout_; }
     [[nodiscard]] std::size_t device_bytes() const noexcept { return device_.size(); }

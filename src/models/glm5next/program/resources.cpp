@@ -127,6 +127,7 @@ Glm5NextInstanceState::Glm5NextInstanceState(model::ModelLoadOptions opt)
                                        spec_caps);
 
     const auto& rid          = topo.rank(config.rank);
+    vtp_peers                = common::resolve_vtp_peer_replicas(topo, config.rank);
     const bool enable_mtp    = (config.speculative == model::SpeculativeKind::Mtp);
     const bool enable_dflash = (config.speculative == model::SpeculativeKind::DFlash);
     const bool dedicated =
@@ -294,8 +295,9 @@ Glm5NextInstanceState::Glm5NextInstanceState(model::ModelLoadOptions opt)
     graph_suite.set_max_entries(dev_ctx.properties().max_graph_executables);
     graph_suite.set_eager_light_heads(dev_ctx.properties().prefer_eager_light_heads);
     const common::GraphCapturePolicy policy{
+        .zero_source_vocab_verify = true,
         .zero_source_vtp_proposal = true,
-        .inline_spec_decision        = inline_spec_decision(),
+        .inline_spec_decision     = inline_spec_decision(),
     };
     const auto local_layers = static_cast<std::uint32_t>(weights.layers.size());
     auto buckets = common::select_graph_buckets(config, topo, local_layers, dev_ctx.properties(),
@@ -335,28 +337,14 @@ Glm5NextInstanceState::Glm5NextInstanceState(model::ModelLoadOptions opt)
     zero_device_bytes_kernel_async(last_tokens_dev.span(), upload_exec);
     mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta, last_tokens_dev.size());
 
-    const std::size_t tc_bytes =
-        static_cast<std::size_t>(model_cfg.text.vocab_size) * max_seqs * sizeof(std::int32_t);
-    token_counts_dev = DeviceBuffer(config.device_id, tc_bytes);
-    zero_device_bytes_kernel_async(token_counts_dev.span(), upload_exec);
-    if (token_counts_dev.size() > 0U) {
-        penalty_seeds.emplace(dev_ctx, max_seqs, public_vocab_size, model_cfg.text.vocab_size);
-        mem_planner->record_host_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
-                                       common::PenaltySeedStaging::kSlots *
-                                           common::PenaltySeedStaging::kChunkBytes);
-    }
-    row_penalties_zeroed.assign(max_seqs, true);
-    mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta, token_counts_dev.size());
-
     common::CoupledVocabConfig vcfg{};
     vcfg.vocab_size  = static_cast<std::int32_t>(public_vocab_size);
     vcfg.shard_begin = weights.owns_lm_head ? weights.vocab_shard_begin : 0;
     vcfg.shard_rows  = weights.owns_lm_head ? weights.vocab_shard_rows
                                             : static_cast<std::int32_t>(model_cfg.text.vocab_size);
-    const std::uint32_t rep_stage = std::max(1U, rid.tp.size * rid.pcp.size);
     vcfg.vtp_rank                 = rid.vocab_tp.rank;
     vcfg.vtp_size                 = rid.vocab_tp.size;
-    vcfg.vtp_replicas = (rid.vocab_tp.size > rep_stage) ? (rid.vocab_tp.size / rep_stage) : 1U;
+    vcfg.vtp_replicas             = vtp_peers.distinct_dp_ranks.size();
     vcfg.hidden_size  = static_cast<std::int32_t>(model_cfg.text.hidden_size);
     vcfg.max_batch    = max_graph_batch;
     vcfg.max_width    = max_w;
@@ -369,11 +357,19 @@ Glm5NextInstanceState::Glm5NextInstanceState(model::ModelLoadOptions opt)
     vcfg.vtp_group = comm_bindings.vtp_group;
     vocab_exec     = std::make_unique<common::CoupledVocabExecutor>(vcfg);
 
-    const bool force_full_vocab_mask =
-        !weights.owns_lm_head || (vcfg.vtp_replicas > 1U && vcfg.vtp_size > 1U);
-    step_meta = std::make_unique<Glm5NextStepMeta>(model_cfg, weights, max_tok, max_graph_batch,
-                                                   max_w, config.device_id, max_flight_slots,
-                                                   force_full_vocab_mask, public_vocab_size);
+    if (weights.owns_lm_head) {
+        penalties.emplace(dev_ctx, max_seqs, vcfg.vtp_replicas, vcfg.shard_begin, vcfg.shard_rows,
+                          true, vcfg.vocab_size);
+        penalties->clear(upload_exec);
+        mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
+                                         common::ShardedPenaltyState::device_bytes(
+                                             max_seqs, vcfg.vtp_replicas, vcfg.shard_rows));
+        mem_planner->record_host_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
+                                       penalties->pinned_bytes());
+    }
+    step_meta = std::make_unique<Glm5NextStepMeta>(
+        model_cfg, weights, max_tok, max_graph_batch, max_w, config.device_id, max_flight_slots,
+        vcfg.vtp_replicas > 1U ? vcfg.vtp_size : 1U, public_vocab_size);
     mem_planner->record_device_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
                                      step_meta->device_bytes());
     mem_planner->record_host_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
@@ -484,11 +480,11 @@ Glm5NextInstanceState::Glm5NextInstanceState(model::ModelLoadOptions opt)
         {
             auto s4 = sa.scope();
             (void)sa.alloc_tensor(DType::BF16, {H, max_graph_batch});
-            (void)sa.alloc_bytes(static_cast<std::size_t>(max_graph_batch) *
-                                 sizeof(ops::SamplingConfig));
+            (void)sa.alloc_bytes(2U * max_graph_batch * sizeof(std::int32_t));
+            (void)sa.alloc_tensor(DType::I32, {max_graph_batch});
             (void)sa.alloc_bytes(common::CoupledVocabExecutor::workspace_bytes(vcfg));
         }
-        llm_ws_bytes = std::max(sa.peak_bytes(), common::PenaltySeedStaging::kChunkBytes);
+        llm_ws_bytes = std::max(sa.peak_bytes(), common::ShardedPenaltyState::kChunkBytes);
     }
     llm_ws_bytes = align_up(llm_ws_bytes + kWorkspaceAlignPadBytes, 256U);
 
@@ -579,7 +575,7 @@ Glm5NextInstanceState::Glm5NextInstanceState(model::ModelLoadOptions opt)
     }
 
     if (direct_prefill) {
-        constexpr auto seed_bytes = common::PenaltySeedStaging::kChunkBytes;
+        constexpr auto seed_bytes = common::ShardedPenaltyState::kChunkBytes;
         pp_alternate_ws = DeviceBuffer(config.device_id, llm_ws_bytes + seed_bytes);
         pp_alternate_arena = WorkspaceArena(pp_alternate_ws.span().subspan(0, llm_ws_bytes));
         pp_seed_arena = WorkspaceArena(pp_alternate_ws.span().subspan(llm_ws_bytes, seed_bytes));
@@ -639,6 +635,7 @@ Glm5NextInstanceState::Glm5NextInstanceState(model::ModelLoadOptions opt)
     gcfg.scatter_capacity_per_slot = scatter_cap_per_slot;
     gcfg.state_image_bytes         = ctx_layout.compiled.device_state_bytes;
     gcfg.local_replica_id          = rid.dp.rank;
+    if (weights.owns_lm_head) gcfg.vtp_served_replicas = vtp_peers.distinct_dp_ranks;
     gcfg.local_cp_rank             = rid.kv_cp.rank;
     gcfg.lifecycle                 = eplb_host.enabled() ? &eplb_host : nullptr;
     gcfg.execute_zero_source       = (topo.world_size() > 1U);

@@ -56,10 +56,10 @@ using common::OutputStagingLayout;
 struct Glm5NextInstanceState;
 
 struct BatchedStepBinding {
+    common::SamplingStage sampling_stage{};
+    common::SamplingDecisions decisions{};
     bool is_zero_src                    = false;
     bool is_spec                        = false;
-    bool any_pen                        = false;
-    bool any_ms                         = false;
     bool any_lp                         = false;
     std::int32_t max_top_lp_k           = 0;
     bool any_spec_grammar               = false;
@@ -74,13 +74,10 @@ struct BatchedStepBinding {
     std::int32_t T                      = 1;
     std::int32_t collective_slot_tokens = 0;
     comm::MoeRegime moe_regime          = comm::MoeRegime::Decode;
-    common::SamplingPathKind spath      = common::SamplingPathKind::FastGreedy;
-    common::SamplingConfigScope config_scope = common::SamplingConfigScope::Portable;
 
     Glm5NextStepView view{};
     Glm5NextContextViews ctx_views{};
     Tensor ltok_t;
-    Tensor tcnt_t;
 };
 
 struct PendingDecisionState {
@@ -129,7 +126,6 @@ struct Glm5NextStepExecutor final : public GpuStepExecutor {
     std::vector<PinnedHostBuffer> slot_draft_readback_pinned;
     std::vector<PinnedHostBuffer> slot_ragged_samp_pinned;
     std::vector<CompletionEvent> proposal_ready_events;
-    bool warmup_capture_extra_heads = false;
 
     // The next target joins the shared replay arena. Fold inputs belong to their flight.
     // A stream wait consumes the dependency without retiring the older flight.
@@ -164,8 +160,6 @@ struct Glm5NextStepExecutor final : public GpuStepExecutor {
     [[nodiscard]] bool is_token_authority() const noexcept;
     [[nodiscard]] EnvelopeSyncInfo analyze_envelope(const GpuStepContext& ctx) const noexcept;
     void pp_ctrl_broadcast_backward(Tensor& t, const ExecutionView& compute_exec);
-    void prepare_penalty_rows(std::span<const model::SequenceStepWork> rows, WorkspaceArena& ws,
-                              const ExecutionView& exec);
     [[nodiscard]] ops::LogprobOutputs
     make_batched_logprob_outputs(std::int32_t B, std::int32_t W, bool enabled,
                                  std::int32_t top_lp_k = kMaxTopLogprobs) const;
@@ -197,7 +191,7 @@ struct Glm5NextStepExecutor final : public GpuStepExecutor {
                                WorkspaceArena& ws, const ExecutionView& exec);
     void run_spec_decision_stage(const BatchedStepBinding& b, WorkspaceArena& ws,
                                  const ExecutionView& exec, std::uint32_t flight_slot,
-                                 bool capture_verify_head_only = false);
+                                 bool inline_head = false);
     StepSubmitStatus finish_spec_after_target(const GpuStepContext& ctx, const EnvelopeSyncInfo& si,
                                               const BatchedStepBinding& b);
 
@@ -270,9 +264,8 @@ struct Glm5NextInstanceState {
     Glm5NextReplayRecordLayout replay_layout{};
     DeviceBuffer replay_backing;
     DeviceBuffer last_tokens_dev;
-    DeviceBuffer token_counts_dev;
-    std::optional<common::PenaltySeedStaging> penalty_seeds;
-    std::vector<bool> row_penalties_zeroed;
+    common::VtpPeerTopology vtp_peers;
+    std::optional<common::ShardedPenaltyState> penalties;
     std::unique_ptr<Glm5NextStepMeta> step_meta;
     DeviceBuffer graph_scratch_dev;
     ArenaBacking zone3_device_arena;
@@ -291,7 +284,8 @@ struct Glm5NextInstanceState {
     model::ModelRuntimeDescriptor runtime_desc{};
 
     [[nodiscard]] bool inline_spec_decision() const noexcept {
-        return dev_ctx.properties().prefer_eager_light_heads &&
+        return (dev_ctx.properties().prefer_eager_light_heads ||
+                vtp_peers.distinct_dp_ranks.size() > 1U) &&
                config.speculative != model::SpeculativeKind::None &&
                topo.rank(config.rank).pp.size == 1U;
     }

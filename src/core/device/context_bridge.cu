@@ -638,6 +638,8 @@ void GpuExecutionBackend::handle_submit_status(FlightState& flight, StepSubmitSt
 }
 
 void GpuExecutionBackend::apply_decision(FlightState& flight, const model::DecisionBatch& batch) {
+    // A sibling rank can supply our local reply before this rank even polls.
+    if (batch.replica_id == flight.command.replica_id) flight.decision_emitted = true;
     const bool timing       = flight.timing_active;
     const auto compute_view = device_ctx_.compute_view();
     std::chrono::steady_clock::time_point dec_t0{};

@@ -1365,32 +1365,37 @@ TEST_CASE("GpuExecutionBackend queues early distributed decisions and reports co
         auto& cmd = env.replica_commands.front();
         cmd.mode = model::StepMode::SpeculativeVerify;
         cmd.work.front().kind = model::SequenceWorkKind::SpecVerify;
+        unsigned first_reply = 0;
+        SUBCASE("Only peer replicas require grammar decisions") { first_reply = 2; }
+        SUBCASE("The token authority supplied our local decision before polling") {
+            cmd.work.front().has_grammar_mask = true;
+        }
         for (unsigned i : {1U, 2U}) {
             auto peer = env.replica_commands.front();
             peer.replica_id = i;
-            peer.work.front().has_grammar_mask = true;
+            peer.work.front().has_grammar_mask = i == 1 || i == first_reply;
             env.replica_commands.push_back(std::move(peer));
         }
         backend.submit_envelope(env);
         model::DecisionBatch early;
         early.step_id     = 20;
         early.flight_slot = 1;
-        early.replica_id  = 2;
+        early.replica_id  = first_reply;
         early.stage       = model::DecisionStage::DraftProposal;
         // Arrives from authority rank BEFORE this rank transitions to AwaitingDecision.
         executor.decision = StepSubmitStatus::AwaitingDecision;
         backend.submit_decisions(early);
 
-        // Consume the early peer reply, then wait without requesting local grammar work.
+        // Consume the early reply, then wait without requesting local grammar work.
         executor.progress = StepSubmitStatus::AwaitingDecision;
         CHECK(backend.poll_outcomes(1).empty());
-        CHECK(executor.replies == std::vector<std::uint32_t>{2});
+        CHECK(executor.replies == std::vector<std::uint32_t>{first_reply});
         CHECK(backend.poll_decisions(1).empty());
         CHECK(executor.decision_polls == 0);
         executor.decision = StepSubmitStatus::InProgress;
         early.replica_id  = 1;
         backend.submit_decisions(early);
-        CHECK(executor.replies == std::vector<std::uint32_t>{2, 1});
+        CHECK(executor.replies == std::vector<std::uint32_t>{first_reply, 1});
 
         // Final progress completes and emits the token.
         executor.progress = StepSubmitStatus::Completed;

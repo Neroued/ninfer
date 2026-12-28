@@ -60,9 +60,12 @@ __device__ __forceinline__ float log2_fast(float x) {
 // logarithm. Use the expansion of -log2(1-x) there (x<1/32).
 __device__ __forceinline__ float gumbel_base2(Key key, Key counter) {
     const unsigned bits = unsigned(splitmix(key ^ counter) >> 40);
-    const float u       = fmaxf(__int2float_rn(int(bits)) * 0x1p-24f, 0x1p-25f);
-    const float x       = 1.0f - u;
-    const float small   = x * fmaf(x, fmaf(x, fmaf(x, kLog2E / 4, kLog2E / 3), kLog2E / 2), kLog2E);
+    // Build the exact 24-bit uniform in two halves. This avoids a 64-bit
+    // integer-to-float conversion from the high bits of the SplitMix result.
+    const float mantissa = __uint_as_float(0x3f800000u | (bits & 0x7fffffu));
+    const float u        = fmaxf(fmaf(mantissa, 0.5f, (bits & 0x800000u) ? 0.0f : -0.5f), 0x1p-25f);
+    const float x        = 1.0f - u;
+    const float small = x * fmaf(x, fmaf(x, fmaf(x, kLog2E / 4, kLog2E / 3), kLog2E / 2), kLog2E);
     return -log2_fast(x < 0.03125f ? small : -log2_fast(u));
 }
 
@@ -856,7 +859,9 @@ struct Check {
     }
 };
 
-int max_parts(int size) { return size ? 1 + (size - 1) / (2 * kStripe) : 1; }
+// A finer split spends more time merging short lists than scanning logits.
+// Keep workspace sizing independent of the device and of the runtime batch.
+int max_parts(int size) { return size ? 1 + (size - 1) / (5 * kStripe) : 1; }
 
 } // namespace
 

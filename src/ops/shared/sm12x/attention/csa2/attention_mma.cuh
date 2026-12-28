@@ -32,11 +32,13 @@ struct Csa2AttnArgs {
     const std::uint8_t* swa_arena    = nullptr;
     const std::int64_t* swa_offsets  = nullptr; // [num_seqs]
     std::size_t swa_field_off        = 0;
+    std::size_t swa_ring_scale_off   = 0; // Planar Fp8PerTokenFp32 scale offset inside layer ring
     std::int32_t local_swa_slots     = 0;
     std::int32_t swa_slot_bytes      = 0;
 
     // Zone 2: Current-step temp SWA
     const std::uint8_t* temp_swa     = nullptr;
+    const float* temp_swa_scales     = nullptr; // Planar Fp8PerTokenFp32 [total_q]
 
     // Compressed KV track (nullable for SWA-only)
     const std::uint8_t* comp_arena   = nullptr;
@@ -246,6 +248,18 @@ __device__ __forceinline__ const std::uint8_t* swa_slot_ptr(const Csa2AttnArgs& 
     const int j   = idx - dom.hist_count;
     const int col = dom.first_col + dom.temp_first + j * static_cast<int>(a.cp_size);
     return a.temp_swa + static_cast<std::size_t>(col) * a.swa_slot_bytes;
+}
+
+__device__ __forceinline__ const float* swa_slot_scale_ptr(const Csa2AttnArgs& a,
+                                                           const QueryDomain& dom, int idx) {
+    if (idx < dom.hist_count) {
+        int lslot = dom.hist_slot0 + idx;
+        if (lslot >= a.local_swa_slots) { lslot -= a.local_swa_slots; }
+        return reinterpret_cast<const float*>(dom.before_ring + a.swa_ring_scale_off) + lslot;
+    }
+    const int j   = idx - dom.hist_count;
+    const int col = dom.first_col + dom.temp_first + j * static_cast<int>(a.cp_size);
+    return a.temp_swa_scales + col;
 }
 
 struct CompSlotPtrs {
@@ -515,6 +529,23 @@ __device__ __forceinline__ void stage_raw_swa(const Csa2AttnArgs& a, const Query
                 raw_buf + tid * SwaRawBytes + 512, live ? (src + 512) : nullptr, live ? 16 : 0);
             bias_buf[tid] = 0U;
         }
+    } else if constexpr (SwaQ == context::KvQuantFormat::Fp8PerTokenFp32) {
+        // Planar 512B 16B-aligned codes + separate 4B FP32 scale per token!
+        for (int i = tid; i < BlockN * 32; i += Stride) {
+            const int t             = i >> 5;
+            const int c             = i & 31;
+            const bool live         = (k0 + t < k_stop);
+            const std::uint8_t* src = live ? swa_slot_ptr(a, dom, k0 + t) : nullptr;
+            common::cp_async_zfill<16, Cache::cg>(
+                raw_buf + t * SwaRawBytes + c * 16, live ? (src + c * 16) : nullptr, live ? 16 : 0);
+        }
+        if (tid < BlockN) {
+            const bool live   = (k0 + tid < k_stop);
+            const float* ssrc = live ? swa_slot_scale_ptr(a, dom, k0 + tid) : nullptr;
+            common::cp_async_zfill<4, Cache::ca>(raw_buf + tid * SwaRawBytes + 512, ssrc,
+                                                 live ? 4 : 0);
+            bias_buf[tid] = 0U;
+        }
     } else if constexpr (SwaQ == context::KvQuantFormat::Fp8Group128Ue8m0) {
         // 516B slot (4B aligned): 31 aligned 16B interior + 5 aligned 4B lead/trail words.
         constexpr int kOps = 36;
@@ -600,7 +631,8 @@ __device__ __forceinline__ void stage_raw_comp_tbl(const Csa2AttnArgs& a, const 
             common::cp_async_zfill<16, Cache::ca>(raw_buf + t * CompRawBytes + 256 + (c << 4), src,
                                                   ok ? 16 : 0);
         }
-    } else if constexpr (CompQ == context::KvQuantFormat::Fp8Group128Ue8m0) {
+    } else if constexpr (CompQ == context::KvQuantFormat::Fp8Group128Ue8m0 ||
+                         CompQ == context::KvQuantFormat::Fp8PerTokenFp32) {
         const std::uint8_t* const cbase = a.comp_arena + a.comp_code_off;
         const std::uint8_t* const sbase = a.comp_arena + a.comp_scale_off;
         // Loop A: 512B codes = 32 * 16B per slot (32 consecutive lanes = 1 full 512B slot!)
@@ -694,6 +726,34 @@ __device__ __forceinline__ void dequant_tile_to_bf16(const std::uint8_t* raw_buf
                 unsigned res;
                 asm("mul.rn.bf16x2 %0, %1, %2;" : "=r"(res) : "r"(dec), "r"(mul_bits));
                 return res;
+            };
+            const uint4 out0 = make_uint4(
+                scale_pair(raw.x & 0xFFFFU), scale_pair(raw.x >> 16),
+                scale_pair(raw.y & 0xFFFFU), scale_pair(raw.y >> 16));
+            const uint4 out1 = make_uint4(
+                scale_pair(raw.z & 0xFFFFU), scale_pair(raw.z >> 16),
+                scale_pair(raw.w & 0xFFFFU), scale_pair(raw.w >> 16));
+            common::store_vec(kv_buf + swizzle_bf16_512(t, d), out0);
+            common::store_vec(kv_buf + swizzle_bf16_512(t, d + 8), out1);
+        }
+    } else if constexpr (Quant == context::KvQuantFormat::Fp8PerTokenFp32) {
+        // 16B-aligned 512B FP8 codes + 4B FP32 scale at byte 512: warp-tiled 16-elem dequant (0 bank conflicts!)
+        const int warp      = tid >> 5;
+        const int lane      = tid & 31;
+        constexpr int Warps = Threads >> 5;
+        const int t_off     = (lane >> 2) & 3;
+        const int c_off     = ((lane >> 4) << 2) | (lane & 3);
+#pragma unroll 1
+        for (int wt = warp; wt < BlockN; wt += Warps) {
+            const int t              = (wt >> 2) * 4 + t_off;
+            const int d              = ((wt & 3) * 8 + c_off) << 4;
+            const std::uint8_t* slot = raw_buf + t * RawSlotBytes;
+            const float sc           = *reinterpret_cast<const float*>(slot + 512);
+            const uint4 raw          = common::load_vec<uint4>(slot + d);
+            auto scale_pair = [sc](unsigned p16) -> unsigned {
+                const float v0 = common::decode_e4m3(static_cast<std::uint8_t>(p16 & 0xFFU)) * sc;
+                const float v1 = common::decode_e4m3(static_cast<std::uint8_t>(p16 >> 8)) * sc;
+                return common::pack_bf16x2(v0, v1);
             };
             const uint4 out0 = make_uint4(
                 scale_pair(raw.x & 0xFFFFU), scale_pair(raw.x >> 16),

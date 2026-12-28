@@ -59,6 +59,7 @@ struct SwaPrepareArgs {
     const std::int32_t* valid_cols = nullptr; // nullptr in ragged or when all columns live
     const float* inv_freq        = nullptr;
     std::uint8_t* temp_swa       = nullptr;
+    float* temp_swa_scales       = nullptr;
     // Host-precomputed double-word powers pow[k] = theta^(-2^k / half_r) for k = 0..5.
     // Uniform LDC broadcast across all 32 lanes (ZERO constant-bank serialization, 48-bit exact!).
     float pow_hi[6]{};
@@ -483,6 +484,9 @@ __global__ __launch_bounds__(128) void csa2_swa_prepare_d512_interleaved_kernel(
 
         if (!live) {
             zero_slot_128t(dst, a.slot_bytes, tid);
+            if constexpr (Quant == context::KvQuantFormat::Fp8PerTokenFp32) {
+                if (tid == 0) { a.temp_swa_scales[m] = 0.0F; }
+            }
             continue;
         }
 
@@ -526,6 +530,21 @@ __global__ __launch_bounds__(128) void csa2_swa_prepare_d512_interleaved_kernel(
             const std::uint32_t hi = common::fp8_quant_code2(x[2], x[3], sc.inverse_scale);
             *reinterpret_cast<std::uint32_t*>(dst + d0) = lo | (hi << 16);
             if ((tid & 7) == 0) { dst[D + (tid >> 3)] = sc.scale; }
+        } else if constexpr (Quant == context::KvQuantFormat::Fp8PerTokenFp32) {
+            float amax = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
+            amax       = common::warp_max<32>(amax);
+            __syncthreads();
+            if (lane == 0) { warp_sums[warp] = amax; }
+            __syncthreads();
+            const float blk_amax =
+                fmaxf(fmaxf(fmaxf(warp_sums[0], warp_sums[1]), fmaxf(warp_sums[2], warp_sums[3])),
+                      kCsa2Fp8MinAmax);
+            const float sc    = blk_amax * (1.0F / 448.0F);
+            const float inv_s = 1.0F / sc;
+            const std::uint32_t lo = common::fp8_quant_code2(x[0], x[1], inv_s);
+            const std::uint32_t hi = common::fp8_quant_code2(x[2], x[3], inv_s);
+            *reinterpret_cast<std::uint32_t*>(dst + d0) = lo | (hi << 16);
+            if (tid == 0) { a.temp_swa_scales[m] = sc; }
         } else { // Fp8Group128Ue8m0
             float amax = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
             amax       = fmaxf(common::warp_max<32>(amax), kCsa2Fp8MinAmax);
@@ -571,6 +590,9 @@ __global__ __launch_bounds__(128) void csa2_swa_prepare_general_kernel(
 
         if (!live) {
             zero_slot_128t(dst, a.slot_bytes, tid);
+            if constexpr (Quant == context::KvQuantFormat::Fp8PerTokenFp32) {
+                if (tid == 0) { a.temp_swa_scales[m] = 0.0F; }
+            }
             continue;
         }
 
@@ -608,6 +630,18 @@ __global__ __launch_bounds__(128) void csa2_swa_prepare_general_kernel(
         if constexpr (Quant == context::KvQuantFormat::None) {
             auto* dst_bf = reinterpret_cast<BF*>(dst);
             for (int d = tid; d < D; d += 128) { dst_bf[d] = __float2bfloat16_rn(s_y[d]); }
+        } else if constexpr (Quant == context::KvQuantFormat::Fp8PerTokenFp32) {
+            float amax = kCsa2Fp8MinAmax;
+            for (int d = tid; d < D; d += 128) { amax = fmaxf(amax, fabsf(s_y[d])); }
+            amax = common::warp_max<32>(amax);
+            if ((tid & 31) == 0) { warp_sums[tid >> 5] = amax; }
+            __syncthreads();
+            const float blk_amax =
+                fmaxf(fmaxf(warp_sums[0], warp_sums[1]), fmaxf(warp_sums[2], warp_sums[3]));
+            const float sc    = blk_amax * (1.0F / 448.0F);
+            const float inv_s = 1.0F / sc;
+            if (tid == 0) { a.temp_swa_scales[m] = sc; }
+            for (int d = tid; d < D; d += 128) { dst[d] = common::fp8_quant_code(s_y[d], inv_s); }
         } else {
             constexpr int kGroup =
                 (Quant == context::KvQuantFormat::Fp8Group32Ue8m0) ? 32 : 128;
@@ -706,7 +740,7 @@ void launch_swa_prepare(const Tensor& kv_raw, const Tensor& kv_norm, float norm_
 
     Csa2KvFormat fmt{};
     fmt.swa_kv_quant              = temp_swa.quant;
-    const std::int32_t slot_bytes = static_cast<std::int32_t>(fmt.swa_slot_bytes(D));
+    const std::int32_t slot_bytes = static_cast<std::int32_t>(fmt.swa_code_row_bytes(D));
     const double log_theta        = std::log(static_cast<double>(rope_spec.theta));
     const int half_r              = rdim / 2;
 
@@ -717,6 +751,9 @@ void launch_swa_prepare(const Tensor& kv_raw, const Tensor& kv_norm, float norm_
     args.valid_cols      = valid_ptr;
     args.inv_freq        = inv_freq;
     args.temp_swa        = static_cast<std::uint8_t*>(temp_swa.data.data);
+    args.temp_swa_scales = Csa2KvFormat::swa_is_planar(temp_swa.quant)
+                               ? static_cast<float*>(temp_swa.scales.data)
+                               : nullptr;
     args.log_theta_f     = static_cast<float>(log_theta);
     args.norm_epsilon    = norm_epsilon;
     args.attention_scale = rope_spec.attention_scale;
@@ -748,11 +785,11 @@ void launch_swa_prepare(const Tensor& kv_raw, const Tensor& kv_norm, float norm_
         (temp_swa.quant == context::KvQuantFormat::None)
             ? 16U
             : (temp_swa.quant == context::KvQuantFormat::Fp8Group32Ue8m0 ? 8U : 4U);
-    const bool fast_512_warp = (D == 512 && args.interleaved && args.rotary_offset == 448 &&
-                                args.rotary_dim == 64 &&
-                                common::is_aligned_ptr(kv_raw.data, 16) &&
-                                common::is_aligned_ptr(kv_norm.data, 16) &&
-                                common::is_aligned_ptr(temp_swa.data.data, dst_align_req));
+    const bool fast_512_warp =
+        (temp_swa.quant != context::KvQuantFormat::Fp8PerTokenFp32) && (D == 512) &&
+        args.interleaved && (args.rotary_offset == 448) && (args.rotary_dim == 64) &&
+        common::is_aligned_ptr(kv_raw.data, 16) && common::is_aligned_ptr(kv_norm.data, 16) &&
+        common::is_aligned_ptr(temp_swa.data.data, dst_align_req);
     const bool fast_512 = (D == 512 && args.interleaved && (args.rotary_offset & 3) == 0 &&
                            (args.rotary_dim & 3) == 0 &&
                            common::is_aligned_ptr(kv_raw.data, 8) &&
@@ -760,16 +797,21 @@ void launch_swa_prepare(const Tensor& kv_raw, const Tensor& kv_norm, float norm_
                            common::is_aligned_ptr(temp_swa.data.data, 4));
 
     auto dispatch = [&]<context::KvQuantFormat Q, bool FW>() {
-        if (fast_512_warp) {
-            if (total_tokens <= 512) {
-                csa2_swa_prepare_d512_warp_kernel<Q, FW, 1>
-                    <<<static_cast<unsigned>(total_tokens), 32, 0, stream>>>(args);
-            } else {
-                const unsigned blk_grid =
-                    static_cast<unsigned>(std::min<std::int32_t>((total_tokens + 3) / 4, 65535));
-                csa2_swa_prepare_d512_warp_kernel<Q, FW, 4><<<blk_grid, 128, 0, stream>>>(args);
+        if constexpr (Q != context::KvQuantFormat::Fp8PerTokenFp32) {
+            if (fast_512_warp) {
+                if (total_tokens <= 512) {
+                    csa2_swa_prepare_d512_warp_kernel<Q, FW, 1>
+                        <<<static_cast<unsigned>(total_tokens), 32, 0, stream>>>(args);
+                } else {
+                    const unsigned blk_grid = static_cast<unsigned>(
+                        std::min<std::int32_t>((total_tokens + 3) / 4, 65535));
+                    csa2_swa_prepare_d512_warp_kernel<Q, FW, 4>
+                        <<<blk_grid, 128, 0, stream>>>(args);
+                }
+                return;
             }
-        } else if (fast_512) {
+        }
+        if (fast_512) {
             csa2_swa_prepare_d512_interleaved_kernel<Q, FW><<<grid, 128, 0, stream>>>(args);
         } else {
             const std::size_t smem = static_cast<std::size_t>(D) * sizeof(float);
@@ -789,6 +831,10 @@ void launch_swa_prepare(const Tensor& kv_raw, const Tensor& kv_norm, float norm_
     case context::KvQuantFormat::Fp8Group128Ue8m0:
         if (fp32_w) dispatch.template operator()<context::KvQuantFormat::Fp8Group128Ue8m0, true>();
         else dispatch.template operator()<context::KvQuantFormat::Fp8Group128Ue8m0, false>();
+        break;
+    case context::KvQuantFormat::Fp8PerTokenFp32:
+        if (fp32_w) dispatch.template operator()<context::KvQuantFormat::Fp8PerTokenFp32, true>();
+        else dispatch.template operator()<context::KvQuantFormat::Fp8PerTokenFp32, false>();
         break;
     default:
         throw std::invalid_argument(std::string(op_name) + ": unsupported SWA KvQuantFormat");

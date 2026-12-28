@@ -182,6 +182,55 @@ void csa2_dequantize_mxfp4_ue8m0(std::span<const std::uint8_t> codes_packed,
     }
 }
 
+void csa2_quantize_fp8_pertoken_f32(std::span<const double> src,
+                                    std::span<std::uint8_t> dst_codes, float& dst_scale) {
+    if (src.empty() || dst_codes.size() != src.size()) {
+        throw std::invalid_argument("csa2_quantize_fp8_pertoken_f32: buffer size mismatch");
+    }
+    double amax = 1e-4;
+    for (const double x : src) { amax = std::max(amax, std::abs(x)); }
+    const float scale     = static_cast<float>(amax / 448.0);
+    const double inv      = 1.0 / static_cast<double>(scale);
+    dst_scale             = scale;
+    for (std::size_t i = 0; i < src.size(); ++i) {
+        dst_codes[i] = encode_fp8_e4m3fn(src[i] * inv);
+    }
+}
+
+void csa2_dequantize_fp8_pertoken_f32(std::span<const std::uint8_t> codes, float scale,
+                                      std::span<double> dst) {
+    if (codes.size() != dst.size()) {
+        throw std::invalid_argument("csa2_dequantize_fp8_pertoken_f32: buffer size mismatch");
+    }
+    const double s = static_cast<double>(scale);
+    for (std::size_t i = 0; i < codes.size(); ++i) {
+        dst[i] = static_cast<double>(fp8_e4m3fn_to_float(codes[i])) * s;
+    }
+}
+
+void csa2_quantize_fp8_static(std::span<const double> src, float static_scale,
+                              std::span<std::uint8_t> dst_codes) {
+    if (src.empty() || dst_codes.size() != src.size() || !std::isfinite(static_scale) ||
+        static_scale <= 0.0F) {
+        throw std::invalid_argument("csa2_quantize_fp8_static: invalid arguments");
+    }
+    const double inv = 1.0 / static_cast<double>(static_scale);
+    for (std::size_t i = 0; i < src.size(); ++i) {
+        dst_codes[i] = encode_fp8_e4m3fn(src[i] * inv);
+    }
+}
+
+void csa2_dequantize_fp8_static(std::span<const std::uint8_t> codes, float static_scale,
+                                std::span<double> dst) {
+    if (codes.size() != dst.size() || !std::isfinite(static_scale) || static_scale <= 0.0F) {
+        throw std::invalid_argument("csa2_dequantize_fp8_static: invalid arguments");
+    }
+    const double s = static_cast<double>(static_scale);
+    for (std::size_t i = 0; i < codes.size(); ++i) {
+        dst[i] = static_cast<double>(fp8_e4m3fn_to_float(codes[i])) * s;
+    }
+}
+
 void csa2_encode_swa_slot(std::span<const double> src, context::KvQuantFormat quant,
                           std::span<std::uint8_t> dst_slot) {
     const std::size_t d = src.size();
@@ -197,6 +246,13 @@ void csa2_encode_swa_slot(std::span<const double> src, context::KvQuantFormat qu
         csa2_quantize_fp8_ue8m0(src, 128, dst_slot.subspan(0, d), dst_slot.subspan(d, d / 128ULL));
     } else if (quant == context::KvQuantFormat::Fp8Group32Ue8m0) {
         csa2_quantize_fp8_ue8m0(src, 32, dst_slot.subspan(0, d), dst_slot.subspan(d, d / 32ULL));
+    } else if (quant == context::KvQuantFormat::Fp8PerTokenFp32) {
+        if (dst_slot.size() != d + sizeof(float)) {
+            throw std::invalid_argument("csa2_encode_swa_slot: Fp8PerTokenFp32 slot size mismatch");
+        }
+        float scale = 0.0F;
+        csa2_quantize_fp8_pertoken_f32(src, dst_slot.subspan(0, d), scale);
+        std::memcpy(dst_slot.data() + d, &scale, sizeof(float));
     } else {
         throw std::invalid_argument("csa2_encode_swa_slot: unsupported SWA KvQuantFormat");
     }
@@ -215,8 +271,53 @@ void csa2_decode_swa_slot(std::span<const std::uint8_t> src_slot, std::int32_t h
         csa2_dequantize_fp8_ue8m0(src_slot.subspan(0, d), src_slot.subspan(d, d / 128ULL), 128, dst);
     } else if (quant == context::KvQuantFormat::Fp8Group32Ue8m0) {
         csa2_dequantize_fp8_ue8m0(src_slot.subspan(0, d), src_slot.subspan(d, d / 32ULL), 32, dst);
+    } else if (quant == context::KvQuantFormat::Fp8PerTokenFp32) {
+        float scale = 0.0F;
+        std::memcpy(&scale, src_slot.data() + d, sizeof(float));
+        csa2_dequantize_fp8_pertoken_f32(src_slot.subspan(0, d), scale, dst);
     } else {
         throw std::invalid_argument("csa2_decode_swa_slot: unsupported SWA KvQuantFormat");
+    }
+}
+
+void csa2_encode_swa_ring_slot(std::span<const double> src, std::int32_t head_dim,
+                               std::int32_t local_slots, std::int32_t slot_idx,
+                               context::KvQuantFormat quant, std::span<std::uint8_t> ring_bytes) {
+    Csa2KvFormat fmt{};
+    fmt.swa_kv_quant = quant;
+    if (Csa2KvFormat::swa_is_planar(quant)) {
+        const auto d          = static_cast<std::size_t>(head_dim);
+        const std::size_t sof = fmt.swa_ring_scale_offset_bytes(head_dim, local_slots);
+        float scale           = 0.0F;
+        csa2_quantize_fp8_pertoken_f32(src, ring_bytes.subspan(static_cast<std::size_t>(slot_idx) * d, d),
+                                       scale);
+        std::memcpy(ring_bytes.data() + sof + static_cast<std::size_t>(slot_idx) * sizeof(float),
+                    &scale, sizeof(float));
+    } else {
+        const std::size_t sb = fmt.swa_slot_bytes(head_dim);
+        csa2_encode_swa_slot(src, quant,
+                             ring_bytes.subspan(static_cast<std::size_t>(slot_idx) * sb, sb));
+    }
+}
+
+void csa2_decode_swa_ring_slot(std::span<const std::uint8_t> ring_bytes, std::int32_t head_dim,
+                               std::int32_t local_slots, std::int32_t slot_idx,
+                               context::KvQuantFormat quant, std::span<double> dst) {
+    Csa2KvFormat fmt{};
+    fmt.swa_kv_quant = quant;
+    if (Csa2KvFormat::swa_is_planar(quant)) {
+        const auto d          = static_cast<std::size_t>(head_dim);
+        const std::size_t sof = fmt.swa_ring_scale_offset_bytes(head_dim, local_slots);
+        float scale           = 0.0F;
+        std::memcpy(&scale,
+                    ring_bytes.data() + sof + static_cast<std::size_t>(slot_idx) * sizeof(float),
+                    sizeof(float));
+        csa2_dequantize_fp8_pertoken_f32(
+            ring_bytes.subspan(static_cast<std::size_t>(slot_idx) * d, d), scale, dst);
+    } else {
+        const std::size_t sb = fmt.swa_slot_bytes(head_dim);
+        csa2_decode_swa_slot(ring_bytes.subspan(static_cast<std::size_t>(slot_idx) * sb, sb),
+                             head_dim, quant, dst);
     }
 }
 
@@ -243,6 +344,43 @@ void reference_csa2_swa_commit_host(std::span<const std::uint8_t> before_ring,
         const std::int32_t slot = g.swa_local_slot(pos, cp_size);
         std::copy_n(temp_swa.data() + static_cast<std::size_t>(t) * slot_bytes, slot_bytes,
                     after_ring.data() + static_cast<std::size_t>(slot) * slot_bytes);
+    }
+}
+
+void reference_csa2_swa_commit_planar_host(std::span<const std::uint8_t> before_ring,
+                                           std::span<const std::uint8_t> temp_swa_codes,
+                                           std::span<const float> temp_swa_scales,
+                                           std::span<const std::int32_t> positions,
+                                           std::int32_t accepted_tokens,
+                                           std::int32_t swa_ring_slots, std::int32_t head_dim,
+                                           std::uint32_t cp_rank, std::uint32_t cp_size,
+                                           std::span<std::uint8_t> after_ring) {
+    Csa2Geometry g{};
+    g.swa_ring_slots               = swa_ring_slots;
+    const std::int32_t local_slots = g.local_swa_ring_slots(cp_size);
+    Csa2KvFormat fmt{};
+    fmt.swa_kv_quant              = context::KvQuantFormat::Fp8PerTokenFp32;
+    const std::size_t ring_bytes  = fmt.swa_layer_bytes(head_dim, local_slots);
+    const std::size_t scale_off   = fmt.swa_ring_scale_offset_bytes(head_dim, local_slots);
+    const auto d                  = static_cast<std::size_t>(head_dim);
+    if (before_ring.size() != ring_bytes || after_ring.size() != ring_bytes) {
+        throw std::invalid_argument("reference_csa2_swa_commit_planar_host: ring size mismatch");
+    }
+    if (after_ring.data() != before_ring.data()) {
+        std::copy(before_ring.begin(), before_ring.end(), after_ring.begin());
+    }
+    const std::int32_t n =
+        std::min<std::int32_t>(accepted_tokens, static_cast<std::int32_t>(positions.size()));
+    for (std::int32_t t = 0; t < n; ++t) {
+        const std::int32_t pos = positions[static_cast<std::size_t>(t)];
+        if (pos < 0 || Csa2Geometry::swa_owner_rank(pos, cp_size) != cp_rank) { continue; }
+        const std::int32_t slot = g.swa_local_slot(pos, cp_size);
+        std::copy_n(temp_swa_codes.data() + static_cast<std::size_t>(t) * d, d,
+                    after_ring.data() + static_cast<std::size_t>(slot) * d);
+        const float sc = temp_swa_scales[static_cast<std::size_t>(t)];
+        std::memcpy(after_ring.data() + scale_off +
+                        static_cast<std::size_t>(slot) * sizeof(float),
+                    &sc, sizeof(float));
     }
 }
 
@@ -567,14 +705,16 @@ void reference_csa2_attention_seq_f64(
     bool bidirectional_temp_kv, Csa2Geometry g, context::KvQuantFormat swa_quant,
     std::uint32_t cp_rank, std::uint32_t cp_size, double scale, std::vector<double>& out_f64,
     std::vector<double>& lse_f64, const RopeSpec* inverse_rope,
-    std::span<const float> inverse_rope_inv_freq) {
+    std::span<const float> inverse_rope_inv_freq, std::span<const float> temp_swa_scales) {
     const auto Q          = static_cast<std::int32_t>(query_positions.size());
     const auto Hq         = g.query_heads;
     const auto D          = g.head_dim;
     const double sm_scale = scale > 0.0 ? scale : (1.0 / std::sqrt(static_cast<double>(D)));
     Csa2KvFormat fmt{};
-    fmt.swa_kv_quant            = swa_quant;
-    const std::size_t slot_b    = fmt.swa_slot_bytes(D);
+    fmt.swa_kv_quant              = swa_quant;
+    const bool is_planar          = Csa2KvFormat::swa_is_planar(swa_quant);
+    const std::size_t row_b       = fmt.swa_code_row_bytes(D);
+    const std::int32_t local_slts = g.local_swa_ring_slots(cp_size);
     const std::int32_t topk_str = !selected_slots.empty() && Q > 0
                                       ? static_cast<std::int32_t>(selected_slots.size() / static_cast<std::size_t>(Q))
                                       : 0;
@@ -600,8 +740,7 @@ void reference_csa2_attention_seq_f64(
         for (std::int32_t p = win_lo; p < hist_end; ++p) {
             if (Csa2Geometry::swa_owner_rank(p, cp_size) != cp_rank) { continue; }
             const std::int32_t lslot = g.swa_local_slot(p, cp_size);
-            csa2_decode_swa_slot(before_swa_ring.subspan(static_cast<std::size_t>(lslot) * slot_b, slot_b),
-                                 D, swa_quant, kv_vec);
+            csa2_decode_swa_ring_slot(before_swa_ring, D, local_slts, lslot, swa_quant, kv_vec);
             keys_vals.push_back(kv_vec);
         }
 
@@ -614,8 +753,14 @@ void reference_csa2_attention_seq_f64(
             if (!bidirectional_temp_kv) {
                 if (tpos < win_lo || tpos > qpos) { continue; }
             }
-            csa2_decode_swa_slot(temp_swa.subspan(static_cast<std::size_t>(t) * slot_b, slot_b),
-                                 D, swa_quant, kv_vec);
+            if (is_planar) {
+                csa2_dequantize_fp8_pertoken_f32(
+                    temp_swa.subspan(static_cast<std::size_t>(t) * row_b, row_b),
+                    temp_swa_scales[static_cast<std::size_t>(t)], kv_vec);
+            } else {
+                csa2_decode_swa_slot(temp_swa.subspan(static_cast<std::size_t>(t) * row_b, row_b),
+                                     D, swa_quant, kv_vec);
+            }
             keys_vals.push_back(kv_vec);
         }
 

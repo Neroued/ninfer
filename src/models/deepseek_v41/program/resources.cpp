@@ -712,12 +712,17 @@ DeepSeekV41InstanceState::DeepSeekV41InstanceState(model::ModelLoadOptions opt)
         }
     }
     if (max_w > 1) {
-        const std::size_t swa_slot_b = ctx_layout.kv_format.swa_slot_bytes(
-            static_cast<std::int32_t>(model_cfg.text.csa2.head_dim));
-        const std::size_t per_layer_swa =
-            align_up(swa_slot_b * static_cast<std::size_t>(max_w) *
-                         static_cast<std::size_t>(max_graph_batch),
-                     256U);
+        const auto& kv_fmt = ctx_layout.kv_format;
+        const std::size_t swa_row_b =
+            kv_fmt.swa_code_row_bytes(static_cast<std::int32_t>(model_cfg.text.csa2.head_dim));
+        const std::size_t max_slots =
+            static_cast<std::size_t>(max_w) * static_cast<std::size_t>(max_graph_batch);
+        const std::size_t codes_bytes = align_up(swa_row_b * max_slots, 256U);
+        const std::size_t scales_bytes =
+            ops::Csa2KvFormat::swa_is_planar(kv_fmt.swa_kv_quant)
+                ? align_up(sizeof(float) * max_slots, 256U)
+                : 0U;
+        const std::size_t per_layer_swa = codes_bytes + scales_bytes;
         if (local_layers > 0U && per_layer_swa > 0U) {
             verify_temp_swa_dev =
                 DeviceBuffer(config.device_id, per_layer_swa * local_layers);

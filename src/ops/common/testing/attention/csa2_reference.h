@@ -27,21 +27,49 @@ void csa2_quantize_mxfp4_ue8m0(std::span<const double> src,
 void csa2_dequantize_mxfp4_ue8m0(std::span<const std::uint8_t> codes_packed,
                                  std::span<const std::uint8_t> scales_ue8m0, std::span<double> dst);
 
-// Pure FP64 SWA slot encode/decode for None (BF16), Fp8Group128Ue8m0, and Fp8Group32Ue8m0.
+void csa2_quantize_fp8_pertoken_f32(std::span<const double> src,
+                                    std::span<std::uint8_t> dst_codes, float& dst_scale);
+void csa2_dequantize_fp8_pertoken_f32(std::span<const std::uint8_t> codes, float scale,
+                                      std::span<double> dst);
+
+void csa2_quantize_fp8_static(std::span<const double> src, float static_scale,
+                              std::span<std::uint8_t> dst_codes);
+void csa2_dequantize_fp8_static(std::span<const std::uint8_t> codes, float static_scale,
+                                std::span<double> dst);
+
+// Pure FP64 SWA slot encode/decode for None (BF16), Fp8Group128Ue8m0, Fp8Group32Ue8m0,
+// and Fp8PerTokenFp32 (for Fp8PerTokenFp32 single-slot helper, scale sits at [head_dim..head_dim+4)).
 void csa2_encode_swa_slot(std::span<const double> src, context::KvQuantFormat quant,
                           std::span<std::uint8_t> dst_slot);
 void csa2_decode_swa_slot(std::span<const std::uint8_t> src_slot, std::int32_t head_dim,
                           context::KvQuantFormat quant, std::span<double> dst);
 
+// Planar-aware SWA ring slot encode/decode (handles both AoS and Planar Fp8PerTokenFp32 ring buffers).
+void csa2_encode_swa_ring_slot(std::span<const double> src, std::int32_t head_dim,
+                               std::int32_t local_slots, std::int32_t slot_idx,
+                               context::KvQuantFormat quant, std::span<std::uint8_t> ring_bytes);
+void csa2_decode_swa_ring_slot(std::span<const std::uint8_t> ring_bytes, std::int32_t head_dim,
+                               std::int32_t local_slots, std::int32_t slot_idx,
+                               context::KvQuantFormat quant, std::span<double> dst);
+
 // Pure FP64 SWA ring commit matching token-interleaved DCP ownership:
 //   owner = pos % cp_size, local_slot = (pos / cp_size) % ceil(swa_ring_slots / cp_size).
-// `before_ring` and `after_ring` are host byte arrays [local_ring_slots * slot_bytes] per sequence.
+// `before_ring` and `after_ring` are host byte arrays [swa_layer_bytes(head_dim, local_ring_slots)].
 void reference_csa2_swa_commit_host(std::span<const std::uint8_t> before_ring,
                                     std::span<const std::uint8_t> temp_swa,
                                     std::span<const std::int32_t> positions,
                                     std::int32_t accepted_tokens, std::int32_t swa_ring_slots,
                                     std::size_t slot_bytes, std::uint32_t cp_rank,
                                     std::uint32_t cp_size, std::span<std::uint8_t> after_ring);
+
+void reference_csa2_swa_commit_planar_host(std::span<const std::uint8_t> before_ring,
+                                           std::span<const std::uint8_t> temp_swa_codes,
+                                           std::span<const float> temp_swa_scales,
+                                           std::span<const std::int32_t> positions,
+                                           std::int32_t accepted_tokens,
+                                           std::int32_t swa_ring_slots, std::int32_t head_dim,
+                                           std::uint32_t cp_rank, std::uint32_t cp_size,
+                                           std::span<std::uint8_t> after_ring);
 
 // Pure FP64 compressor pooling (ratio=2 FP32 softmax pooling -> BF16 -> RMSNorm; ratio=1 BF16 -> RMSNorm).
 // Returns completed groups' unrotated BF16-rounded latents [num_groups * head_dim] and updates ca_state.
@@ -104,6 +132,7 @@ void reference_csa2_attention_seq_f64(
     bool bidirectional_temp_kv, Csa2Geometry geometry, context::KvQuantFormat swa_quant,
     std::uint32_t cp_rank, std::uint32_t cp_size, double scale, std::vector<double>& out_f64,
     std::vector<double>& lse_f64, const RopeSpec* inverse_rope = nullptr,
-    std::span<const float> inverse_rope_inv_freq = {});
+    std::span<const float> inverse_rope_inv_freq = {},
+    std::span<const float> temp_swa_scales = {});
 
 } // namespace ninfer::ops::common

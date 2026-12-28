@@ -16,6 +16,7 @@ using Word                       = std::uint16_t;
 using Key                        = std::uint64_t;
 using Format                     = context::KvQuantFormat;
 constexpr Csa2KvFormat formats[] = {Csa2KvFormat::native_fp4_fp8(),
+                                    Csa2KvFormat::fp8_pertoken_static_idx(),
                                     Csa2KvFormat::fp8_g128_unified(),
                                     Csa2KvFormat::unquantized_bf16()};
 
@@ -71,39 +72,54 @@ struct Track {
     Csa2CompressedTrackBinding binding{};
     std::vector<Byte> host;
     std::vector<int> table;
-    int rows, slots;
-    int width[4];
+    int rows, slots, planes_per_grp;
+    int width[4]{};
 
     Track(Pool& mem, Csa2KvFormat f, int ratio, int length, int cp, int rank, int batch = 1)
-        : rows(batch), slots(32 / ratio) {
+        : rows(batch),
+          slots(int(f.page_tokens) / ratio),
+          planes_per_grp(int(f.planes_per_group())) {
         auto& t             = binding.track;
-        binding.plane_base  = ratio == 1 ? 4 : 0;
+        binding.plane_base  = ratio == 1 ? unsigned(planes_per_grp) : 0U;
         binding.layer_idx   = 1;
-        t.num_planes        = 8;
+        t.num_planes        = unsigned(planes_per_grp * 2);
         t.cp_size           = cp;
         t.cp_rank           = rank;
-        t.block_tokens      = 32;
-        t.max_pages_per_seq = (length + 32 * cp - 1) / (32 * cp);
-        size_t offset       = 256;
-        for (int k = 0; k < 4; k++) {
-            int d      = k < 2 ? 512 : 128;
-            auto fmt   = k < 2 ? f.compressed_kv_quant : f.index_k_quant;
-            bool plain = fmt == Format::None, fp8 = fmt == Format::Fp8Group128Ue8m0;
-            int group     = fp8 ? 128 : (k < 2 ? 16 : 32);
-            width[k]      = k % 2 ? (plain ? 0 : d / group) : plain ? 2 * d : fp8 ? d : d / 2;
-            size_t stride = (slots * width[k] + 255) & ~255;
+        t.block_tokens      = f.page_tokens;
+        t.max_pages_per_seq =
+            (length + int(f.page_tokens) * cp - 1) / (int(f.page_tokens) * cp);
+        size_t offset = 256;
+        for (int k = 0; k < planes_per_grp; k++) {
+            const int d     = k < 2 ? 512 : 128;
+            const auto fmt  = k < 2 ? f.compressed_kv_quant : f.index_k_quant;
+            const bool plain = fmt == Format::None;
+            const bool fp8_g128 = fmt == Format::Fp8Group128Ue8m0;
+            const bool fp8_pt = fmt == Format::Fp8PerTokenFp32;
+            const bool fp8_st = fmt == Format::Fp8Static;
+            const bool is_fp8 = fp8_g128 || fp8_pt || fp8_st;
+            DType dt{};
+            unsigned leading = 1;
+            if (k % 2 == 0) {
+                width[k] = plain ? 2 * d : (is_fp8 ? d : d / 2);
+                dt       = plain ? DType::BF16 : (is_fp8 ? DType::FP8_E4M3FN : DType::FP4_E2M1);
+                leading  = unsigned(d);
+            } else if (plain) {
+                width[k] = 0;
+                dt       = DType::UE8M0;
+                leading  = 1;
+            } else if (fp8_pt) {
+                width[k] = 4;
+                dt       = DType::FP32;
+                leading  = 1;
+            } else {
+                const int group = fp8_g128 ? 128 : (k < 2 ? 16 : 32);
+                width[k]        = d / group;
+                dt              = fmt == Format::Nvfp4Group16Ue4m3 ? DType::FP8_E4M3FN : DType::UE8M0;
+                leading         = unsigned(d / group);
+            }
+            const size_t stride              = (size_t(slots) * size_t(width[k]) + 255ULL) & ~255ULL;
             t.planes[binding.plane_base + k] = {
-                offset,
-                stride,
-                k % 2   ? (fmt == Format::Nvfp4Group16Ue4m3 ? DType::FP8_E4M3FN : DType::UE8M0)
-                : plain ? DType::BF16
-                : fp8   ? DType::FP8_E4M3FN
-                        : DType::FP4_E2M1,
-                fmt,
-                unsigned(k % 2 ? d / group : d),
-                1,
-                unsigned(ratio),
-                2};
+                offset, stride, dt, fmt, leading, 1, unsigned(ratio), 2};
             offset += stride * 2;
         }
         t.record_bytes = offset;
@@ -125,7 +141,7 @@ struct Track {
                 size_t(width[k])};
     }
 
-    void put(int k, int j, std::span<const double> values, int row = 0) {
+    void put(int k, int j, std::span<const double> values, int row = 0, float static_scale = 1.0F) {
         auto fmt = binding.track.planes[binding.plane_base + k].quant;
         auto dst = plane(k, j, row);
         if (fmt == Format::None) {
@@ -133,12 +149,19 @@ struct Track {
                 Word v = float_to_bf16_bits_rn(float(values[i]));
                 std::memcpy(dst.data() + i * 2, &v, 2);
             }
-        } else if (fmt == Format::Fp8Group128Ue8m0)
+        } else if (fmt == Format::Fp8Group128Ue8m0) {
             csa2_quantize_fp8_ue8m0(values, 128, dst, plane(k + 1, j, row));
-        else if (k == 0)
+        } else if (fmt == Format::Fp8PerTokenFp32) {
+            float sc = 0.0F;
+            csa2_quantize_fp8_pertoken_f32(values, dst, sc);
+            std::memcpy(plane(k + 1, j, row).data(), &sc, sizeof(float));
+        } else if (fmt == Format::Fp8Static) {
+            csa2_quantize_fp8_static(values, static_scale, dst);
+        } else if (k == 0) {
             csa2_quantize_nvfp4_e4m3(values, dst, plane(k + 1, j, row));
-        else
+        } else {
             csa2_quantize_mxfp4_ue8m0(values, dst, plane(k + 1, j, row));
+        }
     }
 };
 
@@ -172,6 +195,12 @@ void selection(const ExecutionView& e, Csa2KvFormat f, int ratio, bool ties) {
     for (int v : lengths) positions.push_back(v * ratio - 1);
     Csa2IndexerGeometry g{};
     g.compress_ratio = ratio;
+    const float static_s = (f.index_k_quant == Format::Fp8Static) ? 0.25F : 1.0F;
+    Csa2IndexerGeometry g_gpu = g;
+    if (f.index_k_quant == Format::Fp8Static) {
+        g_gpu.score_scale = static_s / std::sqrt(float(g.head_dim) * float(g.index_heads));
+    }
+    const int pt = int(f.page_tokens);
     Pool m;
     // Dyadic inputs lie on all three storage grids. Vary head, quad and
     // exponent independently, keeping score gaps exact even after ReLU.
@@ -210,9 +239,9 @@ void selection(const ExecutionView& e, Csa2KvFormat f, int ratio, bool ties) {
         Track tr(m, f, ratio, len * ratio, cp, rank);
         std::vector<Byte> mask(len);
         for (int j = 0; j < len; j++)
-            if ((j * ratio / 32) % cp == rank) {
+            if ((j * ratio / pt) % cp == rank) {
                 mask[j] = 1;
-                tr.put(2, j, std::span(k).subspan(128 * j, 128));
+                tr.put(2, j, std::span(k).subspan(128 * j, 128), 0, static_s);
             }
         tr.upload();
         auto expected =
@@ -222,9 +251,9 @@ void selection(const ExecutionView& e, Csa2KvFormat f, int ratio, bool ties) {
         out.candidates_in  = nullptr;
         replay(e, [&] {
             if (mode == 1)
-                csa2_sparse_indexer(query, weights, tr.binding, ragged, g, ws, out, e);
+                csa2_sparse_indexer(query, weights, tr.binding, ragged, g_gpu, ws, out, e);
             else
-                csa2_sparse_indexer(query, weights, tr.binding, p, live, rows, g, ws, out, e);
+                csa2_sparse_indexer(query, weights, tr.binding, p, live, rows, g_gpu, ws, out, e);
         });
         check_ids(out.slot_counts, expected.slot_counts);
         check_ids(out.slot_ids, expected.slot_ids);
@@ -238,7 +267,7 @@ void selection(const ExecutionView& e, Csa2KvFormat f, int ratio, bool ties) {
             ids_only.slot_keys      = {};
             ids_only.candidates_out = &dense;
             replay(e, [&] {
-                csa2_sparse_indexer(query, weights, tr.binding, p, live, rows, g, ws, ids_only, e);
+                csa2_sparse_indexer(query, weights, tr.binding, p, live, rows, g_gpu, ws, ids_only, e);
             });
             check_ids(dense.block_ids, full.cand_block_ids);
             check_ids(dense.block_counts, full.cand_counts);
@@ -273,7 +302,7 @@ void selection(const ExecutionView& e, Csa2KvFormat f, int ratio, bool ties) {
             auto filtered = reference_csa2_sparse_indexer_f64(q, w, k, clipped, g, false, allowed,
                                                               counts, mask);
             replay(e, [&] {
-                csa2_sparse_indexer(query, weights, tr.binding, cp_pos, live, rows, g, ws, out, e);
+                csa2_sparse_indexer(query, weights, tr.binding, cp_pos, live, rows, g_gpu, ws, out, e);
             });
             check_ids(out.slot_ids, filtered.slot_ids);
             check_ids(out.slot_counts, filtered.slot_counts);
@@ -294,14 +323,14 @@ void selection(const ExecutionView& e, Csa2KvFormat f, int ratio, bool ties) {
     }
     std::vector<std::vector<int>> combined(n);
     for (int rank = 0; rank < 2; rank++) {
-        replay(e, [&] { csa2_index_topk_merge(gathered, 32 / ratio, rank, 2, out, e); });
+        replay(e, [&] { csa2_index_topk_merge(gathered, pt / ratio, rank, 2, out, e); });
         std::vector<int> ids, counts;
-        reference_csa2_index_topk_merge(slots, n, 512, 32 / ratio, rank, 2, ids, counts);
+        reference_csa2_index_topk_merge(slots, n, 512, pt / ratio, rank, 2, ids, counts);
         check_ids(out.slot_ids, ids);
         check_ids(out.slot_counts, counts);
         auto no_keys      = out;
         no_keys.slot_keys = {};
-        replay(e, [&] { csa2_index_topk_merge(gathered, 32 / ratio, rank, 2, no_keys, e); });
+        replay(e, [&] { csa2_index_topk_merge(gathered, pt / ratio, rank, 2, no_keys, e); });
         check_ids(no_keys.slot_ids, ids);
         check_ids(no_keys.slot_counts, counts);
         for (int i = 0; i < n; i++)
@@ -322,7 +351,127 @@ TEST_CASE("CSA2 source pin, filtered consumer, sharded selection and exact merge
         selection(dev.execution_view(), f, 1, false);
     }
     selection(dev.execution_view(), formats[0], 1, true);
-    selection(dev.execution_view(), formats[1], 2, false);
+    selection(dev.execution_view(), Csa2KvFormat::fp8_pertoken_static_idx(), 2, false);
+}
+
+TEST_CASE("CSA2 fan==1 short-context source block publish under CP>1 (q1 decode & q8 verify)") {
+    DeviceContext dev(0);
+    const auto e      = dev.execution_view();
+    const auto stream = cuda_stream_of(e);
+    for (auto f : formats) {
+        if (f.index_k_quant == context::KvQuantFormat::None) continue;
+        CAPTURE(int(f.index_k_quant));
+        for (int width : {1, 6}) {
+            CAPTURE(width);
+            for (int base_pos : {4, 72}) {
+                CAPTURE(base_pos);
+                const int len = base_pos + width + 4;
+                std::vector<int> positions(width);
+                for (int i = 0; i < width; ++i) positions[i] = base_pos + i;
+                Csa2IndexerGeometry g{};
+                g.compress_ratio        = 1;
+                g.top_k                 = 512;
+                g.candidate_topk_blocks = 2048;
+                g.candidate_block_size  = 8;
+
+                Pool m;
+                std::vector<double> q(width * 4096), w(width * 32), k(len * 128);
+                for (int h = 0; h < width * 32; ++h) {
+                    w[h] = (h % 5 == 0) ? -1.0 : 2.0;
+                    for (int d = 0; d < 128; ++d)
+                        q[h * 128 + d] = (1 + int((d + h) % 3)) * (h % 7 == 0 ? -1 : 1) *
+                                         (1 << ((h + d / 32) % 3));
+                }
+                for (int j = 0; j < len; ++j)
+                    for (int d = 0; d < 128; ++d)
+                        k[j * 128 + d] = (1 + ((j * 31 + d * 7 + j / 19) % 3)) *
+                                         (1 << ((j / 3 + d / 32) % 3));
+
+                auto query = m.bf({128, 32, width, 1}, q);
+                auto weights =
+                    m.put(DType::FP32, {32, width, 1}, std::vector<float>(w.begin(), w.end()));
+                auto p    = m.put(DType::I32, {width, 1}, positions);
+                auto rows = m.ints({0});
+                auto live = m.ints({width});
+                auto ws_bytes =
+                    csa2_sparse_indexer_workspace_capacity_bytes(g, f.index_k_quant, 1, 1, width);
+                WorkspaceArena ws(m.alloc(ws_bytes));
+
+                Csa2CandidateBlockSelection blocks{m.make(DType::I32, {2048, width, 1}),
+                                                   m.make(DType::I32, {width, 1}),
+                                                   m.make(DType::U64, {2048, width, 1})};
+                Csa2IndexerSelection out{m.make(DType::I32, {512, width, 1}),
+                                         m.make(DType::I32, {width, 1}),
+                                         m.make(DType::U64, {512, width, 1})};
+
+                auto full = reference_csa2_sparse_indexer_f64(q, w, k, positions, g, true, {}, {});
+                std::vector<Key> cands;
+                std::vector<Track> tracks;
+                tracks.reserve(2);
+                const int pt = int(f.page_tokens);
+                for (int rank = 0; rank < 2; ++rank) {
+                    CAPTURE(rank);
+                    tracks.emplace_back(m, f, 1, len, 2, rank);
+                    auto& tr = tracks.back();
+                    std::vector<Byte> mask(len, 0);
+                    for (int j = 0; j < len; ++j) {
+                        if ((j / pt) % 2 == rank) {
+                            mask[j] = 1;
+                            tr.put(2, j, std::span(k).subspan(128 * j, 128));
+                        }
+                    }
+                    tr.upload();
+                    auto expected = reference_csa2_sparse_indexer_f64(q, w, k, positions, g, true,
+                                                                      {}, {}, mask);
+
+                    // Pre-poison block outputs with garbage so a skipped fan==1 block publish fails loudly!
+                    CUDA_CHECK(cudaMemsetAsync(blocks.block_ids.data, 0xA5,
+                                               blocks.block_ids.bytes(), stream));
+                    CUDA_CHECK(cudaMemsetAsync(blocks.block_counts.data, 0xA5,
+                                               blocks.block_counts.bytes(), stream));
+                    CUDA_CHECK(cudaMemsetAsync(blocks.block_keys.data, 0xA5,
+                                               blocks.block_keys.bytes(), stream));
+                    out.candidates_out = &blocks;
+                    out.candidates_in  = nullptr;
+                    replay(e, [&] {
+                        csa2_sparse_indexer(query, weights, tr.binding, p, live, rows, g, ws, out,
+                                            e);
+                    });
+                    check_ids(out.slot_counts, expected.slot_counts);
+                    check_ids(out.slot_ids, expected.slot_ids);
+                    check_ids(blocks.block_counts, expected.cand_counts);
+                    check_ids(blocks.block_ids, expected.cand_block_ids);
+                    auto bk = read<Key>(blocks.block_keys);
+                    check_keys(bk, expected.cand_keys);
+                    cands.insert(cands.end(), bk.begin(), bk.end());
+                }
+
+                // Merge global candidate blocks across cp=2 and verify downstream filtered consumer (L24)!
+                auto gathered_cands = m.put(DType::U64, {2048, width, 1, 2}, cands);
+                replay(e, [&] { csa2_candidate_block_merge(gathered_cands, blocks, e); });
+                check_ids(blocks.block_ids, full.cand_block_ids);
+                check_ids(blocks.block_counts, full.cand_counts);
+                check_keys(read<Key>(blocks.block_keys), full.cand_keys);
+
+                for (int rank = 0; rank < 2; ++rank) {
+                    std::vector<Byte> mask(len, 0);
+                    for (int j = 0; j < len; ++j) {
+                        if ((j / pt) % 2 == rank) mask[j] = 1;
+                    }
+                    auto filt_exp = reference_csa2_sparse_indexer_f64(
+                        q, w, k, positions, g, false, full.cand_block_ids, full.cand_counts, mask);
+                    out.candidates_out = nullptr;
+                    out.candidates_in  = &blocks;
+                    replay(e, [&] {
+                        csa2_sparse_indexer(query, weights, tracks[rank].binding, p, live, rows, g,
+                                            ws, out, e);
+                    });
+                    check_ids(out.slot_counts, filt_exp.slot_counts);
+                    check_ids(out.slot_ids, filt_exp.slot_ids);
+                }
+            }
+        }
+    }
 }
 } // namespace
 
@@ -428,16 +577,17 @@ void prepare_test(const ExecutionView& e, Csa2KvFormat f, int ratio, int cp, int
         std::vector<double> keys(n * 128);
         for (int i = 0; i < n * 128; i++) keys[i] = rounded((i * 17 % 59 - 29) * 0.0625);
         auto index_raw = mem.bf({128, n}, keys);
-        auto run       = [&] {
+        const float static_s = (f.index_k_quant == Format::Fp8Static) ? 0.0625F : 1.0F;
+        auto run             = [&] {
             if (ragged)
                 csa2_compress_prepare(input, rope_spec(512, &inv), rv, state, state, tr.binding, f,
-                                            out, e);
+                                      out, e);
             else
                 csa2_compress_prepare(input, rope_spec(512, &inv), p, valid, table, state, state,
-                                            tr.binding, f, out, e);
+                                      tr.binding, f, out, e);
             csa2_index_key_prepare(index_raw, kn, 1e-20f, rope_spec(128, &inv), out.group_positions,
-                                         out.group_table_rows, out.group_count, ratio, readonly,
-                                         tr.binding, f, e);
+                                   out.group_table_rows, out.group_count, ratio, readonly,
+                                   tr.binding, f, e, static_s);
         };
         if (!alias)
             replay(e, run);
@@ -456,8 +606,9 @@ void prepare_test(const ExecutionView& e, Csa2KvFormat f, int ratio, int cp, int
             if (got[i] != latents[i])
                 REQUIRE(bf16_bits_to_float(got[i]) ==
                         doctest::Approx(bf16_bits_to_float(latents[i])).epsilon(.008));
+        const int pt = int(f.page_tokens);
         for (int i = 0; i < groups; i++) {
-            if (readonly || origins[i] / 32 % cp != rank) continue;
+            if (readonly || origins[i] / pt % cp != rank) continue;
             std::vector<double> latent(512);
             for (int d = 0; d < 512; d++) latent[d] = bf16_bits_to_float(latents[512 * i + d]);
             rotate(latent, origins[i], freq);
@@ -467,16 +618,105 @@ void prepare_test(const ExecutionView& e, Csa2KvFormat f, int ratio, int cp, int
             for (int d = 0; d < 128; d++)
                 key[d] = rounded(key[d] * kgain[d] / std::sqrt(sum / 128 + 1e-20));
             rotate(key, origins[i], freq);
-            tr.put(2, origins[i] / ratio, key, expected_rows[i]);
+            tr.put(2, origins[i] / ratio, key, expected_rows[i], static_s);
         }
         std::vector<Byte> bytes(tr.host.size());
         CUDA_CHECK(cudaMemcpy(bytes.data(), tr.binding.track.arena_base.data, bytes.size(),
                               cudaMemcpyDeviceToHost));
-        for (size_t i = 0; i < bytes.size(); i++)
-            if (bytes[i] != tr.host[i]) {
-                CAPTURE(i);
-                REQUIRE(int(bytes[i]) == int(tr.host[i]));
+        if (f.compressed_kv_quant == Format::Fp8PerTokenFp32 ||
+            f.index_k_quant == Format::Fp8Static) {
+            // Compare Fp8PerTokenFp32 compressed KV (planes 0/1) and Fp8Static index K (plane 2)
+            // with strict per-element <= 1 E4M3FN ULP + relative L2 bounds (FP32 rsqrtf/scale
+            // ties at exact E4M3FN midpoints can flip by 1 ULP vs FP64 host), while verifying
+            // every untouched poison byte strictly bit-exact!
+            auto check_fp8_1ulp = [](std::span<const Byte> ref_c, std::span<const Byte> got_c,
+                                     std::span<const double> dec_ref, std::span<const double> dec_got,
+                                     std::span<const double> truth) {
+                double err_got_sq = 0.0, err_ref_sq = 0.0, truth_sq = 0.0;
+                for (size_t d = 0; d < truth.size(); ++d) {
+                    const Byte br = ref_c[d];
+                    const Byte bg = got_c[d];
+                    const int mr  = int(br & 0x7FU);
+                    const int mg  = int(bg & 0x7FU);
+                    if (mr > 0 && mg > 0) {
+                        REQUIRE((br & 0x80U) == (bg & 0x80U));
+                        REQUIRE(std::abs(mg - mr) <= 1);
+                    } else {
+                        REQUIRE(mr <= 1);
+                        REQUIRE(mg <= 1);
+                    }
+                    const double eg = dec_got[d] - truth[d];
+                    const double er = dec_ref[d] - truth[d];
+                    err_got_sq += eg * eg;
+                    err_ref_sq += er * er;
+                    truth_sq += truth[d] * truth[d];
+                }
+                const double rel_got = std::sqrt(err_got_sq / (truth_sq + 1e-20));
+                const double rel_ref = std::sqrt(err_ref_sq / (truth_sq + 1e-20));
+                REQUIRE(rel_got <= rel_ref + 0.005);
+                REQUIRE(rel_got < 0.04);
+            };
+            std::vector<Byte> mask(tr.host.size(), 0);
+            for (int i = 0; i < groups; i++) {
+                if (readonly || origins[i] / pt % cp != rank) continue;
+                const int slot = origins[i] / ratio;
+                const int row  = expected_rows[i];
+                if (f.compressed_kv_quant == Format::Fp8PerTokenFp32) {
+                    auto c_ref         = tr.plane(0, slot, row);
+                    auto s_ref         = tr.plane(1, slot, row);
+                    const size_t c_off = size_t(c_ref.data() - tr.host.data());
+                    const size_t s_off = size_t(s_ref.data() - tr.host.data());
+                    std::fill(mask.begin() + c_off, mask.begin() + c_off + c_ref.size(), 1);
+                    std::fill(mask.begin() + s_off, mask.begin() + s_off + s_ref.size(), 1);
+                    float ref_sc = 0.0F, got_sc = 0.0F;
+                    std::memcpy(&ref_sc, s_ref.data(), 4);
+                    std::memcpy(&got_sc, bytes.data() + s_off, 4);
+                    REQUIRE(got_sc == doctest::Approx(ref_sc).epsilon(0.008));
+                    std::vector<double> latent(512);
+                    for (int d = 0; d < 512; ++d) {
+                        latent[d] = bf16_bits_to_float(latents[512 * i + d]);
+                    }
+                    rotate(latent, origins[i], freq);
+                    std::vector<double> dec_ref(512), dec_got(512);
+                    csa2_dequantize_fp8_pertoken_f32(c_ref, ref_sc, dec_ref);
+                    auto c_got = std::span<const Byte>(bytes).subspan(c_off, 512);
+                    csa2_dequantize_fp8_pertoken_f32(c_got, got_sc, dec_got);
+                    check_fp8_1ulp(c_ref, c_got, dec_ref, dec_got, latent);
+                }
+                if (f.index_k_quant == Format::Fp8Static) {
+                    auto k_ref         = tr.plane(2, slot, row);
+                    const size_t k_off = size_t(k_ref.data() - tr.host.data());
+                    std::fill(mask.begin() + k_off, mask.begin() + k_off + k_ref.size(), 1);
+                    std::vector<double> key(keys.begin() + i * 128, keys.begin() + (i + 1) * 128);
+                    double sum = std::inner_product(key.begin(), key.end(), key.begin(), 0.);
+                    for (int d = 0; d < 128; ++d) {
+                        key[d] = rounded(key[d] * kgain[d] / std::sqrt(sum / 128 + 1e-20));
+                    }
+                    rotate(key, origins[i], freq);
+                    std::vector<double> dec_ref(128), dec_got(128);
+                    csa2_dequantize_fp8_static(k_ref, static_s, dec_ref);
+                    auto k_got = std::span<const Byte>(bytes).subspan(k_off, 128);
+                    csa2_dequantize_fp8_static(k_got, static_s, dec_got);
+                    check_fp8_1ulp(k_ref, k_got, dec_ref, dec_got, key);
+                }
             }
+            for (size_t i = 0; i < bytes.size(); i++) {
+                if (mask[i]) {
+                    tr.host[i] = bytes[i];
+                    continue;
+                }
+                if (bytes[i] != tr.host[i]) {
+                    CAPTURE(i);
+                    REQUIRE(int(bytes[i]) == int(tr.host[i]));
+                }
+            }
+        } else {
+            for (size_t i = 0; i < bytes.size(); i++)
+                if (bytes[i] != tr.host[i]) {
+                    CAPTURE(i);
+                    REQUIRE(int(bytes[i]) == int(tr.host[i]));
+                }
+        }
         if (ratio == 2 && !readonly)
             for (int s = 0; s < 2; s++)
                 if (start[s] % 2) {
@@ -499,9 +739,10 @@ void prepare_test(const ExecutionView& e, Csa2KvFormat f, int ratio, int cp, int
 // An all-ones row has unit RMS. The gain fixes the exact BF16 inputs to
 // every E2M1 midpoint for each finite positive E4M3 scale.
 void midpoint_test(const ExecutionView& e) {
-    Pool mem;
     auto f = formats[0];
-    Track tr(mem, f, 1, 32, 1, 0);
+    if (f.compressed_kv_quant != Format::Nvfp4Group16Ue4m3) return;
+    Pool mem;
+    Track tr(mem, f, 1, int(f.page_tokens), 1, 0);
     Csa2CompressPrepareInput in{};
     in.compress_ratio = 1;
     in.wkv_raw        = mem.bf({512, 1}, std::vector<double>(512, 1));
@@ -576,20 +817,25 @@ TEST_CASE("CSA2 score error against FP64 for signed, non-grid queries and groupe
         for (int i = 0; i < 4096; i++)
             q[i] = rounded(uniform_f32(i, 832, -1, 1) * (1 << (i / 32 % 4)));
         for (int i = 0; i < 32; i++) w[i] = uniform_f32(i, 451, -1, 1);
+        const float static_s = (f.index_k_quant == Format::Fp8Static) ? 0.0625F : 1.0F;
         for (int j = 0; j < n; j++) {
             auto v = std::span(k).subspan(j * 128, 128);
             for (int d = 0; d < 128; d++)
                 v[d] = rounded(uniform_f32(j * 128 + d, 754, -1, 1) * (1 << ((j + d / 32) % 3)));
-            tr.put(2, j, v);
+            tr.put(2, j, v, 0, static_s);
             if (f.index_k_quant == Format::Mxfp4Group32Ue8m0)
                 csa2_dequantize_mxfp4_ue8m0(tr.plane(2, j), tr.plane(3, j), v);
-            if (f.index_k_quant == Format::Fp8Group128Ue8m0)
+            else if (f.index_k_quant == Format::Fp8Group128Ue8m0)
                 csa2_dequantize_fp8_ue8m0(tr.plane(2, j), tr.plane(3, j), 128, v);
+            else if (f.index_k_quant == Format::Fp8Static)
+                csa2_dequantize_fp8_static(tr.plane(2, j), static_s, v);
         }
         tr.upload();
         Csa2IndexerGeometry g{};
         g.compress_ratio = 1;
         g.score_scale    = 0.125f;
+        Csa2IndexerGeometry g_gpu = g;
+        if (f.index_k_quant == Format::Fp8Static) { g_gpu.score_scale *= static_s; }
         auto query       = m.bf({128, 32, 1}, q),
              weights     = m.put(DType::FP32, {32, 1}, std::vector<float>(w.begin(), w.end()));
         auto pos = m.ints({n - 1}), rows = m.ints({0}), valid = m.ints({1});
@@ -598,7 +844,7 @@ TEST_CASE("CSA2 score error against FP64 for signed, non-grid queries and groupe
         Csa2IndexerSelection out{m.make(DType::I32, {512}), m.make(DType::I32, {1}),
                                  m.make(DType::U64, {512})};
         replay(e, [&] {
-            csa2_sparse_indexer(query, weights, tr.binding, pos, valid, rows, g, ws, out, e);
+            csa2_sparse_indexer(query, weights, tr.binding, pos, valid, rows, g_gpu, ws, out, e);
         });
         auto keys      = read<Key>(out.slot_keys);
         auto reference = [&](const std::vector<double>& qreal) {
@@ -615,7 +861,8 @@ TEST_CASE("CSA2 score error against FP64 for signed, non-grid queries and groupe
             std::vector<Byte> code(q.size() / 2), scale(q.size() / 32);
             csa2_quantize_mxfp4_ue8m0(q, code, scale);
             csa2_dequantize_mxfp4_ue8m0(code, scale, q);
-        } else if (f.index_k_quant == Format::Fp8Group128Ue8m0) {
+        } else if (f.index_k_quant == Format::Fp8Group128Ue8m0 ||
+                   f.index_k_quant == Format::Fp8Static) {
             std::vector<Byte> code(q.size()), scale(q.size() / 128);
             csa2_quantize_fp8_ue8m0(q, 128, code, scale);
             csa2_dequantize_fp8_ue8m0(code, scale, 128, q);
@@ -637,9 +884,11 @@ TEST_CASE("CSA2 score error against FP64 for signed, non-grid queries and groupe
         MESSAGE("index format ", int(f.index_k_quant), "  score relative L2 vs stored Q ",
                 numerical.rel_l2, "  vs input BF16 Q ", quantization.rel_l2);
         CHECK(numerical.rel_l2 < 1e-4);
-        CHECK(quantization.rel_l2 < (f.index_k_quant == Format::Mxfp4Group32Ue8m0  ? 0.2
-                                     : f.index_k_quant == Format::Fp8Group128Ue8m0 ? 0.05
-                                                                                   : 1e-4));
+        CHECK(quantization.rel_l2 < (f.index_k_quant == Format::Mxfp4Group32Ue8m0 ? 0.2
+                                     : (f.index_k_quant == Format::Fp8Group128Ue8m0 ||
+                                        f.index_k_quant == Format::Fp8Static)
+                                         ? 0.05
+                                         : 1e-4));
     }
 }
 
@@ -699,10 +948,11 @@ TEST_CASE("CSA2 long-context phase reduction uses the full position product") {
     auto e = dev.execution_view();
     Pool m;
     auto format = Csa2KvFormat::unquantized_bf16();
-    Track tr(m, format, 1, 32, 1, 0);
+    const int pt = int(format.page_tokens);
+    Track tr(m, format, 1, pt, 1, 0);
     auto& track       = tr.binding.track;
     constexpr int pos = 1048575;
-    std::vector<int> pages(pos / 32 + 1, -1);
+    std::vector<int> pages(pos / pt + 1, -1);
     pages.back()            = tr.table[0];
     track.max_pages_per_seq = pages.size();
     track.page_table        = m.ints(pages);
@@ -716,7 +966,7 @@ TEST_CASE("CSA2 long-context phase reduction uses the full position product") {
         csa2_index_key_prepare(raw, gain, 1e-20f, rope_spec(128, &inv), p, row, {}, 1, false,
                                tr.binding, format, e);
     });
-    auto view = tr.plane(2, 31);
+    auto view = tr.plane(2, pos % pt);
     auto* ptr = track.arena_base.data + (view.data() - tr.host.data());
     std::vector<Word> data(128);
     CUDA_CHECK(cudaMemcpy(data.data(), ptr, 256, cudaMemcpyDeviceToHost));
@@ -735,7 +985,7 @@ TEST_CASE("CSA2 4-slot ring ca_state speculative verify rollback, CoW and readon
     const auto e      = dev.execution_view();
     const auto stream = cuda_stream_of(e);
     Pool mem;
-    const auto fmt = Csa2KvFormat::fp8_g128_unified();
+    const auto fmt = Csa2KvFormat::fp8_pertoken_static_idx();
     Track tr(mem, fmt, 2, 128, 1, 0, 2);
 
     std::vector<float> freq(32);
@@ -846,8 +1096,10 @@ TEST_CASE("CSA2 prefill MMA and L24 union-tile exactness across formats, CP, rag
     constexpr int kSlots = 640; // 80 candidate blocks (each 8 slots) -> triggers compaction & topk
     constexpr int kT     = 64;  // Triggers prefill_mma_kernel (T>=16) & prefill_l24_mma_kernel
 
-    for (auto f : {formats[0], formats[1]}) { // native_fp4_fp8 & fp8_g128_unified
+    for (auto f : formats) {
+        if (f.index_k_quant == Format::None) continue;
         CAPTURE(int(f.index_k_quant));
+        const int pt = int(f.page_tokens);
         for (int cp : {1, 2, 4}) {
             CAPTURE(cp);
             const int rank = cp > 1 ? 1 : 0;
@@ -856,7 +1108,7 @@ TEST_CASE("CSA2 prefill MMA and L24 union-tile exactness across formats, CP, rag
             std::vector<double> k_all(kSlots * 128, 0.0);
             std::vector<std::uint8_t> owned_mask(kSlots, 0);
             for (int j = 0; j < kSlots; ++j) {
-                const bool own = ((j / 32) % cp) == rank;
+                const bool own = ((j / pt) % cp) == rank;
                 owned_mask[j]  = own ? 1 : 0;
                 auto kv        = std::span(k_all).subspan(j * 128, 128);
                 // Distinct patterns + deliberate ties (j % 17 == 0) to verify lower-ID tie-breaking.
@@ -988,8 +1240,10 @@ TEST_CASE("CSA2 L=1M sparse indexer O(1) workspace, L20 pin and cp=1/2/4") {
     constexpr int kL        = 1048576; // 1M tokens (ratio=1 => 131,072 L20 blocks)
     constexpr int kPinBlock = (kL - 1) / 8; // 131,071
 
-    for (auto f : {formats[0], formats[1]}) {
+    for (auto f : formats) {
+        if (f.index_k_quant == Format::None) continue;
         CAPTURE(int(f.index_k_quant));
+        const int pt = int(f.page_tokens);
         Csa2IndexerGeometry g{};
         g.compress_ratio = 1;
         g.score_scale    = 0.0F; // Exercise dynamic scale
@@ -1007,14 +1261,14 @@ TEST_CASE("CSA2 L=1M sparse indexer O(1) workspace, L20 pin and cp=1/2/4") {
             // Allocate only 2 physical pages: page 0 (high score keys = 2.0) and page 1 (low score
             // keys = 0.25) mapped to the very last page so block 131,071 MUST be pinned despite
             // having the lowest score!
-            Track tr(m, f, 1, 64, cp, 0);
+            Track tr(m, f, 1, pt * 2, cp, 0);
             std::vector<double> hi_k(128, 2.0), lo_k(128, 0.25);
-            for (int j = 0; j < 32; ++j) tr.put(2, j, hi_k);
-            for (int j = 32; j < 64; ++j) tr.put(2, j, lo_k);
+            for (int j = 0; j < pt; ++j) tr.put(2, j, hi_k);
+            for (int j = pt; j < pt * 2; ++j) tr.put(2, j, lo_k);
             tr.upload();
 
             auto& track             = tr.binding.track;
-            const int total_gpages  = kL / 32; // 32,768
+            const int total_gpages  = kL / pt;
             const int local_pages   = (total_gpages + cp - 1) / cp;
             const int hi_phys       = tr.table[0];
             const int lo_phys       = tr.table[1];
@@ -1119,7 +1373,7 @@ TEST_CASE("CSA2 compressor contract edges: Batched T>6 reject, empty ragged CoW,
     const auto e      = dev.execution_view();
     const auto stream = cuda_stream_of(e);
     Pool mem;
-    const auto fmt = Csa2KvFormat::fp8_g128_unified();
+    const auto fmt = Csa2KvFormat::fp8_pertoken_static_idx();
     Track tr(mem, fmt, 2, 128, 1, 0, 2);
     auto norm = mem.bf({512}, std::vector<double>(512, 1.0));
 
@@ -1203,11 +1457,12 @@ TEST_CASE("CSA2 compressor contract edges: Batched T>6 reject, empty ragged CoW,
 
     // 3) Host-precomputed (inv_freq == nullptr) 5-bit double-word RoPE accuracy at pos = 1,048,575
     {
-        auto bf_fmt = Csa2KvFormat::unquantized_bf16();
-        Track tr1m(mem, bf_fmt, 1, 32, 1, 0);
+        auto bf_fmt  = Csa2KvFormat::unquantized_bf16();
+        const int pt = int(bf_fmt.page_tokens);
+        Track tr1m(mem, bf_fmt, 1, pt, 1, 0);
         auto& track       = tr1m.binding.track;
         constexpr int pos = 1048575;
-        std::vector<int> pages(pos / 32 + 1, -1);
+        std::vector<int> pages(pos / pt + 1, -1);
         pages.back()            = tr1m.table[0];
         track.max_pages_per_seq = pages.size();
         track.page_table        = mem.ints(pages);
@@ -1219,7 +1474,7 @@ TEST_CASE("CSA2 compressor contract edges: Batched T>6 reject, empty ragged CoW,
             csa2_index_key_prepare(raw, gain, 1e-20f, rope_spec(128, nullptr), d_p, d_r, {}, 1,
                                    false, tr1m.binding, bf_fmt, e);
         });
-        auto view = tr1m.plane(2, 31);
+        auto view = tr1m.plane(2, pos % pt);
         auto* ptr = track.arena_base.data + (view.data() - tr1m.host.data());
         std::vector<Word> data(128);
         CUDA_CHECK(cudaMemcpy(data.data(), ptr, 256, cudaMemcpyDeviceToHost));

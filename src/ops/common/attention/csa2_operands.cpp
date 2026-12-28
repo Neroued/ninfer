@@ -19,6 +19,7 @@ void require_csa2(bool cond, const char* op, const char* msg) {
 bool is_valid_compressed_kv_quant(context::KvQuantFormat q, std::int32_t head_dim) noexcept {
     switch (q) {
     case context::KvQuantFormat::None:
+    case context::KvQuantFormat::Fp8PerTokenFp32:
         return head_dim > 0 && (head_dim % 32) == 0;
     case context::KvQuantFormat::Fp8Group128Ue8m0:
         return head_dim > 0 && (head_dim % 128) == 0;
@@ -32,6 +33,7 @@ bool is_valid_compressed_kv_quant(context::KvQuantFormat q, std::int32_t head_di
 bool is_valid_index_k_quant(context::KvQuantFormat q, std::int32_t index_dim) noexcept {
     switch (q) {
     case context::KvQuantFormat::None:
+    case context::KvQuantFormat::Fp8Static:
         return index_dim > 0 && (index_dim % 32) == 0;
     case context::KvQuantFormat::Fp8Group128Ue8m0:
         return index_dim > 0 && (index_dim % 128) == 0;
@@ -72,8 +74,10 @@ void validate_csa2_compressed_track(const Csa2CompressedTrackBinding& binding,
                 "compressed track invalid cp_rank/cp_size");
     require_csa2(tr.num_planes <= kMaxPagedTrackPlanes, op_name,
                 "compressed track num_planes exceeds kMaxPagedTrackPlanes");
-    require_csa2(binding.plane_base + 4U <= tr.num_planes, op_name,
-                "compressed track plane_base + 4 exceeds num_planes");
+    const bool has_index_scale = kv_format.has_index_k_scale_plane();
+    const std::uint32_t needed_planes = has_index_scale ? 4U : 3U;
+    require_csa2(binding.plane_base + needed_planes <= tr.num_planes, op_name,
+                "compressed track plane_base + group_planes exceeds num_planes");
     require_csa2(tr.page_table.data != nullptr && tr.page_table.dtype == DType::I32 &&
                     tr.page_table.is_contiguous() && tr.max_pages_per_seq > 0 &&
                     tr.page_table.ne[0] == static_cast<std::int32_t>(tr.max_pages_per_seq) &&
@@ -85,7 +89,6 @@ void validate_csa2_compressed_track(const Csa2CompressedTrackBinding& binding,
     const auto& p_kv  = tr.planes[binding.plane_base + 0];
     const auto& p_kvs = tr.planes[binding.plane_base + 1];
     const auto& p_ik  = tr.planes[binding.plane_base + 2];
-    const auto& p_iks = tr.planes[binding.plane_base + 3];
     require_csa2(binding.layer_idx < p_kv.layers && binding.layer_idx < p_ik.layers, op_name,
                 "compressed track layer_idx out of range");
     require_csa2(p_kv.leading_extent == static_cast<std::uint32_t>(head_dim) &&
@@ -96,7 +99,12 @@ void validate_csa2_compressed_track(const Csa2CompressedTrackBinding& binding,
                     p_ik.tokens_per_row == static_cast<std::uint32_t>(compress_ratio) &&
                     p_ik.quant == kv_format.index_k_quant,
                 op_name, "index K code plane geometry or quant mismatch");
-    if (kv_format.compressed_kv_quant != context::KvQuantFormat::None) {
+    if (kv_format.compressed_kv_quant == context::KvQuantFormat::Fp8PerTokenFp32) {
+        require_csa2(binding.layer_idx < p_kvs.layers && p_kvs.dtype == DType::FP32 &&
+                        p_kvs.leading_extent == 1U &&
+                        p_kvs.tokens_per_row == static_cast<std::uint32_t>(compress_ratio),
+                    op_name, "compressed KV per-token FP32 scale plane geometry mismatch");
+    } else if (kv_format.compressed_kv_quant != context::KvQuantFormat::None) {
         const std::uint32_t g =
             kv_format.compressed_kv_quant == context::KvQuantFormat::Nvfp4Group16Ue4m3 ? 16U : 128U;
         require_csa2(binding.layer_idx < p_kvs.layers &&
@@ -104,7 +112,8 @@ void validate_csa2_compressed_track(const Csa2CompressedTrackBinding& binding,
                         p_kvs.tokens_per_row == static_cast<std::uint32_t>(compress_ratio),
                     op_name, "compressed KV scale plane geometry mismatch");
     }
-    if (kv_format.index_k_quant != context::KvQuantFormat::None) {
+    if (has_index_scale) {
+        const auto& p_iks = tr.planes[binding.plane_base + 3];
         const std::uint32_t g =
             kv_format.index_k_quant == context::KvQuantFormat::Mxfp4Group32Ue8m0 ? 32U : 128U;
         require_csa2(binding.layer_idx < p_iks.layers &&
@@ -121,12 +130,11 @@ void validate_csa2_swa_ring_view(const Csa2SwaRingStateView& swa, std::int32_t e
     require_csa2(swa.swa_ring_slots > 0 && swa.head_dim > 0, op_name,
                 "swa ring invalid swa_ring_slots or head_dim");
     Csa2KvFormat fmt{};
-    fmt.swa_kv_quant            = swa.quant;
-    const std::size_t slot_b    = fmt.swa_slot_bytes(swa.head_dim);
-    require_csa2(slot_b > 0, op_name, "unsupported SWA ring KvQuantFormat");
-    const std::size_t local_slots =
-        (static_cast<std::size_t>(swa.swa_ring_slots) + swa.cp_size - 1U) / swa.cp_size;
-    const std::size_t needed_bytes = local_slots * slot_b;
+    fmt.swa_kv_quant = swa.quant;
+    const std::int32_t local_slots = static_cast<std::int32_t>(
+        (static_cast<std::size_t>(swa.swa_ring_slots) + swa.cp_size - 1U) / swa.cp_size);
+    const std::size_t needed_bytes = fmt.swa_layer_bytes(swa.head_dim, local_slots);
+    require_csa2(needed_bytes > 0, op_name, "unsupported SWA ring KvQuantFormat");
     validate_state_image_batch(swa.state, swa.swa_field, swa.layer_idx, expected_batch,
                                needed_bytes, exec_device, op_name);
 }
@@ -135,20 +143,36 @@ void validate_csa2_temp_swa_buffer(const Csa2TempSwaBuffer& buf, bool is_ragged,
                                    std::int32_t tokens_or_t, std::int32_t batch_or_1,
                                    std::int32_t exec_device, const char* op_name) {
     Csa2KvFormat fmt{};
-    fmt.swa_kv_quant         = buf.quant;
-    const std::size_t slot_b = fmt.swa_slot_bytes(buf.head_dim);
-    require_csa2(slot_b > 0, op_name, "temp_swa unsupported KvQuantFormat or head_dim");
-    check_contiguous_dtype(buf.data, DType::U8, "temp_swa", exec_device, op_name, true);
+    fmt.swa_kv_quant        = buf.quant;
+    const std::size_t row_b = fmt.swa_code_row_bytes(buf.head_dim);
+    require_csa2(row_b > 0, op_name, "temp_swa unsupported KvQuantFormat or head_dim");
+    check_contiguous_dtype(buf.data, DType::U8, "temp_swa.data", exec_device, op_name, true);
     if (is_ragged) {
-        require_csa2(buf.data.ne[0] == static_cast<std::int32_t>(slot_b) &&
+        require_csa2(buf.data.ne[0] == static_cast<std::int32_t>(row_b) &&
                         buf.data.ne[1] == tokens_or_t && buf.data.ne[2] == 1 &&
                         buf.data.ne[3] == 1,
-                    op_name, "temp_swa ragged shape must be U8 [slot_bytes, N]");
+                    op_name, "temp_swa ragged shape must be U8 [row_bytes, N]");
     } else {
-        require_csa2(buf.data.ne[0] == static_cast<std::int32_t>(slot_b) &&
+        require_csa2(buf.data.ne[0] == static_cast<std::int32_t>(row_b) &&
                         buf.data.ne[1] == tokens_or_t && buf.data.ne[2] == batch_or_1 &&
                         buf.data.ne[3] == 1,
-                    op_name, "temp_swa batched shape must be U8 [slot_bytes, T, B]");
+                    op_name, "temp_swa batched shape must be U8 [row_bytes, T, B]");
+    }
+    if (Csa2KvFormat::swa_is_planar(buf.quant)) {
+        check_contiguous_dtype(buf.scales, DType::FP32, "temp_swa.scales", exec_device, op_name,
+                               true);
+        if (is_ragged) {
+            require_csa2(buf.scales.ne[0] == tokens_or_t && buf.scales.ne[1] == 1 &&
+                            buf.scales.ne[2] == 1 && buf.scales.ne[3] == 1,
+                        op_name, "temp_swa planar ragged scales must be FP32 [N]");
+        } else {
+            require_csa2(buf.scales.ne[0] == tokens_or_t && buf.scales.ne[1] == batch_or_1 &&
+                            buf.scales.ne[2] == 1 && buf.scales.ne[3] == 1,
+                        op_name, "temp_swa planar batched scales must be FP32 [T, B]");
+        }
+    } else {
+        require_csa2(buf.scales.data == nullptr, op_name,
+                    "temp_swa.scales must be empty for AoS SWA KvQuantFormat");
     }
 }
 

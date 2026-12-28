@@ -189,9 +189,10 @@ std::size_t DeepSeekV41DsparkExecutor::workspace_bytes(
     const std::int32_t Hq_loc = static_cast<std::int32_t>(csa2.num_attention_heads / rank_.tp.size);
     const std::int32_t G_loc  = static_cast<std::int32_t>(csa2.o_groups / rank_.tp.size);
     const std::int32_t Kg     = static_cast<std::int32_t>(csa2.group_head_dim());
-    const std::int32_t nt     = static_cast<std::int32_t>(cfg_.dspark.target_layer_ids.size());
-    const std::int32_t swa_b  = static_cast<std::int32_t>(ctx_.kv_format.swa_slot_bytes(D));
-    const std::int32_t K      = static_cast<std::int32_t>(cfg_.dspark.block_size);
+    const std::int32_t nt        = static_cast<std::int32_t>(cfg_.dspark.target_layer_ids.size());
+    const std::int32_t swa_row_b = static_cast<std::int32_t>(ctx_.kv_format.swa_code_row_bytes(D));
+    const bool swa_planar        = ops::Csa2KvFormat::swa_is_planar(ctx_.kv_format.swa_kv_quant);
+    const std::int32_t K         = static_cast<std::int32_t>(cfg_.dspark.block_size);
     const std::int32_t B      = std::max<std::int32_t>(1, max_batch);
     const std::int32_t T_prop = B * K;
 
@@ -210,7 +211,8 @@ std::size_t DeepSeekV41DsparkExecutor::workspace_bytes(
             w_.dspark.main_proj.weight.qtype, w_.dspark.main_proj.weight.layout, H, nt * H,
             w_.dspark.main_proj.policy, 1, max_tokens));
         (void)sa.alloc_tensor(DType::BF16, {D, max_tokens});
-        (void)sa.alloc_tensor(DType::U8, {swa_b, max_tokens});
+        (void)sa.alloc_tensor(DType::U8, {swa_row_b, max_tokens});
+        if (swa_planar) { (void)sa.alloc_tensor(DType::FP32, {max_tokens}); }
         if (!w_.dspark.layers.empty()) {
             const auto& dl = w_.dspark.layers.front();
             (void)sa.alloc_bytes(ops::linear_workspace_capacity_bytes(
@@ -270,7 +272,8 @@ std::size_t DeepSeekV41DsparkExecutor::workspace_bytes(
             (void)sa.alloc_tensor(DType::BF16, {Qr, T_prop});
             (void)sa.alloc_tensor(DType::BF16, {D, T_prop});
             (void)sa.alloc_tensor(DType::BF16, {Hq_loc * D, T_prop});
-            (void)sa.alloc_tensor(DType::U8, {swa_b, T_prop});
+            (void)sa.alloc_tensor(DType::U8, {swa_row_b, T_prop});
+            if (swa_planar) { (void)sa.alloc_tensor(DType::FP32, {T_prop}); }
             const std::int32_t Hq_eff =
                 Hq_loc * static_cast<std::int32_t>(std::max<std::uint32_t>(1U, rank_.dcp.size));
             const auto geom = make_dspark_geometry(cfg_, static_cast<std::uint32_t>(Hq_eff),
@@ -331,7 +334,7 @@ void DeepSeekV41DsparkExecutor::seed_prefill_swa(const Tensor& dspark_features,
     const std::int32_t H   = static_cast<std::int32_t>(tc.hidden_size);
     const std::int32_t D   = static_cast<std::int32_t>(tc.csa2.head_dim);
     const std::int32_t N   = batch.total_tokens;
-    const std::int32_t swa = static_cast<std::int32_t>(ctx_.kv_format.swa_slot_bytes(D));
+    const std::int32_t swa = static_cast<std::int32_t>(ctx_.kv_format.swa_code_row_bytes(D));
 
     auto sc = ws.scope();
     Tensor main_proj_out = ws.alloc_tensor(DType::BF16, {H, N});
@@ -363,6 +366,9 @@ void DeepSeekV41DsparkExecutor::seed_prefill_swa(const Tensor& dspark_features,
     temp_swa.head_dim = D;
     temp_swa.quant    = ctx_.kv_format.swa_kv_quant;
     temp_swa.data     = ws.alloc_tensor(DType::U8, {swa, N});
+    if (ops::Csa2KvFormat::swa_is_planar(temp_swa.quant)) {
+        temp_swa.scales = ws.alloc_tensor(DType::FP32, {N});
+    }
     const auto rope   = make_dspark_rope_spec(cfg_, D, false);
 
     for (std::uint32_t d = 0U; d < w_.dspark.layers.size(); ++d) {
@@ -386,7 +392,7 @@ void DeepSeekV41DsparkExecutor::commit_batched_swa(
     const std::int32_t W   = positions.ne[0];
     const std::int32_t B   = positions.ne[1];
     const std::int32_t T   = W * B;
-    const std::int32_t swa = static_cast<std::int32_t>(ctx_.kv_format.swa_slot_bytes(D));
+    const std::int32_t swa = static_cast<std::int32_t>(ctx_.kv_format.swa_code_row_bytes(D));
 
     auto sc = ws.scope();
     Tensor main_proj_out = ws.alloc_tensor(DType::BF16, {H, T});
@@ -418,6 +424,9 @@ void DeepSeekV41DsparkExecutor::commit_batched_swa(
     temp_swa.head_dim = D;
     temp_swa.quant    = ctx_.kv_format.swa_kv_quant;
     temp_swa.data     = ws.alloc_tensor(DType::U8, {swa, W, B});
+    if (ops::Csa2KvFormat::swa_is_planar(temp_swa.quant)) {
+        temp_swa.scales = ws.alloc_tensor(DType::FP32, {W, B});
+    }
     const auto rope   = make_dspark_rope_spec(cfg_, D, false);
 
     for (std::uint32_t d = 0U; d < w_.dspark.layers.size(); ++d) {
@@ -449,9 +458,9 @@ void DeepSeekV41DsparkExecutor::propose_block(
     const std::int32_t Kg     = static_cast<std::int32_t>(csa2.group_head_dim());
     const std::int32_t K      = static_cast<std::int32_t>(cfg_.dspark.block_size);
     const std::int32_t B      = in.anchors.ne[0];
-    const std::int32_t T      = K * B;
-    const std::int32_t swa_b  = static_cast<std::int32_t>(ctx_.kv_format.swa_slot_bytes(D));
-    const auto mhc_params     = make_dspark_mhc_params(cfg_);
+    const std::int32_t T         = K * B;
+    const std::int32_t swa_row_b = static_cast<std::int32_t>(ctx_.kv_format.swa_code_row_bytes(D));
+    const auto mhc_params        = make_dspark_mhc_params(cfg_);
 
     auto sc = ws.scope();
 
@@ -549,7 +558,10 @@ void DeepSeekV41DsparkExecutor::propose_block(
                 ops::Csa2TempSwaBuffer temp_swa{};
                 temp_swa.head_dim = D;
                 temp_swa.quant    = ctx_.kv_format.swa_kv_quant;
-                temp_swa.data     = ws.alloc_tensor(DType::U8, {swa_b, K, B});
+                temp_swa.data     = ws.alloc_tensor(DType::U8, {swa_row_b, K, B});
+                if (ops::Csa2KvFormat::swa_is_planar(temp_swa.quant)) {
+                    temp_swa.scales = ws.alloc_tensor(DType::FP32, {K, B});
+                }
                 ops::csa2_swa_prepare(kv_raw.view({D, K, B}), dl.kv_norm, tc.norm_epsilon,
                                       rope_spec, block_pos, in.valid_columns, temp_swa, exec);
 

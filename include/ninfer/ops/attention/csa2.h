@@ -26,7 +26,8 @@ namespace ninfer::ops {
 //        O(1) workspace strictly independent of sequence length L.
 //     2. Pure domain decoupling: csa2_compress_prepare / csa2_index_key_prepare /
 //        csa2_swa_prepare consume upstream linear outputs without linking ninfer_ops_linear.
-//     3. Dual KV format support:
+//     3. Multi-format KV support:
+//        - Per-token FP8 + static-scale FP8 Indexer (Fp8PerTokenFp32 main/Planar SWA + Fp8Static index K).
 //        - Unified Fp8Group128Ue8m0 across all three tracks.
 //        - Native 3-track FP4/FP8 (Nvfp4Group16Ue4m3 + Mxfp4Group32Ue8m0 + Fp8Group32Ue8m0).
 //        - Unquantized BF16 (KvQuantFormat::None) for diagnostics/tests.
@@ -108,31 +109,53 @@ struct Csa2Geometry {
 };
 
 struct Csa2KvFormat {
-    context::KvQuantFormat compressed_kv_quant = context::KvQuantFormat::Fp8Group128Ue8m0;
-    context::KvQuantFormat index_k_quant       = context::KvQuantFormat::Fp8Group128Ue8m0;
-    context::KvQuantFormat swa_kv_quant        = context::KvQuantFormat::Fp8Group128Ue8m0;
-    std::uint32_t page_tokens                  = 32; // L3 main_compressed page span in original tokens
+    context::KvQuantFormat compressed_kv_quant = context::KvQuantFormat::Fp8PerTokenFp32;
+    context::KvQuantFormat index_k_quant       = context::KvQuantFormat::Fp8Static;
+    context::KvQuantFormat swa_kv_quant        = context::KvQuantFormat::Fp8PerTokenFp32;
+    std::uint32_t page_tokens                  = 64; // L3 main_compressed page span in original tokens
 
     [[nodiscard]] static constexpr Csa2KvFormat
-    fp8_g128_unified(std::uint32_t page_tokens = 32) noexcept {
+    fp8_pertoken_static_idx(std::uint32_t page_tokens = 64) noexcept {
+        return {context::KvQuantFormat::Fp8PerTokenFp32,
+                context::KvQuantFormat::Fp8Static,
+                context::KvQuantFormat::Fp8PerTokenFp32, page_tokens};
+    }
+
+    [[nodiscard]] static constexpr Csa2KvFormat
+    fp8_g128_unified(std::uint32_t page_tokens = 64) noexcept {
         return {context::KvQuantFormat::Fp8Group128Ue8m0,
                 context::KvQuantFormat::Fp8Group128Ue8m0,
                 context::KvQuantFormat::Fp8Group128Ue8m0, page_tokens};
     }
 
     [[nodiscard]] static constexpr Csa2KvFormat
-    native_fp4_fp8(std::uint32_t page_tokens = 32) noexcept {
+    native_fp4_fp8(std::uint32_t page_tokens = 64) noexcept {
         return {context::KvQuantFormat::Nvfp4Group16Ue4m3,
                 context::KvQuantFormat::Mxfp4Group32Ue8m0,
                 context::KvQuantFormat::Fp8Group32Ue8m0, page_tokens};
     }
 
     [[nodiscard]] static constexpr Csa2KvFormat
-    unquantized_bf16(std::uint32_t page_tokens = 32) noexcept {
+    unquantized_bf16(std::uint32_t page_tokens = 64) noexcept {
         return {context::KvQuantFormat::None, context::KvQuantFormat::None,
                 context::KvQuantFormat::None, page_tokens};
     }
 
+    [[nodiscard]] static constexpr bool swa_is_planar(context::KvQuantFormat q) noexcept {
+        return q == context::KvQuantFormat::Fp8PerTokenFp32;
+    }
+
+    [[nodiscard]] constexpr bool has_index_k_scale_plane() const noexcept {
+        return index_k_quant != context::KvQuantFormat::None &&
+               index_k_quant != context::KvQuantFormat::Fp8Static;
+    }
+
+    [[nodiscard]] constexpr std::uint32_t planes_per_group() const noexcept {
+        return has_index_k_scale_plane() ? 4U : 3U;
+    }
+
+    // Logical byte footprint of one SWA slot (codes + scale). For AoS formats this is also
+    // the physical row stride; for Planar Fp8PerTokenFp32 use swa_code_row_bytes() / swa_layer_bytes().
     [[nodiscard]] constexpr std::size_t swa_slot_bytes(std::int32_t head_dim) const noexcept {
         if (head_dim <= 0) { return 0; }
         switch (swa_kv_quant) {
@@ -146,48 +169,93 @@ struct Csa2KvFormat {
             return (head_dim % 32) == 0 ? static_cast<std::size_t>(head_dim) +
                                               static_cast<std::size_t>(head_dim / 32)
                                         : 0;
+        case context::KvQuantFormat::Fp8PerTokenFp32:
+            return (head_dim % 32) == 0 ? static_cast<std::size_t>(head_dim) + sizeof(float) : 0;
         default:
             return 0;
         }
     }
 
+    // Physical row stride in bytes for SWA code storage (equals swa_slot_bytes for AoS formats,
+    // equals head_dim for Planar Fp8PerTokenFp32).
+    [[nodiscard]] constexpr std::size_t swa_code_row_bytes(std::int32_t head_dim) const noexcept {
+        if (head_dim <= 0) { return 0; }
+        if (swa_kv_quant == context::KvQuantFormat::Fp8PerTokenFp32) {
+            return (head_dim % 32) == 0 ? static_cast<std::size_t>(head_dim) : 0;
+        }
+        return swa_slot_bytes(head_dim);
+    }
+
+    // Byte offset of the contiguous FP32 scale array [local_slots] inside a Planar SWA layer field
+    // (256-byte aligned after [local_slots, head_dim] FP8 codes). Returns 0 for AoS formats.
+    [[nodiscard]] constexpr std::size_t
+    swa_ring_scale_offset_bytes(std::int32_t head_dim, std::int32_t local_slots) const noexcept {
+        if (!swa_is_planar(swa_kv_quant) || head_dim <= 0 || local_slots <= 0) { return 0; }
+        const std::size_t code_row = swa_code_row_bytes(head_dim);
+        if (code_row == 0) { return 0; }
+        const std::size_t code_bytes = static_cast<std::size_t>(local_slots) * code_row;
+        return (code_bytes + 255ULL) & ~255ULL;
+    }
+
+    // Total per-layer byte size inside an L3 StateImage SWA field for `local_slots` ring slots.
+    [[nodiscard]] constexpr std::size_t
+    swa_layer_bytes(std::int32_t head_dim, std::int32_t local_slots) const noexcept {
+        if (head_dim <= 0 || local_slots <= 0) { return 0; }
+        if (swa_is_planar(swa_kv_quant)) {
+            const std::size_t scale_off = swa_ring_scale_offset_bytes(head_dim, local_slots);
+            return scale_off > 0 ? scale_off + static_cast<std::size_t>(local_slots) * sizeof(float)
+                                 : 0;
+        }
+        const std::size_t slot_b = swa_slot_bytes(head_dim);
+        return slot_b > 0 ? static_cast<std::size_t>(local_slots) * slot_b : 0;
+    }
+
     friend constexpr bool operator==(Csa2KvFormat, Csa2KvFormat) noexcept = default;
 };
 
-// Binding to one compressed KV/Index group inside the 8-plane L3 `main_compressed` PagedKvTrackView.
-// Plane layout starting at `plane_base` (0 for c2 layers L2/8/14; 4 for c1 layer L20):
+// Binding to one compressed KV/Index group inside the L3 `main_compressed` PagedKvTrackView.
+// Plane layout starting at `plane_base` (0 for c2 layers L2/8/14; 3 or 4 for c1 layer L20):
 //   plane_base + 0: compressed KV codes  (FP4_E2M1 | FP8_E4M3FN | BF16)
-//   plane_base + 1: compressed KV scales (FP8_E4M3FN g16 | UE8M0 g128; unused for None)
+//   plane_base + 1: compressed KV scales (FP32 per-token | FP8_E4M3FN g16 | UE8M0 g128; unused for None)
 //   plane_base + 2: index K codes        (FP4_E2M1 | FP8_E4M3FN | BF16)
-//   plane_base + 3: index K scales       (UE8M0 g32 | UE8M0 g128; unused for None)
+//   plane_base + 3: index K scales       (UE8M0 g32 | UE8M0 g128; omitted for Fp8Static, unused for None)
 struct Csa2CompressedTrackBinding {
     PagedKvTrackView track{};
-    std::uint32_t plane_base = 0; // 0 or 4
+    std::uint32_t plane_base = 0; // 0 for c2; 3 (Fp8Static) or 4 (scaled/None) for c1
     std::uint32_t layer_idx  = 0; // Local layer index within the plane group
 };
 
 // Zone 1: L3 StateImage binding for one layer's token-interleaved SWA ring.
+// Layout per layer inside `swa_field`:
+//   - AoS formats (None, Fp8Group128Ue8m0, Fp8Group32Ue8m0):
+//       contiguous [local_swa_ring_slots * swa_slot_bytes]
+//   - Planar (Fp8PerTokenFp32):
+//       [0 .. align_up(local_swa_ring_slots * head_dim, 256)): FP8 codes [head_dim, local_swa_ring_slots]
+//       [scale_off .. scale_off + local_swa_ring_slots * 4):   FP32 scales [local_swa_ring_slots]
 struct Csa2SwaRingStateView {
     StateImageBatchView state{};
-    StateFieldSlice swa_field{}; // Per-layer contiguous [local_swa_ring_slots * swa_slot_bytes]
+    StateFieldSlice swa_field{};
     std::uint32_t layer_idx       = 0;
     std::uint32_t cp_rank         = 0;
     std::uint32_t cp_size         = 1;
     std::int32_t swa_ring_slots   = 134;
     std::int32_t head_dim         = 512;
-    context::KvQuantFormat quant  = context::KvQuantFormat::Fp8Group128Ue8m0;
+    context::KvQuantFormat quant  = context::KvQuantFormat::Fp8PerTokenFp32;
 };
 
 // Zone 2: Current-step contiguous workspace buffer holding quantized SWA KV for all query tokens.
-// Shape: contiguous Device U8 [slot_bytes, T, B] (batched) or [slot_bytes, N] (ragged).
-// Within each slot:
-//   - None (BF16):         [head_dim * 2 B BF16]
-//   - Fp8Group128Ue8m0:    [head_dim B FP8_E4M3FN | (head_dim / 128) B UE8M0]
-//   - Fp8Group32Ue8m0:     [head_dim B FP8_E4M3FN | (head_dim / 32)  B UE8M0]
+// Shape:
+//   - AoS formats (None, Fp8Group128Ue8m0, Fp8Group32Ue8m0):
+//       data: Device U8 [swa_slot_bytes, T, B] (batched) or [swa_slot_bytes, N] (ragged)
+//       scales: empty
+//   - Planar (Fp8PerTokenFp32):
+//       data:   Device U8   [head_dim, T, B] (batched) or [head_dim, N] (ragged)
+//       scales: Device FP32 [T, B] (batched) or [N] (ragged)
 struct Csa2TempSwaBuffer {
     Tensor data{};
+    Tensor scales{};
     std::int32_t head_dim        = 512;
-    context::KvQuantFormat quant = context::KvQuantFormat::Fp8Group128Ue8m0;
+    context::KvQuantFormat quant = context::KvQuantFormat::Fp8PerTokenFp32;
 };
 
 // CP-replicated compressor partial-group ring state inside L3 StateImage (only for compress_ratio > 1).
@@ -285,15 +353,17 @@ void csa2_compress_prepare(const Csa2CompressPrepareInput& in, const RopeSpec& r
 // ============================================================================
 // 4. csa2_index_key_prepare (Zero workspace, Graph-safe):
 //    Consumes upstream linear(indexer.wk, unrotated_latent) -> RMSNorm(k_norm, eps)
-//    -> tail RoPE(group_positions) -> quantize (index_k_quant) -> compressed_track planes +2..3.
-//    Respects cp_rank page ownership and is_kv_readonly_replay.
+//    -> tail RoPE(group_positions) -> quantize (index_k_quant) -> compressed_track planes +2..+3.
+//    When index_k_quant == Fp8Static, divides by positive finite `index_k_static_scale` and writes
+//    only plane +2 (zero scale bytes). Respects cp_rank page ownership and is_kv_readonly_replay.
 // ============================================================================
 void csa2_index_key_prepare(const Tensor& index_k_raw, const Tensor& k_norm, float norm_epsilon,
                             const RopeSpec& rope_spec, const Tensor& group_positions,
                             const Tensor& group_table_rows, const Tensor& group_count,
                             std::int32_t compress_ratio, bool is_kv_readonly_replay,
                             const Csa2CompressedTrackBinding& compressed_track,
-                            const Csa2KvFormat& kv_format, const ExecutionView& exec);
+                            const Csa2KvFormat& kv_format, const ExecutionView& exec,
+                            float index_k_static_scale = 1.0F);
 
 // ============================================================================
 // 5. csa2_sparse_indexer + CP merge ops (O(1) workspace independent of L):

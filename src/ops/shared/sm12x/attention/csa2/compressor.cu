@@ -50,6 +50,7 @@ struct KeyPrepareArgs {
     const int* rows;
     const int* count;
     int n;
+    float inv_static_scale;
 };
 
 template <int N>
@@ -388,7 +389,7 @@ __global__ __launch_bounds__(WarpsPerBlock * 32) void compress_r1_kernel(
         slot             = static_cast<int>(a.pages.slot(ju));
     }
 
-    // Half 0 ([0..255]) first -> keeps live registers low (~38 regs)!
+    // Half 0 ([0..255])
     float x0[8];
     unpack_bf16x8(x0, raw0);
     if constexpr (Fp32W) {
@@ -416,7 +417,7 @@ __global__ __launch_bounds__(WarpsPerBlock * 32) void compress_r1_kernel(
             const unsigned w01 = common::fp8_quant_code2(x0[4], x0[5], s0.inverse_scale) |
                                  (common::fp8_quant_code2(x0[6], x0[7], s0.inverse_scale) << 16);
             *reinterpret_cast<uint2*>(code + slot * 512 + lane * 8) = make_uint2(w00, w01);
-        } else {
+        } else if constexpr (Fmt != Format::Fp8PerTokenFp32) {
             publish_512_half<Fmt>(code, scale, slot, 0, lane, x0);
         }
     }
@@ -438,7 +439,25 @@ __global__ __launch_bounds__(WarpsPerBlock * 32) void compress_r1_kernel(
     }
     if (do_pub) {
         apply_tail64_rope_x8(a.norm, pos, lane, x1);
-        if constexpr (Fmt == Format::Fp8Group128Ue8m0) {
+        if constexpr (Fmt == Format::Fp8PerTokenFp32) {
+            float mx = 0.0F;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) mx = fmaxf(mx, fmaxf(fabsf(x0[k]), fabsf(x1[k])));
+            const float amax  = fmaxf(common::warp_max<32>(mx), 1e-4F);
+            const float sc    = amax * (1.0F / 448.0F);
+            const float inv_s = 1.0F / sc;
+            const unsigned w00 = common::fp8_quant_code2(x0[0], x0[1], inv_s) |
+                                 (common::fp8_quant_code2(x0[2], x0[3], inv_s) << 16);
+            const unsigned w01 = common::fp8_quant_code2(x0[4], x0[5], inv_s) |
+                                 (common::fp8_quant_code2(x0[6], x0[7], inv_s) << 16);
+            const unsigned w10 = common::fp8_quant_code2(x1[0], x1[1], inv_s) |
+                                 (common::fp8_quant_code2(x1[2], x1[3], inv_s) << 16);
+            const unsigned w11 = common::fp8_quant_code2(x1[4], x1[5], inv_s) |
+                                 (common::fp8_quant_code2(x1[6], x1[7], inv_s) << 16);
+            *reinterpret_cast<uint2*>(code + slot * 512 + lane * 8)       = make_uint2(w00, w01);
+            *reinterpret_cast<uint2*>(code + slot * 512 + 256 + lane * 8) = make_uint2(w10, w11);
+            if (lane == 0) { reinterpret_cast<float*>(scale)[slot] = sc; }
+        } else if constexpr (Fmt == Format::Fp8Group128Ue8m0) {
             float mx1 = 0.0F;
 #pragma unroll
             for (int k = 0; k < 8; ++k) mx1 = fmaxf(mx1, fabsf(x1[k]));
@@ -743,7 +762,25 @@ __global__ __launch_bounds__(64) void compress_r2_kernel(const __grid_constant__
         Byte* scale      = a.pages.scales + off;
         const int slot   = static_cast<int>(a.pages.slot(ju));
         if (warp == 1) { apply_tail64_rope_x8(a.norm, j * 2, lane, x); }
-        publish_512_half<Fmt>(code, scale, slot, warp, lane, x);
+        if constexpr (Fmt == Format::Fp8PerTokenFp32) {
+            float mx = 0.0F;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) mx = fmaxf(mx, fabsf(x[k]));
+            mx = common::warp_max<32>(mx);
+            if (lane == 0) sums[warp] = mx;
+            __syncthreads();
+            const float amax  = fmaxf(fmaxf(sums[0], sums[1]), 1e-4F);
+            const float sc    = amax * (1.0F / 448.0F);
+            const float inv_s = 1.0F / sc;
+            const unsigned w0 = common::fp8_quant_code2(x[0], x[1], inv_s) |
+                                (common::fp8_quant_code2(x[2], x[3], inv_s) << 16);
+            const unsigned w1 = common::fp8_quant_code2(x[4], x[5], inv_s) |
+                                (common::fp8_quant_code2(x[6], x[7], inv_s) << 16);
+            *reinterpret_cast<uint2*>(code + slot * 512 + d) = make_uint2(w0, w1);
+            if (tid == 0) { reinterpret_cast<float*>(scale)[slot] = sc; }
+        } else {
+            publish_512_half<Fmt>(code, scale, slot, warp, lane, x);
+        }
     }
 }
 
@@ -816,6 +853,10 @@ __global__ __launch_bounds__(WarpsPerBlock * 32) void key_kernel(
 #pragma unroll
         for (int k = 0; k < 4; ++k) out.x[k] = BF(x[k]);
         common::store_vec(reinterpret_cast<BF*>(code) + idx, out);
+    } else if constexpr (Fmt == Format::Fp8Static) {
+        const unsigned w = common::fp8_quant_code2(x[0], x[1], a.inv_static_scale) |
+                           (common::fp8_quant_code2(x[2], x[3], a.inv_static_scale) << 16);
+        *reinterpret_cast<std::uint32_t*>(code + idx) = w;
     } else if constexpr (Fmt == Format::Fp8Group128Ue8m0) {
         float mx = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
         const auto s = common::fp8_ue8m0_scale(fmaxf(common::warp_max<32>(mx), 1e-4F));
@@ -978,6 +1019,10 @@ void compress(const Csa2CompressPrepareInput& in, const RopeSpec& r, Batch b,
         if (fp32_w) launch_fmt.template operator()<Format::None, true>();
         else launch_fmt.template operator()<Format::None, false>();
         break;
+    case Format::Fp8PerTokenFp32:
+        if (fp32_w) launch_fmt.template operator()<Format::Fp8PerTokenFp32, true>();
+        else launch_fmt.template operator()<Format::Fp8PerTokenFp32, false>();
+        break;
     case Format::Fp8Group128Ue8m0:
         if (fp32_w) launch_fmt.template operator()<Format::Fp8Group128Ue8m0, true>();
         else launch_fmt.template operator()<Format::Fp8Group128Ue8m0, false>();
@@ -1017,9 +1062,14 @@ void csa2_compress_prepare(const Csa2CompressPrepareInput& in, const RopeSpec& r
 void csa2_index_key_prepare(const Tensor& raw, const Tensor& norm, float eps, const RopeSpec& r,
                             const Tensor& pos, const Tensor& rows, const Tensor& count, int ratio,
                             bool readonly, const Csa2CompressedTrackBinding& track,
-                            const Csa2KvFormat& f, const ExecutionView& exec) {
+                            const Csa2KvFormat& f, const ExecutionView& exec,
+                            float index_k_static_scale) {
     using namespace sm12x_attn::csa2;
     const int dev = exec.device_id(), n = pos.numel();
+    if (f.index_k_quant == Format::Fp8Static) {
+        common::check_positive_finite(index_k_static_scale, "index_k_static_scale",
+                                      "csa2_index_key_prepare");
+    }
     auto kv = pages(track, f, ratio, dev, true);
     auto gn = norm_view(norm, eps, r, 128, dev);
     check(pos, DType::I32, n, dev, "group_positions");
@@ -1028,8 +1078,14 @@ void csa2_index_key_prepare(const Tensor& raw, const Tensor& norm, float eps, co
     check(raw, DType::BF16, 128LL * n, dev, "index_k_raw");
     if (readonly || n <= 0) return;
 
-    const KeyPrepareArgs args{kv, gn, ptr<BF>(raw), ptr<int>(pos), ptr<int>(rows), ptr<int>(count),
-                              n};
+    const KeyPrepareArgs args{kv,
+                              gn,
+                              ptr<BF>(raw),
+                              ptr<int>(pos),
+                              ptr<int>(rows),
+                              ptr<int>(count),
+                              n,
+                              1.0F / index_k_static_scale};
     auto stream       = cuda_stream_of(exec);
     const bool fp32_w = (norm.dtype == DType::FP32);
     const bool r1     = (ratio == 1);
@@ -1059,6 +1115,10 @@ void csa2_index_key_prepare(const Tensor& raw, const Tensor& norm, float eps, co
     case Format::None:
         if (fp32_w) dispatch_r.template operator()<Format::None, true>();
         else dispatch_r.template operator()<Format::None, false>();
+        break;
+    case Format::Fp8Static:
+        if (fp32_w) dispatch_r.template operator()<Format::Fp8Static, true>();
+        else dispatch_r.template operator()<Format::Fp8Static, false>();
         break;
     case Format::Fp8Group128Ue8m0:
         if (fp32_w) dispatch_r.template operator()<Format::Fp8Group128Ue8m0, true>();

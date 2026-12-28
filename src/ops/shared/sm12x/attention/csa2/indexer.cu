@@ -1633,9 +1633,11 @@ __global__ __launch_bounds__(256, (F == mx ? 3 : 2)) void stream_decode_q1_kerne
             unsigned sl0   = a.p.slot(j0);
             const Byte* p0 = a.p.codes + pg0 + sl0 * Bytes + quad * 16;
             rt.v0a         = load_streaming_u128(p0, policy);
-            if constexpr (F == fp8) {
+            if constexpr (is_fp8_code(F)) {
                 rt.v0b = load_streaming_u128(p0 + 64, policy);
-                if (quad == 0) rt.sc0 = a.p.scales[pg0 + sl0];
+                if constexpr (has_fp8_k_scale(F)) {
+                    if (quad == 0) rt.sc0 = a.p.scales[pg0 + sl0];
+                }
             } else {
                 if (quad == 0) rt.sc0 = load_streaming_u32(a.p.scales + pg0 + sl0 * 4, policy);
             }
@@ -1647,9 +1649,11 @@ __global__ __launch_bounds__(256, (F == mx ? 3 : 2)) void stream_decode_q1_kerne
             unsigned sl1   = a.p.slot(j1);
             const Byte* p1 = a.p.codes + pg1 + sl1 * Bytes + quad * 16;
             rt.v1a         = load_streaming_u128(p1, policy);
-            if constexpr (F == fp8) {
+            if constexpr (is_fp8_code(F)) {
                 rt.v1b = load_streaming_u128(p1 + 64, policy);
-                if (quad == 0) rt.sc1 = a.p.scales[pg1 + sl1];
+                if constexpr (has_fp8_k_scale(F)) {
+                    if (quad == 0) rt.sc1 = a.p.scales[pg1 + sl1];
+                }
             } else {
                 if (quad == 0) rt.sc1 = load_streaming_u32(a.p.scales + pg1 + sl1 * 4, policy);
             }
@@ -1720,7 +1724,7 @@ __global__ __launch_bounds__(256, (F == mx ? 3 : 2)) void stream_decode_q1_kerne
 
         sc0 = common::warp_sum<4>(sc0);
         sc1 = common::warp_sum<4>(sc1);
-        if constexpr (F == fp8) {
+        if constexpr (has_fp8_k_scale(F)) {
             sc0 *= common::ue8m0_to_float(cur.sc0);
             sc1 *= common::ue8m0_to_float(cur.sc1);
         }
@@ -2132,9 +2136,11 @@ __global__ __launch_bounds__(512, 1) void stream_verify_q8_kernel(Index a) {
             unsigned sl0   = a.p.slot(j0);
             const Byte* p0 = a.p.codes + pg0 + sl0 * Bytes + quad * 16;
             rt.v0a         = load_streaming_u128(p0, policy);
-            if constexpr (F == fp8) {
+            if constexpr (is_fp8_code(F)) {
                 rt.v0b = load_streaming_u128(p0 + 64, policy);
-                if (quad == 0) rt.sc0 = a.p.scales[pg0 + sl0];
+                if constexpr (has_fp8_k_scale(F)) {
+                    if (quad == 0) rt.sc0 = a.p.scales[pg0 + sl0];
+                }
             } else {
                 if (quad == 0) rt.sc0 = load_streaming_u32(a.p.scales + pg0 + sl0 * 4, policy);
             }
@@ -2146,9 +2152,11 @@ __global__ __launch_bounds__(512, 1) void stream_verify_q8_kernel(Index a) {
             unsigned sl1   = a.p.slot(j1);
             const Byte* p1 = a.p.codes + pg1 + sl1 * Bytes + quad * 16;
             rt.v1a         = load_streaming_u128(p1, policy);
-            if constexpr (F == fp8) {
+            if constexpr (is_fp8_code(F)) {
                 rt.v1b = load_streaming_u128(p1 + 64, policy);
-                if (quad == 0) rt.sc1 = a.p.scales[pg1 + sl1];
+                if constexpr (has_fp8_k_scale(F)) {
+                    if (quad == 0) rt.sc1 = a.p.scales[pg1 + sl1];
+                }
             } else {
                 if (quad == 0) rt.sc1 = load_streaming_u32(a.p.scales + pg1 + sl1 * 4, policy);
             }
@@ -2174,13 +2182,13 @@ __global__ __launch_bounds__(512, 1) void stream_verify_q8_kernel(Index a) {
 
         transpose_quad4(cur.v0a, quad);
         transpose_quad4(cur.v1a, quad);
-        if constexpr (F == fp8) {
+        if constexpr (is_fp8_code(F)) {
             transpose_quad4(cur.v0b, quad);
             transpose_quad4(cur.v1b, quad);
         }
         unsigned sf = (lane & 1) ? cur.sc1 : cur.sc0;
-        float ksc0  = (F == fp8) ? common::ue8m0_to_float(cur.sc0) : 1.f;
-        float ksc1  = (F == fp8) ? common::ue8m0_to_float(cur.sc1) : 1.f;
+        float ksc0  = has_fp8_k_scale(F) ? common::ue8m0_to_float(cur.sc0) : 1.f;
+        float ksc1  = has_fp8_k_scale(F) ? common::ue8m0_to_float(cur.sc1) : 1.f;
 
 #pragma unroll 1
         for (int qi = 0; qi < q_cnt; ++qi) {
@@ -2256,7 +2264,7 @@ __global__ __launch_bounds__(512, 1) void stream_verify_q8_kernel(Index a) {
             }
             sc0 = common::warp_sum<4>(sc0);
             sc1 = common::warp_sum<4>(sc1);
-            if constexpr (F == fp8) {
+            if constexpr (has_fp8_k_scale(F)) {
                 sc0 *= ksc0;
                 sc1 *= ksc1;
             }
@@ -3240,7 +3248,7 @@ struct alignas(16) PrefillBuf {
     alignas(16) Byte k_scales[Stages][BK * ScaleBytes];
     alignas(16) float w_smem[F == mx ? BQ : 1][F == mx ? 32 : 1];
     alignas(16) unsigned sb_smem[F == mx ? BQ : 1][F == mx ? 32 : 1];
-    alignas(16) Byte epilogue_pad[(F == fp8) ? (16 * 1024) : 1];
+    alignas(16) Byte epilogue_pad[(is_fp8_code(F)) ? (16 * 1024) : 1];
     // Tail metadata (strictly above 81,920 B -> never clobbered by 16-warp epilogue finish!)
     alignas(16) PfCfg cfg;
     alignas(16) Key* sbuf_ptr[BQ];
@@ -3775,8 +3783,8 @@ __device__ __noinline__ void prefill_tail_iters_noinline(Index a, PrefillPlan pl
         }
     }
 
-    float2 w_r[F == fp8 ? 4 : 1]{};
-    if constexpr (F == fp8) {
+    float2 w_r[is_fp8_code(F) ? 4 : 1]{};
+    if constexpr (is_fp8_code(F)) {
         if (act_w) {
             const float* cq = a.q.coeff + size_t(base_q + min(qbase, q_cnt - 1)) * 32;
 #pragma unroll
@@ -3838,18 +3846,20 @@ __device__ __noinline__ void prefill_tail_iters_noinline(Index a, PrefillPlan pl
                 cp_async_cg_l2_128b_zfill(&smem.k_codes[buf][r][swizzle_col16<fp8>(r, col)],
                                           a.p.codes + pg + sl * 128 + col, ok ? 16 : 0);
             }
-            if (lane < 4) {
-                const int idx      = warp * 4 + lane;
-                const int sbi      = idx >> 1;
-                const int half     = idx & 1;
-                const int m        = m_base + sbi;
-                const int sg       = (m < hi_c) ? a.global_block<Source>(0, m) : -1;
-                const int sj       = sg * 8 + half * 4;
-                const int vb       = (sg >= 0 && sj < max_vis) ? min(4, max_vis - sj) : 0;
-                const size_t spg   = (vb > 0) ? a.p.offset(row, unsigned(sj)) : 0;
-                const unsigned ssl = (vb > 0) ? a.p.slot(unsigned(sj)) : 0;
-                common::cp_async_zfill<4>(&smem.k_scales[buf][sbi * 8 + half * 4],
-                                          a.p.scales + spg + ssl, vb);
+            if constexpr (has_fp8_k_scale(F)) {
+                if (lane < 4) {
+                    const int idx      = warp * 4 + lane;
+                    const int sbi      = idx >> 1;
+                    const int half     = idx & 1;
+                    const int m        = m_base + sbi;
+                    const int sg       = (m < hi_c) ? a.global_block<Source>(0, m) : -1;
+                    const int sj       = sg * 8 + half * 4;
+                    const int vb       = (sg >= 0 && sj < max_vis) ? min(4, max_vis - sj) : 0;
+                    const size_t spg   = (vb > 0) ? a.p.offset(row, unsigned(sj)) : 0;
+                    const unsigned ssl = (vb > 0) ? a.p.slot(unsigned(sj)) : 0;
+                    common::cp_async_zfill<4>(&smem.k_scales[buf][sbi * 8 + half * 4],
+                                              a.p.scales + spg + ssl, vb);
+                }
             }
         }
         common::cp_commit();
@@ -3930,7 +3940,7 @@ __device__ __noinline__ void prefill_tail_iters_noinline(Index a, PrefillPlan pl
 #pragma unroll
                         for (int q = 0; q < QM; ++q) {
                             float2 w;
-                            if constexpr (F == fp8) {
+                            if constexpr (is_fp8_code(F)) {
                                 w = w_r[hg];
                             } else {
                                 int qm = min(qbase + q, q_cnt - 1);
@@ -3948,7 +3958,7 @@ __device__ __noinline__ void prefill_tail_iters_noinline(Index a, PrefillPlan pl
                     }
                 }
                 float ksc = 1.f;
-                if constexpr (F == fp8) {
+                if constexpr (has_fp8_k_scale(F)) {
                     ksc = common::ue8m0_to_float(smem.k_scales[buf][ks * 32 + quad * 8 + r_in_b]);
                 }
                 const int m_q    = smem.cfg.lo + iter * Blks + ks * 4 + quad;
@@ -4107,8 +4117,8 @@ __global__ __launch_bounds__(kPfThreads, 1) void prefill_mma_kernel(Index a, Pre
     constexpr int Blks   = PrefillBuf<F, Source, BQ>::Blks;
     constexpr int Bytes  = Tile<F>::bytes;
     constexpr int Steps  = Tile<F>::steps;
-    constexpr int kWBins = (F == fp8 && !Source) ? 512 : 256;
-    constexpr int kCW    = (F == fp8 && !Source) ? 8 : 4;
+    constexpr int kWBins = (is_fp8_code(F) && !Source) ? 512 : 256;
+    constexpr int kCW    = (is_fp8_code(F) && !Source) ? 8 : 4;
 
     using BufT = PrefillBuf<F, Source, BQ>;
     static_assert(sizeof(BufT) <= 101376,
@@ -4350,8 +4360,8 @@ __global__ __launch_bounds__(kPfThreads, 1) void prefill_mma_kernel(Index a, Pre
         }
         __syncthreads();
 
-        float2 w_r[F == fp8 ? 4 : 1]{};
-        if constexpr (F == fp8) {
+        float2 w_r[is_fp8_code(F) ? 4 : 1]{};
+        if constexpr (is_fp8_code(F)) {
             const float* cq = a.q.coeff + size_t(smem.cfg.base_q + qbase) * 32;
 #pragma unroll
             for (int h = 0; h < 4; ++h) w_r[h] = *reinterpret_cast<const float2*>(cq + h * 8 + quad * 2);
@@ -4418,12 +4428,14 @@ __global__ __launch_bounds__(kPfThreads, 1) void prefill_mma_kernel(Index a, Pre
                                         a.p.codes + (size_t(pg[p]) << 8) + sl * 128 + col);
                 }
                 // 16-warp-balanced 8B scale loads (2 lanes/warp = 32 blocks!)
-                if (lane < 2) {
-                    const int sbi      = warp * 2 + lane;
-                    const int sj       = (m_base + sbi) * 8;
-                    const size_t spg   = size_t(pt_row[unsigned(sj) >> a.p.shift]) << 8;
-                    const unsigned ssl = a.p.slot(unsigned(sj));
-                    common::cp_async<8>(&smem.k_scales[st][sbi * 8], a.p.scales + spg + ssl);
+                if constexpr (has_fp8_k_scale(F)) {
+                    if (lane < 2) {
+                        const int sbi      = warp * 2 + lane;
+                        const int sj       = (m_base + sbi) * 8;
+                        const size_t spg   = size_t(pt_row[unsigned(sj) >> a.p.shift]) << 8;
+                        const unsigned ssl = a.p.slot(unsigned(sj));
+                        common::cp_async<8>(&smem.k_scales[st][sbi * 8], a.p.scales + spg + ssl);
+                    }
                 }
             }
             common::cp_commit();
@@ -4479,7 +4491,7 @@ __global__ __launch_bounds__(kPfThreads, 1) void prefill_mma_kernel(Index a, Pre
 
             auto do_emit_fast = [&](int ks_e, const float (&s_q)[QM]) {
                 float ksc = 1.f;
-                if constexpr (F == fp8) {
+                if constexpr (has_fp8_k_scale(F)) {
                     ksc = common::ue8m0_to_float(
                         smem.k_scales[st][ks_e * 32 + quad * 8 + r_in_b]);
                 }
@@ -4488,7 +4500,7 @@ __global__ __launch_bounds__(kPfThreads, 1) void prefill_mma_kernel(Index a, Pre
                                   : (map_gblk(m_base_it + ks_e * 4 + quad) * 8 + r_in_b);
 #pragma unroll
                 for (int q = 0; q < QM; ++q) {
-                    const float s     = (F == fp8) ? (s_q[q] * ksc) : s_q[q];
+                    const float s     = has_fp8_k_scale(F) ? (s_q[q] * ksc) : s_q[q];
                     const bool pass   = (s >= cut_sf[q]);
                     const unsigned bm = __ballot_sync(0xffffffffu, pass);
                     if (bm) {
@@ -4501,7 +4513,7 @@ __global__ __launch_bounds__(kPfThreads, 1) void prefill_mma_kernel(Index a, Pre
                 if constexpr (Source) {
                     if constexpr (QM == 1) {
                         if (((smem.cfg.dense_mask >> qbase) & 1u) == 0u) {
-                            const float s = (F == fp8) ? (s_q[0] * ksc) : s_q[0];
+                            const float s = has_fp8_k_scale(F) ? (s_q[0] * ksc) : s_q[0];
                             if (__any_sync(0xffffffffu, s >= cut_bf[0])) {
                                 float v = s;
 #pragma unroll
@@ -4579,7 +4591,7 @@ __global__ __launch_bounds__(kPfThreads, 1) void prefill_mma_kernel(Index a, Pre
                     }
                     auto accum_h1 = [&](int hh) {
                         float2 w;
-                        if constexpr (F == fp8) w = w_r[hh];
+                        if constexpr (is_fp8_code(F)) w = w_r[hh];
                         else w = *reinterpret_cast<const float2*>(&smem.w_smem[qbase][hh * 8 + quad * 2]);
                         sc[0][0] = fmaf(w.x, fmaxf(0.f, acc[hh][0][0]), sc[0][0]);
                         sc[0][0] = fmaf(w.y, fmaxf(0.f, acc[hh][0][1]), sc[0][0]);
@@ -4597,7 +4609,7 @@ __global__ __launch_bounds__(kPfThreads, 1) void prefill_mma_kernel(Index a, Pre
                         common::ldmatrix_x4(k1x, k1y, k1u, k1v, kb + (k_off1 ^ unsigned(z * 32)));
 #pragma unroll
                         for (int hh = 0; hh < 4; ++hh) {
-                            if constexpr (F == fp8) {
+                            if constexpr (is_fp8_code(F)) {
                                 mma_fp8_e4m3_fast(acc[hh][0][0], acc[hh][0][1], acc[hh][0][2],
                                                   acc[hh][0][3], k0x, k0y, k0u, k0v,
                                                   q_reg[0][hh][z][0], q_reg[0][hh][z][1]);
@@ -4624,7 +4636,7 @@ __global__ __launch_bounds__(kPfThreads, 1) void prefill_mma_kernel(Index a, Pre
                         common::ldmatrix_x4(k1x, k1y, k1u, k1v, kb + (k_off1 ^ unsigned(z * 32)));
 #pragma unroll
                         for (int hh = 0; hh < 4; ++hh) {
-                            if constexpr (F == fp8) {
+                            if constexpr (is_fp8_code(F)) {
                                 mma_fp8_e4m3_fast(acc[hh][0][0], acc[hh][0][1], acc[hh][0][2],
                                                   acc[hh][0][3], k0x, k0y, k0u, k0v,
                                                   q_reg[0][hh][z][0], q_reg[0][hh][z][1]);
@@ -5107,7 +5119,7 @@ struct alignas(16) L24Buf {
     alignas(16) int m_pos_s[16][16];
     alignas(16) int m_end_s[16][16];
     alignas(16) int b_list_s[16];
-    alignas(16) Byte epilogue_pad[(F == fp8) ? (11 * 1024) : (38 * 1024)];
+    alignas(16) Byte epilogue_pad[(is_fp8_code(F)) ? (11 * 1024) : (38 * 1024)];
     // Tail metadata strictly above 81,920 B (never clobbered by 16-warp finish / hist10!)
     alignas(16) PfCfg cfg;
     alignas(16) Key* sbuf_ptr[16];
@@ -5126,8 +5138,8 @@ __global__ __launch_bounds__(kPfThreads, 1) void prefill_l24_mma_kernel(Index a,
     constexpr int Blks   = L24Buf<F>::Blks;
     constexpr int Bytes  = Tile<F>::bytes;
     constexpr int Steps  = Tile<F>::steps;
-    constexpr int kWBins = (F == fp8) ? 512 : 256;
-    constexpr int kCW    = (F == fp8) ? 8 : 4;
+    constexpr int kWBins = (is_fp8_code(F)) ? 512 : 256;
+    constexpr int kCW    = (is_fp8_code(F)) ? 8 : 4;
 
     using BufT = L24Buf<F>;
     static_assert(sizeof(BufT) <= 101376, "L24Buf exceeds sm_121a 101376B opt-in SMEM");
@@ -5388,8 +5400,8 @@ __global__ __launch_bounds__(kPfThreads, 1) void prefill_l24_mma_kernel(Index a,
     }
     __syncthreads();
 
-    float2 w_r[F == fp8 ? 4 : 1]{};
-    if constexpr (F == fp8) {
+    float2 w_r[is_fp8_code(F) ? 4 : 1]{};
+    if constexpr (is_fp8_code(F)) {
         if (act_w) {
             const float* cq = a.q.coeff + size_t(base_q_init + warp) * 32;
 #pragma unroll
@@ -5504,17 +5516,19 @@ __global__ __launch_bounds__(kPfThreads, 1) void prefill_l24_mma_kernel(Index a,
                 cp_async_cg_l2_128b_zfill(&smem.k_codes[kbuf][r][swizzle_col16<fp8>(r, col)],
                                           a.p.codes + pg + sl * 128 + col, ok ? 16 : 0);
             }
-            if (lane < 4) {
-                const int idx      = warp * 4 + lane;
-                const int sbi      = idx >> 1;
-                const int half     = idx & 1;
-                const int sg       = (sbi < cnt) ? smem.u_blk[ub][sbi] : -1;
-                const int sj       = sg * 8 + half * 4;
-                const int vb       = (sg >= 0 && sj < max_vis) ? min(4, max_vis - sj) : 0;
-                const size_t spg   = (vb > 0) ? a.p.offset(row, unsigned(sj)) : 0;
-                const unsigned ssl = (vb > 0) ? a.p.slot(unsigned(sj)) : 0;
-                common::cp_async_zfill<4>(&smem.k_scales[kbuf][sbi * 8 + half * 4],
-                                          a.p.scales + spg + ssl, vb);
+            if constexpr (has_fp8_k_scale(F)) {
+                if (lane < 4) {
+                    const int idx      = warp * 4 + lane;
+                    const int sbi      = idx >> 1;
+                    const int half     = idx & 1;
+                    const int sg       = (sbi < cnt) ? smem.u_blk[ub][sbi] : -1;
+                    const int sj       = sg * 8 + half * 4;
+                    const int vb       = (sg >= 0 && sj < max_vis) ? min(4, max_vis - sj) : 0;
+                    const size_t spg   = (vb > 0) ? a.p.offset(row, unsigned(sj)) : 0;
+                    const unsigned ssl = (vb > 0) ? a.p.slot(unsigned(sj)) : 0;
+                    common::cp_async_zfill<4>(&smem.k_scales[kbuf][sbi * 8 + half * 4],
+                                              a.p.scales + spg + ssl, vb);
+                }
             }
         }
         common::cp_commit();
@@ -5581,7 +5595,7 @@ __global__ __launch_bounds__(kPfThreads, 1) void prefill_l24_mma_kernel(Index a,
                 auto do_emit_l24 = [&](int ks_e, float s_val) {
                     const int b_idx = ks_e * 4 + quad;
                     float s         = s_val;
-                    if constexpr (F == fp8) {
+                    if constexpr (has_fp8_k_scale(F)) {
                         s *= common::ue8m0_to_float(
                             smem.k_scales[kbuf][ks_e * 32 + quad * 8 + r_in_b]);
                     }
@@ -5612,7 +5626,7 @@ __global__ __launch_bounds__(kPfThreads, 1) void prefill_l24_mma_kernel(Index a,
                     }
                     auto accum_h1 = [&](int hh) {
                         float2 w;
-                        if constexpr (F == fp8) w = w_r[hh];
+                        if constexpr (is_fp8_code(F)) w = w_r[hh];
                         else w = *reinterpret_cast<const float2*>(&smem.w_smem[warp][hh * 8 + quad * 2]);
                         sc[0] = fmaf(w.x, fmaxf(0.f, acc[hh][0][0]), sc[0]);
                         sc[0] = fmaf(w.y, fmaxf(0.f, acc[hh][0][1]), sc[0]);
@@ -5630,7 +5644,7 @@ __global__ __launch_bounds__(kPfThreads, 1) void prefill_l24_mma_kernel(Index a,
                         common::ldmatrix_x4(k1x, k1y, k1u, k1v, kb + (k_off1 ^ unsigned(z * 32)));
 #pragma unroll
                         for (int hh = 0; hh < 4; ++hh) {
-                            if constexpr (F == fp8) {
+                            if constexpr (is_fp8_code(F)) {
                                 mma_fp8_e4m3_fast(acc[hh][0][0], acc[hh][0][1], acc[hh][0][2],
                                                   acc[hh][0][3], k0x, k0y, k0u, k0v,
                                                   q_reg[hh][z][0], q_reg[hh][z][1]);
@@ -5654,7 +5668,7 @@ __global__ __launch_bounds__(kPfThreads, 1) void prefill_l24_mma_kernel(Index a,
                         common::ldmatrix_x4(k1x, k1y, k1u, k1v, kb + (k_off1 ^ unsigned(z * 32)));
 #pragma unroll
                         for (int hh = 0; hh < 4; ++hh) {
-                            if constexpr (F == fp8) {
+                            if constexpr (is_fp8_code(F)) {
                                 mma_fp8_e4m3_fast(acc[hh][0][0], acc[hh][0][1], acc[hh][0][2],
                                                   acc[hh][0][3], k0x, k0y, k0u, k0v,
                                                   q_reg[hh][z][0], q_reg[hh][z][1]);
@@ -6241,11 +6255,11 @@ void launch(Index a, cudaStream_t stream, bool use_stream_q1, bool use_stream_q8
                 }
             } else {
                 if (has_blk) {
-                    launch_pf(prefill_qinit_kernel<fp8, true>, prefill_mma_kernel<fp8, true, 16>,
-                              prefill_reduce_kernel<true>, sizeof(PrefillBuf<fp8, true, 16>));
+                    launch_pf(prefill_qinit_kernel<F, true>, prefill_mma_kernel<F, true, 16>,
+                              prefill_reduce_kernel<true>, sizeof(PrefillBuf<F, true, 16>));
                 } else {
-                    launch_pf(prefill_qinit_kernel<fp8, false>, prefill_mma_kernel<fp8, false, 16>,
-                              prefill_reduce_kernel<false>, sizeof(PrefillBuf<fp8, false, 16>));
+                    launch_pf(prefill_qinit_kernel<F, false>, prefill_mma_kernel<F, false, 16>,
+                              prefill_reduce_kernel<false>, sizeof(PrefillBuf<F, false, 16>));
                 }
             }
             CUDA_CHECK(cudaGetLastError());
@@ -6360,12 +6374,14 @@ void index(const Tensor& q, const Tensor& weights, const Csa2CompressedTrackBind
     require(g.valid() && g.head_dim == 128 && g.index_heads == 32 &&
                 g.candidate_topk_blocks <= max_k && !(out.candidates_in && out.candidates_out),
             "csa2: invalid index geometry");
-    require(binding.plane_base + 4 <= kMaxPagedTrackPlanes, "csa2: invalid plane base");
+    require(binding.plane_base + 3 <= kMaxPagedTrackPlanes, "csa2: invalid plane base");
     const auto& tr = binding.track;
     Csa2KvFormat fmt{};
     fmt.page_tokens         = tr.block_tokens;
     fmt.compressed_kv_quant = tr.planes[binding.plane_base].quant;
     fmt.index_k_quant       = tr.planes[binding.plane_base + 2].quant;
+    require(binding.plane_base + fmt.planes_per_group() <= tr.num_planes,
+            "csa2: invalid plane base");
     require(common::is_valid_csa2_kv_format(fmt, 512, 128) &&
                 tr.block_tokens >= 8u * g.compress_ratio,
             "csa2: index format or page size");
@@ -6598,7 +6614,7 @@ void index(const Tensor& q, const Tensor& weights, const Csa2CompressedTrackBind
         a.shared = !b.cu && b.t >= 4 && !a.filter;
         a.splits = std::max(1, sms * 6 / b.n);
         const bool batched_dense = !b.cu && b.t == 1 && b.n > 1 && !a.blocks.ids && !a.filter;
-        if (batched_dense && fmt.index_k_quant == fp8) a.splits = std::max(1, sms * 4 / b.n);
+        if (batched_dense && is_fp8_code(fmt.index_k_quant)) a.splits = std::max(1, sms * 4 / b.n);
         a.parents = a.partial + size_t(b.n) * a.splits * leaf_stride;
     }
     auto stream = cuda_stream_of(exec);
@@ -6607,6 +6623,8 @@ void index(const Tensor& q, const Tensor& weights, const Csa2CompressedTrackBind
         return launch<mx>(a, stream, use_stream_q1, use_stream_q8, use_prefill_mma, pf_plan);
     case fp8:
         return launch<fp8>(a, stream, use_stream_q1, use_stream_q8, use_prefill_mma, pf_plan);
+    case fp8_static:
+        return launch<fp8_static>(a, stream, use_stream_q1, use_stream_q8, use_prefill_mma, pf_plan);
     case bf:
         return launch<bf>(a, stream, false, false, false, PrefillPlan{});
     default:

@@ -63,6 +63,8 @@ struct SwaCommitArgs {
     std::size_t after_field_off      = 0;
 
     const std::uint8_t* temp_swa     = nullptr;
+    const float* temp_swa_scales     = nullptr;
+    std::size_t ring_scale_off       = 0;
     const std::int32_t* positions    = nullptr;
     const std::int32_t* accepted     = nullptr; // batched [B] (nullable => T)
     const std::int32_t* live_rows    = nullptr; // batched [B] (nullable => all live)
@@ -322,6 +324,10 @@ __global__ __launch_bounds__(WarpsPerBlock * 32) void csa2_swa_commit_small_inpl
     } else {
         warp_copy_bytes(dst_slot, src_slot, bytes, lane);
     }
+    if (a.temp_swa_scales != nullptr && lane == 0) {
+        reinterpret_cast<float*>(after_ring + a.ring_scale_off)[slot] =
+            a.temp_swa_scales[start + t];
+    }
 }
 
 // General high-bandwidth commit kernel (handles CoW, alias, ragged, arbitrary T & positions).
@@ -410,13 +416,24 @@ __global__ __launch_bounds__(WarpsPerBlock * 32) void csa2_swa_commit_kernel(
         const std::uint8_t* src_slot =
             a.temp_swa + static_cast<std::size_t>(start + winner) * a.slot_bytes;
         warp_copy_bytes(dst_slot, src_slot, a.slot_bytes, lane);
+        if (a.temp_swa_scales != nullptr && lane == 0) {
+            reinterpret_cast<float*>(after_ring + a.ring_scale_off)[slot] =
+                a.temp_swa_scales[start + winner];
+        }
     } else if (!is_inplace) {
         if (has_before) {
             const std::uint8_t* src_slot =
                 before_ring + static_cast<std::size_t>(slot) * a.slot_bytes;
             warp_copy_bytes(dst_slot, src_slot, a.slot_bytes, lane);
+            if (a.temp_swa_scales != nullptr && lane == 0) {
+                reinterpret_cast<float*>(after_ring + a.ring_scale_off)[slot] =
+                    reinterpret_cast<const float*>(before_ring + a.ring_scale_off)[slot];
+            }
         } else {
             warp_zero_bytes(dst_slot, a.slot_bytes, lane);
+            if (a.temp_swa_scales != nullptr && lane == 0) {
+                reinterpret_cast<float*>(after_ring + a.ring_scale_off)[slot] = 0.0F;
+            }
         }
     }
 }
@@ -508,7 +525,9 @@ void launch_swa_commit(const Csa2SwaRingStateView& before_swa, const Csa2TempSwa
     const std::int32_t local_slots = g.local_swa_ring_slots(before_swa.cp_size);
     Csa2KvFormat fmt{};
     fmt.swa_kv_quant              = before_swa.quant;
-    const std::int32_t slot_bytes = static_cast<std::int32_t>(fmt.swa_slot_bytes(before_swa.head_dim));
+    const std::int32_t slot_bytes = static_cast<std::int32_t>(fmt.swa_code_row_bytes(before_swa.head_dim));
+    const std::size_t ring_scale_off =
+        fmt.swa_ring_scale_offset_bytes(before_swa.head_dim, local_slots);
 
     const std::size_t before_foff =
         before_swa.swa_field.offset_bytes +
@@ -526,6 +545,10 @@ void launch_swa_commit(const Csa2SwaRingStateView& before_swa, const Csa2TempSwa
         .after_offsets    = static_cast<const std::int64_t*>(after_swa.state.dst_offsets.data),
         .after_field_off  = after_foff,
         .temp_swa         = static_cast<const std::uint8_t*>(temp_swa.data.data),
+        .temp_swa_scales  = Csa2KvFormat::swa_is_planar(before_swa.quant)
+                                ? static_cast<const float*>(temp_swa.scales.data)
+                                : nullptr,
+        .ring_scale_off   = ring_scale_off,
         .positions        = static_cast<const std::int32_t*>(is_ragged ? ragged->positions.data
                                                                        : positions.data),
         .accepted         = accepted_ptr,

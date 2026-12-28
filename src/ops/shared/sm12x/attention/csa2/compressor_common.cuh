@@ -144,9 +144,12 @@ inline Pages pages(const Csa2CompressedTrackBinding& binding, const Csa2KvFormat
         return reinterpret_cast<Byte*>(tr.arena_base.data) + v.offset_bytes +
                binding.layer_idx * v.layer_stride_bytes;
     };
+    const bool has_scale =
+        index ? (f.index_k_quant != Format::None && f.index_k_quant != Format::Fp8Static)
+              : (f.compressed_kv_quant != Format::None);
     const bool pow2 = std::has_single_bit(tr.cp_size);
     return {plane(0),
-            plane(1),
+            has_scale ? plane(1) : nullptr,
             ptr<unsigned>(tr.page_table),
             tr.max_pages_per_seq,
             unsigned(std::countr_zero(tr.block_tokens / ratio)),

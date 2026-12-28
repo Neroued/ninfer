@@ -122,10 +122,11 @@ __global__ void fill_u8_pattern_kernel(std::uint8_t* dst, std::size_t n, std::ui
     }
 }
 
-// Fill index K code + scale planes for a multi-page arena with realistic non-degenerate values.
+// Fill index K code + optional scale planes for a multi-page arena with realistic non-degenerate values.
 __global__ void fill_index_k_pages_kernel(std::uint8_t* arena, std::size_t num_pages,
                                           std::size_t page_stride, std::size_t ik_off,
-                                          std::size_t iks_off, int slots_per_page, bool is_mxfp4) {
+                                          std::size_t iks_off, int slots_per_page, bool is_mxfp4,
+                                          bool has_idx_scale) {
     const std::size_t pg = blockIdx.x;
     if (pg >= num_pages) return;
     std::uint8_t* page = arena + pg * page_stride;
@@ -140,12 +141,14 @@ __global__ void fill_index_k_pages_kernel(std::uint8_t* arena, std::size_t num_p
             x *= 0x7feb352dU;
             c4[i] = x;
         }
-        const int scale_bytes = slots_per_page * 4;
-        for (int i = tid; i < scale_bytes; i += blockDim.x) {
-            page[iks_off + i] = static_cast<std::uint8_t>(125 + ((pg + i) & 3));
+        if (has_idx_scale) {
+            const int scale_bytes = slots_per_page * 4;
+            for (int i = tid; i < scale_bytes; i += blockDim.x) {
+                page[iks_off + i] = static_cast<std::uint8_t>(125 + ((pg + i) & 3));
+            }
         }
     } else {
-        // 128 B E4M3 codes + 1 B UE8M0 scale per slot
+        // 128 B E4M3 codes (+ optional 1 B UE8M0 scale per slot)
         const int code_words = (slots_per_page * 128) / 4;
         auto* c4             = reinterpret_cast<std::uint32_t*>(page + ik_off);
         for (int i = tid; i < code_words; i += blockDim.x) {
@@ -157,8 +160,10 @@ __global__ void fill_index_k_pages_kernel(std::uint8_t* arena, std::size_t num_p
             std::uint32_t mag   = (x & 0x3F3F3F3FU) | 0x18181818U;
             c4[i]               = signs | mag;
         }
-        for (int i = tid; i < slots_per_page; i += blockDim.x) {
-            page[iks_off + i] = static_cast<std::uint8_t>(124 + ((pg + i) & 3));
+        if (has_idx_scale) {
+            for (int i = tid; i < slots_per_page; i += blockDim.x) {
+                page[iks_off + i] = static_cast<std::uint8_t>(124 + ((pg + i) & 3));
+            }
         }
     }
 }
@@ -373,39 +378,41 @@ void run_indexer_suite(DeviceContext& dev, RotatingTimer& timer, const CliConfig
 
     for (const auto& fmt_name : fmts) {
         const bool is_mx = (fmt_name == "mxfp4");
-        const auto kvf   = is_mx ? Csa2KvFormat::native_fp4_fp8(32)
-                                 : Csa2KvFormat::fp8_g128_unified(32);
+        const auto kvf   = is_mx ? Csa2KvFormat::native_fp4_fp8(64)
+                                 : Csa2KvFormat::fp8_pertoken_static_idx(64);
+        const int pt     = static_cast<int>(kvf.page_tokens);
+        const bool has_idx_sc = kvf.has_index_k_scale_plane();
 
         for (const auto& mode_name : modes) {
             const int ratio       = (mode_name == "c2") ? 2 : 1;
             const bool is_source  = (mode_name == "l20");
             const bool is_filter  = (mode_name == "l24");
-            const int spp         = 32 / ratio;
+            const int spp         = pt / ratio;
             const std::size_t c_rb   = is_mx ? 256ULL : 512ULL;
             const std::size_t s_rb   = is_mx ? 32ULL : 4ULL;
             const std::size_t ik_rb  = is_mx ? 64ULL : 128ULL;
-            const std::size_t iks_rb = is_mx ? 4ULL : 1ULL;
+            const std::size_t iks_rb = is_mx ? 4ULL : (has_idx_sc ? 1ULL : 0ULL);
 
             const std::size_t c_off    = 0;
             const std::size_t s_off    = align256(spp * c_rb);
             const std::size_t ik_off   = s_off + align256(spp * s_rb);
             const std::size_t iks_off  = ik_off + align256(spp * ik_rb);
-            const std::size_t p_stride = align256(iks_off + align256(spp * iks_rb));
+            const std::size_t p_stride = align256(iks_off + (iks_rb > 0 ? align256(spp * iks_rb) : 0ULL));
 
             // Allocate a large physical page pool (>= max(max_l pages, 96 MiB)) once per (fmt, mode).
-            const std::size_t min_pages_for_l    = static_cast<std::size_t>((max_l + 31) / 32);
+            const std::size_t min_pages_for_l    = static_cast<std::size_t>((max_l + pt - 1) / pt);
             const std::size_t min_pages_for_cold = (kColdRotateBytes + p_stride - 1) / p_stride;
             const std::size_t pool_pages = std::max(min_pages_for_l, min_pages_for_cold);
             DeviceBuffer arena(dev_id, pool_pages * p_stride);
             fill_index_k_pages_kernel<<<static_cast<unsigned>(pool_pages), 128, 0, stream>>>(
                 reinterpret_cast<std::uint8_t*>(arena.data()), pool_pages, p_stride, ik_off,
-                iks_off, spp, is_mx);
+                iks_off, spp, is_mx, has_idx_sc);
             CUDA_CHECK(cudaGetLastError());
             CUDA_CHECK(cudaStreamSynchronize(stream));
 
             for (int cp : cps) {
                 for (int L : ls) {
-                    const int total_gpages = (L + 31) / 32;
+                    const int total_gpages = (L + pt - 1) / pt;
                     const int local_pages  = std::max(1, (total_gpages + cp - 1) / cp);
                     // Build rotating disjoint scrambled page tables inside `arena`
                     const int max_k_replicas =
@@ -599,12 +606,12 @@ void run_indexer_suite(DeviceContext& dev, RotatingTimer& timer, const CliConfig
                         PagedKvTrackView tr{};
                         tr.arena_base        = arena.span();
                         tr.residency         = context::TrackResidency::DeviceResident;
-                        tr.block_tokens      = 32;
+                        tr.block_tokens      = kvf.page_tokens;
                         tr.max_pages_per_seq = static_cast<std::uint32_t>(local_pages);
                         tr.cp_rank           = 0;
                         tr.cp_size           = static_cast<std::uint32_t>(cp);
                         tr.record_bytes      = p_stride;
-                        tr.num_planes        = 4;
+                        tr.num_planes        = kvf.planes_per_group();
                         tr.planes[0]         = {c_off,
                                                 spp * c_rb,
                                                 is_mx ? DType::FP4_E2M1 : DType::FP8_E4M3FN,
@@ -615,9 +622,9 @@ void run_indexer_suite(DeviceContext& dev, RotatingTimer& timer, const CliConfig
                                                 1};
                         tr.planes[1]         = {s_off,
                                                 spp * s_rb,
-                                                is_mx ? DType::FP8_E4M3FN : DType::UE8M0,
+                                                is_mx ? DType::FP8_E4M3FN : DType::FP32,
                                                 kvf.compressed_kv_quant,
-                                                static_cast<std::uint32_t>(s_rb),
+                                                is_mx ? static_cast<std::uint32_t>(s_rb) : 1U,
                                                 1,
                                                 static_cast<std::uint32_t>(ratio),
                                                 1};
@@ -629,14 +636,16 @@ void run_indexer_suite(DeviceContext& dev, RotatingTimer& timer, const CliConfig
                                                 1,
                                                 static_cast<std::uint32_t>(ratio),
                                                 1};
-                        tr.planes[3]         = {iks_off,
-                                                spp * iks_rb,
-                                                DType::UE8M0,
-                                                kvf.index_k_quant,
-                                                static_cast<std::uint32_t>(iks_rb),
-                                                1,
-                                                static_cast<std::uint32_t>(ratio),
-                                                1};
+                        if (tr.num_planes > 3U) {
+                            tr.planes[3] = {iks_off,
+                                            spp * iks_rb,
+                                            DType::UE8M0,
+                                            kvf.index_k_quant,
+                                            static_cast<std::uint32_t>(iks_rb),
+                                            1,
+                                            static_cast<std::uint32_t>(ratio),
+                                            1};
+                        }
 
                         Tensor t_pos(d_pos.span(), DType::I32, {T, B});
                         Tensor t_val(d_val.span(), DType::I32, {B});
@@ -874,30 +883,36 @@ void run_prep_suite(DeviceContext& dev, RotatingTimer& timer, const CliConfig& c
     rspec128.theta         = 160000.0F;
 
     for (const auto& fmt_name : fmts) {
-        const bool is_mx = (fmt_name == "mxfp4");
-        const auto kvf   = is_mx ? Csa2KvFormat::native_fp4_fp8(32)
-                                 : Csa2KvFormat::fp8_g128_unified(32);
+        const bool is_mx      = (fmt_name == "mxfp4");
+        const auto kvf        = is_mx ? Csa2KvFormat::native_fp4_fp8(64)
+                                      : Csa2KvFormat::fp8_pertoken_static_idx(64);
+        const int pt          = static_cast<int>(kvf.page_tokens);
+        const bool swa_planar = Csa2KvFormat::swa_is_planar(kvf.swa_kv_quant);
+        const bool has_idx_sc = kvf.has_index_k_scale_plane();
 
         // --- 3A: csa2_swa_prepare ---
         if (cfg.op == "all" || cfg.op == "swa_prep") {
-            const std::size_t sb = kvf.swa_slot_bytes(512);
+            const std::size_t sb      = kvf.swa_slot_bytes(512);
+            const std::size_t temp_rb = swa_planar ? kvf.swa_code_row_bytes(512) : sb;
             for (bool ragged : {false, true}) {
                 const std::string mode_name = ragged ? "ragged" : "batched";
                 for (int N : ts) {
                     const std::size_t in_b  = static_cast<std::size_t>(N) * 512 * 2;
-                    const std::size_t out_b = static_cast<std::size_t>(N) * sb;
-                    const std::size_t per   = in_b + out_b + 1024;
+                    const std::size_t out_b = static_cast<std::size_t>(N) * temp_rb;
+                    const std::size_t sc_b  = swa_planar ? static_cast<std::size_t>(N) * 4 : 256;
+                    const std::size_t per   = in_b + out_b + sc_b + 1024;
                     const int nrep = cfg.ncu_mode
                                          ? 1
                                          : std::clamp<int>(
                                                static_cast<int>((kColdRotateBytes + per - 1) / per),
                                                1, 256);
 
-                    std::vector<DeviceBuffer> kv_bufs, norm_bufs, tmp_bufs;
+                    std::vector<DeviceBuffer> kv_bufs, norm_bufs, tmp_bufs, sc_bufs;
                     for (int r = 0; r < nrep; ++r) {
                         DeviceBuffer kb(dev_id, in_b);
                         DeviceBuffer nb(dev_id, 512 * 2);
                         DeviceBuffer tb(dev_id, out_b);
+                        DeviceBuffer scb(dev_id, sc_b);
                         fill_bf16_kernel<<<std::min(2048, (N * 512 + 255) / 256), 256, 0, stream>>>(
                             reinterpret_cast<__nv_bfloat16*>(kb.data()),
                             static_cast<std::size_t>(N) * 512, 3001U + r * 17U);
@@ -906,6 +921,7 @@ void run_prep_suite(DeviceContext& dev, RotatingTimer& timer, const CliConfig& c
                         kv_bufs.push_back(std::move(kb));
                         norm_bufs.push_back(std::move(nb));
                         tmp_bufs.push_back(std::move(tb));
+                        sc_bufs.push_back(std::move(scb));
                     }
                     std::vector<std::int32_t> h_pos(static_cast<std::size_t>(N));
                     std::iota(h_pos.begin(), h_pos.end(), kPosBase);
@@ -927,11 +943,17 @@ void run_prep_suite(DeviceContext& dev, RotatingTimer& timer, const CliConfig& c
                                     ragged ? std::initializer_list<int>{512, N}
                                            : std::initializer_list<int>{512, N, 1});
                         Tensor t_nm(norm_bufs[static_cast<std::size_t>(r)].span(), DType::BF16, {512});
+                        Tensor t_sc =
+                            swa_planar
+                                ? Tensor(sc_bufs[static_cast<std::size_t>(r)].span(), DType::FP32,
+                                         ragged ? std::initializer_list<int>{N}
+                                                : std::initializer_list<int>{N, 1})
+                                : Tensor{};
                         Csa2TempSwaBuffer tb{
                             Tensor(tmp_bufs[static_cast<std::size_t>(r)].span(), DType::U8,
-                                   ragged ? std::initializer_list<int>{static_cast<int>(sb), N}
-                                          : std::initializer_list<int>{static_cast<int>(sb), N, 1}),
-                            512, kvf.swa_kv_quant};
+                                   ragged ? std::initializer_list<int>{static_cast<int>(temp_rb), N}
+                                          : std::initializer_list<int>{static_cast<int>(temp_rb), N, 1}),
+                            t_sc, 512, kvf.swa_kv_quant};
                         Tensor t_pos(d_pos.span(), DType::I32,
                                      ragged ? std::initializer_list<int>{N}
                                             : std::initializer_list<int>{N, 1});
@@ -960,25 +982,26 @@ void run_prep_suite(DeviceContext& dev, RotatingTimer& timer, const CliConfig& c
 
         // --- 3B: csa2_swa_commit ---
         if (cfg.op == "all" || cfg.op == "swa_commit") {
-            const std::size_t sb = kvf.swa_slot_bytes(512);
+            const std::size_t sb      = kvf.swa_slot_bytes(512);
+            const std::size_t temp_rb = swa_planar ? kvf.swa_code_row_bytes(512) : sb;
             Csa2Geometry g{};
             for (int cp : cps) {
-                const int lslots = g.local_swa_ring_slots(static_cast<std::uint32_t>(cp));
-                const std::size_t ring_stride = align256(static_cast<std::size_t>(lslots) * sb);
+                const int lslots              = g.local_swa_ring_slots(static_cast<std::uint32_t>(cp));
+                const std::size_t ring_bytes  = kvf.swa_layer_bytes(512, lslots);
+                const std::size_t ring_stride = align256(ring_bytes);
                 for (bool alias : {true, false}) {
                     for (bool ragged : {false, true}) {
                         if (cfg.quick && ragged && !alias) continue;
                         const std::string mode_name =
                             std::string(ragged ? "rag_" : "bat_") + (alias ? "alias" : "cow");
                         for (int N : ts) {
-                            // For batched decode/verify scale B when N >= 64 to cover realistic multi-seq commit bandwidth!
-                            // Also keep single-seq T=N for ragged prefill and small T=1,6,16,24.
                             const int B = (!ragged && N >= 64) ? (N / 16) : 1;
                             const int T = N / B;
 
                             const std::size_t ring_b = static_cast<std::size_t>(B) * ring_stride;
-                            const std::size_t tmp_b  = static_cast<std::size_t>(N) * sb;
-                            const std::size_t per    = ring_b * (alias ? 1 : 2) + tmp_b;
+                            const std::size_t tmp_b  = static_cast<std::size_t>(N) * temp_rb;
+                            const std::size_t sc_b   = swa_planar ? static_cast<std::size_t>(N) * 4 : 256;
+                            const std::size_t per    = ring_b * (alias ? 1 : 2) + tmp_b + sc_b;
                             const int nrep =
                                 cfg.ncu_mode
                                     ? 1
@@ -986,20 +1009,27 @@ void run_prep_suite(DeviceContext& dev, RotatingTimer& timer, const CliConfig& c
                                           static_cast<int>((kColdRotateBytes + per - 1) / per), 1,
                                           256);
 
-                            std::vector<DeviceBuffer> ra_bufs, rb_bufs, tmp_bufs;
+                            std::vector<DeviceBuffer> ra_bufs, rb_bufs, tmp_bufs, sc_bufs;
                             for (int r = 0; r < nrep; ++r) {
                                 DeviceBuffer ra(dev_id, ring_b);
                                 DeviceBuffer rb(dev_id, alias ? 256ULL : ring_b);
                                 DeviceBuffer tb(dev_id, tmp_b);
+                                DeviceBuffer scb(dev_id, sc_b);
                                 fill_u8_pattern_kernel<<<256, 256, 0, stream>>>(
                                     reinterpret_cast<std::uint8_t*>(ra.data()), ring_b,
                                     4001U + r * 19U);
                                 fill_u8_pattern_kernel<<<256, 256, 0, stream>>>(
                                     reinterpret_cast<std::uint8_t*>(tb.data()), tmp_b,
                                     4101U + r * 23U);
+                                if (swa_planar) {
+                                    fill_f32_kernel<<<std::min(256, (N + 255) / 256), 256, 0, stream>>>(
+                                        reinterpret_cast<float*>(scb.data()), static_cast<std::size_t>(N),
+                                        4201U + r * 29U);
+                                }
                                 ra_bufs.push_back(std::move(ra));
                                 rb_bufs.push_back(std::move(rb));
                                 tmp_bufs.push_back(std::move(tb));
+                                sc_bufs.push_back(std::move(scb));
                             }
                             std::vector<std::int64_t> h_off(static_cast<std::size_t>(B));
                             for (int s = 0; s < B; ++s) {
@@ -1036,22 +1066,27 @@ void run_prep_suite(DeviceContext& dev, RotatingTimer& timer, const CliConfig& c
                                     alias ? ra_bufs[static_cast<std::size_t>(r)].span()
                                           : rb_bufs[static_cast<std::size_t>(r)].span(),
                                     t_off, t_off, ring_stride, B};
-                                StateFieldSlice fld{0, ring_stride,
-                                                    static_cast<std::size_t>(lslots) * sb,
-                                                    DType::U8, 1};
+                                StateFieldSlice fld{0, ring_stride, ring_bytes, DType::U8, 1};
                                 Csa2SwaRingStateView before_v{
                                     sbv, fld, 0, 0, static_cast<std::uint32_t>(cp), 134, 512,
                                     kvf.swa_kv_quant};
                                 Csa2SwaRingStateView after_v{
                                     sav, fld, 0, 0, static_cast<std::uint32_t>(cp), 134, 512,
                                     kvf.swa_kv_quant};
+                                Tensor t_sc =
+                                    swa_planar
+                                        ? Tensor(sc_bufs[static_cast<std::size_t>(r)].span(),
+                                                 DType::FP32,
+                                                 ragged ? std::initializer_list<int>{N}
+                                                        : std::initializer_list<int>{T, B})
+                                        : Tensor{};
                                 Csa2TempSwaBuffer tb{
                                     Tensor(tmp_bufs[static_cast<std::size_t>(r)].span(), DType::U8,
                                            ragged
-                                               ? std::initializer_list<int>{static_cast<int>(sb), N}
-                                               : std::initializer_list<int>{static_cast<int>(sb), T,
+                                               ? std::initializer_list<int>{static_cast<int>(temp_rb), N}
+                                               : std::initializer_list<int>{static_cast<int>(temp_rb), T,
                                                                             B}),
-                                    512, kvf.swa_kv_quant};
+                                    t_sc, 512, kvf.swa_kv_quant};
                                 Tensor t_pos(d_pos.span(), DType::I32,
                                              ragged ? std::initializer_list<int>{N}
                                                     : std::initializer_list<int>{T, B});
@@ -1090,16 +1125,17 @@ void run_prep_suite(DeviceContext& dev, RotatingTimer& timer, const CliConfig& c
         // --- 3C: csa2_compress_prepare ---
         if (cfg.op == "all" || cfg.op == "compress") {
             for (int ratio : {1, 2}) {
-                const int spp            = 32 / ratio;
+                const int spp            = pt / ratio;
                 const std::size_t c_rb   = is_mx ? 256ULL : 512ULL;
                 const std::size_t s_rb   = is_mx ? 32ULL : 4ULL;
                 const std::size_t ik_rb  = is_mx ? 64ULL : 128ULL;
-                const std::size_t iks_rb = is_mx ? 4ULL : 1ULL;
+                const std::size_t iks_rb = is_mx ? 4ULL : (has_idx_sc ? 1ULL : 0ULL);
                 const std::size_t c_off    = 0;
                 const std::size_t s_off    = align256(spp * c_rb);
                 const std::size_t ik_off   = s_off + align256(spp * s_rb);
                 const std::size_t iks_off  = ik_off + align256(spp * ik_rb);
-                const std::size_t p_stride = align256(iks_off + align256(spp * iks_rb));
+                const std::size_t p_stride =
+                    align256(iks_off + (iks_rb > 0 ? align256(spp * iks_rb) : 0ULL));
 
                 for (int cp : cps) {
                     const std::vector<bool> alias_opts =
@@ -1124,16 +1160,12 @@ void run_prep_suite(DeviceContext& dev, RotatingTimer& timer, const CliConfig& c
                                     }
                                 }
 
-                                // Positions near 1M (e.g. 999,936 + t so pages fit nicely while exercising 1M RoPE!)
-                                // Page table size needs to cover max_pos / (32 * cp) + 1.
-                                // Wait: at pos = 1,000,000, max_pages_per_seq = 31,251 / cp (only 125 KB of page table!).
-                                // Only allocate physical pages for the active range + scrambled map!
-                                const int pos0       = (kPosBase / 32) * 32; // 999,936
+                                const int pos0       = (kPosBase / pt) * pt;
                                 const int max_pos    = pos0 + T;
-                                const int max_gpages = (max_pos + 32) / 32;
+                                const int max_gpages = (max_pos + pt) / pt;
                                 const int max_lpages = (max_gpages + cp - 1) / cp;
                                 const int active_lpages =
-                                    std::max(2, ((T + 64) / 32 + cp - 1) / cp);
+                                    std::max(2, ((T + 2 * pt) / pt + cp - 1) / cp);
                                 const std::size_t total_active_pages =
                                     static_cast<std::size_t>(B) * active_lpages;
 
@@ -1159,7 +1191,7 @@ void run_prep_suite(DeviceContext& dev, RotatingTimer& timer, const CliConfig& c
                                               static_cast<int>((kColdRotateBytes + per - 1) / per),
                                               1, 128);
 
-                                // Build scrambled page table for active range [pos0/32/cp .. max_lpages)
+                                // Build scrambled page table for active range [pos0/pt/cp .. max_lpages)
                                 std::vector<std::int32_t> h_pt(
                                     static_cast<std::size_t>(B) * max_lpages, 0);
                                 std::size_t step = 7;
@@ -1167,7 +1199,7 @@ void run_prep_suite(DeviceContext& dev, RotatingTimer& timer, const CliConfig& c
                                        std::gcd(step, total_active_pages) != 1) {
                                     step += 2;
                                 }
-                                const int first_lp = (pos0 / 32) / cp;
+                                const int first_lp = (pos0 / pt) / cp;
                                 std::size_t ord    = 0;
                                 for (int s = 0; s < B; ++s) {
                                     for (int lp = first_lp; lp < max_lpages; ++lp) {
@@ -1262,29 +1294,31 @@ void run_prep_suite(DeviceContext& dev, RotatingTimer& timer, const CliConfig& c
                                     tr.arena_base        = tr_bufs[static_cast<std::size_t>(r)].span();
                                     tr.page_table        = Tensor(d_pt.span(), DType::I32, {max_lpages, B});
                                     tr.residency         = context::TrackResidency::DeviceResident;
-                                    tr.block_tokens      = 32;
+                                    tr.block_tokens      = kvf.page_tokens;
                                     tr.max_pages_per_seq = static_cast<std::uint32_t>(max_lpages);
                                     tr.cp_rank           = 0;
                                     tr.cp_size           = static_cast<std::uint32_t>(cp);
                                     tr.record_bytes      = p_stride;
-                                    tr.num_planes        = 4;
+                                    tr.num_planes        = kvf.planes_per_group();
                                     tr.planes[0]         = {c_off, spp * c_rb,
                                                             is_mx ? DType::FP4_E2M1 : DType::FP8_E4M3FN,
                                                             kvf.compressed_kv_quant, 512, 1,
                                                             static_cast<std::uint32_t>(ratio), 1};
                                     tr.planes[1]         = {s_off, spp * s_rb,
-                                                            is_mx ? DType::FP8_E4M3FN : DType::UE8M0,
+                                                            is_mx ? DType::FP8_E4M3FN : DType::FP32,
                                                             kvf.compressed_kv_quant,
-                                                            static_cast<std::uint32_t>(s_rb), 1,
+                                                            is_mx ? static_cast<std::uint32_t>(s_rb) : 1U, 1,
                                                             static_cast<std::uint32_t>(ratio), 1};
                                     tr.planes[2]         = {ik_off, spp * ik_rb,
                                                             is_mx ? DType::FP4_E2M1 : DType::FP8_E4M3FN,
                                                             kvf.index_k_quant, 128, 1,
                                                             static_cast<std::uint32_t>(ratio), 1};
-                                    tr.planes[3]         = {iks_off, spp * iks_rb, DType::UE8M0,
-                                                            kvf.index_k_quant,
-                                                            static_cast<std::uint32_t>(iks_rb), 1,
-                                                            static_cast<std::uint32_t>(ratio), 1};
+                                    if (tr.num_planes > 3U) {
+                                        tr.planes[3] = {iks_off, spp * iks_rb, DType::UE8M0,
+                                                        kvf.index_k_quant,
+                                                        static_cast<std::uint32_t>(iks_rb), 1,
+                                                        static_cast<std::uint32_t>(ratio), 1};
+                                    }
                                     Csa2CompressedTrackBinding bind{tr, 0, 0};
 
                                     Csa2CompressPrepareInput in{};
@@ -1396,25 +1430,27 @@ void run_prep_suite(DeviceContext& dev, RotatingTimer& timer, const CliConfig& c
         // --- 3D: csa2_index_key_prepare ---
         if (cfg.op == "all" || cfg.op == "index_key") {
             for (int ratio : {1, 2}) {
-                const int spp            = 32 / ratio;
+                const int spp            = pt / ratio;
                 const std::size_t c_rb   = is_mx ? 256ULL : 512ULL;
                 const std::size_t s_rb   = is_mx ? 32ULL : 4ULL;
                 const std::size_t ik_rb  = is_mx ? 64ULL : 128ULL;
-                const std::size_t iks_rb = is_mx ? 4ULL : 1ULL;
+                const std::size_t iks_rb = is_mx ? 4ULL : (has_idx_sc ? 1ULL : 0ULL);
                 const std::size_t c_off    = 0;
                 const std::size_t s_off    = align256(spp * c_rb);
                 const std::size_t ik_off   = s_off + align256(spp * s_rb);
                 const std::size_t iks_off  = ik_off + align256(spp * ik_rb);
-                const std::size_t p_stride = align256(iks_off + align256(spp * iks_rb));
+                const std::size_t p_stride =
+                    align256(iks_off + (iks_rb > 0 ? align256(spp * iks_rb) : 0ULL));
 
                 for (int cp : cps) {
                     const std::string mode_name = "r" + std::to_string(ratio);
                     for (int G : ts) {
-                        const int pos0          = (kPosBase / 32) * 32;
+                        const int pos0          = (kPosBase / pt) * pt;
                         const int max_pos       = pos0 + G * ratio;
-                        const int max_gpages    = (max_pos + 32) / 32;
+                        const int max_gpages    = (max_pos + pt) / pt;
                         const int max_lpages    = (max_gpages + cp - 1) / cp;
-                        const int active_lpages = std::max(2, ((G * ratio + 64) / 32 + cp - 1) / cp);
+                        const int active_lpages =
+                            std::max(2, ((G * ratio + 2 * pt) / pt + cp - 1) / cp);
 
                         std::vector<std::int32_t> h_pt(static_cast<std::size_t>(max_lpages), 0);
                         std::size_t step = 7;
@@ -1422,7 +1458,7 @@ void run_prep_suite(DeviceContext& dev, RotatingTimer& timer, const CliConfig& c
                                std::gcd(step, static_cast<std::size_t>(active_lpages)) != 1) {
                             step += 2;
                         }
-                        const int first_lp = (pos0 / 32) / cp;
+                        const int first_lp = (pos0 / pt) / cp;
                         for (int lp = first_lp; lp < max_lpages; ++lp) {
                             const std::size_t phys =
                                 (static_cast<std::size_t>(lp - first_lp) * step + 3) % active_lpages;
@@ -1478,29 +1514,31 @@ void run_prep_suite(DeviceContext& dev, RotatingTimer& timer, const CliConfig& c
                             tr.arena_base        = tr_bufs[static_cast<std::size_t>(r)].span();
                             tr.page_table        = Tensor(d_pt.span(), DType::I32, {max_lpages, 1});
                             tr.residency         = context::TrackResidency::DeviceResident;
-                            tr.block_tokens      = 32;
+                            tr.block_tokens      = kvf.page_tokens;
                             tr.max_pages_per_seq = static_cast<std::uint32_t>(max_lpages);
                             tr.cp_rank           = 0;
                             tr.cp_size           = static_cast<std::uint32_t>(cp);
                             tr.record_bytes      = p_stride;
-                            tr.num_planes        = 4;
+                            tr.num_planes        = kvf.planes_per_group();
                             tr.planes[0]         = {c_off, spp * c_rb,
                                                     is_mx ? DType::FP4_E2M1 : DType::FP8_E4M3FN,
                                                     kvf.compressed_kv_quant, 512, 1,
                                                     static_cast<std::uint32_t>(ratio), 1};
                             tr.planes[1]         = {s_off, spp * s_rb,
-                                                    is_mx ? DType::FP8_E4M3FN : DType::UE8M0,
+                                                    is_mx ? DType::FP8_E4M3FN : DType::FP32,
                                                     kvf.compressed_kv_quant,
-                                                    static_cast<std::uint32_t>(s_rb), 1,
+                                                    is_mx ? static_cast<std::uint32_t>(s_rb) : 1U, 1,
                                                     static_cast<std::uint32_t>(ratio), 1};
                             tr.planes[2]         = {ik_off, spp * ik_rb,
                                                     is_mx ? DType::FP4_E2M1 : DType::FP8_E4M3FN,
                                                     kvf.index_k_quant, 128, 1,
                                                     static_cast<std::uint32_t>(ratio), 1};
-                            tr.planes[3]         = {iks_off, spp * iks_rb, DType::UE8M0,
-                                                    kvf.index_k_quant,
-                                                    static_cast<std::uint32_t>(iks_rb), 1,
-                                                    static_cast<std::uint32_t>(ratio), 1};
+                            if (tr.num_planes > 3U) {
+                                tr.planes[3] = {iks_off, spp * iks_rb, DType::UE8M0,
+                                                kvf.index_k_quant,
+                                                static_cast<std::uint32_t>(iks_rb), 1,
+                                                static_cast<std::uint32_t>(ratio), 1};
+                            }
                             Csa2CompressedTrackBinding bind{tr, 0, 0};
 
                             Tensor t_raw(raw_bufs[static_cast<std::size_t>(r)].span(), DType::BF16,

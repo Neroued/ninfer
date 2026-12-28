@@ -1153,13 +1153,15 @@ TEST_CASE("dsv41 GPU: Prefill Exact vs YoCo Bounded Replay, multi-turn followup,
     REQUIRE(out_yoco.size() == 1U);
     check_finite_logprobs(out_yoco[0], 8U);
 
-    // Verify ALL 8 live compressed planes (c2 L2/8/14 + c1 L20) were populated on both Exact & YoCo
-    // (deterministic bit-exact plane equality across Exact vs YoCo is verified in 1B on EXL3 without
-    // MXFP8 atomic FP32 MoE reduction jitter).
+    // Verify ALL live compressed planes (c2 L2/8/14 + c1 L20) were populated on every active page
+    // on both Exact & YoCo (deterministic bit-exact plane equality across Exact vs YoCo is verified
+    // in 1B on EXL3 without MXFP8 atomic FP32 MoE reduction jitter).
     DeviceContext readback(0);
     const auto& track0 = d.model_spec.context_schema.paged_tracks.at(0);
+    const std::uint32_t populated_pages =
+        (kPromptLen + track0.spec.block_tokens - 1U) / track0.spec.block_tokens;
     std::vector<std::byte> pg_exact(ah.page_stride), pg_yoco(ah.page_stride);
-    for (std::uint32_t pg = 0; pg < 6U; ++pg) {
+    for (std::uint32_t pg = 0; pg < populated_pages; ++pg) {
         copy_bytes({pg_exact.data(), ah.page_stride, MemoryKind::Cpu},
                    inst->device_arena()->span().subspan(ah.page_offset(0U, pg), ah.page_stride),
                    readback.compute_view());

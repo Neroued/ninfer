@@ -8,6 +8,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstring>
 #include <numbers>
 #include <stdexcept>
 #include <string>
@@ -15,6 +16,62 @@
 
 namespace ninfer::models::deepseek_v41 {
 namespace {
+
+std::vector<float> compute_layer_index_k_static_scales(const artifact::Reader& reader,
+                                                       const DeepSeekV41Config& cfg) {
+    const auto& dir  = reader.directory();
+    const auto& csa2 = cfg.text.csa2;
+    std::vector<float> per_layer(cfg.text.num_hidden_layers, 1.0F);
+    std::vector<float> src_scales(cfg.text.num_hidden_layers, 1.0F);
+    const double sqrt_di_sqrt2 =
+        std::sqrt(static_cast<double>(csa2.index_head_dim)) * std::numbers::sqrt2;
+
+    for (const std::uint32_t src_l : csa2.kv_source_layer_ids) {
+        if (src_l >= cfg.text.num_hidden_layers) { continue; }
+        const std::string param = "text/layers/" + std::to_string(src_l) + "/attn/indexer/k_norm";
+        const auto it           = dir.bindings.find(param);
+        if (it == dir.bindings.end() || it->second.parts.empty()) { continue; }
+        const auto handle = it->second.parts.front().object;
+        const auto& geom  = reader.geometry(handle);
+        const auto bytes  = reader.read_object(handle);
+
+        double max_gamma = 0.0;
+        if (geom.format == QType::BF16) {
+            const std::size_t n = bytes.size() / sizeof(std::uint16_t);
+            for (std::size_t i = 0U; i < n; ++i) {
+                std::uint16_t bits = 0U;
+                std::memcpy(&bits, bytes.data() + i * sizeof(std::uint16_t), sizeof(std::uint16_t));
+                const float v = std::bit_cast<float>(static_cast<std::uint32_t>(bits) << 16U);
+                if (std::isfinite(v)) { max_gamma = std::max(max_gamma, std::abs(static_cast<double>(v))); }
+            }
+        } else if (geom.format == QType::FP32) {
+            const std::size_t n = bytes.size() / sizeof(float);
+            for (std::size_t i = 0U; i < n; ++i) {
+                float v = 0.0F;
+                std::memcpy(&v, bytes.data() + i * sizeof(float), sizeof(float));
+                if (std::isfinite(v)) { max_gamma = std::max(max_gamma, std::abs(static_cast<double>(v))); }
+            }
+        }
+        // Strict upper bound |k_rot| <= max(|gamma|) * sqrt(Di) * sqrt(2) after RMSNorm + RoPE.
+        // Pick smallest power-of-two s_L >= worst_abs / 448.0 so |k_rot / s_L| <= 448.0 ALWAYS
+        // with zero mantissa rounding error in val / s_L.
+        const double worst_abs = max_gamma * sqrt_di_sqrt2;
+        const double needed    = std::max(worst_abs / 448.0, 1.0 / 1024.0);
+        int exp                = 0;
+        const double mant      = std::frexp(needed, &exp);
+        const float s_l = (mant == 0.5) ? std::ldexp(1.0F, exp - 1) : std::ldexp(1.0F, exp);
+        src_scales[src_l] = s_l;
+    }
+
+    for (std::uint32_t l = 0U; l < cfg.text.num_hidden_layers; ++l) {
+        const std::uint32_t src_l =
+            l < csa2.kv_source_for_layer.size() ? csa2.kv_source_for_layer[l] : UINT32_MAX;
+        if (src_l != UINT32_MAX && src_l < src_scales.size()) {
+            per_layer[l] = src_scales[src_l];
+        }
+    }
+    return per_layer;
+}
 
 std::string read_optional_resource_text(const artifact::Reader& reader, std::string_view key) {
     const auto& dir = reader.directory();
@@ -503,7 +560,9 @@ load_weights(const artifact::Reader& reader, const DeepSeekV41Config& cfg,
         w->vision          = std::move(vw);
     }
 
-    // 5. Upload precomputed YaRN inv_freq FP32 [rope_head_dim / 2] to device
+    // 5. Upload precomputed YaRN inv_freq FP32 [rope_head_dim / 2] to device and compute
+    //    deterministic per-layer Fp8Static Indexer K scales from artifact k_norm weights.
+    w->layer_index_k_static_scale = compute_layer_index_k_static_scales(reader, cfg);
     const auto inv_freq = compute_yarn_inv_freq(cfg);
     w->compress_rope_inv_freq_buf = DeviceBuffer(device_id, inv_freq.size() * sizeof(float));
     w->compress_rope_inv_freq_buf.copy_from_host(inv_freq.data(),

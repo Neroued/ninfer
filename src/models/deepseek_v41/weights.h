@@ -192,6 +192,16 @@ struct DeepSeekV41Weights {
     DeviceBuffer compress_rope_inv_freq_buf;
     Tensor compress_rope_inv_freq{};
 
+    // Deterministic per-layer power-of-two static scale for Fp8Static Indexer K (derived from
+    // each KV source layer's indexer/k_norm weight so |k_rot / s_L| <= 448 mathematically).
+    std::vector<float> layer_index_k_static_scale;
+
+    [[nodiscard]] float index_k_static_scale(std::uint32_t layer_idx) const noexcept {
+        return layer_idx < layer_index_k_static_scale.size()
+                   ? layer_index_k_static_scale[layer_idx]
+                   : 1.0F;
+    }
+
     // Device-resident Engram table shards (ordered by engram_layer_ids) when Device placement.
     std::vector<Tensor> device_engram_tables;
 

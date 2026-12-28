@@ -19,7 +19,7 @@
 
 namespace ninfer::models::deepseek_v41 {
 
-inline constexpr std::uint32_t kDefaultCsa2BlockTokens = 32U;
+inline constexpr std::uint32_t kDefaultCsa2BlockTokens = 64U;
 inline constexpr std::int32_t kDefaultCaRingSlots      = 4;
 inline constexpr std::uint32_t kC2PlaneBase            = 0U;
 inline constexpr std::uint32_t kC1PlaneBase            = 4U;
@@ -54,8 +54,10 @@ struct DeepSeekV41ContextLayout {
     bool owns_l20_kv_bridge             = false;
     bool owns_dspark_swa                = false;
 
-    // Paged track indices (sole track "main_compressed").
+    // Paged track indices (sole track "main_compressed") and dynamic plane group bases.
     std::uint32_t main_compressed_track_idx = 0;
+    std::uint32_t c2_plane_base             = kC2PlaneBase;
+    std::uint32_t c1_plane_base             = kC1PlaneBase;
 
     // StateImage field indices (UINT32_MAX when absent on this stage/role).
     std::uint32_t encoder_swa_field_idx = UINT32_MAX;

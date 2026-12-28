@@ -25,10 +25,14 @@ namespace {
 // (e.g. head_dim != 512 or query_heads not divisible by 16).
 // 1 warp (32 lanes) per (q_idx, head), 4 warps (128 threads) per CTA.
 // ============================================================================
-__device__ __forceinline__ float decode_swa_elem_d(const std::uint8_t* slot, int d, int head_dim,
+__device__ __forceinline__ float decode_swa_elem_d(const std::uint8_t* slot, float planar_scale,
+                                                   int d, int head_dim,
                                                    context::KvQuantFormat q) {
     if (q == context::KvQuantFormat::None) {
         return __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(slot)[d]);
+    }
+    if (q == context::KvQuantFormat::Fp8PerTokenFp32) {
+        return common::decode_e4m3(slot[d]) * planar_scale;
     }
     const int gshift = (q == context::KvQuantFormat::Fp8Group32Ue8m0) ? 5 : 7;
     return common::decode_e4m3(slot[d]) * common::ue8m0_to_float(slot[head_dim + (d >> gshift)]);
@@ -38,6 +42,9 @@ __device__ __forceinline__ float decode_comp_elem_d(const CompSlotPtrs& p, int d
                                                     context::KvQuantFormat q) {
     if (q == context::KvQuantFormat::None) {
         return __bfloat162float(reinterpret_cast<const __nv_bfloat16*>(p.codes)[d]);
+    }
+    if (q == context::KvQuantFormat::Fp8PerTokenFp32) {
+        return common::decode_e4m3(p.codes[d]) * (*reinterpret_cast<const float*>(p.scales));
     }
     if (q == context::KvQuantFormat::Fp8Group128Ue8m0) {
         return common::decode_e4m3(p.codes[d]) * common::ue8m0_to_float(p.scales[d >> 7]);
@@ -167,13 +174,17 @@ __global__ __launch_bounds__(128) void csa2_attention_general_kernel(
 
         auto attend_swa_key = [&](int k) {
             const std::uint8_t* slot = swa_slot_ptr(a, dom, k);
+            const float planar_sc =
+                (swa_quant == context::KvQuantFormat::Fp8PerTokenFp32)
+                    ? *swa_slot_scale_ptr(a, dom, k)
+                    : 1.0F;
             float kv_reg[kMaxRegElems];
             float dot = 0.0F;
             for (int i = 0; i < elems_per_lane; ++i) {
                 const int d = i * 32 + lane;
                 float kv    = 0.0F;
                 if (d < D) {
-                    kv  = decode_swa_elem_d(slot, d, D, swa_quant);
+                    kv  = decode_swa_elem_d(slot, planar_sc, d, D, swa_quant);
                     dot = fmaf(q_reg[i], kv, dot);
                 }
                 kv_reg[i] = kv;
@@ -279,9 +290,13 @@ __global__ __launch_bounds__(128) void csa2_attention_general_kernel(
     float m_nat         = has_sink ? a.attn_sink[h] : kNegInf;
     for (int k = 0; k < swa_total; ++k) {
         const std::uint8_t* slot = swa_slot_ptr(a, dom, k);
-        float dot                = 0.0F;
+        const float planar_sc =
+            (swa_quant == context::KvQuantFormat::Fp8PerTokenFp32) ? *swa_slot_scale_ptr(a, dom, k)
+                                                                   : 1.0F;
+        float dot = 0.0F;
         for (int d = lane; d < D; d += 32) {
-            dot = fmaf(__bfloat162float(q_ptr[d]), decode_swa_elem_d(slot, d, D, swa_quant), dot);
+            dot = fmaf(__bfloat162float(q_ptr[d]),
+                       decode_swa_elem_d(slot, planar_sc, d, D, swa_quant), dot);
         }
         m_nat = fmaxf(m_nat, common::warp_sum<32>(dot) * a.scale);
     }
@@ -304,14 +319,18 @@ __global__ __launch_bounds__(128) void csa2_attention_general_kernel(
         float acc   = 0.0F;
         for (int k = 0; k < swa_total; ++k) {
             const std::uint8_t* slot = swa_slot_ptr(a, dom, k);
-            float dot                = 0.0F;
+            const float planar_sc =
+                (swa_quant == context::KvQuantFormat::Fp8PerTokenFp32)
+                    ? *swa_slot_scale_ptr(a, dom, k)
+                    : 1.0F;
+            float dot = 0.0F;
             for (int j = lane; j < D; j += 32) {
-                dot = fmaf(__bfloat162float(q_ptr[j]), decode_swa_elem_d(slot, j, D, swa_quant),
-                           dot);
+                dot = fmaf(__bfloat162float(q_ptr[j]),
+                           decode_swa_elem_d(slot, planar_sc, j, D, swa_quant), dot);
             }
             const float w = expf(common::warp_sum<32>(dot) * a.scale - m_nat);
             if (d_base == 0) { denom += w; }
-            if (d < D) { acc = fmaf(w, decode_swa_elem_d(slot, d, D, swa_quant), acc); }
+            if (d < D) { acc = fmaf(w, decode_swa_elem_d(slot, planar_sc, d, D, swa_quant), acc); }
         }
         for (int k = 0; k < comp_total; ++k) {
             const CompSlotPtrs p = comp_slot_ptrs(a, dom, k);
@@ -775,8 +794,12 @@ void launch_csa2_attention(const Tensor& query, const Csa2SwaRingStateView& befo
                                  static_cast<std::size_t>(before_swa.layer_idx) *
                                      before_swa.swa_field.layer_stride_bytes;
     args.local_swa_slots       = geometry.local_swa_ring_slots(before_swa.cp_size);
-    args.swa_slot_bytes        = static_cast<std::int32_t>(kv_format.swa_slot_bytes(geometry.head_dim));
+    args.swa_slot_bytes        = static_cast<std::int32_t>(kv_format.swa_code_row_bytes(geometry.head_dim));
+    args.swa_ring_scale_off    = kv_format.swa_ring_scale_offset_bytes(geometry.head_dim, args.local_swa_slots);
     args.temp_swa              = static_cast<const std::uint8_t*>(temp_swa.data.data);
+    args.temp_swa_scales       = Csa2KvFormat::swa_is_planar(kv_format.swa_kv_quant)
+                                     ? static_cast<const float*>(temp_swa.scales.data)
+                                     : nullptr;
     args.positions             = static_cast<const std::int32_t*>(is_ragged ? ragged->positions.data
                                                                             : positions.data);
     args.valid_cols            = valid_ptr;
@@ -1001,6 +1024,10 @@ void launch_csa2_attention(const Tensor& query, const Csa2SwaRingStateView& befo
             args.comp_code_row_bytes  = geometry.head_dim * 2;
             args.comp_scale_row_bytes = 0;
             break;
+        case context::KvQuantFormat::Fp8PerTokenFp32:
+            args.comp_code_row_bytes  = geometry.head_dim;
+            args.comp_scale_row_bytes = sizeof(float);
+            break;
         case context::KvQuantFormat::Fp8Group128Ue8m0:
             args.comp_code_row_bytes  = geometry.head_dim;
             args.comp_scale_row_bytes = geometry.head_dim / 128;
@@ -1055,11 +1082,43 @@ void launch_csa2_attention(const Tensor& query, const Csa2SwaRingStateView& befo
             CUDA_CHECK(cudaGetLastError());
             return;
         }
+        if (swa_q == context::KvQuantFormat::Fp8PerTokenFp32 &&
+            comp_q == context::KvQuantFormat::Fp8PerTokenFp32) {
+            dispatch_mma_config<context::KvQuantFormat::Fp8PerTokenFp32,
+                                context::KvQuantFormat::Fp8PerTokenFp32>(args, workspace, dev,
+                                                                         sm_count, stream);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+        if (swa_q == context::KvQuantFormat::Fp8PerTokenFp32 &&
+            comp_q == context::KvQuantFormat::None) {
+            dispatch_mma_config<context::KvQuantFormat::Fp8PerTokenFp32,
+                                context::KvQuantFormat::None>(args, workspace, dev, sm_count,
+                                                              stream);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
         if (swa_q == context::KvQuantFormat::Fp8Group128Ue8m0 &&
             comp_q == context::KvQuantFormat::Fp8Group128Ue8m0) {
             dispatch_mma_config<context::KvQuantFormat::Fp8Group128Ue8m0,
                                 context::KvQuantFormat::Fp8Group128Ue8m0>(args, workspace, dev,
                                                                           sm_count, stream);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+        if (swa_q == context::KvQuantFormat::Fp8PerTokenFp32 &&
+            comp_q == context::KvQuantFormat::Fp8PerTokenFp32) {
+            dispatch_mma_config<context::KvQuantFormat::Fp8PerTokenFp32,
+                                context::KvQuantFormat::Fp8PerTokenFp32>(args, workspace, dev,
+                                                                         sm_count, stream);
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+        if (swa_q == context::KvQuantFormat::Fp8PerTokenFp32 &&
+            comp_q == context::KvQuantFormat::None) {
+            dispatch_mma_config<context::KvQuantFormat::Fp8PerTokenFp32,
+                                context::KvQuantFormat::None>(args, workspace, dev, sm_count,
+                                                              stream);
             CUDA_CHECK(cudaGetLastError());
             return;
         }

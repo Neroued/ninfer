@@ -94,11 +94,15 @@ context::ContextSchema make_dsv41_main_schema(const Csa2KvFormat& fmt) {
         kv_scales.name           = tag + "_kv_scales";
         kv_scales.dtype          = fmt.compressed_kv_quant == context::KvQuantFormat::Nvfp4Group16Ue4m3
                                        ? DType::FP8_E4M3FN
-                                       : DType::UE8M0;
+                                       : (fmt.compressed_kv_quant == context::KvQuantFormat::Fp8PerTokenFp32
+                                              ? DType::FP32
+                                              : DType::UE8M0);
         kv_scales.quant          = fmt.compressed_kv_quant;
         kv_scales.leading_extent = fmt.compressed_kv_quant == context::KvQuantFormat::Nvfp4Group16Ue4m3
                                        ? 32U
-                                       : 4U;
+                                       : (fmt.compressed_kv_quant == context::KvQuantFormat::Fp8PerTokenFp32
+                                              ? 1U
+                                              : 4U);
         kv_scales.head_extent    = 1;
         kv_scales.tokens_per_row = ratio;
         kv_scales.layers         = layers;
@@ -116,17 +120,19 @@ context::ContextSchema make_dsv41_main_schema(const Csa2KvFormat& fmt) {
         ik_codes.layers         = layers;
         tr.planes.push_back(ik_codes);
 
-        context::PlaneDesc ik_scales;
-        ik_scales.name           = tag + "_index_k_scales";
-        ik_scales.dtype          = DType::UE8M0;
-        ik_scales.quant          = fmt.index_k_quant;
-        ik_scales.leading_extent = fmt.index_k_quant == context::KvQuantFormat::Mxfp4Group32Ue8m0
-                                       ? 4U
-                                       : 1U;
-        ik_scales.head_extent    = 1;
-        ik_scales.tokens_per_row = ratio;
-        ik_scales.layers         = layers;
-        tr.planes.push_back(ik_scales);
+        if (fmt.has_index_k_scale_plane()) {
+            context::PlaneDesc ik_scales;
+            ik_scales.name           = tag + "_index_k_scales";
+            ik_scales.dtype          = DType::UE8M0;
+            ik_scales.quant          = fmt.index_k_quant;
+            ik_scales.leading_extent = fmt.index_k_quant == context::KvQuantFormat::Mxfp4Group32Ue8m0
+                                           ? 4U
+                                           : 1U;
+            ik_scales.head_extent    = 1;
+            ik_scales.tokens_per_row = ratio;
+            ik_scales.layers         = layers;
+            tr.planes.push_back(ik_scales);
+        }
     };
 
     add_group("c2", 3, 2); // L2, L8, L14
@@ -174,6 +180,23 @@ TEST_CASE("dsv41: L0 QType, QuantLayout, KvQuantFormat & 8-plane ContextSchema c
     CHECK(fp8_compiled.paged_tracks[0].planes.size() == 8);
     CHECK(fp8_compiled.paged_tracks[0].stride_bytes == 52224);
     CHECK(fp8_compiled.paged_tracks[0].slots_per_slab >= 40);
+
+    // Per-token FP8 + static-scale FP8 Indexer (page_tokens=64): 6 planes, exact 103,168 B/page!
+    const auto fp8_pt_fmt = Csa2KvFormat::fp8_pertoken_static_idx(64);
+    CHECK(fp8_pt_fmt.swa_slot_bytes(512) == 516);
+    CHECK(fp8_pt_fmt.swa_code_row_bytes(512) == 512);
+    CHECK(fp8_pt_fmt.swa_ring_scale_offset_bytes(512, 134) == 68608);
+    CHECK(fp8_pt_fmt.swa_layer_bytes(512, 134) == 69144);
+    CHECK(fp8_pt_fmt.planes_per_group() == 3U);
+    CHECK(is_valid_csa2_kv_format(fp8_pt_fmt, 512, 128));
+    const auto fp8_pt_compiled = context::compile_schema(make_dsv41_main_schema(fp8_pt_fmt),
+                                                         std::size_t{20} << 30);
+    REQUIRE(fp8_pt_compiled.paged_tracks.size() == 1);
+    CHECK(fp8_pt_compiled.paged_tracks[0].planes.size() == 6);
+    CHECK(fp8_pt_compiled.paged_tracks[0].stride_bytes == 103168);
+    CHECK(fp8_pt_compiled.paged_tracks[0].slots_per_slab >= 20);
+    CHECK(fp8_pt_compiled.kv_abi_fingerprint != native_compiled.kv_abi_fingerprint);
+    CHECK(fp8_pt_compiled.kv_abi_fingerprint != fp8_compiled.kv_abi_fingerprint);
 
     // Distinct ABI fingerprints prevent heterogeneous KV cache reuse across formats.
     CHECK(native_compiled.kv_abi_fingerprint != fp8_compiled.kv_abi_fingerprint);
@@ -1774,15 +1797,17 @@ TEST_CASE("dsv41 model: config parsing, CED stage planning & ContextSchema two-r
     model::ParallelConfig pc1{};
     const auto topo1 = make_topo(pc1);
 
-    // Unified Fp8G128 (TG-V300)
+    // FP8 (Fp8PerTokenFp32 + Fp8Static, 6 planes, block_tokens=64): exact 103,168 B/page
     dsv41::ContextBuildOptions opt_fp8{};
     opt_fp8.kv_quant              = model::KvQuantKind::Fp8G128;
     opt_fp8.reference_arena_bytes = std::size_t{32} << 30;
     const auto lay_fp8            = dsv41::build_context_layout(prod, topo1, 0U, opt_fp8);
     REQUIRE(lay_fp8.compiled.paged_tracks.size() == 1U);
-    CHECK(lay_fp8.compiled.paged_tracks[0].planes.size() == 8U);
-    CHECK(lay_fp8.compiled.paged_tracks[0].stride_bytes == 52224U);
-    CHECK(lay_fp8.compiled.paged_tracks[0].slots_per_slab >= 40U);
+    CHECK(lay_fp8.compiled.paged_tracks[0].planes.size() == 6U);
+    CHECK(lay_fp8.compiled.paged_tracks[0].stride_bytes == 103168U);
+    CHECK(lay_fp8.compiled.paged_tracks[0].slots_per_slab >= 20U);
+    CHECK(lay_fp8.c2_plane_base == 0U);
+    CHECK(lay_fp8.c1_plane_base == 3U);
     REQUIRE(lay_fp8.compiled.state_image.has_value());
     const auto& st_fp8 = *lay_fp8.compiled.state_image;
     CHECK(st_fp8.spec.persistence == context::StatePersistence::HybridBoundedReplay);
@@ -1799,7 +1824,7 @@ TEST_CASE("dsv41 model: config parsing, CED stage planning & ContextSchema two-r
     CHECK(lay_fp8.region2_bytes < 1700000U);
     CHECK(st_fp8.internal_waste_ratio < 0.05);
 
-    // Spark 2x TP2+DCP2 with Nvfp4G16 (native_fp4_fp8): 28,672 B/page, 67 local SWA slots (~1.506 MiB)
+    // Spark 2x TP2+DCP2 with Nvfp4G16 (native_fp4_fp8, block_tokens=64): 57,088 B/page, 67 local SWA slots
     model::ParallelConfig pc_spark{};
     pc_spark.tp_size  = 2U;
     pc_spark.dcp_size = 2U;
@@ -1808,8 +1833,8 @@ TEST_CASE("dsv41 model: config parsing, CED stage planning & ContextSchema two-r
     opt_nvfp4.kv_quant              = model::KvQuantKind::Nvfp4G16;
     opt_nvfp4.reference_arena_bytes = std::size_t{32} << 30;
     const auto lay_spark            = dsv41::build_context_layout(prod, topo_spark, 1U, opt_nvfp4);
-    CHECK(lay_spark.compiled.paged_tracks[0].stride_bytes == 28672U);
-    CHECK(lay_spark.compiled.paged_tracks[0].slots_per_slab >= 73U);
+    CHECK(lay_spark.compiled.paged_tracks[0].stride_bytes == 57088U);
+    CHECK(lay_spark.compiled.paged_tracks[0].slots_per_slab >= 36U);
     CHECK(lay_spark.dcp_size == 2U);
     CHECK(lay_spark.dcp_rank == 1U);
     CHECK(lay_spark.local_swa_ring_slots == 67U);
@@ -2236,7 +2261,7 @@ TEST_CASE("dsv41 model: live Spark EXL3 artifact config, sharding & context smok
     copt.reference_arena_bytes = std::size_t{32} << 30;
     const auto lay             = dsv41::build_context_layout(cfg, topo, 0U, copt);
     REQUIRE(lay.compiled.paged_tracks.size() == 1U);
-    CHECK(lay.compiled.paged_tracks[0].stride_bytes == 28672U);
+    CHECK(lay.compiled.paged_tracks[0].stride_bytes == 57088U);
     CHECK(lay.local_swa_ring_slots == 67U);
 }
 

@@ -207,17 +207,31 @@ DeepSeekV41StepExecutor::bind_verify_swa_bank(std::int32_t width, std::int32_t b
     if (st.verify_temp_swa_dev.size() == 0U || local_layers == 0U) { return bank; }
 
     const std::int32_t D         = static_cast<std::int32_t>(st.model_cfg.text.csa2.head_dim);
-    const std::size_t swa_slot_b = st.ctx_layout.kv_format.swa_slot_bytes(D);
+    const auto& kv_fmt           = st.ctx_layout.kv_format;
+    const std::size_t swa_row_b  = kv_fmt.swa_code_row_bytes(D);
+    const bool swa_planar        = ops::Csa2KvFormat::swa_is_planar(kv_fmt.swa_kv_quant);
     const std::size_t per_layer_stride = st.verify_temp_swa_dev.size() / local_layers;
-    const std::size_t live_bytes =
-        swa_slot_b * static_cast<std::size_t>(width) * static_cast<std::size_t>(batch);
+    const std::size_t live_slots =
+        static_cast<std::size_t>(width) * static_cast<std::size_t>(batch);
+    const std::size_t live_code_bytes = swa_row_b * live_slots;
+    const std::size_t max_w =
+        static_cast<std::size_t>(std::max<std::int32_t>(1, static_cast<std::int32_t>(st.config.draft_tokens + 1U)));
+    const std::size_t max_slots =
+        max_w * static_cast<std::size_t>(std::max<std::int32_t>(1, st.max_graph_batch));
+    const std::size_t scale_off = align_up(swa_row_b * max_slots, 256U);
 
     auto base = st.verify_temp_swa_dev.span();
     for (std::uint32_t i = 0U; i < local_layers; ++i) {
-        bank[i].head_dim = D;
-        bank[i].quant    = st.ctx_layout.kv_format.swa_kv_quant;
-        bank[i].data     = Tensor(base.subspan(i * per_layer_stride, live_bytes), DType::U8,
-                                  {static_cast<std::int32_t>(swa_slot_b), width, batch});
+        const std::size_t layer_base = i * per_layer_stride;
+        bank[i].head_dim             = D;
+        bank[i].quant                = kv_fmt.swa_kv_quant;
+        bank[i].data                 = Tensor(base.subspan(layer_base, live_code_bytes), DType::U8,
+                                              {static_cast<std::int32_t>(swa_row_b), width, batch});
+        if (swa_planar) {
+            bank[i].scales =
+                Tensor(base.subspan(layer_base + scale_off, live_slots * sizeof(float)),
+                       DType::FP32, {width, batch});
+        }
     }
     return bank;
 }

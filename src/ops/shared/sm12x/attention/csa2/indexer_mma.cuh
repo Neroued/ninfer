@@ -3,9 +3,15 @@
 #include "shared/sm12x/primitives/mma.cuh"
 
 namespace ninfer::ops::sm12x_attn::csa2 {
-constexpr Format mx  = Format::Mxfp4Group32Ue8m0;
-constexpr Format fp8 = Format::Fp8Group128Ue8m0;
-constexpr Format bf  = Format::None;
+constexpr Format mx         = Format::Mxfp4Group32Ue8m0;
+constexpr Format fp8        = Format::Fp8Group128Ue8m0;
+constexpr Format fp8_static = Format::Fp8Static;
+constexpr Format bf         = Format::None;
+
+__host__ __device__ constexpr bool is_fp8_code(Format f) noexcept {
+    return f == fp8 || f == fp8_static;
+}
+__host__ __device__ constexpr bool has_fp8_k_scale(Format f) noexcept { return f == fp8; }
 
 struct Query {
     const BF* raw;
@@ -72,7 +78,7 @@ __device__ inline void mma_mx(float (&c)[4], uint2 a, uint2 b, uint2 q, unsigned
 // gathered blocks form one m16n8 tile; four n8 fragments cover all 32 heads.
 template <Format F>
 struct Tile {
-    static constexpr int bytes = F == mx ? 64 : F == fp8 ? 128 : 256;
+    static constexpr int bytes = F == mx ? 64 : is_fp8_code(F) ? 128 : 256;
     static constexpr int steps = F == mx ? 2 : 4;
     using Fragment             = std::conditional_t<F == bf, uint4, uint2>;
     Fragment query[4][steps];
@@ -98,7 +104,7 @@ struct Tile {
             const Byte* base = F == bf ? reinterpret_cast<const Byte*>(q.raw) : q.codes;
 #pragma unroll
             for (int z = 0; z < steps; z++) {
-                if constexpr (Staged && F == fp8) {
+                if constexpr (Staged && is_fp8_code(F)) {
                     const auto* p =
                         reinterpret_cast<const unsigned*>(base + head * bytes) + 8 * z + lane % 4;
                     query[h][z] = make_uint2(p[0], p[4]);
@@ -135,7 +141,7 @@ struct Tile {
             keys[i]  = p.codes + off + bytes * p.slot(slot);
             if constexpr (F == mx)
                 scales[i] = common::load_vec<unsigned>(p.scales + off + 4 * p.slot(slot));
-            if constexpr (F == fp8) scales[i] = p.scales[off + p.slot(slot)];
+            if constexpr (has_fp8_k_scale(F)) scales[i] = p.scales[off + p.slot(slot)];
         }
         float acc[4][4]{};
 #pragma unroll
@@ -149,7 +155,7 @@ struct Tile {
                 if constexpr (F == mx) {
                     unsigned sf = (lane & 1) ? scales[1] : scales[0];
                     mma_mx(c, a, b, q, sf >> (16 * z), qscale[j] >> (16 * z));
-                } else if constexpr (F == fp8) {
+                } else if constexpr (is_fp8_code(F)) {
                     common::mma_fp8_e4m3(c[0], c[1], c[2], c[3], a.x, b.x, a.y, b.y, q.x, q.y);
                 } else {
                     common::mma_bf16(c[0], c[1], c[2], c[3], a.x, b.x, a.y, b.y, q.x, q.y);
@@ -166,7 +172,7 @@ struct Tile {
                 x = fmaf(weights[h][1], fmaxf(0, acc[h][2 * r + 1]), x);
             }
             x = common::warp_sum<4>(x);
-            if constexpr (F == fp8) x *= common::ue8m0_to_float(scales[r]);
+            if constexpr (has_fp8_k_scale(F)) x *= common::ue8m0_to_float(scales[r]);
             values[r] = keys[r] ? x : -CUDART_INF_F;
         }
     }

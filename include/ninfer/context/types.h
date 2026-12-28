@@ -77,6 +77,8 @@ enum class KvQuantFormat : std::uint8_t {
     Custom,
     Mxfp4Group32Ue8m0, // FP4 E2M1 + 1x32 UE8M0 power-of-two scale
     Fp8Group32Ue8m0,   // FP8 E4M3FN + 1x32 UE8M0 power-of-two scale
+    Fp8PerTokenFp32,   // FP8 E4M3FN + 1 FP32 scale per token/row (Planar in SWA ring/temp)
+    Fp8Static,         // FP8 E4M3FN + static per-layer power-of-two scale (0 scale bytes)
 };
 
 enum class StatePersistence : std::uint8_t {

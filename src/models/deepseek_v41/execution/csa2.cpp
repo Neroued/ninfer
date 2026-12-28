@@ -163,7 +163,8 @@ void run_compressor_and_index_keys_impl(
     const auto idx_rope = make_csa2_rope_spec(cfg, weights, layer_idx, Di, false);
     ops::csa2_index_key_prepare(index_k_raw, comp.indexer_k_norm, tc.norm_epsilon, idx_rope,
                                 cout.group_positions, cout.group_table_rows, cout.group_count,
-                                ratio, false, track, ctx.layout->kv_format, exec);
+                                ratio, false, track, ctx.layout->kv_format, exec,
+                                weights.index_k_static_scale(layer_idx));
 }
 
 void run_indexer_impl(const DeepSeekV41Config& cfg, const DeepSeekV41Weights& weights,
@@ -217,7 +218,10 @@ void run_indexer_impl(const DeepSeekV41Config& cfg, const DeepSeekV41Weights& we
     geom.candidate_block_size  = (is_cand_source || uses_cands)
                                      ? static_cast<std::int32_t>(csa2.candidate_block_size)
                                      : 0;
-    geom.score_scale           = 0.0F; // L1 default: 1 / sqrt(Di * Hi)
+    geom.score_scale = (ctx.layout->kv_format.index_k_quant == context::KvQuantFormat::Fp8Static)
+                           ? (weights.index_k_static_scale(layer_idx) /
+                              std::sqrt(static_cast<float>(Di * Hi)))
+                           : 0.0F; // L1 default: 1 / sqrt(Di * Hi)
 
     shared.index_sel.candidates_out = is_cand_source ? &shared.cand_blocks : nullptr;
     shared.index_sel.candidates_in  = uses_cands ? &shared.cand_blocks : nullptr;
@@ -333,18 +337,23 @@ void run_csa2_attention_impl(const DeepSeekV41Config& cfg, const DeepSeekV41Weig
     ops::rope(pos_1d, rope_spec, q, exec);
 
     // 2. SWA Zone-2 prepare: RMSNorm(kv_raw) -> tail-64 RoPE -> quantize into temp_swa.
-    const std::int32_t swa_slot_bytes =
-        static_cast<std::int32_t>(ctx.layout->kv_format.swa_slot_bytes(D));
+    const auto& kv_fmt = ctx.layout->kv_format;
+    const std::int32_t swa_row_bytes = static_cast<std::int32_t>(kv_fmt.swa_code_row_bytes(D));
     ops::Csa2TempSwaBuffer temp_swa{};
     if (deferred_temp_swa_out != nullptr && deferred_temp_swa_out->data.data != nullptr) {
         temp_swa = *deferred_temp_swa_out;
     } else {
         temp_swa.head_dim = D;
-        temp_swa.quant    = ctx.layout->kv_format.swa_kv_quant;
+        temp_swa.quant    = kv_fmt.swa_kv_quant;
         temp_swa.data =
             (ragged != nullptr)
-                ? ws.alloc_tensor(DType::U8, {swa_slot_bytes, T})
-                : ws.alloc_tensor(DType::U8, {swa_slot_bytes, width, batch_size});
+                ? ws.alloc_tensor(DType::U8, {swa_row_bytes, T})
+                : ws.alloc_tensor(DType::U8, {swa_row_bytes, width, batch_size});
+        if (ops::Csa2KvFormat::swa_is_planar(temp_swa.quant)) {
+            temp_swa.scales = (ragged != nullptr)
+                                  ? ws.alloc_tensor(DType::FP32, {T})
+                                  : ws.alloc_tensor(DType::FP32, {width, batch_size});
+        }
     }
 
     if (ragged != nullptr) {
@@ -805,7 +814,8 @@ std::size_t csa2_layer_workspace_bytes(const DeepSeekV41Config& cfg,
     const std::int32_t G_loc  = static_cast<std::int32_t>(csa2.o_groups / rank.tp.size);
     const std::int32_t Kg     = static_cast<std::int32_t>(csa2.group_head_dim());
     const std::int32_t ratio  = static_cast<std::int32_t>(csa2.ratio_for(layer_idx));
-    const std::int32_t swa_b  = static_cast<std::int32_t>(ctx.kv_format.swa_slot_bytes(D));
+    const std::int32_t swa_row_b = static_cast<std::int32_t>(ctx.kv_format.swa_code_row_bytes(D));
+    const bool swa_planar        = ops::Csa2KvFormat::swa_is_planar(ctx.kv_format.swa_kv_quant);
 
     SizingArena sa;
     (void)sa.alloc_tensor(DType::BF16, {Qr, max_tokens});
@@ -837,7 +847,8 @@ std::size_t csa2_layer_workspace_bytes(const DeepSeekV41Config& cfg,
             lw.wq_b.weight.qtype, lw.wq_b.weight.layout, Hq_loc * D, Qr, lw.wq_b.policy, 1,
             max_tokens));
     }
-    (void)sa.alloc_tensor(DType::U8, {swa_b, max_tokens});
+    (void)sa.alloc_tensor(DType::U8, {swa_row_b, max_tokens});
+    if (swa_planar) { (void)sa.alloc_tensor(DType::FP32, {max_tokens}); }
 
     // Compressor + indexer.wk peak
     if (lw.compressor.present && ratio > 0) {

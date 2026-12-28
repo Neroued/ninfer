@@ -136,20 +136,22 @@ struct Stage {
                         common::cp_async_cache_hint<Cache::cg>(
                             &scales[buf][r * 4 + k * 16], a.p.scales + page + slot * 4 + k * 16,
                             valid ? min(16, max(0, 4 * (vis - j) - k * 16)) : 0, policy);
-                } else if (Width == 1 && !a.filter && a.p.shift >= 4) {
-                    // Dense tiles begin at an even local block. A pair
-                    // shares a page whenever it holds at least 16 slots.
-                    if (!(r % 16))
-                        common::cp_async_cache_hint<Cache::cg>(
-                            &scales[buf][r], a.p.scales + page + slot, valid ? min(16, vis - j) : 0,
-                            policy);
-                } else {
-// Filtered blocks can be in unrelated pages.
+                } else if constexpr (has_fp8_k_scale(F)) {
+                    if (Width == 1 && !a.filter && a.p.shift >= 4) {
+                        // Dense tiles begin at an even local block. A pair
+                        // shares a page whenever it holds at least 16 slots.
+                        if (!(r % 16))
+                            common::cp_async_cache_hint<Cache::cg>(
+                                &scales[buf][r], a.p.scales + page + slot,
+                                valid ? min(16, vis - j) : 0, policy);
+                    } else {
+                        // Filtered blocks can be in unrelated pages.
 #pragma unroll
-                    for (int k = 0; k < 2; k++)
-                        common::cp_async_zfill<4>(&scales[buf][r + k * 4],
-                                                  a.p.scales + page + slot + k * 4,
-                                                  valid ? min(4, max(0, vis - j - k * 4)) : 0);
+                        for (int k = 0; k < 2; k++)
+                            common::cp_async_zfill<4>(&scales[buf][r + k * 4],
+                                                      a.p.scales + page + slot + k * 4,
+                                                      valid ? min(4, max(0, vis - j - k * 4)) : 0);
+                    }
                 }
             }
         }
@@ -194,7 +196,8 @@ struct Stage {
                     score = fmaf(tile.weights[h][1], fmaxf(0, acc[h][2 * r + 1]), score);
                 }
                 score = common::warp_sum<4>(score);
-                if constexpr (F == fp8) score *= common::ue8m0_to_float(scales[buf][row + r * 8]);
+                if constexpr (has_fp8_k_scale(F))
+                    score *= common::ue8m0_to_float(scales[buf][row + r * 8]);
                 int block = ids[buf][2 * m + r], j = block * 8 + lane / 4;
                 bool live = block >= 0 && j < vis;
                 if (lane % 4 == m * 2 + r && live) slot_key = pack(score, j);
@@ -245,7 +248,7 @@ struct Partition {
 };
 
 template <Format F, int Width>
-__global__ __maxnreg__(F == fp8 ? (Width == 1 ? 96 : 114) : 88) void pipeline_kernel(Index a) {
+__global__ __maxnreg__(is_fp8_code(F) ? (Width == 1 ? 96 : 114) : 88) void pipeline_kernel(Index a) {
     constexpr int warps = Width == 4 ? 4 : 2;
     __shared__ Stage<F, Width> stage[warps / Width];
     __shared__ WarpFrontier frontier[warps];

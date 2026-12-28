@@ -98,15 +98,24 @@ struct ResultRow {
 };
 
 Csa2KvFormat parse_fmt(const std::string& s) {
-    if (s == "nvfp4") { return Csa2KvFormat::native_fp4_fp8(32); }
-    if (s == "fp8")   { return Csa2KvFormat::fp8_g128_unified(32); }
-    if (s == "bf16")  { return Csa2KvFormat::unquantized_bf16(32); }
+    if (s == "nvfp4")    { return Csa2KvFormat::native_fp4_fp8(64); }
+    if (s == "fp8")      { return Csa2KvFormat::fp8_pertoken_static_idx(64); }
+    if (s == "fp8_g128") { return Csa2KvFormat::fp8_g128_unified(64); }
+    if (s == "bf16")     { return Csa2KvFormat::unquantized_bf16(64); }
     throw std::invalid_argument("Unknown format: " + s);
+}
+
+__global__ void fill_f32_const_kernel(float* __restrict__ dst, std::size_t n, float val) {
+    for (std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += static_cast<std::size_t>(gridDim.x) * blockDim.x) {
+        dst[i] = val;
+    }
 }
 
 struct OperandSlot {
     DeviceBuffer swa_arena;
     DeviceBuffer temp_buf;
+    DeviceBuffer temp_scales;
     DeviceBuffer comp_arena;
     DeviceBuffer d_off;
     DeviceBuffer d_pos;
@@ -125,9 +134,11 @@ struct OperandSlot {
     DeviceBuffer pkt_buf;
     DeviceBuffer pkt_scratch;
 
-    std::size_t rstride = 0;
-    std::size_t sb      = 0;
-    int lslots          = 0;
+    std::size_t rstride    = 0;
+    std::size_t ring_bytes = 0;
+    std::size_t sb         = 0;
+    std::size_t temp_rb    = 0;
+    int lslots             = 0;
     PagedKvTrackView tr{};
 };
 
@@ -182,9 +193,12 @@ struct BuiltWorkload {
         const int rank      = spec.cp_rank;
         total_q             = B * W;
         num_seqs            = spec.is_ragged && spec.empty_tail_seg ? (B + 1) : B;
+        const bool swa_planar     = Csa2KvFormat::swa_is_planar(fmt.swa_kv_quant);
         const std::size_t sb      = fmt.swa_slot_bytes(D);
+        const std::size_t temp_rb = swa_planar ? fmt.swa_code_row_bytes(D) : sb;
         const int lslots          = geom.local_swa_ring_slots(cp);
-        const std::size_t rstride = ((static_cast<std::size_t>(lslots) * sb) + 255ULL) & ~255ULL;
+        const std::size_t rbytes  = fmt.swa_layer_bytes(D, lslots);
+        const std::size_t rstride = (rbytes + 255ULL) & ~255ULL;
 
         std::vector<std::int64_t> h_off(num_seqs);
         for (int s = 0; s < num_seqs; ++s) { h_off[s] = static_cast<std::int64_t>(s) * rstride; }
@@ -205,25 +219,34 @@ struct BuiltWorkload {
         std::vector<std::int32_t> h_val(B, W);
 
         // Compressed KV track with exact L page table & scrambled bijective physical pages
-        const std::uint32_t spp = fmt.page_tokens / 2U; // 16 slots/page
+        const std::uint32_t spp = fmt.page_tokens / 2U;
         const int cq_max        = L / 2;
         const std::uint32_t max_gp =
             std::max<std::uint32_t>(1U, (static_cast<std::uint32_t>(cq_max) + spp - 1U) / spp);
         const std::uint32_t max_lp = std::max<std::uint32_t>(1U, (max_gp + cp - 1U) / cp);
+        const bool comp_fp8 =
+            fmt.compressed_kv_quant == context::KvQuantFormat::Fp8Group128Ue8m0 ||
+            fmt.compressed_kv_quant == context::KvQuantFormat::Fp8PerTokenFp32;
         const std::size_t c_rb =
             fmt.compressed_kv_quant == context::KvQuantFormat::Nvfp4Group16Ue4m3
                 ? 256ULL
-                : (fmt.compressed_kv_quant == context::KvQuantFormat::Fp8Group128Ue8m0 ? 512ULL
-                                                                                      : 1024ULL);
+                : (comp_fp8 ? 512ULL : 1024ULL);
         const std::size_t s_rb =
             fmt.compressed_kv_quant == context::KvQuantFormat::Nvfp4Group16Ue4m3
                 ? 32ULL
-                : (fmt.compressed_kv_quant == context::KvQuantFormat::Fp8Group128Ue8m0 ? 4ULL : 0ULL);
-        const std::size_t c_off    = 0;
-        const std::size_t s_off    = ((spp * c_rb) + 255ULL) & ~255ULL;
-        const std::size_t ik_off   = s_off + (s_rb > 0 ? (((spp * s_rb) + 255ULL) & ~255ULL) : 0ULL);
-        const std::size_t iks_off  = ik_off + (((spp * 128ULL) + 255ULL) & ~255ULL);
-        const std::size_t p_stride = iks_off + 256ULL;
+                : (comp_fp8 ? 4ULL : 0ULL);
+        const std::size_t ik_rb =
+            fmt.index_k_quant == context::KvQuantFormat::Mxfp4Group32Ue8m0 ? 64ULL : 128ULL;
+        const std::size_t iks_rb =
+            fmt.index_k_quant == context::KvQuantFormat::Mxfp4Group32Ue8m0
+                ? 4ULL
+                : (fmt.index_k_quant == context::KvQuantFormat::Fp8Group128Ue8m0 ? 1ULL : 0ULL);
+        const std::size_t c_off   = 0;
+        const std::size_t s_off   = ((spp * c_rb) + 255ULL) & ~255ULL;
+        const std::size_t ik_off  = s_off + (s_rb > 0 ? (((spp * s_rb) + 255ULL) & ~255ULL) : 0ULL);
+        const std::size_t iks_off = ik_off + (((spp * ik_rb) + 255ULL) & ~255ULL);
+        const std::size_t p_stride =
+            iks_off + (iks_rb > 0 ? (((spp * iks_rb) + 255ULL) & ~255ULL) : 0ULL);
 
         std::vector<std::int32_t> h_sel_ids(static_cast<std::size_t>(total_q) * 512, -1);
         std::vector<std::int32_t> h_sel_cnt(total_q, 0);
@@ -356,7 +379,8 @@ struct BuiltWorkload {
         const std::size_t comp_arena_b =
             std::max<std::size_t>(256ULL, static_cast<std::size_t>(phys_pages) * p_stride);
         const std::size_t swa_arena_b = static_cast<std::size_t>(num_seqs) * rstride;
-        const std::size_t temp_b      = static_cast<std::size_t>(total_q) * sb;
+        const std::size_t temp_b      = static_cast<std::size_t>(total_q) * temp_rb;
+        const std::size_t temp_sc_b   = swa_planar ? static_cast<std::size_t>(total_q) * 4ULL : 256ULL;
         const std::size_t q_bytes     = static_cast<std::size_t>(total_q) * Hq * D * 2ULL;
         const std::size_t ws_cap =
             spec.is_ragged ? csa2_attention_ragged_workspace_capacity_bytes(geom, fmt, total_q,
@@ -385,12 +409,15 @@ struct BuiltWorkload {
         slots.reserve(static_cast<std::size_t>(num_slots));
         for (int si = 0; si < num_slots; ++si) {
             OperandSlot st{};
-            st.rstride    = rstride;
-            st.sb         = sb;
-            st.lslots     = lslots;
-            st.swa_arena  = DeviceBuffer(dev.device_id(), swa_arena_b);
-            st.temp_buf   = DeviceBuffer(dev.device_id(), temp_b);
-            st.comp_arena = DeviceBuffer(dev.device_id(), comp_arena_b);
+            st.rstride     = rstride;
+            st.ring_bytes  = rbytes;
+            st.sb          = sb;
+            st.temp_rb     = temp_rb;
+            st.lslots      = lslots;
+            st.swa_arena   = DeviceBuffer(dev.device_id(), swa_arena_b);
+            st.temp_buf    = DeviceBuffer(dev.device_id(), temp_b);
+            st.temp_scales = DeviceBuffer(dev.device_id(), temp_sc_b);
+            st.comp_arena  = DeviceBuffer(dev.device_id(), comp_arena_b);
             st.d_off      = DeviceBuffer(dev.device_id(), h_off.size() * sizeof(std::int64_t));
             st.d_pos      = DeviceBuffer(dev.device_id(), h_pos.size() * sizeof(std::int32_t));
             st.d_val      = DeviceBuffer(dev.device_id(), h_val.size() * sizeof(std::int32_t));
@@ -420,7 +447,19 @@ struct BuiltWorkload {
                 fill_fp8_prng_kernel<<<256, 256, 0, stream>>>(
                     reinterpret_cast<std::uint8_t*>(st.temp_buf.data()), temp_b, 202ULL + si);
             }
-            if (fmt.swa_kv_quant != context::KvQuantFormat::None) {
+            if (swa_planar) {
+                const float sc_val = spec.flat_kv ? 0.125F : 1.0F;
+                fill_f32_const_kernel<<<std::min(256, (total_q + 255) / 256), 256, 0, stream>>>(
+                    reinterpret_cast<float*>(st.temp_scales.data()), static_cast<std::size_t>(total_q),
+                    sc_val);
+                const std::size_t ring_sc_off = fmt.swa_ring_scale_offset_bytes(D, lslots);
+                for (int s_i = 0; s_i < num_seqs; ++s_i) {
+                    fill_f32_const_kernel<<<1, 256, 0, stream>>>(
+                        reinterpret_cast<float*>(reinterpret_cast<std::uint8_t*>(st.swa_arena.data()) +
+                                                 static_cast<std::size_t>(s_i) * rstride + ring_sc_off),
+                        static_cast<std::size_t>(lslots), sc_val);
+                }
+            } else if (fmt.swa_kv_quant != context::KvQuantFormat::None) {
                 // Realistic unit-scale UE8M0 (0x7F = 1.0) in prng mode; 0x7C in flat-kv mode.
                 const int swa_sc = spec.flat_kv ? 0x7C : 0x7F;
                 CUDA_CHECK(cudaMemset2DAsync(reinterpret_cast<std::uint8_t*>(st.temp_buf.data()) + D,
@@ -454,6 +493,15 @@ struct BuiltWorkload {
                     CUDA_CHECK(cudaMemset2DAsync(
                         reinterpret_cast<std::uint8_t*>(st.comp_arena.data()) + s_off, p_stride,
                         comp_sc, spp * s_rb, phys_pages, stream));
+                } else if (fmt.compressed_kv_quant == context::KvQuantFormat::Fp8PerTokenFp32) {
+                    const float comp_sc = spec.flat_kv ? 0.125F : 1.0F;
+                    for (std::uint32_t pg = 0; pg < phys_pages; ++pg) {
+                        fill_f32_const_kernel<<<1, 64, 0, stream>>>(
+                            reinterpret_cast<float*>(
+                                reinterpret_cast<std::uint8_t*>(st.comp_arena.data()) +
+                                static_cast<std::size_t>(pg) * p_stride + s_off),
+                            spp, comp_sc);
+                    }
                 }
             }
             const float q_lo = spec.flat_kv ? -0.5F : -1.73F;
@@ -487,35 +535,41 @@ struct BuiltWorkload {
             st.tr.page_table        = Tensor(st.d_pt.span(), DType::I32,
                                              {static_cast<int>(max_lp), B});
             st.tr.residency         = context::TrackResidency::DeviceResident;
-            st.tr.block_tokens      = 32;
+            st.tr.block_tokens      = fmt.page_tokens;
             st.tr.max_pages_per_seq = max_lp;
             st.tr.cp_rank           = static_cast<std::uint32_t>(rank);
             st.tr.cp_size           = static_cast<std::uint32_t>(cp);
             st.tr.record_bytes      = p_stride;
-            st.tr.num_planes        = 4;
+            st.tr.num_planes        = fmt.planes_per_group();
             st.tr.planes[0] = {c_off, spp * c_rb,
                                fmt.compressed_kv_quant == context::KvQuantFormat::Nvfp4Group16Ue4m3
                                    ? DType::FP4_E2M1
-                                   : (fmt.compressed_kv_quant ==
-                                              context::KvQuantFormat::Fp8Group128Ue8m0
-                                          ? DType::FP8_E4M3FN
-                                          : DType::BF16),
+                                   : (comp_fp8 ? DType::FP8_E4M3FN : DType::BF16),
                                fmt.compressed_kv_quant, 512, 1, 2, 1};
             st.tr.planes[1] = {s_off, spp * s_rb,
                                fmt.compressed_kv_quant == context::KvQuantFormat::Nvfp4Group16Ue4m3
                                    ? DType::FP8_E4M3FN
-                                   : DType::UE8M0,
+                                   : (fmt.compressed_kv_quant ==
+                                              context::KvQuantFormat::Fp8PerTokenFp32
+                                          ? DType::FP32
+                                          : DType::UE8M0),
                                fmt.compressed_kv_quant,
-                               s_rb > 0 ? static_cast<std::uint32_t>(s_rb) : 1U, 1, 2, 1};
-            st.tr.planes[2] = {ik_off, spp * 128ULL,
+                               fmt.compressed_kv_quant == context::KvQuantFormat::Fp8PerTokenFp32
+                                   ? 1U
+                                   : (s_rb > 0 ? static_cast<std::uint32_t>(s_rb) : 1U),
+                               1, 2, 1};
+            st.tr.planes[2] = {ik_off, spp * ik_rb,
                                fmt.index_k_quant == context::KvQuantFormat::Mxfp4Group32Ue8m0
                                    ? DType::FP4_E2M1
                                    : DType::FP8_E4M3FN,
                                fmt.index_k_quant, 128, 1, 2, 1};
-            st.tr.planes[3] = {iks_off, 256, DType::UE8M0, fmt.index_k_quant,
-                               fmt.index_k_quant == context::KvQuantFormat::Mxfp4Group32Ue8m0 ? 4U
-                                                                                              : 1U,
-                               1, 2, 1};
+            if (st.tr.num_planes > 3U) {
+                st.tr.planes[3] = {iks_off, spp * iks_rb, DType::UE8M0, fmt.index_k_quant,
+                                   fmt.index_k_quant == context::KvQuantFormat::Mxfp4Group32Ue8m0
+                                       ? 4U
+                                       : 1U,
+                                   1, 2, 1};
+            }
 
             slots.push_back(std::move(st));
         }
@@ -533,14 +587,21 @@ struct BuiltWorkload {
 
         Tensor off_t(st.d_off.span(), DType::I64, {num_seqs});
         StateImageBatchView state{st.swa_arena.span(), off_t, off_t, st.rstride, num_seqs};
-        StateFieldSlice fld{0, st.rstride, static_cast<std::size_t>(st.lslots) * st.sb, DType::U8, 1};
+        StateFieldSlice fld{0, st.rstride, st.ring_bytes, DType::U8, 1};
         Csa2SwaRingStateView before_v{state, fld, 0, static_cast<std::uint32_t>(rnk),
                                       static_cast<std::uint32_t>(cp), 134, D, fmt.swa_kv_quant};
+        const bool swa_planar = Csa2KvFormat::swa_is_planar(fmt.swa_kv_quant);
+        Tensor temp_sc_t =
+            swa_planar
+                ? Tensor(st.temp_scales.span(), DType::FP32,
+                         sp.is_ragged ? std::initializer_list<int>{total_q}
+                                      : std::initializer_list<int>{W, B})
+                : Tensor{};
         Csa2TempSwaBuffer tb{
             Tensor(st.temp_buf.span(), DType::U8,
-                   sp.is_ragged ? std::initializer_list<int>{static_cast<int>(st.sb), total_q}
-                                : std::initializer_list<int>{static_cast<int>(st.sb), W, B}),
-            D, fmt.swa_kv_quant};
+                   sp.is_ragged ? std::initializer_list<int>{static_cast<int>(st.temp_rb), total_q}
+                                : std::initializer_list<int>{static_cast<int>(st.temp_rb), W, B}),
+            temp_sc_t, D, fmt.swa_kv_quant};
         Csa2CompressedTrackBinding cbind{st.tr, 0, 0};
         Tensor sel_ids_t(st.d_sel_ids.span(), DType::I32,
                          sp.is_ragged ? std::initializer_list<int>{512, total_q}

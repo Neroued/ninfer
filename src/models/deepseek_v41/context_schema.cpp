@@ -19,6 +19,8 @@ DType code_dtype_for_quant(context::KvQuantFormat q) {
         return DType::BF16;
     case context::KvQuantFormat::Fp8Group128Ue8m0:
     case context::KvQuantFormat::Fp8Group32Ue8m0:
+    case context::KvQuantFormat::Fp8PerTokenFp32:
+    case context::KvQuantFormat::Fp8Static:
         return DType::FP8_E4M3FN;
     case context::KvQuantFormat::Nvfp4Group16Ue4m3:
     case context::KvQuantFormat::Mxfp4Group32Ue8m0:
@@ -38,8 +40,12 @@ void make_scale_plane(context::PlaneDesc& dst, std::string name, context::KvQuan
     dst.quant          = q;
     switch (q) {
     case context::KvQuantFormat::None:
-        // Unused diagnostic scale plane (kept so main_compressed always has 8 planes).
+        // Unused diagnostic scale plane (kept so BF16 diagnostic track keeps 4 planes/group).
         dst.dtype          = DType::U8;
+        dst.leading_extent = 1U;
+        break;
+    case context::KvQuantFormat::Fp8PerTokenFp32:
+        dst.dtype          = DType::FP32;
         dst.leading_extent = 1U;
         break;
     case context::KvQuantFormat::Fp8Group128Ue8m0:
@@ -137,8 +143,8 @@ std::size_t estimate_stage_state_bytes(const DeepSeekV41Config& cfg,
                              (pp_rank + 1U == topo.config.pp_size);
 
     const std::size_t swa_layer_stride =
-        align_up_sz(static_cast<std::size_t>(local_swa_slots) *
-                        fmt.swa_slot_bytes(static_cast<std::int32_t>(cfg.text.csa2.head_dim)),
+        align_up_sz(fmt.swa_layer_bytes(static_cast<std::int32_t>(cfg.text.csa2.head_dim),
+                                        static_cast<std::int32_t>(local_swa_slots)),
                     256U);
     const std::size_t ca_layer_stride = align_up_sz(
         static_cast<std::size_t>(cfg.text.csa2.head_dim) *
@@ -174,7 +180,7 @@ ops::Csa2KvFormat resolve_csa2_kv_format(model::KvQuantKind kv_quant,
     }
     switch (kv_quant) {
     case model::KvQuantKind::Fp8G128:
-        return ops::Csa2KvFormat::fp8_g128_unified(block_tokens);
+        return ops::Csa2KvFormat::fp8_pertoken_static_idx(block_tokens);
     case model::KvQuantKind::Nvfp4G16:
         return ops::Csa2KvFormat::native_fp4_fp8(block_tokens);
     case model::KvQuantKind::Bf16:
@@ -183,7 +189,7 @@ ops::Csa2KvFormat resolve_csa2_kv_format(model::KvQuantKind kv_quant,
     case model::KvQuantKind::K8V4:
         throw std::invalid_argument("deepseek_v41: unsupported CSA2 kv_quant '" +
                                     std::string(model::kv_quant_kind_name(kv_quant)) +
-                                    "' (expected fp8, nvfp4_g16, or bf16)");
+                                    "' (expected fp8, nvfp4, or bf16)");
     }
     throw std::invalid_argument("deepseek_v41: unknown KvQuantKind");
 }
@@ -218,12 +224,14 @@ ops::StateFieldSlice DeepSeekV41ContextLayout::state_field(std::uint32_t field_i
 ops::Csa2CompressedTrackBinding
 DeepSeekV41ContextViews::compressed_binding(const DeepSeekV41Config& cfg,
                                             std::uint32_t global_layer) const {
+    if (layout == nullptr) { throw std::logic_error("deepseek_v41: unbound context views"); }
     const auto ratio = cfg.text.csa2.ratio_for(global_layer);
     if (ratio == 0U) {
         throw std::invalid_argument("deepseek_v41: SWA-only layer has no compressed track binding");
     }
-    const std::uint32_t plane_base = (ratio == 2U) ? kC2PlaneBase : kC1PlaneBase;
-    const std::uint32_t local_idx  = cfg.text.csa2.compressed_plane_layer_idx.at(global_layer);
+    const std::uint32_t plane_base =
+        (ratio == 2U) ? layout->c2_plane_base : layout->c1_plane_base;
+    const std::uint32_t local_idx = cfg.text.csa2.compressed_plane_layer_idx.at(global_layer);
     return ops::Csa2CompressedTrackBinding{main_compressed, plane_base, local_idx};
 }
 
@@ -363,66 +371,53 @@ DeepSeekV41ContextLayout build_context_layout(const DeepSeekV41Config& cfg,
     const std::uint32_t c1_total = std::max<std::uint32_t>(
         1U, static_cast<std::uint32_t>(csa2.c1_kv_source_layers.size()));
 
-    // 1. Sole PagedTrack: main_compressed (8 planes: c2 [0..3] + c1 [4..7]).
+    // 1. Sole PagedTrack: main_compressed (c2 + c1 groups; 3 planes/group for Fp8Static, 4 otherwise).
     //    Page stride stays uniform across all stages and roles (including PP2 and Form II P).
+    const bool omit_index_scale = (fmt.index_k_quant == context::KvQuantFormat::Fp8Static);
+    out.c2_plane_base           = 0U;
+    out.c1_plane_base           = omit_index_scale ? 3U : 4U;
+
     context::PagedTrackSpec track{};
     track.name         = "main_compressed";
     track.residency    = context::TrackResidency::DeviceResident;
     track.block_tokens = opts.block_tokens;
     track.alignment    = 256U;
-    track.planes.resize(8U);
+    track.planes.reserve(out.c1_plane_base * 2U);
 
-    // Planes 0..3: c2 (2:1 compressed KV + Index K)
-    track.planes[0] = context::PlaneDesc{
-        .name           = "c2_kv_data",
-        .dtype          = code_dtype_for_quant(fmt.compressed_kv_quant),
-        .quant          = fmt.compressed_kv_quant,
-        .leading_extent = csa2.head_dim,
-        .head_extent    = 1U,
-        .tokens_per_row = 2U,
-        .layers         = c2_total,
-        .alignment      = 256U,
+    auto append_group = [&](std::string_view prefix, std::uint32_t ratio, std::uint32_t layers) {
+        track.planes.push_back(context::PlaneDesc{
+            .name           = std::string(prefix) + "_kv_data",
+            .dtype          = code_dtype_for_quant(fmt.compressed_kv_quant),
+            .quant          = fmt.compressed_kv_quant,
+            .leading_extent = csa2.head_dim,
+            .head_extent    = 1U,
+            .tokens_per_row = ratio,
+            .layers         = layers,
+            .alignment      = 256U,
+        });
+        context::PlaneDesc kv_scale{};
+        make_scale_plane(kv_scale, std::string(prefix) + "_kv_scale", fmt.compressed_kv_quant,
+                         csa2.head_dim, ratio, layers);
+        track.planes.push_back(std::move(kv_scale));
+        track.planes.push_back(context::PlaneDesc{
+            .name           = std::string(prefix) + "_index_k_data",
+            .dtype          = code_dtype_for_quant(fmt.index_k_quant),
+            .quant          = fmt.index_k_quant,
+            .leading_extent = csa2.index_head_dim,
+            .head_extent    = 1U,
+            .tokens_per_row = ratio,
+            .layers         = layers,
+            .alignment      = 256U,
+        });
+        if (!omit_index_scale) {
+            context::PlaneDesc idx_scale{};
+            make_scale_plane(idx_scale, std::string(prefix) + "_index_k_scale", fmt.index_k_quant,
+                             csa2.index_head_dim, ratio, layers);
+            track.planes.push_back(std::move(idx_scale));
+        }
     };
-    make_scale_plane(track.planes[1], "c2_kv_scale", fmt.compressed_kv_quant, csa2.head_dim, 2U,
-                     c2_total);
-    track.planes[2] = context::PlaneDesc{
-        .name           = "c2_index_k_data",
-        .dtype          = code_dtype_for_quant(fmt.index_k_quant),
-        .quant          = fmt.index_k_quant,
-        .leading_extent = csa2.index_head_dim,
-        .head_extent    = 1U,
-        .tokens_per_row = 2U,
-        .layers         = c2_total,
-        .alignment      = 256U,
-    };
-    make_scale_plane(track.planes[3], "c2_index_k_scale", fmt.index_k_quant, csa2.index_head_dim,
-                     2U, c2_total);
-
-    // Planes 4..7: c1 (1:1 compressed KV + Index K)
-    track.planes[4] = context::PlaneDesc{
-        .name           = "c1_kv_data",
-        .dtype          = code_dtype_for_quant(fmt.compressed_kv_quant),
-        .quant          = fmt.compressed_kv_quant,
-        .leading_extent = csa2.head_dim,
-        .head_extent    = 1U,
-        .tokens_per_row = 1U,
-        .layers         = c1_total,
-        .alignment      = 256U,
-    };
-    make_scale_plane(track.planes[5], "c1_kv_scale", fmt.compressed_kv_quant, csa2.head_dim, 1U,
-                     c1_total);
-    track.planes[6] = context::PlaneDesc{
-        .name           = "c1_index_k_data",
-        .dtype          = code_dtype_for_quant(fmt.index_k_quant),
-        .quant          = fmt.index_k_quant,
-        .leading_extent = csa2.index_head_dim,
-        .head_extent    = 1U,
-        .tokens_per_row = 1U,
-        .layers         = c1_total,
-        .alignment      = 256U,
-    };
-    make_scale_plane(track.planes[7], "c1_index_k_scale", fmt.index_k_quant, csa2.index_head_dim,
-                     1U, c1_total);
+    append_group("c2", 2U, c2_total);
+    append_group("c1", 1U, c1_total);
 
     // 2. Single-slot two-region StateImage (HybridBoundedReplay, exact_receptive_tokens = window_size).
     context::StateImageSpec state_spec{};
@@ -431,10 +426,9 @@ DeepSeekV41ContextLayout build_context_layout(const DeepSeekV41Config& cfg,
     state_spec.exact_receptive_tokens = csa2.window_size;
     state_spec.alignment              = 256U;
 
-    const std::size_t swa_slot_b =
-        fmt.swa_slot_bytes(static_cast<std::int32_t>(csa2.head_dim));
     const std::size_t swa_per_layer_bytes =
-        static_cast<std::size_t>(out.local_swa_ring_slots) * swa_slot_b;
+        fmt.swa_layer_bytes(static_cast<std::int32_t>(csa2.head_dim),
+                            static_cast<std::int32_t>(out.local_swa_ring_slots));
     const std::size_t ca_per_layer_bytes =
         static_cast<std::size_t>(csa2.head_dim) * static_cast<std::size_t>(out.ca_slots) *
         sizeof(float);
@@ -578,7 +572,7 @@ DeepSeekV41ContextLayout build_context_layout(const DeepSeekV41Config& cfg,
     tpd.block_tokens = ctrk.spec.block_tokens;
     for (std::size_t pi = 0U; pi < ctrk.planes.size(); ++pi) {
         const auto& cp     = ctrk.planes[pi];
-        const bool is_c2   = (pi < 4U);
+        const bool is_c2   = (pi < out.c1_plane_base);
         const auto& owned  = is_c2 ? out.local_c2_layers : out.local_c1_layers;
         if (owned.empty()) { continue; }
         const std::size_t rows = ctrk.spec.block_tokens / cp.spec.tokens_per_row;

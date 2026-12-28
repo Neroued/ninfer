@@ -6,6 +6,7 @@
 #include "ninfer/ops/indexing.h"
 #include "ninfer/ops/linear/grouped_linear.h"
 #include "ninfer/ops/linear/linear.h"
+#include "ninfer/ops/linear/linear_split.h"
 #include "ninfer/ops/normalization.h"
 
 #include <algorithm>
@@ -16,6 +17,55 @@
 
 namespace ninfer::models::deepseek_v41 {
 namespace {
+
+[[nodiscard]] ops::ActivationConsumerDesc make_consumer(const ProjWeight& p) noexcept {
+    const auto& w = p.weight;
+    return ops::ActivationConsumerDesc{
+        .weight_qtype     = w.qtype,
+        .weight_layout    = w.layout,
+        .policy           = p.policy,
+        .k                = w.k,
+        .activation_scale = w.input_scale,
+        .n                = w.n,
+    };
+}
+
+void run_proj_linear(const Tensor& x_bf16, const ops::ActivationPacket* pkt, const ProjWeight& pw,
+                     Tensor& dst, WorkspaceArena& ws, const ExecutionView& exec) {
+    if (pkt != nullptr && pkt->opaque_storage.data != nullptr &&
+        pw.policy != ops::ActivationPolicy::A16Only) {
+        ops::linear(*pkt, pw.weight, dst, pw.policy, ws, exec);
+    } else {
+        ops::linear(x_bf16, pw.weight, dst, pw.policy, ws, exec);
+    }
+}
+
+void run_proj_linear_split(const Tensor& x_bf16, const ops::ActivationPacket* pkt,
+                           const ProjWeight& pw, std::span<const ops::SplitOutputSlice> slices,
+                           WorkspaceArena& ws, const ExecutionView& exec) {
+    if (pkt != nullptr && pkt->opaque_storage.data != nullptr &&
+        pw.policy != ops::ActivationPolicy::A16Only) {
+        ops::linear_split(*pkt, pw.weight, slices, pw.policy, ws, exec);
+    } else {
+        ops::linear_split(x_bf16, pw.weight, slices, pw.policy, ws, exec);
+    }
+}
+
+[[nodiscard]] ops::ActivationPacketPlan plan_q_norm_packet(const MainLayerWeights& lw,
+                                                           std::int32_t min_tokens,
+                                                           std::int32_t max_tokens) {
+    if (min_tokens <= 0 || max_tokens <= 0 || !lw.loaded || lw.kv_bridge_only ||
+        lw.wq_b.weight.qdata == nullptr) {
+        return {};
+    }
+    std::array<ops::ActivationConsumerDesc, 2> consumers{};
+    std::size_t n = 0U;
+    consumers[n++] = make_consumer(lw.wq_b);
+    if (lw.indexer.present && lw.indexer.wq_b.weight.qdata != nullptr) {
+        consumers[n++] = make_consumer(lw.indexer.wq_b);
+    }
+    return ops::plan_activation_packet({consumers.data(), n}, min_tokens, max_tokens);
+}
 
 [[nodiscard]] std::int32_t max_compressed_groups(std::int32_t tokens, std::int32_t batch,
                                                  std::int32_t ratio, bool is_ragged) noexcept {
@@ -31,16 +81,17 @@ namespace {
 void run_compressor_and_index_keys_impl(
     const DeepSeekV41Config& cfg, const DeepSeekV41Weights& weights,
     const CompressorWeights& comp, std::uint32_t layer_idx, const Tensor& x,
-    const ops::RaggedBatchView* ragged, const Tensor* positions, const Tensor* valid_columns,
-    const Tensor* table_rows, std::int32_t batch_size, std::int32_t width,
-    const DeepSeekV41ContextViews& ctx, const ops::StateImageBatchView& state,
-    bool is_kv_readonly_replay, WorkspaceArena& ws, const ExecutionView& exec) {
+    const ops::ActivationPacket* x_packet, const ops::RaggedBatchView* ragged,
+    const Tensor* positions, const Tensor* valid_columns, const Tensor* table_rows,
+    std::int32_t batch_size, std::int32_t width, const DeepSeekV41ContextViews& ctx,
+    const ops::StateImageBatchView& state, bool is_kv_readonly_replay, WorkspaceArena& ws,
+    const ExecutionView& exec) {
     if (!comp.present || is_kv_readonly_replay) { return; }
     const auto& tc         = cfg.text;
     const auto& csa2       = tc.csa2;
     const std::int32_t D   = static_cast<std::int32_t>(csa2.head_dim);
     const std::int32_t Di  = static_cast<std::int32_t>(csa2.index_head_dim);
-    const std::int32_t T   = x.ne[1];
+    const std::int32_t T   = (x_packet != nullptr && x_packet->tokens > 0) ? x_packet->tokens : x.ne[1];
     const std::int32_t ratio = static_cast<std::int32_t>(csa2.ratio_for(layer_idx));
     if (T <= 0 || ratio <= 0) { return; }
 
@@ -51,22 +102,19 @@ void run_compressor_and_index_keys_impl(
     Tensor wkv_raw{};
     Tensor wgate_raw{};
     if (ratio == 2) {
-        Tensor wkv_bf16{};
-        Tensor wgate_bf16{};
+        Tensor wkv_bf16   = ws.alloc_tensor(DType::BF16, {D, T});
+        Tensor wgate_bf16 = ws.alloc_tensor(DType::BF16, {D, T});
         if (comp.fused) {
-            Tensor fused = ws.alloc_tensor(DType::BF16, {2 * D, T});
-            ops::linear(x, comp.wkv_wgate.weight, fused, comp.wkv_wgate.policy, ws, exec);
-            wkv_bf16   = ws.alloc_tensor(DType::BF16, {D, T});
-            wgate_bf16 = ws.alloc_tensor(DType::BF16, {D, T});
-            const std::array<Tensor, 2> outs =
-                comp.wkv_before_gate ? std::array<Tensor, 2>{wkv_bf16, wgate_bf16}
-                                     : std::array<Tensor, 2>{wgate_bf16, wkv_bf16};
-            ops::split_features(fused, outs, exec);
+            const std::array<ops::SplitOutputSlice, 2> slices =
+                comp.wkv_before_gate
+                    ? std::array<ops::SplitOutputSlice, 2>{ops::SplitOutputSlice{wkv_bf16, 0, 0},
+                                                           ops::SplitOutputSlice{wgate_bf16, 0, 0}}
+                    : std::array<ops::SplitOutputSlice, 2>{ops::SplitOutputSlice{wgate_bf16, 0, 0},
+                                                           ops::SplitOutputSlice{wkv_bf16, 0, 0}};
+            run_proj_linear_split(x, x_packet, comp.wkv_wgate, slices, ws, exec);
         } else {
-            wkv_bf16   = ws.alloc_tensor(DType::BF16, {D, T});
-            wgate_bf16 = ws.alloc_tensor(DType::BF16, {D, T});
-            ops::linear(x, comp.wkv.weight, wkv_bf16, comp.wkv.policy, ws, exec);
-            ops::linear(x, comp.wgate.weight, wgate_bf16, comp.wgate.policy, ws, exec);
+            run_proj_linear(x, x_packet, comp.wkv, wkv_bf16, ws, exec);
+            run_proj_linear(x, x_packet, comp.wgate, wgate_bf16, ws, exec);
         }
         wkv_raw   = ws.alloc_tensor(DType::FP32, {D, T});
         wgate_raw = ws.alloc_tensor(DType::FP32, {D, T});
@@ -74,7 +122,7 @@ void run_compressor_and_index_keys_impl(
         ops::cast(wgate_bf16, wgate_raw, exec);
     } else {
         wkv_raw = ws.alloc_tensor(DType::BF16, {D, T});
-        ops::linear(x, comp.wkv.weight, wkv_raw, comp.wkv.policy, ws, exec);
+        run_proj_linear(x, x_packet, comp.wkv, wkv_raw, ws, exec);
     }
 
     if (ragged == nullptr) {
@@ -121,7 +169,8 @@ void run_compressor_and_index_keys_impl(
 void run_indexer_impl(const DeepSeekV41Config& cfg, const DeepSeekV41Weights& weights,
                       const IndexerQueryWeights& idx_w, std::uint32_t layer_idx,
                       const model::RankIdentity& rank, const ParallelCommBindings& comm,
-                      const Tensor& x, const Tensor& qr, const ops::RaggedBatchView* ragged,
+                      const Tensor& x, const ops::ActivationPacket* x_packet, const Tensor& qr,
+                      const ops::ActivationPacket* qr_packet, const ops::RaggedBatchView* ragged,
                       const Tensor* positions, const Tensor* valid_columns,
                       const Tensor* table_rows, std::int32_t batch_size, std::int32_t width,
                       const DeepSeekV41ContextViews& ctx, Csa2StepSharedState& shared,
@@ -130,14 +179,14 @@ void run_indexer_impl(const DeepSeekV41Config& cfg, const DeepSeekV41Weights& we
     const auto& csa2        = cfg.text.csa2;
     const std::int32_t Hi   = static_cast<std::int32_t>(csa2.index_n_heads);
     const std::int32_t Di   = static_cast<std::int32_t>(csa2.index_head_dim);
-    const std::int32_t T    = x.ne[1];
+    const std::int32_t T    = (x_packet != nullptr && x_packet->tokens > 0) ? x_packet->tokens : x.ne[1];
     const std::int32_t ratio = static_cast<std::int32_t>(csa2.ratio_for(layer_idx));
     if (T <= 0 || ratio <= 0) { return; }
 
     auto sc = ws.scope();
 
     Tensor idx_q_flat = ws.alloc_tensor(DType::BF16, {Hi * Di, T});
-    ops::linear(qr, idx_w.wq_b.weight, idx_q_flat, idx_w.wq_b.policy, ws, exec);
+    run_proj_linear(qr, qr_packet, idx_w.wq_b, idx_q_flat, ws, exec);
     Tensor idx_q = idx_q_flat.view({Di, Hi, T});
 
     const Tensor pos_1d = ragged != nullptr ? ragged->positions : positions->view({T});
@@ -145,7 +194,7 @@ void run_indexer_impl(const DeepSeekV41Config& cfg, const DeepSeekV41Weights& we
     ops::rope(pos_1d, idx_rope, idx_q, exec);
 
     Tensor head_w = ws.alloc_tensor(DType::BF16, {Hi, T});
-    ops::linear(x, idx_w.weights_proj.weight, head_w, idx_w.weights_proj.policy, ws, exec);
+    run_proj_linear(x, x_packet, idx_w.weights_proj, head_w, ws, exec);
 
     if (ragged == nullptr) {
         idx_q  = idx_q.view({Di, Hi, width, batch_size});
@@ -214,9 +263,10 @@ void run_indexer_impl(const DeepSeekV41Config& cfg, const DeepSeekV41Weights& we
 void run_csa2_attention_impl(const DeepSeekV41Config& cfg, const DeepSeekV41Weights& weights,
                              const MainLayerWeights& lw, std::uint32_t layer_idx,
                              const model::RankIdentity& rank, const ParallelCommBindings& comm,
-                             const Tensor& x, const ops::RaggedBatchView* ragged,
-                             const Tensor* positions, const Tensor* valid_columns,
-                             const Tensor* table_rows, std::int32_t batch_size, std::int32_t width,
+                             const Tensor& x, const ops::ActivationPacket* x_packet,
+                             const ops::RaggedBatchView* ragged, const Tensor* positions,
+                             const Tensor* valid_columns, const Tensor* table_rows,
+                             std::int32_t batch_size, std::int32_t width,
                              const DeepSeekV41ContextViews& ctx,
                              const ops::StateImageBatchView& state, const Tensor* swa_valid_floor,
                              bool is_kv_readonly_replay, bool skip_compressor,
@@ -226,7 +276,7 @@ void run_csa2_attention_impl(const DeepSeekV41Config& cfg, const DeepSeekV41Weig
                              const ExecutionView& exec) {
     const auto& tc             = cfg.text;
     const auto& csa2           = tc.csa2;
-    const std::int32_t T       = x.ne[1];
+    const std::int32_t T       = (x_packet != nullptr && x_packet->tokens > 0) ? x_packet->tokens : x.ne[1];
     const std::int32_t D       = static_cast<std::int32_t>(csa2.head_dim);
     const std::int32_t Qr      = static_cast<std::int32_t>(csa2.q_lora_rank);
     const std::int32_t Or      = static_cast<std::int32_t>(csa2.o_lora_rank);
@@ -238,27 +288,44 @@ void run_csa2_attention_impl(const DeepSeekV41Config& cfg, const DeepSeekV41Weig
 
     auto sc = ws.scope();
 
-    // 1. Q_a + KV projection (fused wq_a_wkv or separate), q_norm, wq_b, tail-64 RoPE.
+    // 1. Q_a + KV projection (fused linear_split or separate), q_norm (-> packet), wq_b, tail-64 RoPE.
     Tensor qr_raw = ws.alloc_tensor(DType::BF16, {Qr, T});
     Tensor kv_raw = ws.alloc_tensor(DType::BF16, {D, T});
     if (lw.wq_a_wkv_fused) {
-        auto s_proj  = ws.scope();
-        Tensor fused = ws.alloc_tensor(DType::BF16, {Qr + D, T});
-        ops::linear(x, lw.wq_a_wkv.weight, fused, lw.wq_a_wkv.policy, ws, exec);
-        const std::array<Tensor, 2> outs =
-            lw.wq_a_before_wkv ? std::array<Tensor, 2>{qr_raw, kv_raw}
-                               : std::array<Tensor, 2>{kv_raw, qr_raw};
-        ops::split_features(fused, outs, exec);
+        const std::array<ops::SplitOutputSlice, 2> slices =
+            lw.wq_a_before_wkv
+                ? std::array<ops::SplitOutputSlice, 2>{ops::SplitOutputSlice{qr_raw, 0, 0},
+                                                       ops::SplitOutputSlice{kv_raw, 0, 0}}
+                : std::array<ops::SplitOutputSlice, 2>{ops::SplitOutputSlice{kv_raw, 0, 0},
+                                                       ops::SplitOutputSlice{qr_raw, 0, 0}};
+        run_proj_linear_split(x, x_packet, lw.wq_a_wkv, slices, ws, exec);
     } else {
-        ops::linear(x, lw.wq_a.weight, qr_raw, lw.wq_a.policy, ws, exec);
-        ops::linear(x, lw.wkv.weight, kv_raw, lw.wkv.policy, ws, exec);
+        run_proj_linear(x, x_packet, lw.wq_a, qr_raw, ws, exec);
+        run_proj_linear(x, x_packet, lw.wkv, kv_raw, ws, exec);
     }
 
-    Tensor qr = ws.alloc_tensor(DType::BF16, {Qr, T});
-    ops::rmsnorm(qr_raw, lw.q_norm, qr, exec, ops::RmsNormOptions{.epsilon = tc.norm_epsilon});
+    const auto qr_plan = plan_q_norm_packet(lw, T, T);
+    Tensor qr{};
+    ops::ActivationPacket qr_pkt{};
+    const ops::ActivationPacket* qr_pkt_ptr = nullptr;
+    if (qr_plan.packet_bytes > 0U) {
+        qr_pkt.opaque_storage = ws.alloc_bytes(qr_plan.packet_bytes, 256U);
+        qr_pkt.k              = Qr;
+        qr_pkt.tokens         = T;
+        if (qr_plan.requires_bf16) {
+            qr               = ws.alloc_tensor(DType::BF16, {Qr, T});
+            qr_pkt.bf16_view = qr;
+        }
+        ops::rmsnorm_to_packet(qr_raw, lw.q_norm, qr_plan, qr_pkt, exec,
+                               ops::RmsNormOptions{.epsilon = tc.norm_epsilon});
+        qr_pkt_ptr = &qr_pkt;
+    } else {
+        qr = ws.alloc_tensor(DType::BF16, {Qr, T});
+        ops::rmsnorm(qr_raw, lw.q_norm, qr, exec, ops::RmsNormOptions{.epsilon = tc.norm_epsilon});
+    }
 
     Tensor q_flat = ws.alloc_tensor(DType::BF16, {Hq_loc * D, T});
-    ops::linear(qr, lw.wq_b.weight, q_flat, lw.wq_b.policy, ws, exec);
+    run_proj_linear(qr, qr_pkt_ptr, lw.wq_b, q_flat, ws, exec);
     Tensor q = q_flat.view({D, Hq_loc, T});
 
     const Tensor pos_1d  = ragged != nullptr ? ragged->positions : positions->view({T});
@@ -291,16 +358,17 @@ void run_csa2_attention_impl(const DeepSeekV41Config& cfg, const DeepSeekV41Weig
     // 3. Compressor + index key prepare (KV source layers only, skipped on readonly replay or L20 YoCo post-compact).
     // Every PCP rank holds full T tokens, maintaining identical replicated ca_state and contiguous SWA rings.
     if (lw.compressor.present && !skip_compressor && !is_kv_readonly_replay) {
-        run_compressor_and_index_keys_impl(cfg, weights, lw.compressor, layer_idx, x, ragged,
-                                           positions, valid_columns, table_rows, batch_size, width,
-                                           ctx, state, is_kv_readonly_replay, ws, exec);
+        run_compressor_and_index_keys_impl(cfg, weights, lw.compressor, layer_idx, x, x_packet,
+                                           ragged, positions, valid_columns, table_rows, batch_size,
+                                           width, ctx, state, is_kv_readonly_replay, ws, exec);
     }
     (void)pcp_split_active;
 
     // 4. Sparse Indexer (8 index source layers; reuse shared.index_sel on non-source compressed layers).
     if (lw.indexer.present) {
-        run_indexer_impl(cfg, weights, lw.indexer, layer_idx, rank, comm, x, qr, ragged, positions,
-                         valid_columns, table_rows, batch_size, width, ctx, shared, ws, exec);
+        run_indexer_impl(cfg, weights, lw.indexer, layer_idx, rank, comm, x, x_packet, qr,
+                         qr_pkt_ptr, ragged, positions, valid_columns, table_rows, batch_size,
+                         width, ctx, shared, ws, exec);
     }
 
     // 5. CSA2 Attention (SWA + Compressed Top-K + attn_sink + epilogue inverse RoPE).
@@ -600,6 +668,71 @@ ops::ActivationPacketPlan plan_wo_a_packet(const DeepSeekV41Config& cfg, const P
                                                                         .require_bf16     = false});
 }
 
+ops::ActivationPacketPlan plan_csa2_input_packet(const DeepSeekV41Config& cfg,
+                                                 const MainLayerWeights& lw,
+                                                 std::uint32_t layer_idx, bool skip_compressor,
+                                                 std::int32_t min_tokens, std::int32_t max_tokens) {
+    if (min_tokens <= 0 || max_tokens <= 0 || !lw.loaded || lw.kv_bridge_only) { return {}; }
+    std::array<ops::ActivationConsumerDesc, 5> consumers{};
+    std::size_t n = 0U;
+    if (lw.wq_a_wkv_fused) {
+        if (lw.wq_a_wkv.weight.qdata != nullptr) { consumers[n++] = make_consumer(lw.wq_a_wkv); }
+    } else {
+        if (lw.wq_a.weight.qdata != nullptr) { consumers[n++] = make_consumer(lw.wq_a); }
+        if (lw.wkv.weight.qdata != nullptr) { consumers[n++] = make_consumer(lw.wkv); }
+    }
+    const std::uint32_t ratio = cfg.text.csa2.ratio_for(layer_idx);
+    if (lw.compressor.present && !skip_compressor && ratio > 0U) {
+        if (ratio == 2U && lw.compressor.fused) {
+            if (lw.compressor.wkv_wgate.weight.qdata != nullptr) {
+                consumers[n++] = make_consumer(lw.compressor.wkv_wgate);
+            }
+        } else if (ratio == 2U) {
+            if (lw.compressor.wkv.weight.qdata != nullptr) {
+                consumers[n++] = make_consumer(lw.compressor.wkv);
+            }
+            if (lw.compressor.wgate.weight.qdata != nullptr) {
+                consumers[n++] = make_consumer(lw.compressor.wgate);
+            }
+        } else if (lw.compressor.wkv.weight.qdata != nullptr) {
+            consumers[n++] = make_consumer(lw.compressor.wkv);
+        }
+    }
+    if (lw.indexer.present && lw.indexer.weights_proj.weight.qdata != nullptr) {
+        consumers[n++] = make_consumer(lw.indexer.weights_proj);
+    }
+    if (n == 0U) { return {}; }
+    return ops::plan_activation_packet({consumers.data(), n}, min_tokens, max_tokens);
+}
+
+ops::ActivationPacketPlan plan_l20_bridge_input_packet(const DeepSeekV41Config& cfg,
+                                                       const MainLayerWeights& l20,
+                                                       std::uint32_t l20_idx,
+                                                       std::int32_t min_tokens,
+                                                       std::int32_t max_tokens) {
+    if (min_tokens <= 0 || max_tokens <= 0 || !l20.loaded || !l20.compressor.present) { return {}; }
+    const std::uint32_t ratio = cfg.text.csa2.ratio_for(l20_idx);
+    if (ratio == 0U) { return {}; }
+    std::array<ops::ActivationConsumerDesc, 2> consumers{};
+    std::size_t n = 0U;
+    if (ratio == 2U && l20.compressor.fused) {
+        if (l20.compressor.wkv_wgate.weight.qdata != nullptr) {
+            consumers[n++] = make_consumer(l20.compressor.wkv_wgate);
+        }
+    } else if (ratio == 2U) {
+        if (l20.compressor.wkv.weight.qdata != nullptr) {
+            consumers[n++] = make_consumer(l20.compressor.wkv);
+        }
+        if (l20.compressor.wgate.weight.qdata != nullptr) {
+            consumers[n++] = make_consumer(l20.compressor.wgate);
+        }
+    } else if (l20.compressor.wkv.weight.qdata != nullptr) {
+        consumers[n++] = make_consumer(l20.compressor.wkv);
+    }
+    if (n == 0U) { return {}; }
+    return ops::plan_activation_packet({consumers.data(), n}, min_tokens, max_tokens);
+}
+
 std::size_t csa2_shared_state_workspace_bytes(const DeepSeekV41Config& cfg, std::int32_t max_tokens,
                                               bool needs_cp_keys) {
     const auto& csa2      = cfg.text.csa2;
@@ -679,9 +812,11 @@ std::size_t csa2_layer_workspace_bytes(const DeepSeekV41Config& cfg,
     (void)sa.alloc_tensor(DType::BF16, {D, max_tokens});
     if (lw.wq_a_wkv_fused) {
         auto s = sa.scope();
-        (void)sa.alloc_tensor(DType::BF16, {Qr + D, max_tokens});
-        (void)sa.alloc_bytes(ops::linear_workspace_capacity_bytes(
-            lw.wq_a_wkv.weight.qtype, lw.wq_a_wkv.weight.layout, Qr + D, H, lw.wq_a_wkv.policy, 1,
+        const std::array<std::int32_t, 2> segs =
+            lw.wq_a_before_wkv ? std::array<std::int32_t, 2>{Qr, D}
+                               : std::array<std::int32_t, 2>{D, Qr};
+        (void)sa.alloc_bytes(ops::linear_split_workspace_capacity_bytes(
+            lw.wq_a_wkv.weight.qtype, lw.wq_a_wkv.weight.layout, segs, H, lw.wq_a_wkv.policy, 1,
             max_tokens));
     } else if (lw.loaded && !lw.kv_bridge_only) {
         auto s = sa.scope();
@@ -690,6 +825,9 @@ std::size_t csa2_layer_workspace_bytes(const DeepSeekV41Config& cfg,
                                                  lw.wq_a.policy, 1, max_tokens),
             ops::linear_workspace_capacity_bytes(lw.wkv.weight.qtype, lw.wkv.weight.layout, D, H,
                                                  lw.wkv.policy, 1, max_tokens)));
+    }
+    if (const auto qp = plan_q_norm_packet(lw, 1, max_tokens); qp.packet_bytes > 0U) {
+        (void)sa.alloc_bytes(qp.packet_bytes, 256U);
     }
     (void)sa.alloc_tensor(DType::BF16, {Qr, max_tokens});
     (void)sa.alloc_tensor(DType::BF16, {Hq_loc * D, max_tokens});
@@ -706,14 +844,14 @@ std::size_t csa2_layer_workspace_bytes(const DeepSeekV41Config& cfg,
         auto s               = sa.scope();
         const std::int32_t g = max_tokens;
         if (ratio == 2) {
+            (void)sa.alloc_tensor(DType::BF16, {D, max_tokens});
+            (void)sa.alloc_tensor(DType::BF16, {D, max_tokens});
             if (lw.compressor.fused) {
-                (void)sa.alloc_tensor(DType::BF16, {2 * D, max_tokens});
-                (void)sa.alloc_bytes(ops::linear_workspace_capacity_bytes(
+                const std::array<std::int32_t, 2> segs{D, D};
+                (void)sa.alloc_bytes(ops::linear_split_workspace_capacity_bytes(
                     lw.compressor.wkv_wgate.weight.qtype, lw.compressor.wkv_wgate.weight.layout,
-                    2 * D, H, lw.compressor.wkv_wgate.policy, 1, max_tokens));
+                    segs, H, lw.compressor.wkv_wgate.policy, 1, max_tokens));
             }
-            (void)sa.alloc_tensor(DType::BF16, {D, max_tokens});
-            (void)sa.alloc_tensor(DType::BF16, {D, max_tokens});
             (void)sa.alloc_tensor(DType::FP32, {D, max_tokens});
             (void)sa.alloc_tensor(DType::FP32, {D, max_tokens});
         } else {
@@ -830,11 +968,11 @@ void run_csa2_attention_ragged(const DeepSeekV41Config& cfg, const DeepSeekV41We
                                const Tensor& x, const Csa2RaggedStepArgs& args,
                                Csa2StepSharedState& shared, Tensor& out, WorkspaceArena& ws,
                                const ExecutionView& exec) {
-    run_csa2_attention_impl(cfg, weights, lw, layer_idx, rank, comm, x, args.batch, nullptr,
-                            nullptr, nullptr, args.batch->num_seqs, 0, *args.ctx, *args.state,
-                            args.swa_valid_floor, args.is_kv_readonly_replay, args.skip_compressor,
-                            args.pcp_split_active, args.skip_swa_commit, nullptr, shared, out, ws,
-                            exec);
+    run_csa2_attention_impl(cfg, weights, lw, layer_idx, rank, comm, x, args.x_packet, args.batch,
+                            nullptr, nullptr, nullptr, args.batch->num_seqs, 0, *args.ctx,
+                            *args.state, args.swa_valid_floor, args.is_kv_readonly_replay,
+                            args.skip_compressor, args.pcp_split_active, args.skip_swa_commit,
+                            nullptr, shared, out, ws, exec);
 }
 
 void run_csa2_attention_batched(const DeepSeekV41Config& cfg, const DeepSeekV41Weights& weights,
@@ -845,10 +983,11 @@ void run_csa2_attention_batched(const DeepSeekV41Config& cfg, const DeepSeekV41W
                                 const ExecutionView& exec) {
     const std::int32_t width      = args.positions.ne[0];
     const std::int32_t batch_size = args.positions.ne[1];
-    run_csa2_attention_impl(cfg, weights, lw, layer_idx, rank, comm, x, nullptr, &args.positions,
-                            &args.valid_columns, &args.table_rows, batch_size, width, *args.ctx,
-                            *args.state, args.swa_valid_floor, args.is_kv_readonly_replay, false,
-                            false, false, args.deferred_temp_swa_out, shared, out, ws, exec);
+    run_csa2_attention_impl(cfg, weights, lw, layer_idx, rank, comm, x, args.x_packet, nullptr,
+                            &args.positions, &args.valid_columns, &args.table_rows, batch_size,
+                            width, *args.ctx, *args.state, args.swa_valid_floor,
+                            args.is_kv_readonly_replay, false, false, false,
+                            args.deferred_temp_swa_out, shared, out, ws, exec);
 }
 
 void run_l20_kv_bridge_ragged(const DeepSeekV41Config& cfg, const DeepSeekV41Weights& weights,
@@ -856,10 +995,11 @@ void run_l20_kv_bridge_ragged(const DeepSeekV41Config& cfg, const DeepSeekV41Wei
                               const Tensor& x_l20_normed, const ops::RaggedBatchView& batch,
                               const DeepSeekV41ContextViews& ctx,
                               const ops::StateImageBatchView& state, bool is_kv_readonly_replay,
-                              WorkspaceArena& ws, const ExecutionView& exec) {
-    run_compressor_and_index_keys_impl(cfg, weights, l20.compressor, l20_idx, x_l20_normed, &batch,
-                                       nullptr, nullptr, nullptr, batch.num_seqs, 0, ctx, state,
-                                       is_kv_readonly_replay, ws, exec);
+                              WorkspaceArena& ws, const ExecutionView& exec,
+                              const ops::ActivationPacket* x_packet) {
+    run_compressor_and_index_keys_impl(cfg, weights, l20.compressor, l20_idx, x_l20_normed,
+                                       x_packet, &batch, nullptr, nullptr, nullptr, batch.num_seqs,
+                                       0, ctx, state, is_kv_readonly_replay, ws, exec);
 }
 
 } // namespace ninfer::models::deepseek_v41

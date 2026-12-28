@@ -53,6 +53,16 @@ struct Csa2StepSharedState {
                                                          std::uint32_t local_groups,
                                                          std::int32_t max_tokens);
 
+[[nodiscard]] ops::ActivationPacketPlan
+plan_csa2_input_packet(const DeepSeekV41Config& cfg, const MainLayerWeights& lw,
+                       std::uint32_t layer_idx, bool skip_compressor, std::int32_t min_tokens,
+                       std::int32_t max_tokens);
+
+[[nodiscard]] ops::ActivationPacketPlan
+plan_l20_bridge_input_packet(const DeepSeekV41Config& cfg, const MainLayerWeights& l20,
+                             std::uint32_t l20_idx, std::int32_t min_tokens,
+                             std::int32_t max_tokens);
+
 [[nodiscard]] std::size_t csa2_shared_state_workspace_bytes(const DeepSeekV41Config& cfg,
                                                             std::int32_t max_tokens,
                                                             bool needs_cp_keys);
@@ -82,6 +92,7 @@ struct Csa2RaggedStepArgs {
     bool skip_compressor                   = false; // True on L20 after YoCo pre-compact KV fill
     bool pcp_split_active                  = false; // True when PCP>1 and chunk len >= 128 * pcp_size
     bool skip_swa_commit                   = false;
+    const ops::ActivationPacket* x_packet  = nullptr;
 };
 
 struct Csa2BatchedStepArgs {
@@ -95,6 +106,7 @@ struct Csa2BatchedStepArgs {
     // When non-empty (SpeculativeVerify W > 1), temp_swa is written directly into this
     // persistent per-layer buffer and SWA commit is deferred until Verify Decision!
     ops::Csa2TempSwaBuffer* deferred_temp_swa_out = nullptr;
+    const ops::ActivationPacket* x_packet         = nullptr;
 };
 
 // Executes one main-layer CSA2 attention block: x [H, T] -> out [H, T].
@@ -119,6 +131,7 @@ void run_l20_kv_bridge_ragged(const DeepSeekV41Config& cfg, const DeepSeekV41Wei
                               const Tensor& x_l20_normed, const ops::RaggedBatchView& batch,
                               const DeepSeekV41ContextViews& ctx,
                               const ops::StateImageBatchView& state, bool is_kv_readonly_replay,
-                              WorkspaceArena& ws, const ExecutionView& exec);
+                              WorkspaceArena& ws, const ExecutionView& exec,
+                              const ops::ActivationPacket* x_packet = nullptr);
 
 } // namespace ninfer::models::deepseek_v41

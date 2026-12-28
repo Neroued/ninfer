@@ -8,11 +8,57 @@
 #include "ninfer/ops/residual/mhc.h"
 
 #include <algorithm>
+#include <array>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
 namespace ninfer::models::deepseek_v41 {
 namespace {
+
+ops::ActivationPacketPlan plan_ffn_input_packet(const MoeFfnWeights& mw, std::int32_t min_tokens,
+                                                std::int32_t max_tokens) {
+    const auto& gu = mw.shared.gate_up;
+    if (min_tokens <= 0 || max_tokens <= 0 || gu.weight.qdata == nullptr) { return {}; }
+    const std::array<ops::ActivationConsumerDesc, 1> consumers{{
+        ops::ActivationConsumerDesc{
+            .weight_qtype     = gu.weight.qtype,
+            .weight_layout    = gu.weight.layout,
+            .policy           = gu.policy,
+            .k                = gu.weight.k,
+            .activation_scale = gu.weight.input_scale,
+            .n                = gu.weight.n,
+        },
+    }};
+    return ops::plan_activation_packet(consumers, min_tokens, max_tokens, {.require_bf16 = true});
+}
+
+// One packet is live from an mHC pre/post_pre operation through its matching sub-block.
+// Bind at the persistent frame boundary, outside any sub-block scratch scope.
+struct BlockActivation {
+    std::optional<WorkspaceArena::Scope> storage;
+    ops::ActivationPacketPlan plan{};
+    ops::ActivationPacket packet{};
+
+    void reset() {
+        storage.reset();
+        plan   = {};
+        packet = {};
+    }
+
+    ops::MhcPreOutputs bind(WorkspaceArena& ws, const Tensor& bf16,
+                            const ops::MhcCoefficients& coeffs, ops::ActivationPacketPlan next) {
+        storage.reset();
+        plan   = next;
+        packet = {};
+        if (!plan.packet_bytes) { return {bf16, coeffs, nullptr, nullptr}; }
+        storage.emplace(ws.scope());
+        packet.opaque_storage = ws.alloc_bytes(plan.packet_bytes, 256U);
+        return {plan.requires_bf16 ? bf16 : Tensor{}, coeffs, &packet, &plan};
+    }
+
+    const ops::ActivationPacket* get() const noexcept { return storage ? &packet : nullptr; }
+};
 
 ops::MhcParams make_text_mhc_params(const DeepSeekV41Config& cfg) noexcept {
     const auto& tc = cfg.text;
@@ -210,9 +256,12 @@ std::size_t DeepSeekV41TextExecutor::workspace_bytes(std::int32_t max_tokens,
         ops::mhc_post_mean_norm_workspace_capacity_bytes(mg, 1, max_tokens),
     });
 
+    std::size_t pkt_peak = 0U;
     for (std::uint32_t l = ctx_.stage_layer_begin; l < ctx_.stage_layer_end; ++l) {
         const auto& lw = w_.layers[l];
         if (!lw.loaded) { continue; }
+        pkt_peak = std::max(pkt_peak, plan_csa2_input_packet(cfg_, lw, l, false, 1, max_tokens).packet_bytes);
+        pkt_peak = std::max(pkt_peak, plan_ffn_input_packet(lw.moe, 1, max_tokens).packet_bytes);
         sub_peak = std::max(sub_peak, csa2_layer_workspace_bytes(cfg_, ctx_, lw, l, rank_,
                                                                  max_tokens, max_batch,
                                                                  max_batched_w));
@@ -225,10 +274,14 @@ std::size_t DeepSeekV41TextExecutor::workspace_bytes(std::int32_t max_tokens,
     }
     if (ctx_.owns_l20_kv_bridge && cfg_.text.csa2.decoder_start_layer < w_.layers.size()) {
         const std::uint32_t l20 = cfg_.text.csa2.decoder_start_layer;
+        pkt_peak = std::max(pkt_peak,
+                            plan_l20_bridge_input_packet(cfg_, w_.layers[l20], l20, 1, max_tokens)
+                                .packet_bytes);
         sub_peak = std::max(sub_peak,
                             csa2_layer_workspace_bytes(cfg_, ctx_, w_.layers[l20], l20, rank_,
                                                        max_tokens, max_batch, max_batched_w));
     }
+    if (pkt_peak > 0U) { (void)sa.alloc_bytes(pkt_peak, 256U); }
     (void)sa.alloc_bytes(sub_peak);
     return sa.peak_bytes();
 }
@@ -345,6 +398,7 @@ void DeepSeekV41TextExecutor::run_ragged_layers(
 
     // Track whether `block_in` and `attn_coeff` are already prepared for the current layer `l`.
     bool attn_pre_ready = false;
+    BlockActivation block_act;
 
     // 1. Entry initialization: L0 embedding + 4-type Vision overwrite, OR Form II D bridge import,
     //    OR 2-segment Engram suffix resume, OR PP stage > 0 receive.
@@ -360,16 +414,21 @@ void DeepSeekV41TextExecutor::run_ragged_layers(
                            ffn_coeff.pre, exec);
         attn_pre_ready = false;
     } else if (loop_begin == 0U && w_.owns_embedding) {
-        Tensor emb = ws.alloc_tensor(DType::BF16, {H, cur_T});
-        ops::embedding(in.token_ids, w_.token_embedding, emb, exec);
-        if (in.vision_chunk != nullptr && in.vision_chunk->has_vision_tokens()) {
-            in.vision_chunk->inject(emb, w_.vision_image_start, w_.vision_image_newline,
-                                    w_.vision_image_end, ws, exec);
-        }
         Tensor init_pre = init_pre_mix_.slice(1, 0, cur_T);
-        ops::MhcPreOutputs pre_out{block_in, attn_coeff, nullptr, nullptr};
-        ops::mhc_expand_pre(emb, w_.layers[0].attn_mhc.pre, mhc_params, residual, pre_out, ws, exec,
-                            &init_pre);
+        auto pre_out = block_act.bind(
+            ws, block_in, attn_coeff,
+            plan_csa2_input_packet(cfg_, w_.layers[0], 0U, in.is_kv_readonly_replay, cur_T, cur_T));
+        {
+            auto s_emb = ws.scope();
+            Tensor emb = ws.alloc_tensor(DType::BF16, {H, cur_T});
+            ops::embedding(in.token_ids, w_.token_embedding, emb, exec);
+            if (in.vision_chunk != nullptr && in.vision_chunk->has_vision_tokens()) {
+                in.vision_chunk->inject(emb, w_.vision_image_start, w_.vision_image_newline,
+                                        w_.vision_image_end, ws, exec);
+            }
+            ops::mhc_expand_pre(emb, w_.layers[0].attn_mhc.pre, mhc_params, residual, pre_out, ws,
+                                exec, &init_pre);
+        }
         attn_pre_ready = true;
     } else if (in.external_residual_in.data != nullptr && in.external_pre_mix_in.data != nullptr) {
         copy_bytes_async(residual.memory_span(), in.external_residual_in.const_memory_span(), exec);
@@ -383,13 +442,18 @@ void DeepSeekV41TextExecutor::run_ragged_layers(
     // Helper: run L20 kv_bridge on full encoder tokens T_enc, then compact residual/pre_mix to T_dec.
     // Returns false if dec_T == 0 (after participating in L20..39 as zero-source when needed).
     auto apply_yoco_compaction = [&]() -> bool {
+        block_act.reset();
         if (!in.is_kv_readonly_replay && dec_start < w_.layers.size() &&
             w_.layers[dec_start].loaded) {
-            ops::MhcPreOutputs l20_pre{block_in, attn_coeff, nullptr, nullptr};
+            auto s_br = ws.scope();
+            BlockActivation br_act;
+            auto l20_pre = br_act.bind(
+                ws, block_in, attn_coeff,
+                plan_l20_bridge_input_packet(cfg_, w_.layers[dec_start], dec_start, cur_T, cur_T));
             ops::mhc_pre(residual, w_.layers[dec_start].attn_mhc.pre, mhc_params, l20_pre, ws, exec,
                          &ffn_coeff.pre);
             run_l20_kv_bridge_ragged(cfg_, w_, w_.layers[dec_start], dec_start, block_in, cur_batch,
-                                     *in.ctx, cur_state, false, ws, exec);
+                                     *in.ctx, cur_state, false, ws, exec, br_act.get());
         }
         skip_l20_compressor = true;
 
@@ -445,6 +509,7 @@ void DeepSeekV41TextExecutor::run_ragged_layers(
 
         // 2a. Engram injection (L1 / L14): strictly breaks mhc_post_pre fusion!
         if (lw.engram.present) {
+            block_act.reset();
             const auto slot = lw.engram.engram_slot;
             if (slot < in.engram.staged_rows.size() &&
                 in.engram.staged_rows[slot].data != nullptr) {
@@ -455,8 +520,11 @@ void DeepSeekV41TextExecutor::run_ragged_layers(
         }
 
         // 2b. If mhc_pre was not fused from previous layer's mhc_post_pre, run it now.
+        const bool skip_comp_l = (l == dec_start && skip_l20_compressor) || in.is_kv_readonly_replay;
         if (!attn_pre_ready) {
-            ops::MhcPreOutputs pre_out{block_in, attn_coeff, nullptr, nullptr};
+            auto pre_out = block_act.bind(
+                ws, block_in, attn_coeff,
+                plan_csa2_input_packet(cfg_, lw, l, skip_comp_l, cur_T, cur_T));
             ops::mhc_pre(residual, lw.attn_mhc.pre, mhc_params, pre_out, ws, exec, &ffn_coeff.pre);
             attn_pre_ready = true;
         }
@@ -477,12 +545,14 @@ void DeepSeekV41TextExecutor::run_ragged_layers(
         csa_args.is_kv_readonly_replay = in.is_kv_readonly_replay;
         csa_args.skip_compressor       = (l == dec_start && skip_l20_compressor);
         csa_args.pcp_split_active      = in.pcp_split_active && !is_decoder_layer;
+        csa_args.x_packet              = block_act.get();
         run_csa2_attention_ragged(cfg_, w_, lw, l, rank_, comm_, block_in, csa_args, csa2_shared,
                                   block_out, ws, exec);
 
         // 2d. Attention -> FFN mhc_post_pre (interleaved pre_mix = &attn_coeff.pre)
         {
-            ops::MhcPreOutputs ffn_pre_out{block_in, ffn_coeff, nullptr, nullptr};
+            auto ffn_pre_out = block_act.bind(ws, block_in, ffn_coeff,
+                                              plan_ffn_input_packet(lw.moe, cur_T, cur_T));
             ops::MhcPostPreOptions mopts{};
             mopts.external_pre_mix = &attn_coeff.pre;
             ops::mhc_post_pre(residual, block_out, attn_coeff, lw.ffn_mhc.pre, mhc_params, residual,
@@ -507,6 +577,7 @@ void DeepSeekV41TextExecutor::run_ragged_layers(
         mdisp.ep_input_replicated = sharing_.fully_replicated;
         mdisp.graph_capture_mode  = in.graph_capture_mode;
         mdisp.zero_source         = false;
+        mdisp.hidden_packet       = block_act.get();
         mdisp.split_shared_output = use_split_shared ? &shared_out : nullptr;
         mdisp.image_token_mask    = cur_image_mask;
         run_moe_ffn(cfg_, lw.moe, mdisp, block_in, {}, block_out, ws, exec);
@@ -520,6 +591,7 @@ void DeepSeekV41TextExecutor::run_ragged_layers(
             (!is_last_in_loop && (l + 1U) < w_.layers.size() && w_.layers[l + 1U].engram.present);
 
         if (is_last_in_loop) {
+            block_act.reset();
             if (is_prefix) {
                 // Save (residual, ffn_coeff.pre) into ResidualContinuation for Segment 1 (L14..39).
                 if (cont_out == nullptr) {
@@ -535,11 +607,17 @@ void DeepSeekV41TextExecutor::run_ragged_layers(
                 ops::mhc_post(residual, block_out, ffn_coeff, residual, exec, aux_shared);
                 if (ctx_.owns_l20_kv_bridge && dec_start < w_.layers.size() &&
                     w_.layers[dec_start].loaded && !in.is_kv_readonly_replay) {
-                    ops::MhcPreOutputs l20_pre{block_in, attn_coeff, nullptr, nullptr};
+                    auto s_br = ws.scope();
+                    BlockActivation br_act;
+                    auto l20_pre = br_act.bind(
+                        ws, block_in, attn_coeff,
+                        plan_l20_bridge_input_packet(cfg_, w_.layers[dec_start], dec_start, cur_T,
+                                                     cur_T));
                     ops::mhc_pre(residual, w_.layers[dec_start].attn_mhc.pre, mhc_params, l20_pre,
                                  ws, exec, &ffn_coeff.pre);
                     run_l20_kv_bridge_ragged(cfg_, w_, w_.layers[dec_start], dec_start, block_in,
-                                             cur_batch, *in.ctx, cur_state, false, ws, exec);
+                                             cur_batch, *in.ctx, cur_state, false, ws, exec,
+                                             br_act.get());
                 }
                 export_bridge_rows(cfg_, ctx_.bridge_row_bytes, residual, ffn_coeff.pre,
                                    in.bridge_ranges, in.bridge_arena, exec);
@@ -567,6 +645,7 @@ void DeepSeekV41TextExecutor::run_ragged_layers(
 
         // Not last in loop: check CED L19 -> L20 YoCo compaction boundary!
         if (is_ced_boundary && in.compact != nullptr && in.compact->active) {
+            block_act.reset();
             ops::mhc_post(residual, block_out, ffn_coeff, residual, exec, aux_shared);
             if (!apply_yoco_compaction()) { return; }
             continue;
@@ -575,6 +654,7 @@ void DeepSeekV41TextExecutor::run_ragged_layers(
         // Standard transition l -> l + 1:
         if (next_has_engram) {
             // Break mhc_post_pre before Engram layers (L1, L14).
+            block_act.reset();
             ops::mhc_post(residual, block_out, ffn_coeff, residual, exec, aux_shared);
             attn_pre_ready = false;
         } else {
@@ -589,7 +669,12 @@ void DeepSeekV41TextExecutor::run_ragged_layers(
                 tap_view = in.dspark_features_out.slice(0, static_cast<std::int32_t>(tap_slot) * H,
                                                         H);
             }
-            ops::MhcPreOutputs next_pre_out{block_in, attn_coeff, nullptr, nullptr};
+            const bool next_skip_comp =
+                (next_l == dec_start && skip_l20_compressor) || in.is_kv_readonly_replay;
+            auto next_pre_out = block_act.bind(
+                ws, block_in, attn_coeff,
+                plan_csa2_input_packet(cfg_, w_.layers[next_l], next_l, next_skip_comp, cur_T,
+                                       cur_T));
             ops::MhcPostPreOptions mopts{};
             mopts.mean_tap         = (tap_view.data != nullptr) ? &tap_view : nullptr;
             mopts.aux_block_output = aux_shared;
@@ -675,6 +760,7 @@ void DeepSeekV41TextExecutor::run_batched_layers(
         allocate_csa2_shared_state(cfg_, T, B, W, rank_.kv_cp.size > 1U, ws);
 
     bool attn_pre_ready = false;
+    BlockActivation block_act;
 
     if (is_suffix) {
         if (cont_in == nullptr) {
@@ -684,12 +770,16 @@ void DeepSeekV41TextExecutor::run_batched_layers(
         copy_bytes_async(ffn_coeff.pre.memory_span(), cont_in->pre_mix.const_memory_span(), exec);
         attn_pre_ready = false;
     } else if (begin_layer == 0U && w_.owns_embedding) {
-        Tensor emb = ws.alloc_tensor(DType::BF16, {H, T});
-        ops::embedding(in.token_ids.view({T}), w_.token_embedding, emb, exec);
         Tensor init_pre = init_pre_mix_.slice(1, 0, T);
-        ops::MhcPreOutputs pre_out{block_in, attn_coeff, nullptr, nullptr};
-        ops::mhc_expand_pre(emb, w_.layers[0].attn_mhc.pre, mhc_params, residual, pre_out, ws, exec,
-                            &init_pre);
+        auto pre_out    = block_act.bind(
+            ws, block_in, attn_coeff, plan_csa2_input_packet(cfg_, w_.layers[0], 0U, false, T, T));
+        {
+            auto s_emb = ws.scope();
+            Tensor emb = ws.alloc_tensor(DType::BF16, {H, T});
+            ops::embedding(in.token_ids.view({T}), w_.token_embedding, emb, exec);
+            ops::mhc_expand_pre(emb, w_.layers[0].attn_mhc.pre, mhc_params, residual, pre_out, ws,
+                                exec, &init_pre);
+        }
         attn_pre_ready = true;
     } else if (in.external_residual_in.data != nullptr && in.external_pre_mix_in.data != nullptr) {
         copy_bytes_async(residual.memory_span(), in.external_residual_in.const_memory_span(), exec);
@@ -707,6 +797,7 @@ void DeepSeekV41TextExecutor::run_batched_layers(
         if (!lw.loaded || lw.kv_bridge_only) { continue; }
 
         if (lw.engram.present) {
+            block_act.reset();
             const auto slot = lw.engram.engram_slot;
             if (slot < in.engram.staged_rows.size() &&
                 in.engram.staged_rows[slot].data != nullptr) {
@@ -717,7 +808,8 @@ void DeepSeekV41TextExecutor::run_batched_layers(
         }
 
         if (!attn_pre_ready) {
-            ops::MhcPreOutputs pre_out{block_in, attn_coeff, nullptr, nullptr};
+            auto pre_out = block_act.bind(
+                ws, block_in, attn_coeff, plan_csa2_input_packet(cfg_, lw, l, false, T, T));
             ops::mhc_pre(residual, lw.attn_mhc.pre, mhc_params, pre_out, ws, exec, &ffn_coeff.pre);
             attn_pre_ready = true;
         }
@@ -746,11 +838,13 @@ void DeepSeekV41TextExecutor::run_batched_layers(
         csa_args.swa_valid_floor       = floor_ptr;
         csa_args.is_kv_readonly_replay = false;
         csa_args.deferred_temp_swa_out = deferred_swa;
+        csa_args.x_packet              = block_act.get();
         run_csa2_attention_batched(cfg_, w_, lw, l, rank_, comm_, block_in, csa_args, csa2_shared,
                                    block_out, ws, exec);
 
         {
-            ops::MhcPreOutputs ffn_pre_out{block_in, ffn_coeff, nullptr, nullptr};
+            auto ffn_pre_out =
+                block_act.bind(ws, block_in, ffn_coeff, plan_ffn_input_packet(lw.moe, T, T));
             ops::MhcPostPreOptions mopts{};
             mopts.external_pre_mix = &attn_coeff.pre;
             ops::mhc_post_pre(residual, block_out, attn_coeff, lw.ffn_mhc.pre, mhc_params, residual,
@@ -775,6 +869,7 @@ void DeepSeekV41TextExecutor::run_batched_layers(
         mdisp.ep_input_replicated = sharing_.fully_replicated;
         mdisp.graph_capture_mode  = in.graph_capture_mode;
         mdisp.zero_source         = false;
+        mdisp.hidden_packet       = block_act.get();
         mdisp.split_shared_output = use_split_shared ? &shared_out : nullptr;
         run_moe_ffn(cfg_, lw.moe, mdisp, block_in, validity, block_out, ws, exec);
 
@@ -784,6 +879,7 @@ void DeepSeekV41TextExecutor::run_batched_layers(
             (!is_last_in_loop && (l + 1U) < w_.layers.size() && w_.layers[l + 1U].engram.present);
 
         if (is_last_in_loop) {
+            block_act.reset();
             if (is_prefix) {
                 if (cont_out == nullptr) {
                     throw std::invalid_argument(
@@ -813,6 +909,7 @@ void DeepSeekV41TextExecutor::run_batched_layers(
         }
 
         if (next_has_engram) {
+            block_act.reset();
             ops::mhc_post(residual, block_out, ffn_coeff, residual, exec, aux_shared);
             attn_pre_ready = false;
         } else {
@@ -826,7 +923,9 @@ void DeepSeekV41TextExecutor::run_batched_layers(
                 tap_view = in.dspark_features_out.slice(0, static_cast<std::int32_t>(tap_slot) * H,
                                                         H);
             }
-            ops::MhcPreOutputs next_pre_out{block_in, attn_coeff, nullptr, nullptr};
+            auto next_pre_out = block_act.bind(
+                ws, block_in, attn_coeff,
+                plan_csa2_input_packet(cfg_, w_.layers[next_l], next_l, false, T, T));
             ops::MhcPostPreOptions mopts{};
             mopts.mean_tap         = (tap_view.data != nullptr) ? &tap_view : nullptr;
             mopts.aux_block_output = aux_shared;

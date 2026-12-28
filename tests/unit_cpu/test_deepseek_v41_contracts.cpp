@@ -10,6 +10,7 @@
 #include "common/testing/moe/reference.h"
 #include "common/testing/residual/engram_reference.h"
 #include "common/testing/residual/mhc_reference.h"
+#include "common/speculative_config.h"
 #include "deepseek_v41/config.h"
 #include "deepseek_v41/context_schema.h"
 #include "deepseek_v41/engram_hasher.h"
@@ -2237,4 +2238,52 @@ TEST_CASE("dsv41 model: live Spark EXL3 artifact config, sharding & context smok
     REQUIRE(lay.compiled.paged_tracks.size() == 1U);
     CHECK(lay.compiled.paged_tracks[0].stride_bytes == 28672U);
     CHECK(lay.local_swa_ring_slots == 67U);
+}
+
+TEST_CASE("models common: resolve_speculative_config validates symmetrically across all kinds") {
+    using models::common::SpeculativeCapability;
+    using models::common::resolve_speculative_config;
+    using model::SpeculativeKind;
+
+    const std::array<SpeculativeCapability, 2> mtp_dflash{{
+        {SpeculativeKind::Mtp, true, 3U, 0U},
+        {SpeculativeKind::DFlash, false, 7U, 0U},
+    }};
+    const std::array<SpeculativeCapability, 1> dspark_only{{
+        {SpeculativeKind::DSpark, true, 5U, 5U},
+    }};
+
+    // None clears draft_tokens regardless of capabilities.
+    auto kind = SpeculativeKind::None;
+    std::uint32_t drafts = 4U;
+    resolve_speculative_config("TestModel", kind, drafts, dspark_only);
+    CHECK(drafts == 0U);
+
+    // Supported & present fills default draft_tokens when 0 and respects max bound.
+    kind   = SpeculativeKind::DSpark;
+    drafts = 0U;
+    resolve_speculative_config("TestModel", kind, drafts, dspark_only);
+    CHECK(drafts == 5U);
+
+    drafts = 6U;
+    CHECK_THROWS_AS(resolve_speculative_config("TestModel", kind, drafts, dspark_only),
+                    std::invalid_argument);
+
+    // Supported in model family but absent from artifact fails closed.
+    kind   = SpeculativeKind::DFlash;
+    drafts = 0U;
+    CHECK_THROWS_AS(resolve_speculative_config("TestModel", kind, drafts, mtp_dflash),
+                    std::invalid_argument);
+
+    // Undeclared speculative kind fails closed symmetrically in both directions.
+    kind   = SpeculativeKind::DSpark;
+    drafts = 5U;
+    CHECK_THROWS_AS(resolve_speculative_config("TestModel", kind, drafts, mtp_dflash),
+                    std::invalid_argument);
+
+    for (auto bad : {SpeculativeKind::Mtp, SpeculativeKind::DFlash}) {
+        drafts = 3U;
+        CHECK_THROWS_AS(resolve_speculative_config("TestModel", bad, drafts, dspark_only),
+                        std::invalid_argument);
+    }
 }

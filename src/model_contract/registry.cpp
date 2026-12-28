@@ -59,6 +59,7 @@ SpeculativeKind parse_speculative_kind(std::string_view s) {
     if (s == "none") return SpeculativeKind::None;
     if (s == "mtp") return SpeculativeKind::Mtp;
     if (s == "dflash") return SpeculativeKind::DFlash;
+    if (s == "dspark") return SpeculativeKind::DSpark;
     throw std::invalid_argument("unknown speculative mode: " + std::string(s));
 }
 
@@ -78,6 +79,7 @@ std::string_view speculative_kind_name(SpeculativeKind kind) noexcept {
         case SpeculativeKind::None: return "none";
         case SpeculativeKind::Mtp: return "mtp";
         case SpeculativeKind::DFlash: return "dflash";
+        case SpeculativeKind::DSpark: return "dspark";
     }
     return "none";
 }

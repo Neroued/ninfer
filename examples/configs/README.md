@@ -39,8 +39,9 @@ For `ninfer-router`:
 1. **Precedence**: `--config <serve.toml>` < `--deployment <topology.toml>` < explicit CLI flags.
 2. **Strict schema**: Unknown keys in any section fail fast during startup and `--dry-run`.
 3. **Canonical enum names**:
-   - `[model].speculative`: `"none"` | `"mtp"` | `"dflash"` (when `"dflash"` is selected, the
-     loader automatically dispatches DFlash1 vs causal DFlash2 from the `.ninfer` artifact).
+   - `[model].speculative`: `"none"` | `"mtp"` | `"dflash"` | `"dspark"` (when `"dflash"` is
+     selected, the loader automatically dispatches DFlash1 vs causal DFlash2 from the `.ninfer`
+     artifact).
    - `[model].proposal_head`: `"dedicated"` | `"main"`.
    - `[model].kv_quant`: `"fp8"` | `"bf16"` | `"int8"` | `"nvfp4"` | `"k8v4"`.
    - `[model].ngram_placement`: `"auto"` | `"device"` | `"host"` | `"disk"`.

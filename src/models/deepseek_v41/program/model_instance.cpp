@@ -129,7 +129,7 @@ void DeepSeekV41InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) 
                                   : 0U;
     runtime_desc.graph_enabled = config.enable_graph;
     runtime_desc.speculative_enabled =
-        (config.speculative != model::SpeculativeKind::None && config.draft_tokens > 0U &&
+        (config.speculative == model::SpeculativeKind::DSpark && config.draft_tokens > 0U &&
          dspark_exec != nullptr && !dspark_exec->light_swa_only());
     runtime_desc.draft_tokens        = runtime_desc.speculative_enabled ? config.draft_tokens : 0U;
     runtime_desc.enable_prefix_cache = config.enable_prefix_cache;

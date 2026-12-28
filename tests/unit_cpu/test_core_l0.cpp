@@ -242,6 +242,24 @@ TEST_CASE("L0 obs::RollingWindow and pretty formatters avoid ugly abbreviations"
     const auto bdoc = json::Doc::parse(obs::encode_boot_report_json(br));
     CHECK(bdoc.root().at("schema_version").as_u64() == 3U);
     CHECK(bdoc.root().ptr("/model/speculative_mode").as_string() == "dflash");
+    CHECK(bdoc.root().ptr("/memory/kv_capacity_tokens_total_peak").as_u64() == 822543U);
+
+    // Multi-replica DP > 1 clarifies both total instance KV pool and per-replica capacity.
+    obs::BootReport br_dp = br;
+    br_dp.dp_size                        = 8;
+    br_dp.max_batch_size                 = 32;
+    br_dp.kv_capacity_tokens_peak        = 16634880;
+    br_dp.kv_capacity_tokens_at_max_batch = 16573440;
+    br_dp.max_state_slots_peak           = 8664;
+    const std::string card_dp = obs::format_boot_summary_pretty(br_dp);
+    CHECK(card_dp.find("256 (32/rep)") != std::string::npos);
+    CHECK(card_dp.find("133,079,040") != std::string::npos);
+    CHECK(card_dp.find("total across 8 DP replicas") != std::string::npos);
+    CHECK(card_dp.find("Per-Replica: 16,634,880") != std::string::npos);
+    const auto bdoc_dp = json::Doc::parse(obs::encode_boot_report_json(br_dp));
+    CHECK(bdoc_dp.root().ptr("/memory/kv_capacity_tokens_peak").as_u64() == 16634880U);
+    CHECK(bdoc_dp.root().ptr("/memory/kv_capacity_tokens_total_peak").as_u64() == 133079040ULL);
+    CHECK(bdoc_dp.root().ptr("/memory/kv_capacity_tokens_total_at_max_batch").as_u64() == 132587520ULL);
 
     obs::HeartbeatSnapshot hb{};
     hb.running_requests    = 8;

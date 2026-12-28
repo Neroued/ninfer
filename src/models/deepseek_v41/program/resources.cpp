@@ -1,5 +1,6 @@
 #include "deepseek_v41/program/internal.h"
 #include "common/graph_warmup.h"
+#include "common/speculative_config.h"
 #include "deepseek_v41/execution/ffn.h"
 
 #include "ninfer/artifact/reader.h"
@@ -268,29 +269,21 @@ DeepSeekV41InstanceState::DeepSeekV41InstanceState(model::ModelLoadOptions opt)
                                 config.pd_handoff_mode == model::PdHandoffMode::EncoderBridge);
     const bool full_p_role   = (config.serving_role == ServingRole::PrefillOnly && !enc_only_p);
 
-    // Speculative mode handling: DSpark is activated by DFlash or Mtp when present (and never on Form II P).
-    if (config.speculative != model::SpeculativeKind::None) {
-        if (!model_cfg.dspark.present || model_cfg.dspark.num_layers == 0U) {
-            throw std::invalid_argument(
-                "DeepSeekV41Instance: speculative decoding requested but artifact has no dspark component");
-        }
-        if (enc_only_p) {
-            config.speculative  = model::SpeculativeKind::None;
-            config.draft_tokens = 0U;
-        } else {
-            if (config.draft_tokens == 0U) { config.draft_tokens = model_cfg.dspark.block_size; }
-            if (config.draft_tokens > model_cfg.dspark.block_size) {
-                throw std::invalid_argument(
-                    "DeepSeekV41Instance: --draft-tokens exceeds DSpark block_size (" +
-                    std::to_string(model_cfg.dspark.block_size) + ")");
-            }
-        }
-    } else {
+    // Validate and resolve speculative backend symmetrically against declared capabilities.
+    const std::array<common::SpeculativeCapability, 1> spec_caps{{
+        {model::SpeculativeKind::DSpark,
+         model_cfg.dspark.present && model_cfg.dspark.num_layers > 0U,
+         model_cfg.dspark.block_size, model_cfg.dspark.block_size},
+    }};
+    common::resolve_speculative_config("DeepSeekV41Instance", config.speculative,
+                                       config.draft_tokens, spec_caps);
+    if (enc_only_p) {
+        config.speculative  = model::SpeculativeKind::None;
         config.draft_tokens = 0U;
     }
 
     const bool enable_dspark_spec =
-        (config.speculative != model::SpeculativeKind::None && config.draft_tokens > 0U);
+        (config.speculative == model::SpeculativeKind::DSpark && config.draft_tokens > 0U);
     const bool enable_dspark_light = full_p_role && model_cfg.dspark.present;
     const bool load_dspark_any     = enable_dspark_spec || enable_dspark_light;
     has_full_dspark                = enable_dspark_spec;

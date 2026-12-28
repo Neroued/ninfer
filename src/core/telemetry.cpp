@@ -202,9 +202,16 @@ std::string format_boot_summary_pretty(const BootReport& r) {
     if (r.offload_moe_enabled) rt2 += "  |  OffloadMoE: on";
     rows.push_back(std::move(rt2));
 
-    rows.push_back("Limits      MaxBatch: " + format_commas_u64(r.max_batch_size) +
-                   "  |  MaxContext: " + format_commas_u64(r.max_context_tokens) +
-                   "  |  PrefillChunk: " + format_commas_u64(r.prefill_chunk_tokens));
+    std::string lim = "Limits      MaxBatch: ";
+    if (r.dp_size > 1U) {
+        lim += format_commas_u64(static_cast<std::uint64_t>(r.max_batch_size) * r.dp_size) +
+               " (" + format_commas_u64(r.max_batch_size) + "/rep)";
+    } else {
+        lim += format_commas_u64(r.max_batch_size);
+    }
+    lim += "  |  MaxContext: " + format_commas_u64(r.max_context_tokens) +
+           "  |  PrefillChunk: " + format_commas_u64(r.prefill_chunk_tokens);
+    rows.push_back(std::move(lim));
 
     const std::size_t ws_aux_bytes =
         r.device_workspace_bytes + r.device_aux_bytes + r.device_vision_pool_bytes;
@@ -223,14 +230,34 @@ std::string format_boot_summary_pretty(const BootReport& r) {
     if (r.host_arena_bytes > 0U) mem2 += "  |  HostArena: " + format_gib(r.host_arena_bytes);
     rows.push_back(std::move(mem2));
 
-    std::string cap =
-        "Capacity    KV Pool: " + format_commas_u64(r.kv_capacity_tokens_peak) +
-        " tokens (peak) / " + format_commas_u64(r.kv_capacity_tokens_at_max_batch) +
-        " tokens (at MaxBatch)";
-    if (r.max_state_slots_peak > 0U) {
-        cap += "  |  StateSlots: " + format_commas_u64(r.max_state_slots_peak);
+    if (r.dp_size > 1U) {
+        const std::uint64_t dp = r.dp_size;
+        rows.push_back(
+            "Capacity    KV Pool: " +
+            format_commas_u64(static_cast<std::uint64_t>(r.kv_capacity_tokens_peak) * dp) +
+            " tokens (peak) / " +
+            format_commas_u64(static_cast<std::uint64_t>(r.kv_capacity_tokens_at_max_batch) * dp) +
+            " tokens (at MaxBatch)  [total across " + std::to_string(dp) + " DP replicas]");
+        std::string cap_rep =
+            "            Per-Replica: " + format_commas_u64(r.kv_capacity_tokens_peak) +
+            " tokens (peak) / " + format_commas_u64(r.kv_capacity_tokens_at_max_batch) +
+            " tokens (at MaxBatch)";
+        if (r.max_state_slots_peak > 0U) {
+            cap_rep += "  |  StateSlots: " + format_commas_u64(r.max_state_slots_peak) + " (" +
+                       format_commas_u64(static_cast<std::uint64_t>(r.max_state_slots_peak) * dp) +
+                       " total)";
+        }
+        rows.push_back(std::move(cap_rep));
+    } else {
+        std::string cap =
+            "Capacity    KV Pool: " + format_commas_u64(r.kv_capacity_tokens_peak) +
+            " tokens (peak) / " + format_commas_u64(r.kv_capacity_tokens_at_max_batch) +
+            " tokens (at MaxBatch)";
+        if (r.max_state_slots_peak > 0U) {
+            cap += "  |  StateSlots: " + format_commas_u64(r.max_state_slots_peak);
+        }
+        rows.push_back(std::move(cap));
     }
-    rows.push_back(std::move(cap));
 
     if (r.pd_enabled) {
         std::string pd_line = "PD          Role: " +
@@ -425,10 +452,15 @@ void write_boot_report_json(json::Writer& w, const BootReport& r) {
     w.val_u64(r.host_pinned_bytes);
     w.key("host_free_post_boot_bytes");
     w.val_u64(r.host_free_post_boot_bytes);
+    const std::uint64_t dp_mult = std::max<std::uint64_t>(1U, r.dp_size);
     w.key("kv_capacity_tokens_peak");
     w.val_u64(r.kv_capacity_tokens_peak);
     w.key("kv_capacity_tokens_at_max_batch");
     w.val_u64(r.kv_capacity_tokens_at_max_batch);
+    w.key("kv_capacity_tokens_total_peak");
+    w.val_u64(static_cast<std::uint64_t>(r.kv_capacity_tokens_peak) * dp_mult);
+    w.key("kv_capacity_tokens_total_at_max_batch");
+    w.val_u64(static_cast<std::uint64_t>(r.kv_capacity_tokens_at_max_batch) * dp_mult);
     w.key("max_state_slots_peak");
     w.val_u64(r.max_state_slots_peak);
     w.end_obj();

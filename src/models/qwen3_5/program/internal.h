@@ -51,7 +51,7 @@ inline constexpr common::GraphCapturePolicy kGraphPolicy{
     .segmented_offload           = true,
     .zero_source_vocab_verify    = true,
     .zero_source_ep_mtp_head     = true,
-    .zero_source_dflash_proposal = true,
+    .zero_source_vtp_proposal    = true,
 };
 
 using common::align_up;

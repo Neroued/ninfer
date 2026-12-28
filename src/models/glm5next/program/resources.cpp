@@ -1,6 +1,7 @@
 #include "glm5next/program/internal.h"
 #include "glm5next/execution/ffn.h"
 #include "common/graph_warmup.h"
+#include "common/speculative_config.h"
 
 #include "ninfer/artifact/reader.h"
 #include "ninfer/core/log.h"
@@ -117,22 +118,13 @@ Glm5NextInstanceState::Glm5NextInstanceState(model::ModelLoadOptions opt)
     model::validate_stage_layers(config.parallel.stage_layers, config.parallel.pp_size,
                                  model_cfg.text.num_hidden_layers());
 
-    // Fail-fast on requested speculative/proposal capabilities missing from artifact.
-    if (config.speculative == model::SpeculativeKind::Mtp && !model_cfg.mtp.present) {
-        throw std::invalid_argument(
-            "Glm5NextInstance: --spec mtp requested but artifact has no mtp component");
-    }
-    if (config.speculative == model::SpeculativeKind::DFlash && !model_cfg.dflash.present) {
-        throw std::invalid_argument(
-            "Glm5NextInstance: --spec dflash requested but artifact has no dflash2 component");
-    }
-    if (config.speculative == model::SpeculativeKind::Mtp && config.draft_tokens == 0U) {
-        config.draft_tokens = 3U;
-    }
-    if (config.speculative == model::SpeculativeKind::DFlash && config.draft_tokens == 0U) {
-        config.draft_tokens = 7U;
-    }
-    if (config.speculative == model::SpeculativeKind::None) { config.draft_tokens = 0U; }
+    // Validate and resolve speculative backend symmetrically against declared capabilities.
+    const std::array<common::SpeculativeCapability, 2> spec_caps{{
+        {model::SpeculativeKind::Mtp, model_cfg.mtp.present, 3U, 0U},
+        {model::SpeculativeKind::DFlash, model_cfg.dflash.present, 7U, 0U},
+    }};
+    common::resolve_speculative_config("Glm5NextInstance", config.speculative, config.draft_tokens,
+                                       spec_caps);
 
     const auto& rid          = topo.rank(config.rank);
     const bool enable_mtp    = (config.speculative == model::SpeculativeKind::Mtp);
@@ -302,7 +294,7 @@ Glm5NextInstanceState::Glm5NextInstanceState(model::ModelLoadOptions opt)
     graph_suite.set_max_entries(dev_ctx.properties().max_graph_executables);
     graph_suite.set_eager_light_heads(dev_ctx.properties().prefer_eager_light_heads);
     const common::GraphCapturePolicy policy{
-        .zero_source_dflash_proposal = true,
+        .zero_source_vtp_proposal = true,
         .inline_spec_decision        = inline_spec_decision(),
     };
     const auto local_layers = static_cast<std::uint32_t>(weights.layers.size());

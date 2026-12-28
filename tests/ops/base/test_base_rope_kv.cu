@@ -1652,3 +1652,165 @@ TEST_CASE("kv_cache: context_kv_materialize Prefill MMA (BT=16/32/64, BF16/Q8/FP
         CHECK(arena.verify_guards());
     }
 }
+
+TEST_CASE("rope: D=512 Hq=64 rotary_offset=448 R=64 inverse and pos=1048575 exact accuracy") {
+    DeviceContext dev(0);
+    const auto exec = dev.compute_view();
+    const int id    = dev.device_id();
+    constexpr int D = 512, Hq = 64, R = 64, Off = 448;
+
+    const auto freq = make_host_f32(R / 2, 1201, 0.7F);
+    DeviceBuffer df(id, static_cast<std::size_t>(R / 2) * 4);
+    h2d_sync(df.data(), freq.data(), df.size());
+    Tensor tf(df.span(), DType::FP32, {R / 2});
+
+    for (int T : {1, 6, 16, 64, 256}) {
+        std::vector<int> pos(T);
+        for (int t = 0; t < T; ++t) { pos[t] = 1048575 - t * 97; }
+        DeviceBuffer dp(id, static_cast<std::size_t>(T) * 4);
+        h2d_sync(dp.data(), pos.data(), dp.size());
+        Tensor tp(dp.span(), DType::I32, {T});
+
+        auto init_q = make_host_bf16(static_cast<std::size_t>(T) * Hq * D, 1300 + T, 0.7F);
+        // Poison untouched [0..447] with quiet NaN sentinel on head 0 to prove zero touch!
+        for (int t = 0; t < T; ++t) {
+            for (int d = 0; d < Off; ++d) {
+                init_q[(static_cast<std::size_t>(t) * Hq) * D + d] = 0x7f81U;
+            }
+        }
+        DeviceBuffer dq(id, init_q.size() * 2);
+        Tensor q(dq.span(), DType::BF16, {D, Hq, T});
+
+        for (auto layout : {RopeLayout::Interleaved, RopeLayout::SplitHalf}) {
+            for (bool inverse : {false, true}) {
+                for (bool custom_freq : {false, true}) {
+                    INFO("T=" << T << " layout=" << int(layout) << " inv=" << inverse
+                              << " custom=" << custom_freq);
+                    RopeSpec spec{};
+                    spec.rotary_dim    = R;
+                    spec.rotary_offset = Off;
+                    spec.theta         = 1000000.0F;
+                    spec.layout        = layout;
+                    spec.inverse       = inverse;
+                    spec.inv_freq      = custom_freq ? &tf : nullptr;
+
+                    h2d_sync(q.data, init_q.data(), init_q.size() * 2);
+                    rope(tp, spec, q, exec);
+                    dev.synchronize();
+
+                    std::vector<std::uint16_t> got(init_q.size());
+                    CUDA_CHECK(cudaMemcpy(got.data(), q.data, got.size() * 2,
+                                          cudaMemcpyDeviceToHost));
+                    std::vector<double> ref;
+                    reference_rope_f64(init_q, pos, 1, D, Hq, T, spec,
+                                       custom_freq ? &freq : nullptr, ref);
+
+                    double max_abs = 0.0;
+                    for (std::size_t i = 0; i < init_q.size(); ++i) {
+                        const int col = static_cast<int>(i % D);
+                        if (col < Off || col >= Off + R) {
+                            REQUIRE(got[i] == init_q[i]);
+                        } else {
+                            const double err = std::abs(bf16_bits_to_float(got[i]) - ref[i]);
+                            max_abs          = std::max(max_abs, err);
+                            REQUIRE(err <= 0.003907 * std::abs(ref[i]) + 5.0e-6);
+                        }
+                    }
+                    CHECK(max_abs < 0.004);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE("kv_cache_append: >4GiB 64-bit PageOffset256 arena offsets") {
+    DeviceContext dev(0);
+    const int dev0   = dev.device_id();
+    const auto exec  = dev.compute_view();
+    constexpr std::size_t kBaseOff = (1ULL << 32) + (1ULL << 31) + (16ULL << 20); // > 6 GiB
+
+    for (const auto q : {context::KvQuantFormat::Fp8Group128Ue8m0, context::KvQuantFormat::None}) {
+        const int d = 128, hkv = 2, num_layers = 2, layer_idx = 1;
+        const std::uint32_t bt = 16, max_pages = 2;
+        const std::vector<std::int32_t> h_cu = {0, 3, 5};
+        const std::vector<std::int32_t> h_row = {0, 1};
+        const std::vector<std::int32_t> h_pos = {2, 17, 30, 5, 22};
+        const int num_seqs = 2, total_tokens = 5;
+
+        auto h_k = make_host_bf16(static_cast<std::size_t>(d) * hkv * total_tokens, 9101ULL, 1.0F);
+        auto h_v = make_host_bf16(static_cast<std::size_t>(d) * hkv * total_tokens, 9202ULL, 1.0F);
+        DeviceBuffer dk(dev0, h_k.size() * 2), dv(dev0, h_v.size() * 2);
+        DeviceBuffer dcu(dev0, h_cu.size() * 4), drow(dev0, h_row.size() * 4),
+            dpos(dev0, h_pos.size() * 4);
+        h2d_sync(dk.data(), h_k.data(), h_k.size() * 2);
+        h2d_sync(dv.data(), h_v.data(), h_v.size() * 2);
+        h2d_sync(dcu.data(), h_cu.data(), h_cu.size() * 4);
+        h2d_sync(drow.data(), h_row.data(), h_row.size() * 4);
+        h2d_sync(dpos.data(), h_pos.data(), h_pos.size() * 4);
+        Tensor tk(dk.span(), DType::BF16, {d, hkv, total_tokens});
+        Tensor tv(dv.span(), DType::BF16, {d, hkv, total_tokens});
+        RaggedBatchView rb{Tensor(dcu.span(), DType::I32, {num_seqs + 1}),
+                           Tensor(drow.span(), DType::I32, {num_seqs}),
+                           Tensor(dpos.span(), DType::I32, {total_tokens}), num_seqs, total_tokens,
+                           3};
+
+        DeviceBuffer dpt(dev0, static_cast<std::size_t>(num_seqs) * max_pages * 4);
+        Tensor tpt(dpt.span(), DType::I32, {static_cast<std::int32_t>(max_pages), num_seqs});
+        const auto dummy = make_kv_track_layout({}, tpt, context::TrackResidency::DeviceResident,
+                                                num_layers, bt, max_pages, d, hkv, q, q, 0, 0, 1);
+        const std::size_t page_bytes = dummy.record_bytes;
+        const std::size_t total_pages = static_cast<std::size_t>(num_seqs) * max_pages;
+        DeviceBuffer big_arena(dev0, kBaseOff + total_pages * page_bytes);
+        CUDA_CHECK(cudaMemset(big_arena.span().data + kBaseOff, 0xA5, total_pages * page_bytes));
+
+        std::vector<std::uint32_t> hpt(total_pages);
+        for (std::size_t i = 0; i < total_pages; ++i) {
+            const std::uint64_t off = kBaseOff + (total_pages - 1U - i) * page_bytes;
+            hpt[i] = context::PageOffset256::from_bytes_checked(off).raw;
+        }
+        h2d_sync(dpt.data(), hpt.data(), hpt.size() * 4);
+
+        auto tr = make_kv_track_layout(big_arena.span(), tpt,
+                                       context::TrackResidency::DeviceResident, num_layers, bt,
+                                       max_pages, d, hkv, q, q, 0, 0, 1);
+        kv_cache_append(tk, tv, tr, layer_idx, rb, exec, {});
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+
+        std::vector<std::uint8_t> tail(total_pages * page_bytes);
+        CUDA_CHECK(cudaMemcpy(tail.data(), big_arena.span().data + kBaseOff, tail.size(),
+                              cudaMemcpyDeviceToHost));
+
+        const std::uint32_t ks = q != context::KvQuantFormat::None ? 2U : UINT32_MAX;
+        const std::uint32_t vs = q != context::KvQuantFormat::None ? 3U : UINT32_MAX;
+        const double tol       = q != context::KvQuantFormat::None ? 0.08 : 1e-3;
+        for (int s = 0; s < num_seqs; ++s) {
+            for (int tok = h_cu[s]; tok < h_cu[s + 1]; ++tok) {
+                const int pos            = h_pos[tok];
+                const std::uint32_t page = static_cast<std::uint32_t>(pos) / bt;
+                const std::uint32_t tip  = static_cast<std::uint32_t>(pos) % bt;
+                const std::uint64_t off =
+                    context::PageOffset256{hpt[static_cast<std::size_t>(h_row[s]) * max_pages + page]}.bytes() -
+                    kBaseOff;
+                for (int hd = 0; hd < hkv; ++hd) {
+                    std::vector<double> dk_f64, dv_f64;
+                    decode_paged_slot_f64(tail.data() + off, tr, 0, ks, layer_idx, d, hd, tip,
+                                          false, false, dk_f64);
+                    decode_paged_slot_f64(tail.data() + off, tr, 1, vs, layer_idx, d, hd, tip,
+                                          q == context::KvQuantFormat::None, false, dv_f64);
+                    double ek = 0.0, rk = 0.0, ev = 0.0, rv = 0.0;
+                    const std::size_t sb = (static_cast<std::size_t>(tok) * hkv + hd) * d;
+                    for (int i = 0; i < d; ++i) {
+                        const double kr = bf16_bits_to_float(h_k[sb + i]);
+                        const double vr = bf16_bits_to_float(h_v[sb + i]);
+                        ek += (dk_f64[i] - kr) * (dk_f64[i] - kr);
+                        rk += kr * kr;
+                        ev += (dv_f64[i] - vr) * (dv_f64[i] - vr);
+                        rv += vr * vr;
+                    }
+                    CHECK(std::sqrt(ek / std::max(rk, 1e-12)) < tol);
+                    CHECK(std::sqrt(ev / std::max(rv, 1e-12)) < tol);
+                }
+            }
+        }
+    }
+}

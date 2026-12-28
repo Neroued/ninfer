@@ -85,7 +85,7 @@ struct GraphCapturePolicy {
     bool segmented_offload                = false;
     bool zero_source_vocab_verify         = false;
     bool zero_source_ep_mtp_head          = false;
-    bool zero_source_dflash_proposal      = false;
+    bool zero_source_vtp_proposal         = false;
     bool inline_spec_decision             = false;
     model::NgramPlacement ngram_placement = model::NgramPlacement::Device;
     bool has_ngram_table                  = false;

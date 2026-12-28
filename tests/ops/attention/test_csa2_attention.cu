@@ -614,9 +614,10 @@ TEST_CASE("csa2_swa_commit: alias & CoW, DCP=2 67-slot wrap-around, T>134, zero 
     }
 }
 
-TEST_CASE("csa2_swa_commit: >2GiB 64-bit arena offsets with distinct src/dst offset tensors") {
-    // High-offset (> 2 GiB) 64-bit arena regression with distinct src/dst offset tensors
-    // (exercises num_seqs >= 4 seq-CTA kernels and guards against 64->32 offset truncation).
+TEST_CASE("csa2_swa_commit: >4GiB 64-bit arena offsets with distinct src/dst offset tensors") {
+    // High-offset (> 4 GiB, both bit 32 and bit 31 set) 64-bit arena regression with distinct
+    // src/dst offset tensors (exercises num_seqs >= 4 seq-CTA kernels and guards against both
+    // int32 sign truncation and uint32 4 GiB wrap).
     DeviceContext dev(0);
     const auto exec = dev.compute_view();
 
@@ -631,7 +632,8 @@ TEST_CASE("csa2_swa_commit: >2GiB 64-bit arena offsets with distinct src/dst off
         constexpr std::int32_t kSlots  = 128;
         const std::size_t ring_bytes   = static_cast<std::size_t>(kSlots) * slot_b;
         const std::size_t stride       = SwaRingFixture::align256(ring_bytes);
-        constexpr std::size_t kBaseOff = (1ULL << 31) + (16ULL << 20); // > 2 GiB (bit 31 set)
+        constexpr std::size_t kBaseOff =
+            (1ULL << 32) + (1ULL << 31) + (16ULL << 20); // > 6 GiB (bits 32 & 31 set)
         DeviceBuffer big_arena(0, kBaseOff + static_cast<std::size_t>(B) * 2U * stride);
 
         for (const bool same_slot : {true, false}) {
@@ -723,6 +725,7 @@ struct AttnTestSpec {
     std::uint32_t cp_size      = 1;
     std::uint64_t seed         = 1;
     double tol_rel_l2          = 0.015;
+    std::size_t high_arena_base_offset = 0; // Optional >4 GiB base shift for 64-bit addressing tests
 };
 
 struct AttnRunOutput {
@@ -930,7 +933,46 @@ AttnRunOutput run_and_verify_attention(const DeviceContext& dev, const AttnTestS
         sp.fmt.swa_kv_quant,
     };
 
+    Csa2SwaRingStateView swa_view    = before_ring.view();
     Csa2CompressedTrackBinding cbind = comp_track.binding();
+    std::optional<DeviceBuffer> hi_arena;
+    std::optional<DevBuf<std::int64_t>> hi_swa_offs;
+    std::optional<DevBuf<std::int32_t>> hi_comp_pt;
+    std::size_t hi_swa_base = 0;
+    if (sp.high_arena_base_offset > 0U) {
+        const std::size_t swa_sz  = before_ring.arena.host.size();
+        const std::size_t comp_sz = comp_track.arena.host.size();
+        hi_swa_base               = SwaRingFixture::align256(sp.high_arena_base_offset);
+        const std::size_t comp_base = SwaRingFixture::align256(hi_swa_base + swa_sz + 256U);
+        hi_arena.emplace(0, comp_base + comp_sz + 256U);
+        CUDA_CHECK(cudaMemcpy(hi_arena->span().data + hi_swa_base, before_ring.arena.host.data(),
+                              swa_sz, cudaMemcpyHostToDevice));
+        hi_swa_offs.emplace(B);
+        for (int s = 0; s < B; ++s) {
+            hi_swa_offs->host[s] = before_ring.offsets.host[s] + static_cast<std::int64_t>(hi_swa_base);
+        }
+        hi_swa_offs->upload();
+        Tensor hi_off_t              = hi_swa_offs->tensor(DType::I64, {B});
+        swa_view.state.arena_base    = hi_arena->span();
+        swa_view.state.src_offsets   = hi_off_t;
+        swa_view.state.dst_offsets   = hi_off_t;
+
+        if (sp.use_compressed) {
+            CUDA_CHECK(cudaMemcpy(hi_arena->span().data + comp_base, comp_track.arena.host.data(),
+                                  comp_sz, cudaMemcpyHostToDevice));
+            hi_comp_pt.emplace(comp_track.page_table.host);
+            const std::uint32_t pt_shift = static_cast<std::uint32_t>(comp_base >> 8);
+            for (auto& entry : hi_comp_pt->host) {
+                if (static_cast<std::uint32_t>(entry) != context::PageOffset256::kInvalidRaw) {
+                    entry = static_cast<std::int32_t>(static_cast<std::uint32_t>(entry) + pt_shift);
+                }
+            }
+            hi_comp_pt->upload();
+            cbind.track.arena_base = hi_arena->span();
+            cbind.track.page_table = hi_comp_pt->tensor(
+                DType::I32, {static_cast<std::int32_t>(comp_track.max_pages), B});
+        }
+    }
     Csa2IndexerSelection sel{};
     if (sp.use_compressed) {
         sel.slot_ids    = sp.is_ragged ? d_sel_ids.tensor(DType::I32, {top_k, total_q})
@@ -946,14 +988,14 @@ AttnRunOutput run_and_verify_attention(const DeviceContext& dev, const AttnTestS
                            positions.tensor(DType::I32, {total_q}), B, total_q, max_sl};
         Tensor q_t = d_query.tensor(DType::BF16, {D, Hq, total_q});
         Tensor o_t = d_out.tensor(DType::BF16, {D, Hq, total_q});
-        csa2_attention(q_t, before_ring.view(), temp_buf, sp.use_compressed ? &cbind : nullptr,
+        csa2_attention(q_t, swa_view, temp_buf, sp.use_compressed ? &cbind : nullptr,
                        sp.use_compressed ? &sel : nullptr, rb, sp.geom, sp.fmt, ws, o_t, exec,
                        opts);
     } else {
         DevBuf<std::int32_t> d_valid(sp.seq_lens);
         Tensor q_t = d_query.tensor(DType::BF16, {D, Hq, T, B});
         Tensor o_t = d_out.tensor(DType::BF16, {D, Hq, T, B});
-        csa2_attention(q_t, before_ring.view(), temp_buf, sp.use_compressed ? &cbind : nullptr,
+        csa2_attention(q_t, swa_view, temp_buf, sp.use_compressed ? &cbind : nullptr,
                        sp.use_compressed ? &sel : nullptr, positions.tensor(DType::I32, {T, B}),
                        d_valid.tensor(DType::I32, {B}), d_trows.tensor(DType::I32, {B}), sp.geom,
                        sp.fmt, ws, o_t, exec, opts);
@@ -961,8 +1003,15 @@ AttnRunOutput run_and_verify_attention(const DeviceContext& dev, const AttnTestS
     CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
     // Verify Zone 1 before_swa ring was NEVER mutated!
-    const auto after_before_ring = before_ring.arena.download();
-    CHECK(after_before_ring == swa_before_snapshot);
+    if (hi_arena.has_value()) {
+        std::vector<std::uint8_t> after_hi(swa_before_snapshot.size());
+        CUDA_CHECK(cudaMemcpy(after_hi.data(), hi_arena->span().data + hi_swa_base,
+                              after_hi.size(), cudaMemcpyDeviceToHost));
+        CHECK(after_hi == swa_before_snapshot);
+    } else {
+        const auto after_before_ring = before_ring.arena.download();
+        CHECK(after_before_ring == swa_before_snapshot);
+    }
 
     AttnRunOutput res{};
     res.out_bf16 = d_out.download();
@@ -2559,5 +2608,31 @@ TEST_CASE("csa2_attention: PCP > 1 decoupled SWA (cp=1) + Compressed (cp=2) with
                            &sel, pos.tensor(DType::I32, {1, 1}), val.tensor(DType::I32, {1}),
                            tr.tensor(DType::I32, {1}), geom, fmt, ws, o_t, exec),
             std::invalid_argument);
+    }
+}
+
+TEST_CASE("csa2_attention: >4GiB 64-bit SWA & compressed KV arena offsets") {
+    // Guards both 64-bit SWA state offsets and PageOffset256 compressed KV page offsets above
+    // 6 GiB (bits 32 & 31 set, catching both uint32 4 GiB wrap and int32 sign truncation).
+    DeviceContext dev(0);
+    constexpr std::size_t kBaseOff = (1ULL << 32) + (1ULL << 31) + (16ULL << 20);
+    for (const auto& fmt : {Csa2KvFormat::fp8_g128_unified(), Csa2KvFormat::unquantized_bf16()}) {
+        for (const bool is_ragged : {false, true}) {
+            AttnTestSpec sp{};
+            sp.geom.query_heads       = 64;
+            sp.geom.head_dim          = 512;
+            sp.geom.compress_ratio    = 2;
+            sp.geom.index_topk        = 64;
+            sp.fmt                    = fmt;
+            sp.seq_lens               = {6, 4, 6, 3};
+            sp.frontiers              = {210, 145, 312, 96};
+            sp.is_ragged              = is_ragged;
+            sp.use_compressed         = true;
+            sp.use_sink               = true;
+            sp.padded_t               = 6;
+            sp.seed                   = is_ragged ? 88101ULL : 88201ULL;
+            sp.high_arena_base_offset = kBaseOff;
+            (void)run_and_verify_attention(dev, sp, true);
+        }
     }
 }

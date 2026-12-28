@@ -1,7 +1,6 @@
 #include "deepseek_v41/execution/engram.h"
 
-#include "ninfer/ops/indexing.h"
-#include "ninfer/ops/linear/linear.h"
+#include "ninfer/ops/linear/linear_split.h"
 #include "ninfer/ops/residual/engram.h"
 
 #include <algorithm>
@@ -27,12 +26,12 @@ std::size_t engram_injection_workspace_bytes(const DeepSeekV41Config& cfg,
         (void)a.alloc_tensor(DType::U8, {rb, cols, max_tokens});
     }
     (void)a.alloc_tensor(DType::BF16, {cols * dim, max_tokens}); // dequantized BF16
-    (void)a.alloc_tensor(DType::BF16, {(S + 1) * H, max_tokens}); // kv_proj
-    (void)a.alloc_bytes(ops::linear_workspace_capacity_bytes(
-        w.wkv.weight.qtype, w.wkv.weight.layout, w.wkv.weight.n, w.wkv.weight.k, w.wkv.policy, 1,
+    (void)a.alloc_tensor(DType::BF16, {S * H, max_tokens});      // key
+    (void)a.alloc_tensor(DType::BF16, {H, max_tokens});          // value
+    const std::array<std::int32_t, 2> seg_rows{S * H, H};
+    (void)a.alloc_bytes(ops::linear_split_workspace_capacity_bytes(
+        w.wkv.weight.qtype, w.wkv.weight.layout, seg_rows, w.wkv.weight.k, w.wkv.policy, 1,
         max_tokens));
-    (void)a.alloc_tensor(DType::BF16, {S * H, max_tokens}); // key
-    (void)a.alloc_tensor(DType::BF16, {H, max_tokens});     // value
     return a.peak_bytes();
 }
 
@@ -51,16 +50,16 @@ void run_engram_injection_staged(const DeepSeekV41Config& cfg, const EngramLayer
     Tensor dequant_bf16 = ws.alloc_tensor(DType::BF16, {cols * dim, T});
     ops::engram_mxfp8_dequant(packed_rows, cols, dim, dequant_bf16, exec);
 
-    Tensor kv_out = ws.alloc_tensor(DType::BF16, {(S + 1) * H, T});
-    {
-        auto lsc = ws.scope();
-        ops::linear(dequant_bf16, w.wkv.weight, kv_out, w.wkv.policy, ws, exec);
-    }
-
     Tensor key_flat = ws.alloc_tensor(DType::BF16, {S * H, T});
     Tensor value    = ws.alloc_tensor(DType::BF16, {H, T});
-    const std::array<Tensor, 2> split_outs{key_flat, value};
-    ops::split_features(kv_out, split_outs, exec);
+    {
+        auto lsc = ws.scope();
+        const std::array<ops::SplitOutputSlice, 2> split_outs{
+            ops::SplitOutputSlice{key_flat, 0, S * H},
+            ops::SplitOutputSlice{value, 0, H},
+        };
+        ops::linear_split(dequant_bf16, w.wkv.weight, split_outs, w.wkv.policy, ws, exec);
+    }
 
     Tensor key_3d = key_flat.view({H, S, T});
     const ops::EngramGateParams gate_params{

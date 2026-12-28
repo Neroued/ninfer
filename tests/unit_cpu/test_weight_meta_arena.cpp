@@ -900,12 +900,12 @@ TEST_CASE("Graph reservations follow replica domains and pipeline stage ownershi
     CHECK(plan_batched_graphs(ep_input, kSegmentedPolicy).memory.lightweight_head_graphs == 7U);
     CHECK(plan_batched_graphs(ep_input, {}).memory.lightweight_head_graphs == 6U);
 
-    // Coupled DP+VTP DFlash reserves the ZeroSource proposal head graph only when
-    // zero_source_dflash_proposal is set; DP+EP without coupled VTP never reserves it.
+    // Coupled DP+VTP block speculative reserves the ZeroSource proposal head graph only when
+    // zero_source_vtp_proposal is set; DP+EP without coupled VTP never reserves it.
     auto dflash_cfg        = cfg;
     dflash_cfg.speculative = model::SpeculativeKind::DFlash;
     auto df_policy         = kSegmentedPolicy;
-    df_policy.zero_source_dflash_proposal = true;
+    df_policy.zero_source_vtp_proposal = true;
     const auto df_vtp_on  = plan_batched_graphs({dflash_cfg, coupled, 32U, true, buckets}, df_policy);
     const auto df_vtp_off =
         plan_batched_graphs({dflash_cfg, coupled, 32U, true, buckets}, kSegmentedPolicy);

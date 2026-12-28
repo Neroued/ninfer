@@ -1776,7 +1776,7 @@ TEST_CASE("GLM5Next accounts for inline decision graphs in each speculative buck
         cfg.max_batch_size = batch;
         cfg.speculative    = spec;
         cfg.draft_tokens   = drafts;
-        const GraphCapturePolicy policy{.zero_source_dflash_proposal = true,
+        const GraphCapturePolicy policy{.zero_source_vtp_proposal = true,
                                         .inline_spec_decision        = drafts != 0U};
         const auto buckets = select_graph_buckets(cfg, topo, 45, device, policy);
         CHECK(buckets == make_fine_graph_buckets(batch));
@@ -1837,7 +1837,7 @@ TEST_CASE("Coupled decode plans and dispatch agree on every captured width and b
                 DeviceProperties device{};
                 device.max_graph_executables    = limited ? 96U : 0U;
                 device.prefer_eager_light_heads = limited;
-                const GraphCapturePolicy policy{.zero_source_dflash_proposal = true,
+                const GraphCapturePolicy policy{.zero_source_vtp_proposal = true,
                                                 .inline_spec_decision        = limited};
                 for (auto batch : {1U, 12U, 20U, 24U, 36U, 40U, 48U, 64U, 65U}) {
                     CAPTURE(dp);

@@ -1728,10 +1728,15 @@ struct ServingRuntime::Impl {
                 w.val_u64(br->device_total_bytes);
                 w.key("device_free_post_boot_bytes");
                 w.val_u64(br->device_free_post_boot_bytes);
+                const std::uint64_t dp_mult = std::max<std::uint64_t>(1U, br->dp_size);
                 w.key("kv_capacity_tokens_peak");
                 w.val_u64(br->kv_capacity_tokens_peak);
                 w.key("kv_capacity_tokens_at_max_batch");
                 w.val_u64(br->kv_capacity_tokens_at_max_batch);
+                w.key("kv_capacity_tokens_total_peak");
+                w.val_u64(static_cast<std::uint64_t>(br->kv_capacity_tokens_peak) * dp_mult);
+                w.key("kv_capacity_tokens_total_at_max_batch");
+                w.val_u64(static_cast<std::uint64_t>(br->kv_capacity_tokens_at_max_batch) * dp_mult);
             }
             w.key("arena_usable_bytes");
             w.val_u64(kvp.total_usable_bytes);

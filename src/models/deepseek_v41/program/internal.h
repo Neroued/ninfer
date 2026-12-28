@@ -359,7 +359,7 @@ struct DeepSeekV41InstanceState {
 
     [[nodiscard]] bool inline_spec_decision() const noexcept {
         return dev_ctx.properties().prefer_eager_light_heads &&
-               config.speculative != model::SpeculativeKind::None &&
+               config.speculative == model::SpeculativeKind::DSpark &&
                topo.rank(config.rank).pp.size == 1U;
     }
 
@@ -369,7 +369,7 @@ struct DeepSeekV41InstanceState {
             .segmented_offload           = false,
             .zero_source_vocab_verify    = false,
             .zero_source_ep_mtp_head     = false,
-            .zero_source_dflash_proposal = has_full_dspark,
+            .zero_source_vtp_proposal    = has_full_dspark,
             .inline_spec_decision        = inline_spec_decision(),
             .ngram_placement             = placement,
             .has_ngram_table             = model_cfg.text.engram.present,

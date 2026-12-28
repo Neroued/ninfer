@@ -39,6 +39,7 @@ enum class SpeculativeKind : std::uint8_t {
     None   = 0,
     Mtp    = 1,
     DFlash = 2,
+    DSpark = 3,
 };
 
 enum class NgramPlacement : std::uint8_t { Auto = 0, Device = 1, Host = 2, Disk = 3 };

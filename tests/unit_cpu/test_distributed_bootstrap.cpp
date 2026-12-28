@@ -1045,6 +1045,8 @@ TEST_CASE("WorkerRuntimeSpec binary codec + Bootstrap NodeProxy registration & F
     CHECK(decoded.model_options.linear_state_dtype == DType::BF16);
     CHECK(decoded.model_options.max_batch_size == 32U);
     CHECK(decoded.model_options.speculative == model::SpeculativeKind::Mtp);
+    CHECK(model::parse_speculative_kind("dspark") == model::SpeculativeKind::DSpark);
+    CHECK(model::speculative_kind_name(model::SpeculativeKind::DSpark) == "dspark");
     CHECK(decoded.model_options.draft_tokens == 3U);
     CHECK(decoded.model_options.memory.device_headroom == (std::size_t{2} << 30U));
     CHECK(decoded.model_options.memory.kv_cache_budget == (std::size_t{16} << 30U));

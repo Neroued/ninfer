@@ -340,7 +340,7 @@ struct Qwen4InstanceState {
 
     [[nodiscard]] common::GraphCapturePolicy graph_policy(model::NgramPlacement placement) const {
         return {
-            .zero_source_dflash_proposal = true,
+            .zero_source_vtp_proposal    = true,
             .ngram_placement             = placement,
             .has_ngram_table             = model_cfg.text.ple.has_value(),
         };

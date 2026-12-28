@@ -1366,13 +1366,14 @@ TEST_CASE("dsv41 GPU: DSpark 3L 5-step Markov, Exact Verify, ca_state rollback &
         auto opt             = make_base_opts(target_art);
         opt.kv_quant         = model::KvQuantKind::Fp8G128;
         opt.ngram_placement  = ngram_place;
-        opt.speculative      = model::SpeculativeKind::DFlash;
+        opt.speculative      = model::SpeculativeKind::DSpark;
         opt.draft_tokens     = 5U;
         opt.proposal_head    = prop_mode;
         opt.enable_graph     = use_graph;
         opt.enable_warmup    = use_graph;
         auto inst            = runtime::load_model_instance(opt);
         REQUIRE(inst->descriptor().speculative_enabled);
+        CHECK(inst->descriptor().speculative_mode_name == "dspark");
         CHECK(inst->descriptor().draft_tokens == 5U);
         if (use_graph) {
             const auto rep = inst->warmup();
@@ -1831,7 +1832,7 @@ TEST_CASE("dsv41 GPU: PD Form I (FullState+Light DSpark) & Form II (EncoderBridg
     TokenId ref_first_tok = 0;
     {
         auto uopt          = make_base_opts(art);
-        uopt.speculative   = model::SpeculativeKind::DFlash;
+        uopt.speculative   = model::SpeculativeKind::DSpark;
         uopt.draft_tokens  = 5U;
         auto uinst         = runtime::load_model_instance(uopt);
         const auto ah      = make_arena_helper(uinst->descriptor().model_spec.context_schema,
@@ -1910,7 +1911,7 @@ TEST_CASE("dsv41 GPU: PD Form I (FullState+Light DSpark) & Form II (EncoderBridg
         auto dopt            = make_base_opts(art);
         dopt.serving_role    = ServingRole::DecodeOnly;
         dopt.pd_handoff_mode = model::PdHandoffMode::FullState;
-        dopt.speculative     = model::SpeculativeKind::DFlash;
+        dopt.speculative     = model::SpeculativeKind::DSpark;
         dopt.draft_tokens    = 5U;
         DeepSeekV41InstanceState d_st(dopt);
         CHECK_FALSE(d_st.weights->vision.has_value());
@@ -2047,7 +2048,7 @@ TEST_CASE("dsv41 GPU: PD Form I (FullState+Light DSpark) & Form II (EncoderBridg
         auto dopt            = make_base_opts(art);
         dopt.serving_role    = ServingRole::DecodeOnly;
         dopt.pd_handoff_mode = model::PdHandoffMode::EncoderBridge;
-        dopt.speculative     = model::SpeculativeKind::DFlash;
+        dopt.speculative     = model::SpeculativeKind::DSpark;
         dopt.draft_tokens    = 5U;
         DeepSeekV41InstanceState d_st(dopt);
         CHECK(d_st.ctx_layout.region1_bytes == p_st.ctx_layout.region1_bytes);
@@ -2316,7 +2317,7 @@ TEST_CASE("dsv41 GPU: 40+3L heterogeneous EPLB (main 8E/top-6 + DSpark 4E/top-3)
     auto& opt                     = dcfg.rank0_options;
     opt                           = make_base_opts(art);
     opt.enable_vision             = true;
-    opt.speculative               = model::SpeculativeKind::DFlash;
+    opt.speculative               = model::SpeculativeKind::DSpark;
     opt.draft_tokens              = 5U;
     opt.proposal_head             = model::ProposalHeadMode::Dedicated;
     opt.comm_backend              = "synthetic_loopback";
@@ -2510,7 +2511,7 @@ TEST_CASE("dsv41 GPU: B=2 W=3/6 SpecVerify, Overlap warmup host-anchor decode, 0
             auto opt            = make_base_opts(art);
             opt.kv_quant        = default_synth_kv_quant();
             opt.ngram_placement = model::NgramPlacement::Disk;
-            opt.speculative     = model::SpeculativeKind::DFlash;
+            opt.speculative     = model::SpeculativeKind::DSpark;
             opt.draft_tokens    = 5U;
             opt.enable_graph    = use_graph;
             opt.enable_warmup   = use_graph;

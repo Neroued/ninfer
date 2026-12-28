@@ -351,7 +351,7 @@ GraphCapturePlan enumerate_graphs(const GraphCaptureInputs& in, const GraphCaptu
             plan.batches.push_back({bucket, width, false, true});
             ++spec.zero_source_trunk_graphs;
             if (!in.owns_lm_head) return;
-            if (verify && (mtp || (domain.coupled_vocab && policy.zero_source_dflash_proposal))) {
+            if (verify && (mtp || (domain.coupled_vocab && policy.zero_source_vtp_proposal))) {
                 ++spec.lightweight_head_graphs;
             }
             if (domain.coupled_vocab && (!verify || policy.zero_source_vocab_verify)) {

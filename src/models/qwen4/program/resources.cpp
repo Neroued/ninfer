@@ -1,5 +1,6 @@
 #include "qwen4/program/internal.h"
 #include "common/graph_warmup.h"
+#include "common/speculative_config.h"
 
 #include "ninfer/artifact/formats.h"
 #include "ninfer/artifact/reader.h"
@@ -204,22 +205,13 @@ Qwen4InstanceState::Qwen4InstanceState(model::ModelLoadOptions opt)
     model::validate_stage_layers(config.parallel.stage_layers, config.parallel.pp_size,
                                  model_cfg.text.num_hidden_layers);
 
-    // Fail-fast on requested speculative/proposal capabilities missing from artifact.
-    if (config.speculative == model::SpeculativeKind::Mtp && !model_cfg.mtp.present) {
-        throw std::invalid_argument(
-            "Qwen4Instance: --spec mtp requested but artifact has no mtp component");
-    }
-    if (config.speculative == model::SpeculativeKind::DFlash && !model_cfg.dflash.present) {
-        throw std::invalid_argument(
-            "Qwen4Instance: --spec dflash requested but artifact has no dflash2 component");
-    }
-    if (config.speculative == model::SpeculativeKind::Mtp && config.draft_tokens == 0U) {
-        config.draft_tokens = 3U;
-    }
-    if (config.speculative == model::SpeculativeKind::DFlash && config.draft_tokens == 0U) {
-        config.draft_tokens = 7U;
-    }
-    if (config.speculative == model::SpeculativeKind::None) { config.draft_tokens = 0U; }
+    // Validate and resolve speculative backend symmetrically against declared capabilities.
+    const std::array<common::SpeculativeCapability, 2> spec_caps{{
+        {model::SpeculativeKind::Mtp, model_cfg.mtp.present, 3U, 0U},
+        {model::SpeculativeKind::DFlash, model_cfg.dflash.present, 7U, 0U},
+    }};
+    common::resolve_speculative_config("Qwen4Instance", config.speculative, config.draft_tokens,
+                                       spec_caps);
 
     const auto& rid          = topo.rank(config.rank);
     const bool enable_mtp    = (config.speculative == model::SpeculativeKind::Mtp);

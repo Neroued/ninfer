@@ -56,6 +56,27 @@ bool use_shared_swiglu(const MoeTopologySpec& spec) noexcept {
             spec.activation.kind == ops::MoeActivationKind::ClampedSwiGlu);
 }
 
+[[nodiscard]] ops::ActivationPacketPlan plan_shared_mid_packet(const MoeTopologySpec& spec,
+                                                               std::int32_t min_t,
+                                                               std::int32_t max_t) {
+    if (!use_shared_swiglu(spec) || spec.shared.ffn.down_policy == ops::ActivationPolicy::A16Only) {
+        return {};
+    }
+    const auto& ffn = spec.shared.ffn;
+    const ops::ActivationConsumerDesc down_c[] = {
+        {ffn.down_qtype, ffn.down_layout, ffn.down_policy, ffn.intermediate, 1.0F, ffn.hidden},
+    };
+    const ops::ActivationPacketPlanOptions opts{.allow_alias_bf16 = false, .require_bf16 = false};
+    return ops::plan_activation_packet(down_c, min_t, max_t, opts);
+}
+
+[[nodiscard]] bool use_shared_mid_packet(const MoeTopologySpec& spec,
+                                         const ops::ActivationPacketPlan& plan) noexcept {
+    return use_shared_swiglu(spec) &&
+           spec.shared.ffn.down_policy != ops::ActivationPolicy::A16Only &&
+           plan.packet_bytes > 0U && plan.opaque_encoding_tag != 0ULL;
+}
+
 std::size_t shared_workspace_bytes(const MoeTopologySpec& spec, std::int32_t min_t,
                                    std::int32_t max_t) {
     if (spec.shared.kind == ops::SharedExpertKind::None) { return 0; }
@@ -73,7 +94,18 @@ std::size_t shared_workspace_bytes(const MoeTopologySpec& spec, std::int32_t min
         ops::linear_workspace_capacity_bytes(ffn.down_qtype, ffn.down_layout, ffn.hidden,
                                              ffn.intermediate, ffn.down_policy, min_t, max_t);
     const auto mid = static_cast<std::size_t>(ffn.intermediate) * max_t * sizeof(std::uint16_t);
-    return align_up(mid, 256U) + align_up(std::max(gate, down), 256U);
+    std::size_t need = align_up(mid, 256U) + align_up(std::max(gate, down), 256U);
+    const auto mid_plan = plan_shared_mid_packet(spec, min_t, max_t);
+    if (use_shared_mid_packet(spec, mid_plan)) {
+        const auto gate_pkt = ops::linear_swiglu_to_packet_workspace_capacity_bytes(
+            ffn.gate_up_qtype, ffn.gate_up_layout, 2 * ffn.intermediate, ffn.hidden, mid_plan,
+            ffn.gate_up_policy, min_t, max_t);
+        const std::size_t pkt_need =
+            align_up(mid_plan.packet_bytes, 256U) +
+            align_up(std::max({gate_pkt, down, mid_plan.prepare_scratch_bytes}), 256U);
+        need = std::max(need, pkt_need);
+    }
+    return need;
 }
 #endif
 
@@ -219,7 +251,9 @@ public:
         d_count_table_ = DeviceBuffer(dev_id, align_up(counts.size() * sizeof(std::int32_t), 256U));
         d_count_table_.copy_from_host(counts.data(), counts.size() * sizeof(std::int32_t));
 
-        shared_ws_bytes_ = shared_workspace_bytes(spec_, min_t, max_c);
+        shared_mid_plan_     = plan_shared_mid_packet(spec_, min_t, max_c);
+        use_shared_mid_pkt_  = use_shared_mid_packet(spec_, shared_mid_plan_);
+        shared_ws_bytes_     = shared_workspace_bytes(spec_, min_t, max_c);
         if (spec_.shared.kind != ops::SharedExpertKind::None && spec_.device_context != nullptr) {
             shared_stream_.emplace(*spec_.device_context);
             shared_view_.emplace(spec_.device_context->borrowed_view(
@@ -514,18 +548,43 @@ private:
                 // including for split output consumed by a fused residual epilogue.
                 const auto& w     = *input.shared_weights;
                 const auto& ffn   = spec_.shared.ffn;
-                auto mid          = alloc_2d(sh_arena, DType::BF16, ffn.intermediate, take_local);
                 const float clamp = spec_.activation.kind == ops::MoeActivationKind::ClampedSwiGlu
                                         ? spec_.activation.clamp_limit
                                         : 0.0F;
-                if (reuse_packet) {
-                    ops::linear_swiglu(*input.hidden_packet, w.gate_up, mid, ffn.gate_up_policy,
-                                       sh_arena, view, nullptr, clamp);
+                const bool use_mid_pkt =
+                    use_shared_mid_pkt_ && (w.down.input_scale <= 0.0F || w.down.input_scale == 1.0F);
+                if (use_mid_pkt) {
+                    ops::ActivationPacket mid_pkt{};
+                    mid_pkt.opaque_storage =
+                        sh_arena.alloc_bytes(shared_mid_plan_.packet_bytes, 256U);
+                    {
+                        auto gsc = sh_arena.scope();
+                        if (reuse_packet) {
+                            ops::linear_swiglu_to_packet(*input.hidden_packet, w.gate_up,
+                                                         shared_mid_plan_, mid_pkt,
+                                                         ffn.gate_up_policy, sh_arena, view,
+                                                         nullptr, clamp);
+                        } else {
+                            ops::linear_swiglu_to_packet(x_live, w.gate_up, shared_mid_plan_,
+                                                         mid_pkt, ffn.gate_up_policy, sh_arena,
+                                                         view, nullptr, clamp);
+                        }
+                    }
+                    ops::linear(mid_pkt, w.down, shared_out, ffn.down_policy, sh_arena, view);
                 } else {
-                    ops::linear_swiglu(x_live, w.gate_up, mid, ffn.gate_up_policy, sh_arena, view,
-                                       nullptr, clamp);
+                    auto mid = alloc_2d(sh_arena, DType::BF16, ffn.intermediate, take_local);
+                    {
+                        auto gsc = sh_arena.scope();
+                        if (reuse_packet) {
+                            ops::linear_swiglu(*input.hidden_packet, w.gate_up, mid,
+                                               ffn.gate_up_policy, sh_arena, view, nullptr, clamp);
+                        } else {
+                            ops::linear_swiglu(x_live, w.gate_up, mid, ffn.gate_up_policy, sh_arena,
+                                               view, nullptr, clamp);
+                        }
+                    }
+                    ops::linear(mid, w.down, shared_out, ffn.down_policy, sh_arena, view);
                 }
-                ops::linear(mid, w.down, shared_out, ffn.down_policy, sh_arena, view);
             } else {
                 const auto sh = make_shared_expert_term(spec_, input, shared_coeff_live);
                 ops::routed_moe(x_live, rspec, exp_view, ops::ExpertRoutes{},
@@ -803,6 +862,8 @@ private:
 #if NINFER_HAS_GPU
     ops::MoeTokenPacketPlan packet_plan_{};
     bool uses_compressed_packet_ = false;
+    ops::ActivationPacketPlan shared_mid_plan_{};
+    bool use_shared_mid_pkt_     = false;
     DeviceBuffer d_subset_mask_;
     DeviceBuffer d_zero_x_;
     DeviceBuffer d_zero_vcol_;

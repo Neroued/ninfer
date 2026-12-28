@@ -17,6 +17,8 @@ namespace ninfer::engine {
 namespace {
 
 constexpr std::uint32_t kCtrlWireMagic   = 0x4E43544CU; // "NCTL"
+constexpr std::uint8_t kResetPenalties  = 1U;
+constexpr std::uint8_t kHasPromptBitmap = 2U;
 
 struct WireWriter {
     std::vector<std::byte> buf;
@@ -237,7 +239,8 @@ std::vector<std::byte> encode_collective_envelope(const model::CollectiveEnvelop
             w.u8(sw.sample ? 1U : 0U);
             w.u8(sw.use_gpu_prev_token ? 1U : 0U);
             w.u8(sw.has_grammar_mask ? 1U : 0U);
-            w.u8(sw.reset_penalties ? 1U : 0U);
+            w.u8((sw.reset_penalties ? kResetPenalties : 0U) |
+                 (sw.prompt_bitmap.empty() ? 0U : kHasPromptBitmap));
             w.u32(sw.min_tokens_remaining);
             w.f32(sw.sampling.temperature);
             w.i32(sw.sampling.top_k);
@@ -260,6 +263,11 @@ std::vector<std::byte> encode_collective_envelope(const model::CollectiveEnvelop
             w.u32(sw.grammar_mask_word_begin);
             w.u32(static_cast<std::uint32_t>(sw.grammar_mask.size()));
             for (std::uint32_t m : sw.grammar_mask) w.u32(m);
+            if (!sw.prompt_bitmap.empty()) {
+                w.u32(sw.prompt_bitmap_word_begin);
+                w.count(sw.prompt_bitmap.size());
+                for (std::uint32_t m : sw.prompt_bitmap) w.u32(m);
+            }
             w.u32(static_cast<std::uint32_t>(sw.sampling.stop_token_ids.size()));
             for (TokenId st : sw.sampling.stop_token_ids) w.i32(st);
             w.u32(static_cast<std::uint32_t>(sw.multimodal_slices.size()));
@@ -408,7 +416,8 @@ model::CollectiveEnvelope decode_collective_envelope(std::span<const std::byte> 
             sw.sample                      = r.u8() != 0;
             sw.use_gpu_prev_token          = r.u8() != 0;
             sw.has_grammar_mask            = r.u8() != 0;
-            sw.reset_penalties             = r.u8() != 0;
+            const auto penalty_flags       = r.u8();
+            sw.reset_penalties             = (penalty_flags & kResetPenalties) != 0;
             sw.min_tokens_remaining        = r.u32();
             sw.sampling.temperature        = r.f32();
             sw.sampling.top_k              = r.i32();
@@ -437,6 +446,13 @@ model::CollectiveEnvelope decode_collective_envelope(std::span<const std::byte> 
             r.require(static_cast<std::size_t>(nmask) * 4U);
             sw.grammar_mask.resize(nmask);
             for (std::uint32_t k = 0; k < nmask; ++k) sw.grammar_mask[k] = r.u32();
+            if (penalty_flags & kHasPromptBitmap) {
+                sw.prompt_bitmap_word_begin = r.u32();
+                const auto words = r.u32();
+                r.require(static_cast<std::size_t>(words) * sizeof(std::uint32_t));
+                sw.prompt_bitmap.resize(words);
+                for (auto& word : sw.prompt_bitmap) word = r.u32();
+            }
             const std::uint32_t nstop = r.u32();
             r.require(static_cast<std::size_t>(nstop) * 4U);
             sw.sampling.stop_token_ids.resize(nstop);

@@ -146,6 +146,10 @@ struct SequenceStepWork {
     std::vector<TokenId> draft_tokens;          // Populated in SpeculativeVerify stage
     std::uint32_t grammar_mask_word_begin = 0;  // 0 = full vocab; >0 = pre-sharded word offset
     std::vector<std::uint32_t> grammar_mask;    // Optional packed bitmask for K+1 positions
+    // Prompt membership on a repetition-penalty reset. Bit v - word_begin * 32
+    // is set iff token v occurred in the prompt, including cached prefixes.
+    std::uint32_t prompt_bitmap_word_begin = 0;
+    std::vector<std::uint32_t> prompt_bitmap;
     std::vector<MultimodalSliceRef> multimodal_slices;
     MRopeDelta mrope{};
     // H = ModelSpec::ngram_history_tokens raw IDs before token_offset, padded left with -1.
@@ -219,6 +223,17 @@ struct StepCommand {
     std::vector<SpecCaptureTarget> spec_capture_targets{};
     // Per-CP-rank ContextStepPatch when cp_size > 1 (empty for cp_size == 1; index 0 mirrors context_patch).
     std::vector<context::ContextStepPatch> cp_context_patches{};
+
+    // A zero-source replica participates in a split head, but never proposes drafts.
+    [[nodiscard]] bool needs_local_decision() const noexcept {
+        if (mode == StepMode::Idle) return false;
+        if (split_head_decision) return true;
+        if (mode != StepMode::SpeculativeVerify) return false;
+        for (const auto& row : work) {
+            if (row.has_grammar_mask || !row.grammar_mask.empty()) return true;
+        }
+        return false;
+    }
 };
 
 // Synchronized collective step payload for one ExecutionDomain (1..M coupled replicas).

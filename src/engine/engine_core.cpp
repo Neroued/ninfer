@@ -1599,6 +1599,16 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                 if (w.reset_penalties && req.generated_count() != 0) {
                     w.own_generated_tokens({req.tokens.begin() + req.prompt_len, req.tokens.end()});
                 }
+                const auto vocab_size = config.model_spec.vocab_size;
+                if (w.reset_penalties && w.sampling.repetition_penalty != 1.0F &&
+                    req.prompt_len > 0 && vocab_size > 0) {
+                    w.prompt_bitmap_word_begin = 0;
+                    w.prompt_bitmap.assign((vocab_size + 31U) / 32U, 0U);
+                    for (std::uint32_t i = 0; i < req.prompt_len; ++i) {
+                        const auto tok = static_cast<std::uint32_t>(req.tokens[i]);
+                        if (tok < vocab_size) w.prompt_bitmap[tok >> 5] |= 1U << (tok & 31U);
+                    }
+                }
                 w.lora_id = req.lora_id;
 
                 // E10: Reserve strictly through this step's write frontier (not full 1M prompt)!

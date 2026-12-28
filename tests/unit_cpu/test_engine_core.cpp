@@ -1111,12 +1111,15 @@ TEST_CASE("Recompute restores committed token frequencies across local and remot
     EngineCore engine(cfg, backend);
     // Eight one-block rows fill the arena. After three samples the next KV write
     // crosses the block boundary and forces a new binding for the victims.
+    std::unordered_map<RequestId, TokenId> prompt_ids;
     for (int i = 0; i < 8; ++i) {
         RequestSpec req;
         req.prompt_tokens.assign(14, 7 + i);
         req.max_output_tokens          = 5;
         req.sampling.frequency_penalty = 0.5f;
+        req.sampling.repetition_penalty = 1.1f;
         auto id                        = engine.submit(std::move(req));
+        prompt_ids[id]                 = 7 + i;
         backend.scripted_tokens[id]    = {'a', 'a', 'b', 'c', 'd'};
     }
     int finished = 0;
@@ -1137,6 +1140,13 @@ TEST_CASE("Recompute restores committed token frequencies across local and remot
         const auto remote = decode_collective_envelope(encode_collective_envelope(env));
         for (const auto* packet : {&env, &remote}) {
             for (const auto& row : packet->replica_commands.at(0).work) {
+                if (row.reset_penalties) {
+                    std::vector<std::uint32_t> prompt(16, 0U);
+                    prompt[0] = 1U << prompt_ids.at(row.request_id);
+                    CHECK(row.prompt_bitmap == prompt);
+                } else {
+                    CHECK(row.prompt_bitmap.empty());
+                }
                 if (row.reset_penalties && row.sampling.sampling_position == 3) {
                     CHECK(row.kind == SequenceWorkKind::Prefill);
                     CHECK(std::ranges::equal(row.generated_tokens, expected));
@@ -5620,6 +5630,7 @@ TEST_CASE("Pre-PD EngineCore: unlimited max_output_tokens=0, min_tokens, reset_p
         REQUIRE(backend.submitted_envelopes.size() >= 3);
         // Step 0 is Prefill (reset_penalties=true, min_tokens_remaining=3); Step 1 is Decode #1 (reset=false).
         CHECK(backend.submitted_envelopes[0].replica_commands[0].work[0].reset_penalties);
+        CHECK(backend.submitted_envelopes[0].replica_commands[0].work[0].prompt_bitmap.empty());
         CHECK(backend.submitted_envelopes[0].replica_commands[0].work[0].min_tokens_remaining == 3U);
         CHECK_FALSE(backend.submitted_envelopes[1].replica_commands[0].work[0].reset_penalties);
         CHECK(backend.submitted_envelopes[1].replica_commands[0].work[0].min_tokens_remaining == 3U);
@@ -5629,6 +5640,8 @@ TEST_CASE("Pre-PD EngineCore: unlimited max_output_tokens=0, min_tokens, reset_p
         const std::size_t prev_envs = backend.submitted_envelopes.size();
         RequestSpec r2;
         r2.prompt_tokens     = std::vector<TokenId>(17, 7);
+        r2.prompt_tokens.back()        = 511;
+        r2.sampling.repetition_penalty = 1.2F;
         r2.max_output_tokens = 2;
         (void)engine.submit(std::move(r2));
         (void)engine.tick(100'000'000ULL);
@@ -5638,6 +5651,11 @@ TEST_CASE("Pre-PD EngineCore: unlimited max_output_tokens=0, min_tokens, reset_p
         CHECK(w2.reset_penalties);
         CHECK(w2.input_tokens.size() == 1);
         CHECK(w2.generated_tokens.empty());
+        CHECK(w2.prompt_bitmap_word_begin == 0U);
+        std::vector<std::uint32_t> expected(16, 0U);
+        expected.front() = 1U << 7;
+        expected.back()  = 1U << 31;
+        CHECK(w2.prompt_bitmap == expected);
     }
 
     // 2. Idle fatal outcome (step_id == 0, !ok()) latches unhealthy permanently and rejects new submit.

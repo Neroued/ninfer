@@ -652,6 +652,10 @@ TEST_CASE("ShmControlBus recommended_shm_control_config & grammar_mask_word_begi
     sw.has_grammar_mask        = true;
     sw.grammar_mask_word_begin = 3876U;
     sw.grammar_mask            = {0xDEADBEEFU, 0xCAFEBABEU};
+    sw.reset_penalties         = true;
+    sw.sampling.repetition_penalty = 1.2F;
+    sw.prompt_bitmap_word_begin = 3876U;
+    sw.prompt_bitmap           = {0U, 0x80000001U};
     cmd.work.push_back(std::move(sw));
     env.replica_commands.push_back(std::move(cmd));
 
@@ -661,6 +665,10 @@ TEST_CASE("ShmControlBus recommended_shm_control_config & grammar_mask_word_begi
     CHECK(dec_env.replica_commands[0].work[0].grammar_mask_word_begin == 3876U);
     CHECK(dec_env.replica_commands[0].work[0].grammar_mask ==
           std::vector<std::uint32_t>{0xDEADBEEFU, 0xCAFEBABEU});
+    const auto& row = dec_env.replica_commands.front().work.front();
+    CHECK(row.reset_penalties);
+    CHECK(row.prompt_bitmap_word_begin == 3876U);
+    CHECK(row.prompt_bitmap == std::vector<std::uint32_t>{0U, 0x80000001U});
 
     ninfer::model::DecisionBatch db;
     db.step_id = 100;

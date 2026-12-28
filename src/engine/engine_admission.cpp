@@ -152,11 +152,14 @@ EngineCore::Impl::ShardMatches EngineCore::Impl::match_shards(
     if (bridge && block_tokens)
         keys = keys.first(std::min<std::size_t>(
             keys.size(), (prompt_tokens - std::min(prompt_tokens, tail)) / block_tokens));
-    const context::PrefixMatchOptions options{.allow_host_hit = allow_host,
-                                              .require_exact  = require_exact,
-                                              .prompt_tokens  = prompt_tokens,
-                                              .min_uncached_tail =
-                                                  hybrid_replay && !require_exact ? tail : 0U};
+    const context::PrefixMatchOptions options{
+        .allow_host_hit     = allow_host,
+        .require_exact      = require_exact,
+        // PD imports publish exact KV. Encoder-only checkpoints are safe producers,
+        // but a cold reconstruction or approximate edge cannot be exported as exact.
+        .require_checkpoint = hybrid_replay && role == ServingRole::PrefillOnly && !require_exact,
+        .prompt_tokens      = prompt_tokens,
+        .min_uncached_tail  = hybrid_replay && !require_exact ? tail : 0U};
     ShardMatches matches(rep.cp_stores.size());
     // Clipping to the shortest path can invalidate another owner's checkpoint or SWA
     // window. Descend until every shard can attach at exactly the same frontier.

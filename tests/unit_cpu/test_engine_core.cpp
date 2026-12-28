@@ -4323,6 +4323,80 @@ TEST_CASE("Stage 4: CapturePlan semantic anchor, Overlap CowFreeze, SpecCaptureT
         CHECK(eng.context_store(0).capacity().device.pinned_bytes == 0U);
     }
 
+    SUBCASE("PrefillOnly HybridBoundedReplay captures tail-shifted SharedAnchor for short user turns") {
+        EngineConfig ecfg;
+        ecfg.initial_role                          = ServingRole::PrefillOnly;
+        ecfg.topology                              = build_topology(ParallelConfig{});
+        ecfg.enable_prefix_cache                   = true;
+        ecfg.enable_decode_overlap                 = false;
+        ecfg.checkpoint_interval_blocks            = 0;
+        ecfg.bridge_pool_slots                     = 4;
+        ContextSchema schema;
+        schema.model_id     = "dsv41_bridge_anchor";
+        schema.paged_tracks = {{"comp_kv", TrackResidency::DeviceResident, 64, 0, 256, {}, 4096}};
+        schema.state_image =
+            StateImageSpec{"swa", StatePersistence::HybridBoundedReplay, 128, 256, {}, 4096};
+        ecfg.model_spec.context_schema             = compile_schema(schema);
+        ecfg.model_spec.pd_handoff_mode            = PdHandoffMode::EncoderBridge;
+        ecfg.model_spec.decoder_start_layer        = 20;
+        ecfg.model_spec.bridge_row_bytes           = 512;
+        ecfg.model_spec.decoder_tail_tokens        = 128;
+        ecfg.model_spec.vocab_size                 = 512;
+        ecfg.model_spec.eos_token_ids              = {kByteEos};
+        ecfg.model_spec.max_context_tokens         = 1024;
+        ecfg.model_spec.max_batch_size             = 8;
+        ecfg.context_config.device_arena_bytes     = std::size_t{32} * 1024 * 1024;
+        ecfg.context_config.host_arena_bytes       = 0;
+        ecfg.context_config.max_active_seqs        = 8;
+        ecfg.scheduler.max_prefill_tokens_per_step = 512;
+
+        MockExecutionBackend backend;
+        EngineCore eng(ecfg, backend);
+        std::uint64_t now_ns = 1'000'000ULL;
+
+        // 320-tok System Prompt (5 blocks) + 16-tok short User prompt (< 128-tok bridge tail).
+        std::vector<TokenId> sys_toks(320);
+        for (int i = 0; i < 320; ++i) sys_toks[static_cast<std::size_t>(i)] = 100 + (i % 100);
+        RequestSpec r1;
+        r1.prompt_tokens = sys_toks;
+        for (int i = 0; i < 16; ++i) r1.prompt_tokens.push_back(200 + i);
+        r1.max_output_tokens   = 2;
+        r1.semantic_boundaries = {SemanticCacheBoundary{320, true}};
+        (void)eng.submit(std::move(r1));
+        (void)pump_engine(eng, now_ns, 200);
+        CHECK(eng.stats().checkpoints_published >= 1U);
+
+        // Turn 2 with the same 320-tok System Prompt + 16-tok User prompt hits the tail-shifted
+        // SharedAnchor at block (5 - 1 - 2) = block 2 -> 192 cached tokens!
+        RequestSpec r2;
+        r2.prompt_tokens = sys_toks;
+        for (int i = 0; i < 16; ++i) r2.prompt_tokens.push_back(300 + i);
+        r2.max_output_tokens   = 2;
+        r2.semantic_boundaries = {SemanticCacheBoundary{320, true}};
+        const RequestId id2    = eng.submit(std::move(r2));
+        auto ev2               = pump_engine(eng, now_ns, 200);
+        std::uint32_t hit_toks = 0;
+        for (const auto& e : ev2) {
+            if (e.request_id == id2 && e.cached_prompt_tokens > 0U) hit_toks = e.cached_prompt_tokens;
+        }
+        CHECK(hit_toks == 192U);
+
+        // Turn 3 with a 70-tok User prompt (raw match = 4 blocks > shifted anchor at block 2):
+        // must skip uncheckpointed block 3 instead of falling back to require_exact -> 0!
+        RequestSpec r3;
+        r3.prompt_tokens = sys_toks;
+        for (int i = 0; i < 70; ++i) r3.prompt_tokens.push_back(400 + (i % 100));
+        r3.max_output_tokens   = 2;
+        r3.semantic_boundaries = {SemanticCacheBoundary{320, true}};
+        const RequestId id3    = eng.submit(std::move(r3));
+        auto ev3               = pump_engine(eng, now_ns, 200);
+        std::uint32_t hit3     = 0;
+        for (const auto& e : ev3) {
+            if (e.request_id == id3 && e.cached_prompt_tokens > 0U) hit3 = e.cached_prompt_tokens;
+        }
+        CHECK(hit3 == 192U);
+    }
+
     SUBCASE("Length termination publishes the committed state before the discarded decode") {
         EngineConfig cfg;
         cfg.model_spec.context_schema = make_hybrid_schema(64);

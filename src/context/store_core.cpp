@@ -682,11 +682,12 @@ PrefixMatch ContextStore::match_prefix(std::span<const PrefixKey> keys,
     PrefixMatch out;
     if (keys.empty() || impl_->schema.paged_tracks.empty()) return out;
 
-    const auto& schema      = impl_->schema;
-    const auto tc           = schema.track_count();
-    const bool allow_approx = schema.has_hybrid_bounded_replay && !options.require_exact;
-    auto cold_limit         = std::numeric_limits<std::uint32_t>::max();
-    if (allow_approx && options.prompt_tokens && options.min_uncached_tail) {
+    const auto& schema          = impl_->schema;
+    const auto tc               = schema.track_count();
+    const bool hybrid_relaxed   = schema.has_hybrid_bounded_replay && !options.require_exact;
+    const bool allow_approx     = hybrid_relaxed && !options.require_checkpoint;
+    auto cold_limit             = std::numeric_limits<std::uint32_t>::max();
+    if (hybrid_relaxed && options.prompt_tokens && options.min_uncached_tail) {
         cold_limit = options.prompt_tokens > options.min_uncached_tail
                          ? (options.prompt_tokens - options.min_uncached_tail) / schema.block_tokens
                          : 0;
@@ -695,6 +696,7 @@ PrefixMatch ContextStore::match_prefix(std::span<const PrefixKey> keys,
         if (!schema.has_state_image()) return true;
         if (options.require_exact || schema.has_durable_state)
             return scope == CheckpointScope::FullExact;
+        if (options.require_checkpoint && scope < CheckpointScope::EncoderRegion1Only) return false;
         return scope >= CheckpointScope::FullYoCo || len <= cold_limit;
     };
 

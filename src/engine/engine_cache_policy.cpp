@@ -43,6 +43,14 @@ void EngineCore::Impl::build_capture_plan(const ReplicaState& rep, RequestRecord
     };
 
     // 1. Tier A (SharedAnchor): System/Tools end boundaries (down-aligned to complete block).
+    //    Under PrefillOnly + HybridBoundedReplay, PD export requires exact KV and leaves at least
+    //    tail_tokens uncached (EncoderBridge/YoCo tail), so a checkpoint strictly at system_end is
+    //    unreachable for short user turns (< tail_tokens). Also anchor tail_blocks earlier so any
+    //    follow-up sharing the system prompt hits on Turn 2.
+    const std::uint32_t prefill_tail_blocks =
+        (hybrid_replay && role == ServingRole::PrefillOnly && config.model_spec.tail_tokens() > 0U)
+            ? ((config.model_spec.tail_tokens() + block_tokens - 1U) / block_tokens)
+            : 0U;
     std::vector<std::uint32_t> sem_blocks;
     sem_blocks.reserve(req.semantic_boundaries.size());
     for (const auto& sb : req.semantic_boundaries) {
@@ -52,6 +60,9 @@ void EngineCore::Impl::build_capture_plan(const ReplicaState& rep, RequestRecord
             sem_blocks.push_back(blk);
             if (sb.is_system_or_tools_end) {
                 add_anchor(blk, context::CheckpointTier::SharedAnchor);
+                if (prefill_tail_blocks > 0U && blk >= prefill_tail_blocks) {
+                    add_anchor(blk - prefill_tail_blocks, context::CheckpointTier::SharedAnchor);
+                }
             }
         }
     }

@@ -440,116 +440,121 @@ struct ServingRuntime::Impl {
             return miss;
         };
 
-        if (find_unconnected().empty()) { return {}; }
+        for (;;) {
+            if (find_unconnected().empty()) { return {}; }
 
-        std::shared_future<std::string> wait_fut;
-        std::shared_ptr<std::promise<std::string>> leader_prom;
-        {
-            std::lock_guard lk(pd_conn_mu);
-            if (auto it = inflight_pd_handshakes.find(prefill_peer);
-                it != inflight_pd_handshakes.end()) {
-                wait_fut = it->second->done;
-            } else {
-                leader_prom = std::make_shared<std::promise<std::string>>();
-                auto sf     = std::make_shared<SingleFlightConnect>();
-                sf->done    = leader_prom->get_future().share();
-                wait_fut    = sf->done;
-                inflight_pd_handshakes[prefill_peer] = std::move(sf);
-            }
-        }
-
-        if (!leader_prom) { return wait_fut.get(); }
-
-        std::string err;
-        try {
-            const auto missing = find_unconnected();
-            std::map<context::StorageTier, std::vector<std::string>> excluded;
-            for (unsigned attempt = 0; !missing.empty() && attempt < 2; ++attempt) {
-                MuxPdConnectReq creq{};
-                creq.connect_req_id      = next_pd_conn_req_id.fetch_add(1U, std::memory_order_relaxed);
-                creq.prefill_instance_id = prefill_peer.instance_id;
-                creq.prefill_epoch       = prefill_peer.incarnation_epoch;
-                creq.decode_instance_id  = config.numeric_instance_id;
-                creq.decode_epoch        = config.incarnation_epoch;
-                std::vector<model::PdHandshake> batch;
-                std::map<context::StorageTier, std::string> filters;
-                for (const auto& [dr, sr, tier] : missing) {
-                    if (!caps.empty() && !filters.contains(tier)) {
-                        filters[tier] = backend_ref.pd_select_preferred_backend(tier, caps, excluded[tier]);
-                    }
-                    batch.push_back({dr, {config.numeric_instance_id, config.incarnation_epoch, dr},
-                                     {prefill_peer.instance_id, prefill_peer.incarnation_epoch, sr},
-                                     tier, filters[tier]});
+            std::shared_future<std::string> wait_fut;
+            std::shared_ptr<std::promise<std::string>> leader_prom;
+            {
+                std::lock_guard lk(pd_conn_mu);
+                if (auto it = inflight_pd_handshakes.find(prefill_peer);
+                    it != inflight_pd_handshakes.end()) {
+                    wait_fut = it->second->done;
+                } else {
+                    leader_prom = std::make_shared<std::promise<std::string>>();
+                    auto sf     = std::make_shared<SingleFlightConnect>();
+                    sf->done    = leader_prom->get_future().share();
+                    wait_fut    = sf->done;
+                    inflight_pd_handshakes[prefill_peer] = std::move(sf);
                 }
-                struct Offers {
-                    model::ExecutionBackend& backend;
-                    std::span<model::PdHandshake> pending;
-                    ~Offers() {
-                        for (const auto& h : pending) {
-                            try { backend.pd_abort_pending_offer(h.local_rank, h.remote, h.tier); }
-                            catch (const std::exception& ex) {
-                                log::warn("serve_pd", std::string("offer cleanup failed: ") + ex.what());
+            }
+
+            if (!leader_prom) {
+                if (auto wait_err = wait_fut.get(); !wait_err.empty()) { return wait_err; }
+                continue;
+            }
+
+            std::string err;
+            try {
+                const auto missing = find_unconnected();
+                std::map<context::StorageTier, std::vector<std::string>> excluded;
+                for (unsigned attempt = 0; !missing.empty() && attempt < 2; ++attempt) {
+                    MuxPdConnectReq creq{};
+                    creq.connect_req_id      = next_pd_conn_req_id.fetch_add(1U, std::memory_order_relaxed);
+                    creq.prefill_instance_id = prefill_peer.instance_id;
+                    creq.prefill_epoch       = prefill_peer.incarnation_epoch;
+                    creq.decode_instance_id  = config.numeric_instance_id;
+                    creq.decode_epoch        = config.incarnation_epoch;
+                    std::vector<model::PdHandshake> batch;
+                    std::map<context::StorageTier, std::string> filters;
+                    for (const auto& [dr, sr, tier] : missing) {
+                        if (!caps.empty() && !filters.contains(tier)) {
+                            filters[tier] = backend_ref.pd_select_preferred_backend(tier, caps, excluded[tier]);
+                        }
+                        batch.push_back({dr, {config.numeric_instance_id, config.incarnation_epoch, dr},
+                                         {prefill_peer.instance_id, prefill_peer.incarnation_epoch, sr},
+                                         tier, filters[tier]});
+                    }
+                    struct Offers {
+                        model::ExecutionBackend& backend;
+                        std::span<model::PdHandshake> pending;
+                        ~Offers() {
+                            for (const auto& h : pending) {
+                                try { backend.pd_abort_pending_offer(h.local_rank, h.remote, h.tier); }
+                                catch (const std::exception& ex) {
+                                    log::warn("serve_pd", std::string("offer cleanup failed: ") + ex.what());
+                                }
                             }
                         }
+                    } offers{backend_ref, batch};
+                    backend_ref.pd_prepare_connect_offers(batch);
+                    for (auto& h : batch) {
+                        creq.entries.push_back({h.local_rank, h.remote.global_rank, h.tier, std::move(h.blob)});
                     }
-                } offers{backend_ref, batch};
-                backend_ref.pd_prepare_connect_offers(batch);
-                for (auto& h : batch) {
-                    creq.entries.push_back({h.local_rank, h.remote.global_rank, h.tier, std::move(h.blob)});
-                }
 
-                auto frame = encode_mux_pd_connect_req(creq);
-                auto pending = std::make_shared<PendingPdConnect>();
-                auto rfut    = pending->resp_promise.get_future();
-                {
-                    std::lock_guard lk(pd_conn_mu);
-                    pending_pd_connects[creq.connect_req_id] = pending;
-                }
-                if (!sess->send_frame(0U, net::MuxTag::PdConnectReq, frame)) {
-                    std::lock_guard lk(pd_conn_mu);
-                    pending_pd_connects.erase(creq.connect_req_id);
-                    throw std::runtime_error("failed to send PdConnectReq over Mux");
-                }
-                if (rfut.wait_for(std::chrono::seconds(15)) != std::future_status::ready) {
-                    std::lock_guard lk(pd_conn_mu);
-                    pending_pd_connects.erase(creq.connect_req_id);
-                    throw std::runtime_error("PdConnectResp timed out after 15s");
-                }
-                auto resp = rfut.get();
-                if (!resp.ok) {
-                    if (attempt == 0 && !caps.empty()) {
-                        for (auto& [tier, name] : filters) excluded[tier].push_back(name);
-                        log::warn("serve_pd", "peer rejected first PD offer: " + resp.error);
-                        continue;
+                    auto frame = encode_mux_pd_connect_req(creq);
+                    auto pending = std::make_shared<PendingPdConnect>();
+                    auto rfut    = pending->resp_promise.get_future();
+                    {
+                        std::lock_guard lk(pd_conn_mu);
+                        pending_pd_connects[creq.connect_req_id] = pending;
                     }
-                    throw std::runtime_error("remote P rejected PdConnectReq: " + resp.error);
+                    if (!sess->send_frame(0U, net::MuxTag::PdConnectReq, frame)) {
+                        std::lock_guard lk(pd_conn_mu);
+                        pending_pd_connects.erase(creq.connect_req_id);
+                        throw std::runtime_error("failed to send PdConnectReq over Mux");
+                    }
+                    if (rfut.wait_for(std::chrono::seconds(15)) != std::future_status::ready) {
+                        std::lock_guard lk(pd_conn_mu);
+                        pending_pd_connects.erase(creq.connect_req_id);
+                        throw std::runtime_error("PdConnectResp timed out after 15s");
+                    }
+                    auto resp = rfut.get();
+                    if (!resp.ok) {
+                        if (attempt == 0 && !caps.empty()) {
+                            for (auto& [tier, name] : filters) excluded[tier].push_back(name);
+                            log::warn("serve_pd", "peer rejected first PD offer: " + resp.error);
+                            continue;
+                        }
+                        throw std::runtime_error("remote P rejected PdConnectReq: " + resp.error);
+                    }
+                    if (resp.entries.size() != batch.size())
+                        throw std::runtime_error("incomplete PD connect response");
+                    for (std::size_t i = 0; i < batch.size(); ++i) {
+                        auto& e = resp.entries[i];
+                        auto& h = batch[i];
+                        if (e.dst_rank != h.local_rank || e.src_rank != h.remote.global_rank || e.tier != h.tier)
+                            throw std::runtime_error("mismatched PD connect response");
+                        h.blob = std::move(e.blob);
+                    }
+                    backend_ref.pd_connect_peers(batch);
+                    offers.pending = {};
+                    for (const auto& h : batch)
+                        log::info("serve_pd", "PD link established dst_rank=" + std::to_string(h.local_rank) +
+                                  " <- P(" + std::to_string(prefill_peer.instance_id) +
+                                  ":r" + std::to_string(h.remote.global_rank) + ") backend=" + h.backend_filter);
+                    break;
                 }
-                if (resp.entries.size() != batch.size())
-                    throw std::runtime_error("incomplete PD connect response");
-                for (std::size_t i = 0; i < batch.size(); ++i) {
-                    auto& e = resp.entries[i];
-                    auto& h = batch[i];
-                    if (e.dst_rank != h.local_rank || e.src_rank != h.remote.global_rank || e.tier != h.tier)
-                        throw std::runtime_error("mismatched PD connect response");
-                    h.blob = std::move(e.blob);
-                }
-                backend_ref.pd_connect_peers(batch);
-                offers.pending = {};
-                for (const auto& h : batch)
-                    log::info("serve_pd", "PD link established dst_rank=" + std::to_string(h.local_rank) +
-                              " <- P(" + std::to_string(prefill_peer.instance_id) +
-                              ":r" + std::to_string(h.remote.global_rank) + ") backend=" + h.backend_filter);
-                break;
+            } catch (const std::exception& ex) {
+                err = ex.what();
             }
-        } catch (const std::exception& ex) {
-            err = ex.what();
+            {
+                std::lock_guard lk(pd_conn_mu);
+                inflight_pd_handshakes.erase(prefill_peer);
+            }
+            leader_prom->set_value(err);
+            return err;
         }
-        {
-            std::lock_guard lk(pd_conn_mu);
-            inflight_pd_handshakes.erase(prefill_peer);
-        }
-        leader_prom->set_value(err);
-        return err;
     }
 
     void observe_peak_kv(double util) noexcept {

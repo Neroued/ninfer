@@ -17,6 +17,7 @@ namespace ninfer::context {
 struct PrefixMatchOptions {
     bool allow_host_hit             = true;
     bool require_exact              = false;
+    bool require_checkpoint         = false; // Require Exact provenance + >= EncoderRegion1Only checkpoint (no cold replay)
     std::uint32_t prompt_tokens     = 0; // Total prompt length (used for cold tail-window cap)
     std::uint32_t min_uncached_tail = 0; // Minimum uncached tail required when tip lacks FullYoCo/FullExact
 };

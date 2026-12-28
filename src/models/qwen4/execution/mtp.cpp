@@ -1,5 +1,6 @@
 #include "qwen4/execution/mtp.h"
 
+#include "common/step_meta.h"
 #include "ninfer/core/context_bridge.h"
 #include "ninfer/core/transfer.h"
 #include "ninfer/ops/embedding.h"
@@ -193,9 +194,9 @@ Qwen4MtpExecutor::Qwen4MtpExecutor(const Qwen4Config& cfg, const Qwen4ContextLay
                   q.rope_sections, q.rope_interleaved},
                  a.query_norm,
                  a.index_query_norm};
+    const std::uint32_t replicas =
+        common::resolve_vtp_peer_replicas(topo, rank).distinct_dp_ranks.size();
     const auto make_vocab = [&](const ProjWeight& head) {
-        const auto replicas =
-            std::max(1U, rank_.vocab_tp.size / (rank_.tp.size * rank_.pcp.size));
         return common::CoupledVocabExecutor({.vocab_size     = eff_vocab,
                                              .shard_begin    = w_.vocab_shard_begin,
                                              .shard_rows     = w_.vocab_shard_rows,

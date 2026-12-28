@@ -2040,18 +2040,19 @@ TEST_CASE("Qwen4 step binding preserves all four page tables, twelve field range
           std::vector<std::int64_t>{2048, -1});
     CHECK(q4_download<std::int64_t>(state.dst_offsets.const_memory_span(), exec) ==
           std::vector<std::int64_t>{4096, -1});
-    auto configs =
-        q4_download<ops::SamplingConfig>({reinterpret_cast<const std::byte*>(s.sampling_configs),
-                                          sizeof(ops::SamplingConfig), MemoryKind::Device, 0},
-                                         exec);
+    auto configs = q4_download<ops::SamplingRowDesc>(
+        {reinterpret_cast<const std::byte*>(s.sampling.batch.rows_local_dev),
+         sizeof(ops::SamplingRowDesc), MemoryKind::Device, 0},
+        exec);
     CHECK(configs.front().seed == 401);
-    CHECK(configs.front().mask.vocab_begin == 64);
-    CHECK(configs.front().mask.stride == 2);
-    REQUIRE(configs.front().mask.words != nullptr);
-    CHECK(
-        q4_download<std::uint32_t>({reinterpret_cast<const std::byte*>(configs.front().mask.words),
-                                    24, MemoryKind::Device, 0},
-                                   exec) == std::vector<std::uint32_t>{0x100, 0, 0, 0, 0, 0});
+    CHECK(configs.front().mask_slot == 0);
+    CHECK(s.sampling.batch.masks.vocab_origin == 64);
+    CHECK(s.sampling.batch.masks.stride_words == 2);
+    REQUIRE(s.sampling.batch.masks.words != nullptr);
+    CHECK(q4_download<std::uint32_t>(
+              {reinterpret_cast<const std::byte*>(s.sampling.batch.masks.words), 24,
+               MemoryKind::Device, 0},
+              exec) == std::vector<std::uint32_t>{0x100, 0, 0, 0, 0, 0});
 
     row.sampling.temperature = 1.F;
     model::DecisionBatch decisions{};
@@ -2064,15 +2065,16 @@ TEST_CASE("Qwen4 step binding preserves all four page tables, twelve field range
         input.grammar_mask.assign(16 * (1 + approved), 0xffffffffU);
         if (input.grammar_rejected_proposal)
             input.grammar_mask[16 * approved + 2] &= ~(1U << (row.draft_tokens[approved] % 32));
-        (void)meta.stage_decision({&row, 1}, s, decisions, true, {}, 0, exec);
+        meta.stage_decision({&row, 1}, s, {}, {&decisions, 1}, 0, exec);
         CHECK(read(s.extents) == std::vector<int>{static_cast<int>(approved), 0});
         CHECK(read(s.valid_columns) == std::vector<int>{static_cast<int>(approved) + 1, 0});
-        const auto staged = q4_download<ops::SamplingConfig>(
-            {reinterpret_cast<const std::byte*>(s.sampling_configs),
-             2 * sizeof(ops::SamplingConfig), MemoryKind::Device, 0},
+        const auto staged = q4_download<ops::SamplingRowDesc>(
+            {reinterpret_cast<const std::byte*>(s.sampling.batch.rows_local_dev),
+             2 * sizeof(ops::SamplingRowDesc), MemoryKind::Device, 0},
             exec);
-        CHECK(staged[0].reject_at_extent == input.grammar_rejected_proposal);
-        CHECK_FALSE(staged[1].reject_at_extent);
+        CHECK(bool(staged[0].flags & ops::SamplingRowDesc::kFlagRejectAtExtent) ==
+              input.grammar_rejected_proposal);
+        CHECK_FALSE(bool(staged[1].flags & ops::SamplingRowDesc::kFlagRejectAtExtent));
     }
     dev.synchronize(StreamDomain::Compute);
 }
@@ -3372,14 +3374,17 @@ struct HeadStagePlugin final : comm::CommBackendPlugin {
 void check_counts(const Qwen4InstanceState& program, std::uint32_t row,
                   const std::vector<TokenId>& history) {
     const auto stride = program.model_cfg.text.vocab_size;
-    std::vector<std::int32_t> expected(stride), actual(stride);
+    std::vector<std::uint16_t> expected(stride);
     for (auto id : history) {
         REQUIRE(id >= 0);
         REQUIRE(static_cast<std::uint32_t>(id) < program.runtime_desc.model_spec.vocab_size);
         ++expected[id];
     }
-    const auto bytes = stride * sizeof(std::int32_t);
-    program.token_counts_dev.copy_to_host(actual.data(), bytes, row * bytes);
+    const auto table  = program.penalties->view();
+    const auto actual = q4_download<std::uint16_t>(
+        {reinterpret_cast<const std::byte*>(table.output_counts + row * stride),
+         stride * sizeof(std::uint16_t), MemoryKind::Device, table.device_id},
+        program.dev_ctx.compute_view());
     CHECK(actual == expected);
 }
 
@@ -3484,10 +3489,10 @@ TEST_CASE("Two-process vision runs coupled DP and PP with speculative history on
             }
         } else {
             opt.parallel.dp_size = opt.parallel.ep_size = 2;
-            opt.max_context_tokens                      = 3072;
+            opt.max_context_tokens                      = 4096;
             opt.max_batch_size                          = 4;
             opt.memory.media_cache_bytes                = 8U << 20;
-            opt.memory.kv_cache_budget                  = 16U << 20;
+            opt.memory.kv_cache_budget                  = 24U << 20;
             opt.speculative                             = model::SpeculativeKind::None;
             opt.draft_tokens                            = 0;
         }
@@ -3509,7 +3514,7 @@ TEST_CASE("Two-process vision runs coupled DP and PP with speculative history on
         core.bind_media_pool(pool, [] {});
         auto submit = [&](bool repeat, unsigned pressure = 0) {
             frontend::PreparedPrompt prompt;
-            prompt.rendered_prompt = "<|image_pad|>" + std::string(pressure ? 2900
+            prompt.rendered_prompt = "<|image_pad|>" + std::string(pressure ? 3880
                                                                    : repeat ? 100
                                                                             : 90,
                                                                    'a');
@@ -3566,6 +3571,11 @@ TEST_CASE("Two-process vision runs coupled DP and PP with speculative history on
         if (!pipeline) {
             auto cancel = submit(false);
             (void)core.tick(steady_now_ns());
+            if (core.request_status(cancel)->phase == RequestPhase::Failed) {
+                for (const auto& event : core.poll_events()) {
+                    REQUIRE_MESSAGE(event.error.empty(), event.error);
+                }
+            }
             REQUIRE(core.request_status(cancel)->phase == RequestPhase::PreparingVision);
             REQUIRE(core.cancel(cancel));
             CHECK(core.request_status(cancel)->phase == RequestPhase::Cancelled);
@@ -3607,8 +3617,8 @@ TEST_CASE("Two-process vision runs coupled DP and PP with speculative history on
             CHECK(after.payload_bytes == before.payload_bytes);
             CHECK(after.registrations == before.registrations);
             CHECK(after.windows == before.windows);
-            // Four independent prefixes fit individually, but the 16 MiB arena
-            // cannot keep all four live while extending the first one.
+            // The 24 MiB arena fits one state slab, one index slab and 63 KV pages.
+            // A 62-page prompt leaves no room for three other live first pages.
             std::array<model::RequestId, 4> pressure{};
             unsigned ns = 0;
             for (auto& id : pressure) id = submit(false, ++ns);
@@ -3730,6 +3740,76 @@ TEST_CASE("Qwen4 PP graph replay counts all licensed tokens only on counted comm
         }
         CHECK(multiple);
         CHECK(program.graph_suite.head_hits() > 0);
+    }
+}
+
+TEST_CASE("Qwen4 replays one sampling graph for greedy and constrained stochastic rows") {
+    const TempArtifact file{std::filesystem::temp_directory_path() /
+                            ("q4_mixed_" + std::to_string(::getpid()) + ".ninfer")};
+    populate_full_qwen4_instance_artifact(file.path, false, true, false, false);
+    auto opt            = speculative_options(file);
+    opt.speculative     = model::SpeculativeKind::None;
+    const bool is_uma   = DeviceContext(0).properties().memory_profile.shared_physical_memory;
+    opt.ngram_placement = is_uma ? model::NgramPlacement::Device : model::NgramPlacement::Host;
+    Qwen4InstanceState program(opt);
+    (void)program.warmup({});
+    auto& backend         = *program.gpu_backend;
+    auto cmd              = start_prompt(program.runtime_desc, 2);
+    auto result           = run_backend_step_blocking(backend, cmd);
+    cmd.context_patch     = {};
+    cmd.mode              = model::StepMode::Decode;
+    cmd.use_graph         = true;
+    cmd.is_decode_step    = true;
+    cmd.graph_bucket_rows = 2;
+    auto& suite           = program.graph_suite;
+    const auto cached     = suite.cached_entries();
+    REQUIRE(suite.is_frozen());
+    for (unsigned round = 0; round < 2; ++round) {
+        ++cmd.step_id;
+        REQUIRE(result.size() == 2);
+        for (unsigned i = 0; i < 2; ++i) {
+            auto& row = cmd.work[i];
+            REQUIRE(result[i].generated_tokens.size() == 1);
+            row.kind              = model::SequenceWorkKind::Decode;
+            row.ngram_history_ids = round ? std::vector<TokenId>{19, row.input_tokens.front()}
+                                          : std::vector<TokenId>{11, 19};
+            row.input_tokens      = {result[i].generated_tokens.front()};
+            row.token_offset      = 4 + round;
+            row.token_count       = 1;
+            row.zero_init_state   = false;
+            row.src_state_offset  = row.dst_state_offset;
+            row.reset_penalties   = true;
+            row.sampling          = {};
+            row.has_grammar_mask  = i == round;
+            row.grammar_mask.clear();
+            if (i != round) continue;
+            row.sampling.temperature        = 0.7F;
+            row.sampling.top_p              = 0.95F;
+            row.sampling.presence_penalty   = 1.5F;
+            row.sampling.frequency_penalty  = 0.25F;
+            row.sampling.repetition_penalty = 1.1F;
+            row.sampling.return_logprobs    = true;
+            row.sampling.top_logprobs       = 3;
+            row.own_generated_tokens({row.input_tokens.front()});
+            const auto words = (program.runtime_desc.model_spec.vocab_size + 31U) / 32U;
+            row.prompt_bitmap.assign(words, 0U);
+            for (auto t : {5, 7, 11, 19}) row.prompt_bitmap[0] |= 1U << t;
+            row.grammar_mask.assign(words, 0U);
+            row.grammar_mask[0] = 1U << (7 + round);
+        }
+        const auto hits  = suite.body_hits();
+        const auto heads = suite.head_hits();
+        result           = run_backend_step_blocking(backend, cmd);
+        REQUIRE(result.size() == 2);
+        REQUIRE(result[round].generated_tokens.size() == 1);
+        CHECK(result[round].generated_tokens.front() == static_cast<TokenId>(7 + round));
+        REQUIRE(result[round].token_logprobs.size() == 1);
+        CHECK(result[round].token_logprobs.front().logprob == doctest::Approx(0.0));
+        CHECK(result[1 - round].token_logprobs.empty());
+        CHECK(suite.body_hits() == hits + 1);
+        CHECK(suite.head_hits() == heads + (is_uma ? 1 : 0));
+        CHECK(suite.cached_entries() == cached);
+        CHECK(suite.cold_eager_fallbacks() == 0);
     }
 }
 

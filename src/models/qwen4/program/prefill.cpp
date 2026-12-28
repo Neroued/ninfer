@@ -40,26 +40,22 @@ void Qwen4StepExecutor::execute_zero_source_non_spec(const GpuStepContext& ctx,
     if (st.weights.owns_lm_head && vtp_replicas > 1U && si.max_samp > 0) {
         auto sc       = ws.scope();
         Tensor zh     = ws.alloc_tensor(DType::BF16, {H, si.max_samp});
-        Tensor zpos   = ws.alloc_tensor(DType::I32, {si.max_samp});
-        Tensor zlive  = ws.alloc_tensor(DType::I32, {si.max_samp});
-        Tensor zout   = ws.alloc_tensor(DType::I32, {si.max_samp});
+        Qwen4StageOptions opts{};
+        opts.sampling    = {&st.vtp_peers, ctx.envelope,
+                         st.penalties ? st.penalties->view() : ops::ShardedPenaltyTable{},
+                            st.topo.rank(st.config.rank).vocab_tp.rank};
+        opts.padded_rows = si.max_samp;
+        opts.flight_slot = cmd.flight_slot;
+        const auto view  = st.step_meta->stage_batched({}, 1, exec, opts);
+        Tensor zout      = ws.alloc_tensor(DType::I32, {si.max_samp});
         zero_device_bytes_kernel_async(zh.memory_span(), exec);
-        zero_device_bytes_kernel_async(zpos.memory_span(), exec);
-        zero_device_bytes_kernel_async(zlive.memory_span(), exec);
-        const auto* sc_dev = reinterpret_cast<const ops::SamplingConfig*>(
-            ws.alloc_bytes(static_cast<std::size_t>(si.max_samp) * sizeof(ops::SamplingConfig)).data);
-        if (si.domain_any_ms) {
-            zero_device_bytes_kernel_async(
-                MemorySpan{const_cast<std::byte*>(reinterpret_cast<const std::byte*>(sc_dev)),
-                           static_cast<std::size_t>(si.max_samp) * sizeof(ops::SamplingConfig),
-                           MemoryKind::Device, st.config.device_id},
-                exec);
-        }
-        const auto lp = make_batched_logprob_outputs(si.max_samp, 1, si.domain_any_lp);
-        st.vocab_exec->sample_step(zh, st.weights.output_head.weight,
-                                   si.domain_any_ms ? sc_dev : nullptr, zpos, zlive, Tensor{},
-                                   Tensor{}, !si.domain_any_ms, ops::SamplePurpose::Prefill, zout,
-                                   Tensor{}, ws, exec, lp.enabled() ? &lp : nullptr);
+        const auto lp = make_batched_logprob_outputs(si.max_samp, 1, true);
+        st.vocab_exec->sample_step(zh, st.weights.output_head.weight, view.sampling.batch,
+                                   ops::SamplePurpose::Prefill, zout, {}, ws, exec, &lp);
+        Tensor last(st.last_tokens_dev.span(), DType::I32, {max_active_seqs});
+        st.vocab_exec->commit_and_sync_penalties(zout, {}, view.table_rows, view.sampling.batch,
+                                                 st.vtp_peers.is_replica_token_authority, last, {},
+                                                 {}, ws, exec);
     }
     slot_had_output[cmd.flight_slot]    = false;
     slot_output_layout[cmd.flight_slot] = OutputStagingLayout{};
@@ -78,7 +74,6 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
         return StepSubmitStatus::Completed;
     }
 
-    prepare_penalty_rows(cmd.work, ctx.workspace, exec);
 
     std::span<const model::SequenceStepWork> work_span(cmd.work);
 
@@ -86,12 +81,12 @@ StepSubmitStatus Qwen4StepExecutor::execute_ragged(const GpuStepContext& ctx,
         (st.weights.owns_embedding && rid.tp.rank == 0U && rid.pcp.rank == 0U &&
          st.config.enable_vision && st.model_cfg.vision.has_value());
 
-    Tensor tcnt_t(st.token_counts_dev.span(), DType::I32,
-                  {static_cast<std::int32_t>(st.model_cfg.text.vocab_size), max_active_seqs});
-
     Qwen4StageOptions sopts{};
     sopts.vision       = is_vis_producer ? &st.vision_store : nullptr;
-    sopts.token_counts = tcnt_t;
+    sopts.sampling     = {&st.vtp_peers, ctx.envelope,
+                      st.penalties ? st.penalties->view() : ops::ShardedPenaltyTable{},
+                          st.topo.rank(st.config.rank).vocab_tp.rank};
+    if (vtp_replicas > 1U) sopts.sampling.padded_samples = si.max_samp;
     sopts.captures     = cmd.spec_capture_targets;
     sopts.flight_slot  = cmd.flight_slot;
 
@@ -388,11 +383,7 @@ StepSubmitStatus Qwen4StepExecutor::finish_ragged_after_trunk(
     // Collect rows that request output sampling on this step.
     std::vector<std::int32_t> h_samp_cols;
     std::vector<std::int32_t> h_samp_rows;
-    std::vector<std::int32_t> h_samp_pos;
-    std::vector<std::int32_t> h_samp_live;
-    std::vector<std::int32_t> h_samp_view_idx;
     std::int32_t tok_cursor = 0;
-    std::int32_t view_idx   = 0;
     for (const auto& w : cmd.work) {
         const std::int32_t len = (w.kind == model::SequenceWorkKind::Prefill)
                                      ? static_cast<std::int32_t>(w.input_tokens.size())
@@ -400,13 +391,9 @@ StepSubmitStatus Qwen4StepExecutor::finish_ragged_after_trunk(
         if (w.sample && len > 0) {
             h_samp_cols.push_back(tok_cursor + len - 1);
             h_samp_rows.push_back(static_cast<std::int32_t>(w.table_row));
-            h_samp_pos.push_back(static_cast<std::int32_t>(w.token_offset) + len - 1);
-            h_samp_live.push_back(1);
-            h_samp_view_idx.push_back(view_idx);
         }
         tok_cursor += len;
         if (!draft_offsets.empty()) draft_offsets.push_back(tok_cursor);
-        ++view_idx;
     }
     if (materialize_draft) {
         const ops::RaggedBatchView df_batch =
@@ -429,13 +416,11 @@ StepSubmitStatus Qwen4StepExecutor::finish_ragged_after_trunk(
     if (B_eff > B_samp) {
         h_samp_cols.resize(static_cast<std::size_t>(B_eff), -1);
         h_samp_rows.resize(static_cast<std::size_t>(B_eff), 0);
-        h_samp_pos.resize(static_cast<std::size_t>(B_eff), 0);
-        h_samp_live.resize(static_cast<std::size_t>(B_eff), 0);
     }
 
     auto ssc                   = ws.scope();
     const std::size_t vec_bytes = static_cast<std::size_t>(B_eff) * sizeof(std::int32_t);
-    const std::size_t pack_bytes = 4U * vec_bytes;
+    const std::size_t pack_bytes = 2U * vec_bytes;
     auto& samp_pin              = slot_ragged_samp_pinned[cmd.flight_slot];
     if (samp_pin.size() < pack_bytes) {
         throw std::logic_error("ragged sampling metadata exceeds planned capacity");
@@ -443,14 +428,10 @@ StepSubmitStatus Qwen4StepExecutor::finish_ragged_after_trunk(
     auto* p_base = reinterpret_cast<std::int32_t*>(samp_pin.data());
     std::memcpy(p_base + 0 * B_eff, h_samp_cols.data(), vec_bytes);
     std::memcpy(p_base + 1 * B_eff, h_samp_rows.data(), vec_bytes);
-    std::memcpy(p_base + 2 * B_eff, h_samp_pos.data(), vec_bytes);
-    std::memcpy(p_base + 3 * B_eff, h_samp_live.data(), vec_bytes);
     MemorySpan d_pack = ws.alloc_bytes(pack_bytes);
     copy_bytes_async(d_pack, samp_pin.span().subspan(0, pack_bytes), exec);
     Tensor d_scols(d_pack.subspan(0U * vec_bytes, vec_bytes), DType::I32, {B_eff});
     Tensor d_srows(d_pack.subspan(1U * vec_bytes, vec_bytes), DType::I32, {B_eff});
-    Tensor d_spos(d_pack.subspan(2U * vec_bytes, vec_bytes), DType::I32, {B_eff});
-    Tensor d_slive(d_pack.subspan(3U * vec_bytes, vec_bytes), DType::I32, {B_eff});
 
     Tensor samp_h = ws.alloc_tensor(DType::BF16, {H, B_eff});
     if (B_samp > 0) {
@@ -461,50 +442,17 @@ StepSubmitStatus Qwen4StepExecutor::finish_ragged_after_trunk(
         zero_device_bytes_kernel_async(samp_h.memory_span(), exec);
     }
 
-    bool any_ms = view.sampling_flags.any_masked_or_stochastic;
-    bool any_lp = view.sampling_flags.any_logprobs;
-    if (si.coupled && si.domain_any_ms) { any_ms = true; }
-    if (si.coupled && si.domain_any_lp) { any_lp = true; }
-    const std::int32_t eff_top_lp = any_lp ? view.sampling_flags.max_top_logprobs : 0;
-
-    // Select per-sampled-row SamplingConfig array when B_samp < view.batch or B_eff > view.batch.
-    const ops::SamplingConfig* sc_ptr = view.sampling_configs;
-    if (any_ms || any_lp) {
-        const bool identity_map = (B_samp == view.batch && B_eff == B_samp);
-        if (!identity_map) {
-            const std::size_t sc_sz = sizeof(ops::SamplingConfig);
-            MemorySpan compact_sc   = ws.alloc_bytes(static_cast<std::size_t>(B_eff) * sc_sz);
-            zero_device_bytes_kernel_async(compact_sc, exec);
-            const auto* src_base = reinterpret_cast<const std::byte*>(view.sampling_configs);
-            for (std::int32_t bi = 0; bi < B_samp; ++bi) {
-                const std::size_t src_off = static_cast<std::size_t>(h_samp_view_idx[bi]) * sc_sz;
-                copy_bytes_async(
-                    compact_sc.subspan(static_cast<std::size_t>(bi) * sc_sz, sc_sz),
-                    ConstMemorySpan{src_base + src_off, sc_sz, MemoryKind::Device,
-                                    st.config.device_id},
-                    exec);
-            }
-            sc_ptr = reinterpret_cast<const ops::SamplingConfig*>(compact_sc.data);
-        }
-    }
-
+    const bool any_lp     = view.sampling.any_logprobs;
+    const auto eff_top_lp = view.sampling.max_top_logprobs;
     Tensor sout_t = ws.alloc_tensor(DType::I32, {B_eff});
     const auto lp = make_batched_logprob_outputs(B_eff, 1, any_lp, eff_top_lp);
-    st.vocab_exec->sample_step(samp_h, st.weights.output_head.weight,
-                               (any_ms || any_lp) ? sc_ptr : nullptr, d_spos, d_slive, Tensor{},
-                               Tensor{}, !(any_ms || any_lp), ops::SamplePurpose::Prefill, sout_t,
-                               Tensor{}, ws, exec, lp.enabled() ? &lp : nullptr);
-
+    st.vocab_exec->sample_step(samp_h, st.weights.output_head.weight, view.sampling.batch,
+                               ops::SamplePurpose::Prefill, sout_t, {}, ws, exec, &lp);
+    Tensor last(st.last_tokens_dev.span(), DType::I32, {max_active_seqs});
+    st.vocab_exec->commit_and_sync_penalties(sout_t, {}, d_srows, view.sampling.batch,
+                                             st.vtp_peers.is_replica_token_authority, last, {}, {},
+                                             ws, exec);
     if (B_samp > 0) {
-        Tensor tcnt_t =
-            view.sampling_flags.any_penalties
-                ? Tensor(st.token_counts_dev.span(), DType::I32,
-                         {static_cast<std::int32_t>(st.model_cfg.text.vocab_size), max_active_seqs})
-                : Tensor{};
-        Tensor ltok_t(st.last_tokens_dev.span(), DType::I32, {max_active_seqs});
-        ops::commit_row_tokens(sout_t, Tensor{}, d_srows, d_slive, ltok_t, tcnt_t, Tensor{},
-                               Tensor{}, exec);
-
         const auto sl = OutputStagingLayout::compute(B_samp, 1, false, any_lp, eff_top_lp);
         slot_output_layout[cmd.flight_slot] = sl;
         copy_bytes_async(ctx.output_staging.subspan(sl.tok_off, sl.tok_bytes),

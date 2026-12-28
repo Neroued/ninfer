@@ -7,6 +7,7 @@
 #include "ninfer/model/topology.h"
 #include "ninfer/ops/sampling.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -74,6 +75,12 @@ struct StepMetaLayout {
     std::int32_t shard_mask_words   = 0; // Words covering local VTP shard
     std::int32_t shard_vocab_origin = 0; // shard_word_begin * 32
 
+    // The wire slice excludes padding. The device column stride covers the physical shard.
+    [[nodiscard]] std::uint32_t wire_mask_words() const noexcept {
+        return static_cast<std::uint32_t>(
+            std::clamp(mask_words - shard_word_begin, 0, shard_mask_words));
+    }
+
     [[nodiscard]] static StepMetaLayout build(std::int32_t max_b, std::int32_t max_width,
                                               std::int32_t vocab_size,
                                               std::int32_t vocab_shard_begin,
@@ -140,7 +147,8 @@ public:
 
     ShardedPenaltyState(const DeviceContext& ctx, std::int32_t max_seqs_per_replica,
                         std::int32_t vtp_replicas, std::int32_t shard_begin,
-                        std::int32_t shard_rows, bool enable_output_counts = true);
+                        std::int32_t shard_rows, bool enable_output_counts = true,
+                        std::int32_t token_domain = 0);
 
     [[nodiscard]] static std::size_t device_bytes(std::int32_t max_seqs_per_replica,
                                                   std::int32_t vtp_replicas,
@@ -169,6 +177,7 @@ private:
     static void upload(Upload& src, MemorySpan dst, const ExecutionView& exec);
 
     std::int32_t max_seqs_;
+    std::int32_t seed_rows_;
     DeviceBuffer storage_;
     ops::ShardedPenaltyTable table_;
     std::vector<bool> slot_zeroed_;
@@ -213,5 +222,48 @@ void pack_compact_grammar_mask_row(const StepMetaLayout& layout, ops::SamplingRo
                                                        const OutputStagingLayout& sl,
                                                        ConstMemorySpan staging,
                                                        std::size_t flat_idx, TokenId tok_id);
+
+// A decision is applied only once, after every served replica that deferred has replied.
+struct SamplingDecisions {
+    std::vector<std::uint32_t> expected;
+    std::vector<model::DecisionBatch> replies;
+    bool aborted = false;
+
+    [[nodiscard]] bool collect(const model::DecisionBatch& reply);
+};
+
+// The envelope is borrowed for this step. The local span also supports single-rank
+// calls with no envelope. A ragged batch projects only its sampled last columns.
+struct SamplingStage {
+    const VtpPeerTopology* peers              = nullptr;
+    const model::CollectiveEnvelope* envelope = nullptr;
+    ops::ShardedPenaltyTable penalties{};
+    std::uint32_t rank          = 0;
+    std::int32_t padded_samples = 0;
+    std::uint64_t nonce_base    = 0;
+    bool defer_masks            = false;
+
+    [[nodiscard]] SamplingDecisions decisions(const model::StepCommand& cmd, bool split_head) const;
+};
+
+struct StagedSampling {
+    SamplingBatchView batch{};
+    std::size_t mask_bytes        = 0;
+    bool any_logprobs             = false;
+    std::int32_t max_top_logprobs = 0;
+};
+
+// The caller uploads the completed header and variable payload in one transfer.
+// Width zero denotes compacted ragged output. Padding is inactive on every peer.
+[[nodiscard]] StagedSampling
+pack_sampling_rows(const StepMetaLayout& layout, std::byte* host, MemorySpan device,
+                   std::span<const model::SequenceStepWork> rows, std::int32_t batch,
+                   std::int32_t width, const SamplingStage& stage, std::span<const TokenId> eos);
+
+void upload_sampling_decisions(const StepMetaLayout& layout, PinnedHostBuffer& pinned,
+                               MemorySpan device, std::span<const model::SequenceStepWork> rows,
+                               std::int32_t batch, std::int32_t width, const SamplingStage& stage,
+                               std::span<const model::DecisionBatch> replies,
+                               std::span<const TokenId> eos, const ExecutionView& exec);
 
 } // namespace ninfer::models::common

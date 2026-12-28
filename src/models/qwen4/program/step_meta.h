@@ -45,13 +45,6 @@ struct Qwen4Capture {
     Tensor destination;  // Device I64 [1], dst_state_offset
 };
 
-struct Qwen4SamplingFlags {
-    bool any_penalties            = false;
-    bool any_masked_or_stochastic = false;
-    bool any_logprobs             = false;
-    std::int32_t max_top_logprobs = 0;
-};
-
 struct Qwen4StepView {
     std::int32_t batch = 0, width = 0; // width == 0 for ragged
     std::int32_t tokens = 0, max_seqlen = 0;
@@ -62,9 +55,8 @@ struct Qwen4StepView {
     Tensor anchors, use_gpu_prev, base_positions, extents, last_columns;
     Tensor ple_prev_tails; // I32 [2, B], missing raw token == -1
     Tensor ple_token_ids;  // Current raw IDs, shares token_ids storage
-    const ops::SamplingConfig* sampling_configs = nullptr;
+    common::StagedSampling sampling{};
     std::size_t grammar_masks_off               = 0;
-    Qwen4SamplingFlags sampling_flags{};
 
     std::int32_t pairs = 0, max_pairs = 0;
     Tensor pair_cu_seqlens, skip_first, history_base, previous_rope;
@@ -78,11 +70,10 @@ struct Qwen4StepView {
 
 struct Qwen4StageOptions {
     const VisionItemStore* vision = nullptr;
-    Tensor token_counts{}; // Optional Device I32 [vocab_size, table_rows]
+    common::SamplingStage sampling{};
     std::span<const model::SpecCaptureTarget> captures{};
     std::int32_t padded_rows     = 0;     // Batched graph/collective envelope
     std::uint32_t flight_slot    = 0;     // Pinned host staging slot index
-    bool skip_sampling_configs   = false; // True on SplitHead / SpecGrammar Phase 1
 };
 
 // Shared single DeviceBuffer with per-flight pinned host staging so Overlap=1 flights
@@ -91,7 +82,7 @@ class Qwen4StepMeta {
 public:
     Qwen4StepMeta(const Qwen4Config& cfg, const Qwen4Weights& weights, std::int32_t max_tokens,
                   std::int32_t max_batch, std::int32_t max_width, std::int32_t device_id,
-                  std::uint32_t max_flight_slots = 1U, bool force_full_vocab_mask = false,
+                  std::uint32_t max_flight_slots = 1U, std::int32_t peer_count = 1,
                   std::uint32_t public_vocab_size = 0U);
 
     [[nodiscard]] Qwen4StepView stage_ragged(std::span<const model::SequenceStepWork> rows,
@@ -101,12 +92,10 @@ public:
                                               std::int32_t width, const ExecutionView& exec,
                                               const Qwen4StageOptions& opts = {});
 
-    // Phase 2 decision staging for SplitHead (HeadSampling) and SpecVerify (DraftProposal):
-    // uploads updated live_rows/extents/valid_cols/sampling_cfgs and compact shard grammar masks.
-    [[nodiscard]] Qwen4SamplingFlags
-    stage_decision(std::span<const model::SequenceStepWork> rows, const Qwen4StepView& view,
-                   const model::DecisionBatch& batch, bool is_spec, const Tensor& token_counts,
-                   std::uint32_t flight_slot, const ExecutionView& exec);
+    void stage_decision(std::span<const model::SequenceStepWork> rows, const Qwen4StepView& view,
+                        const common::SamplingStage& stage,
+                        std::span<const model::DecisionBatch> replies, std::uint32_t flight_slot,
+                        const ExecutionView& exec);
 
     [[nodiscard]] const common::StepMetaLayout& layout() const noexcept { return layout_; }
     [[nodiscard]] std::size_t device_bytes() const noexcept { return device_.size(); }

@@ -67,7 +67,7 @@ void Qwen4InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
     runtime_desc.local_mask_word_begin =
         weights.owns_lm_head ? static_cast<std::uint32_t>(step_meta->layout().shard_word_begin) : 0U;
     runtime_desc.local_mask_word_count =
-        weights.owns_lm_head ? static_cast<std::uint32_t>(step_meta->layout().shard_mask_words) : 0U;
+        weights.owns_lm_head ? step_meta->layout().wire_mask_words() : 0U;
     runtime_desc.graph_enabled = config.enable_graph && !offload_moe;
     runtime_desc.speculative_enabled =
         (config.speculative != model::SpeculativeKind::None && config.draft_tokens > 0U);
@@ -295,9 +295,7 @@ model::ModelWarmupReport Qwen4InstanceState::warmup_once(const model::ModelWarmu
 
         for (const auto& batch : graphs.batches) {
             if (batch.verify_width > 1U && !warm_spec) continue;
-            step_executor->warmup_capture_extra_heads =
-                graphs.warmup_extra_heads || batch.fused_masked;
-            auto cmd = make_batched(batch.verify_width, batch.bucket, batch.fused_masked);
+            auto cmd = make_batched(batch.verify_width, batch.bucket, false);
             if (batch.zero_source) {
                 cmd.mode = model::StepMode::ZeroSource;
                 cmd.work.clear();
@@ -307,7 +305,6 @@ model::ModelWarmupReport Qwen4InstanceState::warmup_once(const model::ModelWarmu
             }
             run_step(std::move(cmd));
         }
-        step_executor->warmup_capture_extra_heads = false;
         report.decode_graph_ms = ms_since(t0);
     }
 
@@ -363,8 +360,7 @@ model::ModelWarmupReport Qwen4InstanceState::warmup_once(const model::ModelWarmu
                 zone3_device_arena.span().subspan(0U, touched_zone3_bytes), reset_exec);
         }
         zero_device_bytes_kernel_async(last_tokens_dev.span(), reset_exec);
-        zero_device_bytes_kernel_async(token_counts_dev.span(), reset_exec);
-        std::fill(row_penalties_zeroed.begin(), row_penalties_zeroed.end(), true);
+        if (penalties) penalties->clear(reset_exec);
         if (vision_output_pool.has_value()) { vision_output_pool->reset_all(); }
         dev_ctx.synchronize(StreamDomain::Compute);
         gpu_backend->reset_epoch_watermark();

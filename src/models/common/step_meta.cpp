@@ -12,8 +12,10 @@ namespace ninfer::models::common {
 ShardedPenaltyState::ShardedPenaltyState(const DeviceContext& ctx,
                                          std::int32_t max_seqs_per_replica,
                                          std::int32_t vtp_replicas, std::int32_t shard_begin,
-                                         std::int32_t shard_rows, bool enable_output_counts)
-    : max_seqs_(max_seqs_per_replica) {
+                                         std::int32_t shard_rows, bool enable_output_counts,
+                                         std::int32_t token_domain)
+    : max_seqs_(max_seqs_per_replica),
+      seed_rows_(token_domain ? std::min(shard_rows, token_domain - shard_begin) : shard_rows) {
     if (max_seqs_ <= 0 || vtp_replicas <= 0 || shard_rows <= 0 || shard_begin < 0 ||
         shard_begin % 32 != 0) {
         throw std::invalid_argument("invalid sharded penalty table geometry");
@@ -129,7 +131,7 @@ void ShardedPenaltyState::prepare_penalty_slots(std::span<const model::SequenceS
             };
             for (const auto token : w.generated_tokens) {
                 const auto local = token - table_.shard_begin;
-                if (local < 0 || local >= table_.shard_rows) continue;
+                if (local < 0 || local >= seed_rows_) continue;
                 if (!buf) buf = &acquire_upload();
                 reinterpret_cast<std::int32_t*>(buf->host.data())[size++] = local;
                 if (size == capacity) flush();
@@ -137,6 +139,141 @@ void ShardedPenaltyState::prepare_penalty_slots(std::span<const model::SequenceS
             if (size) flush();
         }
         slot_zeroed_[slot] = true;
+    }
+}
+
+bool SamplingDecisions::collect(const model::DecisionBatch& reply) {
+    if (!std::ranges::binary_search(expected, reply.replica_id) ||
+        std::ranges::find(replies, reply.replica_id, &model::DecisionBatch::replica_id) !=
+            replies.end()) {
+        throw std::logic_error("Unexpected or duplicate vocabulary decision");
+    }
+    replies.push_back(reply);
+    aborted |= reply.abort_discard;
+    return replies.size() == expected.size();
+}
+
+SamplingDecisions SamplingStage::decisions(const model::StepCommand& cmd, bool split_head) const {
+    SamplingDecisions pending;
+    if (envelope && peers) {
+        pending.expected =
+            vtp_expected_decision_replicas(*envelope, peers->distinct_dp_ranks, split_head);
+    } else if (cmd.split_head_decision == split_head && cmd.needs_local_decision()) {
+        pending.expected.push_back(cmd.replica_id);
+    }
+    return pending;
+}
+
+namespace {
+
+StagedSampling pack_rows(const StepMetaLayout& l, std::byte* host, MemorySpan device,
+                         std::span<const model::SequenceStepWork> local_rows, int batch, int width,
+                         const SamplingStage& stage, std::span<const TokenId> eos,
+                         std::span<const model::DecisionBatch> replies) {
+    const bool decision = !replies.empty();
+    const bool ragged   = width == 0;
+    if (ragged) {
+        const int sampled = std::ranges::count_if(local_rows, &model::SequenceStepWork::sample);
+        batch             = std::max(sampled, stage.padded_samples);
+    }
+    if (!batch) return {};
+    const auto base = decision ? l.decision_begin_off : 0U;
+    const auto i32  = [&](std::size_t off) {
+        return reinterpret_cast<std::int32_t*>(host + (off - base));
+    };
+    auto* descs  = reinterpret_cast<ops::SamplingRowDesc*>(host + (l.sampling_descs_off - base));
+    auto* nonces = reinterpret_cast<std::uint64_t*>(host + (l.all_nonces_off - base));
+    auto* masks  = reinterpret_cast<std::uint32_t*>(
+        host + ((decision ? l.header_bytes : l.grammar_masks_off) - base));
+    const auto local = l.vtp_peer_count == 1 ? 0 : static_cast<int>(stage.rank);
+    const auto slots = stage.peers ? stage.penalties.max_slots /
+                                         static_cast<int>(stage.peers->distinct_dp_ranks.size())
+                                   : 0;
+    StagedSampling result;
+    std::int32_t cursor = 0;
+    for (int p = 0; p < l.vtp_peer_count; ++p) {
+        const auto id = stage.peers ? stage.peers->peer_dp_ranks[p] : 0U;
+        auto rows     = local_rows;
+        if (p != local) {
+            const auto& cmds = stage.envelope->replica_commands;
+            const auto it    = std::ranges::find(cmds, id, &model::StepCommand::replica_id);
+            if (it == cmds.end()) throw std::logic_error("Missing vocabulary peer command");
+            rows = it->work;
+        }
+        const auto reply     = std::ranges::find(replies, id, &model::DecisionBatch::replica_id);
+        const auto slot_base = stage.peers ? stage.peers->peer_replica_ordinal[p] * slots : 0;
+        int b                = 0;
+        for (const auto& w : rows) {
+            const bool prefill = w.kind == model::SequenceWorkKind::Prefill;
+            if ((ragged || prefill) && !w.sample) continue;
+            const int i                               = p * batch + b++;
+            const model::SequenceDecisionInput* input = nullptr;
+            if (reply != replies.end()) {
+                const auto it = std::ranges::find(reply->inputs, w.seq_id,
+                                                  &model::SequenceDecisionInput::seq_id);
+                if (it != reply->inputs.end()) input = &*it;
+            }
+            if (input && input->dead_end) continue;
+            int extent = width > 1 ? std::min<int>(w.draft_budget, width - 1) : 0;
+            if (input) extent = std::min<int>(extent, input->approved_drafts.size());
+            const int cols = extent + 1;
+            auto& desc     = descs[i];
+            desc = build_sampling_row_desc(w, static_cast<int>(slot_base + w.table_row), -1, false,
+                                           input && input->grammar_rejected_proposal, eos);
+            if (input && input->mask_active) {
+                pack_compact_grammar_mask_row(l, desc, input->grammar_mask, cols, masks, cursor,
+                                              input->grammar_mask_word_begin);
+            } else if (!input && (decision || !stage.defer_masks) && !w.grammar_mask.empty()) {
+                pack_compact_grammar_mask_row(l, desc, w.grammar_mask, cols, masks, cursor,
+                                              w.grammar_mask_word_begin);
+            }
+            const int last              = prefill ? static_cast<int>(w.input_tokens.size()) - 1 : 0;
+            i32(l.all_positions_off)[i] = static_cast<int>(w.token_offset) + last;
+            nonces[i]                   = stage.nonce_base ? stage.nonce_base + b - 1 : 0;
+            i32(l.all_live_rows_off)[i] = 1;
+            i32(l.all_valid_cols_off)[i] = cols;
+            if (p == local) {
+                if (decision) {
+                    i32(l.live_rows_off)[b - 1]  = 1;
+                    i32(l.extents_off)[b - 1]    = extent;
+                    i32(l.valid_cols_off)[b - 1] = cols;
+                }
+                result.any_logprobs |= w.sampling.return_logprobs;
+                result.max_top_logprobs = std::max(result.max_top_logprobs, desc.logprob_top_k);
+            }
+        }
+    }
+    result.mask_bytes =
+        static_cast<std::size_t>(cursor) * l.shard_mask_words * sizeof(std::uint32_t);
+    result.batch = l.sampling_view(device, batch, stage.rank, stage.penalties);
+    return result;
+}
+
+} // namespace
+
+StagedSampling pack_sampling_rows(const StepMetaLayout& layout, std::byte* host, MemorySpan device,
+                                  std::span<const model::SequenceStepWork> rows, int batch,
+                                  int width, const SamplingStage& stage,
+                                  std::span<const TokenId> eos) {
+    return pack_rows(layout, host, device, rows, batch, width, stage, eos, {});
+}
+
+void upload_sampling_decisions(const StepMetaLayout& l, PinnedHostBuffer& pinned, MemorySpan device,
+                               std::span<const model::SequenceStepWork> rows, int batch, int width,
+                               const SamplingStage& stage,
+                               std::span<const model::DecisionBatch> replies,
+                               std::span<const TokenId> eos, const ExecutionView& exec) {
+    const auto header = l.header_bytes - l.decision_begin_off;
+    std::memset(pinned.data(), 0, header);
+    const auto packed =
+        pack_rows(l, pinned.data(), device, rows, batch, width, stage, eos, replies);
+    const auto contiguous = l.grammar_masks_off == l.header_bytes;
+    const auto bytes      = header + (contiguous ? packed.mask_bytes : 0U);
+    copy_bytes_async(device.subspan(l.decision_begin_off, bytes), pinned.span().subspan(0, bytes),
+                     exec);
+    if (!contiguous && packed.mask_bytes) {
+        copy_bytes_async(device.subspan(l.grammar_masks_off, packed.mask_bytes),
+                         pinned.span().subspan(header, packed.mask_bytes), exec);
     }
 }
 

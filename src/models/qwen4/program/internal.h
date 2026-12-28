@@ -58,10 +58,10 @@ using common::OutputStagingLayout;
 struct Qwen4InstanceState;
 
 struct BatchedStepBinding {
+    common::SamplingStage sampling_stage{};
+    common::SamplingDecisions decisions{};
     bool is_zero_src            = false;
     bool is_spec                = false;
-    bool any_pen                = false;
-    bool any_ms                 = false;
     bool any_lp                 = false;
     std::int32_t max_top_lp_k   = 0;
     bool any_spec_grammar       = false;
@@ -75,13 +75,10 @@ struct BatchedStepBinding {
     std::int32_t T              = 1;
     std::int32_t collective_slot_tokens = 0;
     comm::MoeRegime moe_regime  = comm::MoeRegime::Decode;
-    common::SamplingPathKind spath = common::SamplingPathKind::FastGreedy;
-    common::SamplingConfigScope config_scope = common::SamplingConfigScope::Portable;
 
     Qwen4StepView view{};
     Qwen4ContextViews ctx_views{};
     Tensor ltok_t;
-    Tensor tcnt_t;
 };
 
 enum class PendingPlePhase : std::uint8_t {
@@ -176,7 +173,6 @@ struct Qwen4StepExecutor final : public GpuStepExecutor {
     std::vector<PinnedHostBuffer> slot_draft_readback_pinned;
     std::vector<PinnedHostBuffer> slot_ragged_samp_pinned;
     std::vector<CompletionEvent> proposal_ready_events;
-    bool warmup_capture_extra_heads = false;
 
     explicit Qwen4StepExecutor(Qwen4InstanceState& state);
 
@@ -192,8 +188,6 @@ struct Qwen4StepExecutor final : public GpuStepExecutor {
     [[nodiscard]] bool is_token_authority() const noexcept;
     [[nodiscard]] EnvelopeSyncInfo analyze_envelope(const GpuStepContext& ctx) const noexcept;
     void pp_ctrl_broadcast_backward(Tensor& t, const ExecutionView& compute_exec);
-    void prepare_penalty_rows(std::span<const model::SequenceStepWork> rows,
-                              WorkspaceArena& ws, const ExecutionView& exec);
     [[nodiscard]] ops::LogprobOutputs
     make_batched_logprob_outputs(std::int32_t B, std::int32_t W, bool enabled,
                                  std::int32_t top_lp_k = kMaxTopLogprobs) const;
@@ -236,7 +230,7 @@ struct Qwen4StepExecutor final : public GpuStepExecutor {
                                 ResidualContinuation& cont, const Tensor& embedding,
                                 WorkspaceArena& ws, const ExecutionView& exec);
     void run_spec_decision_stage(const BatchedStepBinding& b, WorkspaceArena& ws,
-                                 const ExecutionView& exec, bool capture_verify_head_only = false);
+                                 const ExecutionView& exec);
     StepSubmitStatus finish_spec_after_target(const GpuStepContext& ctx, const EnvelopeSyncInfo& si,
                                               const BatchedStepBinding& b);
 
@@ -318,9 +312,8 @@ struct Qwen4InstanceState {
     Qwen4ReplayLayout replay_layout{};
     DeviceBuffer replay_backing;
     DeviceBuffer last_tokens_dev;
-    DeviceBuffer token_counts_dev;
-    std::optional<common::PenaltySeedStaging> penalty_seeds;
-    std::vector<bool> row_penalties_zeroed;
+    common::VtpPeerTopology vtp_peers;
+    std::optional<common::ShardedPenaltyState> penalties;
     std::unique_ptr<Qwen4StepMeta> step_meta;
     DeviceBuffer graph_scratch_dev;
     ArenaBacking zone3_device_arena;
@@ -340,9 +333,10 @@ struct Qwen4InstanceState {
 
     [[nodiscard]] common::GraphCapturePolicy graph_policy(model::NgramPlacement placement) const {
         return {
-            .zero_source_vtp_proposal    = true,
-            .ngram_placement             = placement,
-            .has_ngram_table             = model_cfg.text.ple.has_value(),
+            .zero_source_vocab_verify = true,
+            .zero_source_vtp_proposal = true,
+            .ngram_placement          = placement,
+            .has_ngram_table          = model_cfg.text.ple.has_value(),
         };
     }
 

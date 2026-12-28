@@ -28,7 +28,6 @@ void Qwen4StepExecutor::run_spec_proposal_stage(const model::StepCommand& /*cmd*
             const common::DecodeGraphKey z_prop_key{
                 static_cast<std::uint32_t>(B),
                 static_cast<std::uint32_t>(W),
-                common::SamplingPathKind::FastGreedy,
                 common::GraphPhaseKind::SpecProposal,
                 -1,
                 true,
@@ -54,7 +53,6 @@ void Qwen4StepExecutor::run_spec_proposal_stage(const model::StepCommand& /*cmd*
     const common::DecodeGraphKey prop_key{
         static_cast<std::uint32_t>(B),
         static_cast<std::uint32_t>(W),
-        common::SamplingPathKind::FastGreedy,
         common::GraphPhaseKind::SpecProposal,
         -1,
         false,
@@ -83,7 +81,7 @@ void Qwen4StepExecutor::run_spec_proposal_stage(const model::StepCommand& /*cmd*
             din.state            = b.view.state(b.ctx_views);
             din.block_width      = W;
             din.proposal_head    = st.config.proposal_head;
-            din.sampling_configs = b.view.sampling_configs;
+            din.sampling_rows    = b.view.sampling.batch.rows_local_dev;
 
             common::dflash::DFlashProposeOutputs dout{};
             dout.drafts = drafts_kb;
@@ -156,7 +154,6 @@ void Qwen4StepExecutor::run_spec_target_unified(const model::StepCommand& cmd,
     const common::DecodeGraphKey target_key{
         static_cast<std::uint32_t>(B),
         static_cast<std::uint32_t>(W),
-        common::SamplingPathKind::FastGreedy,
         common::GraphPhaseKind::SpecTarget,
         -1,
         b.is_zero_src,
@@ -289,7 +286,6 @@ void Qwen4StepExecutor::run_spec_target_prefix(const model::StepCommand& cmd,
     const common::DecodeGraphKey pre_key{
         static_cast<std::uint32_t>(B),
         static_cast<std::uint32_t>(W),
-        common::SamplingPathKind::FastGreedy,
         common::GraphPhaseKind::SpecTarget,
         0,
         false,
@@ -363,7 +359,6 @@ void Qwen4StepExecutor::run_spec_target_suffix(const model::StepCommand& cmd,
     const common::DecodeGraphKey suf_key{
         static_cast<std::uint32_t>(B),
         static_cast<std::uint32_t>(W),
-        common::SamplingPathKind::FastGreedy,
         common::GraphPhaseKind::SpecTarget,
         1,
         false,
@@ -412,8 +407,7 @@ void Qwen4StepExecutor::run_spec_target_suffix(const model::StepCommand& cmd,
 }
 
 void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, WorkspaceArena& ws,
-                                                const ExecutionView& exec,
-                                                bool capture_verify_head_only) {
+                                                const ExecutionView& exec) {
     const auto& rid      = st.topo.rank(st.config.rank);
     const std::int32_t B = b.B;
     const std::int32_t W = b.W;
@@ -421,7 +415,6 @@ void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wor
     const std::int32_t D = static_cast<std::int32_t>(st.model_cfg.text.residual_width());
     const std::int32_t T = b.T;
     const std::int32_t K = W - 1;
-    const bool fast_g    = (b.spath == common::SamplingPathKind::FastGreedy);
 
     Tensor drafts_kb(g_drafts.memory_span(), DType::I32, {K, B});
     Tensor v_ids(g_verify_ids.memory_span(), DType::I32, {W, B});
@@ -436,16 +429,24 @@ void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wor
 
     if (b.is_zero_src) {
         if (st.weights.owns_lm_head && vtp_replicas > 1U) {
-            auto sc       = ws.scope();
-            Tensor z_wb   = ws.alloc_tensor(DType::BF16, {H, T});
-            zero_device_bytes_kernel_async(z_wb.memory_span(), exec);
-            const auto lp = make_batched_logprob_outputs(B, W, b.any_lp);
-            st.vocab_exec->verify_and_accept(z_wb, st.weights.output_head.weight,
-                                             b.view.sampling_configs, drafts_kb, b.view.extents,
-                                             b.view.base_positions, b.view.valid_columns,
-                                             b.view.live_rows, lic_tok, lic_cnt, ws, exec, nullptr,
-                                             nullptr, fast_g, lp.enabled() ? &lp : nullptr,
-                                             b.config_scope);
+            const common::DecodeGraphKey key{static_cast<std::uint32_t>(B),
+                                             static_cast<std::uint32_t>(W),
+                                             common::GraphPhaseKind::SpecDecision, -1, true};
+            auto verify = [&] {
+                zero_device_bytes_kernel_async(norm_wb.memory_span(), exec);
+                const auto lp = make_batched_logprob_outputs(B, W, true);
+                st.vocab_exec->verify_and_accept(norm_wb, st.weights.output_head.weight,
+                                                 b.view.sampling.batch, drafts_kb, b.view.extents,
+                                                 lic_tok, lic_cnt, ws, exec, {}, {}, &lp);
+                Tensor last = b.ltok_t;
+                st.vocab_exec->commit_and_sync_penalties(
+                    lic_tok, lic_cnt, b.view.table_rows, b.view.sampling.batch,
+                    st.vtp_peers.is_replica_token_authority, last, {}, {}, ws, exec);
+            };
+            if (b.use_graph && !st.offload_moe)
+                (void)st.graph_suite.run_phase(key, exec, verify);
+            else
+                verify();
         }
         return;
     }
@@ -468,7 +469,7 @@ void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wor
     const auto replay = st.replay_layout.bind(st.replay_backing.span(), W, B);
 
     // 4/64 Dual-Boundary Checkpoint Folding BEFORE live state mutation overwrites src_state_offset!
-    if (!capture_verify_head_only && !b.view.captures.empty()) {
+    if (!b.view.captures.empty()) {
         for (const auto& cap : b.view.captures) {
             st.text_exec->fold_speculative_checkpoint_row(
                 replay, b.ctx_views.arena, b.ctx_views.image_bytes, cap.row,
@@ -520,13 +521,10 @@ void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wor
 
     auto run_verify_head = [&]() {
         if (!st.weights.owns_lm_head) { return; }
-        const auto lp = make_batched_logprob_outputs(B, W, b.any_lp);
-        st.vocab_exec->verify_and_accept(
-            norm_wb, st.weights.output_head.weight, b.view.sampling_configs, drafts_kb,
-            b.view.extents, b.view.base_positions, b.view.valid_columns, b.view.live_rows, lic_tok,
-            lic_cnt, ws, exec, (df2_cids_v.data != nullptr) ? &df2_cids_v : nullptr,
-            (df2_pq_v.data != nullptr) ? &df2_pq_v : nullptr, fast_g,
-            lp.enabled() ? &lp : nullptr, b.config_scope);
+        const auto lp = make_batched_logprob_outputs(B, W, true);
+        st.vocab_exec->verify_and_accept(norm_wb, st.weights.output_head.weight,
+                                         b.view.sampling.batch, drafts_kb, b.view.extents, lic_tok,
+                                         lic_cnt, ws, exec, df2_cids_v, df2_pq_v, &lp);
     };
 
     auto run_fold_commit_align = [&]() {
@@ -535,14 +533,9 @@ void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wor
         Tensor commit_col(g_commit_col.memory_span(), DType::I32, {B});
         Tensor accept_cnt(g_accept_cnt.memory_span(), DType::I32, {B});
         Tensor ltok_mut = b.ltok_t;
-        const Tensor fold_counts =
-            rid.pp.size > 1U
-                ? Tensor(st.token_counts_dev.span(), DType::I32,
-                         {static_cast<std::int32_t>(st.model_cfg.text.vocab_size), max_active_seqs})
-                : b.tcnt_t;
-        ops::commit_row_tokens(lic_tok, lic_cnt, b.view.table_rows, b.view.live_rows, ltok_mut,
-                               fold_counts, commit_col, accept_cnt, exec,
-                               rid.pp.size > 1U ? b.view.sampling_configs : nullptr);
+        st.vocab_exec->commit_and_sync_penalties(
+            lic_tok, lic_cnt, b.view.table_rows, b.view.sampling.batch,
+            st.vtp_peers.is_replica_token_authority, ltok_mut, commit_col, accept_cnt, ws, exec);
         if (b.ctx_views.sample_hidden.layers > 0U && norm_wb.data != nullptr) {
             ops::scatter_state_batch_columns(norm_wb.view({H, W, B}), commit_col,
                                              b.view.state(b.ctx_views), b.ctx_views.sample_hidden,
@@ -565,16 +558,13 @@ void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wor
         }
     };
 
-    const bool use_dec_graph =
-        b.use_graph && !st.offload_moe && b.view.captures.empty() &&
-        b.config_scope == common::SamplingConfigScope::Portable;
+    const bool use_dec_graph = b.use_graph && !st.offload_moe && b.view.captures.empty();
 
     if (rid.pp.size == 1U) {
         if (use_dec_graph) {
             const common::DecodeGraphKey dec_key{
                 static_cast<std::uint32_t>(B),
                 static_cast<std::uint32_t>(W),
-                b.spath,
                 common::GraphPhaseKind::SpecDecision,
                 -1,
                 false,
@@ -597,7 +587,6 @@ void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wor
             const common::DecodeGraphKey vh_key{
                 static_cast<std::uint32_t>(B),
                 static_cast<std::uint32_t>(W),
-                b.spath,
                 common::GraphPhaseKind::SpecDecision,
                 0,
                 false,
@@ -610,7 +599,6 @@ void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wor
             run_verify_head();
         }
     }
-    if (capture_verify_head_only) { return; }
 
     pp_ctrl_broadcast_backward(lic_cnt, exec);
 
@@ -618,7 +606,6 @@ void Qwen4StepExecutor::run_spec_decision_stage(const BatchedStepBinding& b, Wor
         const common::DecodeGraphKey fc_key{
             static_cast<std::uint32_t>(B),
             static_cast<std::uint32_t>(W),
-            common::SamplingPathKind::FastGreedy,
             common::GraphPhaseKind::SpecDecision,
             1,
             false,
@@ -650,18 +637,7 @@ StepSubmitStatus Qwen4StepExecutor::finish_spec_after_target(const GpuStepContex
         return StepSubmitStatus::AwaitingDecision;
     }
 
-    run_spec_decision_stage(b, ws, exec, false);
-    if (warmup_capture_extra_heads && b.use_graph && !st.offload_moe && st.weights.owns_lm_head &&
-        !b.is_zero_src && b.B_act > 0) {
-        BatchedStepBinding extra = b;
-        extra.tcnt_t             = Tensor(st.token_counts_dev.span(), DType::I32,
-                                          {static_cast<std::int32_t>(st.model_cfg.text.vocab_size),
-                                           max_active_seqs});
-        extra.any_ms             = true;
-        extra.any_lp             = false;
-        extra.spath              = common::SamplingPathKind::CandidateMasked;
-        run_spec_decision_stage(extra, ws, exec, true);
-    }
+    run_spec_decision_stage(b, ws, exec);
     slot_had_output[cmd.flight_slot] = (st.weights.owns_lm_head && b.B_act > 0);
     enqueue_batched_output_d2h(cmd.flight_slot, b, ctx.output_staging, exec);
     return StepSubmitStatus::Completed;

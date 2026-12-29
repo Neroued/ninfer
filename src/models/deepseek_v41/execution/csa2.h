@@ -48,6 +48,18 @@ struct Csa2StepSharedState {
                                                      std::uint32_t local_heads,
                                                      std::uint32_t swa_ring_slots) noexcept;
 
+// Gathers a DCP-sharded SWA ring (before_swa.cp_size > 1) across dcp_group into a contiguous
+// unsharded (cp_size = 1) workspace view with swa_ring_slots = cp_size * local_slots.
+// Zone-3 before_swa remains untouched and 100% DCP-sharded.
+[[nodiscard]] ops::Csa2SwaRingStateView
+gather_dcp_swa_ring(const ops::Csa2SwaRingStateView& before_swa, const ops::Csa2KvFormat& kv_fmt,
+                    comm::CollectiveGroup* dcp_group, WorkspaceArena& ws,
+                    const ExecutionView& exec);
+
+void reserve_dcp_swa_ring_gather(SizingArena& sa, const ops::Csa2KvFormat& kv_fmt,
+                                 std::int32_t head_dim, std::uint32_t swa_ring_slots,
+                                 std::uint32_t dcp_size, std::int32_t max_batch);
+
 [[nodiscard]] ops::ActivationPacketPlan plan_wo_a_packet(const DeepSeekV41Config& cfg,
                                                          const ProjWeight& wo_a,
                                                          std::uint32_t local_groups,

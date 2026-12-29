@@ -2703,3 +2703,187 @@ TEST_CASE("csa2_attention: >4GiB 64-bit SWA & compressed KV arena offsets") {
         }
     }
 }
+
+TEST_CASE("csa2_swa_ring_pack + unpack_interleave: exact bijection for cp=2 & cp=4, all SWA quants, inert rows") {
+    DeviceContext dev(0);
+    const auto exec      = dev.compute_view();
+    constexpr int D      = 512;
+    constexpr int Hq     = 32;
+    constexpr int B      = 4; // seq 3 is inert (kInvalidByteOffset)
+    constexpr int T_step = 5;
+
+    for (const auto quant : kSwaQuants) {
+        Csa2KvFormat fmt{};
+        fmt.swa_kv_quant      = quant;
+        fmt.compressed_kv_quant = context::KvQuantFormat::None;
+        fmt.index_k_quant     = context::KvQuantFormat::None;
+        const bool is_planar  = Csa2KvFormat::swa_is_planar(quant);
+
+        for (const std::uint32_t cp : {2U, 4U}) {
+            const std::int32_t local_slots = static_cast<std::int32_t>((134U + cp - 1U) / cp);
+            const std::int32_t full_slots  = static_cast<std::int32_t>(cp) * local_slots;
+            const std::size_t local_bytes  = fmt.swa_layer_bytes(D, local_slots);
+            const std::size_t full_bytes   = fmt.swa_layer_bytes(D, full_slots);
+            const std::size_t seq_stride   = (full_bytes + 255ULL) & ~255ULL;
+
+            // Build reference cp=1 ring (with full_slots) and cp sharded rings (with 134 global slots).
+            auto ref_ring = SwaRingFixture::create(B, full_slots, D, quant, 0, 1);
+            std::vector<SwaRingFixture> shards;
+            shards.reserve(cp);
+            for (std::uint32_t r = 0U; r < cp; ++r) {
+                shards.push_back(SwaRingFixture::create(B, 134, D, quant, r, cp));
+            }
+            // Mark seq 3 as inert on all views.
+            ref_ring.offsets.host[3] = static_cast<std::int64_t>(context::kInvalidByteOffset);
+            ref_ring.offsets.upload();
+            for (auto& sh : shards) {
+                sh.offsets.host[3] = static_cast<std::int64_t>(context::kInvalidByteOffset);
+                sh.offsets.upload();
+            }
+
+            // Commit synthetic history wrapping well past 134 and full_slots (seq 0: 0..49, seq 1: 0..199, seq 2: 0..537).
+            const std::array<int, B> hist_lens = {50, 200, 538, 0};
+            std::vector<std::int32_t> cu_h = {0, 50, 250, 788, 788};
+            const int total_h              = cu_h.back();
+            auto hist_temp                 = TempSwaFixture::create(total_h, D, quant);
+            DevBuf<std::int32_t> d_hpos(total_h);
+            DevBuf<std::int32_t> d_hcu(cu_h);
+            DevBuf<std::int32_t> d_htr({0, 1, 2, 3});
+            for (int b = 0; b < B; ++b) {
+                for (int p = 0; p < hist_lens[b]; ++p) {
+                    const int idx = cu_h[b] + p;
+                    d_hpos.host[idx] = p;
+                    for (std::size_t j = 0; j < hist_temp.row_bytes; ++j) {
+                        hist_temp.codes.host[static_cast<std::size_t>(idx) * hist_temp.row_bytes + j] =
+                            static_cast<std::uint8_t>((b * 41 + p * 7 + j * 3 + 19) & 0x7FU);
+                    }
+                    if (is_planar) {
+                        hist_temp.scales.host[idx] = 0.02F + 0.0005F * float((idx * 13) % 97);
+                    }
+                }
+            }
+            d_hpos.upload();
+            hist_temp.upload();
+            RaggedBatchView hrb{};
+            hrb.positions    = d_hpos.tensor(DType::I32, {total_h});
+            hrb.cu_seqlens   = d_hcu.tensor(DType::I32, {B + 1});
+            hrb.table_rows   = d_htr.tensor(DType::I32, {B});
+            hrb.num_seqs     = B;
+            hrb.total_tokens = total_h;
+            auto htb         = hist_temp.view(true, total_h, 1);
+
+            csa2_swa_commit(ref_ring.view(), htb, hrb, ref_ring.view(), exec);
+            for (auto& sh : shards) { csa2_swa_commit(sh.view(), htb, hrb, sh.view(), exec); }
+
+            // Pack each shard -> simulate AllGather into gathered_packed -> unpack_interleave.
+            DevBuf<std::uint8_t> d_gathered(local_bytes * B * cp);
+            for (std::uint32_t r = 0U; r < cp; ++r) {
+                DevBuf<std::uint8_t> d_send(local_bytes * B);
+                Tensor t_send = d_send.tensor(DType::U8, {static_cast<std::int32_t>(local_bytes), B});
+                csa2_swa_ring_pack(shards[r].view(), t_send, exec);
+                CUDA_CHECK(cudaMemcpyAsync(
+                    d_gathered.span().data + static_cast<std::size_t>(r) * local_bytes * B,
+                    d_send.span().data, local_bytes * B, cudaMemcpyDeviceToDevice,
+                    cuda_stream_of(exec)));
+            }
+            DevBuf<std::uint8_t> d_unpacked(seq_stride * B);
+            DevBuf<std::int64_t> d_uoff(B);
+            Tensor t_gathered = d_gathered.tensor(
+                DType::U8, {static_cast<std::int32_t>(local_bytes), B, static_cast<std::int32_t>(cp)});
+            Tensor t_unpacked =
+                d_unpacked.tensor(DType::U8, {static_cast<std::int32_t>(seq_stride), B});
+            Tensor t_uoff = d_uoff.tensor(DType::I64, {B});
+            csa2_swa_ring_unpack_interleave(t_gathered, shards[0].view(), seq_stride, t_unpacked,
+                                            t_uoff, exec);
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+
+            const auto got_uoff = d_uoff.download();
+            CHECK(got_uoff[0] == 0);
+            CHECK(got_uoff[1] == static_cast<std::int64_t>(seq_stride));
+            CHECK(got_uoff[2] == static_cast<std::int64_t>(2U * seq_stride));
+            CHECK(got_uoff[3] == static_cast<std::int64_t>(context::kInvalidByteOffset));
+
+            // Build unsharded Csa2SwaRingStateView backed by unpacked workspace and compare csa2_attention.
+            Csa2SwaRingStateView gathered_view{};
+            gathered_view.state.arena_base  = t_unpacked.memory_span();
+            gathered_view.state.src_offsets = t_uoff;
+            gathered_view.state.dst_offsets = t_uoff;
+            gathered_view.state.image_bytes = seq_stride;
+            gathered_view.state.num_seqs    = B;
+            gathered_view.swa_field         = StateFieldSlice{0U, seq_stride, full_bytes, DType::U8, 1U};
+            gathered_view.layer_idx         = 0U;
+            gathered_view.cp_rank           = 0U;
+            gathered_view.cp_size           = 1U;
+            gathered_view.swa_ring_slots    = full_slots;
+            gathered_view.head_dim          = D;
+            gathered_view.quant             = quant;
+
+            Csa2Geometry geom{};
+            geom.query_heads    = Hq;
+            geom.head_dim       = D;
+            geom.rope_dim       = 64;
+            geom.window_size    = 128;
+            geom.swa_ring_slots = full_slots;
+            geom.compress_ratio = 0;
+
+            DevBuf<std::uint16_t> d_q(static_cast<std::size_t>(D) * Hq * T_step * B);
+            for (std::size_t i = 0; i < d_q.host.size(); ++i) {
+                d_q.host[i] = float_to_bf16_bits_rn(0.05F * std::sin(float(i * 17 % 311)));
+            }
+            d_q.upload();
+            auto cur_temp = TempSwaFixture::create(T_step * B, D, quant);
+            for (std::size_t i = 0; i < cur_temp.codes.host.size(); ++i) {
+                cur_temp.codes.host[i] = static_cast<std::uint8_t>((i * 29 + 5) & 0x7FU);
+            }
+            if (is_planar) {
+                for (std::size_t i = 0; i < cur_temp.scales.host.size(); ++i) {
+                    cur_temp.scales.host[i] = 0.03F + 0.001F * float(i);
+                }
+            }
+            cur_temp.upload();
+            DevBuf<std::int32_t> d_pos(T_step * B);
+            for (int b = 0; b < B; ++b) {
+                for (int t = 0; t < T_step; ++t) { d_pos.host[b * T_step + t] = hist_lens[b] + t; }
+            }
+            d_pos.upload();
+            DevBuf<std::int32_t> d_valid({T_step, T_step, T_step, 0});
+            DevBuf<float> d_sink(Hq);
+            for (int h = 0; h < Hq; ++h) { d_sink.host[h] = -0.5F + 0.05F * float(h); }
+            d_sink.upload();
+
+            DevBuf<std::uint16_t> d_out_ref(d_q.host.size());
+            DevBuf<std::uint16_t> d_out_gat(d_q.host.size());
+            const std::size_t ws_b =
+                csa2_attention_workspace_capacity_bytes(geom, fmt, B, T_step, T_step);
+            DeviceBuffer ws_buf(0, std::max<std::size_t>(ws_b, 4096U));
+            WorkspaceArena ws(ws_buf.span());
+
+            Csa2AttentionOptions aopts{};
+            Tensor t_sink               = d_sink.tensor(DType::FP32, {Hq});
+            aopts.attn_sink             = &t_sink;
+            aopts.bidirectional_temp_kv = true;
+
+            Tensor t_q       = d_q.tensor(DType::BF16, {D, Hq, T_step, B});
+            Tensor t_pos     = d_pos.tensor(DType::I32, {T_step, B});
+            Tensor t_valid   = d_valid.tensor(DType::I32, {B});
+            Tensor t_out_ref = d_out_ref.tensor(DType::BF16, {D, Hq, T_step, B});
+            Tensor t_out_gat = d_out_gat.tensor(DType::BF16, {D, Hq, T_step, B});
+            auto ctb         = cur_temp.view(false, T_step, B);
+
+            csa2_attention(t_q, ref_ring.view(), ctb, nullptr, nullptr, t_pos, t_valid, Tensor{},
+                           geom, fmt, ws, t_out_ref, exec, aopts);
+            csa2_attention(t_q, gathered_view, ctb, nullptr, nullptr, t_pos, t_valid, Tensor{},
+                           geom, fmt, ws, t_out_gat, exec, aopts);
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+
+            const auto got_ref = d_out_ref.download();
+            const auto got_gat = d_out_gat.download();
+            float max_diff     = 0.0F;
+            for (std::size_t i = 0; i < got_ref.size(); ++i) {
+                max_diff = std::max(max_diff, std::fabs(bf16_bits_to_float(got_ref[i]) -
+                                                        bf16_bits_to_float(got_gat[i])));
+            }
+            CHECK(max_diff == 0.0F);
+        }
+    }
+}

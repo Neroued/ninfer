@@ -309,6 +309,27 @@ void csa2_swa_commit(const Csa2SwaRingStateView& before_swa, const Csa2TempSwaBu
                      const ExecutionView& exec);
 
 // ============================================================================
+// 2b. csa2_swa_ring_pack / csa2_swa_ring_unpack_interleave (Zero workspace, Graph-safe):
+//     Packs each active sequence's local DCP-sharded SWA ring slice into contiguous U8
+//     [local_layer_bytes, B] for group_all_gather(dcp_group), then interleaves the gathered
+//     U8 [local_layer_bytes, B, cp_size] into a temporary unsharded (cp_size = 1) ring with
+//     full_slots = cp_size * local_slots (exact slot bijection for all pos >= 0 and cp_size >= 1:
+//     pos % full_slots == ((pos / cp_size) % local_slots) * cp_size + (pos % cp_size)).
+//     Supports both AoS (None, Fp8Group128Ue8m0, Fp8Group32Ue8m0) and Planar (Fp8PerTokenFp32).
+//     Inert rows (src_offsets[b] == kInvalidByteOffset) zero-fill packed bytes and preserve
+//     kInvalidByteOffset in unpacked_offsets_out.
+// ============================================================================
+void csa2_swa_ring_pack(const Csa2SwaRingStateView& before_swa, Tensor& packed_out,
+                        const ExecutionView& exec);
+
+void csa2_swa_ring_unpack_interleave(const Tensor& gathered_packed,
+                                     const Csa2SwaRingStateView& before_swa,
+                                     std::size_t unpacked_seq_stride_bytes,
+                                     Tensor& unpacked_rings_out,
+                                     Tensor& unpacked_offsets_out,
+                                     const ExecutionView& exec);
+
+// ============================================================================
 // 3. csa2_compress_prepare (Zero workspace, Graph-safe):
 //    Completes every full compressed group j in [floor(F / r), floor((F + n) / r)):
 //      - r > 1: softmax-pools FP32 wkv_raw weighted by FP32 wgate_raw across the r tokens,

@@ -1008,6 +1008,22 @@ void csa2_swa_commit(const Csa2SwaRingStateView& before_swa, const Csa2TempSwaBu
     sm12x_attn::csa2::run_swa_commit_ragged(before_swa, temp_swa, batch, after_swa, exec);
 }
 
+void csa2_swa_ring_pack(const Csa2SwaRingStateView& before_swa, Tensor& packed_out,
+                        const ExecutionView& exec) {
+    sm12x_attn::csa2::run_swa_ring_pack(before_swa, packed_out, exec);
+}
+
+void csa2_swa_ring_unpack_interleave(const Tensor& gathered_packed,
+                                     const Csa2SwaRingStateView& before_swa,
+                                     std::size_t unpacked_seq_stride_bytes,
+                                     Tensor& unpacked_rings_out,
+                                     Tensor& unpacked_offsets_out,
+                                     const ExecutionView& exec) {
+    sm12x_attn::csa2::run_swa_ring_unpack_interleave(gathered_packed, before_swa,
+                                                     unpacked_seq_stride_bytes, unpacked_rings_out,
+                                                     unpacked_offsets_out, exec);
+}
+
 std::size_t csa2_sparse_indexer_workspace_capacity_bytes(Csa2IndexerGeometry geometry,
                                                          context::KvQuantFormat index_k_quant,
                                                          std::int32_t batch_size,

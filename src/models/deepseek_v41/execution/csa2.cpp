@@ -399,9 +399,14 @@ void run_csa2_attention_impl(const DeepSeekV41Config& cfg, const DeepSeekV41Weig
     ops::ActivationPacket wo_a_pkt{};
     bool use_fused_wo_a_pkt = false;
 
-    if (rank.dcp.size == 1U && (rank.pcp.size == 1U || comp_track_ptr == nullptr)) {
-        const auto geom = make_csa2_geometry(cfg, layer_idx, static_cast<std::uint32_t>(Hq_loc),
-                                             ctx.layout->swa_ring_slots);
+    if (comp_track_ptr == nullptr || (rank.dcp.size == 1U && rank.pcp.size == 1U)) {
+        const auto effective_swa =
+            (rank.dcp.size > 1U)
+                ? gather_dcp_swa_ring(before_swa, kv_fmt, comm.dcp_group, ws, exec)
+                : before_swa;
+        const auto geom = make_csa2_geometry(
+            cfg, layer_idx, static_cast<std::uint32_t>(Hq_loc),
+            static_cast<std::uint32_t>(effective_swa.swa_ring_slots));
         ops::Csa2AttentionOptions aopts{};
         aopts.attn_sink       = &lw.attn_sink;
         aopts.swa_valid_floor = swa_valid_floor;
@@ -423,16 +428,16 @@ void run_csa2_attention_impl(const DeepSeekV41Config& cfg, const DeepSeekV41Weig
         }
 
         if (ragged != nullptr) {
-            ops::csa2_attention(q, before_swa, temp_swa, comp_track_ptr, sel_ptr, *ragged, geom,
+            ops::csa2_attention(q, effective_swa, temp_swa, comp_track_ptr, sel_ptr, *ragged, geom,
                                 ctx.layout->kv_format, ws, o_buf, exec, aopts);
         } else {
-            ops::csa2_attention(q.view({D, Hq_loc, width, batch_size}), before_swa, temp_swa,
+            ops::csa2_attention(q.view({D, Hq_loc, width, batch_size}), effective_swa, temp_swa,
                                 comp_track_ptr, sel_ptr, *positions, *valid_columns, *table_rows,
                                 geom, ctx.layout->kv_format, ws, o_buf, exec, aopts);
         }
         if (!use_fused_wo_a_pkt) { o_grouped_in = o_buf.view({Kg, G_loc, T}); }
     } else if (rank.dcp.size > 1U) {
-        // DCP > 1 (e.g., 2x DGX Spark TP2+DCP2):
+        // DCP > 1 compressed layers (L2..39):
         //   AllGather Q across dcp_group -> CSA2 attn with lse_out + inverse_rope
         //   -> pack O+LSE -> AllToAll -> attention_lse_merge_packed -> [Kg, G_loc, T].
         const std::int32_t dcp = static_cast<std::int32_t>(rank.dcp.size);
@@ -445,16 +450,6 @@ void run_csa2_attention_impl(const DeepSeekV41Config& cfg, const DeepSeekV41Weig
         Tensor q_dcp_flat = ws.alloc_tensor(DType::BF16, {Hq_dcp * D, T});
         ops::concat_outer_to_inner(q_gathered, q_dcp_flat, exec);
 
-        Tensor sink_dcp{};
-        if (rank.kv_cp.rank == 0U) {
-            sink_dcp = ws.alloc_tensor(DType::FP32, {Hq_dcp});
-            group_all_gather(comm.dcp_group, lw.attn_sink, sink_dcp, exec);
-        } else {
-            // All DCP peers must participate in AllGather symmetrically.
-            Tensor sink_discard = ws.alloc_tensor(DType::FP32, {Hq_dcp});
-            group_all_gather(comm.dcp_group, lw.attn_sink, sink_discard, exec);
-        }
-
         Tensor o_partial =
             (ragged != nullptr)
                 ? ws.alloc_tensor(DType::BF16, {D, Hq_dcp, T})
@@ -465,7 +460,7 @@ void run_csa2_attention_impl(const DeepSeekV41Config& cfg, const DeepSeekV41Weig
                 : ws.alloc_tensor(DType::FP32, {Hq_dcp, width, batch_size});
 
         ops::Csa2AttentionOptions aopts{};
-        aopts.attn_sink       = (rank.kv_cp.rank == 0U) ? &sink_dcp : nullptr;
+        aopts.attn_sink       = (rank.kv_cp.rank == 0U) ? &lw.attn_sink_dcp : nullptr;
         aopts.swa_valid_floor = swa_valid_floor;
         aopts.lse_out         = &lse_partial;
         aopts.inverse_rope    = &inv_rope_spec;
@@ -651,6 +646,80 @@ ops::Csa2Geometry make_dspark_geometry(const DeepSeekV41Config& cfg, std::uint32
     geom.candidate_topk_blocks = 0;
     geom.candidate_block_size  = 0;
     return geom;
+}
+
+ops::Csa2SwaRingStateView gather_dcp_swa_ring(const ops::Csa2SwaRingStateView& before_swa,
+                                              const ops::Csa2KvFormat& kv_fmt,
+                                              comm::CollectiveGroup* dcp_group, WorkspaceArena& ws,
+                                              const ExecutionView& exec) {
+    if (before_swa.cp_size <= 1U) { return before_swa; }
+    const std::int32_t dcp = static_cast<std::int32_t>(before_swa.cp_size);
+    const std::int32_t B   = before_swa.state.num_seqs;
+    const std::int32_t local_slots = static_cast<std::int32_t>(
+        (static_cast<std::uint64_t>(before_swa.swa_ring_slots) + before_swa.cp_size - 1U) /
+        before_swa.cp_size);
+    const std::int32_t full_slots = dcp * local_slots;
+    const std::size_t local_bytes = kv_fmt.swa_layer_bytes(before_swa.head_dim, local_slots);
+    const std::size_t full_bytes  = kv_fmt.swa_layer_bytes(before_swa.head_dim, full_slots);
+    const std::size_t seq_stride  = (full_bytes + 255ULL) & ~255ULL;
+
+    Tensor unpacked_rings =
+        ws.alloc_tensor(DType::U8, {static_cast<std::int32_t>(seq_stride), B});
+    Tensor unpacked_offsets = ws.alloc_tensor(DType::I64, {B});
+    {
+        auto gsc = ws.scope();
+        Tensor packed_send =
+            ws.alloc_tensor(DType::U8, {static_cast<std::int32_t>(local_bytes), B});
+        Tensor packed_recv =
+            ws.alloc_tensor(DType::U8, {static_cast<std::int32_t>(local_bytes), B, dcp});
+        ops::csa2_swa_ring_pack(before_swa, packed_send, exec);
+        group_all_gather(dcp_group, packed_send, packed_recv, exec);
+        ops::csa2_swa_ring_unpack_interleave(packed_recv, before_swa, seq_stride, unpacked_rings,
+                                             unpacked_offsets, exec);
+    }
+
+    ops::Csa2SwaRingStateView gathered{};
+    gathered.state.arena_base  = unpacked_rings.memory_span();
+    gathered.state.src_offsets = unpacked_offsets;
+    gathered.state.dst_offsets = unpacked_offsets;
+    gathered.state.image_bytes = seq_stride;
+    gathered.state.num_seqs    = B;
+    gathered.swa_field         = ops::StateFieldSlice{
+        .offset_bytes       = 0U,
+        .layer_stride_bytes = seq_stride,
+        .per_layer_bytes    = full_bytes,
+        .layers             = 1U,
+    };
+    gathered.layer_idx      = 0U;
+    gathered.cp_rank        = 0U;
+    gathered.cp_size        = 1U;
+    gathered.swa_ring_slots = full_slots;
+    gathered.head_dim       = before_swa.head_dim;
+    gathered.quant          = before_swa.quant;
+    return gathered;
+}
+
+void reserve_dcp_swa_ring_gather(SizingArena& sa, const ops::Csa2KvFormat& kv_fmt,
+                                 std::int32_t head_dim, std::uint32_t swa_ring_slots,
+                                 std::uint32_t dcp_size, std::int32_t max_batch) {
+    if (dcp_size <= 1U) { return; }
+    const std::int32_t dcp = static_cast<std::int32_t>(dcp_size);
+    const std::int32_t B   = std::max(1, max_batch);
+    const std::int32_t local_slots =
+        static_cast<std::int32_t>((static_cast<std::uint64_t>(swa_ring_slots) + dcp_size - 1U) /
+                                  dcp_size);
+    const std::int32_t full_slots = dcp * local_slots;
+    const std::size_t local_bytes = kv_fmt.swa_layer_bytes(head_dim, local_slots);
+    const std::size_t full_bytes  = kv_fmt.swa_layer_bytes(head_dim, full_slots);
+    const std::size_t seq_stride  = (full_bytes + 255ULL) & ~255ULL;
+
+    (void)sa.alloc_tensor(DType::U8, {static_cast<std::int32_t>(seq_stride), B});
+    (void)sa.alloc_tensor(DType::I64, {B});
+    {
+        auto gsc = sa.scope();
+        (void)sa.alloc_tensor(DType::U8, {static_cast<std::int32_t>(local_bytes), B});
+        (void)sa.alloc_tensor(DType::U8, {static_cast<std::int32_t>(local_bytes), B, dcp});
+    }
 }
 
 ops::ActivationPacketPlan plan_wo_a_packet(const DeepSeekV41Config& cfg, const ProjWeight& wo_a,
@@ -917,15 +986,22 @@ std::size_t csa2_layer_workspace_bytes(const DeepSeekV41Config& cfg,
 
     // CSA2 Attention + CP merge + wo_a + wo_b
     if (lw.loaded && !lw.kv_bridge_only) {
+        const bool pure_swa_dcp_gather = (rank.dcp.size > 1U && ratio == 0);
         const std::int32_t Hq_eff =
-            Hq_loc * static_cast<std::int32_t>(std::max<std::uint32_t>(1U, rank.dcp.size));
+            (rank.dcp.size > 1U && ratio > 0)
+                ? (Hq_loc * static_cast<std::int32_t>(rank.dcp.size))
+                : Hq_loc;
+        const std::uint32_t swa_slots_eff =
+            pure_swa_dcp_gather
+                ? (rank.dcp.size *
+                   ((ctx.swa_ring_slots + rank.dcp.size - 1U) / rank.dcp.size))
+                : ctx.swa_ring_slots;
         const auto geom = make_csa2_geometry(cfg, layer_idx, static_cast<std::uint32_t>(Hq_eff),
-                                             ctx.swa_ring_slots);
-        if (rank.dcp.size > 1U) {
+                                             swa_slots_eff);
+        if (rank.dcp.size > 1U && ratio > 0) {
             const std::int32_t dcp = static_cast<std::int32_t>(rank.dcp.size);
             (void)sa.alloc_tensor(DType::BF16, {Hq_loc * D, max_tokens, dcp});
             (void)sa.alloc_tensor(DType::BF16, {Hq_eff * D, max_tokens});
-            (void)sa.alloc_tensor(DType::FP32, {Hq_eff});
             (void)sa.alloc_tensor(DType::BF16, {D, Hq_eff, max_tokens});
             (void)sa.alloc_tensor(DType::FP32, {Hq_eff, max_tokens});
             const auto pl = ops::plan_attention_cp_packed_layout(D, Hq_loc, max_tokens, dcp);
@@ -941,6 +1017,10 @@ std::size_t csa2_layer_workspace_bytes(const DeepSeekV41Config& cfg,
             (void)sa.alloc_bytes(pl.peer_stride_bytes * static_cast<std::size_t>(pcp));
             (void)sa.alloc_tensor(DType::BF16, {D, Hq_loc, max_tokens});
         } else {
+            if (pure_swa_dcp_gather) {
+                reserve_dcp_swa_ring_gather(sa, ctx.kv_format, D, ctx.swa_ring_slots,
+                                            rank.dcp.size, std::max(1, max_batch));
+            }
             const auto wp = plan_wo_a_packet(cfg, lw.wo_a, static_cast<std::uint32_t>(G_loc),
                                              max_tokens);
             if (wp.packet_bytes > 0U && !wp.requires_bf16) {

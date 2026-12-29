@@ -641,4 +641,281 @@ void run_swa_commit_ragged(const Csa2SwaRingStateView& before_swa,
                       exec, "csa2_swa_commit(ragged)");
 }
 
+namespace {
+
+struct SwaRingGatherArgs {
+    const std::uint8_t* before_arena   = nullptr;
+    const std::int64_t* before_offsets = nullptr;
+    std::size_t before_field_off       = 0;
+
+    std::uint8_t* packed_out           = nullptr;
+    const std::uint8_t* gathered_in    = nullptr;
+    std::uint8_t* unpacked_out         = nullptr;
+    std::int64_t* unpacked_offsets     = nullptr;
+
+    std::size_t local_layer_bytes      = 0;
+    std::size_t unpacked_seq_stride    = 0;
+    std::size_t local_scale_off        = 0;
+    std::size_t full_scale_off         = 0;
+
+    std::int32_t num_seqs              = 0;
+    std::int32_t local_slots           = 0;
+    std::int32_t full_slots            = 0;
+    std::int32_t code_row_bytes        = 0;
+    std::uint32_t cp_size              = 1;
+    std::uint32_t cp_shift             = 0;
+    std::uint32_t cp_mask              = 0;
+    FastDiv32 cp_div{};
+    bool is_planar                     = false;
+};
+
+template <int WarpsPerBlock>
+__global__ __launch_bounds__(WarpsPerBlock * 32) void csa2_swa_ring_pack_kernel(
+    const __grid_constant__ SwaRingGatherArgs a) {
+    const int warp = (WarpsPerBlock == 1) ? 0 : static_cast<int>(threadIdx.x >> 5);
+    const int lane = static_cast<int>(threadIdx.x & 31U);
+    const int slot = static_cast<int>(blockIdx.x) * WarpsPerBlock + warp;
+    if (slot >= a.local_slots) { return; }
+
+    for (int seq = static_cast<int>(blockIdx.y); seq < a.num_seqs;
+         seq += static_cast<int>(gridDim.y)) {
+        const std::int64_t src_off = a.before_offsets[seq];
+        std::uint8_t* dst_seq =
+            a.packed_out + static_cast<std::size_t>(seq) * a.local_layer_bytes;
+        std::uint8_t* dst_slot =
+            dst_seq + static_cast<std::size_t>(slot) * static_cast<std::size_t>(a.code_row_bytes);
+        if (src_off == static_cast<std::int64_t>(context::kInvalidByteOffset)) {
+            warp_zero_bytes(dst_slot, a.code_row_bytes, lane);
+            if (a.is_planar && lane == 0) {
+                reinterpret_cast<float*>(dst_seq + a.local_scale_off)[slot] = 0.0F;
+            }
+        } else {
+            const std::uint8_t* src_seq =
+                a.before_arena + static_cast<std::size_t>(src_off) + a.before_field_off;
+            const std::uint8_t* src_slot =
+                src_seq +
+                static_cast<std::size_t>(slot) * static_cast<std::size_t>(a.code_row_bytes);
+            warp_copy_bytes(dst_slot, src_slot, a.code_row_bytes, lane);
+            if (a.is_planar && lane == 0) {
+                reinterpret_cast<float*>(dst_seq + a.local_scale_off)[slot] =
+                    reinterpret_cast<const float*>(src_seq + a.local_scale_off)[slot];
+            }
+        }
+    }
+}
+
+template <bool CpPow2, int WarpsPerBlock>
+__global__ __launch_bounds__(WarpsPerBlock * 32) void csa2_swa_ring_unpack_interleave_kernel(
+    const __grid_constant__ SwaRingGatherArgs a) {
+    const int warp  = (WarpsPerBlock == 1) ? 0 : static_cast<int>(threadIdx.x >> 5);
+    const int lane  = static_cast<int>(threadIdx.x & 31U);
+    const int fslot = static_cast<int>(blockIdx.x) * WarpsPerBlock + warp;
+    if (fslot >= a.full_slots) { return; }
+
+    std::uint32_t s = 0U;
+    std::uint32_t r = 0U;
+    if constexpr (CpPow2) {
+        s = static_cast<std::uint32_t>(fslot) >> a.cp_shift;
+        r = static_cast<std::uint32_t>(fslot) & a.cp_mask;
+    } else {
+        a.cp_div.divmod(static_cast<std::uint32_t>(fslot), s, r);
+    }
+
+    for (int seq = static_cast<int>(blockIdx.y); seq < a.num_seqs;
+         seq += static_cast<int>(gridDim.y)) {
+        const std::int64_t src_off = a.before_offsets[seq];
+        const bool inert =
+            (src_off == static_cast<std::int64_t>(context::kInvalidByteOffset));
+        if (fslot == 0 && lane == 0) {
+            a.unpacked_offsets[seq] =
+                inert ? static_cast<std::int64_t>(context::kInvalidByteOffset)
+                      : static_cast<std::int64_t>(seq) *
+                            static_cast<std::int64_t>(a.unpacked_seq_stride);
+        }
+        if (inert) { continue; }
+
+        const std::size_t peer_seq_idx =
+            static_cast<std::size_t>(r) * static_cast<std::size_t>(a.num_seqs) +
+            static_cast<std::size_t>(seq);
+        const std::uint8_t* src_seq = a.gathered_in + peer_seq_idx * a.local_layer_bytes;
+        std::uint8_t* dst_seq =
+            a.unpacked_out + static_cast<std::size_t>(seq) * a.unpacked_seq_stride;
+        warp_copy_bytes(
+            dst_seq + static_cast<std::size_t>(fslot) * static_cast<std::size_t>(a.code_row_bytes),
+            src_seq + static_cast<std::size_t>(s) * static_cast<std::size_t>(a.code_row_bytes),
+            a.code_row_bytes, lane);
+        if (a.is_planar && lane == 0) {
+            reinterpret_cast<float*>(dst_seq + a.full_scale_off)[fslot] =
+                reinterpret_cast<const float*>(src_seq + a.local_scale_off)[s];
+        }
+    }
+}
+
+} // namespace
+
+void run_swa_ring_pack(const Csa2SwaRingStateView& before_swa, Tensor& packed_out,
+                       const ExecutionView& exec) {
+    constexpr const char* kOp = "csa2_swa_ring_pack";
+    if (!exec.valid()) { throw std::invalid_argument(std::string(kOp) + ": invalid ExecutionView"); }
+    const int dev             = exec.device_id();
+    const std::int32_t B      = before_swa.state.num_seqs;
+    common::validate_csa2_swa_ring_view(before_swa, B, dev, kOp);
+    common::check_contiguous_dtype(before_swa.state.src_offsets, DType::I64,
+                                   "before_swa.src_offsets", dev, kOp, false);
+    if (before_swa.state.src_offsets.ne[0] != B) {
+        throw std::invalid_argument(std::string(kOp) + ": before_swa.src_offsets length mismatch");
+    }
+
+    Csa2Geometry g{};
+    g.head_dim                     = before_swa.head_dim;
+    g.swa_ring_slots               = before_swa.swa_ring_slots;
+    const std::int32_t local_slots = g.local_swa_ring_slots(before_swa.cp_size);
+    Csa2KvFormat fmt{};
+    fmt.swa_kv_quant                    = before_swa.quant;
+    const std::size_t local_layer_bytes = fmt.swa_layer_bytes(before_swa.head_dim, local_slots);
+    const std::int32_t code_row_bytes =
+        static_cast<std::int32_t>(fmt.swa_code_row_bytes(before_swa.head_dim));
+    const bool is_planar = Csa2KvFormat::swa_is_planar(before_swa.quant);
+
+    common::check_contiguous_dtype(packed_out, DType::U8, "packed_out", dev, kOp, false);
+    if (static_cast<std::size_t>(packed_out.ne[0]) != local_layer_bytes ||
+        packed_out.ne[1] != B || packed_out.ne[2] != 1 || packed_out.ne[3] != 1) {
+        throw std::invalid_argument(std::string(kOp) +
+                                    ": packed_out must be U8 [local_layer_bytes, B]");
+    }
+
+    SwaRingGatherArgs args{};
+    args.before_arena      = reinterpret_cast<const std::uint8_t*>(before_swa.state.arena_base.data);
+    args.before_offsets    = static_cast<const std::int64_t*>(before_swa.state.src_offsets.data);
+    args.before_field_off  = before_swa.swa_field.offset_bytes +
+                             static_cast<std::size_t>(before_swa.layer_idx) *
+                                 before_swa.swa_field.layer_stride_bytes;
+    args.packed_out        = static_cast<std::uint8_t*>(packed_out.data);
+    args.local_layer_bytes = local_layer_bytes;
+    args.local_scale_off =
+        is_planar ? fmt.swa_ring_scale_offset_bytes(before_swa.head_dim, local_slots) : 0U;
+    args.num_seqs       = B;
+    args.local_slots    = local_slots;
+    args.code_row_bytes = code_row_bytes;
+    args.is_planar      = is_planar;
+
+    auto stream              = cuda_stream_of(exec);
+    const unsigned grid_y    = static_cast<unsigned>(std::min<std::int32_t>(B, 65535));
+    const std::int64_t total = static_cast<std::int64_t>(B) * static_cast<std::int64_t>(local_slots);
+    if (total <= 512) {
+        csa2_swa_ring_pack_kernel<1>
+            <<<dim3(static_cast<unsigned>(local_slots), grid_y), 32, 0, stream>>>(args);
+    } else if (total <= 2048) {
+        csa2_swa_ring_pack_kernel<2>
+            <<<dim3(static_cast<unsigned>((local_slots + 1) / 2), grid_y), 64, 0, stream>>>(args);
+    } else {
+        csa2_swa_ring_pack_kernel<4>
+            <<<dim3(static_cast<unsigned>((local_slots + 3) / 4), grid_y), 128, 0, stream>>>(args);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void run_swa_ring_unpack_interleave(const Tensor& gathered_packed,
+                                    const Csa2SwaRingStateView& before_swa,
+                                    std::size_t unpacked_seq_stride_bytes,
+                                    Tensor& unpacked_rings_out,
+                                    Tensor& unpacked_offsets_out,
+                                    const ExecutionView& exec) {
+    constexpr const char* kOp = "csa2_swa_ring_unpack_interleave";
+    if (!exec.valid()) { throw std::invalid_argument(std::string(kOp) + ": invalid ExecutionView"); }
+    const int dev             = exec.device_id();
+    const std::int32_t B      = before_swa.state.num_seqs;
+    common::validate_csa2_swa_ring_view(before_swa, B, dev, kOp);
+    common::check_contiguous_dtype(before_swa.state.src_offsets, DType::I64,
+                                   "before_swa.src_offsets", dev, kOp, false);
+    if (before_swa.state.src_offsets.ne[0] != B) {
+        throw std::invalid_argument(std::string(kOp) + ": before_swa.src_offsets length mismatch");
+    }
+
+    Csa2Geometry g{};
+    g.head_dim                     = before_swa.head_dim;
+    g.swa_ring_slots               = before_swa.swa_ring_slots;
+    const std::uint32_t cp         = before_swa.cp_size;
+    const std::int32_t local_slots = g.local_swa_ring_slots(cp);
+    const std::int32_t full_slots  = static_cast<std::int32_t>(cp) * local_slots;
+    Csa2KvFormat fmt{};
+    fmt.swa_kv_quant                    = before_swa.quant;
+    const std::size_t local_layer_bytes = fmt.swa_layer_bytes(before_swa.head_dim, local_slots);
+    const std::size_t full_layer_bytes  = fmt.swa_layer_bytes(before_swa.head_dim, full_slots);
+    const std::int32_t code_row_bytes =
+        static_cast<std::int32_t>(fmt.swa_code_row_bytes(before_swa.head_dim));
+    const bool is_planar = Csa2KvFormat::swa_is_planar(before_swa.quant);
+
+    if (unpacked_seq_stride_bytes < full_layer_bytes || (unpacked_seq_stride_bytes & 15U) != 0U) {
+        throw std::invalid_argument(
+            std::string(kOp) +
+            ": unpacked_seq_stride_bytes must be >= full_layer_bytes and 16-byte aligned");
+    }
+    common::check_contiguous_dtype(gathered_packed, DType::U8, "gathered_packed", dev, kOp, false);
+    if (static_cast<std::size_t>(gathered_packed.ne[0]) != local_layer_bytes ||
+        gathered_packed.ne[1] != B ||
+        gathered_packed.ne[2] != static_cast<std::int32_t>(cp) || gathered_packed.ne[3] != 1) {
+        throw std::invalid_argument(
+            std::string(kOp) + ": gathered_packed must be U8 [local_layer_bytes, B, cp_size]");
+    }
+    common::check_contiguous_dtype(unpacked_rings_out, DType::U8, "unpacked_rings_out", dev, kOp,
+                                   false);
+    if (static_cast<std::size_t>(unpacked_rings_out.ne[0]) != unpacked_seq_stride_bytes ||
+        unpacked_rings_out.ne[1] != B || unpacked_rings_out.ne[2] != 1 ||
+        unpacked_rings_out.ne[3] != 1) {
+        throw std::invalid_argument(
+            std::string(kOp) + ": unpacked_rings_out must be U8 [unpacked_seq_stride_bytes, B]");
+    }
+    common::check_contiguous_dtype(unpacked_offsets_out, DType::I64, "unpacked_offsets_out", dev,
+                                   kOp, false);
+    if (unpacked_offsets_out.ne[0] != B || unpacked_offsets_out.ne[1] != 1 ||
+        unpacked_offsets_out.ne[2] != 1 || unpacked_offsets_out.ne[3] != 1) {
+        throw std::invalid_argument(std::string(kOp) +
+                                    ": unpacked_offsets_out must be I64 [B]");
+    }
+
+    const bool cp_pow2 = std::has_single_bit(cp);
+    SwaRingGatherArgs args{};
+    args.before_offsets      = static_cast<const std::int64_t*>(before_swa.state.src_offsets.data);
+    args.gathered_in         = static_cast<const std::uint8_t*>(gathered_packed.data);
+    args.unpacked_out        = static_cast<std::uint8_t*>(unpacked_rings_out.data);
+    args.unpacked_offsets    = static_cast<std::int64_t*>(unpacked_offsets_out.data);
+    args.local_layer_bytes   = local_layer_bytes;
+    args.unpacked_seq_stride = unpacked_seq_stride_bytes;
+    args.local_scale_off =
+        is_planar ? fmt.swa_ring_scale_offset_bytes(before_swa.head_dim, local_slots) : 0U;
+    args.full_scale_off =
+        is_planar ? fmt.swa_ring_scale_offset_bytes(before_swa.head_dim, full_slots) : 0U;
+    args.num_seqs       = B;
+    args.local_slots    = local_slots;
+    args.full_slots     = full_slots;
+    args.code_row_bytes = code_row_bytes;
+    args.cp_size        = cp;
+    args.cp_shift       = cp_pow2 ? static_cast<std::uint32_t>(std::countr_zero(cp)) : 0U;
+    args.cp_mask        = cp_pow2 ? (cp - 1U) : 0U;
+    args.cp_div         = FastDiv32::make(cp);
+    args.is_planar      = is_planar;
+
+    auto stream              = cuda_stream_of(exec);
+    const unsigned grid_y    = static_cast<unsigned>(std::min<std::int32_t>(B, 65535));
+    const std::int64_t total = static_cast<std::int64_t>(B) * static_cast<std::int64_t>(full_slots);
+    auto launch = [&]<bool P>() {
+        if (total <= 512) {
+            csa2_swa_ring_unpack_interleave_kernel<P, 1>
+                <<<dim3(static_cast<unsigned>(full_slots), grid_y), 32, 0, stream>>>(args);
+        } else if (total <= 2048) {
+            csa2_swa_ring_unpack_interleave_kernel<P, 2>
+                <<<dim3(static_cast<unsigned>((full_slots + 1) / 2), grid_y), 64, 0, stream>>>(
+                    args);
+        } else {
+            csa2_swa_ring_unpack_interleave_kernel<P, 4>
+                <<<dim3(static_cast<unsigned>((full_slots + 3) / 4), grid_y), 128, 0, stream>>>(
+                    args);
+        }
+    };
+    if (cp_pow2) launch.template operator()<true>();
+    else launch.template operator()<false>();
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace ninfer::ops::sm12x_attn::csa2

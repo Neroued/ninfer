@@ -268,20 +268,21 @@ std::size_t DeepSeekV41DsparkExecutor::workspace_bytes(
             (void)sa.alloc_tensor(DType::BF16, {Hq_loc * D, T_prop});
             (void)sa.alloc_tensor(DType::U8, {swa_row_b, T_prop});
             if (swa_planar) { (void)sa.alloc_tensor(DType::FP32, {T_prop}); }
-            const std::int32_t Hq_eff =
-                Hq_loc * static_cast<std::int32_t>(std::max<std::uint32_t>(1U, rank_.dcp.size));
-            const auto geom = make_dspark_geometry(cfg_, static_cast<std::uint32_t>(Hq_eff),
-                                                   ctx_.swa_ring_slots);
+            const std::uint32_t swa_slots_eff =
+                (rank_.dcp.size > 1U)
+                    ? (rank_.dcp.size *
+                       ((ctx_.swa_ring_slots + rank_.dcp.size - 1U) / rank_.dcp.size))
+                    : ctx_.swa_ring_slots;
+            const auto geom = make_dspark_geometry(cfg_, static_cast<std::uint32_t>(Hq_loc),
+                                                   swa_slots_eff);
             if (rank_.dcp.size > 1U) {
-                const std::int32_t dcp = static_cast<std::int32_t>(rank_.dcp.size);
-                (void)sa.alloc_tensor(DType::BF16, {Hq_loc * D, T_prop, dcp});
-                (void)sa.alloc_tensor(DType::BF16, {Hq_eff * D, T_prop});
-                (void)sa.alloc_tensor(DType::FP32, {Hq_eff});
-                (void)sa.alloc_tensor(DType::BF16, {D, Hq_eff, T_prop});
-                (void)sa.alloc_tensor(DType::FP32, {Hq_eff, T_prop});
-                const auto pl = ops::plan_attention_cp_packed_layout(D, Hq_loc, T_prop, dcp);
-                (void)sa.alloc_bytes(pl.total_bytes * 2U);
-                (void)sa.alloc_tensor(DType::BF16, {D, Hq_loc, T_prop});
+                reserve_dcp_swa_ring_gather(sa, ctx_.kv_format, D, ctx_.swa_ring_slots,
+                                            rank_.dcp.size, B);
+            }
+            const auto wp = plan_wo_a_packet(cfg_, dl.wo_a, static_cast<std::uint32_t>(G_loc),
+                                             T_prop);
+            if (wp.packet_bytes > 0U && !wp.requires_bf16) {
+                (void)sa.alloc_bytes(wp.packet_bytes);
             } else {
                 (void)sa.alloc_tensor(DType::BF16, {D, Hq_loc, T_prop});
             }
@@ -569,72 +570,36 @@ void DeepSeekV41DsparkExecutor::propose_block(
                 const auto wo_a_plan =
                     plan_wo_a_packet(cfg_, dl.wo_a, static_cast<std::uint32_t>(G_loc), T);
 
-                if (rank_.dcp.size == 1U) {
-                    const auto geom = make_dspark_geometry(cfg_, static_cast<std::uint32_t>(Hq_loc),
-                                                           ctx_.swa_ring_slots);
-                    ops::Csa2AttentionOptions aopts{};
-                    aopts.attn_sink             = &dl.attn_sink;
-                    aopts.swa_valid_floor       = floor_ptr;
-                    aopts.bidirectional_temp_kv = true;
-                    aopts.inverse_rope          = &inv_rope_spec;
+                const auto effective_swa =
+                    (rank_.dcp.size > 1U)
+                        ? gather_dcp_swa_ring(before_swa, ctx_.kv_format, comm_.dcp_group, ws, exec)
+                        : before_swa;
+                const auto geom = make_dspark_geometry(
+                    cfg_, static_cast<std::uint32_t>(Hq_loc),
+                    static_cast<std::uint32_t>(effective_swa.swa_ring_slots));
+                ops::Csa2AttentionOptions aopts{};
+                aopts.attn_sink             = &dl.attn_sink;
+                aopts.swa_valid_floor       = floor_ptr;
+                aopts.bidirectional_temp_kv = true;
+                aopts.inverse_rope          = &inv_rope_spec;
 
-                    Tensor o_buf{};
-                    if (wo_a_plan.packet_bytes > 0U && !wo_a_plan.requires_bf16) {
-                        wo_a_pkt.opaque_storage      = ws.alloc_bytes(wo_a_plan.packet_bytes);
-                        wo_a_pkt.opaque_encoding_tag = wo_a_plan.opaque_encoding_tag;
-                        wo_a_pkt.k                   = Kg;
-                        wo_a_pkt.tokens              = G_loc * T;
-                        aopts.out_plan               = &wo_a_plan;
-                        aopts.out_packet             = &wo_a_pkt;
-                        use_fused_wo_a_pkt           = true;
-                    } else {
-                        o_buf = ws.alloc_tensor(DType::BF16, {D, Hq_loc, K, B});
-                    }
-
-                    ops::csa2_attention(q.view({D, Hq_loc, K, B}), before_swa, temp_swa, nullptr,
-                                        nullptr, block_pos, in.valid_columns, Tensor{}, geom,
-                                        ctx_.kv_format, ws, o_buf, exec, aopts);
-                    if (!use_fused_wo_a_pkt) { o_grouped_in = o_buf.view({Kg, G_loc, T}); }
+                Tensor o_buf{};
+                if (wo_a_plan.packet_bytes > 0U && !wo_a_plan.requires_bf16) {
+                    wo_a_pkt.opaque_storage      = ws.alloc_bytes(wo_a_plan.packet_bytes);
+                    wo_a_pkt.opaque_encoding_tag = wo_a_plan.opaque_encoding_tag;
+                    wo_a_pkt.k                   = Kg;
+                    wo_a_pkt.tokens              = G_loc * T;
+                    aopts.out_plan               = &wo_a_plan;
+                    aopts.out_packet             = &wo_a_pkt;
+                    use_fused_wo_a_pkt           = true;
                 } else {
-                    const std::int32_t dcp    = static_cast<std::int32_t>(rank_.dcp.size);
-                    const std::int32_t Hq_dcp = Hq_loc * dcp;
-                    const auto geom = make_dspark_geometry(cfg_, static_cast<std::uint32_t>(Hq_dcp),
-                                                           ctx_.swa_ring_slots);
-
-                    Tensor q_gathered = ws.alloc_tensor(DType::BF16, {Hq_loc * D, T, dcp});
-                    group_all_gather(comm_.dcp_group, q_flat, q_gathered, exec);
-                    Tensor q_dcp_flat = ws.alloc_tensor(DType::BF16, {Hq_dcp * D, T});
-                    ops::concat_outer_to_inner(q_gathered, q_dcp_flat, exec);
-
-                    Tensor sink_dcp = ws.alloc_tensor(DType::FP32, {Hq_dcp});
-                    group_all_gather(comm_.dcp_group, dl.attn_sink, sink_dcp, exec);
-
-                    Tensor o_partial   = ws.alloc_tensor(DType::BF16, {D, Hq_dcp, K, B});
-                    Tensor lse_partial = ws.alloc_tensor(DType::FP32, {Hq_dcp, K, B});
-                    ops::Csa2AttentionOptions aopts{};
-                    aopts.attn_sink             = (rank_.kv_cp.rank == 0U) ? &sink_dcp : nullptr;
-                    aopts.swa_valid_floor       = floor_ptr;
-                    aopts.bidirectional_temp_kv = true;
-                    aopts.lse_out               = &lse_partial;
-                    aopts.inverse_rope          = &inv_rope_spec;
-
-                    ops::csa2_attention(q_dcp_flat.view({D, Hq_dcp, K, B}), before_swa, temp_swa,
-                                        nullptr, nullptr, block_pos, in.valid_columns, Tensor{},
-                                        geom, ctx_.kv_format, ws, o_partial, exec, aopts);
-
-                    const auto pl      = ops::plan_attention_cp_packed_layout(D, Hq_loc, T, dcp);
-                    Tensor packed_send = ws.alloc_tensor(DType::U8, {static_cast<std::int32_t>(pl.total_bytes)});
-                    Tensor packed_recv = ws.alloc_tensor(DType::U8, {static_cast<std::int32_t>(pl.total_bytes)});
-                    ops::attention_cp_pack_o_lse(o_partial.view({D, Hq_dcp, T}),
-                                                 lse_partial.view({Hq_dcp, T}),
-                                                 ops::AttentionCpSplitAxis::Heads, dcp, packed_send,
-                                                 exec);
-                    group_all_to_all(comm_.dcp_group, packed_send, packed_recv,
-                                     pl.peer_stride_bytes, exec);
-                    Tensor o_merged = ws.alloc_tensor(DType::BF16, {D, Hq_loc, T});
-                    ops::attention_lse_merge_packed(packed_recv, dcp, o_merged, exec);
-                    o_grouped_in = o_merged.view({Kg, G_loc, T});
+                    o_buf = ws.alloc_tensor(DType::BF16, {D, Hq_loc, K, B});
                 }
+
+                ops::csa2_attention(q.view({D, Hq_loc, K, B}), effective_swa, temp_swa, nullptr,
+                                    nullptr, block_pos, in.valid_columns, Tensor{}, geom,
+                                    ctx_.kv_format, ws, o_buf, exec, aopts);
+                if (!use_fused_wo_a_pkt) { o_grouped_in = o_buf.view({Kg, G_loc, T}); }
 
                 Tensor o_mid = ws.alloc_tensor(DType::BF16, {Or, G_loc, T});
                 if (use_fused_wo_a_pkt) {

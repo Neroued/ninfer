@@ -5,6 +5,7 @@
 #include "shared/sm12x/linear/epilogue/swiglu_epilogue.cuh"
 #include "shared/sm12x/linear/fp8_common/native_a16_sliced_k.cuh"
 #include "shared/sm12x/linear/mxfp8/mxfp8_a8_tma.cuh"
+#include "shared/sm12x/linear/mxfp8/mxfp8_a8_tma_k64.cuh"
 #include "shared/sm12x/linear/q8/q8_a16_sliced_k_mma.cuh"
 #include "shared/sm12x/linear/q8/q8_a16_tma.cuh"
 #include "common/target_hardware.h"
@@ -275,13 +276,63 @@ void project(const Mxfp8A8Operands& p, Rows rows, Output output, Epilogue ep, in
                                                         0, 0, 0);
         CUDA_CHECK(cudaGetLastError());
     };
-    if (p.k % 512 == 0 && reinterpret_cast<std::uintptr_t>(p.scales) % 16 == 0) {
-        if (p.tokens % S::kBlockTokens == 0 && p.rows % S::kBlockRows == 0)
+    const bool scaled = (p.k % 512 == 0) &&
+                        (reinterpret_cast<std::uintptr_t>(p.scales) % 16 == 0) &&
+                        (reinterpret_cast<std::uintptr_t>(p.x_scales) % 16 == 0);
+    const bool full   = (p.tokens % S::kBlockTokens == 0) && (p.rows % S::kBlockRows == 0);
+    if (scaled) {
+        if (full)
             launch.template operator()<true, true>();
         else
             launch.template operator()<true, false>();
-    } else
-        launch.template operator()<false, false>();
+    } else {
+        if (full)
+            launch.template operator()<false, true>();
+        else
+            launch.template operator()<false, false>();
+    }
+}
+
+template <class S, class Rows, class Output, class Epilogue>
+void project_k64(const Mxfp8A8Operands& p, Rows rows, Output output, Epilogue ep, int dev,
+                 cudaStream_t stream) {
+    constexpr int panel = mxfp8_tma_panel_rows<S, Rows>;
+    const auto x        = fp8_tma_map(p.x, p.tokens, p.k, S::kBlockTokens, 64);
+    const auto w        = fp8_tma_map(p.codes, p.rows, p.k, panel, 64);
+    const auto launch   = [&]<bool Scaled, bool Full>() {
+        constexpr auto kernel = mxfp8_a8_tma_k64_kernel<S, Full, Scaled, 0, Output, Epilogue, Rows>;
+        constexpr int bytes   = mxfp8_tma_k64_scratch_bytes<S, Epilogue, Scaled> +
+                                Mxfp8TmaK64Storage<S, Scaled>::kBarrierBytes;
+        const auto maps = [&]() {
+            if constexpr (Scaled)
+                return Mxfp8ScaledTmaDescriptors{
+                    x, w, mxfp8_scale_tma_map(p.x_scales, p.tokens, p.k, S::kBlockTokens),
+                    mxfp8_scale_tma_map(p.scales, p.rows, p.k, panel)};
+            else
+                return Fp8TmaDescriptors{x, w};
+        }();
+        const auto blocks =
+            common::div_up(p.rows, S::kBlockRows) * common::div_up(p.tokens, S::kBlockTokens);
+        const auto shared = common::prepare_shared<bytes, kernel, true>(dev);
+        kernel<<<blocks, S::kThreads, shared, stream>>>(maps, p, output, ep, rows, nullptr, -1, 1,
+                                                        0, 0, 0);
+        CUDA_CHECK(cudaGetLastError());
+    };
+    const bool scaled = (p.k % 512 == 0) &&
+                        (reinterpret_cast<std::uintptr_t>(p.scales) % 16 == 0) &&
+                        (reinterpret_cast<std::uintptr_t>(p.x_scales) % 16 == 0);
+    const bool full   = (p.tokens % S::kBlockTokens == 0) && (p.rows % S::kBlockRows == 0);
+    if (scaled) {
+        if (full)
+            launch.template operator()<true, true>();
+        else
+            launch.template operator()<true, false>();
+    } else {
+        if (full)
+            launch.template operator()<false, true>();
+        else
+            launch.template operator()<false, false>();
+    }
 }
 
 // Q8 and MXFP8 use the same MMA fragment layout at down. Q8 uses all
@@ -429,28 +480,41 @@ void launch_shared_tma(const __nv_bfloat16* x, int tokens, const MoeFfnSpec& spe
         project<S>(operands(product, weights.down, h, i), Fp8IdentityRows{}, out,
                    VectorDown{join, validity}, dev, stream);
     };
-    using Short  = Mxfp8A8TmaSchedule<64, 64, 128, 32, 16, 2, 1, 2, true>;
-    using Medium = Mxfp8A8TmaSchedule<64, 128, 128, 32, 32, 3, 1, 8, true>;
+    auto gate_k64 = [&]<class S>() {
+        project_k64<S>(operands(input, weights.gate_up, 2 * i, h), BranchRows<S::kBlockRows / 2>{},
+                       product, RowProduct{limit}, dev, stream);
+    };
+    auto down_k64 = [&]<class S>() {
+        project_k64<S>(operands(product, weights.down, h, i), Fp8IdentityRows{}, out,
+                       VectorDown{join, validity}, dev, stream);
+    };
+    const int sms   = common::target_chip_profile().sm_count;
+    using Short     = Mxfp8A8TmaSchedule<64, 64, 128, 32, 16, 2, 1, 2, true>;
+    using ShortDown = Mxfp8A8TmaSchedule<32, 64, 128, 16, 32, 2, 1, 2, true, 2>;
+    using Medium    = Mxfp8A8TmaSchedule<64, 128, 128, 32, 32, 3, 1, 8, true>;
     if (tokens <= 192) {
         gate.template operator()<Short>();
-        down.template operator()<Short>();
+        if (tokens <= 96 && common::div_up(h, 64) * common::div_up(tokens, 64) < sms * 2) {
+            down.template operator()<ShortDown>();
+        } else {
+            down.template operator()<Short>();
+        }
     } else if (tokens <= 384) {
         gate.template operator()<Medium>();
         down.template operator()<Medium>();
     } else {
-        const int sms     = common::target_chip_profile().sm_count;
-        const int columns = common::div_up(tokens, 128);
-        const auto cost   = [&](int rows, int tile) {
-            return common::div_up(common::div_up(rows, tile) * columns, sms) * tile;
+        const auto cost = [&](int rows, int bm, int bn) {
+            const int tiles = common::div_up(rows, bm) * common::div_up(tokens, bn);
+            return common::div_up(tiles, sms) * bm * bn;
         };
-        if (cost(2 * i, 192) <= cost(2 * i, 128))
-            gate.template operator()<Mxfp8A8TmaSchedule<192, 128, 128, 96, 32, 2, 1, 8, true, 1>>();
+        if (tokens >= 512 && cost(2 * i, 128, 256) <= cost(2 * i, 128, 128))
+            gate_k64.template operator()<Mxfp8A8TmaK64Schedule<128, 256, 64, 64, 3, 1, 8>>();
         else
-            gate.template operator()<Mxfp8A8TmaSchedule<128, 128, 128, 64, 32, 2, 1, 4, true, 1>>();
-        if (cost(h, 192) < cost(h, 128))
-            down.template operator()<Mxfp8A8TmaSchedule<192, 128, 128, 48, 64, 2, 1, 2, true, 1>>();
+            gate_k64.template operator()<Mxfp8A8TmaK64Schedule<128, 128, 64, 32, 3, 1, 8>>();
+        if (cost(h, 96, 128) <= cost(h, 128, 128))
+            down_k64.template operator()<Mxfp8A8TmaK64Schedule<96, 128, 48, 32, 3, 1, 8>>();
         else
-            down.template operator()<Mxfp8A8TmaSchedule<128, 128, 128, 64, 64, 2, 1, 8, true>>();
+            down_k64.template operator()<Mxfp8A8TmaK64Schedule<128, 128, 32, 64, 3, 1, 8>>();
     }
 }
 

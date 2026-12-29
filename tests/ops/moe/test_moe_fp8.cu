@@ -364,10 +364,17 @@ TEST_CASE("FP8 (Block128 BF16/FP32, Block64 BF16, Row BF16) and MXFP8 MoE") {
     run_fp8_case(ctx, 384, 384, 4, 2, 128, QType::MXFP8, QuantLayout::RowGroupScale,
                  {MoeActivationKind::SwiGlu}, ExpertSubsetKind::All,
                  MoeEpilogue::Write, DType::BF16, false, false, false, 605);
-    for (int tokens : {3, 129}) {
+    for (int tokens : {3, 48, 129}) {
         run_fp8_case(ctx, 128, 128, 4, 1, tokens, QType::MXFP8, QuantLayout::RowGroupScale,
                      {MoeActivationKind::ClampedSwiGlu, 10.0F}, ExpertSubsetKind::All,
                      MoeEpilogue::Write, DType::BF16, true, false, tokens > 7, 607, tokens > 7);
+    }
+    // Exercise MXFP8 shared ShortDown (T=48, 96) and K64 Prefill (T=400, 544) with non-multiple-of-96 H and non-multiple-of-512 I.
+    for (int tokens : {48, 96, 400, 544}) {
+        run_fp8_case(ctx, 512, 384, 4, 1, tokens, QType::MXFP8, QuantLayout::RowGroupScale,
+                     {MoeActivationKind::SwiGlu}, ExpertSubsetKind::All,
+                     tokens == 544 ? MoeEpilogue::AddResidual : MoeEpilogue::Write, DType::BF16,
+                     true, false, tokens == 96, 608 + tokens);
     }
     run_fp8_case(ctx, 256, 128, 4, 1, 129, QType::FP8_E4M3FN_BLOCK128X128_BF16,
                  QuantLayout::BlockScaleM128K128, {MoeActivationKind::ClampedSwiGlu, 10.0F},

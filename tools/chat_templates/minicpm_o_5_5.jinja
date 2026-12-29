@@ -159,5 +159,8 @@ and accept tool-result histories whose original user turn was removed.
         {{- '<think>\n' }}
     {%- else %}
         {{- '<think>\n\n</think>\n\n' }}
+        {%- if use_tts_template is defined and use_tts_template %}
+            {{- '<|tts_bos|>' }}
+        {%- endif %}
     {%- endif %}
 {%- endif %}

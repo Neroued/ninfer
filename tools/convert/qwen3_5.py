@@ -12,6 +12,7 @@ from typing import Mapping
 
 from .config import expect_value, positive_float, positive_integer, rope_parameters
 from .dflash import add_draft, draft_config
+from .minicpm_tts import add_minicpm_tts, discover_voices, tts_config
 from .model import Model, Parameter
 from .qwen_resources import load_qwen_resources
 from .sources.logical import (
@@ -1064,12 +1065,14 @@ def build_model(
     components: tuple[str, ...] = ("text",),
     companions: Mapping[str, SafetensorsSource] | None = None,
     resource_overrides: Mapping[str, str | Path] | None = None,
+    voice_overrides: Mapping[str, str | Path] | None = None,
 ) -> Model:
     selected = set(components)
     if "text" not in selected or selected - {
         "text",
         "vision",
         "audio",
+        "tts",
         "mtp",
         "dflash",
         "dflash2",
@@ -1089,6 +1092,16 @@ def build_model(
     if "audio" in selected:
         records["audio"] = {
             "config": audio_config(base.config, config),
+            "target": "text",
+        }
+    voice_paths: dict[str, Path] = {}
+    if "tts" in selected:
+        voice_paths = discover_voices(
+            base.root,
+            {k: Path(v) for k, v in voice_overrides.items()} if voice_overrides else None,
+        )
+        records["tts"] = {
+            "config": tts_config(base.config, config, list(voice_paths.keys())),
             "target": "text",
         }
     if "mtp" in selected:
@@ -1179,6 +1192,8 @@ def build_model(
             builder.vision(base, records["vision"]["config"], h)
     if "audio" in selected:
         builder.whisper_audio(base, records["audio"]["config"], h)
+    if "tts" in selected:
+        add_minicpm_tts(model, base, records["tts"]["config"], voice_paths=voice_paths)
     for backend in ("dflash", "dflash2"):
         if backend in selected:
             if (

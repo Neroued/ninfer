@@ -11,6 +11,12 @@ from safetensors.torch import save_file
 import torch
 
 from tools.convert.official_recipes import Q4, Q5, Q6, Q8, RECIPES
+from tools.convert.minicpm_tts import (
+    _fold_weight_norm,
+    _kaldi_fbank_80,
+    _slaney_mel_filterbank,
+    tts_config,
+)
 from tools.convert.qwen3_5 import audio_config, build_model, text_config, vision_config
 from tools.convert.recipe import Recipe
 from tools.convert.sources.logical import array_source, pad_cols_source, pad_rows_source
@@ -283,6 +289,46 @@ class MiniCpmOConvertTests(unittest.TestCase):
                 self.assertEqual(sel["audio/projector/linear1"], "bf16")
                 prepared = recipe.prepare()
                 self.assertTrue(len(prepared.weights) > 0)
+
+    def test_tts_config_weight_norm_and_frontend_features(self) -> None:
+        cfg = _minimal_minicpm_config(raw_vocab=248168)
+        cfg["tts_config"] = {
+            "llm_dim": 64,
+            "hidden_size": 768,
+            "intermediate_size": 3072,
+            "num_hidden_layers": 20,
+            "num_attention_heads": 12,
+            "num_key_value_heads": 12,
+            "num_audio_tokens": 6562,
+            "num_text_tokens": 248320,
+        }
+        tc = text_config(cfg, mtp=False)
+        ttsc = tts_config(cfg, tc, ["zh", "en"])
+        self.assertEqual(ttsc["padded_audio_tokens"], 6592)
+        self.assertEqual(ttsc["voices"], ["zh", "en"])
+        self.assertEqual(ttsc["default_voice"], "zh")
+        self.assertEqual(ttsc["tts_bos_token_id"], 248100)
+        self.assertEqual(ttsc["tts_eos_token_id"], 248101)
+
+        # Weight-norm folding matches PyTorch weight_norm definition: g * v / ||v||_2
+        g = torch.tensor([[2.0], [3.0]], dtype=torch.float32)
+        v = torch.tensor([[3.0, 4.0], [0.0, 5.0]], dtype=torch.float32)
+        folded = _fold_weight_norm(g, v)
+        expected = torch.tensor([[1.2, 1.6], [0.0, 3.0]], dtype=torch.float32)
+        self.assertTrue(torch.allclose(folded, expected, atol=1e-6))
+
+        # Audio feature extractors produce exact expected shapes on 0.5s sine wave
+        import numpy as np
+
+        fb128 = _slaney_mel_filterbank(16000, 400, 128)
+        self.assertEqual(fb128.shape, (128, 201))
+        fb80 = _slaney_mel_filterbank(24000, 1920, 80, fmin=0.0, fmax=8000.0)
+        self.assertEqual(fb80.shape, (80, 961))
+
+        wav16 = (0.2 * np.sin(2.0 * np.pi * 440.0 * np.arange(8000) / 16000.0)).astype(np.float32)
+        fbank80 = _kaldi_fbank_80(wav16)
+        self.assertEqual(fbank80.ndim, 2)
+        self.assertEqual(fbank80.shape[1], 80)
 
 
 if __name__ == "__main__":

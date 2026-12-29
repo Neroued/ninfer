@@ -325,7 +325,7 @@ struct ServingRuntime::Impl {
         enum class State { Pending, Submitted, Cancelled };
         std::atomic<State> state{State::Pending};
 
-        bool cancelled() const { return state.load() == State::Cancelled; }
+        bool cancelled() const { return state.load(std::memory_order_acquire) == State::Cancelled; }
 
         obs::IngressKind ingress = obs::IngressKind::MuxUnified;
         model::RequestId req_id = 0;
@@ -1749,10 +1749,19 @@ struct ServingRuntime::Impl {
         mux_stream_to_req.erase(MuxStreamKey{ms.sess_id, ms.stream_id});
     }
 
-    void finish_mux(const MuxRequestSession& ms, const engine::RequestDeltaEvent& ev) {
-        erase_mux_tracking(ms);
+    bool finish_mux(const MuxRequestSession& ms, const engine::RequestDeltaEvent& ev,
+                    bool pending_prefix_export = false) {
+        // Serialize the last cancellation check with Cancel. For an asynchronous
+        // prefix export the callback takes ownership of the stream instead.
+        bool cancelled;
+        {
+            std::lock_guard lk(mux_mu);
+            cancelled = ev.finish_reason == engine::FinishReason::Cancelled || ms.cancelled();
+            if (cancelled || !pending_prefix_export)
+                mux_stream_to_req.erase(MuxStreamKey{ms.sess_id, ms.stream_id});
+        }
         mux_requests.erase(ms.req_id);
-        if (ms.cancelled() || ev.finish_reason == engine::FinishReason::Cancelled) {
+        if (cancelled) {
             cancel_request(ms.req_id, ms.received_ns);
         } else if (ev.finish_reason == engine::FinishReason::Error) {
             const auto error = engine_error(
@@ -1763,6 +1772,12 @@ struct ServingRuntime::Impl {
             finish_request(ms.req_id, ms.received_ns, "completed", 200,
                            finish_reason_str(ev.finish_reason));
         }
+        return cancelled;
+    }
+
+    void release_unsent_prefill(const engine::RequestDeltaEvent& ev) {
+        if (ev.exported_prefill && ev.exported_prefill->export_lease_id != 0U)
+            engine_rt.release_export_lease(ev.exported_prefill->export_lease_id);
     }
 
     void handle_mux_delta(const std::shared_ptr<MuxRequestSession>& ms,
@@ -1784,20 +1799,22 @@ struct ServingRuntime::Impl {
                 ms->first_token_logprob = ev.token_logprobs.front();
             }
             if (!ev.finished) return;
-            finish_mux(*ms, ev);
 
-            if (ev.finish_reason == engine::FinishReason::Error) {
-                (void)ms->sess->send_frame(
-                    ms->stream_id, net::MuxTag::Error,
-                    encode_mux_error(mux_error(engine_error(ev, "prefill_error"))),
-                    net::kMuxFlagEndStream | net::kMuxFlagError);
+            const bool hit_eos             = ev.finish_reason == engine::FinishReason::Eos;
+            const bool failed              = ev.finish_reason == engine::FinishReason::Error;
+            const bool needs_prefix_export = !ev.exported_prefill && !hit_eos && !failed;
+            const bool cancelled           = finish_mux(*ms, ev, needs_prefix_export);
+            if (failed || cancelled) {
+                release_unsent_prefill(ev);
+                if (failed) {
+                    (void)ms->sess->send_frame(
+                        ms->stream_id, net::MuxTag::Error,
+                        encode_mux_error(mux_error(engine_error(ev, "prefill_error"))),
+                        net::kMuxFlagEndStream | net::kMuxFlagError);
+                }
                 return;
             }
-            if (ev.finish_reason == engine::FinishReason::Cancelled) {
-                return;
-            }
 
-            const bool hit_eos = (ev.finish_reason == engine::FinishReason::Eos);
             if (ev.exported_prefill.has_value()) {
                 const auto& ep = *ev.exported_prefill;
                 if (ms->decode_peer.instance_id != 0U && ep.export_lease_id != 0U) {
@@ -1837,7 +1854,7 @@ struct ServingRuntime::Impl {
                 if (!ms->sess->send_frame(ms->stream_id, net::MuxTag::PrefillManifest,
                                           encode_mux_prefill_manifest(mf),
                                           net::kMuxFlagEndStream)) {
-                    if (mf.export_lease_id != 0) engine_rt.release_export_lease(mf.export_lease_id);
+                    release_unsent_prefill(ev);
                 }
                 return;
             }
@@ -1865,27 +1882,27 @@ struct ServingRuntime::Impl {
             engine_rt.export_prefix_lease_async(
                 ms->namespace_id, ms->prompt_tokens, ms->mm_tags, target_decode_peer,
                 30'000'000'000ULL,
-                [this, sess = ms->sess, sid = ms->stream_id, t0 = ms->received_ns,
-                 ft = ms->first_token, ft_lp = ms->first_token_logprob, hit_eos, stats,
-                 prompt_count = ev.prompt_tokens,
-                 cached_toks  = ms->cached_prompt_tokens](engine::ExportedPrefixLease lease) {
+                [this, ms, stats,
+                 prompt_count = ev.prompt_tokens](engine::ExportedPrefixLease lease) {
                     MuxPrefillManifest mf;
                     mf.exec_stats                  = stats;
                     mf.expanded_prompt_token_count = prompt_count;
-                    mf.export_lease_id      = lease.lease_id;
-                    mf.export_seq           = steady_now_ns();
-                    mf.expires_in_ms        = 30000;
-                    mf.prefill_instance_id  = config.numeric_instance_id;
-                    mf.prefill_epoch        = config.incarnation_epoch;
-                    mf.exported_node_ids    = std::move(lease.node_ids);
-                    mf.first_token          = ft;
-                    mf.first_token_logprob  = ft_lp;
-                    mf.hit_eos              = hit_eos;
-                    mf.cached_prompt_tokens = cached_toks;
-                    mf.prefill_ms = static_cast<double>(elapsed(t0, steady_now_ns())) / 1.e6;
-                    if (!sess->send_frame(sid, net::MuxTag::PrefillManifest,
-                                          encode_mux_prefill_manifest(mf),
-                                          net::kMuxFlagEndStream)) {
+                    mf.export_lease_id             = lease.lease_id;
+                    mf.export_seq                  = steady_now_ns();
+                    mf.expires_in_ms               = 30000;
+                    mf.prefill_instance_id         = config.numeric_instance_id;
+                    mf.prefill_epoch               = config.incarnation_epoch;
+                    mf.exported_node_ids           = std::move(lease.node_ids);
+                    mf.first_token                 = ms->first_token;
+                    mf.first_token_logprob         = ms->first_token_logprob;
+                    mf.cached_prompt_tokens        = ms->cached_prompt_tokens;
+                    mf.prefill_ms =
+                        static_cast<double>(elapsed(ms->received_ns, steady_now_ns())) / 1.e6;
+                    erase_mux_tracking(*ms);
+                    if (ms->cancelled() ||
+                        !ms->sess->send_frame(ms->stream_id, net::MuxTag::PrefillManifest,
+                                              encode_mux_prefill_manifest(mf),
+                                              net::kMuxFlagEndStream)) {
                         if (lease.lease_id != 0) engine_rt.release_export_lease(lease.lease_id);
                     }
                 },
@@ -2077,6 +2094,9 @@ struct ServingRuntime::Impl {
                                    mit != mux_requests.end()) {
                             auto ms = mit->second;
                             handle_mux_delta(ms, ev, item.observed_ns);
+                        } else {
+                            // A closed mux session can retire before its final engine delta.
+                            release_unsent_prefill(ev);
                         }
                     }
                     break;

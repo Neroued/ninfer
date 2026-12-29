@@ -17,6 +17,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <future>
 #include <mutex>
 #include <thread>
 
@@ -262,6 +263,13 @@ public:
         REQUIRE(session->send_frame(stream, tag, data));
     }
 
+    bool received(MuxTag tag, std::uint32_t stream) {
+        std::lock_guard lock(mutex);
+        return std::ranges::any_of(frames, [&](const auto& f) {
+            return f.header.tag == tag && f.header.stream_id == stream;
+        });
+    }
+
     std::vector<std::byte> receive(MuxTag tag, std::uint32_t stream = 0) {
         std::unique_lock lock(mutex);
         auto find = [&] {
@@ -504,6 +512,57 @@ TEST_CASE("Mux prefill and decode report execution statistics and the actual imp
     CHECK(p.get("/obs/requests").root().ptr("/recent/0/ingress").as_string() == "mux_prefill");
     d.call("/v1/completions", kPrompt, 503);
     d.check_counts(0, 1, 0, 0, 1);
+}
+
+TEST_CASE("Mux cancellation releases a queued prefill export before sending a bridge manifest") {
+    auto cfg = config(ServingRole::PrefillOnly);
+    context::ContextSchema schema;
+    schema.model_id     = cfg.model_id;
+    schema.paged_tracks = {{"kv", context::TrackResidency::DeviceResident, 16, 0, 256, {}, 4096}};
+    schema.state_image  = context::StateImageSpec{
+        "tail", context::StatePersistence::HybridBoundedReplay, 16, 256, {}, 4096};
+    cfg.engine.model_spec.context_schema   = context::compile_schema(schema);
+    cfg.engine.model_spec.pd_handoff_mode  = model::PdHandoffMode::EncoderBridge;
+    cfg.engine.model_spec.bridge_row_bytes = 256;
+    cfg.engine.bridge_pool_slots           = 1;
+
+    // Pause periodic telemetry on the delivery thread. The engine and mux I/O keep running.
+    std::atomic<bool> hold{false};
+    std::promise<void> paused, resume;
+    auto resumed               = resume.get_future();
+    cfg.backend_stats_provider = [&] {
+        if (hold.exchange(false)) {
+            paused.set_value();
+            (void)resumed.wait_for(5s);
+        }
+        return obs::BackendRuntimeStats{};
+    };
+    Worker worker(cfg);
+    Peer peer(worker);
+    peer.query(MuxObsQueryKind::Info);
+    hold = true;
+    REQUIRE(paused.get_future().wait_for(3s) == std::future_status::ready);
+
+    serve::MuxPrefillRequest prompt;
+    prompt.tokens.assign(17, 42);
+    const auto payload = serve::encode_mux_prefill_req(prompt);
+    peer.send(1, MuxTag::PrefillRequest, payload);
+    REQUIRE(eventually([&] { return worker.server.pd_stats().active_export_leases == 1; }));
+    peer.send(1, MuxTag::Cancel);
+    peer.query(MuxObsQueryKind::Info); // The same connection has processed Cancel.
+    resume.set_value();
+    REQUIRE(eventually([&] {
+        return worker.server.export_leases_released() == 1 &&
+               worker.server.pd_stats().active_export_leases == 0;
+    }));
+
+    peer.send(2, MuxTag::PrefillRequest, payload);
+    const auto next = serve::decode_mux_prefill_manifest(peer.receive(MuxTag::PrefillManifest, 2));
+    CHECK_FALSE(peer.received(MuxTag::PrefillManifest, 1));
+    REQUIRE(next.export_lease_id != 0);
+    peer.send(0, MuxTag::ReleaseLease, serve::encode_mux_release_lease({next.export_lease_id}));
+    CHECK(eventually([&] { return worker.server.export_leases_released() == 2; }));
+    worker.check_counts(0, 1, 1, 0, 0);
 }
 
 TEST_CASE("Serve disconnect, engine failure and admission rejection finish exactly once") {

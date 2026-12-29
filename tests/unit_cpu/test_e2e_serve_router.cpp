@@ -373,7 +373,7 @@ struct SseChatAccum {
     std::size_t chunks = 0;
 };
 
-SseChatAccum parse_openai_chat_sse(const std::string& body) {
+SseChatAccum parse_chat_sse(const std::string& body) {
     SseChatAccum acc;
     std::size_t pos = 0;
     while (pos < body.size()) {
@@ -442,7 +442,7 @@ TEST_CASE("E2E: ninfer-serve direct 0-hop OpenAI Chat/Responses, Anthropic Messa
     REQUIRE(sse_r.status == 200);
     INFO("sse_headers=", sse_r.headers);
     INFO("sse_body=", sse_r.body);
-    const auto sse_acc = parse_openai_chat_sse(sse_r.body);
+    const auto sse_acc = parse_chat_sse(sse_r.body);
     CHECK(sse_acc.reasoning == "step1");
     CHECK(sse_acc.content == "Hello from ninfer!");
     CHECK(sse_acc.saw_done);
@@ -863,7 +863,7 @@ TEST_CASE("E2E: Disaggregated PD (Router -> 12B Mux -> Prefill -> AfterImport De
     CHECK(r.headers.find(tp) != std::string::npos);
     INFO("pd_headers=", r.headers);
     INFO("pd_body=", r.body);
-    const auto pd_sse = parse_openai_chat_sse(r.body);
+    const auto pd_sse = parse_chat_sse(r.body);
     CHECK(pd_sse.content == "PD-disagg-answer!");
     CHECK(pd_sse.saw_done);
     CHECK(pd_sse.chunks >= 10);
@@ -1360,7 +1360,7 @@ TEST_CASE("E2E Stress: 16 concurrent streams (frontend_threads=2), 4-conn MuxPoo
             const auto r = http_call(router.port(), "POST", "/v1/chat/completions", body);
             statuses[i]  = r.status;
             if (r.status == 200) {
-                const auto acc = parse_openai_chat_sse(r.body);
+                const auto acc = parse_chat_sse(r.body);
                 contents[i]    = acc.content;
                 saw_done[i]    = acc.saw_done ? 1U : 0U;
             }
@@ -1385,7 +1385,7 @@ TEST_CASE("E2E Stress: 16 concurrent streams (frontend_threads=2), 4-conn MuxPoo
                     R"({"model":"qwen3-stress","stream":true,"messages":[{"role":"user","content":"[TAG=)" +
                         tag + R"(]"}],"max_tokens":32})");
                 if (r.status == 200) {
-                    const auto acc = parse_openai_chat_sse(r.body);
+                    const auto acc = parse_chat_sse(r.body);
                     if (acc.saw_done && acc.content == "ECHO:" + tag) ok_cnt.fetch_add(1);
                 }
             });
@@ -1418,7 +1418,7 @@ TEST_CASE("E2E Stress: 16 concurrent streams (frontend_threads=2), 4-conn MuxPoo
                     R"({"model":"qwen3-stress","stream":true,"messages":[{"role":"user","content":"[TAG=)" +
                         tag + R"(]"}],"max_tokens":32})");
                 if (r.status == 200) {
-                    const auto acc = parse_openai_chat_sse(r.body);
+                    const auto acc = parse_chat_sse(r.body);
                     if (acc.saw_done && acc.content == "ECHO:" + tag) fast_ok.fetch_add(1);
                 }
             });
@@ -1468,7 +1468,7 @@ TEST_CASE("E2E: Real ByteLevel BPE UTF-8 CJK/emoji streaming, HTTP 400/500, real
             srv.port(), "POST", "/v1/chat/completions",
             R"({"model":"qwen-bpe","stream":true,"messages":[{"role":"user","content":"娴嬭瘯涓枃"}],"max_tokens":64})");
         REQUIRE(r.status == 200);
-        const auto acc = parse_openai_chat_sse(r.body);
+        const auto acc = parse_chat_sse(r.body);
         CHECK(acc.content == utf8_text);
         CHECK(acc.saw_done);
 
@@ -3258,11 +3258,18 @@ public:
         hello_.vocab_size          = 257;
         if (role == ServingRole::PrefillOnly)
             hello_.pd_transport_caps_blob = {std::byte{42}, static_cast<std::byte>(id)};
-        server_.start();
     }
 
-    void connect(router::RouterRuntime& router) const {
+    void connect(router::RouterRuntime& router,
+                 model::PdHandoffMode mode = model::PdHandoffMode::FullState) {
+        hello_.pd_handoff_mode = mode;
+        server_.start();
         add_worker(router, hello_.instance_id, server_.port(), hello_.role, hello_.model_id);
+    }
+
+    void disconnect() {
+        std::lock_guard lk(mu_);
+        session_->close();
     }
 
     net::MuxFrame next(net::MuxTag tag) {
@@ -3284,15 +3291,15 @@ public:
                                          ? 0 : net::kMuxFlagEndStream));
     }
 
-    void export_lease(std::uint64_t id, std::uint64_t ttl = 10000) {
-        auto frame = next(net::MuxTag::PrefillRequest);
-        serve::MuxPrefillManifest mf;
+    void manifest(std::uint32_t stream, serve::MuxPrefillManifest mf) {
         mf.prefill_instance_id = hello_.numeric_instance_id;
         mf.prefill_epoch       = hello_.incarnation_epoch;
-        mf.export_lease_id     = id;
-        mf.expires_in_ms       = ttl;
-        reply(frame.header.stream_id, net::MuxTag::PrefillManifest,
-              serve::encode_mux_prefill_manifest(mf));
+        reply(stream, net::MuxTag::PrefillManifest, serve::encode_mux_prefill_manifest(mf));
+    }
+
+    void export_lease(std::uint64_t id, std::uint64_t ttl = 10000) {
+        manifest(next(net::MuxTag::PrefillRequest).header.stream_id,
+                 {.export_lease_id = id, .expires_in_ms = ttl});
     }
 
     std::uint64_t released() {
@@ -3316,11 +3323,15 @@ int start_import(router::RouterRuntime& router) {
     return fd;
 }
 
-void cancel_import(int fd, ControlledPeer& reader, std::uint32_t stream) {
+void cancel_client(int fd) {
     // RST cancels before the first output byte. FIN alone permits a half-close.
     const linger rst{1, 0};
     REQUIRE(::setsockopt(fd, SOL_SOCKET, SO_LINGER, &rst, sizeof(rst)) == 0);
     ::close(fd);
+}
+
+void cancel_import(int fd, ControlledPeer& reader, std::uint32_t stream) {
+    cancel_client(fd);
     CHECK(reader.next(net::MuxTag::Cancel).header.stream_id == stream);
 }
 
@@ -3351,7 +3362,7 @@ TEST_CASE("Router selects each model family and rejects incompatible worker hand
         router.stop();
     }
     SUBCASE("Family is part of each replica contract") {
-        const ControlledPeer* rejected = &conflict;
+        ControlledPeer* rejected = &conflict;
         SUBCASE("Same model, different family") {}
         SUBCASE("Unknown family") { rejected = &unknown; }
         SUBCASE("Explicit family constraint") {
@@ -3402,6 +3413,198 @@ TEST_CASE("PD max_tokens=1 without a prefill sample still waits for Decode") {
     REQUIRE(response.status == 200);
     CHECK(json::Doc::parse(response.body).ptr("/usage/completion_tokens").as_u64() == 1);
     router.stop();
+}
+
+TEST_CASE("Router releases a late prefill manifest after cancellation or timeout") {
+    using net::MuxTag;
+    ControlledPeer p("p", 11, ServingRole::PrefillOnly, "m");
+    ControlledPeer d("d", 21, ServingRole::DecodeOnly, "m");
+    auto cfg     = test_router_config();
+    bool timeout = false;
+    SUBCASE("Client disconnects") {}
+    SUBCASE("Prefill expires") {
+        cfg.upstream_timeout_ms = 100;
+        timeout                 = true;
+    }
+    router::RouterRuntime router(cfg);
+    router.start();
+    p.connect(router);
+    d.connect(router);
+    REQUIRE(wait_until([&] { return router.ready(); }));
+    const int fd      = start_import(router);
+    const auto stream = p.next(MuxTag::PrefillRequest).header.stream_id;
+    if (!timeout) cancel_client(fd);
+    REQUIRE(p.next(MuxTag::Cancel).header.stream_id == stream);
+    if (timeout) ::close(fd);
+    p.manifest(stream, {.export_lease_id = 42, .expires_in_ms = 10000});
+    CHECK(p.released() == 42);
+    router.stop();
+}
+
+TEST_CASE("A late bridge manifest returns the only slot after the router loses its client") {
+    using namespace std::chrono_literals;
+    using net::MuxTag;
+
+    struct BridgeBackend final : ScriptedCpuBackend {
+        BridgeBackend() : ScriptedCpuBackend("") {}
+
+        mutable std::atomic<bool> hold{false};
+        mutable std::promise<void> publishing;
+        std::promise<void> resume;
+        std::future<void> resumed = resume.get_future();
+
+        std::optional<model::PdInstanceLayout> pd_instance_layout() const override {
+            // Hold manifest serialization after Serve has finished the request.
+            if (hold.exchange(false)) {
+                publishing.set_value();
+                (void)resumed.wait_for(5s);
+            }
+            return std::nullopt;
+        }
+    } backend;
+
+    auto cfg = make_serve_cfg("p", 11, ServingRole::PrefillOnly, "m");
+    context::ContextSchema schema;
+    schema.model_id     = cfg.model_id;
+    schema.paged_tracks = {{"kv", context::TrackResidency::DeviceResident, 16, 0, 256, {}, 4096}};
+    schema.state_image  = context::StateImageSpec{
+        "tail", context::StatePersistence::HybridBoundedReplay, 16, 256, {}, 4096};
+    cfg.engine.model_spec.context_schema   = context::compile_schema(schema);
+    cfg.engine.model_spec.pd_handoff_mode  = model::PdHandoffMode::EncoderBridge;
+    cfg.engine.model_spec.bridge_row_bytes = 256;
+    cfg.engine.bridge_pool_slots           = 1;
+    serve::ServingRuntime p(cfg, backend,
+                            frontend::FrontendRegistry::instance().get("generic").create({}));
+    ControlledPeer d("d", 21, ServingRole::DecodeOnly, "m", "generic");
+    router::RouterRuntime router(test_router_config());
+    p.start();
+    router.start();
+    add_worker(router, "p", p.port(), ServingRole::PrefillOnly, "m");
+    d.connect(router, model::PdHandoffMode::EncoderBridge);
+    REQUIRE(wait_until([&] { return router.ready(); }));
+
+    backend.hold = true;
+    const int fd = start_import(router);
+    REQUIRE(backend.publishing.get_future().wait_for(3s) == std::future_status::ready);
+    REQUIRE(p.pd_stats().active_export_leases == 1);
+    cancel_client(fd);
+    REQUIRE(wait_until([&] {
+        return get_observation(router.port(), "/obs/snapshot")
+                   .ptr("/requests/cancelled")
+                   .as_u64() == 1;
+    }));
+    backend.resume.set_value();
+    REQUIRE(wait_until(
+        [&] { return p.export_leases_released() == 1 && p.pd_stats().active_export_leases == 0; }));
+
+    auto retry = std::async(std::launch::async, [&] {
+        return http_call(router.port(), "POST", "/v1/completions",
+                         R"({"model":"m","prompt":"next","max_tokens":1})");
+    });
+
+    const auto stream = d.next(MuxTag::DecodeImportRequest).header.stream_id;
+    d.reply(stream, MuxTag::Imported);
+    d.reply(stream, MuxTag::TokenChunk, serve::encode_mux_token_chunk({{'Y'}}));
+    d.reply(stream, MuxTag::StreamEnd, serve::encode_mux_stream_end({"length"}));
+    const auto reply = retry.get();
+    REQUIRE(reply.status == 200);
+    CHECK(json::Doc::parse(reply.body).ptr("/choices/0/text").as_string() == "Y");
+    CHECK(wait_until(
+        [&] { return p.export_leases_released() == 2 && p.pd_stats().active_export_leases == 0; }));
+    router.stop();
+    p.stop();
+}
+
+TEST_CASE("Decode disconnect before import discards the abandoned prefill output") {
+    using net::MuxTag;
+    bool thinking = false;
+    SUBCASE("Content") {}
+    SUBCASE("Reasoning") { thinking = true; }
+    for (const bool streaming : {false, true}) {
+        CAPTURE(streaming);
+        ControlledPeer p1("p1", 11, ServingRole::PrefillOnly, "m");
+        ControlledPeer p2("p2", 12, ServingRole::PrefillOnly, "m");
+        ControlledPeer d1("d1", 21, ServingRole::DecodeOnly, "m");
+        ControlledPeer d2("d2", 22, ServingRole::DecodeOnly, "m");
+        router::RouterRuntime router(test_router_config());
+        router.start();
+        for (auto peer : {&p1, &d1, &p2, &d2}) peer->connect(router);
+        REQUIRE(wait_until([&] { return router.ready(); }));
+        auto& routes = router.replica_router();
+        REQUIRE(routes.set_draining("p2", true));
+        REQUIRE(routes.set_draining("d2", true));
+        auto request = std::async(std::launch::async, [&] {
+            std::string body = R"({"model":"m","max_tokens":32,)";
+            body += thinking ? R"("enable_thinking":true,)" : R"("enable_thinking":false,)";
+            if (streaming) body += R"("stream":true,"stream_options":{"include_usage":true},)";
+            body += R"("messages":[{"role":"user","content":"Hi"}]})";
+            return http_call(router.port(), "POST", "/v1/chat/completions", body,
+                             "X-NInfer-Metrics: 1\r\n");
+        });
+
+        const auto first = p1.next(MuxTag::PrefillRequest);
+        p1.manifest(first.header.stream_id, {.export_lease_id      = 1,
+                                             .expires_in_ms        = 10000,
+                                             .first_token          = 'X',
+                                             .cached_prompt_tokens = 1});
+        (void)p1.next(MuxTag::BindLeasePeer);
+        const auto abandoned = d1.next(MuxTag::DecodeImportRequest);
+        REQUIRE(serve::decode_mux_decode_req(abandoned.payload).first_token == 'X');
+        REQUIRE(routes.set_draining("p1", true));
+        REQUIRE(routes.set_draining("p2", false));
+        REQUIRE(routes.set_draining("d2", false));
+        d1.disconnect();
+        const auto dead = serve::decode_mux_disconnect(p1.next(MuxTag::DisconnectPeer).payload);
+        CHECK(dead.active_lease_ids == std::vector<std::uint64_t>{1});
+
+        const auto second = p2.next(MuxTag::PrefillRequest);
+        p2.manifest(second.header.stream_id,
+                    {.export_lease_id = 2, .expires_in_ms = 10000, .first_token = 'R'});
+        (void)p2.next(MuxTag::BindLeasePeer);
+        const auto imported = d2.next(MuxTag::DecodeImportRequest);
+        REQUIRE(serve::decode_mux_decode_req(imported.payload).first_token == 'R');
+        const auto stream = imported.header.stream_id;
+        d2.reply(stream, MuxTag::Imported);
+        CHECK(p2.released() == 2);
+        const std::string_view tail = thinking ? "</think>OK" : "OK";
+        const auto rounds           = static_cast<std::uint32_t>(tail.size());
+        serve::MuxTokenChunk chunk;
+        for (char ch : tail) chunk.tokens.push_back(ch);
+        d2.reply(stream, MuxTag::TokenChunk, serve::encode_mux_token_chunk(chunk));
+        serve::MuxStreamEnd end{"stop"};
+        end.exec_stats = obs::MuxRequestExecStats{.decode_rounds = rounds};
+        d2.reply(stream, MuxTag::StreamEnd, serve::encode_mux_stream_end(end));
+
+        const auto response = request.get();
+        INFO(response.body);
+        REQUIRE(response.status == 200);
+        const auto doc = streaming ? stream_metrics(response) : json::Doc::parse(response.body);
+        const auto reasoning = thinking ? "R" : "";
+        const auto content   = thinking ? "OK" : "ROK";
+        if (streaming) {
+            const auto output = parse_chat_sse(response.body);
+            CHECK(output.saw_done);
+            CHECK(output.reasoning == reasoning);
+            CHECK(output.content == content);
+        } else {
+            CHECK(doc.ptr("/choices/0/message/reasoning_content").try_string().value_or("") ==
+                  reasoning);
+            CHECK(doc.ptr("/choices/0/message/content").as_string() == content);
+        }
+        const auto reasoning_tokens = doc.ptr("/usage/completion_tokens_details/reasoning_tokens");
+        CHECK(reasoning_tokens.try_u64().value_or(0) == (thinking ? 1U : 0U));
+        CHECK(doc.ptr("/usage/completion_tokens").as_u64() == 1 + rounds);
+        const auto metrics = doc.ptr("/ninfer_metrics");
+        CHECK(metrics.at("prefill_retries").as_u64() == 1);
+        CHECK(metrics.at("prefill_instance_id").as_string() == "p2");
+        CHECK(metrics.at("decode_instance_id").as_string() == "d2");
+        CHECK(metrics.at("cached_prompt_tokens").as_u64() == 0);
+        CHECK(metrics.at("reasoning_tokens").as_u64() == (thinking ? 1U : 0U));
+        CHECK(metrics.at("completion_tokens").as_u64() == 1 + rounds);
+        CHECK(metrics.at("committed_decode_tokens").as_u64() == rounds);
+        CHECK(metrics.at("decode_rounds").as_u64() == rounds);
+        router.stop();
+    }
 }
 
 TEST_CASE("Router disconnect groups colliding leases by exporter and retains cancelled readers") {
@@ -3520,7 +3723,8 @@ TEST_CASE("Decode retry consumes the original lease budget and refuses expired e
     CHECK(initial.get().status == 504);
     CHECK(p.released() == 1);
     auto retry = std::async(std::launch::async, request);
-    p.export_lease(2, 1000);
+    p.manifest(p.next(net::MuxTag::PrefillRequest).header.stream_id,
+               {.export_lease_id = 2, .expires_in_ms = 1000, .first_token = 'A'});
     (void)p.next(net::MuxTag::BindLeasePeer);
     auto first        = d1.next(net::MuxTag::DecodeImportRequest);
     const auto budget = serve::decode_mux_decode_req(first.payload).lease_expires_in_ms;
@@ -3536,7 +3740,9 @@ TEST_CASE("Decode retry consumes the original lease budget and refuses expired e
     CHECK(remaining + 35 < budget);
     d2.reply(next.header.stream_id, net::MuxTag::Imported);
     d2.reply(next.header.stream_id, net::MuxTag::StreamEnd, serve::encode_mux_stream_end({"stop"}));
-    CHECK(retry.get().status == 200);
+    const auto response = retry.get();
+    REQUIRE(response.status == 200);
+    CHECK(json::Doc::parse(response.body).ptr("/choices/0/text").as_string() == "A");
     CHECK(p.released() == 2);
     auto expired = std::async(std::launch::async, request);
     p.export_lease(3, 100);

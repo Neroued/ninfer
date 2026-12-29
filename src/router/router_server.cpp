@@ -682,6 +682,17 @@ struct RouterRuntime::Impl {
         imports.erase(it);
     }
 
+    // Prefill can publish an unbound export while Cancel is in flight. No reader
+    // was dispatched for this manifest, so its sender can retire it immediately.
+    void release_unmatched_manifest(const std::shared_ptr<WorkerPeer>& peer,
+                                    const net::MuxFrame& frame) {
+        if (frame.header.tag != net::MuxTag::PrefillManifest || !peer) return;
+        try {
+            const auto mf = serve::decode_mux_prefill_manifest(frame.payload);
+            if (mf.export_lease_id != 0U) send_or_enqueue_lease_release(peer, mf.export_lease_id);
+        } catch (...) {}
+    }
+
     void expire_detached(std::uint64_t now_ns) {
         if (now_ns < next_detached_expiry) return;
         next_detached_expiry = std::numeric_limits<std::uint64_t>::max();
@@ -2180,13 +2191,26 @@ struct RouterRuntime::Impl {
         ++s->trace.record.prefill_retries;
         prefill_retries_total.fetch_add(1, std::memory_order_relaxed);
         failovers_total.fetch_add(1, std::memory_order_relaxed);
-        s->decision           = next_dec;
-        s->manifest           = {};
-        s->last_heartbeat_ns    = 0;
-        s->prompt_tok_n         = static_cast<std::uint32_t>(s->prepared.token_ids.size());
-        s->cached_prompt_tokens = 0;
-        s->lease_reserved     = false;
-        s->lease_deadline_ns  = 0;
+        s->decision                    = next_dec;
+        s->manifest                    = {};
+        s->last_heartbeat_ns           = 0;
+        s->prompt_tok_n                = static_cast<std::uint32_t>(s->prepared.token_ids.size());
+        s->cached_prompt_tokens        = 0;
+        s->lease_reserved              = false;
+        s->lease_deadline_ns           = 0;
+        s->import_start_ns             = 0;
+        s->trace.record.pd_transfer_ns = 0;
+        s->end_stats.reset();
+        // The abandoned first token has already advanced the decoder before Imported.
+        s->first_deltas.clear();
+        s->pending_stream_logprobs.clear();
+        s->token_logprobs.clear();
+        if (!s->count_only) {
+            if (s->binding && s->binding->fe)
+                s->decoder = s->binding->fe->create_output_decoder(s->creq, &s->prepared);
+            s->effective_output =
+                output_capacity(s->creq, s->prepared, s->max_context, s->prompt_tok_n);
+        }
         dispatch_phase1(s, now_ns);
         return true;
     }
@@ -2310,12 +2334,14 @@ struct RouterRuntime::Impl {
         dispatch_phase1(s, now_ns);
     }
 
-    void handle_worker_frame_delivery(std::uint64_t session_id, net::MuxFrame& frame,
+    void handle_worker_frame_delivery(const std::shared_ptr<WorkerPeer>& peer,
+                                      std::uint64_t session_id, net::MuxFrame& frame,
                                       std::uint64_t now_ns, std::uint64_t received_ns) {
         const SessionStreamKey key{session_id, frame.header.stream_id};
         const auto sit = stream_to_req.find(key);
         if (sit == stream_to_req.end()) {
             finish_detached(key, frame.header.tag);
+            release_unmatched_manifest(peer, frame);
             return;
         }
         const std::uint64_t rseq = sit->second;
@@ -2323,7 +2349,10 @@ struct RouterRuntime::Impl {
             stream_to_req.erase(sit);
         }
         const auto ait = active_sessions.find(rseq);
-        if (ait == active_sessions.end()) return;
+        if (ait == active_sessions.end()) {
+            release_unmatched_manifest(peer, frame);
+            return;
+        }
         auto s              = ait->second;
         s->last_activity_ns = now_ns;
 
@@ -2374,6 +2403,7 @@ struct RouterRuntime::Impl {
         }
 
         if (s->count_only && frame.header.tag != net::MuxTag::StreamEnd) {
+            release_unmatched_manifest(peer, frame);
             fail_session(s, 502, "protocol_error", "unexpected token count response", true);
             return;
         }
@@ -2398,7 +2428,10 @@ struct RouterRuntime::Impl {
             return;
         }
         if (frame.header.tag == net::MuxTag::PrefillManifest) {
-            if (s->phase != RoutedRequestSession::Phase::WaitingPrefill) return;
+            if (s->phase != RoutedRequestSession::Phase::WaitingPrefill) {
+                release_unmatched_manifest(peer, frame);
+                return;
+            }
             s->active_mux_sess.reset();
             s->active_mux_sess_id = 0;
             s->active_stream_id   = 0;
@@ -2420,6 +2453,11 @@ struct RouterRuntime::Impl {
                 replica_router.reserve_export_lease(s->decision.prefill_slot,
                                                     s->manifest.export_seq);
                 s->lease_reserved = true;
+            }
+            if (s->stream->is_cancelled()) {
+                complete_and_erase_session(s, Outcome::Cancelled,
+                                           /*allow_normal_lease_release=*/true);
+                return;
             }
             if (!s->manifest.hit_eos && s->prepared.has_multimodal() &&
                 s->manifest.expanded_prompt_tokens.empty()) {
@@ -2671,7 +2709,8 @@ struct RouterRuntime::Impl {
                     if (ev.sess) handle_start_session(ev.sess, now_ns);
                     break;
                 case DeliveryEvent::Kind::WorkerFrame:
-                    handle_worker_frame_delivery(ev.session_id, ev.frame, now_ns, ev.received_ns);
+                    handle_worker_frame_delivery(ev.peer, ev.session_id, ev.frame, now_ns,
+                                                 ev.received_ns);
                     break;
                 case DeliveryEvent::Kind::WorkerDead: {
                     if (!ev.was_present || !ev.peer->binding) break;

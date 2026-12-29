@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ninfer/context/store.h"
+#include "ninfer/obs/types.h"
 #include "ninfer/frontend/frontend.h"
 #include "ninfer/hash.h"
 #include "ninfer/media_placeholder.h"
@@ -86,6 +87,7 @@ struct MuxPrefillManifest {
     std::uint64_t export_seq           = 0;
     // Authoritative expanded prompt token count (populated even on immediate hit_eos).
     std::uint32_t expanded_prompt_token_count = 0;
+    std::optional<obs::MuxRequestExecStats> exec_stats{};
 };
 
 struct MuxDecodeRequest {
@@ -140,6 +142,7 @@ struct MuxStreamEnd {
     std::uint32_t prompt_tokens        = 0;
     std::uint32_t completion_tokens    = 0;
     std::uint32_t cached_prompt_tokens = 0;
+    std::optional<obs::MuxRequestExecStats> exec_stats{};
 };
 
 struct MuxErrorPayload {
@@ -231,14 +234,41 @@ struct MuxHello {
     bool supports_exact_swa                = true;
     model::PdHandoffMode pd_handoff_mode   = model::PdHandoffMode::FullState;
     std::uint32_t extra_decode_tail_tokens = 0;
+    obs::WorkerStaticInfo static_info{};
 };
 
 // The optional trailing prefill_ms_per_token follows all dispatch acknowledgements.
-// Workers without a measurement and older frames both yield zero.
+// Workers without a measurement yield zero.
 struct MuxTelemetryDelta {
     router::ReplicaTelemetry telemetry{};
     // Consumed on publication, never stored in cluster snapshots.
     std::vector<router::PrefillDispatch> acked_prefill_dispatches{};
+    obs::WorkerTelemetryRollup rollup{};
+};
+
+enum class MuxObsQueryKind : std::uint8_t {
+    Info,
+    Snapshot,
+    SnapshotCompact,
+    Requests,
+    EventsRecent,
+};
+
+struct MuxObsQueryReq {
+    std::uint64_t query_id = 0;
+    MuxObsQueryKind kind   = MuxObsQueryKind::Info;
+    std::string query_string{};
+};
+
+struct MuxObsQueryResp {
+    std::uint64_t query_id   = 0;
+    std::int32_t http_status = 200;
+    std::string body{};
+};
+
+struct MuxSetStepTiming {
+    std::uint64_t query_id = 0;
+    bool enabled           = false;
 };
 
 struct MuxPrefixDeltaBatch {
@@ -298,5 +328,14 @@ struct MuxDrainNotice {
 
 [[nodiscard]] std::vector<std::byte> encode_mux_pd_connect_resp(const MuxPdConnectResp& m);
 [[nodiscard]] MuxPdConnectResp decode_mux_pd_connect_resp(std::span<const std::byte> data);
+
+[[nodiscard]] std::vector<std::byte> encode_mux_obs_query_req(const MuxObsQueryReq& m);
+[[nodiscard]] MuxObsQueryReq decode_mux_obs_query_req(std::span<const std::byte> data);
+
+[[nodiscard]] std::vector<std::byte> encode_mux_obs_query_resp(const MuxObsQueryResp& m);
+[[nodiscard]] MuxObsQueryResp decode_mux_obs_query_resp(std::span<const std::byte> data);
+
+[[nodiscard]] std::vector<std::byte> encode_mux_set_step_timing(const MuxSetStepTiming& m);
+[[nodiscard]] MuxSetStepTiming decode_mux_set_step_timing(std::span<const std::byte> data);
 
 } // namespace ninfer::serve

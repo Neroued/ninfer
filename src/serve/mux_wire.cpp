@@ -1,6 +1,7 @@
 #include "ninfer/serve/mux_wire.h"
 #include "ninfer/protocol/codec.h"
 
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 
@@ -154,6 +155,17 @@ public:
             }
         }
     }
+
+    void field(bool v) { u8(v ? 1U : 0U); }
+
+    void field(std::uint32_t v) { u32(v); }
+
+    void field(std::uint64_t v) { u64(v); }
+
+    void field(double v) { f64(v); }
+
+    void field(const std::string& v) { str(v); }
+
     std::vector<std::byte> take() { return std::move(buf_); }
 
 private:
@@ -266,6 +278,25 @@ public:
         for (std::uint32_t i = 0; i < n; ++i) out.push_back(u64());
         return out;
     }
+
+    void field(bool& v) {
+        const auto flag = u8();
+        if (flag > 1U) throw std::invalid_argument("mux_wire: invalid boolean");
+        v = flag != 0;
+    }
+
+    void field(std::uint32_t& v) { v = u32(); }
+
+    void field(std::uint64_t& v) { v = u64(); }
+
+    void field(double& v) { v = f64(); }
+
+    void field(std::string& v) { v = str(); }
+
+    void require_end() const {
+        if (has_more()) throw std::invalid_argument("mux_wire: trailing bytes");
+    }
+
     [[nodiscard]] bool has_more() const noexcept { return pos_ < data_.size(); }
     std::vector<text::ByteSpan> literal_spans() {
         const std::uint32_t n = u32();
@@ -444,6 +475,128 @@ void read_media_boundaries(BinReader& r, Request& m) {
     }
 }
 
+// One field order for both directions. The wire never contains C++ padding.
+template <class IO, class T>
+void worker_static_info(IO& io, T& v) {
+    io.field(v.version);
+    io.field(v.architecture);
+    io.field(v.topology.world_size);
+    io.field(v.topology.dp);
+    io.field(v.topology.pp);
+    io.field(v.topology.pcp);
+    io.field(v.topology.tp);
+    io.field(v.topology.dcp);
+    io.field(v.topology.kv_cp);
+    io.field(v.topology.sp);
+    io.field(v.topology.ep);
+    io.field(v.topology.etp);
+    io.field(v.topology.vocab_tp);
+    io.field(v.topology.coupled_ep_domain_id);
+    io.field(v.hardware.device_name);
+    io.field(v.hardware.device_total_bytes);
+    io.field(v.hardware.unified_memory);
+    io.field(v.memory.device_arena_bytes);
+    io.field(v.memory.host_arena_bytes);
+    io.field(v.memory.kv_tokens_total_peak);
+    io.field(v.memory.kv_tokens_total_at_max_batch);
+    io.field(v.features.kv_quant);
+    io.field(v.features.speculative_mode);
+    io.field(v.features.draft_tokens);
+    io.field(v.features.graph_enabled);
+    io.field(v.features.prefix_cache);
+    io.field(v.features.vision);
+    io.field(v.features.eplb);
+    io.field(v.features.pd_enabled);
+}
+
+template <class IO, class T>
+void worker_rollup(IO& io, T& v) {
+    io.field(v.computed_prefill_tokens);
+    io.field(v.reused_prompt_tokens);
+    io.field(v.committed_decode_tokens);
+    io.field(v.decode_steps);
+    io.field(v.decode_row_rounds);
+    io.field(v.decode_busy_ns);
+    io.field(v.spec_drafts_proposed);
+    io.field(v.spec_drafts_accepted);
+    io.field(v.spec_row_rounds);
+    io.field(v.preemptions);
+    io.field(v.device_usable_bytes);
+    io.field(v.device_live_bytes);
+    io.field(v.device_avail_bytes);
+    io.field(v.device_pinned_bytes);
+    io.field(v.device_evictable_bytes);
+    io.field(v.device_retiring_bytes);
+    io.field(v.device_quarantined_bytes);
+    io.field(v.host_usable_bytes);
+    io.field(v.host_live_bytes);
+    io.field(v.host_avail_bytes);
+    io.field(v.host_pinned_bytes);
+    io.field(v.host_evictable_bytes);
+    io.field(v.host_retiring_bytes);
+    io.field(v.host_quarantined_bytes);
+    io.field(v.graph_body_hits);
+    io.field(v.graph_body_misses);
+    io.field(v.prefilling_requests);
+    io.field(v.decoding_requests);
+    io.field(v.queued_requests);
+    io.field(v.promoting_requests);
+    io.field(v.pd_imports_completed);
+    io.field(v.pd_imports_failed);
+    io.field(v.pd_bytes_imported);
+    io.field(v.eplb_plans_committed);
+    io.field(v.eplb_last_drift_cosine);
+}
+
+// The common payload is exactly 48 bytes, with full-width ns and token counts.
+// Long fallback runs and large deployments can widen the four small counters
+// without truncating a request or imposing a scheduling limit.
+enum class ExecEncoding : std::uint8_t { Absent, Compact, Wide };
+
+void write_exec_stats(BinWriter& w, const std::optional<obs::MuxRequestExecStats>& stats) {
+    if (!stats) {
+        w.u8(static_cast<std::uint8_t>(ExecEncoding::Absent));
+        return;
+    }
+    const auto& v    = *stats;
+    const auto small = {v.replica_id, v.fallback_steps, v.preemptions, v.host_restores};
+    const bool wide  = std::ranges::any_of(small, [](auto n) { return n > UINT8_MAX; });
+    w.u8(static_cast<std::uint8_t>(wide ? ExecEncoding::Wide : ExecEncoding::Compact));
+    w.u32(v.computed_prefill_tokens);
+    w.u64(v.queue_ns);
+    w.u64(v.prefill_ns);
+    w.u64(v.decode_ns);
+    w.u32(v.decode_rounds);
+    w.u32(v.spec_rounds);
+    w.u32(v.drafted);
+    w.u32(v.accepted);
+    for (auto n : small) {
+        if (wide)
+            w.u32(n);
+        else
+            w.u8(static_cast<std::uint8_t>(n));
+    }
+}
+
+std::optional<obs::MuxRequestExecStats> read_exec_stats(BinReader& r) {
+    const auto encoding = static_cast<ExecEncoding>(r.u8());
+    if (encoding == ExecEncoding::Absent) return std::nullopt;
+    if (encoding > ExecEncoding::Wide)
+        throw std::invalid_argument("mux_wire: invalid stats encoding");
+    obs::MuxRequestExecStats v;
+    v.computed_prefill_tokens = r.u32();
+    v.queue_ns                = r.u64();
+    v.prefill_ns              = r.u64();
+    v.decode_ns               = r.u64();
+    v.decode_rounds           = r.u32();
+    v.spec_rounds             = r.u32();
+    v.drafted                 = r.u32();
+    v.accepted                = r.u32();
+    for (auto* n : {&v.replica_id, &v.fallback_steps, &v.preemptions, &v.host_restores})
+        *n = encoding == ExecEncoding::Wide ? r.u32() : r.u8();
+    return v;
+}
+
 } // namespace
 
 std::vector<std::byte> encode_mux_prefill_req(const MuxPrefillRequest& m) {
@@ -533,6 +686,7 @@ std::vector<std::byte> encode_mux_prefill_manifest(const MuxPrefillManifest& m) 
     w.u8(m.has_draft_context ? 1U : 0U);
     w.u32(m.src_replica_id);
     w.u64(m.export_seq);
+    write_exec_stats(w, m.exec_stats);
     w.u32(m.expanded_prompt_token_count);
     return w.take();
 }
@@ -557,8 +711,10 @@ MuxPrefillManifest decode_mux_prefill_manifest(std::span<const std::byte> data) 
     m.first_token_logprob = r.opt_logprob();
     m.has_draft_context   = r.u8() != 0;
     m.src_replica_id      = r.u32();
-    if (r.has_more()) m.export_seq = r.u64();
+    m.export_seq          = r.u64();
+    m.exec_stats          = read_exec_stats(r);
     if (r.has_more()) m.expanded_prompt_token_count = r.u32();
+    r.require_end();
     return m;
 }
 
@@ -672,6 +828,7 @@ std::vector<std::byte> encode_mux_stream_end(const MuxStreamEnd& m) {
     w.u32(m.prompt_tokens);
     w.u32(m.completion_tokens);
     w.u32(m.cached_prompt_tokens);
+    write_exec_stats(w, m.exec_stats);
     return w.take();
 }
 
@@ -681,7 +838,9 @@ MuxStreamEnd decode_mux_stream_end(std::span<const std::byte> data) {
     m.finish_reason     = r.str();
     m.prompt_tokens     = r.u32();
     m.completion_tokens = r.u32();
-    if (r.has_more()) m.cached_prompt_tokens = r.u32();
+    m.cached_prompt_tokens = r.u32();
+    m.exec_stats           = read_exec_stats(r);
+    r.require_end();
     return m;
 }
 
@@ -774,11 +933,8 @@ model::SamplingConfig resolve_sampling(const protocol::SamplingParams& p,
     return s;
 }
 
-constexpr std::uint32_t kMuxHelloVersion = 3;
-
 std::vector<std::byte> encode_mux_hello(const MuxHello& m) {
     BinWriter w;
-    w.u32(kMuxHelloVersion);
     w.str(m.frontend_family);
     w.str(m.instance_id);
     w.u64(m.numeric_instance_id);
@@ -821,18 +977,19 @@ std::vector<std::byte> encode_mux_hello(const MuxHello& m) {
     w.u8(m.supports_exact_swa);
     w.u8(static_cast<std::uint8_t>(m.pd_handoff_mode));
     w.u32(m.extra_decode_tail_tokens);
+    worker_static_info(w, m.static_info);
     return w.take();
 }
 
 MuxHello decode_mux_hello(std::span<const std::byte> data) {
     BinReader r(data);
-    if (r.u32() != kMuxHelloVersion) throw std::invalid_argument("mux_wire: incompatible hello");
     MuxHello m;
     m.frontend_family = r.str();
     m.instance_id          = r.str();
     m.numeric_instance_id  = r.u64();
     m.incarnation_epoch    = r.u64();
     m.role                 = static_cast<ServingRole>(r.u8());
+    if (m.role > ServingRole::DecodeOnly) throw std::invalid_argument("mux_wire: invalid role");
     m.model_id             = r.str();
     m.kv_abi_fingerprint   = r.h128();
     m.locality.node_id     = r.u32();
@@ -860,7 +1017,7 @@ MuxHello decode_mux_hello(std::span<const std::byte> data) {
         p.frequency_penalty = r.f32();
         return p;
     };
-    m.sampling_defaults.has_presets  = (r.u8() != 0U);
+    r.field(m.sampling_defaults.has_presets);
     m.sampling_defaults.thinking     = read_preset();
     m.sampling_defaults.non_thinking = read_preset();
     m.vocab_size                     = r.u32();
@@ -872,11 +1029,13 @@ MuxHello decode_mux_hello(std::span<const std::byte> data) {
     m.logical_abi_fingerprint = r.h128();
     m.kv_bytes_per_block      = r.u64();
     m.state_bytes             = r.u64();
-    m.supports_exact_swa      = r.u8() != 0;
+    r.field(m.supports_exact_swa);
     m.pd_handoff_mode         = static_cast<model::PdHandoffMode>(r.u8());
     if (m.pd_handoff_mode > model::PdHandoffMode::EncoderBridge)
         throw std::invalid_argument("Invalid PD handoff mode");
     m.extra_decode_tail_tokens = r.u32();
+    worker_static_info(r, m.static_info);
+    r.require_end();
     return m;
 }
 
@@ -898,6 +1057,7 @@ std::vector<std::byte> encode_mux_telemetry(const MuxTelemetryDelta& m) {
     w.u64(t.device_evictable_bytes);
     w.f64(t.peak_kv_utilization);
     w.f64(t.decode_step_ms);
+    worker_rollup(w, m.rollup);
     w.u64(t.sample_seq);
     w.u64(t.acked_export_seq);
     w.u32(static_cast<std::uint32_t>(m.acked_prefill_dispatches.size()));
@@ -928,6 +1088,7 @@ MuxTelemetryDelta decode_mux_telemetry(std::span<const std::byte> data) {
     t.device_evictable_bytes  = static_cast<std::size_t>(r.u64());
     t.peak_kv_utilization     = r.f64();
     t.decode_step_ms          = r.f64();
+    worker_rollup(r, m.rollup);
     if (r.has_more()) {
         t.sample_seq       = r.u64();
         t.acked_export_seq = r.u64();
@@ -938,6 +1099,7 @@ MuxTelemetryDelta decode_mux_telemetry(std::span<const std::byte> data) {
             m.acked_prefill_dispatches.push_back({r.u64(), r.u64()});
     }
     if (r.has_more()) t.prefill_ms_per_token = r.f64();
+    r.require_end();
     return m;
 }
 
@@ -1088,6 +1250,60 @@ MuxPdConnectResp decode_mux_pd_connect_resp(std::span<const std::byte> data) {
         e.blob     = r.blob();
         m.entries.push_back(std::move(e));
     }
+    return m;
+}
+
+std::vector<std::byte> encode_mux_obs_query_req(const MuxObsQueryReq& m) {
+    BinWriter w;
+    w.u64(m.query_id);
+    w.u8(static_cast<std::uint8_t>(m.kind));
+    w.str(m.query_string);
+    return w.take();
+}
+
+MuxObsQueryReq decode_mux_obs_query_req(std::span<const std::byte> data) {
+    BinReader r(data);
+    MuxObsQueryReq m;
+    m.query_id = r.u64();
+    m.kind     = static_cast<MuxObsQueryKind>(r.u8());
+    if (m.kind > MuxObsQueryKind::EventsRecent)
+        throw std::invalid_argument("mux_wire: invalid observation query kind");
+    m.query_string = r.str();
+    r.require_end();
+    return m;
+}
+
+std::vector<std::byte> encode_mux_obs_query_resp(const MuxObsQueryResp& m) {
+    BinWriter w;
+    w.u64(m.query_id);
+    w.i32(m.http_status);
+    w.str(m.body);
+    return w.take();
+}
+
+MuxObsQueryResp decode_mux_obs_query_resp(std::span<const std::byte> data) {
+    BinReader r(data);
+    MuxObsQueryResp m;
+    m.query_id    = r.u64();
+    m.http_status = r.i32();
+    m.body        = r.str();
+    r.require_end();
+    return m;
+}
+
+std::vector<std::byte> encode_mux_set_step_timing(const MuxSetStepTiming& m) {
+    BinWriter w;
+    w.u64(m.query_id);
+    w.field(m.enabled);
+    return w.take();
+}
+
+MuxSetStepTiming decode_mux_set_step_timing(std::span<const std::byte> data) {
+    BinReader r(data);
+    MuxSetStepTiming m;
+    m.query_id = r.u64();
+    r.field(m.enabled);
+    r.require_end();
     return m;
 }
 

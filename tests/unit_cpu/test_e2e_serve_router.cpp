@@ -2723,6 +2723,90 @@ TEST_CASE("Router binds prompt, input count, output codec and defaults to each l
     router.stop();
 }
 
+TEST_CASE("Mux observation inventory, rollup and compact request stats survive transport") {
+    serve::MuxHello hello;
+    auto& info        = hello.static_info;
+    info.version      = "build-7";
+    info.architecture = "sample";
+    info.topology     = {32, 4, 2, 2, 4, 2, 4, 2, 8, 2, 16, 7};
+    info.hardware     = {"accelerator", 1ULL << 38, true};
+    info.memory       = {1ULL << 35, 1ULL << 36, 512000, 480000};
+    info.features     = {"fp8", "draft", 5, true, false, true, false, true};
+    auto wire         = serve::encode_mux_hello(hello);
+    CHECK(serve::decode_mux_hello(wire).static_info == info);
+    wire.push_back(std::byte{1});
+    CHECK_THROWS((void)serve::decode_mux_hello(wire));
+
+    serve::MuxTelemetryDelta delta;
+    auto& r                    = delta.rollup;
+    r.computed_prefill_tokens  = 1ULL << 44;
+    r.decode_steps             = 7;
+    r.decode_row_rounds        = 28;
+    r.spec_row_rounds          = 21;
+    r.device_pinned_bytes      = 11;
+    r.device_quarantined_bytes = 12;
+    r.host_evictable_bytes     = 13;
+    r.graph_body_hits          = 14;
+    r.pd_bytes_imported        = 1ULL << 35;
+    r.decoding_requests        = 4;
+    r.eplb_plans_committed     = 32;
+    r.eplb_last_drift_cosine   = 0.625;
+    CHECK(serve::decode_mux_telemetry(serve::encode_mux_telemetry(delta)).rollup == r);
+
+    serve::MuxPrefillManifest manifest;
+    serve::MuxStreamEnd end;
+    auto empty = serve::encode_mux_stream_end(end);
+    CHECK_FALSE(serve::decode_mux_stream_end(empty).exec_stats.has_value());
+    obs::MuxRequestExecStats stats{
+        7, 32768, 123, 8'000'000'000ULL, 300'000'000'000ULL, 60000, 58000, 100000, 57000, 13, 2, 1};
+    for (const auto fallback : {13U, 2000U}) {
+        stats.fallback_steps = fallback;
+        manifest.exec_stats  = stats;
+        end.exec_stats       = stats;
+        wire                 = serve::encode_mux_prefill_manifest(manifest);
+        CHECK(serve::decode_mux_prefill_manifest(wire).exec_stats == stats);
+        wire = serve::encode_mux_stream_end(end);
+        if (fallback == 13) CHECK(wire.size() == empty.size() + 48);
+        CHECK(serve::decode_mux_stream_end(wire).exec_stats == stats);
+        wire.pop_back();
+        CHECK_THROWS((void)serve::decode_mux_stream_end(wire));
+    }
+}
+
+TEST_CASE("Mux observation controls validate query kind, booleans and frame boundaries") {
+    using Kind    = serve::MuxObsQueryKind;
+    const auto id = 1ULL << 36;
+    for (auto kind :
+         {Kind::Info, Kind::Snapshot, Kind::SnapshotCompact, Kind::Requests, Kind::EventsRecent}) {
+        const serve::MuxObsQueryReq req{id, kind, "limit=25&since_seq=4"};
+        auto wire     = serve::encode_mux_obs_query_req(req);
+        auto restored = serve::decode_mux_obs_query_req(wire);
+        CHECK(restored.query_id == id);
+        CHECK(restored.kind == kind);
+        CHECK(restored.query_string == req.query_string);
+        wire.pop_back();
+        CHECK_THROWS((void)serve::decode_mux_obs_query_req(wire));
+    }
+    const auto invalid = serve::encode_mux_obs_query_req({id, static_cast<Kind>(255)});
+    CHECK_THROWS((void)serve::decode_mux_obs_query_req(invalid));
+    const serve::MuxObsQueryResp response{id, 503, R"({"ready":false})"};
+    auto wire           = serve::encode_mux_obs_query_resp(response);
+    const auto restored = serve::decode_mux_obs_query_resp(wire);
+    CHECK(restored.query_id == id);
+    CHECK(restored.http_status == 503);
+    CHECK(restored.body == response.body);
+    wire.push_back(std::byte{});
+    CHECK_THROWS((void)serve::decode_mux_obs_query_resp(wire));
+    for (const bool enabled : {false, true}) {
+        wire              = serve::encode_mux_set_step_timing({id, enabled});
+        const auto toggle = serve::decode_mux_set_step_timing(wire);
+        CHECK(toggle.query_id == id);
+        CHECK(toggle.enabled == enabled);
+        wire.back() = std::byte{2};
+        CHECK_THROWS((void)serve::decode_mux_set_step_timing(wire));
+    }
+}
+
 TEST_CASE("Mux handshake, dispatch and lease fields round trip and reject truncated requests") {
     serve::MuxHello hello;
     hello.frontend_family = "generic";

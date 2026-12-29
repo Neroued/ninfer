@@ -1488,4 +1488,172 @@ TEST_CASE("CSA2 compressor contract edges: Batched T>6 reject, empty ragged CoW,
         CHECK(err.max_abs < 0.004);
     }
 }
+
+TEST_CASE("CSA2 pipeline parent_kernel single-split wide candidate block_bw (2048 < bw < 4096) & poisoned workspace") {
+    DeviceContext dev(0);
+    const auto e      = dev.execution_view();
+    const auto stream = cuda_stream_of(e);
+    int sm_count      = 48;
+    CUDA_CHECK(cudaDeviceGetAttribute(&sm_count, cudaDevAttrMultiProcessorCount, 0));
+
+    // Exact production trigger on GB10 (SM=48): multi-seq ragged prefill with b.b > 1 and
+    // b.n >= sms * 16 (768) forces pipeline_kernel with a.splits == 1 at L20 (candidates_out != nullptr).
+    // At L = 32970 with cp = 2 (ratio = 1), local block count is ~2061 (2048 < part.bw < 4096),
+    // where parent_kernel MUST read candidates[0..part.bw-1] contiguously (padded == false)
+    // instead of jumping to candidates[4096..] (next query's leaf / uninitialized a.parents).
+    const int n_seqs  = 14;
+    const int per_seq = std::max(60, (sm_count * 16 + n_seqs - 1) / n_seqs);
+    const int total_q = n_seqs * per_seq; // >= sms * 16 => direct == false, a.splits == 1
+    constexpr int kL  = 32970;            // blocks = 4122, per-rank ~2061 in (2048, 4096)
+    const auto f      = Csa2KvFormat::native_fp4_fp8();
+    const int pt      = int(f.page_tokens);
+
+    Csa2IndexerGeometry g{};
+    g.compress_ratio = 1;
+    g.score_scale    = 0.0F;
+
+    Pool m;
+    // Reuse 2 physical pages across the 32970-token prefix (page 0: high score, page 1: low score).
+    std::vector<double> hi_k(128, 2.0), lo_k(128, 0.25);
+    const int total_gpages = (kL + pt - 1) / pt;
+
+    std::vector<int> h_cu(n_seqs + 1, 0);
+    std::vector<int> h_rows(n_seqs, 0);
+    std::vector<int> h_pos(total_q, 0);
+    for (int s = 0; s < n_seqs; ++s) {
+        h_cu[s + 1] = (s + 1) * per_seq;
+        for (int j = 0; j < per_seq; ++j) {
+            h_pos[s * per_seq + j] = kL - per_seq + j;
+        }
+    }
+    RaggedBatchView rb{m.ints(h_cu), m.ints(h_rows), m.ints(h_pos), n_seqs, total_q, per_seq};
+    auto d_q = m.bf({128, 32, total_q}, std::vector<double>(size_t(total_q) * 4096, 1.0));
+    auto d_w = m.put(DType::FP32, {32, total_q}, std::vector<float>(size_t(total_q) * 32, 1.0F));
+
+    const std::size_t ws_bytes = csa2_sparse_indexer_ragged_workspace_capacity_bytes(
+        g, f.index_k_quant, 1, total_q, 1, n_seqs, sm_count);
+    auto ws_span = m.alloc(ws_bytes);
+
+    // Poison the entire workspace with 0xffe81234e8123456ULL:
+    //   - upper 32 bits 0xffe81234 look like a massive positive score (beats real scores!)
+    //   - lower 32 bits ~0xe8123456 = 0x17edcba9 (positive int whose id*8 overflows signed int < 0!)
+    // Any out-of-bounds read into uninitialized a.parents will inject 0x17edcba9 into cand_blocks
+    // and immediately trigger illegal address in downstream filtered L24 indexer!
+    {
+        std::vector<Key> poison(ws_bytes / sizeof(Key), 0xffe81234e8123456ULL);
+        h2d_sync(ws_span.data, poison.data(), poison.size() * sizeof(Key));
+    }
+    WorkspaceArena ws(ws_span);
+
+    Csa2CandidateBlockSelection cand{
+        m.make(DType::I32, {2048, total_q}),
+        m.make(DType::I32, {total_q}),
+        m.make(DType::U64, {2048, total_q})};
+    Csa2IndexerSelection out{
+        m.make(DType::I32, {512, total_q}),
+        m.make(DType::I32, {total_q}),
+        m.make(DType::U64, {512, total_q}),
+        &cand,
+        nullptr};
+
+    for (int rank : {0, 1}) {
+        CAPTURE(rank);
+        // Allocate 2 local pages per rank (4 global pages at cp=2): global pages rank and rank+2.
+        Track tr(m, f, 1, pt * 4, 2, rank);
+        for (int j = 0; j < pt; ++j) tr.put(2, rank * pt + j, hi_k);
+        for (int j = 0; j < pt; ++j) tr.put(2, (rank + 2) * pt + j, lo_k);
+        tr.upload();
+
+        const int local_pages = (total_gpages + 1) / 2;
+        std::vector<int> ptab(local_pages, tr.table[0]);
+        ptab.back()                        = tr.table[1];
+        tr.binding.track.max_pages_per_seq = static_cast<std::uint32_t>(local_pages);
+        tr.binding.track.page_table        = m.put(DType::I32, {local_pages, 1}, ptab);
+
+        // Re-poison workspace before each rank's L20 run
+        {
+            std::vector<Key> poison(ws_bytes / sizeof(Key), 0xffe81234e8123456ULL);
+            h2d_sync(ws_span.data, poison.data(), poison.size() * sizeof(Key));
+        }
+
+        // 1) L20 candidate source indexer (enters pipeline_kernel + parent_kernel with a.splits == 1)
+        out.candidates_out = &cand;
+        out.candidates_in  = nullptr;
+        csa2_sparse_indexer(d_q, d_w, tr.binding, rb, g, ws, out, e);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+
+        // Verify ALL candidate block IDs are strictly valid local blocks in [0, (kL+7)/8)
+        auto h_bc = read<int>(cand.block_counts);
+        auto h_bi = read<int>(cand.block_ids);
+        const int max_blk = (kL + 7) / 8;
+        for (int q_idx : {0, total_q / 2, total_q - 1}) {
+            CAPTURE(q_idx);
+            REQUIRE(h_bc[q_idx] == 2048);
+            const int q_max_blk = (h_pos[q_idx] + 1 + 7) / 8;
+            for (int j = 0; j < 2048; ++j) {
+                const int bid = h_bi[size_t(q_idx) * 2048 + j];
+                REQUIRE(bid >= 0);
+                REQUIRE(bid < std::min(max_blk, q_max_blk));
+                if (j > 0) { REQUIRE(bid > h_bi[size_t(q_idx) * 2048 + j - 1]); }
+            }
+        }
+
+        // 2) Downstream L24 filtered indexer consuming L20 cand_blocks (crashes on bogus IDs!)
+        out.candidates_out = nullptr;
+        out.candidates_in  = &cand;
+        csa2_sparse_indexer(d_q, d_w, tr.binding, rb, g, ws, out, e);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        auto h_sc = read<int>(out.slot_counts);
+        REQUIRE(h_sc[total_q - 1] == 512);
+    }
+
+    // 3) Also verify a.splits == 2 with width > 2048 (padded == true, part.fan == 2) at L = 65600
+    {
+        const int q2       = std::max(1, (sm_count * 6) / 2); // a.splits == 2
+        constexpr int kL2  = 65600;                           // cp=1 => ~8200 blocks => width ~4100 > 2048
+        const int gpages2  = (kL2 + pt - 1) / pt;
+        Track tr2(m, f, 1, pt * 2, 1, 0);
+        for (int j = 0; j < pt; ++j) tr2.put(2, j, hi_k);
+        for (int j = pt; j < pt * 2; ++j) tr2.put(2, j, lo_k);
+        tr2.upload();
+        std::vector<int> ptab2(gpages2, tr2.table[0]);
+        ptab2.back()                        = tr2.table[1];
+        tr2.binding.track.max_pages_per_seq = static_cast<std::uint32_t>(gpages2);
+        tr2.binding.track.page_table        = m.put(DType::I32, {gpages2, 1}, ptab2);
+
+        std::vector<int> cu2{0, q2 / 2, q2};
+        std::vector<int> rows2{0, 0};
+        std::vector<int> pos2(q2, kL2 - 1);
+        RaggedBatchView rb2{m.ints(cu2), m.ints(rows2), m.ints(pos2), 2, q2, q2 - q2 / 2};
+        auto d_q2 = m.bf({128, 32, q2}, std::vector<double>(size_t(q2) * 4096, 1.0));
+        auto d_w2 = m.put(DType::FP32, {32, q2}, std::vector<float>(size_t(q2) * 32, 1.0F));
+        const std::size_t ws2_bytes = csa2_sparse_indexer_ragged_workspace_capacity_bytes(
+            g, f.index_k_quant, 1, q2, 1, 2, sm_count);
+        auto ws2_span = m.alloc(ws2_bytes);
+        {
+            std::vector<Key> poison(ws2_bytes / sizeof(Key), 0xffe81234e8123456ULL);
+            h2d_sync(ws2_span.data, poison.data(), poison.size() * sizeof(Key));
+        }
+        WorkspaceArena ws2(ws2_span);
+        Csa2CandidateBlockSelection cand2{
+            m.make(DType::I32, {2048, q2}), m.make(DType::I32, {q2}), {}};
+        Csa2IndexerSelection out2{
+            m.make(DType::I32, {512, q2}), m.make(DType::I32, {q2}), {}, &cand2, nullptr};
+        csa2_sparse_indexer(d_q2, d_w2, tr2.binding, rb2, g, ws2, out2, e);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        auto h_bc2 = read<int>(cand2.block_counts);
+        auto h_bi2 = read<int>(cand2.block_ids);
+        REQUIRE(h_bc2[q2 - 1] == 2048);
+        const int pin_blk = (kL2 - 1) / 8;
+        bool has_pin      = false;
+        for (int j = 0; j < 2048; ++j) {
+            const int bid = h_bi2[size_t(q2 - 1) * 2048 + j];
+            REQUIRE(bid >= 0);
+            REQUIRE(bid <= pin_blk);
+            if (bid == pin_blk) has_pin = true;
+            if (j > 0) { REQUIRE(bid > h_bi2[size_t(q2 - 1) * 2048 + j - 1]); }
+        }
+        REQUIRE(has_pin);
+    }
+}
 } // namespace

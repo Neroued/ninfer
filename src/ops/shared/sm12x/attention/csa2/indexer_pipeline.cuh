@@ -349,7 +349,10 @@ __global__ void parent_kernel(Index a, int slot_parents, int all_parents) {
     int n = min(parent_keys, part.total(blocks) - parent * parent_keys);
     const auto* src =
         a.partial + size_t(q) * a.splits * leaf_stride + (blocks ? part.total(false) : 0);
-    bool padded = blocks && part.bw < part.block_stride();
+    // Stride-4096 split padding only separates adjacent splits when part.fan > 1 (a.splits > 1,
+    // part.bw == 2048 < block_queue). With part.fan == 1 (a.splits == 1), all part.bw <= 4096 keys
+    // reside contiguously in split 0 at src[0..part.bw-1].
+    bool padded = blocks && part.fan > 1 && part.bw < part.block_stride();
     src += padded ? parent * 2 * block_queue : parent * parent_keys;
     pdl::wait_for_dependencies();
     // A single parent may contain more than K physical entries solely

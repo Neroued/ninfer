@@ -10,27 +10,29 @@ namespace ninfer::engine {
 bool HostTransferPacer::try_acquire(std::size_t bytes) noexcept {
     if (!config_.enabled) return true;
     if (l2_offload_busy()) {
-        ++yielded_count_;
+        yielded_count_.store(yielded_count() + 1, std::memory_order_relaxed);
         return false;
     }
     // R5: Allow an oversized single transfer (e.g., 64-96 MiB StateImage > 4 MiB tick budget)
     // whenever idle with fresh tick budget so large checkpoints never deadlock permanently!
-    const bool oversized_allowed = (in_flight_bytes_ == 0 && remaining_tick_bytes_ > 0 &&
-                                    (bytes > config_.max_bytes_per_tick ||
-                                     bytes > config_.max_in_flight_bytes));
+    const auto active = in_flight_bytes();
+    const bool oversized_allowed =
+        (active == 0 && remaining_tick_bytes_ > 0 &&
+         (bytes > config_.max_bytes_per_tick || bytes > config_.max_in_flight_bytes));
     if (!oversized_allowed &&
-        (bytes > remaining_tick_bytes_ || in_flight_bytes_ + bytes > config_.max_in_flight_bytes)) {
-        ++throttled_count_;
+        (bytes > remaining_tick_bytes_ || active + bytes > config_.max_in_flight_bytes)) {
+        throttled_count_.store(throttled_count() + 1, std::memory_order_relaxed);
         return false;
     }
     remaining_tick_bytes_ = (bytes >= remaining_tick_bytes_) ? 0 : (remaining_tick_bytes_ - bytes);
-    in_flight_bytes_ += bytes;
+    in_flight_bytes_.store(active + bytes, std::memory_order_relaxed);
     return true;
 }
 
 void HostTransferPacer::on_complete(std::size_t bytes) noexcept {
     if (!config_.enabled) return;
-    in_flight_bytes_ = in_flight_bytes_ >= bytes ? in_flight_bytes_ - bytes : 0;
+    const auto active = in_flight_bytes();
+    in_flight_bytes_.store(active >= bytes ? active - bytes : 0, std::memory_order_relaxed);
 }
 
 void HostTransferPacer::refill_tick() noexcept {

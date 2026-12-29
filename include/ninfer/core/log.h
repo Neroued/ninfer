@@ -49,6 +49,9 @@ struct Field {
 
 using SinkCallback = std::function<void(Level, std::string_view component, std::string_view line)>;
 
+[[nodiscard]] std::string_view level_name(Level level) noexcept;
+[[nodiscard]] std::string encode_fields_json(std::span<const Field> fields);
+
 void set_level(Level level) noexcept;
 [[nodiscard]] Level level() noexcept;
 [[nodiscard]] Level parse_level(std::string_view name);

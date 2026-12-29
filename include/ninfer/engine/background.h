@@ -48,17 +48,29 @@ public:
     void on_complete(std::size_t bytes) noexcept;
     void refill_tick() noexcept;
 
-    [[nodiscard]] std::size_t in_flight_bytes() const noexcept { return in_flight_bytes_; }
-    [[nodiscard]] std::size_t remaining_tick_bytes() const noexcept { return remaining_tick_bytes_; }
-    [[nodiscard]] std::uint64_t yielded_count() const noexcept { return yielded_count_; }
-    [[nodiscard]] std::uint64_t throttled_count() const noexcept { return throttled_count_; }
+    [[nodiscard]] std::size_t in_flight_bytes() const noexcept {
+        return in_flight_bytes_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] std::size_t remaining_tick_bytes() const noexcept {
+        return remaining_tick_bytes_;
+    }
+
+    [[nodiscard]] std::uint64_t yielded_count() const noexcept {
+        return yielded_count_.load(std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] std::uint64_t throttled_count() const noexcept {
+        return throttled_count_.load(std::memory_order_relaxed);
+    }
 
 private:
     HostTransferPacerConfig config_;
-    std::size_t remaining_tick_bytes_ = 0;
-    std::size_t in_flight_bytes_      = 0;
-    std::uint64_t yielded_count_      = 0;
-    std::uint64_t throttled_count_    = 0;
+    std::size_t remaining_tick_bytes_           = 0;
+    // The background thread is the sole writer. Runtime snapshots sample these counters.
+    std::atomic<std::size_t> in_flight_bytes_   = 0;
+    std::atomic<std::uint64_t> yielded_count_   = 0;
+    std::atomic<std::uint64_t> throttled_count_ = 0;
     std::atomic<bool> l2_offload_busy_{false};
 };
 

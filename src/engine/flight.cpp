@@ -159,8 +159,7 @@ std::optional<InFlightStep> FlightWindow::record_outcome(model::StepOutcome outc
                                                                    outcome.timing.control_wire_ns);
                         existing.timing.stage_launch_ns = std::max(existing.timing.stage_launch_ns,
                                                                    outcome.timing.stage_launch_ns);
-                        existing.timing.gpu_active_ns =
-                            std::max(existing.timing.gpu_active_ns, outcome.timing.gpu_active_ns);
+                        existing.timing.merge_gpu_activity(outcome.timing);
                     }
                 }
                 merged = true;

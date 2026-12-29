@@ -200,6 +200,8 @@ struct ServeStepObserver final : public engine::StepObserver {
         table.record_commit(record);
     }
 
+    void on_step_timing_changed(bool) override { table.clear_timing_window(); }
+
     void on_preempt(model::RequestId, std::uint32_t) override { table.notify_preemption(); }
 };
 
@@ -323,7 +325,6 @@ struct ServingRuntime::Impl {
     std::atomic<std::uint64_t> requests_cancelled{0};
     std::atomic<std::uint64_t> requests_failed{0};
     std::atomic<std::uint64_t> mux_requests_active{0};
-    std::atomic<double> lifetime_peak_kv_utilization{0.0};
     std::uint64_t started_monotonic_ns{0};
     mutable std::mutex boot_mu;
     std::optional<obs::BootReport> boot_report;
@@ -556,12 +557,6 @@ struct ServingRuntime::Impl {
             leader_prom->set_value(err);
             return err;
         }
-    }
-
-    void observe_peak_kv(double util) noexcept {
-        double prev = lifetime_peak_kv_utilization.load(std::memory_order_relaxed);
-        while (util > prev && !lifetime_peak_kv_utilization.compare_exchange_weak(
-                                  prev, util, std::memory_order_relaxed)) {}
     }
 
     static std::uint32_t step_table_capacity(const ServingConfig& cfg) noexcept {
@@ -1504,13 +1499,14 @@ struct ServingRuntime::Impl {
                 ws.computed_prefill_tokens = es.computed_prefill_tokens;
                 ws.reused_prompt_tokens    = es.reused_prompt_tokens;
                 ws.committed_decode_tokens = es.committed_decode_tokens;
-                ws.decode_steps            = ssnap.decode.steps + ssnap.speculative_verify.steps;
-                ws.decode_rows             = ssnap.decode.rows + ssnap.speculative_verify.rows;
+                ws.decode_steps            = es.decode_steps;
+                ws.decode_row_rounds       = es.decode_row_rounds;
                 ws.decode_busy_ns =
-                    ssnap.decode.busy_cadence_ns + ssnap.speculative_verify.busy_cadence_ns;
+                    ssnap.decode.busy_cadence_ns + ssnap.speculative_verify.busy_cadence_ns +
+                    ssnap.mixed.busy_cadence_ns;
                 ws.spec_drafts_proposed = es.speculative_drafts_proposed;
                 ws.spec_drafts_accepted = es.speculative_drafts_accepted;
-                ws.spec_rounds          = ssnap.speculative_verify.rows;
+                ws.spec_row_rounds      = es.spec_row_rounds;
                 obs::WindowRates rates{};
                 {
                     std::lock_guard wlk(window_mu);
@@ -1518,13 +1514,6 @@ struct ServingRuntime::Impl {
                     rates = rolling_window.rates(
                         std::max<std::uint32_t>(1U, config.status_log_interval_sec));
                 }
-
-                const double sample_kv_util =
-                    esnap.kv_pressure.total_usable_bytes > 0U
-                        ? (static_cast<double>(esnap.kv_pressure.total_live_bytes) /
-                           static_cast<double>(esnap.kv_pressure.total_usable_bytes))
-                        : 0.0;
-                observe_peak_kv(std::max(sample_kv_util, esnap.kv_pressure.peak_utilization));
 
                 if (config.status_log_interval_sec > 0U) {
                     const std::uint64_t hb_iv_ns =
@@ -1547,10 +1536,8 @@ struct ServingRuntime::Impl {
                             hb.window              = rates;
                             hb.arena_live_bytes    = esnap.kv_pressure.total_live_bytes;
                             hb.arena_usable_bytes  = esnap.kv_pressure.total_usable_bytes;
-                            hb.kv_utilization      = esnap.kv_pressure.total_usable_bytes > 0U
-                                                         ? (static_cast<double>(esnap.kv_pressure.total_live_bytes) /
-                                                            static_cast<double>(esnap.kv_pressure.total_usable_bytes))
-                                                         : 0.0;
+                            hb.pressure_ratio      = obs::context_pressure_ratio(
+                                hb.arena_usable_bytes, esnap.kv_pressure.total_avail_bytes);
                             hb.speculative_enabled = config.engine.scheduler.speculative.enabled &&
                                                      config.engine.model_spec.max_draft_tokens > 0U;
                             log::info("engine", obs::format_heartbeat_pretty(hb));
@@ -1636,7 +1623,7 @@ struct ServingRuntime::Impl {
             snap.queued_prefill_tokens      = esnap.engine_stats.queued_prefill_tokens;
             snap.tokens_generated_total     = tokens_generated.load(std::memory_order_relaxed);
             snap.committed_decode_tokens    = esnap.engine_stats.committed_decode_tokens;
-            snap.decode_rounds              = esnap.engine_stats.decode_rounds;
+            snap.decode_rounds              = esnap.engine_stats.decode_steps;
             snap.prompt_tokens_computed     = esnap.engine_stats.computed_prefill_tokens;
             snap.prompt_tokens_reused       = esnap.engine_stats.reused_prompt_tokens;
             snap.preemptions_total          = esnap.engine_stats.preemptions;
@@ -1688,9 +1675,7 @@ struct ServingRuntime::Impl {
                     ? (static_cast<double>(kvp.total_live_bytes) /
                        static_cast<double>(kvp.total_usable_bytes))
                     : 0.0;
-            observe_peak_kv(std::max(kv_util, kvp.peak_utilization));
-            const double lifetime_peak_kv =
-                lifetime_peak_kv_utilization.load(std::memory_order_relaxed);
+            const double lifetime_peak_kv = esnap.lifetime_max_pressure_ratio;
             const double spec_acc =
                 es.speculative_drafts_proposed > 0U
                     ? (static_cast<double>(es.speculative_drafts_accepted) /
@@ -1792,9 +1777,9 @@ struct ServingRuntime::Impl {
             w.key("committed_decode_tokens");
             w.val_u64(es.committed_decode_tokens);
             w.key("decode_rounds");
-            w.val_u64(es.decode_rounds);
+            w.val_u64(es.decode_steps);
             w.key("decode_row_rounds");
-            w.val_u64(ssnap.decode.rows + ssnap.speculative_verify.rows);
+            w.val_u64(es.decode_row_rounds);
             w.key("speculative_drafts_proposed");
             w.val_u64(es.speculative_drafts_proposed);
             w.key("speculative_drafts_accepted");
@@ -1820,7 +1805,7 @@ struct ServingRuntime::Impl {
             w.key("decode_tokens_per_second");
             w.val_f64(w10.decode_tokens_per_second);
             w.key("average_batch");
-            w.val_f64(w10.average_batch);
+            w.val_f64(w10.average_decode_batch);
             w.key("step_cadence_ms");
             w.val_f64(w10.step_cadence_ms);
             w.key("speculative_acceptance_rate");
@@ -1828,7 +1813,7 @@ struct ServingRuntime::Impl {
             w.key("tokens_per_round");
             w.val_f64(w10.tokens_per_round);
             w.key("prefix_cache_hit_rate");
-            w.val_f64(w10.prefix_cache_hit_rate);
+            w.val_f64(w10.prefix_cache_hit_ratio);
             w.end_obj();
 
             w.key("steps");
@@ -2847,12 +2832,11 @@ obs::ShutdownSummary ServingRuntime::shutdown_summary() const {
     out.cancelled_requests      = impl_->requests_cancelled.load(std::memory_order_relaxed);
     out.failed_requests         = impl_->requests_failed.load(std::memory_order_relaxed);
     out.computed_prefill_tokens = esnap.engine_stats.computed_prefill_tokens;
+    out.reused_prompt_tokens    = esnap.engine_stats.reused_prompt_tokens;
     out.committed_decode_tokens = esnap.engine_stats.committed_decode_tokens;
     out.spec_drafts_proposed    = esnap.engine_stats.speculative_drafts_proposed;
     out.spec_drafts_accepted    = esnap.engine_stats.speculative_drafts_accepted;
-    out.peak_kv_utilization =
-        std::max(impl_->lifetime_peak_kv_utilization.load(std::memory_order_relaxed),
-                 esnap.kv_pressure.peak_utilization);
+    out.lifetime_max_pressure_ratio = esnap.lifetime_max_pressure_ratio;
     out.preemptions             = esnap.engine_stats.preemptions;
     return out;
 }

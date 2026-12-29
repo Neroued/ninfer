@@ -675,6 +675,7 @@ struct DistributedExecutionDriver::Impl {
         std::uint64_t control_wire_ns     = 0;
         std::uint64_t max_stage_launch_ns = 0;
         std::uint64_t max_gpu_active_ns   = 0;
+        std::uint64_t min_gpu_active_ns   = 0;
         bool timing_present               = false;
     };
     std::unordered_map<StepReplicaKey, PendingRetire, StepReplicaKeyHash> pending_retires;
@@ -1651,7 +1652,10 @@ struct DistributedExecutionDriver::Impl {
             if (o.timing.present) {
                 pr.timing_present      = true;
                 pr.max_stage_launch_ns = std::max(pr.max_stage_launch_ns, o.timing.stage_launch_ns);
-                pr.max_gpu_active_ns   = std::max(pr.max_gpu_active_ns, o.timing.gpu_active_ns);
+                const auto gpu_ns      = o.timing.gpu_active_ns;
+                pr.max_gpu_active_ns   = std::max(pr.max_gpu_active_ns, gpu_ns);
+                if (gpu_ns && (!pr.min_gpu_active_ns || gpu_ns < pr.min_gpu_active_ns))
+                    pr.min_gpu_active_ns = gpu_ns;
             }
             if (pr.remaining > 0U) { --pr.remaining; }
             if (pr.remaining == 0U) {
@@ -1667,7 +1671,8 @@ struct DistributedExecutionDriver::Impl {
                     ret.timing.present         = true;
                     ret.timing.control_wire_ns = pr.control_wire_ns;
                     ret.timing.stage_launch_ns = pr.max_stage_launch_ns;
-                    ret.timing.gpu_active_ns   = pr.max_gpu_active_ns;
+                    ret.timing.gpu_active_ns     = pr.max_gpu_active_ns;
+                    ret.timing.min_gpu_active_ns = pr.min_gpu_active_ns;
                 }
                 pending_retires.erase(it);
                 emit.push_back(std::move(ret));
@@ -1826,8 +1831,10 @@ void DistributedExecutionDriver::submit_envelope(const model::CollectiveEnvelope
                 ? impl_->replica_member_counts[rc.replica_id]
                 : 1U;
         impl_->pending_retires[StepReplicaKey{envelope.step_id, rc.replica_id}] =
-            Impl::PendingRetire{cnt, envelope.flight_slot, 0U, 0U, control_wire_ns, 0U, 0U,
-                                timing_enabled};
+            Impl::PendingRetire{.remaining       = cnt,
+                                .flight_slot     = envelope.flight_slot,
+                                .control_wire_ns = control_wire_ns,
+                                .timing_present  = timing_enabled};
     }
     impl_->local_backend->submit_envelope(envelope);
 }

@@ -606,6 +606,7 @@ std::vector<std::byte> encode_step_outcome(const model::StepOutcome& outcome) {
         w.u64(outcome.timing.schedule_prep_ns);
         w.u64(outcome.timing.control_wire_ns);
         w.u64(outcome.timing.stage_launch_ns);
+        // This frame always represents one rank. The receiver reduces the extrema.
         w.u64(outcome.timing.gpu_active_ns);
     }
     const auto& ack = outcome.eplb_ack;

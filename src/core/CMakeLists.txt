@@ -2,6 +2,11 @@ add_library(ninfer_base STATIC
   hash.cpp
   log.cpp
   telemetry.cpp
+  obs/types.cpp
+  obs/collectors.cpp
+  obs/json_codec.cpp
+  obs/prometheus.cpp
+  obs/format_pretty.cpp
   version.cpp
   config.cpp
   json/json.cpp

@@ -7,6 +7,8 @@
 #include "ninfer/engine/control_bus.h"
 #include "ninfer/distributed/execution_driver.h"
 #include "ninfer/json/json.h"
+#include "ninfer/obs/collectors.h"
+#include "ninfer/obs/json_codec.h"
 #include "ninfer/error.h"
 #include "ninfer/model/pd_transfer.h"
 #include "ninfer/text/grammar.h"
@@ -19,6 +21,7 @@
 #include <deque>
 #include <iostream>
 #include <map>
+#include <numeric>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -398,6 +401,16 @@ private:
     }
 };
 
+struct MetricsObserver final : StepObserver {
+    ninfer::obs::StepMetricsTable table;
+
+    void on_step_committed(const ninfer::obs::StepCommitRecord& rec) override {
+        table.record_commit(rec);
+    }
+
+    void on_step_timing_changed(bool) override { table.clear_timing_window(); }
+};
+
 struct RecordingObserver final : StepObserver {
     std::vector<RequestId> preempted_ids;
     std::vector<std::pair<ServingRole, ServingRole>> role_switches;
@@ -752,7 +765,8 @@ TEST_CASE("EngineCore Speculative 4-stage + real XGrammar JSON Schema rolls back
     cfg.context_config.device_arena_bytes      = 16ULL * 1024 * 1024;
 
     MockExecutionBackend backend;
-    EngineCore engine(cfg, backend, &compiler);
+    MetricsObserver observer;
+    EngineCore engine(cfg, backend, &compiler, &observer);
     CHECK(engine.flight_mode() == FlightMode::SpeculativeFourStage);
 
     RequestSpec req;
@@ -781,6 +795,16 @@ TEST_CASE("EngineCore Speculative 4-stage + real XGrammar JSON Schema rolls back
     CHECK(reason == FinishReason::Eos);
     CHECK(engine.stats().speculative_drafts_proposed > 0);
     CHECK(engine.stats().speculative_drafts_accepted < engine.stats().speculative_drafts_proposed);
+    const auto stats = engine.stats();
+    const auto steps = observer.table.snapshot();
+    CHECK(stats.spec_row_rounds == steps.speculative_verify.spec_rows);
+    CHECK(stats.spec_row_rounds <= stats.decode_row_rounds);
+    CHECK(std::accumulate(stats.spec_attempted_per_pos.begin(), stats.spec_attempted_per_pos.end(),
+                          std::uint64_t{0}) == stats.speculative_drafts_proposed);
+    CHECK(std::accumulate(stats.spec_accepted_per_pos.begin(), stats.spec_accepted_per_pos.end(),
+                          std::uint64_t{0}) == stats.speculative_drafts_accepted);
+    CHECK(steps.per_position[0].attempted == stats.spec_attempted_per_pos[0]);
+    CHECK(steps.per_position[1].accepted == stats.spec_accepted_per_pos[1]);
     CHECK(engine.context_store(0).sequence_count() == 0);
     CHECK(engine.context_store(0).capacity().device.pinned_bytes == 0);
     CHECK(engine.context_store(0).capacity().device.retiring_bytes == 0);
@@ -1417,6 +1441,97 @@ TEST_CASE(
     CHECK_FALSE(store.node_block(pub.node_id, 0, StorageTier::Device).has_value());
 }
 
+TEST_CASE("Context shard separates pinned, evictable, retiring and quarantined pages") {
+    EngineConfig cfg;
+    cfg.model_spec.context_schema         = make_kv_only_schema(16, 65536);
+    cfg.context_config.device_arena_bytes = 8ULL << 20;
+    MockExecutionBackend backend;
+    EngineCore engine(cfg, backend);
+    auto& store         = engine.context_store(0);
+    const auto new_page = [&] {
+        const auto seq = store.create_sequence();
+        REQUIRE(store.allocate_tail_block(seq).has_value());
+        return seq;
+    };
+    const auto pinned = new_page();
+    const PeerId peer{42, 1};
+    for (TokenId token : {1, 2}) {
+        const auto seq  = new_page();
+        const auto keys = store.compute_prefix_keys(0, std::vector<TokenId>(16, token));
+        const auto pub  = store.publish_full_block(seq, 0, keys[0]);
+        store.release_sequence(seq);
+        if (token == 2) {
+            (void)store.acquire_remote_reader(peer, StorageTier::Device,
+                                              std::span(&pub.node_id, 1));
+            REQUIRE(store.quarantine_peer(peer) == 1);
+        }
+    }
+    store.release_sequence(new_page(), {.compute_epoch = 5});
+    const auto shards = engine.context_shards();
+    REQUIRE(shards.size() == 1);
+    const auto& d = shards.front().device;
+    CHECK(d.pinned_bytes == 65536);
+    CHECK(d.evictable_bytes == 65536);
+    CHECK(d.retiring_bytes == 65536);
+    CHECK(d.quarantined_bytes == 65536);
+    CHECK(d.live_bytes == d.pinned_bytes + d.evictable_bytes + d.quarantined_bytes);
+    CHECK(d.live_bytes + d.retiring_bytes == 4 * 65536);
+    REQUIRE(d.tracks.size() == 1);
+    CHECK(d.tracks[0].retiring_pages == 1);
+    CHECK(d.tracks[0].quarantined_pages == 1);
+    (void)store.advance_completed_epochs({.compute_epoch = 5});
+    (void)store.release_quarantined_peer(peer);
+    store.release_sequence(pinned);
+    const auto released = engine.context_shards();
+    CHECK(released.front().device.retiring_bytes == 0);
+    CHECK(released.front().device.quarantined_bytes == 0);
+    CHECK(released.front().device.evictable_bytes == 2 * 65536);
+}
+
+TEST_CASE("EngineCore counts one decode step per batch independently of the observer") {
+    for (const auto batch : {4U, 8U}) {
+        EngineConfig cfg;
+        cfg.topology                          = build_topology(ParallelConfig{});
+        cfg.model_spec.context_schema         = make_hybrid_schema();
+        cfg.model_spec.vocab_size             = 512;
+        cfg.context_config.device_arena_bytes = 64ULL << 20;
+        cfg.enable_decode_overlap             = false;
+        cfg.scheduler.max_batch_size          = batch;
+        MockExecutionBackend backend;
+        EngineCore engine(cfg, backend);
+        for (std::uint32_t row = 0; row < batch; ++row) {
+            RequestSpec req;
+            req.prompt_tokens.assign(16, static_cast<TokenId>(row + 1));
+            req.max_output_tokens = 64;
+            (void)engine.submit(std::move(req));
+        }
+        for (std::uint64_t tick = 1; tick <= 12; ++tick) {
+            (void)engine.tick(tick * 1'000'000);
+            (void)engine.poll_events();
+        }
+        const auto before = engine.stats();
+        REQUIRE(before.decoding_requests == batch);
+        const auto shards = engine.context_shards();
+        REQUIRE(shards.size() == 1);
+        const auto& d = shards.front().device;
+        CHECK(d.live_bytes == d.pinned_bytes + d.evictable_bytes + d.quarantined_bytes);
+        CHECK(d.live_bytes + d.retiring_bytes <= d.usable_bytes);
+        CHECK(d.pinned_bytes > 0);
+        CHECK(d.state.live_slots >= batch);
+        REQUIRE(d.tracks.size() == 1);
+        CHECK(d.tracks[0].live_pages >= batch);
+        for (std::uint64_t tick = 13; tick <= 24; ++tick) {
+            (void)engine.tick(tick * 1'000'000);
+            (void)engine.poll_events();
+        }
+        const auto after = engine.stats();
+        const auto steps = after.decode_steps - before.decode_steps;
+        REQUIRE(steps > 0);
+        CHECK(after.decode_row_rounds - before.decode_row_rounds == steps * batch);
+        CHECK(after.spec_row_rounds == 0);
+    }
+}
+
 TEST_CASE("EngineCore tick latency stays well under 0.5 ms/step at 64 concurrency") {
     auto schema = make_kv_only_schema(16, 65536);
 
@@ -1482,7 +1597,8 @@ TEST_CASE("EngineCore fixes MixedPacked, PipelineMicroBatch all slices, refit ca
         cfg.scheduler.max_prefill_tokens_per_step = 16;
 
         MockExecutionBackend backend;
-        EngineCore engine(cfg, backend);
+        MetricsObserver observer;
+        EngineCore engine(cfg, backend, nullptr, &observer);
 
         // Prompt exceeding max_context_tokens MUST throw on submit.
         RequestSpec too_long;
@@ -1522,6 +1638,23 @@ TEST_CASE("EngineCore fixes MixedPacked, PipelineMicroBatch all slices, refit ca
         }
         CHECK(engine.request_status(id1)->phase == RequestPhase::Completed);
         CHECK(engine.request_status(id2)->phase == RequestPhase::Completed);
+
+        const auto metrics = observer.table.snapshot();
+        CHECK(metrics.mixed.steps == 1);
+        CHECK(metrics.mixed.rows == 2);
+        CHECK(metrics.mixed.prefill_rows == 1);
+        CHECK(metrics.mixed.decode_rows == 1);
+        CHECK(engine.stats().decode_steps == metrics.decode.steps + metrics.mixed.steps);
+        CHECK(engine.stats().decode_row_rounds == metrics.decode.rows + metrics.mixed.decode_rows);
+        std::uint64_t bucket_steps = 0;
+        std::uint64_t bucket_rows  = 0;
+        for (const auto& entry : metrics.decode_by_batch) {
+            bucket_steps += entry.bucket.steps;
+            bucket_rows += entry.bucket.rows;
+            CHECK(entry.bucket.prefill_rows == 0);
+        }
+        CHECK(bucket_steps == metrics.decode.steps);
+        CHECK(bucket_rows == metrics.decode.rows);
 
         // Weight refit shifts effective prefix namespace so identical prompt recomputes instead of hitting stale KV.
         engine.pause_drain();
@@ -3561,6 +3694,13 @@ TEST_CASE("Overlap=1 rollback restores StateImage and CP>1 populates per-CP patc
     REQUIRE(cmd0.cp_context_patches.size() == 2);
     CHECK(!cmd0.cp_context_patches[0].device_page_writes.empty());
     CHECK(!cmd0.cp_context_patches[1].device_page_writes.empty());
+    const auto shards = engine.context_shards();
+    REQUIRE(shards.size() == 2);
+    for (std::size_t cp = 0; cp < shards.size(); ++cp) {
+        CHECK(shards[cp].replica_id == cmd0.replica_id);
+        CHECK(shards[cp].cp_rank == cp);
+        CHECK(shards[cp].device.pinned_bytes > 0);
+    }
 }
 
 TEST_CASE("Pacer oversized transfer, buffered BG events, and clean stop settling") {
@@ -6430,7 +6570,69 @@ TEST_CASE("EngineCore step timing is zero-overhead when disabled and merges spli
             CHECK(rec.timing.control_wire_ns == 0ULL);
             CHECK(rec.timing.stage_launch_ns == 125'000ULL);
             CHECK(rec.timing.gpu_active_ns == 4'200'000ULL);
+            CHECK(rec.timing.min_gpu_active_ns == 4'200'000ULL);
         }
+    }
+
+    SUBCASE("Turning timing on mid-flight excludes the partial sample") {
+        EngineConfig cfg{};
+        cfg.model_spec.context_schema         = make_kv_only_schema(16, 65536);
+        cfg.model_spec.vocab_size             = 512;
+        cfg.context_config.device_arena_bytes = 8ULL << 20;
+        cfg.enable_decode_overlap             = false;
+        TimedSplitBackend backend;
+        RecordCollector observer;
+        EngineCore core(cfg, backend, nullptr, &observer);
+        RequestSpec req;
+        req.prompt_tokens     = {1, 2, 3, 4};
+        req.max_output_tokens = 4;
+        (void)core.submit(std::move(req));
+        (void)core.tick(1'000'000);
+        REQUIRE(core.has_in_flight());
+        core.set_step_timing_enabled(true);
+        for (std::uint64_t tick = 2; tick < 20; ++tick) (void)core.tick(tick * 1'000'000);
+        REQUIRE(observer.records.size() >= 2);
+        CHECK_FALSE(observer.records.front().timing.present);
+        CHECK(observer.records[1].timing.present);
+        core.set_step_timing_enabled(false);
+        CHECK_FALSE(core.step_timing_enabled());
+        CHECK_FALSE(backend.step_timing_enabled());
+    }
+
+    SUBCASE("Runtime timing changes publish synchronously and clear the live timing window") {
+        EngineRuntimeConfig config{};
+        auto& cfg                             = config.engine;
+        cfg.topology                          = build_topology(ParallelConfig{});
+        cfg.model_spec.context_schema         = make_kv_only_schema(16, 65536);
+        cfg.model_spec.vocab_size             = 512;
+        cfg.context_config.device_arena_bytes = 8ULL << 20;
+        config.pacer.enabled                  = true;
+        TimedSplitBackend backend;
+        MetricsObserver observer;
+        EngineRuntime runtime(config, backend, nullptr, nullptr, &observer);
+        runtime.start();
+        CHECK_FALSE(runtime.snapshot().step_timing_enabled);
+        runtime.set_step_timing_enabled(true);
+        CHECK(backend.step_timing_enabled());
+        const auto snap = runtime.snapshot();
+        CHECK(snap.step_timing_enabled);
+        CHECK(snap.pacer_stats.enabled);
+        REQUIRE(snap.context_shards.size() == 1);
+        CHECK(snap.context_shards[0].device.usable_bytes == snap.kv_pressure.total_usable_bytes);
+
+        RequestSpec req;
+        req.prompt_tokens     = {1, 2, 3, 4};
+        req.max_output_tokens = 4;
+        (void)runtime.submit(std::move(req));
+        REQUIRE(await_runtime([&] { return observer.table.snapshot().timing.has_value(); }));
+        runtime.set_step_timing_enabled(false);
+        const auto disabled = runtime.snapshot();
+        CHECK_FALSE(disabled.step_timing_enabled);
+        CHECK_FALSE(backend.step_timing_enabled());
+        CHECK_FALSE(observer.table.snapshot().timing.has_value());
+        CHECK(disabled.lifetime_max_pressure_ratio > 0.0);
+        runtime.stop();
+        CHECK_FALSE(observer.table.snapshot().timing.has_value());
     }
 
     SUBCASE("DistributedExecutionDriver propagates SetStepTiming, measures control_wire_ns, and merges ranks") {
@@ -6500,6 +6702,7 @@ TEST_CASE("EngineCore step timing is zero-overhead when disabled and merges spli
             // Critical-path max across rank 0 and rank 1.
             CHECK(rec.timing.stage_launch_ns == 190'000ULL);
             CHECK(rec.timing.gpu_active_ns == 4'600'000ULL);
+            CHECK(rec.timing.min_gpu_active_ns == 3'800'000ULL);
         }
     }
 }

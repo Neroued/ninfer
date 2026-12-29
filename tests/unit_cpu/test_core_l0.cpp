@@ -194,28 +194,28 @@ TEST_CASE("L0 obs::RollingWindow and pretty formatters avoid ugly abbreviations"
         .computed_prefill_tokens = 1000,
         .committed_decode_tokens = 500,
         .decode_steps            = 10,
-        .decode_rows             = 40,
+        .decode_row_rounds       = 40,
         .decode_busy_ns          = 100'000'000ULL,
         .spec_drafts_proposed    = 200,
         .spec_drafts_accepted    = 160,
-        .spec_rounds             = 40,
+        .spec_row_rounds         = 40,
     });
     win.record(obs::WindowSample{
         .monotonic_ns            = 6'000'000'000ULL,
         .computed_prefill_tokens = 6000,
         .committed_decode_tokens = 5500,
         .decode_steps            = 110,
-        .decode_rows             = 840,
+        .decode_row_rounds       = 840,
         .decode_busy_ns          = 1'100'000'000ULL,
         .spec_drafts_proposed    = 1200,
         .spec_drafts_accepted    = 960,
-        .spec_rounds             = 240,
+        .spec_row_rounds         = 240,
     });
     const auto rates = win.rates(10U);
     CHECK(rates.window_seconds == doctest::Approx(5.0));
     CHECK(rates.prefill_tokens_per_second == doctest::Approx(1000.0));
     CHECK(rates.decode_tokens_per_second == doctest::Approx(1000.0));
-    CHECK(rates.average_batch == doctest::Approx(8.0));
+    CHECK(rates.average_decode_batch == doctest::Approx(8.0));
     CHECK(rates.step_cadence_ms == doctest::Approx(10.0));
     CHECK(rates.speculative_acceptance_rate == doctest::Approx(0.8));
     CHECK(rates.tokens_per_round == doctest::Approx(5.0));

@@ -1121,14 +1121,8 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
         std::vector<PendingFinish> pending_finishes;
         std::vector<model::RequestId> deferred_terminal_erases;
 
-        bool step_any_prefill                  = false;
-        bool step_any_decode                   = false;
-        bool step_any_spec_verify              = false;
-        std::uint32_t step_rows                = 0;
-        std::uint32_t step_input_tokens        = 0;
-        std::uint32_t step_committed_decode    = 0;
-        std::uint32_t step_drafted_tokens      = 0;
-        std::uint32_t step_accepted_tokens     = 0;
+        obs::StepCommitRecord rec{};
+        bool verify_step = false;
 
         for (const auto& out : flight.collected_outcomes) {
             const auto local_it = replica_id_to_local.find(out.replica_id);
@@ -1164,6 +1158,35 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
             if (!out.ok()) domain_batch_invalidated = true;
 
             for (const auto& w : cmd_ptr->work) {
+                const auto so_it = retiring ? out_map.end() : out_map.find(w.request_id);
+                // Work is accounted once, even if cancellation races the result.
+                // A split device retirement only releases resources.
+                if (!retiring) {
+                    if (w.kind == model::SequenceWorkKind::Prefill) {
+                        ++rec.prefill_rows;
+                        rec.input_tokens += w.token_count;
+                    } else {
+                        ++rec.decode_rows;
+                        const bool verify = cmd_ptr->mode == model::StepMode::SpeculativeVerify;
+                        verify_step |= verify;
+                        rec.input_tokens += verify ? cmd_ptr->verify_width : 1U;
+                        if (w.kind == model::SequenceWorkKind::SpecVerify) {
+                            ++rec.spec_rows;
+                            if (so_it != out_map.end()) {
+                                const auto& so = *so_it->second;
+                                rec.drafted_tokens += so.proposed_drafts;
+                                rec.accepted_tokens += so.accepted_drafts;
+                                const auto count = std::min<std::size_t>(so.proposed_drafts,
+                                                                         obs::kMaxSpecPositions);
+                                for (std::size_t i = 0; i < count; ++i) {
+                                    ++rec.spec_attempted_per_pos[i];
+                                    rec.spec_accepted_per_pos[i] += i < so.accepted_drafts;
+                                }
+                            }
+                        }
+                    }
+                }
+
                 auto req_it = requests.find(w.request_id);
                 if (req_it == requests.end()) continue;
                 auto& req = req_it->second;
@@ -1217,13 +1240,8 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                     continue;
                 }
 
-                const auto so_it = out_map.find(w.request_id);
-
                 // Branch strictly on per-sequence SequenceWorkKind (supports MixedPacked!).
                 if (w.kind == model::SequenceWorkKind::Prefill) {
-                    step_any_prefill = true;
-                    ++step_rows;
-                    step_input_tokens += w.token_count;
                     stats.computed_prefill_tokens += w.token_count;
                     req.computed_prefill_tokens += w.token_count;
                     if (req.replay_tokens_pending > 0) {
@@ -1339,36 +1357,19 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                     continue;
                 }
 
-                stats.decode_rounds += 1;
                 ++req.decode_rounds;
-                ++step_rows;
-                const std::uint32_t eff_w =
-                    (cmd_ptr->mode == model::StepMode::SpeculativeVerify) ? cmd_ptr->verify_width : 1U;
-                step_input_tokens += eff_w;
                 const bool had_uncomputed_tail = (req.total_tokens() > req.kv_computed_tokens);
                 if (w.kind == model::SequenceWorkKind::SpecVerify) {
-                    step_any_spec_verify = true;
-                    stats.speculative_drafts_proposed += so.proposed_drafts;
-                    stats.speculative_drafts_accepted += so.accepted_drafts;
                     ++req.speculative_rounds;
                     req.drafted_tokens += so.proposed_drafts;
                     req.accepted_tokens += so.accepted_drafts;
-                    step_drafted_tokens += so.proposed_drafts;
-                    step_accepted_tokens += so.accepted_drafts;
                     if (cmd_ptr->work.size() <= kAdaptiveSpecBatchLimit) {
                         req.spec_state.observe(so.proposed_drafts, so.accepted_drafts,
                                                config.scheduler.speculative);
                     }
-                } else {
-                    if (cmd_ptr->mode == model::StepMode::SpeculativeVerify) {
-                        step_any_spec_verify = true;
-                    } else {
-                        step_any_decode = true;
-                    }
-                    if (config.scheduler.speculative.enabled) {
-                        ++req.fallback_steps;
-                        req.spec_state.observe_non_spec_step(config.scheduler.speculative);
-                    }
+                } else if (config.scheduler.speculative.enabled) {
+                    ++req.fallback_steps;
+                    req.spec_state.observe_non_spec_step(config.scheduler.speculative);
                 }
 
                 // Tokens whose KV was ACTUALLY written on GPU by this forward pass:
@@ -1436,7 +1437,7 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                 if (!early) retire_decode();
 
                 stats.committed_decode_tokens += committed_tokens.size();
-                step_committed_decode += static_cast<std::uint32_t>(committed_tokens.size());
+                rec.committed_decode_tokens += static_cast<std::uint32_t>(committed_tokens.size());
                 if (!committed_tokens.empty()) {
                     if (req.first_token_ns == 0U) req.first_token_ns = now_ns;
                     RequestDeltaEvent ev;
@@ -1494,26 +1495,35 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
             advance_all_cp_epochs(rep);
         }
 
-        if (observer && step_rows > 0U) {
-            obs::StepCommitRecord rec{};
-            if (step_any_prefill && !step_any_decode && !step_any_spec_verify) {
-                rec.kind = obs::StepKind::Prefill;
-            } else if (step_any_spec_verify) {
-                rec.kind = obs::StepKind::SpeculativeVerify;
-            } else {
-                rec.kind = obs::StepKind::Decode;
+        if (rec.decode_rows) {
+            ++stats.decode_steps;
+            stats.decode_row_rounds += rec.decode_rows;
+            stats.spec_row_rounds += rec.spec_rows;
+            if (config.scheduler.speculative.enabled && rec.decode_rows > rec.spec_rows)
+                ++stats.spec_fallback_steps;
+            stats.speculative_drafts_proposed += rec.drafted_tokens;
+            stats.speculative_drafts_accepted += rec.accepted_tokens;
+            for (std::size_t i = 0; i < obs::kMaxSpecPositions && rec.spec_attempted_per_pos[i];
+                 ++i) {
+                stats.spec_attempted_per_pos[i] += rec.spec_attempted_per_pos[i];
+                stats.spec_accepted_per_pos[i] += rec.spec_accepted_per_pos[i];
             }
-            rec.active_rows             = step_rows;
-            rec.input_tokens            = step_input_tokens;
-            rec.committed_decode_tokens = step_committed_decode;
-            rec.drafted_tokens          = step_drafted_tokens;
-            rec.accepted_tokens         = step_accepted_tokens;
+        }
+
+        rec.active_rows = rec.prefill_rows + rec.decode_rows;
+        if (observer && rec.active_rows) {
+            if (rec.prefill_rows) {
+                rec.kind = rec.decode_rows ? obs::StepKind::Mixed : obs::StepKind::Prefill;
+            } else {
+                rec.kind = (verify_step || rec.spec_rows) ? obs::StepKind::SpeculativeVerify
+                                                          : obs::StepKind::Decode;
+            }
             rec.submitted_ns            = flight.submitted_ns;
             rec.committed_ns            = now_ns;
-            rec.pure_decode             = !step_any_prefill && (step_any_decode || step_any_spec_verify);
+            rec.pure_decode             = rec.prefill_rows == 0;
             rec.preemption_occurred     = (stats.preemptions != last_observed_preemptions);
             last_observed_preemptions   = stats.preemptions;
-            if (config.enable_step_timing) {
+            if (config.enable_step_timing && flight.step_id >= timing_start_step) {
                 const std::uint64_t commit_done_ns = steady_now_ns();
                 const std::uint64_t commit_delta =
                     (commit_done_ns >= poll_segment_start_ns)
@@ -1538,8 +1548,7 @@ void EngineCore::Impl::report_retired_step(const InFlightStep& flight, obs::Step
                 std::max(rec.timing.control_wire_ns, out.timing.control_wire_ns);
             rec.timing.stage_launch_ns =
                 std::max(rec.timing.stage_launch_ns, out.timing.stage_launch_ns);
-            rec.timing.gpu_active_ns =
-                std::max(rec.timing.gpu_active_ns, out.timing.gpu_active_ns);
+            rec.timing.merge_gpu_activity(out.timing);
         }
     }
     observer->on_step_committed(rec);
@@ -3195,6 +3204,18 @@ std::string EngineCore::fatal_error() const {
     return {};
 }
 
+void EngineCore::set_step_timing_enabled(bool enabled) {
+    if (impl_->config.enable_step_timing == enabled) return;
+    impl_->backend.set_step_timing_enabled(enabled);
+    impl_->config.enable_step_timing = enabled;
+    // Ignore partial samples submitted before the toggle, including split retirements.
+    impl_->timing_start_step = impl_->next_step_id;
+    if (impl_->retiring_record) impl_->retiring_record->timing = {};
+    if (impl_->observer) impl_->observer->on_step_timing_changed(enabled);
+}
+
+bool EngineCore::step_timing_enabled() const noexcept { return impl_->config.enable_step_timing; }
+
 EngineStats EngineCore::stats() const noexcept {
     EngineStats s           = impl_->stats;
     s.healthy               = impl_->watchdog.healthy() && !impl_->backend_fatal;
@@ -3235,13 +3256,75 @@ EngineStats EngineCore::stats() const noexcept {
     return s;
 }
 
-KvPressureSummary EngineCore::kv_pressure() const {
+namespace {
+
+void capture_tier(const context::TierCapacity& src, obs::ContextTierSnapshot& dst,
+                  std::uint32_t replica_id) {
+    dst.total_bytes                 = src.total_bytes;
+    dst.usable_bytes                = src.usable_bytes;
+    dst.shared_free_chunk_bytes     = src.shared_free_chunk_bytes;
+    dst.allocated_slab_bytes        = src.allocated_slab_bytes;
+    dst.slab_free_bytes             = src.slab_free_bytes;
+    dst.live_bytes                  = src.live_bytes;
+    dst.pinned_bytes                = src.pinned_bytes;
+    dst.evictable_bytes             = src.evictable_bytes;
+    dst.retiring_bytes              = src.retiring_bytes;
+    dst.quarantined_bytes           = src.quarantined_bytes;
+    dst.avail_bytes                 = src.avail_bytes;
+    dst.avail_tokens                = src.avail_tokens;
+    dst.waterline_gap_bytes         = src.waterline_gap_bytes;
+    dst.bottleneck_replica_id       = replica_id;
+    dst.min_avail_tokens            = src.avail_tokens;
+    dst.lifetime_max_pressure_ratio = dst.pressure_ratio();
+    dst.tracks.resize(src.tracks.size());
+    for (std::size_t i = 0; i < src.tracks.size(); ++i) {
+        const auto& track        = src.tracks[i];
+        auto& row                = dst.tracks[i];
+        row.track_id             = track.track_id;
+        row.host_direct          = track.residency == context::TrackResidency::HostDirect;
+        row.live_pages           = track.live_pages;
+        row.free_pages           = track.free_pages;
+        row.evictable_pages      = track.evictable_pages;
+        row.retiring_pages       = track.retiring_pages;
+        row.quarantined_pages    = track.quarantined_pages;
+        row.allocated_slab_bytes = track.allocated_slab_bytes;
+    }
+    dst.state.live_slots        = src.state.live_slots;
+    dst.state.free_slots        = src.state.free_slots;
+    dst.state.evictable_slots   = src.state.evictable_slots;
+    dst.state.retiring_slots    = src.state.retiring_slots;
+    dst.state.quarantined_slots = src.state.quarantined_slots;
+    dst.state.allocated_bytes   = src.state.allocated_bytes;
+}
+
+} // namespace
+
+std::vector<obs::ContextShardSnapshot> EngineCore::context_shards() const {
+    std::vector<obs::ContextShardSnapshot> result;
+    (void)kv_pressure(&result);
+    return result;
+}
+
+KvPressureSummary EngineCore::kv_pressure(std::vector<obs::ContextShardSnapshot>* shards) const {
+    if (shards) shards->resize(impl_->replicas.size() * cp_size());
+    std::size_t index = 0;
     KvPressureSummary out{};
     bool first = true;
     for (const auto& rep : impl_->replicas) {
-        for (const auto& shard : rep.cp_stores) {
+        for (std::size_t cp = 0; cp < rep.cp_stores.size(); ++cp) {
+            const auto& shard = rep.cp_stores[cp];
             const auto tiered = shard->capacity();
             const auto& cap   = tiered.device;
+            if (shards) {
+                auto& detail                  = (*shards)[index++];
+                detail.replica_id             = rep.replica_id;
+                detail.cp_rank                = static_cast<std::uint32_t>(cp);
+                detail.shared_physical_memory = tiered.shared_physical_memory;
+                capture_tier(cap, detail.device, rep.replica_id);
+                capture_tier(tiered.host, detail.host, rep.replica_id);
+                detail.host.host_direct_avail_bytes =
+                    shard->schema().has_host_direct_tracks ? tiered.host.avail_bytes : 0;
+            }
             out.total_usable_bytes += cap.usable_bytes;
             out.total_live_bytes += cap.live_bytes;
             out.total_avail_bytes += cap.avail_bytes;
@@ -3253,11 +3336,7 @@ KvPressureSummary EngineCore::kv_pressure() const {
             }
 
             const double used_ratio =
-                cap.usable_bytes > 0
-                    ? static_cast<double>(cap.usable_bytes -
-                                          std::min(cap.usable_bytes, cap.avail_bytes)) /
-                          static_cast<double>(cap.usable_bytes)
-                    : 0.0;
+                obs::context_pressure_ratio(cap.usable_bytes, cap.avail_bytes);
             if (first || used_ratio > out.peak_utilization) {
                 out.peak_utilization      = used_ratio;
                 out.bottleneck_replica_id = rep.replica_id;

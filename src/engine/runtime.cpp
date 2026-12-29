@@ -140,6 +140,7 @@ struct EngineRuntime::Impl {
         Submit,
         Cancel,
         RoleSwitch,
+        SetStepTiming,
         Refit,
         IssueExportLease,
         ExportPrefixLeaseAsync,
@@ -240,6 +241,8 @@ struct EngineRuntime::Impl {
 
     mutable std::mutex snap_mu;
     EngineRuntimeSnapshot latest_snapshot{};
+    std::vector<obs::ContextShardSnapshot> shard_scratch;
+    static inline thread_local Impl* current_rt = nullptr;
 
     // RT-exclusive state (zero mutex needed).
     struct ExportedLeaseEntry {
@@ -412,7 +415,26 @@ struct EngineRuntime::Impl {
         snap.role                   = core.serving_role();
         snap.pending_role           = core.pending_role_switch();
         snap.engine_stats           = core.stats();
-        snap.kv_pressure            = core.kv_pressure();
+        snap.step_timing_enabled    = core.step_timing_enabled();
+        snap.kv_pressure            = core.kv_pressure(&shard_scratch);
+        snap.context_shards.swap(shard_scratch);
+        // Only this thread writes latest_snapshot. Retain peaks across samples,
+        // never mixing evictable occupancy into pressure.
+        const auto& kv = snap.kv_pressure;
+        snap.lifetime_max_pressure_ratio =
+            std::max(latest_snapshot.lifetime_max_pressure_ratio,
+                     obs::context_pressure_ratio(kv.total_usable_bytes, kv.total_avail_bytes));
+        for (std::size_t i = 0; i < latest_snapshot.context_shards.size(); ++i) {
+            const auto& prev = latest_snapshot.context_shards[i];
+            auto& shard      = snap.context_shards[i];
+            shard.device.lifetime_max_pressure_ratio =
+                std::max(prev.device.lifetime_max_pressure_ratio, shard.device.pressure_ratio());
+            shard.host.lifetime_max_pressure_ratio =
+                std::max(prev.host.lifetime_max_pressure_ratio, shard.host.pressure_ratio());
+        }
+        const auto& pacer = bg.pacer();
+        snap.pacer_stats  = {pacer.enabled(), pacer.in_flight_bytes(), pacer.yielded_count(),
+                             pacer.throttled_count()};
         snap.pd_stats               = pd.stats();
         snap.pd_stats.active_export_leases += active_export_leases.size();
         snap.pd_stats.expired_export_leases += pd_leases_expired_rt;
@@ -427,6 +449,7 @@ struct EngineRuntime::Impl {
         snap.export_leases_released = export_leases_released;
         snap.snapshot_ns            = now_ns;
         std::lock_guard lk(snap_mu);
+        shard_scratch.swap(latest_snapshot.context_shards);
         latest_snapshot = std::move(snap);
     }
 
@@ -1079,6 +1102,14 @@ struct EngineRuntime::Impl {
                 break;
             }
 
+            case CmdKind::SetStepTiming:
+                try {
+                    core.set_step_timing_enabled(cmd.u64_arg != 0);
+                    publish_snapshot(now_ns);
+                    cmd.void_promise->set_value();
+                } catch (...) { cmd.void_promise->set_exception(std::current_exception()); }
+                break;
+
             case CmdKind::RoleSwitch:
                 core.request_role_switch(cmd.role);
                 break;
@@ -1348,6 +1379,7 @@ struct EngineRuntime::Impl {
     }
 
     void rt_loop(std::promise<void> started) {
+        current_rt = this;
         try {
             backend_ref.on_execution_thread_start();
             started.set_value();
@@ -1696,6 +1728,22 @@ void EngineRuntime::cancel(model::RequestId request_id) {
     cmd.kind   = Impl::CmdKind::Cancel;
     cmd.req_id = request_id;
     impl_->push_cmd(std::move(cmd));
+}
+
+void EngineRuntime::set_step_timing_enabled(bool enabled) {
+    if (Impl::current_rt == impl_.get()) {
+        impl_->core.set_step_timing_enabled(enabled);
+        impl_->publish_snapshot(steady_now_ns());
+        return;
+    }
+    if (!running()) throw std::runtime_error("EngineRuntime is not running");
+    Impl::Command cmd;
+    cmd.kind         = Impl::CmdKind::SetStepTiming;
+    cmd.u64_arg      = enabled;
+    cmd.void_promise = std::make_shared<std::promise<void>>();
+    auto done        = cmd.void_promise->get_future();
+    impl_->push_cmd(std::move(cmd));
+    done.get();
 }
 
 void EngineRuntime::request_role_switch(ServingRole new_role) {

@@ -35,6 +35,10 @@ struct EngineRuntimeSnapshot {
     std::optional<ServingRole> pending_role{};
     EngineStats engine_stats{};
     KvPressureSummary kv_pressure{};
+    std::vector<obs::ContextShardSnapshot> context_shards{};
+    double lifetime_max_pressure_ratio = 0.0;
+    obs::PacerStats pacer_stats{};
+    bool step_timing_enabled = false;
     PdStats pd_stats{};
     std::uint64_t export_leases_released = 0;
     std::uint64_t snapshot_ns            = 0;
@@ -80,6 +84,8 @@ public:
     [[nodiscard]] model::RequestId submit(RequestSpec spec);
     void cancel(model::RequestId request_id);
     void request_role_switch(ServingRole new_role);
+    // Synchronous while running. Returns after the RT thread publishes the new state.
+    void set_step_timing_enabled(bool enabled);
     [[nodiscard]] std::future<void> request_refit(std::uint64_t new_weight_epoch);
 
     // Thread-safe PD export / import / quarantine commands (executed on RT thread).

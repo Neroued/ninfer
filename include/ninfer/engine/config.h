@@ -2,7 +2,7 @@
 
 #include "ninfer/context/store.h"
 #include "ninfer/core/small_vector.h"
-#include "ninfer/core/telemetry.h"
+#include "ninfer/obs/types.h"
 #include "ninfer/engine/vision_transfer.h"
 #include "ninfer/model/contract.h"
 #include "ninfer/model/multimodal.h"
@@ -11,6 +11,7 @@
 #include "ninfer/text/grammar.h"
 #include "ninfer/types.h"
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -283,7 +284,12 @@ struct EngineStats {
     std::uint64_t computed_prefill_tokens     = 0;
     std::uint64_t committed_decode_tokens     = 0;
     std::uint64_t reused_prompt_tokens        = 0;
-    std::uint64_t decode_rounds               = 0;
+    std::uint64_t decode_steps                = 0;
+    std::uint64_t decode_row_rounds           = 0;
+    std::uint64_t spec_fallback_steps         = 0;
+    std::uint64_t spec_row_rounds             = 0;
+    std::array<std::uint64_t, obs::kMaxSpecPositions> spec_attempted_per_pos{};
+    std::array<std::uint64_t, obs::kMaxSpecPositions> spec_accepted_per_pos{};
     std::uint64_t weight_epoch                  = 0;
     std::uint64_t checkpoints_published         = 0;
     std::uint64_t overlap_checkpoints_captured  = 0;
@@ -313,6 +319,9 @@ public:
     virtual void on_step_completed(const model::StepOutcome& outcome) { (void)outcome; }
 
     virtual void on_step_committed(const obs::StepCommitRecord& record) { (void)record; }
+
+    // Runs on the commit thread, so observers can reset their timing window safely.
+    virtual void on_step_timing_changed(bool enabled) { (void)enabled; }
 
     virtual void on_preempt(model::RequestId request_id, std::uint32_t replica_id) {
         (void)request_id;

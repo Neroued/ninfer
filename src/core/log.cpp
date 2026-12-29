@@ -31,18 +31,6 @@ spdlog::level::level_enum to_spdlog(Level lvl) noexcept {
     return spdlog::level::info;
 }
 
-std::string_view level_name(Level lvl) noexcept {
-    switch (lvl) {
-    case Level::Trace: return "trace";
-    case Level::Debug: return "debug";
-    case Level::Info: return "info";
-    case Level::Warn: return "warn";
-    case Level::Error: return "error";
-    case Level::Off: return "off";
-    }
-    return "info";
-}
-
 std::string iso8601_now() {
     using namespace std::chrono;
     const auto now = system_clock::now();
@@ -101,6 +89,15 @@ void write_field_value(json::Writer& w, const Field::Value& val) {
             }
         },
         val);
+}
+
+void write_fields(json::Writer& w, std::span<const Field> fields) {
+    w.begin_obj();
+    for (const auto& field : fields) {
+        w.key(field.key);
+        write_field_value(w, field.value);
+    }
+    w.end_obj();
 }
 
 void append_field_pretty(std::string& out, const Field& f) {
@@ -178,30 +175,26 @@ std::string format_json(Level lvl, std::string_view comp, std::string_view event
         w.key("event");
         w.val_str(event);
     }
-    if (!msg.empty()) {
+    if (event.empty() && !msg.empty()) {
         w.key("message");
         w.val_str(msg);
     }
-    if (!ctx.trace_id.empty()) {
+    const bool structured = !event.empty() && raw_payload.empty();
+    if (structured || !ctx.trace_id.empty()) {
         w.key("trace_id");
         w.val_str(ctx.trace_id);
     }
-    if (ctx.request_id != 0) {
+    if (structured || ctx.request_id != 0) {
         w.key("request_id");
         w.val_u64(ctx.request_id);
     }
-    if (ctx.rank >= 0) {
+    if (structured || ctx.rank >= 0) {
         w.key("rank");
         w.val_i64(ctx.rank);
     }
-    if (!fields.empty()) {
+    if (structured || !fields.empty()) {
         w.key("fields");
-        w.begin_obj();
-        for (const auto& f : fields) {
-            w.key(f.key);
-            write_field_value(w, f.value);
-        }
-        w.end_obj();
+        write_fields(w, fields);
     }
     if (!raw_payload.empty()) {
         w.key("summary");
@@ -227,6 +220,31 @@ bool should_log(const LogState& s, Level lvl) noexcept {
 }
 
 } // namespace
+
+std::string_view level_name(Level lvl) noexcept {
+    switch (lvl) {
+    case Level::Trace:
+        return "trace";
+    case Level::Debug:
+        return "debug";
+    case Level::Info:
+        return "info";
+    case Level::Warn:
+        return "warn";
+    case Level::Error:
+        return "error";
+    case Level::Off:
+        return "off";
+    }
+    return "info";
+}
+
+std::string encode_fields_json(std::span<const Field> fields) {
+    std::string out;
+    json::Writer writer(out);
+    write_fields(writer, fields);
+    return out;
+}
 
 void set_level(Level lvl) noexcept {
     auto& s = state();

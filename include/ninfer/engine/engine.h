@@ -144,7 +144,12 @@ public:
     [[nodiscard]] bool healthy() const noexcept;
     [[nodiscard]] std::string fatal_error() const;
     [[nodiscard]] EngineStats stats() const noexcept;
-    [[nodiscard]] KvPressureSummary kv_pressure() const;
+    // Optional output lets the runtime reuse storage and sample each store just once.
+    [[nodiscard]] KvPressureSummary
+    kv_pressure(std::vector<obs::ContextShardSnapshot>* shards = nullptr) const;
+    [[nodiscard]] std::vector<obs::ContextShardSnapshot> context_shards() const;
+    void set_step_timing_enabled(bool enabled);
+    [[nodiscard]] bool step_timing_enabled() const noexcept;
     [[nodiscard]] FlightMode flight_mode() const noexcept;
     [[nodiscard]] bool has_in_flight() const noexcept;
     [[nodiscard]] std::uint32_t replica_count() const noexcept;

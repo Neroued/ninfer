@@ -305,7 +305,7 @@ model::ModelWarmupReport Qwen35InstanceState::warmup_once(const model::ModelWarm
     if (opts.vision && vision_encoder != nullptr) {
         const auto t0        = Clock::now();
         const auto& vcfg     = *model_cfg.vision;
-        const std::int32_t m = static_cast<std::int32_t>(vcfg.spatial_merge_size);
+        const std::int32_t m = static_cast<std::int32_t>(vcfg.spatial_align());
         const std::uint32_t max_u = std::max<std::uint32_t>(1U, vision_pool_plan.max_unit_features);
         std::vector<std::uint32_t> feat_sides;
         for (std::uint32_t side : {std::uint32_t{8U}, std::uint32_t{16U}}) {
@@ -320,6 +320,7 @@ model::ModelWarmupReport Qwen35InstanceState::warmup_once(const model::ModelWarm
             qwen::vision::PreparedVisionItem dummy{};
             dummy.modality           = qwen::vision::MediaModality::Image;
             dummy.grid               = qwen::vision::VisionGrid{1, pside, pside};
+            dummy.sub_grids          = {qwen::vision::VisionGrid{1, pside, pside}};
             dummy.patch_count        = patches;
             dummy.feature_count      = feats;
             dummy.features_per_patch = static_cast<std::uint32_t>(vcfg.patch_width());

@@ -266,6 +266,7 @@ def main(argv=None):
                 deepseek_v41.ARCH: deepseek_v41.build_model,
                 "Glm5NextForCausalLM": build_glm5next,
                 "Glm5NextForConditionalGeneration": build_glm5next,
+                "MiniCPMO": build_qwen3_5,
                 "Qwen3_5ForCausalLM": build_qwen3_5,
                 "Qwen3_5ForConditionalGeneration": build_qwen3_5,
                 "Qwen3_5MoeForCausalLM": build_qwen3_5,

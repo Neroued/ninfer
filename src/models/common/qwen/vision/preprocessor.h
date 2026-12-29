@@ -5,6 +5,7 @@
 #include "ninfer/media/decode.h"
 #include "ninfer/media_placeholder.h"
 #include "ninfer/model/multimodal.h"
+#include "ninfer/text/tokenizer.h"
 #include "ninfer/types.h"
 
 #include <cstdint>
@@ -38,10 +39,24 @@ struct PreparedVisionItem {
     MediaModality modality = MediaModality::Image;
     VisionGrid grid{};
     std::uint32_t patch_count        = 0;
-    std::uint32_t feature_count      = 0; // total_patches / (merge * merge)
-    std::uint32_t features_per_patch = 0; // 3 * temporal_patch * patch * patch (1536)
+    std::uint32_t feature_count      = 0; // total_patches / raw_patches_per_token
+    std::uint32_t features_per_patch = 0; // patch_width()
     std::vector<std::uint16_t> patches_bf16;
     std::vector<double> timestamps; // Seconds at the center of each video temporal patch
+    // MiniCPM-V 4.7 per-unit sub-grids (thumbnail + slices for Image, 1 per frame for Video):
+    std::vector<VisionGrid> sub_grids;
+    int slice_rows = 0;
+    int slice_cols = 0;
+
+    [[nodiscard]] std::uint32_t unit_count() const noexcept {
+        return sub_grids.empty() ? static_cast<std::uint32_t>(grid.temporal > 0 ? grid.temporal : 0)
+                                 : static_cast<std::uint32_t>(sub_grids.size());
+    }
+
+    [[nodiscard]] VisionGrid unit_grid(std::uint32_t unit_index) const noexcept {
+        return unit_index < sub_grids.size() ? sub_grids[unit_index]
+                                             : VisionGrid{1, grid.height, grid.width};
+    }
 };
 
 // A compact prompt keeps one atomic pad per temporal unit until after BPE.
@@ -65,18 +80,24 @@ locate_media(const model::MultimodalExpandInput& input);
 
 [[nodiscard]] VisionPrompt expand_vision_prompt(const model::MultimodalExpandInput& input,
                                                 std::span<const MediaPlaceholder> pads,
-                                                std::span<const PreparedVisionItem> items);
+                                                std::span<const PreparedVisionItem> items,
+                                                const VisionConfig* cfg                = nullptr,
+                                                const VisionPreprocessorOptions* opts  = nullptr);
 
 struct VisionEncoderBatch {
     // Non-owning views into PreparedVisionItem::patches_bf16 (caller keeps items alive during
     // encode).
     std::vector<ConstMemorySpan> patch_spans;
     std::vector<std::int32_t> positions;        // Axis-major [patches, 2]: all y then all x
-    std::vector<std::int32_t> position_indices; // [4, patches] (4 corners per patch)
-    std::vector<float> position_weights;        // [4, patches]
+    std::vector<std::int32_t> position_indices; // Qwen: [4, patches]; MiniCPM: [patches]
+    std::vector<float> position_weights;        // Qwen: [4, patches]; MiniCPM: empty
     std::vector<std::int32_t> cu_seqlens;       // [num_frames + 1]
     std::uint32_t patches  = 0;
     std::uint32_t features = 0;
+    // MiniCPM-V 4.7 metadata (empty for Qwen3.5):
+    std::vector<std::int32_t> window_index;
+    std::vector<std::int32_t> downsampled_cu_seqlens;
+    std::vector<std::int32_t> resampler_index;
 };
 
 struct MediaTokenRun {
@@ -99,6 +120,12 @@ decode_media_uri(std::string_view uri, const media::MediaAcquirePolicy& policy =
                                                         const VisionConfig& cfg,
                                                         const VisionPreprocessorOptions& opts = {},
                                                         const media::decode::Policy& policy   = {});
+
+// Builds individual 1-unit PreparedVisionItem entries for MiniCPM sliced images on [begin, end).
+[[nodiscard]] std::vector<PreparedVisionItem>
+preprocess_minicpm_image_units(std::span<const std::uint8_t> bytes, const VisionConfig& cfg,
+                               const VisionPreprocessorOptions& opts, std::size_t begin,
+                               std::size_t end, const media::decode::Policy& policy = {});
 
 [[nodiscard]] PreparedVisionItem preprocess_video_bytes(std::span<const std::uint8_t> bytes,
                                                         const VisionConfig& cfg,
@@ -141,5 +168,16 @@ build_encoder_batches(std::span<const PreparedVisionItem> items, const VisionCon
                                                      std::span<const PreparedVisionItem> items,
                                                      std::span<const MediaTokenRun> runs,
                                                      const VisionConfig& cfg);
+
+// Computes exact MiniCPM-o 5.5 Canvas 3D M-RoPE positions [3, seq_len] and rope_delta.
+[[nodiscard]] MropePositions compute_canvas_mrope_positions(
+    std::span<const TokenId> input_ids, std::span<const PreparedVisionItem> items,
+    std::span<const MediaTokenRun> runs, const text::Tokenizer& tokenizer, const VisionConfig& cfg,
+    const VisionPreprocessorOptions& opts);
+
+// Computes Canvas 3D M-RoPE positions from slice layout (used by remote registration without tokens).
+[[nodiscard]] MropePositions compute_canvas_mrope_positions_from_runs(
+    std::uint32_t seq_len, std::span<const PreparedVisionItem> items,
+    std::span<const MediaTokenRun> runs, const VisionConfig& cfg);
 
 } // namespace ninfer::models::qwen::vision

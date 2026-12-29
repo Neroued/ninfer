@@ -41,11 +41,34 @@ struct VisionLayerWeights {
     ops::ActivationPolicy fc2_policy    = ops::ActivationPolicy::A16Only;
 };
 
+struct VitMergerWeights {
+    Tensor norm1_weight;
+    Tensor norm1_bias;
+    Weight qkv;
+    Tensor qkv_bias;
+    Weight output;
+    Tensor output_bias;
+    Tensor pre_norm_weight;
+    Tensor pre_norm_bias;
+    Weight fc1;
+    Tensor fc1_bias;
+    Weight fc2;
+    Tensor fc2_bias;
+    ops::ActivationPolicy qkv_policy    = ops::ActivationPolicy::A16Only;
+    ops::ActivationPolicy output_policy = ops::ActivationPolicy::A16Only;
+    ops::ActivationPolicy fc1_policy    = ops::ActivationPolicy::A16Only;
+    ops::ActivationPolicy fc2_policy    = ops::ActivationPolicy::A16Only;
+};
+
 struct VisionWeights {
     Weight patch_embedding;
     Tensor patch_embedding_bias;
     Tensor position_embedding; // [hidden_size, num_position_embeddings] view
+    std::optional<Weight> position_embedding_table; // MiniCPM lookup table
     std::vector<VisionLayerWeights> layers;
+    std::optional<VitMergerWeights> vit_merger; // MiniCPM intermediate window merger
+    Tensor post_layernorm_weight;               // MiniCPM post_layernorm
+    Tensor post_layernorm_bias;
     Tensor merger_norm_weight;
     Tensor merger_norm_bias;
     Weight merger_fc1;
@@ -102,6 +125,9 @@ public:
     [[nodiscard]] const VisionConfig& config() const noexcept { return config_; }
 
 private:
+    void encode_minicpm(const VisionEncoderBatch& batch, Tensor& output, WorkspaceArena& workspace,
+                        VisionStagingRing& ring, const ExecutionView& exec) const;
+
     VisionConfig config_;
     VisionWeights weights_;
 };

@@ -1766,4 +1766,48 @@ TEST_CASE("Prefix cache leading system anchor marks all contiguous leading syste
     }
 }
 
+TEST_CASE("Qwen frontend accepts MiniCPM image and video placeholders") {
+    using namespace ninfer::frontend;
+    using namespace ninfer::protocol;
+
+    TextFrontendConfig cfg{};
+    cfg.model_id = "minicpm-o-5.5";
+    cfg.chat_template_source =
+        "{%- for m in messages -%}<|im_start|>{{ m.role }}\n"
+        "{%- if m.content is string -%}{{ m.content }}"
+        "{%- else -%}{%- for it in m.content -%}"
+        "{%- if it.type == 'image' -%}(<image>./</image>)"
+        "{%- elif it.type == 'video' -%}(<video>./</video>)"
+        "{%- elif it.type == 'text' -%}{{ it.text }}{%- endif -%}"
+        "{%- endfor -%}{%- endif -%}<|im_end|>\n{%- endfor -%}"
+        "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
+    auto fe = FrontendRegistry::instance().get("qwen").create(cfg);
+
+    const auto req = parse_openai_chat_request(R"({
+        "model": "minicpm-o-5.5",
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AA=="}},
+                {"type": "text", "text": "describe both"}
+            ]}
+        ]
+    })");
+    const auto pp = fe->prepare_prompt(req);
+    REQUIRE(pp.media_refs.size() == 2U);
+    REQUIRE(pp.media_placeholders.size() == 2U);
+    CHECK(pp.media_placeholders[0].media_index == 0U);
+    CHECK_FALSE(pp.media_placeholders[0].is_video);
+    CHECK(pp.rendered_prompt.substr(pp.media_placeholders[0].byte_begin,
+                                    pp.media_placeholders[0].byte_end -
+                                        pp.media_placeholders[0].byte_begin) ==
+          "(<image>./</image>)");
+    CHECK(pp.media_placeholders[1].media_index == 1U);
+    CHECK(pp.media_placeholders[1].is_video);
+    CHECK(pp.rendered_prompt.substr(pp.media_placeholders[1].byte_begin,
+                                    pp.media_placeholders[1].byte_end -
+                                        pp.media_placeholders[1].byte_begin) ==
+          "(<video>./</video>)");
+}
+
 } // namespace

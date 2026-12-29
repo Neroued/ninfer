@@ -92,20 +92,47 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
                                "chat template omitted a media anchor");
     }
 
+    constexpr std::string_view kMiniImage        = "<image>./</image>";
+    constexpr std::string_view kMiniImageWrapped = "(<image>./</image>)";
+    constexpr std::string_view kMiniVideo        = "<video>./</video>";
+    constexpr std::string_view kMiniVideoWrapped = "(<video>./</video>)";
+
     for (std::size_t pos = 0; pos < source.size();) {
-        const auto image = find_marker(output, kImagePad, pos);
-        const auto video = find_marker(output, kVideoPad, pos);
-        const auto pad   = std::min(image, video);
+        const auto qwen_img  = find_marker(output, kImagePad, pos);
+        const auto qwen_vid  = find_marker(output, kVideoPad, pos);
+        const auto mini_imgw = find_marker(output, kMiniImageWrapped, pos);
+        const auto mini_img  = find_marker(output, kMiniImage, pos);
+        const auto mini_vidw = find_marker(output, kMiniVideoWrapped, pos);
+        const auto mini_vid  = find_marker(output, kMiniVideo, pos);
+        const auto pad = std::min({qwen_img, qwen_vid, mini_imgw, mini_img, mini_vidw, mini_vid});
         if (pad == std::string::npos) break;
-        const bool is_video           = (pad == video && pad != image);
-        const std::string_view token  = is_video ? kVideoPad : kImagePad;
-        const std::size_t wrapper_end = pad + token.size() + kVisionEnd.size();
-        if (pad < kVisionStart.size() || wrapper_end > source.size() ||
-            source.substr(pad - kVisionStart.size(), kVisionStart.size()) != kVisionStart ||
-            source.substr(pad + token.size(), kVisionEnd.size()) != kVisionEnd ||
-            !template_bytes(output, pad - kVisionStart.size(), wrapper_end)) {
-            throw RequestError(RequestErrorKind::InvalidRequest,
-                               "chat template media pad requires a complete Qwen vision wrapper");
+
+        bool is_video        = false;
+        std::size_t span_len = 0;
+        if (pad == qwen_img || pad == qwen_vid) {
+            is_video                      = (pad == qwen_vid && pad != qwen_img);
+            const std::string_view token  = is_video ? kVideoPad : kImagePad;
+            const std::size_t wrapper_end = pad + token.size() + kVisionEnd.size();
+            if (pad < kVisionStart.size() || wrapper_end > source.size() ||
+                source.substr(pad - kVisionStart.size(), kVisionStart.size()) != kVisionStart ||
+                source.substr(pad + token.size(), kVisionEnd.size()) != kVisionEnd ||
+                !template_bytes(output, pad - kVisionStart.size(), wrapper_end)) {
+                throw RequestError(RequestErrorKind::InvalidRequest,
+                                   "chat template media pad requires a complete Qwen vision wrapper");
+            }
+            span_len = token.size();
+        } else if (pad == mini_imgw) {
+            is_video = false;
+            span_len = kMiniImageWrapped.size();
+        } else if (pad == mini_img) {
+            is_video = false;
+            span_len = kMiniImage.size();
+        } else if (pad == mini_vidw) {
+            is_video = true;
+            span_len = kMiniVideoWrapped.size();
+        } else {
+            is_video = true;
+            span_len = kMiniVideo.size();
         }
         const auto ordinal = result.media_placeholders.size();
         const auto index   = ordinal < media_order.size() ? media_order[ordinal] : ordinal;
@@ -114,8 +141,8 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
                                "chat template media placeholders do not match input media items");
         }
         result.media_placeholders.push_back(
-            MediaPlaceholder{pad, pad + token.size(), index, is_video});
-        pos = pad + token.size();
+            MediaPlaceholder{pad, pad + span_len, index, is_video});
+        pos = pad + span_len;
     }
     if (result.media_placeholders.size() != media_is_video.size()) {
         throw RequestError(RequestErrorKind::InvalidRequest,

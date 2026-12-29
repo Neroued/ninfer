@@ -501,7 +501,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         const std::size_t bytes_per_feature =
             static_cast<std::size_t>(model_cfg.text.hidden_size) * 2U;
         const std::uint64_t pm =
-            static_cast<std::uint64_t>(vcfg_m.patch_size) * vcfg_m.spatial_merge_size;
+            static_cast<std::uint64_t>(vcfg_m.patch_size) * vcfg_m.spatial_align();
         const std::uint64_t px_per_feat = std::max<std::uint64_t>(1ULL, pm * pm);
         const std::uint32_t model_max_unit_features = static_cast<std::uint32_t>(
             std::max<std::uint64_t>(1ULL, model_cfg.vision_preprocessor.image_max_pixels / px_per_feat));
@@ -534,7 +534,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
                                            vision_pool_plan.pool_blocks},
             vision_output_dev.span());
 
-        const std::uint32_t m2 = vcfg_m.spatial_merge_size * vcfg_m.spatial_merge_size;
+        const std::uint32_t m2 = static_cast<std::uint32_t>(vcfg_m.raw_patches_per_token());
         const auto init_stage_feats = std::clamp(vision_pool_plan.max_unit_features, 1U, 1024U);
         const auto vision_slot_bytes = vision_encoder->staging_bytes(init_stage_feats * m2, 1U);
         vision_staging_ring.emplace(dev_ctx, vision_slot_bytes);

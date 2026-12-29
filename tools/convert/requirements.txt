@@ -1,0 +1,6 @@
+# Offline weight conversion dependencies (python3 -m tools.convert).
+# Install PyTorch matching your CUDA version when running with --device cuda.
+numpy>=1.26
+sympy>=1.12
+tokenizers>=0.20
+torch>=2.4

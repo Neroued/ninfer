@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 from contextlib import ExitStack
 import importlib.util
 import json
@@ -10,21 +11,24 @@ from pathlib import Path
 import sys
 from collections.abc import Mapping
 
-import torch
+DEFAULT_SOURCE_CACHE_MIB = 2048
 
-from . import deepseek_v41
-from .official_recipes import RECIPES
-from .methods import SOURCE_CACHE_BYTES
-from .pipeline import convert
-from .proposal import add_official_proposal
-from .glm5next import build_model as build_glm5next
-from .qwen3_5 import build_model as build_qwen3_5
-from .qwen4 import (
-    build_model as build_qwen4,
-    build_ngram_table_model as build_qwen4_ngram_table,
-)
-from .recipe import Recipe
-from .sources.safetensors import SafetensorsSource
+
+def _official_recipe_names() -> list[str]:
+    """Read RECIPES keys from official_recipes.py without requiring torch at CLI help time."""
+    recipes_file = Path(__file__).with_name("official_recipes.py")
+    tree = ast.parse(recipes_file.read_text(encoding="utf-8"), filename=str(recipes_file))
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            if any(isinstance(t, ast.Name) and t.id == "RECIPES" for t in node.targets):
+                if isinstance(node.value, ast.Dict):
+                    names = [
+                        k.value
+                        for k in node.value.keys
+                        if isinstance(k, ast.Constant) and isinstance(k.value, str)
+                    ]
+                    return sorted(names)
+    raise RuntimeError("RECIPES mapping not found in official_recipes.py")
 
 
 class SourceInputs(Mapping):
@@ -41,6 +45,8 @@ class SourceInputs(Mapping):
                 raise ValueError(
                     f"selected recipe requires source {name!r}; provide --source {name}=PATH"
                 )
+            from .sources.safetensors import SafetensorsSource
+
             self._sources[name] = self._stack.enter_context(
                 SafetensorsSource(self._paths[name])
             )
@@ -80,9 +86,9 @@ def _pairs(values, label):
     return result
 
 
-def _function(value: str):
-    if value in RECIPES:
-        return RECIPES[value]
+def _function(value: str, recipes: Mapping):
+    if value in recipes:
+        return recipes[value]
     filename, separator, function = value.rpartition(":")
     if not separator:
         filename, function = value, "configure"
@@ -106,15 +112,18 @@ def _function(value: str):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--list-recipes",
+        action="store_true",
+        help="print built-in official recipe names and exit",
+    )
+    parser.add_argument(
         "--model",
         type=Path,
-        required=True,
         help="primary checkpoint/config and default resources",
     )
     parser.add_argument(
         "--recipe",
-        required=True,
-        help="official name or Python file[:function]; defaults to configure in a file",
+        help="official name (see --list-recipes) or Python file[:function]; defaults to configure in a file",
     )
     parser.add_argument(
         "--override",
@@ -154,7 +163,7 @@ def main(argv=None):
         help="int64 vocabulary counts required for indexed proposals, unused for full proposals",
     )
     parser.add_argument("--name", help="public instance name saved in metadata")
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=Path, help="output .ninfer artifact path")
     parser.add_argument("--device", default="cuda")
     parser.add_argument(
         "--rows-per-chunk",
@@ -170,7 +179,7 @@ def main(argv=None):
     parser.add_argument(
         "--source-cache-mib",
         type=int,
-        default=SOURCE_CACHE_BYTES // (1024 * 1024),
+        default=DEFAULT_SOURCE_CACHE_MIB,
         help="maximum cached FP32 source for multi-pass methods; 0 streams both passes (default: %(default)s)",
     )
     parser.add_argument(
@@ -180,8 +189,34 @@ def main(argv=None):
         help="strict per-file byte ceiling (default: 32GB target, merging trailing parts <30%% up to 50GB)",
     )
     args = parser.parse_args(argv)
+    if args.list_recipes:
+        for name in _official_recipe_names():
+            print(name)
+        return
+    missing = [
+        flag
+        for flag, value in (("--model", args.model), ("--recipe", args.recipe), ("--out", args.out))
+        if value is None
+    ]
+    if missing:
+        parser.error("the following arguments are required: " + ", ".join(missing))
     if args.cpu_threads <= 0:
         parser.error("--cpu-threads must be positive")
+    import torch
+
+    from . import deepseek_v41
+    from .glm5next import build_model as build_glm5next
+    from .official_recipes import RECIPES
+    from .pipeline import convert
+    from .proposal import add_official_proposal
+    from .qwen3_5 import build_model as build_qwen3_5
+    from .qwen4 import (
+        build_model as build_qwen4,
+        build_ngram_table_model as build_qwen4_ngram_table,
+    )
+    from .recipe import Recipe
+    from .sources.safetensors import SafetensorsSource
+
     torch.set_num_threads(args.cpu_threads)
     paths = _pairs(args.source, "source")
     if "base" in paths:
@@ -252,7 +287,7 @@ def main(argv=None):
                 resource_overrides=overrides,
             )
         recipe = Recipe(model)
-        _function(args.recipe)(model, recipe, sources)
+        _function(args.recipe, RECIPES)(model, recipe, sources)
         if args.proposal and "proposal" not in model.components["text"]:
             add_official_proposal(
                 recipe,
@@ -260,7 +295,7 @@ def main(argv=None):
                 rows=args.proposal_rows,
             )
         if args.override:
-            _function(args.override)(model, recipe, sources)
+            _function(args.override, RECIPES)(model, recipe, sources)
 
         def progress(index, total, job):
             label = job.parameters[0]

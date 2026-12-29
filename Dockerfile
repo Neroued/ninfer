@@ -26,14 +26,7 @@ RUN apt-get update \
     && apt-get install --yes --no-install-recommends \
         build-essential \
         cmake \
-        libavcodec-dev \
-        libavformat-dev \
-        libavutil-dev \
-        libcurl4-openssl-dev \
         libhwloc-dev \
-        libjpeg-dev \
-        libpng-dev \
-        libswscale-dev \
         liburing-dev \
         ninja-build \
         pkg-config \
@@ -45,6 +38,7 @@ COPY . .
 RUN cmake -S . -B /build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DNINFER_TARGET=cpu-only \
+        -DNINFER_BUILD_ROUTER_ONLY=ON \
         -DNINFER_BUILD_TESTS=OFF \
         -DNINFER_BUILD_BENCH=OFF \
     && cmake --build /build --parallel --target ninfer-router

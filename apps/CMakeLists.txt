@@ -1,5 +1,6 @@
-add_library(ninfer_runtime STATIC
-  common/runtime_assembly.cpp)
+if(NOT NINFER_BUILD_ROUTER_ONLY)
+  add_library(ninfer_runtime STATIC
+    common/runtime_assembly.cpp)
 target_include_directories(ninfer_runtime
   PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(ninfer_runtime
@@ -50,9 +51,10 @@ if(TARGET ninfer_device)
   ninfer_apply_warnings(ninfer-bench)
 endif()
 
-add_executable(ninfer-worker ninfer_worker_main.cpp)
-target_link_libraries(ninfer-worker PRIVATE ninfer_runtime)
-ninfer_apply_warnings(ninfer-worker)
+  add_executable(ninfer-worker ninfer_worker_main.cpp)
+  target_link_libraries(ninfer-worker PRIVATE ninfer_runtime)
+  ninfer_apply_warnings(ninfer-worker)
+endif()
 
 add_executable(ninfer-router ninfer_router_main.cpp)
 target_link_libraries(ninfer-router PRIVATE ninfer_router_service)

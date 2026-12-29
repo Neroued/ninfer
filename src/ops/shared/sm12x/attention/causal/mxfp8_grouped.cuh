@@ -402,7 +402,7 @@ __global__ __launch_bounds__(Warps * 32, MinBlocks) void mxfp8_grouped_mma_kerne
     const unsigned v_as   = (lane >> 4) << 4;
     const unsigned v_r    = (lane & 7) << 4;
 
-    // 4. Async KV tile loader 鈥?ALL scales AND codes via cp_async_zfill<16, quant_kv_load_cache()> (0 stall!)
+    // 4. Async KV tile loader -- ALL scales AND codes via cp_async_zfill<16, quant_kv_load_cache()> (0 stall!)
     const int key_blocks         = common::div_up(eff_end - split_lo, Bc);
     const std::uint32_t blk_toks = args.paged.block_tokens;
     const std::size_t kv_stride  = static_cast<std::size_t>(kv_head) * blk_toks;

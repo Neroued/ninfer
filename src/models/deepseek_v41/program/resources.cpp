@@ -588,7 +588,7 @@ DeepSeekV41InstanceState::DeepSeekV41InstanceState(model::ModelLoadOptions opt)
         public_vocab_size = static_cast<std::uint32_t>(tok->vocab_size());
     }
 
-    // 6. CUDA Graph bucket & capture planning (respects TG-V300 max=96 + eager light heads and Spark fine buckets).
+    // 6. Execution graph bucket & capture planning (respects target graph-cap and eager-head properties).
     graph_suite.set_max_entries(dev_ctx.properties().max_graph_executables);
     graph_suite.set_eager_light_heads(dev_ctx.properties().prefer_eager_light_heads);
     const std::uint32_t local_layers =

@@ -374,7 +374,7 @@ TEST_CASE("context_query_attention matches FP64 with 4B PageOffset256 and single
     AttentionMathOptions opts{};
     opts.lse_out = &lse;
 
-    // Capture ONE single CUDA Graph 鈥?replay across wildly varying context lengths (0 -> 4096)
+    // Capture ONE single CUDA Graph -- replay across wildly varying context lengths (0 -> 4096)
     // with ZERO graph patching and ZERO recapture!
     DecodeGraphDefinition def;
     def.capture(cuda_stream_of(exec), [&] {

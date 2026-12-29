@@ -438,7 +438,7 @@ __global__ __launch_bounds__(512, 1) void causal_nvfp4_tiled_mma_kernel(
     for (int kb = 0; kb < full_blocks; ++kb) { run_tile.template operator()<true>(kb); }
     for (int kb = full_blocks; kb < key_blocks; ++kb) { run_tile.template operator()<false>(kb); }
 
-    // Epilogue (4 Consumer Warps only 鈥?Producers already exited!)
+    // Epilogue (4 Consumer Warps only -- Producers already exited!)
     const bool direct_write = DirectOut || (active_splits == 1);
     const std::int64_t partial_start =
         args.ragged_long ? static_cast<std::int64_t>(partial_base + split) * Br - q0

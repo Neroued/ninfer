@@ -85,7 +85,7 @@ void reference_context_query_sequence_f64(std::span<const std::uint16_t> q_bf16,
 
 // 4. Cyclic-Ring SWA FP64 reference (Symmetric / Causal / BlockWide over [0, L) ring + [0, V) temp).
 //    ring_k_bf16 / ring_v_raw: logical committed history indexed by absolute position p in [0, L)
-//    (or directly from cyclic ring slot p % capacity 鈥?caller supplies committed [max(0,L-W), L)).
+//    (or directly from cyclic ring slot p % capacity -- caller supplies committed [max(0,L-W), L)).
 void reference_cyclic_swa_sequence_f64(std::span<const std::uint16_t> q_bf16,
                                        std::span<const std::uint16_t> qk_bf16,
                                        std::span<const std::uint16_t> qv_bf16,

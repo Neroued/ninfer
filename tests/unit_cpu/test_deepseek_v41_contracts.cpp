@@ -1996,7 +1996,7 @@ TEST_CASE("dsv41 model: sharding across Spark TP2+DCP2, Form I/II, DecodeOnly & 
     CHECK(plan_one(*vsep, topo_spark, 0U).ownership != model::WeightOwnership::Omitted);
     CHECK(plan_one(*vsep, topo_spark, 1U).ownership != model::WeightOwnership::Omitted);
 
-    // 2. TG-V300 Form II (20L Encoder-Only P + L20.kv_bridge): 0 B DSpark, 0 B output_head
+    // 2. Form II (20L Encoder-Only P + L20.kv_bridge): 0 B DSpark, 0 B output_head
     SyntheticDsv41Spec prod_ep_spec{};
     prod_ep_spec.n_routed_experts = 384;
     prod_ep_spec.dspark_experts   = 128;
@@ -2027,7 +2027,7 @@ TEST_CASE("dsv41 model: sharding across Spark TP2+DCP2, Form I/II, DecodeOnly & 
     CHECK(find_spec(sp_form2, "text/layers/20/attn/wq_b") == nullptr);
     CHECK(find_spec(sp_form2, "text/layers/20/ffn/experts/gate_up") == nullptr);
 
-    // 3. TG-V300 Form I (40L Full P + Light DSpark 82.6 MiB)
+    // 3. Form I (40L Full P + Light DSpark 82.6 MiB)
     dsv41::DeepSeekV41LoadOptions opt_form1{};
     opt_form1.serving_role          = ServingRole::PrefillOnly;
     opt_form1.pd_handoff_mode       = model::PdHandoffMode::FullState;
@@ -2182,19 +2182,12 @@ TEST_CASE("dsv41 model: DeepSeekEngramHasher matches CPU reference, chunk handof
     }
 }
 
-TEST_CASE("dsv41 model: live Spark EXL3 artifact config, sharding & context smoke") {
+TEST_CASE("dsv41 model: live EXL3 artifact config, sharding & context smoke") {
     const char* env_path = std::getenv("NINFER_DSV41_LIVE_ARTIFACT");
-    const std::filesystem::path artifact_path =
-        (env_path != nullptr && env_path[0] != '\0')
-            ? std::filesystem::path(env_path)
-            : std::filesystem::path(
-                  "/home/neroued/models/DeepSeek-V4.1-Flash-NInfer-Spark-EXL3/"
-                  "deepseek_v41_spark_exl3.ninfer");
-    if (!std::filesystem::exists(artifact_path)) {
-        REQUIRE_MESSAGE(env_path == nullptr,
-                        "NINFER_DSV41_LIVE_ARTIFACT points to missing file: " << artifact_path);
-        return;
-    }
+    if (env_path == nullptr || env_path[0] == '\0') { return; }
+    const std::filesystem::path artifact_path(env_path);
+    REQUIRE_MESSAGE(std::filesystem::exists(artifact_path),
+                    "NINFER_DSV41_LIVE_ARTIFACT points to missing file: " << artifact_path);
 
     const artifact::Reader reader(artifact_path.string());
     REQUIRE(dsv41::is_deepseek_v41_artifact(reader));

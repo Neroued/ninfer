@@ -437,7 +437,7 @@ void run_proposal_suite(const DeviceContext& dev, L2FlushContext& flush, const B
                 // Prime all D columns so accept sees valid proposals
                 for (int s = 0; s < D; ++s) {
                     sample_proposal_candidates(t_pkeys, fmt, cfg_ptr, t_pos, t_nonce, s, t_live,
-                                               t_drafts, t_ids, t_probs, exec);
+                                               t_drafts, t_ids, t_probs, {}, exec);
                 }
                 CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
@@ -459,7 +459,7 @@ void run_proposal_suite(const DeviceContext& dev, L2FlushContext& flush, const B
                     if (opt.ncu_case != pcase) { continue; }
                     flush.evict(cuda_stream_of(exec));
                     sample_proposal_candidates(t_pkeys, fmt, cfg_ptr, t_pos, t_nonce, 2, t_live,
-                                               t_drafts, t_ids, t_probs, exec);
+                                               t_drafts, t_ids, t_probs, {}, exec);
                     CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
                     std::printf("[NCU_CASE] %s done\n", pcase);
                     return;
@@ -467,7 +467,7 @@ void run_proposal_suite(const DeviceContext& dev, L2FlushContext& flush, const B
 
                 const auto st_prop = measure_op(dev, mcfg, flush, [&] {
                     sample_proposal_candidates(t_pkeys, fmt, cfg_ptr, t_pos, t_nonce, 2, t_live,
-                                               t_drafts, t_ids, t_probs, exec);
+                                               t_drafts, t_ids, t_probs, {}, exec);
                 });
                 const auto st_acc  = measure_op(dev, mcfg, flush, [&] {
                     verify_accept_from_summaries(t_tkeys, cfg_ptr, t_drafts, t_ids, t_probs, t_ext,

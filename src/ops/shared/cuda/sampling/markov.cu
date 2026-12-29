@@ -506,6 +506,7 @@ SelectPlan markov_plan(int rows, int batch, int cap, CandidateFormat format) {
 
 struct MarkovArgs {
     const void* base;
+    std::int64_t base_stride;
     const Bf* head;
     const Bf* embed;
     const int* prev_tokens;
@@ -584,7 +585,7 @@ __device__ __forceinline__ void markov_select(const MarkovArgs& a, int b, int st
     const int first   = start + lane * items;
     const int token   = a.begin + first;
     const int avail   = min(a.rows - first, a.domain - token);
-    const auto offset = static_cast<std::int64_t>(b) * a.rows + first;
+    const auto offset = static_cast<std::int64_t>(b) * a.base_stride + first;
     float values[items]{};
     if (avail > 0) {
         if (a.fp32) {
@@ -1079,7 +1080,7 @@ __device__ __forceinline__ MarkovPrefetch2 markov_prefetch_tile_64(const MarkovA
     const int token = a.begin + first;
     const int avail = min(a.rows - first, a.domain - token);
     if (avail <= 0) { return p; }
-    const auto elem = static_cast<std::int64_t>(b) * a.rows + first;
+    const auto elem = static_cast<std::int64_t>(b) * a.base_stride + first;
     if (avail >= 2) {
         if (a.fp32) {
             const float* bp = static_cast<const float*>(a.base) + elem;
@@ -1406,7 +1407,7 @@ __launch_bounds__(kMarkovWarpThreads, 2) __global__
         std::uint32_t raw_mask = 1U;
         int mask_bit           = 0;
         if (in_rg) {
-            const auto elem = static_cast<std::int64_t>(offset) * a.rows + row;
+            const auto elem = static_cast<std::int64_t>(offset) * a.base_stride + row;
             raw_base        = a.fp32 ? __float_as_uint(static_cast<const float*>(a.base)[elem])
                                      : static_cast<std::uint32_t>(
                                     __bfloat16_as_ushort(static_cast<const Bf*>(a.base)[elem]));
@@ -2219,7 +2220,7 @@ __launch_bounds__(32) __global__
                                 int* __restrict__ prop_ids, std::int64_t ids_col_stride,
                                 std::int64_t ids_row_stride, float* __restrict__ prop_probs,
                                 std::int64_t probs_col_stride, std::int64_t probs_row_stride,
-                                int k_q) {
+                                int k_q, int* __restrict__ step_drafts) {
     static_assert(FixedRanks == 0 || FixedRanks == 1 || FixedRanks == 2);
     const int row  = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x);
@@ -2252,7 +2253,10 @@ __launch_bounds__(32) __global__
                        static_cast<std::int64_t>(step_index) * probs_col_stride;
 
     if (!is_live) {
-        if (lane == 0) { *draft_dst = 0; }
+        if (lane == 0) {
+            *draft_dst = 0;
+            if (step_drafts) { step_drafts[row] = 0; }
+        }
         for (int k = lane; k < k_q; k += 32) {
             ids_dst[k]   = -1;
             probs_dst[k] = 0.0F;
@@ -2274,7 +2278,10 @@ __launch_bounds__(32) __global__
         greedy ? 1 : min(sampling_candidate_cap(cfg_top_k, kMarkovProposalCandidates), cap);
     const int count = __popc(__ballot_sync(0xffffffffU, lane < limit && key != 0ULL));
     if (count == 0) {
-        if (lane == 0) { *draft_dst = -1; }
+        if (lane == 0) {
+            *draft_dst = -1;
+            if (step_drafts) { step_drafts[row] = -1; }
+        }
         for (int k = lane; k < k_q; k += 32) {
             ids_dst[k]   = -1;
             probs_dst[k] = 0.0F;
@@ -2284,7 +2291,10 @@ __launch_bounds__(32) __global__
 
     const int id = lane < count ? id_from_order_key(key) : -1;
     if (greedy) {
-        if (lane == 0) { *draft_dst = id; }
+        if (lane == 0) {
+            *draft_dst = id;
+            if (step_drafts) { step_drafts[row] = id; }
+        }
         for (int k = lane; k < k_q; k += 32) {
             ids_dst[k]   = (k == 0) ? id : -1;
             probs_dst[k] = (k == 0) ? 1.0F : 0.0F;
@@ -2320,7 +2330,10 @@ __launch_bounds__(32) __global__
     }
 
     if (support == 1) {
-        if (lane == 0) { *draft_dst = id; }
+        if (lane == 0) {
+            *draft_dst = id;
+            if (step_drafts) { step_drafts[row] = id; }
+        }
         return;
     }
 
@@ -2328,7 +2341,10 @@ __launch_bounds__(32) __global__
         exact_uniform(seed, nonce, base_pos + step_index, SamplePurpose::MarkovProposal);
     const int token = lane < support ? id : INT_MAX;
     const int drawn = exact_draw_fast(token, prob, u);
-    if (lane == 0) { *draft_dst = drawn; }
+    if (lane == 0) {
+        *draft_dst = drawn;
+        if (step_drafts) { step_drafts[row] = drawn; }
+    }
 }
 
 } // namespace
@@ -2348,16 +2364,21 @@ void markov_logits_candidates(const Tensor& base, const Tensor& embed, const Wei
     constexpr const char* op = "markov_logits_candidates";
     if (!exec.valid()) { throw std::invalid_argument("markov_logits_candidates: invalid exec"); }
     const int dev = exec.device_id(), rows = base.ne[0], batch = base.ne[1], rank = embed.ne[0];
-    check_contiguous_dtype(base, base.dtype, "base_logits", dev, op, false);
+    check_device_tensor(base, "base_logits", dev, op, false);
     check_contiguous_dtype(embed, DType::BF16, "markov_embed", dev, op, false);
     check_contiguous_dtype(out, DType::I64, "out", dev, op, false);
     check_live_rows(live, batch, dev, op);
-    const int cap   = out.ne[0] - (format != CandidateFormat::Keys);
-    const auto plan = markov_plan(rows, batch, cap, format);
+    const int cap                 = out.ne[0] - (format != CandidateFormat::Keys);
+    const auto plan               = markov_plan(rows, batch, cap, format);
+    const bool fp32               = base.dtype == DType::FP32;
+    const std::int64_t elem_bytes = fp32 ? 4 : 2;
     if ((base.dtype != DType::BF16 && base.dtype != DType::FP32) || base.ne[2] != 1 ||
-        base.ne[3] != 1 || embed.ne[1] != batch || embed.ne[2] != 1 || embed.ne[3] != 1 ||
-        rank < 1 || begin < 0 || domain <= 0 || out.ne[1] != 1 || out.ne[2] != batch ||
-        out.ne[3] != 1 || !configs || !is_aligned_ptr(configs, alignof(SamplingRowDesc)) ||
+        base.ne[3] != 1 || base.nb[0] != elem_bytes ||
+        (batch > 1 && (base.nb[1] < static_cast<std::int64_t>(rows) * elem_bytes ||
+                       (base.nb[1] % elem_bytes) != 0)) ||
+        embed.ne[1] != batch || embed.ne[2] != 1 || embed.ne[3] != 1 || rank < 1 || begin < 0 ||
+        domain <= 0 || out.ne[1] != 1 || out.ne[2] != batch || out.ne[3] != 1 || !configs ||
+        !is_aligned_ptr(configs, alignof(SamplingRowDesc)) ||
         (masks.words &&
          (masks.device_id != dev || masks.stride_words <= 0 || masks.total_cols <= 0))) {
         throw std::invalid_argument(
@@ -2381,9 +2402,10 @@ void markov_logits_candidates(const Tensor& base, const Tensor& embed, const Wei
     }
     check_disjoint(out, base, "out and logits", op);
     check_disjoint(out, embed, "out and embedding", op);
-    const bool fp32    = base.dtype == DType::FP32;
-    const bool aligned = is_aligned_ptr(base.data, 16) && rows % (fp32 ? 4 : 8) == 0;
+    const std::int64_t base_stride = (batch > 1) ? (base.nb[1] / elem_bytes) : rows;
+    const bool aligned = is_aligned_ptr(base.data, 16) && (batch <= 1 || (base.nb[1] % 16) == 0);
     const MarkovArgs args{base.data,
+                          base_stride,
                           static_cast<const Bf*>(head.qdata),
                           static_cast<const Bf*>(embed.data),
                           nullptr,
@@ -2417,18 +2439,22 @@ void markov_logits_candidates(const Tensor& base_logits, const Tensor& prev_toke
     constexpr const char* op = "markov_logits_candidates(fused)";
     if (!exec.valid()) { throw std::invalid_argument(std::string(op) + ": invalid exec"); }
     const int dev = exec.device_id(), rows = base_logits.ne[0], batch = base_logits.ne[1];
-    check_contiguous_dtype(base_logits, base_logits.dtype, "base_logits", dev, op, false);
+    check_device_tensor(base_logits, "base_logits", dev, op, false);
     check_device_tensor(prev_tokens, "prev_tokens", dev, op, false);
     check_contiguous_dtype(out, DType::I64, "out", dev, op, false);
     check_live_rows(live_rows, batch, dev, op);
-    const int cap   = out.ne[0] - (format != CandidateFormat::Keys);
-    const auto plan = markov_plan(rows, batch, cap, format);
+    const int cap                 = out.ne[0] - (format != CandidateFormat::Keys);
+    const auto plan               = markov_plan(rows, batch, cap, format);
+    const bool fp32               = base_logits.dtype == DType::FP32;
+    const std::int64_t elem_bytes = fp32 ? 4 : 2;
     if ((base_logits.dtype != DType::BF16 && base_logits.dtype != DType::FP32) ||
-        base_logits.ne[2] != 1 || base_logits.ne[3] != 1 || prev_tokens.dtype != DType::I32 ||
-        prev_tokens.ne[0] != batch || prev_tokens.ne[1] != 1 || prev_tokens.ne[2] != 1 ||
-        prev_tokens.ne[3] != 1 || (prev_tokens.nb[0] % 4) != 0 || token_begin < 0 ||
-        token_domain <= 0 || out.ne[1] != 1 || out.ne[2] != batch || out.ne[3] != 1 || !configs ||
-        !is_aligned_ptr(configs, alignof(SamplingRowDesc)) ||
+        base_logits.ne[2] != 1 || base_logits.ne[3] != 1 || base_logits.nb[0] != elem_bytes ||
+        (batch > 1 && (base_logits.nb[1] < static_cast<std::int64_t>(rows) * elem_bytes ||
+                       (base_logits.nb[1] % elem_bytes) != 0)) ||
+        prev_tokens.dtype != DType::I32 || prev_tokens.ne[0] != batch || prev_tokens.ne[1] != 1 ||
+        prev_tokens.ne[2] != 1 || prev_tokens.ne[3] != 1 || (prev_tokens.nb[0] % 4) != 0 ||
+        token_begin < 0 || token_domain <= 0 || out.ne[1] != 1 || out.ne[2] != batch ||
+        out.ne[3] != 1 || !configs || !is_aligned_ptr(configs, alignof(SamplingRowDesc)) ||
         (masks.words &&
          (masks.device_id != dev || masks.stride_words <= 0 || masks.total_cols <= 0))) {
         throw std::invalid_argument(std::string(op) + ": invalid logits, prev_tokens or selection");
@@ -2493,9 +2519,11 @@ void markov_logits_candidates(const Tensor& base_logits, const Tensor& prev_toke
         embed_out_aligned = is_aligned_ptr(embed_out_ptr, 16);
     }
 
-    const bool fp32    = base_logits.dtype == DType::FP32;
-    const bool aligned = is_aligned_ptr(base_logits.data, 16) && rows % (fp32 ? 4 : 8) == 0;
+    const std::int64_t base_stride = (batch > 1) ? (base_logits.nb[1] / elem_bytes) : rows;
+    const bool aligned =
+        is_aligned_ptr(base_logits.data, 16) && (batch <= 1 || (base_logits.nb[1] % 16) == 0);
     const MarkovArgs args{base_logits.data,
+                          base_stride,
                           static_cast<const Bf*>(markov_head.qdata),
                           static_cast<const Bf*>(markov_embed_table.qdata),
                           static_cast<const int*>(prev_tokens.data),
@@ -2523,7 +2551,7 @@ void sample_proposal_candidates(const Tensor& keys, CandidateFormat format,
                                 const Tensor& step_nonces, std::int32_t step_index,
                                 const Tensor& live_rows, Tensor& drafts,
                                 Tensor& proposal_candidate_ids, Tensor& proposal_probs,
-                                const ExecutionView& exec) {
+                                Tensor step_drafts_out, const ExecutionView& exec) {
     constexpr const char* kOp = "sample_proposal_candidates";
     if (!exec.valid()) { throw std::invalid_argument(std::string(kOp) + ": invalid exec"); }
     if (format != CandidateFormat::Keys && format != CandidateFormat::KeysWithLse &&
@@ -2581,6 +2609,17 @@ void sample_proposal_candidates(const Tensor& keys, CandidateFormat format,
     check_disjoint(drafts, proposal_probs, "drafts and proposal_probs", kOp);
     check_disjoint(proposal_candidate_ids, proposal_probs,
                    "proposal_candidate_ids and proposal_probs", kOp);
+    if (step_drafts_out.data) {
+        check_contiguous_dtype(step_drafts_out, DType::I32, "step_drafts_out", dev, kOp, false);
+        if (step_drafts_out.ne[0] != batch || step_drafts_out.numel() != batch) {
+            throw std::invalid_argument(std::string(kOp) + ": invalid step_drafts_out");
+        }
+        check_disjoint(step_drafts_out, keys, "step_drafts_out and keys", kOp);
+        check_disjoint(step_drafts_out, drafts, "step_drafts_out and drafts", kOp);
+        check_disjoint(step_drafts_out, proposal_candidate_ids,
+                       "step_drafts_out and proposal_candidate_ids", kOp);
+        check_disjoint(step_drafts_out, proposal_probs, "step_drafts_out and proposal_probs", kOp);
+    }
 
     const auto stream = cuda_stream_of(exec);
     auto launch       = [&]<bool RelativeLse>() {
@@ -2593,7 +2632,7 @@ void sample_proposal_candidates(const Tensor& keys, CandidateFormat format,
                 drafts.nb[0] / 4, drafts.nb[1] / 4, static_cast<int*>(proposal_candidate_ids.data),
                 proposal_candidate_ids.nb[1] / 4, proposal_candidate_ids.nb[2] / 4,
                 static_cast<float*>(proposal_probs.data), proposal_probs.nb[1] / 4,
-                proposal_probs.nb[2] / 4, k_q);
+                proposal_probs.nb[2] / 4, k_q, static_cast<int*>(step_drafts_out.data));
         };
         if (ranks == 1)
             run.template operator()<1>();

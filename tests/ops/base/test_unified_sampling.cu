@@ -1096,7 +1096,7 @@ TEST_CASE("Pointer-free Markov projection, mask resolution and proposal probabil
                 markov_logits_candidates(x, e, head.weight, 0, v, dr.ptr(), masks, d, 1, {}, fmt,
                                          dst, ws.ws, exec);
             }
-            sample_proposal_candidates(dst, fmt, dr.ptr(), p, {}, 1, {}, d, ids, q, exec);
+            sample_proposal_candidates(dst, fmt, dr.ptr(), p, {}, 1, {}, d, ids, q, {}, exec);
         });
         const auto proposals = di.get();
         const auto probs     = dq.get();

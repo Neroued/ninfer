@@ -247,6 +247,67 @@ std::string role_name(ServingRole r) {
     return "unified";
 }
 
+std::string encode_base64(std::span<const std::uint8_t> data) {
+    static constexpr char kTable[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((data.size() + 2U) / 3U) * 4U);
+    std::size_t i = 0;
+    while (i + 3U <= data.size()) {
+        const std::uint32_t v = (static_cast<std::uint32_t>(data[i]) << 16U) |
+                                (static_cast<std::uint32_t>(data[i + 1U]) << 8U) |
+                                static_cast<std::uint32_t>(data[i + 2U]);
+        out.push_back(kTable[(v >> 18U) & 0x3FU]);
+        out.push_back(kTable[(v >> 12U) & 0x3FU]);
+        out.push_back(kTable[(v >> 6U) & 0x3FU]);
+        out.push_back(kTable[v & 0x3FU]);
+        i += 3U;
+    }
+    const std::size_t rem = data.size() - i;
+    if (rem == 1U) {
+        const std::uint32_t v = static_cast<std::uint32_t>(data[i]) << 16U;
+        out.push_back(kTable[(v >> 18U) & 0x3FU]);
+        out.push_back(kTable[(v >> 12U) & 0x3FU]);
+        out.push_back('=');
+        out.push_back('=');
+    } else if (rem == 2U) {
+        const std::uint32_t v = (static_cast<std::uint32_t>(data[i]) << 16U) |
+                                (static_cast<std::uint32_t>(data[i + 1U]) << 8U);
+        out.push_back(kTable[(v >> 18U) & 0x3FU]);
+        out.push_back(kTable[(v >> 12U) & 0x3FU]);
+        out.push_back(kTable[(v >> 6U) & 0x3FU]);
+        out.push_back('=');
+    }
+    return out;
+}
+
+bool has_non_ascii(std::string_view s) noexcept {
+    for (const unsigned char ch : s) {
+        if (ch >= 0x80U) { return true; }
+    }
+    return false;
+}
+
+std::string resolve_audio_voice(const model::AudioSynthesizer& synth, std::string_view requested,
+                                std::string_view transcript) {
+    const auto voices = synth.available_voices();
+    if (voices.empty()) { return synth.default_voice(); }
+    if (!requested.empty() && requested != "auto") {
+        if (std::ranges::find(voices, requested) != voices.end()) {
+            return std::string(requested);
+        }
+        static constexpr std::array<std::string_view, 10> kOpenAiAliases{
+            "alloy", "ash", "ballad", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer"};
+        if (std::ranges::find(kOpenAiAliases, requested) == kOpenAiAliases.end()) {
+            throw RequestError(RequestErrorKind::InvalidRequest,
+                               "unknown audio.voice: " + std::string(requested), "/audio/voice");
+        }
+    }
+    const std::string_view preferred = has_non_ascii(transcript) ? "zh" : "en";
+    if (std::ranges::find(voices, preferred) != voices.end()) { return std::string(preferred); }
+    return synth.default_voice();
+}
+
 } // namespace
 
 struct ServeStepObserver final : public engine::StepObserver {
@@ -306,16 +367,24 @@ struct ServingRuntime::Impl {
         bool headers_written                = false;
         bool finish_pending                 = false;
         bool engine_done                    = false;
+        // Native TTS hidden-state capture aligned with generated spoken tokens.
+        bool capture_tts                    = false;
+        bool in_tts_region                  = false;
+        bool tts_region_done                = false;
+        TokenId pending_tts_token           = -1;
+        std::vector<TokenId> tts_tokens;
+        std::vector<std::uint16_t> tts_hidden_bf16;
 
         DirectRequestSession(model::RequestId id, protocol::CanonicalRequest req, std::string rid,
                              std::int64_t ts, std::uint32_t pt, std::uint64_t recv_ns,
                              bool want_metrics, std::shared_ptr<net::ResponseStream> st,
                              std::unique_ptr<frontend::StreamingOutputDecoder> dec,
-                             std::vector<net::HttpHeader> hdrs)
+                             std::vector<net::HttpHeader> hdrs, bool cap_tts, bool start_in_tts)
             : req_id(id), creq(std::move(req)), resp_id(std::move(rid)), created_ts(ts),
               prompt_tokens(pt), stream(std::move(st)), decoder(std::move(dec)),
               emitter(creq.api, resp_id, creq.model, created_ts, creq.include_usage),
-              thdrs(std::move(hdrs)), received_ns(recv_ns), return_metrics(want_metrics) {
+              thdrs(std::move(hdrs)), received_ns(recv_ns), return_metrics(want_metrics),
+              capture_tts(cap_tts), in_tts_region(start_in_tts) {
             emitter.set_response_context(creq);
         }
     };
@@ -1521,7 +1590,7 @@ struct ServingRuntime::Impl {
         }
     }
 
-    static constexpr std::size_t kMaxPendingSseBytes = 4ULL * 1024 * 1024;
+    static constexpr std::size_t kMaxPendingSseBytes = 8ULL * 1024 * 1024;
 
     bool enqueue_sse_bytes(const std::shared_ptr<DirectRequestSession>& sess, std::string data) {
         if (data.empty()) return true;
@@ -1573,6 +1642,57 @@ struct ServingRuntime::Impl {
         return enqueue_sse_bytes(sess, std::move(buf));
     }
 
+    void finalize_direct_completion(const std::shared_ptr<DirectRequestSession>& sess,
+                                    protocol::CanonicalCompletion comp, std::uint64_t now_ns) {
+        if (direct_sessions.find(sess->req_id) == direct_sessions.end()) return;
+        if (sess->stream->is_cancelled()) {
+            finish_direct_session(sess->req_id);
+            return;
+        }
+
+        const std::uint32_t reasoning_toks = comp.usage.reasoning_tokens;
+        sess->finish_reason                = comp.finish_reason;
+        ledger.update_active(sess->req_id, [&](auto& r) {
+            r.reasoning_tokens = reasoning_toks;
+            r.e2e_ns           = elapsed(sess->received_ns, steady_now_ns());
+            if (sess->return_metrics || config.always_return_metrics) {
+                comp.metrics = r;
+                set_outcome(*comp.metrics, r.e2e_ns,
+                            comp.finish_reason == "cancelled" ? "cancelled" : "completed", 200,
+                            comp.finish_reason);
+            }
+        });
+
+        try {
+            protocol::store_response(response_store, sess->creq, comp,
+                                     sess->emitter.response_output());
+        } catch (const RequestError& ex) {
+            fail_direct(sess, protocol::classify_request_error(ex));
+            return;
+        }
+
+        if (sess->creq.stream) {
+            if (comp.audio.has_value()) {
+                protocol::CanonicalStreamDelta ad{};
+                ad.audio_delta = comp.audio;
+                std::string audio_buf;
+                sess->emitter.emit_delta(audio_buf, ad);
+                if (!enqueue_sse_bytes(sess, std::move(audio_buf))) return;
+            }
+            std::string fin_buf;
+            sess->emitter.emit_finish(fin_buf, comp);
+            if (!enqueue_sse_bytes(sess, std::move(fin_buf))) return;
+            sess->finish_pending = true;
+            flush_direct_session(sess, now_ns);
+            return;
+        }
+
+        auto body = protocol::encode_completion_response(sess->creq.api, comp);
+        const bool sent =
+            sess->stream->send_response({200, "application/json", sess->thdrs, std::move(body)});
+        finish_direct_session(sess->req_id, sent);
+    }
+
     void handle_direct_delta(const std::shared_ptr<DirectRequestSession>& sess,
                              const engine::RequestDeltaEvent& ev, std::uint64_t now_ns) {
         record_delta(ev, sess->received_ns, now_ns);
@@ -1591,6 +1711,20 @@ struct ServingRuntime::Impl {
             return;
         }
 
+        // Pair the decode step's input hidden state with the previously sampled token BEFORE
+        // advancing pending_tts_token with ev.new_tokens.
+        if (sess->capture_tts && !ev.input_hidden_bf16.empty()) {
+            if (sess->in_tts_region && !sess->tts_region_done && sess->pending_tts_token >= 0 &&
+                sess->pending_tts_token != config.tts_bos_token_id &&
+                sess->pending_tts_token != config.tts_eos_token_id) {
+                sess->tts_tokens.push_back(sess->pending_tts_token);
+                sess->tts_hidden_bf16.insert(sess->tts_hidden_bf16.end(),
+                                             ev.input_hidden_bf16.begin(),
+                                             ev.input_hidden_bf16.end());
+            }
+            sess->pending_tts_token = -1;
+        }
+
         if (!ev.new_tokens.empty()) {
             sess->recorded_ttft = true;
             sess->completion_toks += static_cast<std::uint32_t>(ev.new_tokens.size());
@@ -1601,6 +1735,24 @@ struct ServingRuntime::Impl {
                 if (!ev.finished) engine_rt.cancel(sess->req_id);
                 fail_direct(sess, {500, "decode_error", {}, ex.what()});
                 return;
+            }
+            if (sess->capture_tts && !sess->tts_region_done) {
+                const TokenId tok = ev.new_tokens.back();
+                if (config.tts_eos_token_id >= 0 && tok == config.tts_eos_token_id) {
+                    sess->tts_region_done   = true;
+                    sess->in_tts_region     = false;
+                    sess->pending_tts_token = -1;
+                } else if (config.tts_bos_token_id >= 0 && tok == config.tts_bos_token_id) {
+                    sess->in_tts_region     = true;
+                    sess->pending_tts_token = -1;
+                } else {
+                    if (!sess->in_tts_region) {
+                        const bool emitted_content = std::ranges::any_of(
+                            deltas, [](const auto& d) { return !d.content_delta.empty(); });
+                        if (emitted_content) { sess->in_tts_region = true; }
+                    }
+                    if (sess->in_tts_region) { sess->pending_tts_token = tok; }
+                }
             }
             const auto reasoning = sess->decoder->reasoning_tokens();
             if (reasoning)
@@ -1677,6 +1829,10 @@ struct ServingRuntime::Impl {
                 sess->emitter.emit_delta(chunk, d);
                 if (!enqueue_sse_bytes(sess, std::move(chunk))) return;
             }
+            if (sess->capture_tts && !sess->tts_tokens.empty()) {
+                flush_direct_session(sess, now_ns);
+                if (direct_sessions.find(sess->req_id) == direct_sessions.end()) return;
+            }
         }
 
         protocol::CanonicalCompletion comp;
@@ -1709,39 +1865,59 @@ struct ServingRuntime::Impl {
             comp.max_output_tokens    = request.sampling.max_tokens;
         }
 
-        sess->finish_reason = comp.finish_reason;
-        ledger.update_active(sess->req_id, [&](auto& r) {
-            r.reasoning_tokens = reasoning_toks;
-            r.e2e_ns           = elapsed(sess->received_ns, steady_now_ns());
-            if (sess->return_metrics || config.always_return_metrics) {
-                comp.metrics = r;
-                set_outcome(*comp.metrics, r.e2e_ns,
-                            comp.finish_reason == "cancelled" ? "cancelled" : "completed", 200,
-                            comp.finish_reason);
+        if (sess->capture_tts && config.audio_synthesizer != nullptr &&
+            !sess->tts_tokens.empty() && ev.finish_reason != engine::FinishReason::Cancelled) {
+            auto tokens    = std::move(sess->tts_tokens);
+            auto hidden    = std::move(sess->tts_hidden_bf16);
+            auto voice_req = sess->creq.audio_output.voice;
+            auto format    = sess->creq.audio_output.format;
+            const auto seed =
+                static_cast<std::uint64_t>(sess->creq.sampling.seed.value_or(0));
+            auto comp_ptr = std::make_shared<protocol::CanonicalCompletion>(std::move(comp));
+            TaskPool::Task synth_task = [this, sess, comp_ptr, tokens = std::move(tokens),
+                                         hidden = std::move(hidden),
+                                         voice_req = std::move(voice_req),
+                                         format = std::move(format), seed]() mutable {
+                if (sess->stream->is_cancelled() || stop_flag.load(std::memory_order_acquire)) {
+                    post_control([this, rid = sess->req_id]() { finish_direct_session(rid); });
+                    return;
+                }
+                try {
+                    model::SpeechSynthesisRequest sreq{};
+                    sreq.text_tokens      = tokens;
+                    sreq.text_hidden_bf16 = hidden;
+                    sreq.voice            = resolve_audio_voice(*config.audio_synthesizer,
+                                                                voice_req, comp_ptr->content);
+                    sreq.format           = format;
+                    sreq.seed             = seed;
+                    auto sres             = config.audio_synthesizer->synthesize(sreq);
+                    if (!sres.audio_bytes.empty()) {
+                        protocol::AudioOutputPayload ap{};
+                        ap.id           = "audio_" + comp_ptr->response_id;
+                        ap.data_base64  = encode_base64(sres.audio_bytes);
+                        ap.transcript   = comp_ptr->content;
+                        ap.expires_at   = comp_ptr->created_ts + 3600;
+                        comp_ptr->audio = std::move(ap);
+                    }
+                    post_control([this, sess, comp_ptr]() {
+                        finalize_direct_completion(sess, std::move(*comp_ptr), steady_now_ns());
+                    });
+                } catch (const std::exception& ex) {
+                    std::string msg = ex.what();
+                    post_control([this, sess, msg = std::move(msg)]() {
+                        if (direct_sessions.find(sess->req_id) == direct_sessions.end()) return;
+                        fail_direct(sess, {500, "audio_synthesis_error", {}, msg});
+                    });
+                }
+            };
+            if (frontend_pool.try_enqueue(synth_task) != EnqueueResult::Accepted) {
+                fail_direct(sess,
+                            {503, "overloaded", "overloaded", "audio synthesis queue saturated"});
             }
-        });
-
-        try {
-            protocol::store_response(response_store, sess->creq, comp,
-                                     sess->emitter.response_output());
-        } catch (const RequestError& ex) {
-            fail_direct(sess, protocol::classify_request_error(ex));
             return;
         }
 
-        if (sess->creq.stream) {
-            std::string fin_buf;
-            sess->emitter.emit_finish(fin_buf, comp);
-            if (!enqueue_sse_bytes(sess, std::move(fin_buf))) return;
-            sess->finish_pending = true;
-            flush_direct_session(sess, now_ns);
-            return;
-        }
-
-        auto body = protocol::encode_completion_response(sess->creq.api, comp);
-        const bool sent =
-            sess->stream->send_response({200, "application/json", sess->thdrs, std::move(body)});
-        finish_direct_session(sess->req_id, sent);
+        finalize_direct_completion(sess, std::move(comp), now_ns);
     }
 
     void erase_mux_tracking(const MuxRequestSession& ms) {
@@ -2465,6 +2641,13 @@ struct ServingRuntime::Impl {
             if (creq.api != protocol::ApiFormat::AnthropicMessages && !creq.model.empty() &&
                 creq.model != config.model_id)
                 throw RequestError(RequestErrorKind::ModelNotFound, "unknown model: " + creq.model);
+            if (creq.audio_output.enabled) {
+                if (config.audio_synthesizer == nullptr) {
+                    throw RequestError(RequestErrorKind::InvalidRequest,
+                                       "model does not support audio output", "/modalities");
+                }
+                (void)resolve_audio_voice(*config.audio_synthesizer, creq.audio_output.voice, "");
+            }
         } catch (const std::exception& e) {
             reject(protocol::classify_request_error(e));
             return;
@@ -2550,6 +2733,7 @@ struct ServingRuntime::Impl {
         rspec.namespace_id      = prepared.namespace_id;
         rspec.mm_tags           = std::move(prepared.mm_tags);
         rspec.require_exact_swa = creq.require_exact_swa;
+        rspec.capture_hidden_states = creq.audio_output.enabled;
         rspec.sampling          = resolve_sampling(creq.sampling, prepared.sampling_defaults);
         rspec.constraint        = std::move(prepared.constraint);
         rspec.continuation      = std::move(prepared.continuation);
@@ -2557,14 +2741,20 @@ struct ServingRuntime::Impl {
         const std::uint64_t arrival_ns = steady_now_ns();
         rspec.arrival_ns               = arrival_ns;
 
+        const bool cap_tts = creq.audio_output.enabled && config.audio_synthesizer != nullptr;
+        const bool start_in_tts =
+            cap_tts && ((config.tts_bos_token_id >= 0 && !rspec.prompt_tokens.empty() &&
+                         rspec.prompt_tokens.back() == config.tts_bos_token_id) ||
+                        (config.tts_bos_token_id < 0 && !prepared.starts_in_reasoning));
+
         ledger.update_active(eng_id, [&](auto& r) {
             r.phase         = "queued";
             r.prompt_tokens = prompt_n;
             r.preprocess_ns = elapsed(received_ns, arrival_ns);
         });
-        auto sess = std::make_shared<DirectRequestSession>(eng_id, std::move(creq), resp_id, now_ts,
-                                                           prompt_n, received_ns, want_metrics,
-                                                           stream, std::move(decoder), thdrs);
+        auto sess = std::make_shared<DirectRequestSession>(
+            eng_id, std::move(creq), resp_id, now_ts, prompt_n, received_ns, want_metrics, stream,
+            std::move(decoder), thdrs, cap_tts, start_in_tts);
 
         // Register session on delivery_thread BEFORE submitting to EngineRuntime!
         DeliveryItem reg;

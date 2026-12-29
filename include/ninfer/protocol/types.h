@@ -136,6 +136,19 @@ constexpr std::string_view canonical_effort(std::string_view value) noexcept {
     return value == "off" ? "none" : value;
 }
 
+struct AudioOutputConfig {
+    bool enabled = false;
+    std::string voice{};
+    std::string format = "wav"; // "wav" | "pcm16"
+};
+
+struct AudioOutputPayload {
+    std::string id;
+    std::string data_base64;
+    std::string transcript;
+    std::int64_t expires_at = 0;
+};
+
 struct CanonicalRequest {
     bool require_exact_swa = false;
     ApiFormat api = ApiFormat::OpenAiChat;
@@ -143,6 +156,7 @@ struct CanonicalRequest {
     std::string request_id;
     bool stream        = false;
     bool include_usage = false;
+    AudioOutputConfig audio_output{};
     std::optional<bool> enable_thinking{};
     std::optional<bool> preserve_thinking{};
     std::optional<std::string> reasoning_effort{};
@@ -203,6 +217,7 @@ struct CanonicalStreamDelta {
     std::string content_delta;
     std::string reasoning_delta;
     std::optional<ToolCallDelta> tool_delta{};
+    std::optional<AudioOutputPayload> audio_delta{};
     std::vector<TokenLogprobEntry> logprobs{};
     std::optional<std::string> finish_reason{};
     std::optional<UsageStats> usage{};
@@ -224,6 +239,7 @@ struct CanonicalCompletion {
     std::string content;
     std::string reasoning;
     std::vector<ToolCallRecord> tool_calls{};
+    std::optional<AudioOutputPayload> audio{};
     std::vector<TokenLogprobEntry> logprobs{};
     std::string finish_reason = "stop";
     std::string stop_sequence{};

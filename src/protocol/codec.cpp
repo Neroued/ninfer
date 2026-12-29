@@ -868,6 +868,43 @@ CanonicalRequest parse_openai_chat_request(std::string_view body) {
     if (const Val so = r.find("stream_options"); so.is_object()) {
         req.include_usage = so.find("include_usage").try_bool().value_or(false);
     }
+    bool has_modalities = false;
+    if (const Val mods = r.find("modalities"); mods.valid() && !mods.is_null()) {
+        has_modalities = true;
+        if (!mods.is_array() || mods.size() == 0) {
+            bad_request("modalities must be a non-empty array of strings", "/modalities");
+        }
+        for (const Val m : mods.array()) {
+            if (!m.is_string()) {
+                bad_request("modalities entries must be strings", "/modalities");
+            }
+            const auto ms = m.as_string();
+            if (ms == "audio") {
+                req.audio_output.enabled = true;
+            } else if (ms != "text") {
+                bad_request("unsupported modality: " + std::string(ms), "/modalities");
+            }
+        }
+    }
+    if (const Val aud = r.find("audio"); aud.valid() && !aud.is_null()) {
+        if (!aud.is_object()) {
+            bad_request("audio must be an object", "/audio");
+        }
+        if (const Val v = aud.find("voice"); v.valid() && !v.is_null()) {
+            if (!v.is_string()) { bad_request("audio.voice must be a string", "/audio/voice"); }
+            req.audio_output.voice = std::string(v.as_string());
+        }
+        if (const Val f = aud.find("format"); f.valid() && !f.is_null()) {
+            if (!f.is_string()) { bad_request("audio.format must be a string", "/audio/format"); }
+            const auto fmt = f.as_string();
+            if (fmt != "wav" && fmt != "pcm16") {
+                bad_request("unsupported audio.format (supported: wav, pcm16): " + std::string(fmt),
+                            "/audio/format");
+            }
+            req.audio_output.format = std::string(fmt);
+        }
+        if (!has_modalities) { req.audio_output.enabled = true; }
+    }
     parse_template_and_thinking_options(r, req, /*responses_mode=*/false);
 
     const Val msgs = r.find("messages");
@@ -1420,6 +1457,28 @@ void append_openai_chat_sse_chunk(std::string& out, std::string_view response_id
         w.end_obj();
         w.end_arr();
     }
+    if (delta.audio_delta.has_value()) {
+        const auto& ad = *delta.audio_delta;
+        w.key("audio");
+        w.begin_obj();
+        if (!ad.id.empty()) {
+            w.key("id");
+            w.val_str(ad.id);
+        }
+        if (!ad.data_base64.empty()) {
+            w.key("data");
+            w.val_str(ad.data_base64);
+        }
+        if (!ad.transcript.empty()) {
+            w.key("transcript");
+            w.val_str(ad.transcript);
+        }
+        if (ad.expires_at != 0) {
+            w.key("expires_at");
+            w.val_i64(ad.expires_at);
+        }
+        w.end_obj();
+    }
     w.end_obj();
     if (!delta.logprobs.empty()) { write_openai_chat_logprobs(w, delta.logprobs); }
     w.key("finish_reason");
@@ -1700,7 +1759,9 @@ void append_anthropic_sse_stop(std::string& out, std::string_view stop_reason,
 
 std::string encode_openai_chat_response(const CanonicalCompletion& comp) {
     std::string out;
-    out.reserve(256 + comp.content.size() + comp.reasoning.size());
+    out.reserve(256 + comp.content.size() + comp.reasoning.size() +
+                (comp.audio ? comp.audio->data_base64.size() + comp.audio->transcript.size() + 128
+                            : 0U));
     Writer w(out);
     w.begin_obj();
     w.key("id");
@@ -1750,6 +1811,19 @@ std::string encode_openai_chat_response(const CanonicalCompletion& comp) {
             w.end_obj();
         }
         w.end_arr();
+    }
+    if (comp.audio.has_value()) {
+        w.key("audio");
+        w.begin_obj();
+        w.key("id");
+        w.val_str(comp.audio->id);
+        w.key("data");
+        w.val_str(comp.audio->data_base64);
+        w.key("transcript");
+        w.val_str(comp.audio->transcript);
+        w.key("expires_at");
+        w.val_i64(comp.audio->expires_at);
+        w.end_obj();
     }
     w.end_obj();
     if (!comp.logprobs.empty()) { write_openai_chat_logprobs(w, comp.logprobs); }

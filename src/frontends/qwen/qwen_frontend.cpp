@@ -958,6 +958,9 @@ private:
                 throw RequestError(RequestErrorKind::UnsupportedPromptContinuation,
                                    "assistant continuation requires disabled thinking");
         }
+        if (request.audio_output.enabled && !root.contains("use_tts_template")) {
+            ctx.obj_put(root, "use_tts_template", ctx.boolean(true));
+        }
         ctx.set_root(root);
         return ctx;
     }

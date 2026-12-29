@@ -29,6 +29,11 @@ Each document owns one concern so design invariants, configuration rules, and op
 | [architecture/model-onboarding.md](architecture/model-onboarding.md) | Adding a new model architecture |
 | [architecture/op-and-platform-extension.md](architecture/op-and-platform-extension.md) | Adding operators, hardware targets, and backend plugins |
 
-## Target Notes & Contributing
+## Performance & Target Notes
 
-Hardware-target delta notes live under `docs/targets/<target>.md` and locked-clock benchmark archives live under `docs/performance/<target>/` in their corresponding target branches. See [../CONTRIBUTING.md](../CONTRIBUTING.md) before contributing.
+| Document | Scope |
+|---|---|
+| [performance/rtx5090/qwen4-35b-a3b.md](performance/rtx5090/qwen4-35b-a3b.md) | Qwen4-35B-A3B serving benchmark archive on NVIDIA RTX 5090 (Track A) |
+| [performance/spark/qwen4-35b-a3b.md](performance/spark/qwen4-35b-a3b.md) | Qwen4-35B-A3B serving benchmark archive on single NVIDIA DGX Spark (Track A) |
+
+Hardware-target delta notes live under `docs/targets/<target>.md` and additional target benchmark archives live under `docs/performance/<target>/` in their corresponding target branches. See [../CONTRIBUTING.md](../CONTRIBUTING.md) before contributing.

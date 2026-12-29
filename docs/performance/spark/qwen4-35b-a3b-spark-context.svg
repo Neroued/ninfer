@@ -1,0 +1,105 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="928" height="358" viewBox="0 0 928 358" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<rect width="928" height="358" fill="#ffffff"/>
+<text x="18" y="24" font-size="15" font-weight="700" fill="#1f2328">Qwen4-35B-A3B · NVIDIA DGX Spark (GB10) — Long-Context Profile</text>
+<text x="18" y="41" font-size="11" fill="#59636e">Cold prefill (cached=0) and fixed-length single-request decode across context lengths</text>
+<rect x="18.0" y="54.0" width="438.0" height="288.0" rx="6" fill="#fafbfc" stroke="#d0d7de" stroke-width="1"/>
+<text x="32.0" y="73.0" font-size="12.5" font-weight="600" fill="#1f2328">Cold Prefill Throughput (annotations: TTFT)</text>
+<line x1="76.0" y1="296.0" x2="438.0" y2="296.0" stroke="#e8edf2" stroke-width="1"/>
+<text x="69.0" y="299.5" text-anchor="end" font-size="10" fill="#59636e">0.00</text>
+<line x1="76.0" y1="247.5" x2="438.0" y2="247.5" stroke="#e8edf2" stroke-width="1"/>
+<text x="69.0" y="251.0" text-anchor="end" font-size="10" fill="#59636e">2.5k</text>
+<line x1="76.0" y1="199.0" x2="438.0" y2="199.0" stroke="#e8edf2" stroke-width="1"/>
+<text x="69.0" y="202.5" text-anchor="end" font-size="10" fill="#59636e">5.0k</text>
+<line x1="76.0" y1="150.5" x2="438.0" y2="150.5" stroke="#e8edf2" stroke-width="1"/>
+<text x="69.0" y="154.0" text-anchor="end" font-size="10" fill="#59636e">7.5k</text>
+<line x1="76.0" y1="102.0" x2="438.0" y2="102.0" stroke="#e8edf2" stroke-width="1"/>
+<text x="69.0" y="105.5" text-anchor="end" font-size="10" fill="#59636e">10k</text>
+<line x1="76.0" y1="102.0" x2="76.0" y2="296.0" stroke="#d0d7de" stroke-width="1.2"/>
+<line x1="76.0" y1="296.0" x2="438.0" y2="296.0" stroke="#d0d7de" stroke-width="1.2"/>
+<line x1="76.0" y1="296.0" x2="76.0" y2="300.0" stroke="#d0d7de" stroke-width="1"/>
+<text x="76.0" y="312.0" text-anchor="middle" font-size="10" fill="#59636e">8K</text>
+<line x1="166.5" y1="296.0" x2="166.5" y2="300.0" stroke="#d0d7de" stroke-width="1"/>
+<text x="166.5" y="312.0" text-anchor="middle" font-size="10" fill="#59636e">32K</text>
+<line x1="257.0" y1="296.0" x2="257.0" y2="300.0" stroke="#d0d7de" stroke-width="1"/>
+<text x="257.0" y="312.0" text-anchor="middle" font-size="10" fill="#59636e">64K</text>
+<line x1="347.5" y1="296.0" x2="347.5" y2="300.0" stroke="#d0d7de" stroke-width="1"/>
+<text x="347.5" y="312.0" text-anchor="middle" font-size="10" fill="#59636e">128K</text>
+<line x1="438.0" y1="296.0" x2="438.0" y2="300.0" stroke="#d0d7de" stroke-width="1"/>
+<text x="438.0" y="312.0" text-anchor="middle" font-size="10" fill="#59636e">256K</text>
+<text x="257.0" y="334.0" text-anchor="middle" font-size="10.5" fill="#59636e">Context Length (tokens)</text>
+<text x="33.0" y="199.0" text-anchor="middle" font-size="10.5" fill="#59636e" transform="rotate(-90 33.0 199.0)">Prefill (tok/s)</text>
+<path d="M76.0,136.8 L166.5,149.8 L257.0,156.1 L347.5,161.9 L438.0,167.9" fill="none" stroke="#0969da" stroke-width="2.2"/>
+<circle cx="76.0" cy="136.8" r="3.6" fill="#0969da" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="166.5" cy="149.8" r="3.6" fill="#0969da" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="257.0" cy="156.1" r="3.6" fill="#0969da" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="347.5" cy="161.9" r="3.6" fill="#0969da" stroke="#ffffff" stroke-width="1.2"/>
+<circle cx="438.0" cy="167.9" r="3.6" fill="#0969da" stroke="#ffffff" stroke-width="1.2"/>
+<path d="M76.0,140.1 L166.5,148.6 L257.0,155.3 L347.5,161.6 L438.0,168.1" fill="none" stroke="#59636e" stroke-width="2.2" stroke-dasharray="6,4"/>
+<circle cx="76.0" cy="140.1" r="3.6" fill="#59636e" stroke="#ffffff" stroke-width="1.2"/>
+<text x="76.0" y="132.1" text-anchor="middle" font-size="9.5" fill="#59636e" font-weight="600">1.02s</text>
+<circle cx="166.5" cy="148.6" r="3.6" fill="#59636e" stroke="#ffffff" stroke-width="1.2"/>
+<text x="166.5" y="140.6" text-anchor="middle" font-size="9.5" fill="#59636e" font-weight="600">4.32s</text>
+<circle cx="257.0" cy="155.3" r="3.6" fill="#59636e" stroke="#ffffff" stroke-width="1.2"/>
+<text x="257.0" y="147.3" text-anchor="middle" font-size="9.5" fill="#59636e" font-weight="600">9.04s</text>
+<circle cx="347.5" cy="161.6" r="3.6" fill="#59636e" stroke="#ffffff" stroke-width="1.2"/>
+<text x="347.5" y="153.6" text-anchor="middle" font-size="9.5" fill="#59636e" font-weight="600">18.93s</text>
+<circle cx="438.0" cy="168.1" r="3.6" fill="#59636e" stroke="#ffffff" stroke-width="1.2"/>
+<text x="438.0" y="160.1" text-anchor="middle" font-size="9.5" fill="#59636e" font-weight="600">39.78s</text>
+<line x1="32.0" y1="86.0" x2="46.0" y2="86.0" stroke="#0969da" stroke-width="2.2"/>
+<text x="50.0" y="89.0" font-size="10" fill="#1f2328">spec</text>
+<line x1="86.8" y1="86.0" x2="100.8" y2="86.0" stroke="#59636e" stroke-width="2.2" stroke-dasharray="4,2"/>
+<text x="104.8" y="89.0" font-size="10" fill="#1f2328">none</text>
+<rect x="472.0" y="54.0" width="438.0" height="288.0" rx="6" fill="#fafbfc" stroke="#d0d7de" stroke-width="1"/>
+<text x="486.0" y="73.0" font-size="12.5" font-weight="600" fill="#1f2328">Single-Request Decode (tok/s)</text>
+<line x1="530.0" y1="296.0" x2="892.0" y2="296.0" stroke="#e8edf2" stroke-width="1"/>
+<text x="523.0" y="299.5" text-anchor="end" font-size="10" fill="#59636e">0.00</text>
+<line x1="530.0" y1="247.5" x2="892.0" y2="247.5" stroke="#e8edf2" stroke-width="1"/>
+<text x="523.0" y="251.0" text-anchor="end" font-size="10" fill="#59636e">37.5</text>
+<line x1="530.0" y1="199.0" x2="892.0" y2="199.0" stroke="#e8edf2" stroke-width="1"/>
+<text x="523.0" y="202.5" text-anchor="end" font-size="10" fill="#59636e">75.0</text>
+<line x1="530.0" y1="150.5" x2="892.0" y2="150.5" stroke="#e8edf2" stroke-width="1"/>
+<text x="523.0" y="154.0" text-anchor="end" font-size="10" fill="#59636e">112</text>
+<line x1="530.0" y1="102.0" x2="892.0" y2="102.0" stroke="#e8edf2" stroke-width="1"/>
+<text x="523.0" y="105.5" text-anchor="end" font-size="10" fill="#59636e">150</text>
+<line x1="530.0" y1="102.0" x2="530.0" y2="296.0" stroke="#d0d7de" stroke-width="1.2"/>
+<line x1="530.0" y1="296.0" x2="892.0" y2="296.0" stroke="#d0d7de" stroke-width="1.2"/>
+<line x1="530.0" y1="296.0" x2="530.0" y2="300.0" stroke="#d0d7de" stroke-width="1"/>
+<text x="530.0" y="312.0" text-anchor="middle" font-size="10" fill="#59636e">8K</text>
+<line x1="620.5" y1="296.0" x2="620.5" y2="300.0" stroke="#d0d7de" stroke-width="1"/>
+<text x="620.5" y="312.0" text-anchor="middle" font-size="10" fill="#59636e">32K</text>
+<line x1="711.0" y1="296.0" x2="711.0" y2="300.0" stroke="#d0d7de" stroke-width="1"/>
+<text x="711.0" y="312.0" text-anchor="middle" font-size="10" fill="#59636e">64K</text>
+<line x1="801.5" y1="296.0" x2="801.5" y2="300.0" stroke="#d0d7de" stroke-width="1"/>
+<text x="801.5" y="312.0" text-anchor="middle" font-size="10" fill="#59636e">128K</text>
+<line x1="892.0" y1="296.0" x2="892.0" y2="300.0" stroke="#d0d7de" stroke-width="1"/>
+<text x="892.0" y="312.0" text-anchor="middle" font-size="10" fill="#59636e">256K</text>
+<text x="711.0" y="334.0" text-anchor="middle" font-size="10.5" fill="#59636e">Context Length (tokens)</text>
+<text x="487.0" y="199.0" text-anchor="middle" font-size="10.5" fill="#59636e" transform="rotate(-90 487.0 199.0)">Decode (tok/s)</text>
+<path d="M530.0,157.4 L620.5,181.4 L711.0,172.4 L801.5,179.1 L892.0,191.5" fill="none" stroke="#d95f02" stroke-width="2.2"/>
+<circle cx="530.0" cy="157.4" r="3.6" fill="#d95f02" stroke="#ffffff" stroke-width="1.2"/>
+<text x="530.0" y="149.4" text-anchor="middle" font-size="9.5" fill="#d95f02" font-weight="600">107 (30%)</text>
+<circle cx="620.5" cy="181.4" r="3.6" fill="#d95f02" stroke="#ffffff" stroke-width="1.2"/>
+<text x="620.5" y="173.4" text-anchor="middle" font-size="9.5" fill="#d95f02" font-weight="600">89 (25%)</text>
+<circle cx="711.0" cy="172.4" r="3.6" fill="#d95f02" stroke="#ffffff" stroke-width="1.2"/>
+<text x="711.0" y="164.4" text-anchor="middle" font-size="9.5" fill="#d95f02" font-weight="600">96 (27%)</text>
+<circle cx="801.5" cy="179.1" r="3.6" fill="#d95f02" stroke="#ffffff" stroke-width="1.2"/>
+<text x="801.5" y="171.1" text-anchor="middle" font-size="9.5" fill="#d95f02" font-weight="600">90 (26%)</text>
+<circle cx="892.0" cy="191.5" r="3.6" fill="#d95f02" stroke="#ffffff" stroke-width="1.2"/>
+<text x="892.0" y="183.5" text-anchor="middle" font-size="9.5" fill="#d95f02" font-weight="600">81 (23%)</text>
+<path d="M530.0,202.7 L620.5,200.4 L711.0,201.4 L801.5,203.3 L892.0,205.3" fill="none" stroke="#59636e" stroke-width="2.2" stroke-dasharray="6,4"/>
+<circle cx="530.0" cy="202.7" r="3.6" fill="#59636e" stroke="#ffffff" stroke-width="1.2"/>
+<text x="530.0" y="194.7" text-anchor="middle" font-size="9.5" fill="#59636e" font-weight="600">72</text>
+<circle cx="620.5" cy="200.4" r="3.6" fill="#59636e" stroke="#ffffff" stroke-width="1.2"/>
+<text x="620.5" y="192.4" text-anchor="middle" font-size="9.5" fill="#59636e" font-weight="600">74</text>
+<circle cx="711.0" cy="201.4" r="3.6" fill="#59636e" stroke="#ffffff" stroke-width="1.2"/>
+<text x="711.0" y="193.4" text-anchor="middle" font-size="9.5" fill="#59636e" font-weight="600">73</text>
+<circle cx="801.5" cy="203.3" r="3.6" fill="#59636e" stroke="#ffffff" stroke-width="1.2"/>
+<text x="801.5" y="195.3" text-anchor="middle" font-size="9.5" fill="#59636e" font-weight="600">72</text>
+<circle cx="892.0" cy="205.3" r="3.6" fill="#59636e" stroke="#ffffff" stroke-width="1.2"/>
+<text x="892.0" y="197.3" text-anchor="middle" font-size="9.5" fill="#59636e" font-weight="600">70</text>
+<line x1="486.0" y1="86.0" x2="500.0" y2="86.0" stroke="#d95f02" stroke-width="2.2"/>
+<text x="504.0" y="89.0" font-size="10" fill="#1f2328">spec</text>
+<line x1="540.8" y1="86.0" x2="554.8" y2="86.0" stroke="#59636e" stroke-width="2.2" stroke-dasharray="4,2"/>
+<text x="558.8" y="89.0" font-size="10" fill="#1f2328">none</text>
+</svg>

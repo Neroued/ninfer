@@ -4,6 +4,7 @@
 #include "common/proposal_head.h"
 #include "common/eplb_host.h"
 #include "common/parallel_weights.h"
+#include "common/qwen/audio/encoder.h"
 #include "common/qwen/vision/encoder.h"
 #include "qwen3_5/config.h"
 #include "qwen3_5/sharding.h"
@@ -123,6 +124,7 @@ struct Qwen35Weights {
     std::vector<TextLayerWeights> layers; // Indexed by local layer [0 .. stage_layer_end - stage_layer_begin)
 
     std::optional<qwen::vision::VisionWeights> vision;
+    std::optional<qwen::audio::WhisperAudioWeights> audio;
     MtpWeights mtp;
     DFlashWeights dflash;
     ProposalHeadView mtp_proposal;

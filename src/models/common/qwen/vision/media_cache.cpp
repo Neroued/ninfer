@@ -23,6 +23,7 @@ struct MediaCacheKeyHash {
 
 std::size_t approx_item_bytes(const PreparedVisionItem& item) noexcept {
     return sizeof(PreparedVisionItem) + item.patches_bf16.size() * sizeof(std::uint16_t) +
+           item.audio_mel_bf16.size() * sizeof(std::uint16_t) +
            item.timestamps.size() * sizeof(double);
 }
 
@@ -203,6 +204,10 @@ Hash128 hash_vision_options(const VisionConfig& cfg,
         h.update_value(opts.scale_resolution);
         h.update_value(opts.max_slice_nums);
         h.update_value(static_cast<std::uint8_t>(opts.use_image_id ? 1 : 0));
+        h.update_value(static_cast<std::uint8_t>(opts.enable_audio ? 1 : 0));
+        h.update_value(static_cast<std::uint8_t>(opts.audio_stream_input ? 1 : 0));
+        h.update_value(opts.audio_pool_step);
+        h.update_value(opts.audio_chunk_tokens);
     }
     return h.finish();
 }
@@ -248,6 +253,9 @@ MediaMetaCache::inspect(const media::CompressedMedia& snapshot, MediaModality mo
         return impl_
             ->get({snapshot.content_hash, modality, options_hash}, 0, 1,
                   [&](auto, auto) {
+                      if (modality == MediaModality::Audio) {
+                          return std::array{inspect_audio_meta(snapshot.bytes, options)};
+                      }
                       return std::array{modality == MediaModality::Image
                                             ? inspect_image_meta(snapshot.bytes, config, options)
                                             : inspect_video_meta(snapshot.bytes, config, options)};
@@ -366,7 +374,8 @@ VisionPreprocessor::VisionPreprocessor(const VisionConfig& config,
 
 bool VisionPreprocessor::is_slice_ready(const model::MultimodalSliceRef& slice,
                                          std::uint32_t offset, std::uint32_t count) const {
-    if (pool_ && pool_->has_fragment(slice.unit_key(), offset, count)) return true;
+    if (pool_ && pool_->has_fragment(slice.unit_key(), slice.unit_offset + offset, count))
+        return true;
     const auto entry = store_.find(slice.media_handle);
     return entry && entry->ready(slice.temporal_index);
 }
@@ -406,6 +415,10 @@ VisionPreprocessor::make_entry(std::shared_ptr<const media::CompressedMedia> sna
             };
         return cache->get_units({snapshot->content_hash, meta->layout.modality, hash}, begin, end,
                                 [&](auto first, auto last) {
+                                    if (meta->layout.modality == MediaModality::Audio) {
+                                        return preprocess_audio_units(snapshot->bytes, *meta, first,
+                                                                      last, policy);
+                                    }
                                     if (meta->layout.modality == MediaModality::Image) {
                                         if (config.kind == VisionKind::MiniCpmV4_7) {
                                             return preprocess_minicpm_image_units(
@@ -420,10 +433,24 @@ VisionPreprocessor::make_entry(std::shared_ptr<const media::CompressedMedia> sna
                                     }
                                     std::vector<PreparedVisionItem> units;
                                     units.reserve(last - first);
-                                    stream_video_units(snapshot->bytes, config, *meta, first, last,
-                                                       policy, [&](PreparedVisionItem unit) {
-                                                           units.push_back(std::move(unit));
-                                                       });
+                                    const auto v_cnt = meta->layout.vision_unit_count();
+                                    if (first < v_cnt) {
+                                        const auto v_last = std::min<std::uint32_t>(last, v_cnt);
+                                        stream_video_units(snapshot->bytes, config, *meta, first,
+                                                           v_last, policy,
+                                                           [&](PreparedVisionItem unit) {
+                                                               units.push_back(std::move(unit));
+                                                           });
+                                    }
+                                    if (last > v_cnt) {
+                                        const auto a_first =
+                                            first > v_cnt ? static_cast<std::size_t>(first - v_cnt)
+                                                          : 0U;
+                                        const auto a_last = static_cast<std::size_t>(last - v_cnt);
+                                        auto aunits = preprocess_audio_units(
+                                            snapshot->bytes, *meta, a_first, a_last, policy);
+                                        for (auto& au : aunits) { units.push_back(std::move(au)); }
+                                    }
                                     return units;
                                 });
     });
@@ -559,7 +586,9 @@ VisionPreprocessor::expand(const model::MultimodalExpandInput& input) {
     const auto semantic_count = input.semantic_byte_boundaries.size();
     const auto ratio          = static_cast<std::uint32_t>(config_.raw_patches_per_token());
     std::vector<MediaTokenRun> runs;
+    std::vector<std::size_t> slice_media_indices;
     std::vector<std::size_t> expanded_ends;
+    std::vector<bool> tagged_media(grids.size(), false);
     std::size_t cursor = 0;
     for (std::size_t i = 0; i < prompt.units.size(); ++i) {
         const auto& ph   = prompt.units[i];
@@ -572,23 +601,38 @@ VisionPreprocessor::expand(const model::MultimodalExpandInput& input) {
                       encoded.input_ids.begin() + *begin);
         cursor             = *end;
         const auto& item   = grids[ph.media_index];
-        const auto ug      = item.unit_grid(t);
-        const auto count   = ug.patches_per_frame() / ratio;
         const auto pos     = static_cast<std::uint32_t>(tokens.size());
         const auto content = snapshots[ph.media_index]->content_hash;
-        if (t == 0) result.mm_tags.push_back({pos / block_tokens_, content});
+        if (!tagged_media[ph.media_index]) {
+            result.mm_tags.push_back({pos / block_tokens_, content});
+            tagged_media[ph.media_index] = true;
+        }
+        std::uint32_t count = 0;
+        std::uint32_t gh = 0, gw = 0, gt = 0;
+        std::uint32_t u_off = 0, u_total = 0;
+        if (ph.is_audio) {
+            count   = ph.slice_tokens;
+            u_off   = ph.unit_offset;
+            u_total = ph.unit_tokens;
+        } else {
+            const auto ug = item.unit_grid(t);
+            count         = ug.patches_per_frame() / ratio;
+            gt            = 1U;
+            gh            = static_cast<std::uint32_t>(ug.height);
+            gw            = static_cast<std::uint32_t>(ug.width);
+            runs.push_back({pos, count, static_cast<std::uint32_t>(ph.media_index), t});
+        }
         tokens.insert(tokens.end(), count, encoded.input_ids[*begin]);
         expanded_ends.push_back(tokens.size());
         Hasher128 hash;
         hash.update(key_domain_);
         hash.update_value(content);
-        hash.update_value(static_cast<std::uint32_t>(item.modality));
+        hash.update_value(static_cast<std::uint32_t>(ph.is_audio ? MediaModality::Audio
+                                                                 : item.modality));
         hash.update_value(options_hash_);
         hash.update_value(t);
-        runs.push_back({pos, count, static_cast<std::uint32_t>(ph.media_index), t});
-        result.slices.push_back({0, hash.finish(), t, pos, count, 1,
-                                 static_cast<std::uint32_t>(ug.height),
-                                 static_cast<std::uint32_t>(ug.width)});
+        slice_media_indices.push_back(ph.media_index);
+        result.slices.push_back({0, hash.finish(), t, pos, count, gt, gh, gw, u_off, u_total});
     }
     tokens.insert(tokens.end(), encoded.input_ids.begin() + cursor, encoded.input_ids.end());
     for (std::size_t i = 0; i < semantic_count; ++i) {
@@ -624,8 +668,8 @@ VisionPreprocessor::expand(const model::MultimodalExpandInput& input) {
     result.host_guard = store_.insert_batch(std::move(entries), handles);
     if (auto* prep = media::VisionPreparation::current())
         result.host_guard = prep->bind(std::move(result.host_guard));
-    for (std::size_t i = 0; i < runs.size(); ++i)
-        result.slices[i].media_handle = handles[runs[i].item_index];
+    for (std::size_t i = 0; i < slice_media_indices.size(); ++i)
+        result.slices[i].media_handle = handles[slice_media_indices[i]];
     result.mrope.host_positions_handle = handles.back();
     if (input.export_media) {
         auto reg = std::make_shared<model::VisionRegistration>();

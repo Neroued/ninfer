@@ -521,10 +521,11 @@ public:
                 };
                 const auto append_media = [&](const protocol::MediaRef& ref) {
                     const bool video = ref.kind == "video";
+                    const bool audio = ref.kind == "audio";
                     pp.media_refs.push_back(ref);
-                    media_is_video.push_back(video ? 1U : 0U);
+                    media_is_video.push_back(audio ? 2U : (video ? 1U : 0U));
                     auto item = ctx.obj();
-                    ctx.obj_put(item, "type", ctx.str(video ? "video" : "image"));
+                    ctx.obj_put(item, "type", ctx.str(audio ? "audio" : (video ? "video" : "image")));
                     if (qwen4) {
                         ctx.obj_put(item, "ninfer_media_anchor", ctx.str(""));
                         media_tags.push_back(tag(item_path() + "/ninfer_media_anchor"));

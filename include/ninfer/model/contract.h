@@ -63,14 +63,16 @@ struct SamplingConfig {
 };
 
 struct MultimodalSliceRef {
-    std::uint64_t media_handle   = 0;
-    Hash128 cache_key{};             // Content+modality+options+temporal key for Stage-0 VisionOutputPool
-    std::uint32_t temporal_index = 0; // Frame-pair index inside multi-frame video item
-    std::uint32_t token_position = 0;
-    std::uint32_t token_count    = 0;
-    std::uint32_t grid_t         = 0;
-    std::uint32_t grid_h         = 0;
-    std::uint32_t grid_w         = 0;
+    std::uint64_t media_handle    = 0;
+    Hash128 cache_key{};               // Content+modality+options+temporal key for Stage-0 VisionOutputPool
+    std::uint32_t temporal_index  = 0; // Frame-pair / slice / audio-segment index inside media item
+    std::uint32_t token_position  = 0;
+    std::uint32_t token_count     = 0;
+    std::uint32_t grid_t          = 0;
+    std::uint32_t grid_h          = 0;
+    std::uint32_t grid_w          = 0;
+    std::uint32_t unit_offset     = 0; // Sub-slice start within underlying unit (for chunked audio)
+    std::uint32_t unit_token_count = 0; // Full unit feature count when > 0 (0 => equals token_count)
 
     [[nodiscard]] Hash128 unit_key() const noexcept {
         return cache_key == Hash128{} ? Hash128{media_handle, temporal_index} : cache_key;

@@ -19,6 +19,7 @@ namespace ninfer::models::qwen::vision {
 enum class MediaModality : std::uint8_t {
     Image = 1,
     Video = 2,
+    Audio = 3,
 };
 
 struct VisionGrid {
@@ -35,11 +36,18 @@ struct VisionGrid {
     }
 };
 
+struct AudioSegmentLayout {
+    std::uint32_t sample_offset = 0; // Start sample in 16 kHz mono PCM
+    std::uint32_t sample_count  = 0; // <= 480,000 samples (30s)
+    std::int32_t mel_frames     = 0;
+    std::uint32_t token_count   = 0;
+};
+
 struct PreparedVisionItem {
     MediaModality modality = MediaModality::Image;
     VisionGrid grid{};
     std::uint32_t patch_count        = 0;
-    std::uint32_t feature_count      = 0; // total_patches / raw_patches_per_token
+    std::uint32_t feature_count      = 0; // total vision + audio tokens
     std::uint32_t features_per_patch = 0; // patch_width()
     std::vector<std::uint16_t> patches_bf16;
     std::vector<double> timestamps; // Seconds at the center of each video temporal patch
@@ -47,10 +55,23 @@ struct PreparedVisionItem {
     std::vector<VisionGrid> sub_grids;
     int slice_rows = 0;
     int slice_cols = 0;
+    // Audio segment layouts (standalone Audio OR Video audio track) and materialized mel payload:
+    std::vector<AudioSegmentLayout> audio_segments;
+    std::int32_t audio_mel_frames = 0;
+    std::vector<std::uint16_t> audio_mel_bf16; // [80, audio_mel_frames] on materialized audio unit
 
-    [[nodiscard]] std::uint32_t unit_count() const noexcept {
+    [[nodiscard]] std::uint32_t vision_unit_count() const noexcept {
+        if (modality == MediaModality::Audio) { return 0U; }
         return sub_grids.empty() ? static_cast<std::uint32_t>(grid.temporal > 0 ? grid.temporal : 0)
                                  : static_cast<std::uint32_t>(sub_grids.size());
+    }
+
+    [[nodiscard]] std::uint32_t unit_count() const noexcept {
+        return vision_unit_count() + static_cast<std::uint32_t>(audio_segments.size());
+    }
+
+    [[nodiscard]] bool is_audio_unit(std::uint32_t unit_index) const noexcept {
+        return unit_index >= vision_unit_count();
     }
 
     [[nodiscard]] VisionGrid unit_grid(std::uint32_t unit_index) const noexcept {
@@ -66,6 +87,10 @@ struct VisionPrompt {
     struct Unit {
         std::size_t byte_begin, byte_end, media_index;
         std::uint32_t temporal_index;
+        bool is_audio              = false;
+        std::uint32_t unit_offset  = 0;
+        std::uint32_t unit_tokens  = 0; // Total tokens of underlying audio unit (0 => vision)
+        std::uint32_t slice_tokens = 0; // Emitted tokens for this audio chunk (0 => vision)
     };
 
     std::vector<Unit> units;
@@ -146,6 +171,15 @@ struct InspectedMediaMeta {
                                                     const VisionConfig& cfg,
                                                     const VisionPreprocessorOptions& opts = {},
                                                     const media::decode::Policy& policy   = {});
+
+[[nodiscard]] InspectedMediaMeta inspect_audio_meta(std::span<const std::uint8_t> bytes,
+                                                    const VisionPreprocessorOptions& opts = {},
+                                                    const media::decode::Policy& policy   = {});
+
+[[nodiscard]] std::vector<PreparedVisionItem>
+preprocess_audio_units(std::span<const std::uint8_t> bytes, const InspectedMediaMeta& meta,
+                       std::size_t seg_begin, std::size_t seg_end,
+                       const media::decode::Policy& policy = {});
 
 void stream_video_units(std::span<const std::uint8_t> bytes, const VisionConfig& cfg,
                         const InspectedMediaMeta& meta, std::size_t begin, std::size_t end,

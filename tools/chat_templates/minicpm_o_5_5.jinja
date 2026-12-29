@@ -24,7 +24,10 @@ and accept tool-result histories whose original user turn was removed.
                 {%- endif %}
                 {{- '(<video>./</video>)' }}
             {%- elif 'audio' in item or 'audio_url' in item or item.type == 'audio' or 'input_audio' in item %}
-                {{- raise_exception('Audio parts are not supported by this engine.') }}
+                {%- if is_system_content %}
+                    {{- raise_exception('System message cannot contain audio.') }}
+                {%- endif %}
+                {{- '(<audio>./</audio>)' }}
             {%- elif 'text' in item %}
                 {{- item.text }}
             {%- else %}

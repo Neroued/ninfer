@@ -463,6 +463,73 @@ TEST_CASE("MiniCPM-V 4.7 Vision slicing, prompt expansion, encoder batch, and Ca
     CHECK(m_tok.positions[L - 1] == 18);
     CHECK(m_tok.positions[L + L - 1] == 18);
     CHECK(m_tok.positions[2 * L + L - 1] == 18);
+
+    // 4. Standalone Audio and interleaved Video+Audio prompt expansion
+    {
+        VisionPreprocessorOptions aopts = opts;
+        aopts.enable_audio              = true;
+        aopts.audio_stream_input        = true;
+        aopts.audio_chunk_tokens        = 10;
+
+        PreparedVisionItem audio_item{};
+        audio_item.modality      = MediaModality::Audio;
+        audio_item.feature_count = 25;
+        audio_item.audio_segments.push_back({0U, 40'000U, 250, 25U});
+
+        ninfer::model::MediaInput a_in{"audio", "data:audio/wav;base64,AA=="};
+        ninfer::model::MultimodalExpandInput ein{};
+        ein.rendered_prompt = "Listen: (<audio>./</audio>) done";
+        ein.media           = std::span(&a_in, 1);
+        const auto apads    = locate_media(ein);
+        REQUIRE(apads.size() == 1U);
+        CHECK(apads[0].is_audio);
+        CHECK_FALSE(apads[0].is_video);
+
+        const auto aprompt =
+            expand_vision_prompt(ein, apads, std::span(&audio_item, 1), &cfg, &aopts);
+        // 25 tokens -> 3 chunks: 10 + 10 + 5, all referencing unit 0 with offsets 0, 10, 20.
+        REQUIRE(aprompt.units.size() == 3U);
+        CHECK(aprompt.units[0].is_audio);
+        CHECK(aprompt.units[0].unit_offset == 0U);
+        CHECK(aprompt.units[0].slice_tokens == 10U);
+        CHECK(aprompt.units[0].unit_tokens == 25U);
+        CHECK(aprompt.units[1].unit_offset == 10U);
+        CHECK(aprompt.units[1].slice_tokens == 10U);
+        CHECK(aprompt.units[2].unit_offset == 20U);
+        CHECK(aprompt.units[2].slice_tokens == 5U);
+        CHECK(aprompt.text ==
+              "Listen: <|audio_start|><unk><|audio_end|><|audio_start|><unk><|audio_end|>"
+              "<|audio_start|><unk><|audio_end|> done");
+
+        // Interleaved Video (2 frames) + Audio (2 chunks of 10)
+        PreparedVisionItem omni_vid{};
+        omni_vid.modality = MediaModality::Video;
+        omni_vid.grid     = {2, 32, 32};
+        omni_vid.sub_grids = {{1, 32, 32}, {1, 32, 32}};
+        omni_vid.audio_segments.push_back({0U, 32'000U, 200, 20U});
+
+        ninfer::model::MediaInput v_in{"video", "data:video/mp4;base64,AA=="};
+        ninfer::model::MultimodalExpandInput vein{};
+        vein.rendered_prompt = "(<video>./</video>)";
+        vein.media           = std::span(&v_in, 1);
+        const auto vpads     = locate_media(vein);
+        const auto vprompt =
+            expand_vision_prompt(vein, vpads, std::span(&omni_vid, 1), &cfg, &aopts);
+        REQUIRE(vprompt.units.size() == 4U);
+        CHECK_FALSE(vprompt.units[0].is_audio);
+        CHECK(vprompt.units[0].temporal_index == 0U);
+        CHECK(vprompt.units[1].is_audio);
+        CHECK(vprompt.units[1].temporal_index == 2U); // Audio segment 0 sits after 2 video frames
+        CHECK(vprompt.units[1].unit_offset == 0U);
+        CHECK_FALSE(vprompt.units[2].is_audio);
+        CHECK(vprompt.units[2].temporal_index == 1U);
+        CHECK(vprompt.units[3].is_audio);
+        CHECK(vprompt.units[3].temporal_index == 2U);
+        CHECK(vprompt.units[3].unit_offset == 10U);
+        CHECK(vprompt.text ==
+              "<image><unk></image><|audio_start|><unk><|audio_end|>"
+              "<image><unk></image><|audio_start|><unk><|audio_end|>");
+    }
 }
 
 } // namespace

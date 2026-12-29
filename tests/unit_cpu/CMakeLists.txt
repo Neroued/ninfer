@@ -178,6 +178,7 @@ ninfer_add_unit_test(test_glm5next_foundation
           "${PROJECT_SOURCE_DIR}/src/models/common/memory_setup.cpp"
           "${PROJECT_SOURCE_DIR}/src/models/qwen3_5/sharding.cpp"
           "${PROJECT_SOURCE_DIR}/src/models/qwen4/sharding.cpp"
+          "${PROJECT_SOURCE_DIR}/src/models/common/qwen/audio/sharding.cpp"
           "${PROJECT_SOURCE_DIR}/src/models/common/qwen/vision/sharding.cpp"
   LIBS ninfer_base ninfer_io ninfer_context ninfer_weight_meta ninfer_model_contract ninfer_artifact ninfer_ops_common
   PRIVATE_INCLUDES "${PROJECT_SOURCE_DIR}/src/models"

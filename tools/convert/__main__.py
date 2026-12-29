@@ -138,7 +138,7 @@ def main(argv=None):
     )
     parser.add_argument(
         "--components",
-        help="comma-separated text,vision,mtp,dflash,dflash2,dspark or standalone ngram_table "
+        help="comma-separated text,vision,audio,mtp,dflash,dflash2,dspark or standalone ngram_table "
              "(default: text, or text,vision,dspark for DeepSeek V4.1)",
     )
     parser.add_argument(

@@ -22,6 +22,13 @@ bool is_eos(TokenId id, std::span<const TokenId> eos_ids) noexcept {
     return std::ranges::find(eos_ids, id) != eos_ids.end();
 }
 
+bool should_skip_special_token(const text::Tokenizer& tok, TokenId id) noexcept {
+    const auto decoded = tok.decoded_token(id);
+    if (!decoded.special) return false;
+    return decoded.bytes != "<think>" && decoded.bytes != "</think>" &&
+           decoded.bytes != "<tool_call>" && decoded.bytes != "</tool_call>";
+}
+
 bool is_format_whitespace(char c) noexcept {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
@@ -279,6 +286,7 @@ public:
             if (tok_) {
                 for (TokenId id : tokens) {
                     if (is_eos(id, eos_ids_)) break;
+                    if (should_skip_special_token(*tok_, id)) continue;
                     piece.append(utf8_dec_.feed_token(*tok_, id, /*skip_special_tokens=*/false));
                 }
             } else {
@@ -299,6 +307,7 @@ public:
             const std::size_t prev_r_bytes = reasoning_.size();
             std::string tok_piece;
             if (tok_) {
+                if (should_skip_special_token(*tok_, id)) continue;
                 tok_piece = utf8_dec_.feed_token(*tok_, id, /*skip_special_tokens=*/false);
             } else if (id >= 0 && id <= 255) {
                 const char ch = static_cast<char>(id);

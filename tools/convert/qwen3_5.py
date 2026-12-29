@@ -16,6 +16,7 @@ from .model import Model, Parameter
 from .qwen_resources import load_qwen_resources
 from .sources.logical import (
     LogicalSource,
+    array_source,
     pad_cols_source,
     pad_rows_source,
     select_rows,
@@ -266,6 +267,38 @@ def vision_config(source: dict, text: dict) -> dict:
     if h % heads or (h // heads) % 4 or isqrt(positions) ** 2 != positions:
         raise ValueError("Vision head or square position geometry is invalid")
     return result
+
+
+def audio_config(source: dict, text: dict) -> dict:
+    raw = source.get("audio_config")
+    if not isinstance(raw, dict):
+        raise ValueError("audio component requires audio_config")
+    d_model = positive_integer(raw.get("d_model"), "audio.d_model")
+    heads = positive_integer(
+        raw.get("encoder_attention_heads"), "audio.encoder_attention_heads"
+    )
+    if d_model % heads != 0:
+        raise ValueError("audio.d_model must be divisible by encoder_attention_heads")
+    chunk_len = float(source.get("audio_chunk_length", 1.0))
+    return {
+        "model_type": "whisper_audio",
+        "num_mel_bins": positive_integer(raw.get("num_mel_bins", 80), "audio.num_mel_bins"),
+        "d_model": d_model,
+        "encoder_layers": positive_integer(raw.get("encoder_layers"), "audio.encoder_layers"),
+        "encoder_attention_heads": heads,
+        "encoder_ffn_dim": positive_integer(raw.get("encoder_ffn_dim"), "audio.encoder_ffn_dim"),
+        "max_source_positions": positive_integer(
+            raw.get("max_source_positions", 1500), "audio.max_source_positions"
+        ),
+        "output_hidden_size": text["hidden_size"],
+        "audio_pool_step": positive_integer(
+            source.get("audio_pool_step", 5), "audio.audio_pool_step"
+        ),
+        "audio_chunk_length": chunk_len,
+        "chunk_frames": int(round(chunk_len * 50.0)) if chunk_len > 0.0 else 0,
+        "stream_input": bool(source.get("stream_input", True)),
+        "layer_norm_eps": float(raw.get("layer_norm_eps", 1e-5)),
+    }
 
 
 def _has_model_config(source: SafetensorsSource) -> bool:
@@ -943,6 +976,87 @@ class _Builder:
                 inputs=inputs,
             )
 
+    def whisper_audio(self, store, config, output_width):
+        import torch
+
+        m = config["num_mel_bins"]
+        h = config["d_model"]
+        ffn = config["encoder_ffn_dim"]
+        pos = config["max_source_positions"]
+        self.add("audio/conv1/weight", store, "apm.conv1.weight", (h, m, 3))
+        self.add("audio/conv1/bias", store, "apm.conv1.bias", (h,))
+        self.add("audio/conv2/weight", store, "apm.conv2.weight", (h, h, 3))
+        self.add("audio/conv2/bias", store, "apm.conv2.bias", (h,))
+        self.add("audio/position_embedding", store, "apm.embed_positions.weight", (pos, h))
+
+        zero_k_bias = array_source(torch.zeros((h,), dtype=torch.bfloat16), "audio/zero_key_bias")
+        for i in range(config["encoder_layers"]):
+            p, sp = f"audio/layers/{i}/", f"apm.layers.{i}."
+            for role, field in (
+                ("self_attn_norm_weight", "self_attn_layer_norm.weight"),
+                ("self_attn_norm_bias", "self_attn_layer_norm.bias"),
+                ("final_norm_weight", "final_layer_norm.weight"),
+                ("final_norm_bias", "final_layer_norm.bias"),
+            ):
+                self.add(p + role, store, sp + field, (h,))
+            for role, proj in (("query", "q_proj"), ("key", "k_proj"), ("value", "v_proj")):
+                self.add(
+                    p + "attention/" + role,
+                    store,
+                    sp + "self_attn." + proj + ".weight",
+                    (h, h),
+                    inputs=(p + "attention_input",),
+                )
+                if role == "key":
+                    self.model.add(
+                        Parameter(
+                            p + "attention/key_bias",
+                            (h,),
+                            zero_k_bias,
+                            direct_format="bf16",
+                            residency="audio",
+                        )
+                    )
+                else:
+                    self.add(
+                        p + "attention/" + role + "_bias",
+                        store,
+                        sp + "self_attn." + proj + ".bias",
+                        (h,),
+                    )
+            self.group(*(p + "attention/" + r for r in ("query", "key", "value")))
+            self.group(*(p + "attention/" + r + "_bias" for r in ("query", "key", "value")))
+            for role, field, dims, inputs in (
+                (
+                    "attention/output",
+                    "self_attn.out_proj.weight",
+                    (h, h),
+                    (p + "attention_output",),
+                ),
+                ("attention/output_bias", "self_attn.out_proj.bias", (h,), ()),
+                ("mlp/fc1", "fc1.weight", (ffn, h), (p + "mlp_input",)),
+                ("mlp/fc1_bias", "fc1.bias", (ffn,), ()),
+                ("mlp/fc2", "fc2.weight", (h, ffn), (p + "mlp_activation",)),
+                ("mlp/fc2_bias", "fc2.bias", (h,), ()),
+            ):
+                self.add(p + role, store, sp + field, dims, inputs=inputs)
+
+        for kind in ("weight", "bias"):
+            self.add("audio/post_norm_" + kind, store, "apm.layer_norm." + kind, (h,))
+        for role, field, dims, inputs in (
+            ("linear1", "linear1.weight", (output_width, h), ("audio/projector/input",)),
+            ("linear1_bias", "linear1.bias", (output_width,), ()),
+            ("linear2", "linear2.weight", (output_width, output_width), ("audio/projector/activation",)),
+            ("linear2_bias", "linear2.bias", (output_width,), ()),
+        ):
+            self.add(
+                "audio/projector/" + role,
+                store,
+                "audio_projection_layer." + field,
+                dims,
+                inputs=inputs,
+            )
+
 
 def build_model(
     base: SafetensorsSource,
@@ -955,6 +1069,7 @@ def build_model(
     if "text" not in selected or selected - {
         "text",
         "vision",
+        "audio",
         "mtp",
         "dflash",
         "dflash2",
@@ -969,6 +1084,11 @@ def build_model(
     if "vision" in selected:
         records["vision"] = {
             "config": vision_config(base.config, config),
+            "target": "text",
+        }
+    if "audio" in selected:
+        records["audio"] = {
+            "config": audio_config(base.config, config),
             "target": "text",
         }
     if "mtp" in selected:
@@ -1057,6 +1177,8 @@ def build_model(
             builder.minicpm_vision(base, records["vision"]["config"], h)
         else:
             builder.vision(base, records["vision"]["config"], h)
+    if "audio" in selected:
+        builder.whisper_audio(base, records["audio"]["config"], h)
     for backend in ("dflash", "dflash2"):
         if backend in selected:
             if (

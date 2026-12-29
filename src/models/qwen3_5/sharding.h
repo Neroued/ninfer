@@ -27,6 +27,7 @@ struct LayerProjectionLayout {
 
 struct Qwen35LoadOptions {
     bool load_vision         = true;
+    bool load_audio          = true;
     bool load_mtp            = true;
     bool load_dflash         = true;
     bool load_proposal       = true;

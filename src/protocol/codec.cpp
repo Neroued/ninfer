@@ -289,6 +289,30 @@ void parse_content_into_message(Val content_v, ChatMessage& msg, bool anthropic_
                 uri = std::string(part.find("url").as_string());
             }
             append_media_part(msg, "video", std::move(uri));
+        } else if (ptype == "input_audio") {
+            const Val ia = part.find("input_audio");
+            if (ia.is_object()) {
+                const auto data = ia.find("data").try_string().value_or("");
+                const auto fmt  = ia.find("format").try_string().value_or("wav");
+                if (!data.empty()) {
+                    const std::string uri =
+                        data.starts_with("data:")
+                            ? std::string(data)
+                            : ("data:audio/" + std::string(fmt) + ";base64," + std::string(data));
+                    append_media_part(msg, "audio", uri);
+                }
+            }
+        } else if (ptype == "audio_url") {
+            std::string uri;
+            const Val au = part.find("audio_url");
+            if (au.is_string()) {
+                uri = std::string(au.as_string());
+            } else if (au.is_object() && au.find("url").is_string()) {
+                uri = std::string(au.find("url").as_string());
+            } else if (part.find("url").is_string()) {
+                uri = std::string(part.find("url").as_string());
+            }
+            append_media_part(msg, "audio", std::move(uri));
         } else if (ptype == "tool_use" && anthropic_mode) {
             ToolCallRecord tc;
             tc.id   = std::string(part.find("id").try_string().value_or(""));

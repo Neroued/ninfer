@@ -11,7 +11,7 @@ from safetensors.torch import save_file
 import torch
 
 from tools.convert.official_recipes import Q4, Q5, Q6, Q8, RECIPES
-from tools.convert.qwen3_5 import build_model, text_config, vision_config
+from tools.convert.qwen3_5 import audio_config, build_model, text_config, vision_config
 from tools.convert.recipe import Recipe
 from tools.convert.sources.logical import array_source, pad_cols_source, pad_rows_source
 from tools.convert.sources.safetensors import SafetensorsSource
@@ -69,6 +69,17 @@ def _minimal_minicpm_config(*, raw_vocab: int = 248168) -> dict:
             "insert_layer_id": 0,
             "window_kernel_size": [2, 2],
             "window_intermediate_size": 128,
+        },
+        "audio_pool_step": 5,
+        "audio_chunk_length": 1.0,
+        "stream_input": True,
+        "audio_config": {
+            "num_mel_bins": 80,
+            "d_model": 32,
+            "encoder_layers": 2,
+            "encoder_attention_heads": 4,
+            "encoder_ffn_dim": 64,
+            "max_source_positions": 1500,
         },
     }
 
@@ -201,6 +212,33 @@ class MiniCpmOConvertTests(unittest.TestCase):
             tensors["resampler.mlp.0.linear_2.weight"] = torch.zeros(h, 4 * vh, dtype=torch.bfloat16)
             tensors["resampler.mlp.0.linear_2.bias"] = torch.zeros(h, dtype=torch.bfloat16)
 
+            # Whisper Audio Encoder + ReLU MultiModalProjector weights
+            ah, af = 32, 64
+            tensors["apm.conv1.weight"] = torch.zeros(ah, 80, 3, dtype=torch.bfloat16)
+            tensors["apm.conv1.bias"] = torch.zeros(ah, dtype=torch.bfloat16)
+            tensors["apm.conv2.weight"] = torch.zeros(ah, ah, 3, dtype=torch.bfloat16)
+            tensors["apm.conv2.bias"] = torch.zeros(ah, dtype=torch.bfloat16)
+            tensors["apm.embed_positions.weight"] = torch.zeros(1500, ah, dtype=torch.bfloat16)
+            for l in range(2):
+                sp = f"apm.layers.{l}."
+                for ln in ("self_attn_layer_norm", "final_layer_norm"):
+                    tensors[sp + ln + ".weight"] = torch.ones(ah, dtype=torch.bfloat16)
+                    tensors[sp + ln + ".bias"] = torch.zeros(ah, dtype=torch.bfloat16)
+                for pr in ("q_proj", "k_proj", "v_proj", "out_proj"):
+                    tensors[sp + "self_attn." + pr + ".weight"] = torch.zeros(ah, ah, dtype=torch.bfloat16)
+                    if pr != "k_proj":
+                        tensors[sp + "self_attn." + pr + ".bias"] = torch.zeros(ah, dtype=torch.bfloat16)
+                tensors[sp + "fc1.weight"] = torch.zeros(af, ah, dtype=torch.bfloat16)
+                tensors[sp + "fc1.bias"] = torch.zeros(af, dtype=torch.bfloat16)
+                tensors[sp + "fc2.weight"] = torch.zeros(ah, af, dtype=torch.bfloat16)
+                tensors[sp + "fc2.bias"] = torch.zeros(ah, dtype=torch.bfloat16)
+            tensors["apm.layer_norm.weight"] = torch.ones(ah, dtype=torch.bfloat16)
+            tensors["apm.layer_norm.bias"] = torch.zeros(ah, dtype=torch.bfloat16)
+            tensors["audio_projection_layer.linear1.weight"] = torch.zeros(h, ah, dtype=torch.bfloat16)
+            tensors["audio_projection_layer.linear1.bias"] = torch.zeros(h, dtype=torch.bfloat16)
+            tensors["audio_projection_layer.linear2.weight"] = torch.zeros(h, h, dtype=torch.bfloat16)
+            tensors["audio_projection_layer.linear2.bias"] = torch.zeros(h, dtype=torch.bfloat16)
+
             save_file(tensors, str(root / "model.safetensors"))
             (root / "config.json").write_text(json.dumps(cfg))
             vocab = {f"t{i}": i for i in range(raw_vocab)}
@@ -220,11 +258,15 @@ class MiniCpmOConvertTests(unittest.TestCase):
             )
 
             with SafetensorsSource(root) as base:
-                model = build_model(base, components=("text", "vision"))
+                model = build_model(base, components=("text", "vision", "audio"))
                 self.assertEqual(model.parameters["text/token_embedding"].shape, (248320, h))
                 self.assertEqual(model.parameters["vision/patch_embedding"].shape, (vh, 640))
                 self.assertEqual(model.parameters["vision/vit_merger/fc1"].shape, (128, 4 * vh))
                 self.assertEqual(model.parameters["vision/merger/norm_weight"].shape, (4 * vh,))
+                self.assertEqual(model.parameters["audio/conv1/weight"].shape, (ah, 80, 3))
+                self.assertEqual(model.parameters["audio/layers/0/attention/key_bias"].shape, (ah,))
+                self.assertEqual(model.parameters["audio/projector/linear1"].shape, (h, ah))
+                self.assertEqual(model.components["audio"]["config"]["chunk_frames"], 50)
 
                 recipe = Recipe(model)
                 RECIPES["minicpm_o_5_5"](model, recipe, {"base": base})
@@ -237,6 +279,10 @@ class MiniCpmOConvertTests(unittest.TestCase):
                 self.assertEqual(sel["vision/vit_merger/fc2"], Q5)
                 self.assertEqual(sel["vision/merger/fc1"], "bf16")
                 self.assertEqual(sel["vision/merger/fc2"], Q8)
+                self.assertEqual(sel["audio/layers/0/mlp/fc1"], "bf16")
+                self.assertEqual(sel["audio/projector/linear1"], "bf16")
+                prepared = recipe.prepare()
+                self.assertTrue(len(prepared.weights) > 0)
 
 
 if __name__ == "__main__":

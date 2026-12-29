@@ -125,7 +125,7 @@ public:
             u64(ph.byte_begin);
             u64(ph.byte_end);
             u64(ph.media_index);
-            u8(ph.is_video ? 1U : 0U);
+            u8(ph.is_audio ? 2U : (ph.is_video ? 1U : 0U));
         }
     }
     void media_refs(std::span<const protocol::MediaRef> v) {
@@ -320,7 +320,9 @@ public:
             ph.byte_begin  = u64();
             ph.byte_end    = u64();
             ph.media_index = u64();
-            ph.is_video    = (u8() != 0);
+            const auto mk  = u8();
+            ph.is_video    = (mk == 1U);
+            ph.is_audio    = (mk == 2U);
             out.push_back(ph);
         }
         return out;

@@ -334,6 +334,19 @@ model::ModelWarmupReport Qwen35InstanceState::warmup_once(const model::ModelWarm
             vision_encoder->encode(vb, dummy_out, ws_arena, *vision_staging_ring,
                                    dev_ctx.compute_view());
         }
+        if (audio_encoder != nullptr) {
+            constexpr std::int32_t kWarmMelFrames = 100; // 1.0s audio -> 50 CNN -> 10 tokens
+            const auto& acfg = audio_encoder->config();
+            const std::int32_t warm_toks =
+                ((kWarmMelFrames - 1) / 2 + 1) / static_cast<std::int32_t>(acfg.pool_step);
+            std::vector<std::uint16_t> dummy_mel(
+                static_cast<std::size_t>(acfg.num_mel_bins) * kWarmMelFrames, 0U);
+            auto asc         = ws_arena.scope();
+            Tensor dummy_out = ws_arena.alloc_tensor(
+                DType::BF16, {static_cast<std::int32_t>(acfg.output_hidden_size), warm_toks});
+            audio_encoder->encode(dummy_mel, kWarmMelFrames, dummy_out, ws_arena,
+                                  *vision_staging_ring, dev_ctx.compute_view());
+        }
         dev_ctx.synchronize(StreamDomain::Compute);
         report.vision_ms = ms_since(t0);
     }

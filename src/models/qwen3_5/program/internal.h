@@ -3,6 +3,7 @@
 #include "common/qwen/vision/media_cache.h"
 #include "common/coupled_vocab.h"
 #include "common/decode_graph_suite.h"
+#include "common/qwen/audio/encoder.h"
 #include "common/qwen/vision/encoder.h"
 #include "common/qwen/vision/preprocessor.h"
 #include "common/stage_program.h"
@@ -329,6 +330,7 @@ struct Qwen35InstanceState {
     common::dflash::DFlashPpRelayPlan dflash_relay{};
     std::unique_ptr<common::CoupledVocabExecutor> vocab_exec;
     std::unique_ptr<qwen::vision::QwenVisionEncoder> vision_encoder;
+    std::unique_ptr<qwen::audio::WhisperAudioEncoder> audio_encoder;
     VisionItemStore vision_store;
     vision::VisionPoolPlan vision_pool_plan{};
     DeviceBuffer vision_output_dev;

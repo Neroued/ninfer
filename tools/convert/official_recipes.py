@@ -136,13 +136,14 @@ def qwen3_6_35b_a3b(model, recipe, sources):
 
 
 def minicpm_o_5_5(model, recipe, sources):
-    """MiniCPM-o 5.5 (Qwen3.5 MoE 35B-A3B text + MiniCPMV4_7 Vision) for 32 GiB GPUs."""
+    """MiniCPM-o 5.5 (Qwen3.5 MoE 35B-A3B text + MiniCPMV4_7 Vision + Whisper Audio) for 32 GiB GPUs."""
     if "num_experts" not in model.config:
         raise ValueError("minicpm_o_5_5 requires Qwen3.5 MoE mathematics")
     recipe.provenance.update(
-        mapping="minicpm_o_5_5_v1",
+        mapping="minicpm_o_5_5_v2",
         vocab_padding="zero_padded_to_248320",
         vision_patch_padding="zero_padded_k588_to_k640",
+        audio_precision="bf16_lossless",
     )
     _assign(recipe, "text/token_embedding", Q8)
     _assign(recipe, "text/output_head", Q6)

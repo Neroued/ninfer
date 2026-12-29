@@ -194,12 +194,18 @@ inline PreparedMediaPrompt prepare_media_prompt(const model::MultimodalExpandInp
         check();
     };
     const bool video         = std::ranges::any_of(pads, &MediaPlaceholder::is_video);
-    const bool inspect_first = video || config.kind == VisionKind::MiniCpmV4_7;
+    const bool has_audio     = std::ranges::any_of(pads, &MediaPlaceholder::is_audio);
+    const bool inspect_first = video || has_audio || config.kind == VisionKind::MiniCpmV4_7;
     if (!inspect_first) encode();
     const auto ratio = static_cast<std::uint32_t>(config.raw_patches_per_token());
     for (const auto& ph : pads) {
         const auto i        = ph.media_index;
-        const auto modality = ph.is_video ? MediaModality::Video : MediaModality::Image;
+        const auto modality = ph.is_audio ? MediaModality::Audio
+                                          : (ph.is_video ? MediaModality::Video : MediaModality::Image);
+        if (modality == MediaModality::Audio && !options.enable_audio) {
+            throw RequestError(RequestErrorKind::InvalidRequest,
+                               "audio input is not enabled for this model artifact");
+        }
         auto& snapshot      = result.snapshots[i];
         snapshot            = read_media_snapshot(input.media[i].uri,
                                        prep ? prep->policy : media::MediaAcquirePolicy{});
@@ -207,13 +213,16 @@ inline PreparedMediaPrompt prepare_media_prompt(const model::MultimodalExpandInp
         result.items[i]  = cache.inspect(*snapshot, modality, config, options, options_hash);
         const auto& item = result.items[i]->layout;
         std::uint32_t max_u = 0;
-        for (std::uint32_t u = 0; u < item.unit_count(); ++u) {
+        for (std::uint32_t u = 0; u < item.vision_unit_count(); ++u) {
             max_u = std::max(max_u, item.unit_grid(u).patches_per_frame() / ratio);
+        }
+        for (const auto& seg : item.audio_segments) {
+            max_u = std::max(max_u, seg.token_count);
         }
         if (max_unit && max_u > max_unit)
             throw RequestError(
                 RequestErrorKind::MediaBudgetExceeded,
-                "vision unit requires " + std::to_string(max_u) +
+                "multimodal unit requires " + std::to_string(max_u) +
                     " tokens, exceeding max_vision_unit_tokens=" + std::to_string(max_unit));
         features += item.feature_count;
         check();

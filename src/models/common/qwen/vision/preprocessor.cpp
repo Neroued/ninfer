@@ -1,5 +1,6 @@
 #include "common/qwen/vision/preprocessor.h"
 
+#include "ninfer/media/audio.h"
 #include "ninfer/media/image_transform.h"
 
 #include <algorithm>
@@ -771,6 +772,29 @@ InspectedMediaMeta inspect_video_meta(std::span<const std::uint8_t> bytes, const
         item.patch_count        = static_cast<std::uint32_t>(gt * gh * gw);
         item.feature_count      = item.patch_count / ratio;
         item.features_per_patch = static_cast<std::uint32_t>(cfg.patch_width());
+        if (opts.enable_audio) {
+            if (auto pcm = media::audio::try_decode_audio_track(
+                    bytes, policy, media::audio::kWhisperSampleRate);
+                pcm && !pcm->samples.empty()) {
+                const std::size_t total_samples = pcm->samples.size();
+                const auto pool = static_cast<std::int32_t>(std::max(1U, opts.audio_pool_step));
+                for (std::size_t off = 0; off < total_samples;
+                     off += media::audio::kWhisperChunkMaxSamples) {
+                    const std::size_t len = std::min(media::audio::kWhisperChunkMaxSamples,
+                                                     total_samples - off);
+                    const auto mel_len = media::audio::whisper_mel_frames(len);
+                    const auto tok_cnt = media::audio::whisper_audio_tokens(len, pool);
+                    if (tok_cnt <= 0) { continue; }
+                    item.audio_segments.push_back(AudioSegmentLayout{
+                        .sample_offset = static_cast<std::uint32_t>(off),
+                        .sample_count  = static_cast<std::uint32_t>(len),
+                        .mel_frames    = mel_len,
+                        .token_count   = static_cast<std::uint32_t>(tok_cnt),
+                    });
+                    item.feature_count += static_cast<std::uint32_t>(tok_cnt);
+                }
+            }
+        }
         return {std::move(item), std::move(video)};
     }
 
@@ -882,6 +906,71 @@ void stream_video_units(std::span<const std::uint8_t> bytes, const VisionConfig&
             if (frames.size() == tpatch) pack();
         });
     if (!frames.empty()) pack();
+}
+
+InspectedMediaMeta inspect_audio_meta(std::span<const std::uint8_t> bytes,
+                                      const VisionPreprocessorOptions& opts,
+                                      const media::decode::Policy& policy) {
+    const auto decoded =
+        media::audio::decode_audio_pcm(bytes, policy, media::audio::kWhisperSampleRate);
+    if (decoded.samples.empty()) {
+        throw media::decode::Error(media::decode::ErrorKind::InvalidInput,
+                                   "decoded audio contains no samples");
+    }
+    PreparedVisionItem item{};
+    item.modality       = MediaModality::Audio;
+    const auto pool     = static_cast<std::int32_t>(std::max(1U, opts.audio_pool_step));
+    const std::size_t n = decoded.samples.size();
+    for (std::size_t off = 0; off < n; off += media::audio::kWhisperChunkMaxSamples) {
+        const std::size_t len = std::min(media::audio::kWhisperChunkMaxSamples, n - off);
+        const auto mel_len    = media::audio::whisper_mel_frames(len);
+        const auto tok_cnt    = media::audio::whisper_audio_tokens(len, pool);
+        if (tok_cnt <= 0) { continue; }
+        item.audio_segments.push_back(AudioSegmentLayout{
+            .sample_offset = static_cast<std::uint32_t>(off),
+            .sample_count  = static_cast<std::uint32_t>(len),
+            .mel_frames    = mel_len,
+            .token_count   = static_cast<std::uint32_t>(tok_cnt),
+        });
+        item.feature_count += static_cast<std::uint32_t>(tok_cnt);
+    }
+    if (item.audio_segments.empty()) {
+        throw media::decode::Error(media::decode::ErrorKind::InvalidInput,
+                                   "audio clip too short to produce Whisper audio tokens");
+    }
+    return {std::move(item), {}};
+}
+
+std::vector<PreparedVisionItem>
+preprocess_audio_units(std::span<const std::uint8_t> bytes, const InspectedMediaMeta& meta,
+                       std::size_t seg_begin, std::size_t seg_end,
+                       const media::decode::Policy& policy) {
+    const auto& segs = meta.layout.audio_segments;
+    if (seg_begin >= seg_end || seg_end > segs.size()) {
+        throw std::invalid_argument("preprocess_audio_units: invalid segment range");
+    }
+    const auto decoded =
+        media::audio::decode_audio_pcm(bytes, policy, media::audio::kWhisperSampleRate);
+    std::vector<PreparedVisionItem> units;
+    units.reserve(seg_end - seg_begin);
+    for (std::size_t s = seg_begin; s < seg_end; ++s) {
+        const auto& seg = segs[s];
+        const std::size_t beg = std::min<std::size_t>(seg.sample_offset, decoded.samples.size());
+        const std::size_t cnt =
+            std::min<std::size_t>(seg.sample_count, decoded.samples.size() - beg);
+        const auto mel = media::audio::compute_whisper_log_mel_80(
+            std::span<const float>(decoded.samples.data() + beg, cnt));
+        PreparedVisionItem unit{};
+        unit.modality         = MediaModality::Audio;
+        unit.feature_count    = seg.token_count;
+        unit.audio_mel_frames = mel.frames;
+        unit.audio_mel_bf16.resize(mel.data.size());
+        for (std::size_t i = 0; i < mel.data.size(); ++i) {
+            unit.audio_mel_bf16[i] = float_to_bf16_rne(mel.data[i]);
+        }
+        units.push_back(std::move(unit));
+    }
+    return units;
 }
 
 VisionEncoderBatch build_unit_encoder_batch(const PreparedVisionItem& item,
@@ -1100,12 +1189,18 @@ std::vector<VisionEncoderBatch> build_encoder_batches(std::span<const PreparedVi
 std::vector<MediaPlaceholder> locate_media(const model::MultimodalExpandInput& input) {
     constexpr std::string_view image_pad      = "<|image_pad|>";
     constexpr std::string_view video_pad      = "<|video_pad|>";
+    constexpr std::string_view audio_pad      = "<|audio_pad|>";
     constexpr std::string_view mini_img_wrap  = "(<image>./</image>)";
     constexpr std::string_view mini_img       = "<image>./</image>";
     constexpr std::string_view mini_vid_wrap  = "(<video>./</video>)";
     constexpr std::string_view mini_vid       = "<video>./</video>";
+    constexpr std::string_view mini_aud_wrap  = "(<audio>./</audio>)";
+    constexpr std::string_view mini_aud       = "<audio>./</audio>";
 
-    auto matches_placeholder = [&](std::string_view sv, bool is_video) noexcept {
+    auto matches_placeholder = [&](std::string_view sv, bool is_video, bool is_audio) noexcept {
+        if (is_audio) {
+            return sv == audio_pad || sv == mini_aud_wrap || sv == mini_aud;
+        }
         if (is_video) {
             return sv == video_pad || sv == mini_vid_wrap || sv == mini_vid;
         }
@@ -1119,19 +1214,26 @@ std::vector<MediaPlaceholder> locate_media(const model::MultimodalExpandInput& i
         while (pos < text.size()) {
             const auto qi  = text.find(image_pad, pos);
             const auto qv  = text.find(video_pad, pos);
+            const auto qa  = text.find(audio_pad, pos);
             const auto miw = text.find(mini_img_wrap, pos);
             const auto mi  = text.find(mini_img, pos);
             const auto mvw = text.find(mini_vid_wrap, pos);
             const auto mv  = text.find(mini_vid, pos);
-            pos            = std::min({qi, qv, miw, mi, mvw, mv});
+            const auto maw = text.find(mini_aud_wrap, pos);
+            const auto ma  = text.find(mini_aud, pos);
+            pos            = std::min({qi, qv, qa, miw, mi, mvw, mv, maw, ma});
             if (pos == std::string_view::npos) break;
             std::size_t len = 0;
             bool is_video   = false;
+            bool is_audio   = false;
             if (pos == qi) {
                 len = image_pad.size();
             } else if (pos == qv) {
                 len      = video_pad.size();
                 is_video = true;
+            } else if (pos == qa) {
+                len      = audio_pad.size();
+                is_audio = true;
             } else if (pos == miw) {
                 len = mini_img_wrap.size();
             } else if (pos == mi) {
@@ -1139,13 +1241,19 @@ std::vector<MediaPlaceholder> locate_media(const model::MultimodalExpandInput& i
             } else if (pos == mvw) {
                 len      = mini_vid_wrap.size();
                 is_video = true;
-            } else {
+            } else if (pos == mv) {
                 len      = mini_vid.size();
                 is_video = true;
+            } else if (pos == maw) {
+                len      = mini_aud_wrap.size();
+                is_audio = true;
+            } else {
+                len      = mini_aud.size();
+                is_audio = true;
             }
             const auto end = pos + len;
             if (!text::overlaps(input.literal_spans, pos, end))
-                pads.push_back({pos, end, pads.size(), is_video});
+                pads.push_back({pos, end, pads.size(), is_video, is_audio});
             pos = end;
         }
     } else {
@@ -1159,11 +1267,13 @@ std::vector<MediaPlaceholder> locate_media(const model::MultimodalExpandInput& i
     std::size_t cursor = 0;
     std::vector<bool> seen(pads.size());
     for (const auto& ph : pads) {
+        const std::string_view expected_kind =
+            ph.is_audio ? "audio" : (ph.is_video ? "video" : "image");
         if (ph.byte_begin < cursor || ph.byte_end > text.size() || ph.byte_end <= ph.byte_begin ||
             ph.media_index >= pads.size() || seen[ph.media_index] ||
-            input.media[ph.media_index].kind != (ph.is_video ? "video" : "image") ||
+            input.media[ph.media_index].kind != expected_kind ||
             !matches_placeholder(text.substr(ph.byte_begin, ph.byte_end - ph.byte_begin),
-                                 ph.is_video))
+                                 ph.is_video, ph.is_audio))
             throw std::invalid_argument("Invalid Qwen media placeholder");
         seen[ph.media_index] = true;
         cursor               = ph.byte_end;
@@ -1191,8 +1301,39 @@ VisionPrompt expand_vision_prompt(const model::MultimodalExpandInput& input,
         }
         out.text.append(input.rendered_prompt.substr(cursor, pad.byte_begin - cursor));
         const auto& item = items[pad.media_index];
+        auto emit_audio_chunks = [&](std::uint32_t unit_base,
+                                     std::vector<VisionPrompt::Unit>& chunks_out) {
+            for (std::size_t s = 0; s < item.audio_segments.size(); ++s) {
+                const auto& seg = item.audio_segments[s];
+                const auto u_id = unit_base + static_cast<std::uint32_t>(s);
+                if (popts.audio_stream_input && popts.audio_chunk_tokens > 0U) {
+                    for (std::uint32_t off = 0; off < seg.token_count;
+                         off += popts.audio_chunk_tokens) {
+                        const std::uint32_t len =
+                            std::min(popts.audio_chunk_tokens, seg.token_count - off);
+                        chunks_out.push_back(VisionPrompt::Unit{
+                            0U, 0U, pad.media_index, u_id, true, off, seg.token_count, len});
+                    }
+                } else {
+                    chunks_out.push_back(VisionPrompt::Unit{
+                        0U, 0U, pad.media_index, u_id, true, 0U, seg.token_count, seg.token_count});
+                }
+            }
+        };
+        auto append_audio_unit = [&](VisionPrompt::Unit u) {
+            out.text += popts.audio_start;
+            u.byte_begin = out.text.size();
+            out.text += popts.unk;
+            u.byte_end = out.text.size();
+            out.units.push_back(u);
+            out.text += popts.audio_end;
+        };
         if (minicpm) {
-            if (!pad.is_video) {
+            if (pad.is_audio) {
+                std::vector<VisionPrompt::Unit> achunks;
+                emit_audio_chunks(0U, achunks);
+                for (const auto& ac : achunks) { append_audio_unit(ac); }
+            } else if (!pad.is_video) {
                 if (popts.use_image_id) {
                     out.text += popts.im_id_start;
                     out.text += std::to_string(image_counter);
@@ -1218,8 +1359,24 @@ VisionPrompt expand_vision_prompt(const model::MultimodalExpandInput& input,
                         }
                     }
                 }
+            } else if (!item.audio_segments.empty()) {
+                // Omni video + audio interleaving: frame_i followed by audio_chunk_i.
+                const auto n_frames = item.vision_unit_count();
+                std::vector<VisionPrompt::Unit> achunks;
+                emit_audio_chunks(n_frames, achunks);
+                for (std::uint32_t f = 0; f < n_frames; ++f) {
+                    out.text += popts.im_start;
+                    const auto fb = out.text.size();
+                    out.text += popts.unk;
+                    out.units.push_back({fb, out.text.size(), pad.media_index, f});
+                    out.text += popts.im_end;
+                    if (f < achunks.size()) { append_audio_unit(achunks[f]); }
+                }
+                for (std::size_t a = n_frames; a < achunks.size(); ++a) {
+                    append_audio_unit(achunks[a]);
+                }
             } else {
-                const auto n_frames = item.unit_count();
+                const auto n_frames = item.vision_unit_count();
                 for (std::uint32_t f = 0; f < n_frames; ++f) {
                     if (f > 0) { out.text += '\n'; }
                     out.text += popts.im_start;

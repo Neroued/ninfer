@@ -83,6 +83,13 @@ struct VisionPreprocessorOptions {
     std::string im_id_start        = "<image_id>";
     std::string im_id_end          = "</image_id>";
     std::string unk                = "<unk>";
+    // Audio input / omni interleaving options (populated when audio component is present):
+    bool enable_audio                = false;
+    bool audio_stream_input          = true;
+    std::uint32_t audio_pool_step    = 5;
+    std::uint32_t audio_chunk_tokens = 10;
+    std::string audio_start          = "<|audio_start|>";
+    std::string audio_end            = "<|audio_end|>";
 };
 
 [[nodiscard]] inline VisionConfig parse_vision_config(const artifact::Reader& reader,

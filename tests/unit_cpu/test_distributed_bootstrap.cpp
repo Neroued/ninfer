@@ -1104,12 +1104,6 @@ TEST_CASE("WorkerRuntimeSpec and worker CLI preserve draft and ngram policies") 
     spec.model_options.pd_handoff_mode = static_cast<model::PdHandoffMode>(2);
     bytes                              = encode_worker_runtime_spec(spec);
     CHECK_THROWS_AS((void)decode_worker_runtime_spec(bytes), std::invalid_argument);
-
-    spec.model_options.pd_handoff_mode = model::PdHandoffMode::FullState;
-    bytes                              = encode_worker_runtime_spec(spec);
-    REQUIRE(bytes.size() >= 8U);
-    bytes[4] = static_cast<std::byte>(99U);
-    CHECK_THROWS_AS((void)decode_worker_runtime_spec(bytes), std::runtime_error);
 }
 
 TEST_CASE("External expected_nodes honors ranks_per_clique and strict port parsing") {

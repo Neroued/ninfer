@@ -33,4 +33,15 @@ void run_swa_ring_unpack_interleave(const Tensor& gathered_packed,
                                     Tensor& unpacked_offsets_out,
                                     const ExecutionView& exec);
 
+void run_comp_kv_pack(const Csa2CompressedTrackBinding& src_track, const Csa2KvFormat& kv_format,
+                      std::int32_t head_dim, std::int32_t compress_ratio,
+                      const Tensor& table_rows, const Tensor& seq_end_positions,
+                      Tensor& packed_out, const ExecutionView& exec);
+
+void run_comp_kv_build_page_table(const Tensor& seq_end_positions, std::int32_t compress_ratio,
+                                  std::uint32_t page_tokens, std::size_t page_kv_stride,
+                                  std::int32_t total_local_pages, std::uint32_t cp_size,
+                                  Tensor& gathered_page_table_out,
+                                  Tensor& gathered_table_rows_out, const ExecutionView& exec);
+
 } // namespace ninfer::ops::sm12x_attn::csa2

@@ -21,12 +21,31 @@ class ExecutionView;
 
 namespace ninfer::models::deepseek_v41 {
 
+// Pre-allocated workspace slot holding ONE temporary unsharded (cp_size = 1) compressed KV track
+// gathered across dcp_group for a contiguous group of layers sharing one KV source (L2/L8/L14/L20).
+// Zone-3 main_compressed remains 100% DCP-sharded; the buffer is reused across source tracks.
+struct Csa2GatheredKvWorkspace {
+    bool enabled                    = false;
+    std::uint32_t active_source     = UINT32_MAX;
+    std::int32_t ratio              = 0;
+    std::int32_t total_local_pages  = 0;
+    std::int32_t max_full_pages     = 0;
+    std::size_t page_kv_stride      = 0;
+    Tensor seq_end_positions{};     // Device I32 [B]
+    Tensor gathered_recv{};         // Device U8 [page_kv_stride, total_local_pages, dcp]
+    Tensor gathered_page_table{};   // Device I32 [max_full_pages, B]
+    Tensor gathered_table_rows{};   // Device I32 [B] = {0, 1, ..., B - 1}
+    ops::Csa2CompressedTrackBinding binding{};
+};
+
 // Persistent step-scoped buffers shared across CSA2 layers inside a single forward pass:
 //   - index_sel:     most recent index source's selected top-k slot IDs/counts (reused by downstream layers)
 //   - cand_blocks:   L20 candidate block selection consumed by L24/28/32/36
+//   - gathered_kv:   optional DCP > 1 temporary unsharded compressed KV workspace (reused per KV source)
 struct Csa2StepSharedState {
     ops::Csa2IndexerSelection index_sel{};
     ops::Csa2CandidateBlockSelection cand_blocks{};
+    Csa2GatheredKvWorkspace gathered_kv{};
     bool has_index_sel   = false;
     bool has_cand_blocks = false;
 };
@@ -59,6 +78,18 @@ gather_dcp_swa_ring(const ops::Csa2SwaRingStateView& before_swa, const ops::Csa2
 void reserve_dcp_swa_ring_gather(SizingArena& sa, const ops::Csa2KvFormat& kv_fmt,
                                  std::int32_t head_dim, std::uint32_t swa_ring_slots,
                                  std::uint32_t dcp_size, std::int32_t max_batch);
+
+// Plans and allocates a reusable temporary DCP > 1 compressed KV-gather workspace when
+// total KV-gather bytes strictly beat Q/O exchange bytes across `num_consumers` layers and
+// fit within `ws_cap_bytes`. Leaves `out.enabled = false` otherwise.
+void plan_dcp_compressed_kv_gather(const DeepSeekV41Config& cfg,
+                                   const DeepSeekV41ContextLayout& ctx_layout,
+                                   const model::RankIdentity& rank,
+                                   std::span<const std::int32_t> seq_end_positions_host,
+                                   const Tensor& seq_end_positions_dev, std::int32_t tokens,
+                                   std::int32_t ratio, std::int32_t num_consumers,
+                                   std::size_t ws_cap_bytes, Csa2GatheredKvWorkspace& out,
+                                   WorkspaceArena& ws);
 
 [[nodiscard]] ops::ActivationPacketPlan plan_wo_a_packet(const DeepSeekV41Config& cfg,
                                                          const ProjWeight& wo_a,

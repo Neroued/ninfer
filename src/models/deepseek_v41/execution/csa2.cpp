@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -174,8 +175,8 @@ void run_indexer_impl(const DeepSeekV41Config& cfg, const DeepSeekV41Weights& we
                       const ops::ActivationPacket* qr_packet, const ops::RaggedBatchView* ragged,
                       const Tensor* positions, const Tensor* valid_columns,
                       const Tensor* table_rows, std::int32_t batch_size, std::int32_t width,
-                      const DeepSeekV41ContextViews& ctx, Csa2StepSharedState& shared,
-                      WorkspaceArena& ws, const ExecutionView& exec) {
+                      const DeepSeekV41ContextViews& ctx, bool keep_global_topk,
+                      Csa2StepSharedState& shared, WorkspaceArena& ws, const ExecutionView& exec) {
     if (!idx_w.present) { return; }
     const auto& csa2        = cfg.text.csa2;
     const std::int32_t Hi   = static_cast<std::int32_t>(csa2.index_n_heads);
@@ -256,7 +257,8 @@ void run_indexer_impl(const DeepSeekV41Config& cfg, const DeepSeekV41Weights& we
             const std::uint32_t slots_per_page =
                 ctx.main_compressed.block_tokens / static_cast<std::uint32_t>(ratio);
             ops::csa2_index_topk_merge(gathered_skeys, slots_per_page, rank.kv_cp.rank,
-                                       rank.kv_cp.size, shared.index_sel, exec);
+                                       rank.kv_cp.size, shared.index_sel, exec,
+                                       /*filter_local_rank=*/!keep_global_topk);
         }
     }
 
@@ -373,11 +375,64 @@ void run_csa2_attention_impl(const DeepSeekV41Config& cfg, const DeepSeekV41Weig
     }
     (void)pcp_split_active;
 
+    // 3b. DCP > 1 Compressed KV-Gather: once per KV source track (L2/L8/L14/L20), gather local
+    //     compressed KV pages (codes + scales ONLY) across dcp_group into the reusable zero-copy
+    //     unsharded workspace track. Zone-3 main_compressed remains 100% DCP-sharded.
+    const bool use_kv_gather =
+        (ragged != nullptr && ratio > 0U && rank.dcp.size > 1U && rank.pcp.size == 1U &&
+         shared.gathered_kv.enabled && shared.gathered_kv.ratio == static_cast<std::int32_t>(ratio));
+    if (use_kv_gather) {
+        const std::uint32_t src_layer =
+            (layer_idx < csa2.kv_source_for_layer.size())
+                ? csa2.kv_source_for_layer[layer_idx]
+                : layer_idx;
+        if (shared.gathered_kv.active_source != src_layer) {
+            auto& gkv             = shared.gathered_kv;
+            const auto orig_track = ctx.compressed_binding(cfg, layer_idx);
+            {
+                auto gsc = ws.scope();
+                Tensor packed_send = ws.alloc_tensor(
+                    DType::U8,
+                    {static_cast<std::int32_t>(gkv.page_kv_stride), gkv.total_local_pages});
+                ops::csa2_comp_kv_pack(orig_track, kv_fmt, D, static_cast<std::int32_t>(ratio),
+                                       ragged->table_rows, gkv.seq_end_positions, packed_send,
+                                       exec);
+                group_all_gather(comm.dcp_group, packed_send, gkv.gathered_recv, exec);
+            }
+            ops::csa2_comp_kv_build_page_table(
+                gkv.seq_end_positions, static_cast<std::int32_t>(ratio), kv_fmt.page_tokens,
+                gkv.page_kv_stride, gkv.total_local_pages, rank.dcp.size, gkv.gathered_page_table,
+                gkv.gathered_table_rows, exec);
+
+            const auto& orig_tr = orig_track.track;
+            ops::PagedKvTrackView tr{};
+            tr.arena_base            = gkv.gathered_recv.memory_span();
+            tr.page_table            = gkv.gathered_page_table;
+            tr.residency             = context::TrackResidency::DeviceResident;
+            tr.block_tokens          = kv_fmt.page_tokens;
+            tr.max_pages_per_seq     = static_cast<std::uint32_t>(gkv.max_full_pages);
+            tr.sliding_window_blocks = 0U;
+            tr.cp_rank               = 0U;
+            tr.cp_size               = 1U;
+            tr.num_planes            = kv_fmt.planes_per_group();
+            for (std::uint32_t p = 0U; p < tr.num_planes; ++p) {
+                tr.planes[p]                    = orig_tr.planes[orig_track.plane_base + p];
+                tr.planes[p].layers             = 1U;
+                tr.planes[p].layer_stride_bytes = 0U;
+                tr.planes[p].offset_bytes       = 0U;
+            }
+            tr.planes[1].offset_bytes =
+                kv_fmt.compressed_kv_only_scale_offset(D, static_cast<std::int32_t>(ratio));
+            gkv.binding       = ops::Csa2CompressedTrackBinding{tr, 0U, 0U};
+            gkv.active_source = src_layer;
+        }
+    }
+
     // 4. Sparse Indexer (8 index source layers; reuse shared.index_sel on non-source compressed layers).
     if (lw.indexer.present) {
         run_indexer_impl(cfg, weights, lw.indexer, layer_idx, rank, comm, x, x_packet, qr,
                          qr_pkt_ptr, ragged, positions, valid_columns, table_rows, batch_size,
-                         width, ctx, shared, ws, exec);
+                         width, ctx, /*keep_global_topk=*/use_kv_gather, shared, ws, exec);
     }
 
     // 5. CSA2 Attention (SWA + Compressed Top-K + attn_sink + epilogue inverse RoPE).
@@ -386,7 +441,8 @@ void run_csa2_attention_impl(const DeepSeekV41Config& cfg, const DeepSeekV41Weig
     const ops::Csa2CompressedTrackBinding* comp_track_ptr = nullptr;
     const ops::Csa2IndexerSelection* sel_ptr              = nullptr;
     if (ratio > 0U) {
-        comp_track     = ctx.compressed_binding(cfg, layer_idx);
+        comp_track     = use_kv_gather ? shared.gathered_kv.binding
+                                       : ctx.compressed_binding(cfg, layer_idx);
         comp_track_ptr = &comp_track;
         sel_ptr        = &shared.index_sel;
     }
@@ -399,7 +455,8 @@ void run_csa2_attention_impl(const DeepSeekV41Config& cfg, const DeepSeekV41Weig
     ops::ActivationPacket wo_a_pkt{};
     bool use_fused_wo_a_pkt = false;
 
-    if (comp_track_ptr == nullptr || (rank.dcp.size == 1U && rank.pcp.size == 1U)) {
+    if (comp_track_ptr == nullptr || use_kv_gather ||
+        (rank.dcp.size == 1U && rank.pcp.size == 1U)) {
         const auto effective_swa =
             (rank.dcp.size > 1U)
                 ? gather_dcp_swa_ring(before_swa, kv_fmt, comm.dcp_group, ws, exec)
@@ -428,8 +485,10 @@ void run_csa2_attention_impl(const DeepSeekV41Config& cfg, const DeepSeekV41Weig
         }
 
         if (ragged != nullptr) {
-            ops::csa2_attention(q, effective_swa, temp_swa, comp_track_ptr, sel_ptr, *ragged, geom,
-                                ctx.layout->kv_format, ws, o_buf, exec, aopts);
+            ops::RaggedBatchView attn_batch = *ragged;
+            if (use_kv_gather) { attn_batch.table_rows = shared.gathered_kv.gathered_table_rows; }
+            ops::csa2_attention(q, effective_swa, temp_swa, comp_track_ptr, sel_ptr, attn_batch,
+                                geom, ctx.layout->kv_format, ws, o_buf, exec, aopts);
         } else {
             ops::csa2_attention(q.view({D, Hq_loc, width, batch_size}), effective_swa, temp_swa,
                                 comp_track_ptr, sel_ptr, *positions, *valid_columns, *table_rows,
@@ -720,6 +779,86 @@ void reserve_dcp_swa_ring_gather(SizingArena& sa, const ops::Csa2KvFormat& kv_fm
         (void)sa.alloc_tensor(DType::U8, {static_cast<std::int32_t>(local_bytes), B});
         (void)sa.alloc_tensor(DType::U8, {static_cast<std::int32_t>(local_bytes), B, dcp});
     }
+}
+
+void plan_dcp_compressed_kv_gather(const DeepSeekV41Config& cfg,
+                                   const DeepSeekV41ContextLayout& ctx_layout,
+                                   const model::RankIdentity& rank,
+                                   std::span<const std::int32_t> seq_end_positions_host,
+                                   const Tensor& seq_end_positions_dev, std::int32_t tokens,
+                                   std::int32_t ratio, std::int32_t num_consumers,
+                                   std::size_t ws_cap_bytes, Csa2GatheredKvWorkspace& out,
+                                   WorkspaceArena& ws) {
+    out = {};
+    if (rank.dcp.size <= 1U || rank.pcp.size != 1U || ratio <= 0 || num_consumers <= 0 ||
+        tokens <= 0 || seq_end_positions_host.empty() || seq_end_positions_dev.data == nullptr) {
+        return;
+    }
+    const auto& csa2         = cfg.text.csa2;
+    const auto& kv_fmt       = ctx_layout.kv_format;
+    const std::int32_t D     = static_cast<std::int32_t>(csa2.head_dim);
+    const std::int32_t dcp   = static_cast<std::int32_t>(rank.dcp.size);
+    const std::int32_t B     = static_cast<std::int32_t>(seq_end_positions_host.size());
+    const std::uint32_t spp  = kv_fmt.page_tokens / static_cast<std::uint32_t>(ratio);
+    const std::size_t stride = kv_fmt.compressed_kv_only_page_stride(D, ratio);
+    if (spp == 0U || stride == 0U) { return; }
+
+    std::int64_t total_local_pages = 0;
+    std::int32_t max_full_pages    = 0;
+    for (const std::int32_t end_pos : seq_end_positions_host) {
+        if (end_pos <= 0) { continue; }
+        const std::uint32_t slots =
+            static_cast<std::uint32_t>(end_pos) / static_cast<std::uint32_t>(ratio);
+        const std::int32_t gp_b = static_cast<std::int32_t>((slots + spp - 1U) / spp);
+        const std::int32_t lp_b = (gp_b + dcp - 1) / dcp;
+        total_local_pages += lp_b;
+        max_full_pages = std::max(max_full_pages, gp_b);
+    }
+    if (total_local_pages <= 0 || max_full_pages <= 0 ||
+        total_local_pages > std::numeric_limits<std::int32_t>::max()) {
+        return;
+    }
+
+    const std::int32_t Hq_loc =
+        static_cast<std::int32_t>(csa2.num_attention_heads / rank.tp.size);
+    const std::int32_t local_swa_slots =
+        static_cast<std::int32_t>((static_cast<std::uint64_t>(ctx_layout.swa_ring_slots) +
+                                   rank.dcp.size - 1U) /
+                                  rank.dcp.size);
+    const std::size_t local_swa_bytes = kv_fmt.swa_layer_bytes(D, local_swa_slots);
+
+    // Physical wire-volume crossover (per rank, across all consumer layers sharing one KV source):
+    //   KV-gather: 1x AllGather(compressed KV) + num_consumers x AllGather(before_swa)
+    //   Q/O exch:  num_consumers x (AllGather(Q) + AllToAll(O+LSE))
+    const std::size_t kv_send_bytes =
+        static_cast<std::size_t>(total_local_pages) * stride;
+    const std::size_t bytes_kv_gather =
+        kv_send_bytes +
+        static_cast<std::size_t>(num_consumers) * static_cast<std::size_t>(B) * local_swa_bytes;
+    const std::size_t bytes_qo =
+        static_cast<std::size_t>(num_consumers) * static_cast<std::size_t>(tokens) *
+        static_cast<std::size_t>(Hq_loc) *
+        (static_cast<std::size_t>(D) * 4U + sizeof(float));
+    if (bytes_kv_gather >= bytes_qo) { return; }
+
+    const std::size_t pt_bytes =
+        static_cast<std::size_t>(max_full_pages) * static_cast<std::size_t>(B) * sizeof(std::int32_t);
+    const std::size_t needed_ws =
+        static_cast<std::size_t>(dcp + 1) * kv_send_bytes + pt_bytes +
+        static_cast<std::size_t>(B) * sizeof(std::int32_t) + 4096U;
+    if (needed_ws > ws_cap_bytes) { return; }
+
+    out.enabled           = true;
+    out.active_source     = UINT32_MAX;
+    out.ratio             = ratio;
+    out.total_local_pages = static_cast<std::int32_t>(total_local_pages);
+    out.max_full_pages    = max_full_pages;
+    out.page_kv_stride    = stride;
+    out.seq_end_positions = seq_end_positions_dev;
+    out.gathered_recv =
+        ws.alloc_tensor(DType::U8, {static_cast<std::int32_t>(stride), out.total_local_pages, dcp});
+    out.gathered_page_table = ws.alloc_tensor(DType::I32, {max_full_pages, B});
+    out.gathered_table_rows = ws.alloc_tensor(DType::I32, {B});
 }
 
 ops::ActivationPacketPlan plan_wo_a_packet(const DeepSeekV41Config& cfg, const ProjWeight& wo_a,

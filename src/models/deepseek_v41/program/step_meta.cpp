@@ -69,6 +69,8 @@ DeepSeekV41StepMeta::DeepSeekV41StepMeta(const DeepSeekV41Config& cfg,
     extra_.dec_img_mask_off   = place(static_cast<std::size_t>(max_tokens_) * sizeof(std::uint8_t));
     extra_.enc_img_mask_off   = place(static_cast<std::size_t>(max_tokens_) * sizeof(std::uint8_t));
     extra_.eng_act_mask_off   = place(static_cast<std::size_t>(max_tokens_) * sizeof(std::uint8_t));
+    extra_.enc_seq_end_off    = place(static_cast<std::size_t>(max_batch_) * sizeof(std::int32_t));
+    extra_.dec_seq_end_off    = place(static_cast<std::size_t>(max_batch_) * sizeof(std::int32_t));
     extra_.ragged_masks_off   = align_up(off, 64U);
     extra_.total_bytes        = align_up(extra_.ragged_masks_off + mask_bytes, 256U);
 
@@ -136,11 +138,13 @@ DeepSeekV41StepView DeepSeekV41StepMeta::stage_ragged(
     auto* p_enc_fl   = h_i32(extra_.enc_floor_off);
     auto* p_dec_fl   = h_i32(extra_.dec_floor_off);
     auto* p_dsp_fl   = h_i32(extra_.dspark_floor_off);
+    auto* p_enc_end  = h_i32(extra_.enc_seq_end_off);
     DeepSeekV41StepView view{};
     view.batch                 = B;
     view.width                 = 0;
     view.start_layer           = step_start_layer;
     view.is_kv_readonly_replay = step_readonly_replay;
+    view.seq_end_positions_host.resize(static_cast<std::size_t>(B), 0);
 
     p_cu[0]                  = 0;
     std::int32_t total_toks  = 0;
@@ -208,6 +212,8 @@ DeepSeekV41StepView DeepSeekV41StepMeta::stage_ragged(
         p_enc_fl[i]  = static_cast<std::int32_t>(r.encoder_swa_valid_floor);
         p_dec_fl[i]  = static_cast<std::int32_t>(r.decoder_swa_valid_floor);
         p_dsp_fl[i]  = static_cast<std::int32_t>(r.dspark_swa_valid_floor);
+        p_enc_end[i] = base_pos + len;
+        view.seq_end_positions_host[static_cast<std::size_t>(i)] = base_pos + len;
     }
 
     view.tokens     = total_toks;
@@ -271,6 +277,8 @@ DeepSeekV41StepView DeepSeekV41StepMeta::stage_ragged(
         auto* p_ddst   = h_i64(extra_.dec_dst_state_off);
         auto* p_dfloor = h_i32(extra_.dec_floor_comp_off);
         auto* p_dimg   = h_u8(extra_.dec_img_mask_off);
+        auto* p_dend   = h_i32(extra_.dec_seq_end_off);
+        view.compaction.dec_seq_end_positions_host.clear();
 
         p_dcu[0]                = 0;
         std::int32_t dec_seqs   = 0;
@@ -305,6 +313,8 @@ DeepSeekV41StepView DeepSeekV41StepMeta::stage_ragged(
             p_dsrc[dec_seqs]   = p_src_off[i];
             p_ddst[dec_seqs]   = p_dst_off[i];
             p_dfloor[dec_seqs] = static_cast<std::int32_t>(r.decoder_swa_valid_floor);
+            p_dend[dec_seqs]   = static_cast<std::int32_t>(seq_end);
+            view.compaction.dec_seq_end_positions_host.push_back(static_cast<std::int32_t>(seq_end));
             if (r.sample && keep_n > 0) {
                 view.samp_dec_cols.push_back(dec_toks + keep_n - 1);
                 view.samp_table_rows.push_back(static_cast<std::int32_t>(r.table_row));
@@ -349,6 +359,10 @@ DeepSeekV41StepView DeepSeekV41StepMeta::stage_ragged(
                        DType::I64, {dec_seqs});
             cp.decoder_swa_valid_floor =
                 Tensor(d_span(extra_.dec_floor_comp_off,
+                              static_cast<std::size_t>(dec_seqs) * sizeof(std::int32_t)),
+                       DType::I32, {dec_seqs});
+            cp.dec_seq_end_positions =
+                Tensor(d_span(extra_.dec_seq_end_off,
                               static_cast<std::size_t>(dec_seqs) * sizeof(std::int32_t)),
                        DType::I32, {dec_seqs});
             if (dec_any_img) {
@@ -416,6 +430,9 @@ DeepSeekV41StepView DeepSeekV41StepMeta::stage_ragged(
                DType::I32, {B});
     view.dspark_swa_valid_floor =
         Tensor(d_span(extra_.dspark_floor_off, static_cast<std::size_t>(B) * sizeof(std::int32_t)),
+               DType::I32, {B});
+    view.seq_end_positions =
+        Tensor(d_span(extra_.enc_seq_end_off, static_cast<std::size_t>(B) * sizeof(std::int32_t)),
                DType::I32, {B});
     return view;
 }

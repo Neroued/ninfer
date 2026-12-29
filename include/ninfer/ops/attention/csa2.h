@@ -210,6 +210,65 @@ struct Csa2KvFormat {
         return slot_b > 0 ? static_cast<std::size_t>(local_slots) * slot_b : 0;
     }
 
+    [[nodiscard]] constexpr std::size_t
+    compressed_kv_code_row_bytes(std::int32_t head_dim) const noexcept {
+        if (head_dim <= 0) { return 0; }
+        switch (compressed_kv_quant) {
+        case context::KvQuantFormat::None:
+            return (head_dim % 32) == 0 ? static_cast<std::size_t>(head_dim) * 2ULL : 0;
+        case context::KvQuantFormat::Fp8PerTokenFp32:
+            return (head_dim % 32) == 0 ? static_cast<std::size_t>(head_dim) : 0;
+        case context::KvQuantFormat::Fp8Group128Ue8m0:
+            return (head_dim % 128) == 0 ? static_cast<std::size_t>(head_dim) : 0;
+        case context::KvQuantFormat::Nvfp4Group16Ue4m3:
+            return (head_dim % 16) == 0 ? static_cast<std::size_t>(head_dim) / 2ULL : 0;
+        default:
+            return 0;
+        }
+    }
+
+    [[nodiscard]] constexpr std::size_t
+    compressed_kv_scale_row_bytes(std::int32_t head_dim) const noexcept {
+        if (head_dim <= 0) { return 0; }
+        switch (compressed_kv_quant) {
+        case context::KvQuantFormat::None:
+            return 0;
+        case context::KvQuantFormat::Fp8PerTokenFp32:
+            return (head_dim % 32) == 0 ? sizeof(float) : 0;
+        case context::KvQuantFormat::Fp8Group128Ue8m0:
+            return (head_dim % 128) == 0 ? static_cast<std::size_t>(head_dim) / 128ULL : 0;
+        case context::KvQuantFormat::Nvfp4Group16Ue4m3:
+            return (head_dim % 16) == 0 ? static_cast<std::size_t>(head_dim) / 16ULL : 0;
+        default:
+            return 0;
+        }
+    }
+
+    // 256B-aligned scale offset and total page stride for a single-layer compressed-KV-only
+    // temporary workspace page (used by DCP > 1 KV-gather; excludes index K planes).
+    [[nodiscard]] constexpr std::size_t
+    compressed_kv_only_scale_offset(std::int32_t head_dim,
+                                    std::int32_t compress_ratio) const noexcept {
+        if (compress_ratio <= 0 || page_tokens == 0 ||
+            (page_tokens % static_cast<std::uint32_t>(compress_ratio)) != 0) {
+            return 0;
+        }
+        const std::size_t spp = page_tokens / static_cast<std::uint32_t>(compress_ratio);
+        const std::size_t crb = compressed_kv_code_row_bytes(head_dim);
+        if (crb == 0) { return 0; }
+        return ((spp * crb) + 255ULL) & ~255ULL;
+    }
+
+    [[nodiscard]] constexpr std::size_t
+    compressed_kv_only_page_stride(std::int32_t head_dim,
+                                   std::int32_t compress_ratio) const noexcept {
+        const std::size_t scale_off = compressed_kv_only_scale_offset(head_dim, compress_ratio);
+        if (scale_off == 0) { return 0; }
+        const std::size_t spp = page_tokens / static_cast<std::uint32_t>(compress_ratio);
+        const std::size_t srb = compressed_kv_scale_row_bytes(head_dim);
+        return ((scale_off + spp * srb) + 255ULL) & ~255ULL;
+    }
+
     friend constexpr bool operator==(Csa2KvFormat, Csa2KvFormat) noexcept = default;
 };
 
@@ -328,6 +387,25 @@ void csa2_swa_ring_unpack_interleave(const Tensor& gathered_packed,
                                      Tensor& unpacked_rings_out,
                                      Tensor& unpacked_offsets_out,
                                      const ExecutionView& exec);
+
+// ============================================================================
+// 2c. csa2_comp_kv_pack / csa2_comp_kv_build_page_table (Zero workspace, Graph-safe):
+//     Packs local DCP-sharded compressed KV pages (codes + scales ONLY for one KV source layer)
+//     from Zone-3 main_compressed into contiguous U8 [page_kv_stride, total_local_pages] for a
+//     single group_all_gather(dcp_group). The gathered U8 [page_kv_stride, total_local_pages, cp]
+//     buffer is then addressed ZERO-COPY as an unsharded (cp_size = 1) PagedKvTrackView via the
+//     temporary I32 [max_full_pages, B] page table built by csa2_comp_kv_build_page_table.
+// ============================================================================
+void csa2_comp_kv_pack(const Csa2CompressedTrackBinding& src_track, const Csa2KvFormat& kv_format,
+                       std::int32_t head_dim, std::int32_t compress_ratio,
+                       const Tensor& table_rows, const Tensor& seq_end_positions,
+                       Tensor& packed_out, const ExecutionView& exec);
+
+void csa2_comp_kv_build_page_table(const Tensor& seq_end_positions, std::int32_t compress_ratio,
+                                   std::uint32_t page_tokens, std::size_t page_kv_stride,
+                                   std::int32_t total_local_pages, std::uint32_t cp_size,
+                                   Tensor& gathered_page_table_out,
+                                   Tensor& gathered_table_rows_out, const ExecutionView& exec);
 
 // ============================================================================
 // 3. csa2_compress_prepare (Zero workspace, Graph-safe):
@@ -467,7 +545,8 @@ void csa2_candidate_block_merge(const Tensor& gathered_block_keys,
 
 void csa2_index_topk_merge(const Tensor& gathered_slot_keys, std::uint32_t slots_per_page,
                            std::uint32_t cp_rank, std::uint32_t cp_size,
-                           Csa2IndexerSelection& out, const ExecutionView& exec);
+                           Csa2IndexerSelection& out, const ExecutionView& exec,
+                           bool filter_local_rank = true);
 
 // ============================================================================
 // 6. csa2_attention (O(1) workspace independent of L, Batched & Ragged):

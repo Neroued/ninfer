@@ -247,7 +247,7 @@ __device__ void publish_short_mask(unsigned* mask, int* sums, Key* scratch_keys,
 }
 
 // Fast 2-way merge (ranks == 2, FixedK in {512, 2048}, ZERO static SMEM -> 2 CTAs/SM for k=2048!)
-template <bool Candidates, int FixedK>
+template <bool Candidates, bool FilterRank, int FixedK>
 __device__ bool merge_pair(const Key* left, const Key* right, Selection out, Key* keys,
                            unsigned page, unsigned rank) {
     unsigned* mask = reinterpret_cast<unsigned*>(keys + FixedK);
@@ -273,7 +273,7 @@ __device__ bool merge_pair(const Key* left, const Key* right, Selection out, Key
         for (int v = 0; v < 2; v++) {
             Key x       = winners[v];
             unsigned id = ~unsigned(x);
-            if constexpr (!Candidates)
+            if constexpr (FilterRank)
                 if (((id / page) & 1u) != rank) x = 0;
             keys[i + v] = x;
             if (x) {
@@ -293,7 +293,7 @@ __device__ bool merge_pair(const Key* left, const Key* right, Selection out, Key
 
 // Fast 4-way bitonic merge (ranks == 4, FixedK in {512, 2048}, ZERO static SMEM!):
 //   A = max(r0, rev(r1)), B = max(r2, rev(r3)) -> fused dual bitonic half-cleaner -> W = max(A, B)
-template <bool Candidates, int FixedK>
+template <bool Candidates, bool FilterRank, int FixedK>
 __device__ bool merge_quad(const Key* r0, const Key* r1, const Key* r2, const Key* r3,
                            Selection out, Key* keys, unsigned page, unsigned rank) {
     int t  = threadIdx.x;
@@ -335,7 +335,7 @@ __device__ bool merge_quad(const Key* r0, const Key* r1, const Key* r2, const Ke
     for (int i = t; i < FixedK; i += threads) {
         Key x       = A[i] > B[i] ? A[i] : B[i];
         unsigned id = ~unsigned(x);
-        if constexpr (!Candidates)
+        if constexpr (FilterRank)
             if (((id / page) & 3u) != rank) x = 0;
         A[i] = x;
         if (x && id >= threads * 32) wide = true;
@@ -360,7 +360,7 @@ __device__ bool merge_quad(const Key* r0, const Key* r1, const Key* r2, const Ke
     return true;
 }
 
-template <bool Candidates>
+template <bool Candidates, bool FilterRank>
 __device__ __noinline__ void merge_fallback(const Key* gathered, Selection out, Key* keys,
                                             unsigned ranks, unsigned page, unsigned rank) {
     int k = out.k;
@@ -382,7 +382,7 @@ __device__ __noinline__ void merge_fallback(const Key* gathered, Selection out, 
         }
         sort_keys<false>(keys, 2 * k);
     }
-    publish_selection(keys, out, page, rank, Candidates ? 1 : ranks, ranks > 1);
+    publish_selection(keys, out, page, rank, FilterRank ? ranks : 1, ranks > 1);
 }
 
 constexpr size_t merge_storage(int k) {
@@ -392,7 +392,7 @@ constexpr size_t merge_storage(int k) {
     return 2 * max_k * sizeof(Key);
 }
 
-template <bool Candidates, int FixedK, int FixedRanks>
+template <bool Candidates, bool FilterRank, int FixedK, int FixedRanks>
 __global__ __launch_bounds__(threads, FixedK == 512 ? 4 : 2) void merge_fast_kernel(
     const Key* gathered, Selection result, unsigned page, unsigned rank) {
     extern __shared__ Key keys[];
@@ -400,42 +400,44 @@ __global__ __launch_bounds__(threads, FixedK == 512 ? 4 : 2) void merge_fast_ker
     size_t stride = size_t(gridDim.x) * FixedK;
     auto* r0      = gathered + size_t(blockIdx.x) * FixedK;
     if constexpr (FixedRanks == 2) {
-        if (merge_pair<Candidates, FixedK>(r0, r0 + stride, out, keys, page, rank)) return;
+        if (merge_pair<Candidates, FilterRank, FixedK>(r0, r0 + stride, out, keys, page, rank))
+            return;
     } else {
-        if (merge_quad<Candidates, FixedK>(r0, r0 + stride, r0 + 2 * stride, r0 + 3 * stride, out,
-                                           keys, page, rank))
+        if (merge_quad<Candidates, FilterRank, FixedK>(r0, r0 + stride, r0 + 2 * stride,
+                                                       r0 + 3 * stride, out, keys, page, rank))
             return;
     }
-    merge_fallback<Candidates>(gathered, out, keys, FixedRanks, page, rank);
+    merge_fallback<Candidates, FilterRank>(gathered, out, keys, FixedRanks, page, rank);
 }
 
-template <bool Candidates>
+template <bool Candidates, bool FilterRank>
 __global__ void merge_generic_kernel(const Key* gathered, Selection result, unsigned ranks,
                                      unsigned page, unsigned rank) {
     extern __shared__ Key keys[];
-    merge_fallback<Candidates>(gathered, result.row(blockIdx.x), keys, ranks, page, rank);
+    merge_fallback<Candidates, FilterRank>(gathered, result.row(blockIdx.x), keys, ranks, page,
+                                           rank);
 }
 
-template <bool Candidates>
+template <bool Candidates, bool FilterRank>
 void launch_merge(const Key* gathered, Selection result, int n, int k, unsigned ranks,
                   unsigned page, unsigned rank, cudaStream_t stream) {
     size_t smem  = merge_storage(k);
     bool fast_ok = !result.keys && !(reinterpret_cast<uintptr_t>(gathered) & 15);
     if (fast_ok && k == 512 && ranks == 2) {
-        merge_fast_kernel<Candidates, 512, 2><<<n, threads, smem, stream>>>(gathered, result, page,
-                                                                            rank);
+        merge_fast_kernel<Candidates, FilterRank, 512, 2>
+            <<<n, threads, smem, stream>>>(gathered, result, page, rank);
     } else if (fast_ok && k == 512 && ranks == 4) {
-        merge_fast_kernel<Candidates, 512, 4><<<n, threads, smem, stream>>>(gathered, result, page,
-                                                                            rank);
+        merge_fast_kernel<Candidates, FilterRank, 512, 4>
+            <<<n, threads, smem, stream>>>(gathered, result, page, rank);
     } else if (fast_ok && k == 2048 && ranks == 2) {
-        merge_fast_kernel<Candidates, 2048, 2><<<n, threads, smem, stream>>>(gathered, result, page,
-                                                                             rank);
+        merge_fast_kernel<Candidates, FilterRank, 2048, 2>
+            <<<n, threads, smem, stream>>>(gathered, result, page, rank);
     } else if (fast_ok && k == 2048 && ranks == 4) {
-        merge_fast_kernel<Candidates, 2048, 4><<<n, threads, smem, stream>>>(gathered, result, page,
-                                                                             rank);
+        merge_fast_kernel<Candidates, FilterRank, 2048, 4>
+            <<<n, threads, smem, stream>>>(gathered, result, page, rank);
     } else {
-        merge_generic_kernel<Candidates><<<n, threads, smem, stream>>>(gathered, result, ranks,
-                                                                       page, rank);
+        merge_generic_kernel<Candidates, FilterRank>
+            <<<n, threads, smem, stream>>>(gathered, result, ranks, page, rank);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -450,16 +452,23 @@ void csa2_candidate_block_merge(const Tensor& gathered, Csa2CandidateBlockSelect
     int ranks   = gathered.numel() / (std::int64_t(n) * k);
     require(ranks > 0, "csa2: missing candidate ranks");
     check(gathered, DType::U64, std::int64_t(ranks) * n * k, dev, "gathered block keys");
-    launch_merge<true>(ptr<Key>(gathered), result, n, k, ranks, 1, 0, cuda_stream_of(exec));
+    launch_merge<true, false>(ptr<Key>(gathered), result, n, k, ranks, 1, 0, cuda_stream_of(exec));
 }
 
 void csa2_index_topk_merge(const Tensor& gathered, unsigned page, unsigned rank, unsigned cp,
-                           Csa2IndexerSelection& out, const ExecutionView& exec) {
+                           Csa2IndexerSelection& out, const ExecutionView& exec,
+                           bool filter_local_rank) {
     using namespace sm12x_attn::csa2;
     int dev = exec.device_id(), n = out.slot_counts.numel(), k = out.slot_ids.ne[0];
     auto result = output(out.slot_ids, out.slot_counts, out.slot_keys, k, n, dev, false);
     require(rank < cp && page > 0, "csa2: invalid CP geometry");
     check(gathered, DType::U64, std::int64_t(cp) * n * k, dev, "gathered slot keys");
-    launch_merge<false>(ptr<Key>(gathered), result, n, k, cp, page, rank, cuda_stream_of(exec));
+    if (filter_local_rank) {
+        launch_merge<false, true>(ptr<Key>(gathered), result, n, k, cp, page, rank,
+                                  cuda_stream_of(exec));
+    } else {
+        launch_merge<false, false>(ptr<Key>(gathered), result, n, k, cp, page, rank,
+                                   cuda_stream_of(exec));
+    }
 }
 } // namespace ninfer::ops

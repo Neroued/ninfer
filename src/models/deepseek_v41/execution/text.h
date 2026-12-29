@@ -57,6 +57,8 @@ struct DecoderCompactionPlan {
     Tensor dec_dst_state_offsets{};             // Device I64 [dec_batch.num_seqs]
     Tensor dec_image_mask{};                    // Optional Device U8 [dec_tokens]
     Tensor decoder_swa_valid_floor{};           // Optional Device I32 [dec_batch.num_seqs]
+    Tensor dec_seq_end_positions{};             // Device I32 [dec_batch.num_seqs]
+    std::vector<std::int32_t> dec_seq_end_positions_host;
 };
 
 struct EngramStepBindings {
@@ -80,6 +82,8 @@ struct RaggedTextStepInput {
     // Request-level per-domain SWA floors (Device I32 [num_seqs]).
     Tensor encoder_swa_valid_floor{};
     Tensor decoder_swa_valid_floor{};
+    Tensor seq_end_positions{}; // Optional Device I32 [num_seqs] for DCP > 1 KV-gather
+    std::span<const std::int32_t> seq_end_positions_host{};
 
     // CED / YoCo / Form II controls:
     std::uint32_t start_layer            = 0; // 0 for normal, 20 for Form II D first step

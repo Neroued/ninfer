@@ -918,4 +918,325 @@ void run_swa_ring_unpack_interleave(const Tensor& gathered_packed,
     CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+
+__device__ __host__ __forceinline__ int seq_global_pages_for(int end_pos, int ratio,
+                                                             std::uint32_t spp) {
+    if (end_pos <= 0 || ratio <= 0 || spp == 0U) { return 0; }
+    const std::uint32_t slots =
+        static_cast<std::uint32_t>(end_pos) / static_cast<std::uint32_t>(ratio);
+    return static_cast<int>((slots + spp - 1U) / spp);
+}
+
+__device__ __forceinline__ void block_copy_bytes_256(std::uint8_t* dst, const std::uint8_t* src,
+                                                     std::size_t bytes) {
+    const int tid = static_cast<int>(threadIdx.x);
+    if ((bytes & 15U) == 0U && (reinterpret_cast<std::uintptr_t>(dst) & 15U) == 0U &&
+        (reinterpret_cast<std::uintptr_t>(src) & 15U) == 0U) {
+        const std::size_t n16 = bytes >> 4;
+        auto* d16             = reinterpret_cast<uint4*>(dst);
+        const auto* s16       = reinterpret_cast<const uint4*>(src);
+        for (std::size_t i = static_cast<std::size_t>(tid); i < n16; i += 256U) {
+            d16[i] = load_u4_ro(s16 + i);
+        }
+    } else if ((bytes & 3U) == 0U && (reinterpret_cast<std::uintptr_t>(dst) & 3U) == 0U &&
+               (reinterpret_cast<std::uintptr_t>(src) & 3U) == 0U) {
+        const std::size_t n4 = bytes >> 2;
+        auto* d4             = reinterpret_cast<std::uint32_t*>(dst);
+        const auto* s4       = reinterpret_cast<const std::uint32_t*>(src);
+        for (std::size_t i = static_cast<std::size_t>(tid); i < n4; i += 256U) {
+            d4[i] = load_u32_ro(s4 + i);
+        }
+    } else {
+        for (std::size_t i = static_cast<std::size_t>(tid); i < bytes; i += 256U) {
+            dst[i] = src[i];
+        }
+    }
+}
+
+__device__ __forceinline__ void block_zero_bytes_256(std::uint8_t* dst, std::size_t bytes) {
+    const int tid = static_cast<int>(threadIdx.x);
+    if ((bytes & 15U) == 0U && (reinterpret_cast<std::uintptr_t>(dst) & 15U) == 0U) {
+        const std::size_t n16 = bytes >> 4;
+        auto* d16             = reinterpret_cast<uint4*>(dst);
+        for (std::size_t i = static_cast<std::size_t>(tid); i < n16; i += 256U) {
+            d16[i] = make_uint4(0U, 0U, 0U, 0U);
+        }
+    } else {
+        for (std::size_t i = static_cast<std::size_t>(tid); i < bytes; i += 256U) { dst[i] = 0U; }
+    }
+}
+
+struct CompKvPackArgs {
+    const std::uint8_t* comp_arena   = nullptr;
+    const std::int32_t* page_table   = nullptr;
+    const std::int32_t* table_rows   = nullptr;
+    const std::int32_t* seq_end_pos  = nullptr;
+    std::uint8_t* packed_out         = nullptr;
+
+    std::size_t src_code_off         = 0;
+    std::size_t src_scale_off        = 0;
+    std::size_t dst_scale_off        = 0;
+    std::size_t code_bytes           = 0;
+    std::size_t scale_bytes          = 0;
+    std::size_t page_kv_stride       = 0;
+
+    std::int32_t num_seqs            = 0;
+    std::int32_t total_local_pages   = 0;
+    std::int32_t compress_ratio      = 2;
+    std::uint32_t spp                = 32;
+    std::uint32_t max_pages          = 0;
+    std::uint32_t swa_blocks         = 0;
+    std::uint32_t cp_rank            = 0;
+    std::uint32_t cp_size            = 1;
+};
+
+__global__ __launch_bounds__(256) void csa2_comp_kv_pack_kernel(
+    const __grid_constant__ CompKvPackArgs a) {
+    const int flat_lp = static_cast<int>(blockIdx.x);
+    if (flat_lp >= a.total_local_pages) { return; }
+
+    __shared__ int sh_seq;
+    __shared__ int sh_lp;
+    __shared__ int sh_gp_cnt;
+    if (threadIdx.x == 0) {
+        int found_seq = -1;
+        int found_lp  = 0;
+        int found_gp  = 0;
+        int cursor    = 0;
+        for (int b = 0; b < a.num_seqs; ++b) {
+            const int gp_b = seq_global_pages_for(a.seq_end_pos[b], a.compress_ratio, a.spp);
+            const int lp_b =
+                (gp_b + static_cast<int>(a.cp_size) - 1) / static_cast<int>(a.cp_size);
+            if (flat_lp < cursor + lp_b) {
+                found_seq = b;
+                found_lp  = flat_lp - cursor;
+                found_gp  = gp_b;
+                break;
+            }
+            cursor += lp_b;
+        }
+        sh_seq    = found_seq;
+        sh_lp     = found_lp;
+        sh_gp_cnt = found_gp;
+    }
+    __syncthreads();
+
+    std::uint8_t* dst_page =
+        a.packed_out + static_cast<std::size_t>(flat_lp) * a.page_kv_stride;
+    const int seq = sh_seq;
+    const int lp  = sh_lp;
+    if (seq < 0) {
+        block_zero_bytes_256(dst_page, a.code_bytes);
+        if (a.scale_bytes > 0U) { block_zero_bytes_256(dst_page + a.dst_scale_off, a.scale_bytes); }
+        return;
+    }
+    const std::uint32_t gp = static_cast<std::uint32_t>(lp) * a.cp_size + a.cp_rank;
+    std::uint32_t phys_lp  = static_cast<std::uint32_t>(lp);
+    if (a.swa_blocks > 0U) { phys_lp %= a.swa_blocks; }
+    if (gp >= static_cast<std::uint32_t>(sh_gp_cnt) || phys_lp >= a.max_pages) {
+        block_zero_bytes_256(dst_page, a.code_bytes);
+        if (a.scale_bytes > 0U) { block_zero_bytes_256(dst_page + a.dst_scale_off, a.scale_bytes); }
+        return;
+    }
+    const int tr = a.table_rows[seq];
+    const std::uint32_t raw_off = static_cast<std::uint32_t>(
+        a.page_table[static_cast<std::int64_t>(tr) * a.max_pages + phys_lp]);
+    if (raw_off == context::PageOffset256::kInvalidRaw) {
+        block_zero_bytes_256(dst_page, a.code_bytes);
+        if (a.scale_bytes > 0U) { block_zero_bytes_256(dst_page + a.dst_scale_off, a.scale_bytes); }
+        return;
+    }
+    const std::uint8_t* src_page = a.comp_arena + (static_cast<std::uint64_t>(raw_off) << 8);
+    block_copy_bytes_256(dst_page, src_page + a.src_code_off, a.code_bytes);
+    if (a.scale_bytes > 0U) {
+        block_copy_bytes_256(dst_page + a.dst_scale_off, src_page + a.src_scale_off, a.scale_bytes);
+    }
+}
+
+struct CompKvBuildPtArgs {
+    const std::int32_t* seq_end_pos  = nullptr;
+    std::int32_t* page_table_out     = nullptr;
+    std::int32_t* table_rows_out     = nullptr;
+    std::size_t page_kv_stride_256   = 0;
+    std::int32_t num_seqs            = 0;
+    std::int32_t max_full_pages      = 0;
+    std::int32_t total_local_pages   = 0;
+    std::int32_t compress_ratio      = 2;
+    std::uint32_t spp                = 32;
+    std::uint32_t cp_size            = 1;
+    std::uint32_t cp_shift           = 0;
+    std::uint32_t cp_mask            = 0;
+    FastDiv32 cp_div{};
+};
+
+template <bool CpPow2>
+__global__ __launch_bounds__(256) void csa2_comp_kv_build_pt_kernel(
+    const __grid_constant__ CompKvBuildPtArgs a) {
+    const int seq = static_cast<int>(blockIdx.y);
+    const int gp  = static_cast<int>(blockIdx.x) * 256 + static_cast<int>(threadIdx.x);
+    if (seq >= a.num_seqs) { return; }
+
+    __shared__ int sh_base;
+    __shared__ int sh_gp_cnt;
+    if (threadIdx.x == 0) {
+        int base = 0;
+        for (int b = 0; b < seq; ++b) {
+            const int gp_b = seq_global_pages_for(a.seq_end_pos[b], a.compress_ratio, a.spp);
+            base += (gp_b + static_cast<int>(a.cp_size) - 1) / static_cast<int>(a.cp_size);
+        }
+        sh_base   = base;
+        sh_gp_cnt = seq_global_pages_for(a.seq_end_pos[seq], a.compress_ratio, a.spp);
+        if (blockIdx.x == 0) { a.table_rows_out[seq] = seq; }
+    }
+    __syncthreads();
+
+    if (gp >= a.max_full_pages) { return; }
+    std::int32_t* row =
+        a.page_table_out + static_cast<std::int64_t>(seq) * a.max_full_pages;
+    if (gp >= sh_gp_cnt) {
+        row[gp] = static_cast<std::int32_t>(context::PageOffset256::kInvalidRaw);
+        return;
+    }
+    std::uint32_t lp = 0U;
+    std::uint32_t r  = 0U;
+    if constexpr (CpPow2) {
+        lp = static_cast<std::uint32_t>(gp) >> a.cp_shift;
+        r  = static_cast<std::uint32_t>(gp) & a.cp_mask;
+    } else {
+        a.cp_div.divmod(static_cast<std::uint32_t>(gp), lp, r);
+    }
+    const std::uint64_t flat_page =
+        static_cast<std::uint64_t>(r) * static_cast<std::uint64_t>(a.total_local_pages) +
+        static_cast<std::uint64_t>(sh_base + static_cast<int>(lp));
+    row[gp] = static_cast<std::int32_t>(flat_page * a.page_kv_stride_256);
+}
+
+} // namespace
+
+void run_comp_kv_pack(const Csa2CompressedTrackBinding& src_track, const Csa2KvFormat& kv_format,
+                      std::int32_t head_dim, std::int32_t compress_ratio,
+                      const Tensor& table_rows, const Tensor& seq_end_positions,
+                      Tensor& packed_out, const ExecutionView& exec) {
+    constexpr const char* kOp = "csa2_comp_kv_pack";
+    if (!exec.valid()) { throw std::invalid_argument(std::string(kOp) + ": invalid ExecutionView"); }
+    const int dev = exec.device_id();
+    const auto& tr = src_track.track;
+    const auto& p_ik = tr.planes[src_track.plane_base + 2];
+    common::validate_csa2_compressed_track(src_track, kv_format, head_dim,
+                                           static_cast<std::int32_t>(p_ik.leading_extent),
+                                           compress_ratio, dev, kOp);
+    common::check_contiguous_dtype(table_rows, DType::I32, "table_rows", dev, kOp, false);
+    common::check_contiguous_dtype(seq_end_positions, DType::I32, "seq_end_positions", dev, kOp,
+                                   false);
+    const std::int32_t B = table_rows.ne[0];
+    if (B <= 0 || table_rows.ne[1] != 1 || seq_end_positions.ne[0] != B ||
+        seq_end_positions.ne[1] != 1) {
+        throw std::invalid_argument(std::string(kOp) +
+                                    ": table_rows and seq_end_positions must be I32 [B]");
+    }
+    const std::uint32_t spp =
+        tr.block_tokens / static_cast<std::uint32_t>(compress_ratio);
+    const std::size_t code_bytes =
+        static_cast<std::size_t>(spp) * kv_format.compressed_kv_code_row_bytes(head_dim);
+    const std::size_t scale_bytes =
+        static_cast<std::size_t>(spp) * kv_format.compressed_kv_scale_row_bytes(head_dim);
+    const std::size_t dst_scale_off =
+        kv_format.compressed_kv_only_scale_offset(head_dim, compress_ratio);
+    const std::size_t page_kv_stride =
+        kv_format.compressed_kv_only_page_stride(head_dim, compress_ratio);
+
+    common::check_contiguous_dtype(packed_out, DType::U8, "packed_out", dev, kOp, true);
+    const std::int32_t total_local_pages = packed_out.ne[1];
+    if (static_cast<std::size_t>(packed_out.ne[0]) != page_kv_stride || total_local_pages < 0 ||
+        packed_out.ne[2] != 1 || packed_out.ne[3] != 1) {
+        throw std::invalid_argument(std::string(kOp) +
+                                    ": packed_out must be U8 [page_kv_stride, total_local_pages]");
+    }
+    if (total_local_pages == 0) { return; }
+
+    const auto& p_kv  = tr.planes[src_track.plane_base + 0];
+    const auto& p_kvs = tr.planes[src_track.plane_base + 1];
+    CompKvPackArgs args{};
+    args.comp_arena        = reinterpret_cast<const std::uint8_t*>(tr.arena_base.data);
+    args.page_table        = static_cast<const std::int32_t*>(tr.page_table.data);
+    args.table_rows        = static_cast<const std::int32_t*>(table_rows.data);
+    args.seq_end_pos       = static_cast<const std::int32_t*>(seq_end_positions.data);
+    args.packed_out        = static_cast<std::uint8_t*>(packed_out.data);
+    args.src_code_off      = p_kv.offset_bytes +
+                             static_cast<std::size_t>(src_track.layer_idx) * p_kv.layer_stride_bytes;
+    args.src_scale_off     = p_kvs.offset_bytes +
+                             static_cast<std::size_t>(src_track.layer_idx) * p_kvs.layer_stride_bytes;
+    args.dst_scale_off     = dst_scale_off;
+    args.code_bytes        = code_bytes;
+    args.scale_bytes       = scale_bytes;
+    args.page_kv_stride    = page_kv_stride;
+    args.num_seqs          = B;
+    args.total_local_pages = total_local_pages;
+    args.compress_ratio    = compress_ratio;
+    args.spp               = spp;
+    args.max_pages         = tr.max_pages_per_seq;
+    args.swa_blocks        = tr.sliding_window_blocks;
+    args.cp_rank           = tr.cp_rank;
+    args.cp_size           = tr.cp_size;
+
+    csa2_comp_kv_pack_kernel<<<static_cast<unsigned>(total_local_pages), 256, 0,
+                               cuda_stream_of(exec)>>>(args);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void run_comp_kv_build_page_table(const Tensor& seq_end_positions, std::int32_t compress_ratio,
+                                  std::uint32_t page_tokens, std::size_t page_kv_stride,
+                                  std::int32_t total_local_pages, std::uint32_t cp_size,
+                                  Tensor& gathered_page_table_out,
+                                  Tensor& gathered_table_rows_out, const ExecutionView& exec) {
+    constexpr const char* kOp = "csa2_comp_kv_build_page_table";
+    if (!exec.valid()) { throw std::invalid_argument(std::string(kOp) + ": invalid ExecutionView"); }
+    const int dev = exec.device_id();
+    if (compress_ratio <= 0 || page_tokens == 0U ||
+        (page_tokens % static_cast<std::uint32_t>(compress_ratio)) != 0U ||
+        page_kv_stride == 0U || (page_kv_stride & 255U) != 0U || cp_size == 0U ||
+        total_local_pages < 0) {
+        throw std::invalid_argument(std::string(kOp) + ": invalid page geometry");
+    }
+    common::check_contiguous_dtype(seq_end_positions, DType::I32, "seq_end_positions", dev, kOp,
+                                   false);
+    common::check_contiguous_dtype(gathered_page_table_out, DType::I32, "gathered_page_table_out",
+                                   dev, kOp, false);
+    common::check_contiguous_dtype(gathered_table_rows_out, DType::I32, "gathered_table_rows_out",
+                                   dev, kOp, false);
+    const std::int32_t B              = seq_end_positions.ne[0];
+    const std::int32_t max_full_pages = gathered_page_table_out.ne[0];
+    if (B <= 0 || seq_end_positions.ne[1] != 1 || max_full_pages <= 0 ||
+        gathered_page_table_out.ne[1] != B || gathered_page_table_out.ne[2] != 1 ||
+        gathered_table_rows_out.ne[0] != B || gathered_table_rows_out.ne[1] != 1) {
+        throw std::invalid_argument(std::string(kOp) + ": output tensor shape mismatch");
+    }
+
+    const bool cp_pow2 = std::has_single_bit(cp_size);
+    CompKvBuildPtArgs args{};
+    args.seq_end_pos        = static_cast<const std::int32_t*>(seq_end_positions.data);
+    args.page_table_out     = static_cast<std::int32_t*>(gathered_page_table_out.data);
+    args.table_rows_out     = static_cast<std::int32_t*>(gathered_table_rows_out.data);
+    args.page_kv_stride_256 = page_kv_stride >> 8;
+    args.num_seqs           = B;
+    args.max_full_pages     = max_full_pages;
+    args.total_local_pages  = total_local_pages;
+    args.compress_ratio     = compress_ratio;
+    args.spp                = page_tokens / static_cast<std::uint32_t>(compress_ratio);
+    args.cp_size            = cp_size;
+    args.cp_shift           = cp_pow2 ? static_cast<std::uint32_t>(std::countr_zero(cp_size)) : 0U;
+    args.cp_mask            = cp_pow2 ? (cp_size - 1U) : 0U;
+    args.cp_div             = FastDiv32::make(cp_size);
+
+    const dim3 grid(static_cast<unsigned>((max_full_pages + 255) / 256), static_cast<unsigned>(B));
+    auto stream = cuda_stream_of(exec);
+    if (cp_pow2) {
+        csa2_comp_kv_build_pt_kernel<true><<<grid, 256, 0, stream>>>(args);
+    } else {
+        csa2_comp_kv_build_pt_kernel<false><<<grid, 256, 0, stream>>>(args);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace ninfer::ops::sm12x_attn::csa2

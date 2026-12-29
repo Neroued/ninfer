@@ -268,6 +268,8 @@ StepSubmitStatus DeepSeekV41StepExecutor::execute_ragged(const GpuStepContext& c
             rin.image_mask                = view.image_mask;
             rin.encoder_swa_valid_floor   = view.encoder_swa_valid_floor;
             rin.decoder_swa_valid_floor   = view.decoder_swa_valid_floor;
+            rin.seq_end_positions         = view.seq_end_positions;
+            rin.seq_end_positions_host    = view.seq_end_positions_host;
             rin.start_layer               = view.start_layer;
             rin.is_kv_readonly_replay     = view.is_kv_readonly_replay;
             rin.pcp_split_active          = pcp_split;
@@ -360,6 +362,8 @@ StepSubmitStatus DeepSeekV41StepExecutor::execute_ragged(const GpuStepContext& c
         rin.image_mask                = view.image_mask;
         rin.encoder_swa_valid_floor   = view.encoder_swa_valid_floor;
         rin.decoder_swa_valid_floor   = view.decoder_swa_valid_floor;
+        rin.seq_end_positions         = view.seq_end_positions;
+        rin.seq_end_positions_host    = view.seq_end_positions_host;
         rin.start_layer               = view.start_layer;
         rin.is_kv_readonly_replay     = view.is_kv_readonly_replay;
         rin.pcp_split_active          = pcp_split;
@@ -425,6 +429,8 @@ StepSubmitStatus DeepSeekV41StepExecutor::execute_ragged(const GpuStepContext& c
     rin.image_mask                = view.image_mask;
     rin.encoder_swa_valid_floor   = view.encoder_swa_valid_floor;
     rin.decoder_swa_valid_floor   = view.decoder_swa_valid_floor;
+    rin.seq_end_positions         = view.seq_end_positions;
+    rin.seq_end_positions_host    = view.seq_end_positions_host;
     rin.start_layer               = view.start_layer;
     rin.is_kv_readonly_replay     = view.is_kv_readonly_replay;
     rin.pcp_split_active          = pcp_split;

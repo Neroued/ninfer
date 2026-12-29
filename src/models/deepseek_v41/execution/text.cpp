@@ -396,9 +396,58 @@ void DeepSeekV41TextExecutor::run_ragged_layers(
     auto csa2_shared =
         allocate_csa2_shared_state(cfg_, cur_T, cur_batch.num_seqs, 0, rank_.kv_cp.size > 1U, ws);
 
+    std::span<const std::int32_t> cur_seq_end_host =
+        stage_starts_past_compact ? std::span<const std::int32_t>(in.compact->dec_seq_end_positions_host)
+                                  : in.seq_end_positions_host;
+    Tensor cur_seq_end_dev =
+        stage_starts_past_compact ? in.compact->dec_seq_end_positions : in.seq_end_positions;
+
+    // Deterministic DCP > 1 KV-gather workspace ceiling (strictly bounded below existing Q/O peak).
+    const std::size_t kv_gather_ws_cap = [&]() -> std::size_t {
+        if (rank_.dcp.size <= 1U || rank_.pcp.size != 1U) { return 0U; }
+        const std::size_t t_cap  = static_cast<std::size_t>(std::max<std::int32_t>(1, init_pre_mix_.ne[1]));
+        const std::size_t hq_loc = tc.csa2.num_attention_heads / rank_.tp.size;
+        const std::size_t d_dim  = tc.csa2.head_dim;
+        const std::size_t dcp    = rank_.dcp.size;
+        // Conservative lower bound of existing Q/O peak: q_gathered + q_dcp + o_partial + 2*packed.
+        const std::size_t qo_est = t_cap * hq_loc * d_dim * 2U * (3U * dcp + 2U);
+        return std::min<std::size_t>(std::size_t{256} << 20, qo_est / 2U);
+    }();
+
+    std::optional<WorkspaceArena::Scope> kv_gather_scope;
     // Track whether `block_in` and `attn_coeff` are already prepared for the current layer `l`.
     bool attn_pre_ready = false;
     BlockActivation block_act;
+
+    auto plan_phase_kv_gather = [&](std::uint32_t phase_begin, std::uint32_t phase_end) {
+        block_act.reset();
+        kv_gather_scope.reset();
+        csa2_shared.gathered_kv = {};
+        if (kv_gather_ws_cap == 0U || phase_begin >= phase_end) { return; }
+        const bool is_dec_phase = (phase_begin >= dec_start);
+        const std::int32_t ratio = is_dec_phase ? 1 : 2;
+        std::uint32_t first_src  = UINT32_MAX;
+        std::int32_t consumers   = 0;
+        for (std::uint32_t ll = phase_begin; ll < phase_end; ++ll) {
+            if (!w_.layers[ll].loaded || w_.layers[ll].kv_bridge_only) { continue; }
+            if (static_cast<std::int32_t>(tc.csa2.ratio_for(ll)) != ratio) { continue; }
+            const std::uint32_t src = tc.csa2.kv_source_for_layer[ll];
+            if (first_src == UINT32_MAX) { first_src = src; }
+            if (src == first_src) { ++consumers; }
+        }
+        if (consumers <= 0) { return; }
+        kv_gather_scope.emplace(ws.scope());
+        plan_dcp_compressed_kv_gather(cfg_, ctx_, rank_, cur_seq_end_host, cur_seq_end_dev, cur_T,
+                                      ratio, consumers, kv_gather_ws_cap, csa2_shared.gathered_kv,
+                                      ws);
+        if (!csa2_shared.gathered_kv.enabled) { kv_gather_scope.reset(); }
+    };
+
+    if (loop_begin < dec_start && !stage_compacts_at_entry) {
+        plan_phase_kv_gather(loop_begin, std::min(end_layer, dec_start));
+    } else if (loop_begin >= dec_start && !stage_compacts_at_entry) {
+        plan_phase_kv_gather(loop_begin, end_layer);
+    }
 
     // 1. Entry initialization: L0 embedding + 4-type Vision overwrite, OR Form II D bridge import,
     //    OR 2-segment Engram suffix resume, OR PP stage > 0 receive.
@@ -493,7 +542,10 @@ void DeepSeekV41TextExecutor::run_ragged_layers(
         ffn_coeff.pre   = dec_pre;
         csa2_shared     = allocate_csa2_shared_state(cfg_, dec_T, cur_batch.num_seqs, 0,
                                                      rank_.kv_cp.size > 1U, ws);
-        attn_pre_ready  = false;
+        cur_seq_end_host = in.compact->dec_seq_end_positions_host;
+        cur_seq_end_dev  = in.compact->dec_seq_end_positions;
+        attn_pre_ready   = false;
+        plan_phase_kv_gather(dec_start, end_layer);
         return true;
     };
 
@@ -643,12 +695,23 @@ void DeepSeekV41TextExecutor::run_ragged_layers(
             return;
         }
 
-        // Not last in loop: check CED L19 -> L20 YoCo compaction boundary!
-        if (is_ced_boundary && in.compact != nullptr && in.compact->active) {
-            block_act.reset();
-            ops::mhc_post(residual, block_out, ffn_coeff, residual, exec, aux_shared);
-            if (!apply_yoco_compaction()) { return; }
-            continue;
+        // Not last in loop: check CED L19 -> L20 YoCo compaction or DCP KV-gather phase switch!
+        if (is_ced_boundary) {
+            if (in.compact != nullptr && in.compact->active) {
+                block_act.reset();
+                kv_gather_scope.reset();
+                csa2_shared.gathered_kv = {};
+                ops::mhc_post(residual, block_out, ffn_coeff, residual, exec, aux_shared);
+                if (!apply_yoco_compaction()) { return; }
+                continue;
+            }
+            if (kv_gather_ws_cap > 0U) {
+                block_act.reset();
+                ops::mhc_post(residual, block_out, ffn_coeff, residual, exec, aux_shared);
+                attn_pre_ready = false;
+                plan_phase_kv_gather(dec_start, end_layer);
+                continue;
+            }
         }
 
         // Standard transition l -> l + 1:

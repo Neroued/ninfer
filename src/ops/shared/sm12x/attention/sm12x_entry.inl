@@ -1024,6 +1024,24 @@ void csa2_swa_ring_unpack_interleave(const Tensor& gathered_packed,
                                                      unpacked_offsets_out, exec);
 }
 
+void csa2_comp_kv_pack(const Csa2CompressedTrackBinding& src_track, const Csa2KvFormat& kv_format,
+                       std::int32_t head_dim, std::int32_t compress_ratio,
+                       const Tensor& table_rows, const Tensor& seq_end_positions,
+                       Tensor& packed_out, const ExecutionView& exec) {
+    sm12x_attn::csa2::run_comp_kv_pack(src_track, kv_format, head_dim, compress_ratio, table_rows,
+                                       seq_end_positions, packed_out, exec);
+}
+
+void csa2_comp_kv_build_page_table(const Tensor& seq_end_positions, std::int32_t compress_ratio,
+                                   std::uint32_t page_tokens, std::size_t page_kv_stride,
+                                   std::int32_t total_local_pages, std::uint32_t cp_size,
+                                   Tensor& gathered_page_table_out,
+                                   Tensor& gathered_table_rows_out, const ExecutionView& exec) {
+    sm12x_attn::csa2::run_comp_kv_build_page_table(
+        seq_end_positions, compress_ratio, page_tokens, page_kv_stride, total_local_pages, cp_size,
+        gathered_page_table_out, gathered_table_rows_out, exec);
+}
+
 std::size_t csa2_sparse_indexer_workspace_capacity_bytes(Csa2IndexerGeometry geometry,
                                                          context::KvQuantFormat index_k_quant,
                                                          std::int32_t batch_size,

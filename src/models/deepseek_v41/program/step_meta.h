@@ -55,6 +55,8 @@ struct DeepSeekV41StepView {
     Tensor engram_active_mask{};      // Optional Device U8 [N] (1=active, 0=vision)
     Tensor image_mask{};              // Optional Device U8 [N] (1=vision, 0=text) for all ragged stages
     Tensor form2_tail_image_mask{};   // Optional Device U8 [N] for Form II D start_layer=20
+    Tensor seq_end_positions{};       // Device I32 [B] end_pos = base_pos + len per sequence
+    std::vector<std::int32_t> seq_end_positions_host;
 
     // Per-row output mapping for ragged sampling (in decoder token coordinates [0, dec_tokens)).
     std::vector<std::int32_t> samp_dec_cols;
@@ -131,6 +133,8 @@ private:
         std::size_t dec_img_mask_off    = 0;
         std::size_t enc_img_mask_off    = 0;
         std::size_t eng_act_mask_off    = 0;
+        std::size_t enc_seq_end_off     = 0;
+        std::size_t dec_seq_end_off     = 0;
         std::size_t ragged_masks_off    = 0;
         std::size_t total_bytes         = 0;
     };

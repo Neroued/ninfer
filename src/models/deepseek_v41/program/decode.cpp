@@ -862,6 +862,8 @@ StepSubmitStatus DeepSeekV41StepExecutor::poll_step_progress(const GpuStepContex
             rin.image_mask                = state.ragged_view.image_mask;
             rin.encoder_swa_valid_floor   = state.ragged_view.encoder_swa_valid_floor;
             rin.decoder_swa_valid_floor   = state.ragged_view.decoder_swa_valid_floor;
+            rin.seq_end_positions         = state.ragged_view.seq_end_positions;
+            rin.seq_end_positions_host    = state.ragged_view.seq_end_positions_host;
             rin.start_layer               = state.ragged_view.start_layer;
             rin.is_kv_readonly_replay     = state.ragged_view.is_kv_readonly_replay;
             rin.pcp_split_active          = state.ragged_pcp_split;
@@ -917,6 +919,8 @@ StepSubmitStatus DeepSeekV41StepExecutor::poll_step_progress(const GpuStepContex
         rin.image_mask                = pe.ragged_view.image_mask;
         rin.encoder_swa_valid_floor   = pe.ragged_view.encoder_swa_valid_floor;
         rin.decoder_swa_valid_floor   = pe.ragged_view.decoder_swa_valid_floor;
+        rin.seq_end_positions         = pe.ragged_view.seq_end_positions;
+        rin.seq_end_positions_host    = pe.ragged_view.seq_end_positions_host;
         rin.start_layer               = pe.ragged_view.start_layer;
         rin.is_kv_readonly_replay     = pe.ragged_view.is_kv_readonly_replay;
         rin.pcp_split_active          = pe.ragged_pcp_split;
@@ -970,6 +974,8 @@ StepSubmitStatus DeepSeekV41StepExecutor::poll_step_progress(const GpuStepContex
         rin.image_mask                = state.ragged_view.image_mask;
         rin.encoder_swa_valid_floor   = state.ragged_view.encoder_swa_valid_floor;
         rin.decoder_swa_valid_floor   = state.ragged_view.decoder_swa_valid_floor;
+        rin.seq_end_positions         = state.ragged_view.seq_end_positions;
+        rin.seq_end_positions_host    = state.ragged_view.seq_end_positions_host;
         rin.start_layer               = state.ragged_view.start_layer;
         rin.is_kv_readonly_replay     = state.ragged_view.is_kv_readonly_replay;
         rin.pcp_split_active          = state.ragged_pcp_split;

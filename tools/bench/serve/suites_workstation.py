@@ -11,6 +11,7 @@ from .http_client import AsyncHttpClient
 from .server import (
     compute_normalized_decode,
     compute_stats_delta,
+    reference_engine,
     resolve_batch_bucket,
     wait_server_drained,
 )
@@ -82,7 +83,7 @@ async def run_context_suite(
             continue
 
         _log(f"context[{mode_label}] {target_len} tokens × {len(seeds)} seed(s)...")
-        stats_before = await wait_server_drained(client)
+        stats_before = await wait_server_drained(client, model_id=model_id)
         samples: list[dict[str, Any]] = []
         cal_method = "unknown"
 
@@ -119,7 +120,7 @@ async def run_context_suite(
             rec["calibrated_input_tokens"] = cal_toks
             samples.append(rec)
 
-        stats_after = await wait_server_drained(client)
+        stats_after = await wait_server_drained(client, model_id=model_id)
         stats_delta = compute_stats_delta(stats_before, stats_after)
         b1_bucket, _, _ = resolve_batch_bucket(stats_delta, 1, dp_size=dp_size)
 
@@ -213,7 +214,7 @@ async def run_agentic_suite(
         if profile == "dev"
         else list(all_scenarios)
     )
-    prefix_cache = (boot_info.get("model") or {}).get("prefix_cache")
+    prefix_cache = reference_engine(boot_info)["model"]["features"]["prefix_cache"]
     _, dp_size, _ = _topology_dims(boot_info)
     _, _, max_batch = _capacity_limits(boot_info)
 
@@ -240,7 +241,7 @@ async def run_agentic_suite(
             continue
 
         _log(f"agentic C={conc} ({len(base_units)} work units)...")
-        stats_before = await wait_server_drained(client)
+        stats_before = await wait_server_drained(client, model_id=model_id)
 
         queue: asyncio.Queue[tuple[int, dict[str, Any], int]] = asyncio.Queue()
         for idx, (sc, seed) in enumerate(base_units):
@@ -410,7 +411,7 @@ async def run_agentic_suite(
         await asyncio.gather(*workers)
         makespan_s = max(1e-6, (time.perf_counter_ns() - t_start_ns) / 1e9)
 
-        stats_after = await wait_server_drained(client)
+        stats_after = await wait_server_drained(client, model_id=model_id)
         stats_delta = compute_stats_delta(stats_before, stats_after)
         c_bucket, _, _ = resolve_batch_bucket(stats_delta, conc, dp_size=dp_size)
 
@@ -450,7 +451,7 @@ async def run_agentic_suite(
             "full_batch_steady_decode_tokens_per_second": c_bucket.get("steady_decode_tokens_per_second"),
             "full_batch_steady_steps": c_bucket.get("steady_steps", 0),
             "full_batch_step_latency_mean_ms": c_bucket.get("step_latency_mean_ms"),
-            "peak_kv_utilization": stats_delta.get("peak_kv_utilization", 0.0),
+            "lifetime_max_pressure_ratio": stats_delta["lifetime_max_pressure_ratio"],
             "preemptions": stats_delta["totals"]["preemptions"],
         }
         concurrency_runs.append(
@@ -538,13 +539,13 @@ async def run_step_suite(
 
     Sweeps ``context_lengths`` (e.g. 2048 for weights/GEMM/draft isolation, 32768 for KV/indexer)
     x ``batch_sizes`` (canonical CUDA Graph B buckets 1..32). Flags an anomaly if speculative
-    decoding is enabled while ``speculative_adaptive=true`` on the server.
+    decoding is enabled while ``model.speculative.adaptive=true`` on the server.
     """
-    model_info = boot_info.get("model") or {}
-    spec_mode = str(model_info.get("speculative_mode") or ("none" if mode_label == "none" else "unknown"))
-    draft_tokens = int(model_info.get("draft_tokens") or 0)
-    proposal_head = str(model_info.get("proposal_head") or "none")
-    spec_adaptive = model_info.get("speculative_adaptive")
+    spec = reference_engine(boot_info)["model"]["speculative"]
+    spec_mode = str(spec.get("mode") or ("none" if mode_label == "none" else "unknown"))
+    draft_tokens = int(spec.get("draft_tokens") or 0)
+    proposal_head = str(spec.get("proposal_head") or "none")
+    spec_adaptive = spec.get("adaptive")
     adaptive_warning = (spec_mode != "none") and (spec_adaptive is True)
 
     world_size, dp_size, _ = _topology_dims(boot_info)
@@ -609,13 +610,13 @@ async def run_step_suite(
                 _apply_thinking_budget(p_lane, thinking_budget, decode_tokens)
                 lane_payloads.append(p_lane)
 
-            stats_before = await wait_server_drained(client)
+            stats_before = await wait_server_drained(client, model_id=model_id)
             t_start_ns = time.perf_counter_ns()
             results = await asyncio.gather(
                 *(client.stream_chat_completion(p, timeout_s=timeout_s) for p in lane_payloads)
             )
             makespan_s = max(1e-6, (time.perf_counter_ns() - t_start_ns) / 1e9)
-            stats_after = await wait_server_drained(client)
+            stats_after = await wait_server_drained(client, model_id=model_id)
             stats_delta = compute_stats_delta(stats_before, stats_after)
 
             samples: list[dict[str, Any]] = []
@@ -669,7 +670,7 @@ async def run_step_suite(
                 "bucket_match_kind": match_kind,
                 "wave_speculative_acceptance_rate": (tot_accepted / tot_drafted) if tot_drafted > 0 else None,
                 "tokens_per_round": (1.0 + tot_accepted / tot_spec_rounds) if tot_spec_rounds > 0 else None,
-                "peak_kv_utilization": stats_delta.get("peak_kv_utilization", 0.0),
+                "lifetime_max_pressure_ratio": stats_delta["lifetime_max_pressure_ratio"],
                 "preemptions": stats_delta["totals"]["preemptions"],
                 **norm,
             }
@@ -751,7 +752,7 @@ async def run_saturation_suite(
     timeout_s: float = 900.0,
 ) -> dict[str, Any]:
     """Suite A4: Single highest-acceptance upper-bound showcase ceiling (config_transcode, B=1..32)."""
-    mode = (boot_info.get("model") or {}).get("speculative_mode", "unknown")
+    mode = reference_engine(boot_info)["model"]["speculative"]["mode"]
     _, dp_size, _ = _topology_dims(boot_info)
     max_ctx, kv_peak, max_batch = _capacity_limits(boot_info)
     jsonl_blob = load_config_transcode_jsonl()
@@ -817,13 +818,13 @@ async def run_saturation_suite(
             _apply_thinking_budget(p_sat, thinking_budget, max_tokens)
             lane_payloads.append(p_sat)
 
-        stats_before = await wait_server_drained(client)
+        stats_before = await wait_server_drained(client, model_id=model_id)
         t_start_ns = time.perf_counter_ns()
         results = await asyncio.gather(
             *(client.stream_chat_completion(p, timeout_s=timeout_s) for p in lane_payloads)
         )
         makespan_s = max(1e-6, (time.perf_counter_ns() - t_start_ns) / 1e9)
-        stats_after = await wait_server_drained(client)
+        stats_after = await wait_server_drained(client, model_id=model_id)
         stats_delta = compute_stats_delta(stats_before, stats_after)
 
         samples: list[dict[str, Any]] = []
@@ -880,7 +881,7 @@ async def run_saturation_suite(
             "wave_speculative_acceptance_rate": (tot_accepted / tot_drafted) if tot_drafted > 0 else None,
             "tokens_per_round": (1.0 + tot_accepted / tot_spec_rounds) if tot_spec_rounds > 0 else None,
             "early_stop_count": early_stops,
-            "peak_kv_utilization": stats_delta.get("peak_kv_utilization", 0.0),
+            "lifetime_max_pressure_ratio": stats_delta["lifetime_max_pressure_ratio"],
             "preemptions": stats_delta["totals"]["preemptions"],
         }
         waves.append(

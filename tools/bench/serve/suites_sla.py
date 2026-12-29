@@ -10,6 +10,7 @@ from .http_client import AsyncHttpClient
 from .server import (
     compute_normalized_decode,
     compute_stats_delta,
+    reference_engine,
     resolve_batch_bucket,
     wait_server_drained,
 )
@@ -48,7 +49,7 @@ async def _warm_shared_anchor(
     hit immediately without multi-wave probing.
     """
     warm_cc = max(1, int(dp_size))
-    await wait_server_drained(client)
+    await wait_server_drained(client, model_id=model_id)
     payloads = [
         {
             "model": model_id,
@@ -97,8 +98,8 @@ async def run_sla_prefill_suite(
     Supports both cold sweeps (hit_ratio=0.0) and business high-hit SLA (e.g. 110K @ 0.93 hit).
     Explicitly verifies server-reported cached_prompt / prompt matches target hit_ratio.
     """
-    world_size, dp_size, pp_size = _topology_dims(boot_info)
-    max_ctx, kv_peak, max_batch = _capacity_limits(boot_info)
+    world_size, dp_size, pp_size = _topology_dims(boot_info, "prefill")
+    max_ctx, kv_peak, max_batch = _capacity_limits(boot_info, "prefill")
     calibrator = ContextPromptCalibrator(client, model_id)
     builder = PrefixHitWorkloadBuilder(calibrator)
     warmed_anchors: set[tuple[int, int]] = set()
@@ -185,7 +186,7 @@ async def run_sla_prefill_suite(
                 continue
             warmed_anchors.add(anchor_key)
 
-        stats_before = await wait_server_drained(client)
+        stats_before = await wait_server_drained(client, model_id=model_id)
         payloads = [
             {
                 "model": model_id,
@@ -202,7 +203,7 @@ async def run_sla_prefill_suite(
             *(client.stream_chat_completion(p, timeout_s=timeout_s) for p in payloads)
         )
         makespan_s = max(1e-6, (time.perf_counter_ns() - t_start_ns) / 1e9)
-        stats_after = await wait_server_drained(client)
+        stats_after = await wait_server_drained(client, model_id=model_id)
         stats_delta = compute_stats_delta(stats_before, stats_after)
 
         hit_range = (
@@ -260,7 +261,7 @@ async def run_sla_prefill_suite(
             "server_ttft_ms_p95": _percentile(s_ttft, 95.0),
             "client_ttft_ms_p50": _percentile(c_ttft, 50.0),
             "client_ttft_ms_p95": _percentile(c_ttft, 95.0),
-            "peak_kv_utilization": stats_delta.get("peak_kv_utilization", 0.0),
+            "lifetime_max_pressure_ratio": stats_delta["lifetime_max_pressure_ratio"],
             "preemptions": stats_delta["totals"]["preemptions"],
         }
         points.append(
@@ -308,10 +309,10 @@ async def run_sla_decode_suite(
     Reports acceptance-decoupled step_ms, norm_tps (total & per-rank), and norm_TPOT alongside
     actual measured real_tps, real_TPOT, acceptance %, and exact global decode_by_batch bucket.
     """
-    model_info = boot_info.get("model") or {}
-    spec_mode = str(model_info.get("speculative_mode") or "none")
-    draft_tokens = int(model_info.get("draft_tokens") or 0)
-    spec_adaptive = model_info.get("speculative_adaptive")
+    spec = reference_engine(boot_info)["model"]["speculative"]
+    spec_mode = str(spec.get("mode") or "none")
+    draft_tokens = int(spec.get("draft_tokens") or 0)
+    spec_adaptive = spec.get("adaptive")
     adaptive_warning = (spec_mode != "none") and (spec_adaptive is True)
 
     world_size, dp_size, _ = _topology_dims(boot_info)
@@ -382,7 +383,7 @@ async def run_sla_decode_suite(
                 continue
             anchor_warmed = True
 
-        stats_before = await wait_server_drained(client)
+        stats_before = await wait_server_drained(client, model_id=model_id)
         payloads = [
             {
                 "model": model_id,
@@ -399,7 +400,7 @@ async def run_sla_decode_suite(
             *(client.stream_chat_completion(p, timeout_s=timeout_s) for p in payloads)
         )
         makespan_s = max(1e-6, (time.perf_counter_ns() - t_start_ns) / 1e9)
-        stats_after = await wait_server_drained(client)
+        stats_after = await wait_server_drained(client, model_id=model_id)
         stats_delta = compute_stats_delta(stats_before, stats_after)
 
         samples: list[dict[str, Any]] = []
@@ -462,7 +463,7 @@ async def run_sla_decode_suite(
             "wave_speculative_acceptance_rate": (tot_accepted / tot_drafted) if tot_drafted > 0 else None,
             "tokens_per_round": (1.0 + tot_accepted / tot_spec_rounds) if tot_spec_rounds > 0 else None,
             "sla_tpot_pass": sla_pass,
-            "peak_kv_utilization": stats_delta.get("peak_kv_utilization", 0.0),
+            "lifetime_max_pressure_ratio": stats_delta["lifetime_max_pressure_ratio"],
             "preemptions": stats_delta["totals"]["preemptions"],
             **norm,
         }
@@ -539,13 +540,13 @@ async def run_sla_drift_suite(
             for lane, msgs in enumerate(prompts)
         ]
 
-        stats_before = await wait_server_drained(client)
+        stats_before = await wait_server_drained(client, model_id=model_id)
         t_start_ns = time.perf_counter_ns()
         results = await asyncio.gather(
             *(client.stream_chat_completion(p, timeout_s=timeout_s) for p in payloads)
         )
         makespan_s = max(1e-6, (time.perf_counter_ns() - t_start_ns) / 1e9)
-        stats_after = await wait_server_drained(client)
+        stats_after = await wait_server_drained(client, model_id=model_id)
         stats_delta = compute_stats_delta(stats_before, stats_after)
 
         samples: list[dict[str, Any]] = []

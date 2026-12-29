@@ -18,6 +18,8 @@ from .server import (
     check_vram_headroom,
     collect_git_metadata,
     collect_gpu_snapshot,
+    fetch_service_info,
+    reference_engine,
     pick_free_port,
 )
 from .suites_common import aggregate_quality_outcomes, collect_anomalies, _topology_dims
@@ -281,6 +283,16 @@ def _build_serve_cmd(
     return cmd
 
 
+async def _external_target(
+    client: AsyncHttpClient, args: argparse.Namespace, manifest: dict[str, Any]
+) -> tuple[dict[str, Any], str]:
+    info = await fetch_service_info(client, args.model)
+    manifest["boot_reports"]["external"] = info
+    model_id = args.model or reference_engine(info)["model"]["model_id"]
+    manifest["model_id"] = model_id
+    return info, model_id
+
+
 async def _run_workstation_external(
     args: argparse.Namespace,
     *,
@@ -290,17 +302,11 @@ async def _run_workstation_external(
     manifest: dict[str, Any],
 ) -> dict[str, Any]:
     client = AsyncHttpClient(args.url, timeout_s=args.request_timeout_s)
-    info_resp = await client.get_json("/v1/system/info", timeout_s=15.0)
-    boot_info = info_resp.data if (info_resp.status == 200 and isinstance(info_resp.data, dict)) else {}
-    manifest["boot_reports"]["external"] = boot_info
-    if boot_info:
-        manifest["vram_checks"]["external"] = check_vram_headroom(
-            boot_info, allow_low_vram=args.allow_low_vram_headroom
-        )
-
-    model_id = args.model or (boot_info.get("model") or {}).get("model_id") or "default"
-    manifest["model_id"] = model_id
-    spec_mode = (boot_info.get("model") or {}).get("speculative_mode") or "none"
+    boot_info, model_id = await _external_target(client, args, manifest)
+    manifest["vram_checks"]["external"] = check_vram_headroom(
+        boot_info, allow_low_vram=args.allow_low_vram_headroom
+    )
+    spec_mode = reference_engine(boot_info)["model"]["speculative"]["mode"]
     mode_lbl = "spec" if spec_mode != "none" else "none"
     norm_r = args.norm_tokens_per_step if args.norm_tokens_per_step > 0 else None
 
@@ -414,7 +420,7 @@ async def _run_workstation_managed(
             manifest["vram_checks"]["none"] = check_vram_headroom(
                 srv.boot_info, allow_low_vram=args.allow_low_vram_headroom
             )
-            model_id = args.model or (srv.boot_info.get("model") or {}).get("model_id") or "default"
+            model_id = args.model or srv.boot_info["model"]["model_id"]
             manifest["model_id"] = model_id
             client = AsyncHttpClient(srv.base_url, timeout_s=args.request_timeout_s)
 
@@ -469,7 +475,7 @@ async def _run_workstation_managed(
             manifest["vram_checks"]["step_spec"] = check_vram_headroom(
                 srv.boot_info, allow_low_vram=args.allow_low_vram_headroom
             )
-            model_id = args.model or (srv.boot_info.get("model") or {}).get("model_id") or "default"
+            model_id = args.model or srv.boot_info["model"]["model_id"]
             manifest["model_id"] = model_id
             client = AsyncHttpClient(srv.base_url, timeout_s=args.request_timeout_s)
 
@@ -513,7 +519,7 @@ async def _run_workstation_managed(
             manifest["vram_checks"]["agentic"] = check_vram_headroom(
                 srv.boot_info, allow_low_vram=args.allow_low_vram_headroom
             )
-            model_id = args.model or (srv.boot_info.get("model") or {}).get("model_id") or "default"
+            model_id = args.model or srv.boot_info["model"]["model_id"]
             manifest["model_id"] = model_id
             client = AsyncHttpClient(srv.base_url, timeout_s=args.request_timeout_s)
 
@@ -552,7 +558,7 @@ async def _run_workstation_managed(
             manifest["vram_checks"]["peak"] = check_vram_headroom(
                 srv.boot_info, allow_low_vram=args.allow_low_vram_headroom
             )
-            model_id = args.model or (srv.boot_info.get("model") or {}).get("model_id") or "default"
+            model_id = args.model or srv.boot_info["model"]["model_id"]
             manifest["model_id"] = model_id
             client = AsyncHttpClient(srv.base_url, timeout_s=args.request_timeout_s)
 
@@ -593,20 +599,15 @@ async def _run_sla_external(
     manifest: dict[str, Any],
 ) -> dict[str, Any]:
     if not args.url:
-        raise ValueError("--track sla requires --url <http://host:port> pointing to a running Prefill, Decode, or Router endpoint")
+        raise ValueError("--track sla requires --url <http://host:port> pointing to a unified server or router")
     client = AsyncHttpClient(args.url, timeout_s=args.request_timeout_s)
-    info_resp = await client.get_json("/v1/system/info", timeout_s=15.0)
-    boot_info = info_resp.data if (info_resp.status == 200 and isinstance(info_resp.data, dict)) else {}
-    manifest["boot_reports"]["external"] = boot_info
-
-    model_id = args.model or (boot_info.get("model") or {}).get("model_id") or "default"
-    manifest["model_id"] = model_id
-    _, dp_size, pp_size = _topology_dims(boot_info)
+    boot_info, model_id = await _external_target(client, args, manifest)
     norm_r = args.norm_tokens_per_step if args.norm_tokens_per_step > 0 else 3.2
     sla_tpot = args.sla_tpot_ms if args.sla_tpot_ms > 0 else None
 
     suites_data: dict[str, Any] = {}
     if "sla_prefill" in suites_req:
+        _, _, pp_size = _topology_dims(boot_info, "prefill")
         cases: list[tuple[int, float, int]] = []
         hit_concs = _parse_int_csv(args.sla_prefill_hit_concurrencies)
         for c in hit_concs:
@@ -634,6 +635,7 @@ async def _run_sla_external(
         if args.sla_decode_concurrencies.strip():
             ccs = _parse_int_csv(args.sla_decode_concurrencies)
         else:
+            _, dp_size, _ = _topology_dims(boot_info)
             local_bs = _parse_int_csv(args.sla_local_batches)
             ccs = [b * dp_size for b in local_bs]
         suites_data["sla_decode"] = await run_sla_decode_suite(

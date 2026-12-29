@@ -5,7 +5,7 @@ NInfer divides performance evaluation into three orthogonal layers:
 1. **Layer 1 — Op & Comm Microbenchmarks** (`bench/ops/`, `bench/comm/`): Kernel roofline and collective latency.
    - [Linear cost calibration](#linear-cost-calibration) uses `gen_linear_suites.py` and `calibrate_linear.py`.
 2. **Layer 2 — Engine Direct Benchmark** (`apps/ninfer-bench`): In-process `EngineRuntime` micro-harness with synthetic token sweeps, `--prefix-hit-ratio`, and `--profile-measured` (`cudaProfilerStart/Stop` + NVTX) for `nsys`.
-3. **Layer 3 — Native End-to-End Serving Benchmark** (`tools/bench/serve/`): Pure Python standard-library dual-track suite (`--track workstation` and `--track sla`) targeting `ninfer-serve` and `ninfer-router` via native HTTP/SSE APIs (`GET /v1/system/info`, `GET /stats`, `POST /v1/responses/input_tokens`, and `X-NInfer-Metrics: 1`). Zero log scraping, zero third-party dependencies, automatic pure-stdlib SVG chart generation.
+3. **Layer 3 — Native end-to-end serving benchmark** (`tools/bench/serve/`) uses the Python standard library to drive `ninfer-serve` or `ninfer-router` over HTTP/SSE. Both tracks use `GET /obs/info`, `GET /obs/snapshot`, `POST /v1/responses/input_tokens` and `X-NInfer-Metrics: 1`. The suite generates SVG charts from measured data.
 
 See [docs/performance/methodology.md](../../docs/performance/methodology.md) for the complete evaluation methodology and reporting invariants.
 
@@ -49,21 +49,21 @@ python3 -m tools.bench.serve --track workstation --profile dev \
 
 ### Track B — Cluster / Business SLA Mode (`--track sla`, `--url` required)
 
-Evaluate dedicated Prefill (`PP`) and Decode (`DP + EP + VTP`, fixed-`K` speculative) pools independently:
+Use a unified Serve endpoint or route through the cluster gateway. Dedicated Prefill and Decode workers accept generation through Mux. On a multi-model router, pass `--model ID` to select the workload. The harness counts ranks, replicas and capacity by stage for the selected model. Unified workers participate in both stages. The deployment table identifies the reference worker used for device and model details.
 
 ```bash
 # Prefill pool (110K @ 0.93 prefix hit + cold 8K/32K/110K)
 python3 -m tools.bench.serve --track sla --suite sla_prefill \
-  --url http://127.0.0.1:8000 --sla-isl 112640 --sla-prefill-hit-ratio 0.93
+  --url http://127.0.0.1:8080 --sla-isl 112640 --sla-prefill-hit-ratio 0.93
 
 # Decode pool (DP-aligned local batches + normalized TPOT SLA gate + *-sla.svg)
 python3 -m tools.bench.serve --track sla --suite sla_decode \
-  --url http://127.0.0.1:8001 --sla-isl 112640 \
+  --url http://127.0.0.1:8080 --sla-isl 112640 \
   --sla-local-batches 4,8,16,24,32 --norm-tokens-per-step 3.2 --sla-tpot-ms 20.0
 
 # Online EPLB domain drift (real code -> math shift)
 python3 -m tools.bench.serve --track sla --suite sla_drift \
-  --url http://127.0.0.1:8001 --drift-concurrency 64 --norm-tokens-per-step 3.2
+  --url http://127.0.0.1:8080 --drift-concurrency 64 --norm-tokens-per-step 3.2
 ```
 
 ### Regenerate SVG Charts Standalone & Run Unit Tests (Pure CPU)
@@ -92,22 +92,24 @@ python3 -m unittest -v tools/bench/serve/test_serve_bench.py
 
 Every run writes a self-contained directory under `--out-dir` (or `--run-dir`):
 
-- `manifest.json`: Full CLI, track/profile, git commit/dirty state, pre-run `nvidia-smi` snapshot, under-load GPU telemetry summary (`min/median/max` SM/memory clock, temperature, power), server commands, VRAM guard checks, and raw `GET /v1/system/info` BootReports.
-- `results.json` (`schema_version: 3`): Suite summaries, `/stats` deltas (with DP bucket match metadata), top-level `anomalies`, quality audit totals, chart list, and per-request raw records.
+- `manifest.json` records the CLI, track and profile, source revision, server commands, available device telemetry and memory checks. `boot_reports` stores full engine inventories. For a router, the harness enriches the selected workers in `GET /obs/info` with their full `workers[].info` inventories.
+- `results.json` contains suite summaries, `/obs/snapshot` deltas with batch matching metadata, anomalies, quality audits, chart names and per-request records.
 - `report.md`: Structured Markdown report leading with **Anomalies & Warnings**, hardware/deployment telemetry, per-suite tables, break-even or SLA status, and completion/quality audit outcomes.
 - `<chart-prefix>-{context,decode,sla}.svg`: Pure-stdlib vector charts (disable with `--charts 0`).
 - `server_<group>.log`: Raw `ninfer-serve` stdout/stderr logs in managed mode (`none`, `step_spec`, `agentic`, `peak`).
 
 ## Measurement and report conventions
 
-`ninfer-bench` uses `--warmup 0|1|true|false` for startup and `--warmup-rounds N` for unmeasured rounds per point. A positive `--prefix-hit-ratio` requires prefix caching. The direct JSON and CSV reports share the same point summaries. JSON schema 2 also includes raw repeats and the boot report.
+`ninfer-bench` uses `--warmup 0|1|true|false` for startup and `--warmup-rounds N` for unmeasured rounds per point. A positive `--prefix-hit-ratio` requires prefix caching. The direct JSON and CSV reports share the same point summaries. JSON includes the build `version`, engine inventory under `info` and raw `points[].repeats[]`. With `--step-timing`, points and measured repeats include `step_timing`. Rank activity skew (`gpu_skew_ms`) is reported under `step_timing.gpu_skew` as `mean_ms`, `p50_ms` and `p95_ms`.
 
 * `prefill_tokens_per_second` in the direct benchmark uses computed tokens and the union of prefill time intervals. Each `step_latency_*` sample measures submit-to-commit time for one pure, unpreempted decode or verify step with exactly B active rows. `step_latency_samples` counts these observations.
-* `steady_decode_tokens_per_second` and `steady_cadence_ms` use commit-to-commit intervals between consecutive qualifying steps at `B`. One such step provides a latency sample but no interval. Serving `aggregate_decode_tokens_per_second` divides committed decode tokens by the entire wave duration, including prefill. Serving step latency uses the exact matching global `/stats` batch bucket (`CC`), never silently substituting a smaller transient bucket. Serving `peak_kv_utilization` is the server lifetime peak at the end of the wave.
+* `steady_decode_tokens_per_second` and `steady_cadence_ms` use commit-to-commit intervals between consecutive qualifying steps at `B`. One such step provides a latency sample but no interval. Serving `aggregate_decode_tokens_per_second` divides committed decode tokens by the entire wave duration, including prefill. Serving step latency uses the exact `steps.decode_by_batch` entry for `CC` from drained `/obs/snapshot` samples. The average batch is the delta of `scheduling.decode_row_rounds` divided by the delta of `scheduling.decode_steps`. Serving `lifetime_max_pressure_ratio` reports the highest lifetime device pressure among measured workers at the end of the wave. The router’s `cluster_totals.peak_pressure_ratio` instead compares current worker pressures.
+* Router rollups are asynchronous. The harness reads healthy workers’ full snapshots over `/obs/workers/{id}/snapshot` at idle boundaries. It sums their counters and only uses an exact batch bucket when one decode-capable worker supplies it. Multiple decode engines have independent step clocks.
 * Normalized decode metrics (`norm_decode_tokens_per_second = CC * R * 1000 / cadence_ms`, `norm_tpot_ms = cadence_ms / R`, with `R = --norm-tokens-per-step` and fallback to `step_latency_mean_ms` when no steady interval exists) decouple engine step speed from workload acceptance variance on fixed-`K` runs (`--spec-adaptive 0`).
 * Direct point summaries average available repeat values, including per-repeat percentiles. Preemptions are summed. `speculative_acceptance_rate_mean` weights each repeat (direct) or request (serving) with drafts equally. `overall_speculative_acceptance_rate` (direct point) and `wave_speculative_acceptance_rate` (serving wave) divide total accepted drafts by total drafted tokens.
 * Serving `*_stddev` is the sample standard deviation (denominator N − 1), available for two or more observations. A measured zero remains zero. Missing means, percentiles, standard deviations, steady rates, cadence and acceptance ratios use JSON `null`, empty CSV cells and a dash in tables. Raw counters remain numeric.
-* The schema 3 boot report uses `model.ngram_placement` and `model.prefix_cache`. Model load and warmup describe rank 0, with graph count in `warmup_graphs_captured` and milliseconds in `startup_timings_ms`. The loader timer excludes the distributed barrier and warmup. `total_boot` includes distributed coordination.
+* The engine inventory exposes `model.ngram.placement`, `model.features.prefix_cache`, `model.speculative`, `model.limits` and `capacity`. The memory guard uses `ranks[0].unified_memory` and `ranks[0].memory.device_free_post_boot_bytes`. Startup timings include `model_load_rank0`, `warmup_total_rank0` and `total_boot` in `startup_timings_ms`. Each rank reports `warmup_graphs_captured`.
+* Per-request `ninfer_metrics` carries token, speculative and scheduling counters directly. The suite computes rates from `computed_prefill_tokens` and `committed_decode_tokens` over the corresponding stages in `timings_ms`.
 
 ## Linear cost calibration
 

@@ -1,4 +1,4 @@
-"""Server lifecycle manager, VRAM guard, runtime GPU telemetry, and exact /stats delta."""
+"""Server lifecycle manager, VRAM guard, runtime GPU telemetry, and observability snapshots."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ import socket
 import statistics
 import subprocess
 import time
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -219,16 +220,76 @@ class GpuTelemetrySampler:
         }
 
 
+async def _observation(client: AsyncHttpClient, path: str) -> dict[str, Any]:
+    resp = await client.get_json(path, timeout_s=10.0)
+    if resp.status != 200 or not isinstance(resp.data, dict):
+        raise RuntimeError(f"GET {path} failed ({resp.status}): {resp.error or resp.body_text[:200]}")
+    return resp.data
+
+
+async def fetch_service_info(
+    client: AsyncHttpClient, model_id: str | None = None
+) -> dict[str, Any]:
+    """Keep the router inventory and attach full inventories for the selected model."""
+    info = await _observation(client, "/obs/info")
+    if "workers" not in info:
+        return info
+
+    # Hello contains only a summary. Limits, startup timings and rank memory need a drill-down.
+    target = model_id or info.get("configured_model_id")
+    selected = []
+    for worker in info["workers"]:
+        if not worker.get("connected", True) or not worker.get("hello_received", True):
+            continue
+        embedded = worker.get("info") or {}
+        advertised = worker.get("model_id") or embedded.get("model", {}).get("model_id")
+        if not target:
+            target = advertised
+        if advertised == target:
+            selected.append(worker)
+    if not selected:
+        raise RuntimeError(f"No connected worker for {target or 'any model'} in /obs/info")
+
+    async def attach(worker: dict[str, Any]) -> None:
+        if not worker.get("info"):
+            worker["info"] = await _observation(client, f"/obs/workers/{worker['instance_id']}/info")
+
+    await asyncio.gather(*(attach(w) for w in selected))
+    info["workers"] = selected
+    return info
+
+
+def stage_engines(info: dict[str, Any], stage: str = "decode") -> list[dict[str, Any]]:
+    """A unified engine participates in both stages. Dedicated pools can differ in size."""
+    if "workers" not in info:
+        return [info]
+    engines = [w["info"] for w in info["workers"] if w.get("info")]
+    return [e for e in engines if e.get("role", "unified") in (stage, "unified")]
+
+
+def reference_engine(info: dict[str, Any]) -> dict[str, Any]:
+    engines = stage_engines(info) or stage_engines(info, "prefill")
+    return engines[0] if engines else {}
+
+
+def rank_zero(info: dict[str, Any]) -> dict[str, Any]:
+    ranks = info.get("ranks")
+    return ranks[0] if ranks else {}
+
+
 def check_vram_headroom(
     boot_info: dict[str, Any], *, allow_low_vram: bool = False
 ) -> dict[str, Any]:
-    hw = boot_info.get("hardware") or {}
-    mem = boot_info.get("memory") or {}
-    unified = bool(hw.get("unified_memory", False))
-    free_bytes = int(mem.get("device_free_post_boot_bytes", 0))
+    rank = rank_zero(reference_engine(boot_info))
+    mem = rank.get("memory") or {}
+    if "device_free_post_boot_bytes" not in mem:
+        return {"checked": False, "low_vram_headroom": None, "reason": "rank memory unavailable"}
+    unified = bool(rank.get("unified_memory", False))
+    free_bytes = int(mem["device_free_post_boot_bytes"])
     free_mib = free_bytes / (1024.0 * 1024.0)
     low_headroom = (not unified) and (free_bytes < MIN_DISCRETE_FREE_BYTES)
     status = {
+        "checked": True,
         "unified_memory": unified,
         "device_free_post_boot_bytes": free_bytes,
         "device_free_post_boot_mib": round(free_mib, 1),
@@ -243,121 +304,122 @@ def check_vram_headroom(
     return status
 
 
-def _bucket_delta(before: dict[str, Any] | None, after: dict[str, Any] | None) -> dict[str, Any]:
-    b = before or {}
-    a = after or {}
+_STEP_COUNTERS = (
+    "steps", "rows", "prefill_rows", "decode_rows", "spec_rows", "input_tokens",
+    "committed_tokens", "drafted_tokens", "accepted_tokens", "total_latency_ns",
+    "busy_cadence_ns", "steady_steps", "steady_tokens", "steady_ns",
+)
+_STEP_KINDS = ("prefill", "decode", "speculative_verify", "mixed")
 
-    def _d(key: str) -> int:
-        return max(0, int(a.get(key, 0)) - int(b.get(key, 0)))
 
-    def _ns_total(bucket: dict[str, Any], raw_key: str, mean_ms_key: str) -> int:
-        if raw_key in bucket and bucket[raw_key] is not None:
-            return int(bucket[raw_key])
-        steps_val = int(bucket.get("steps", 0))
-        mean_ms = float(bucket.get(mean_ms_key, 0.0))
-        return int(round(mean_ms * steps_val * 1e6))
+def _counter_delta(
+    before: dict[str, Any], after: dict[str, Any], keys: tuple[str, ...]
+) -> dict[str, int]:
+    delta = {key: after.get(key, 0) - before.get(key, 0) for key in keys}
+    if any(value < 0 for value in delta.values()):
+        raise RuntimeError("Observability counters reset during the benchmark wave")
+    return delta
 
-    steps = _d("steps")
-    rows = _d("rows")
-    input_tokens = _d("input_tokens")
-    committed_tokens = _d("committed_tokens")
-    drafted_tokens = _d("drafted_tokens")
-    accepted_tokens = _d("accepted_tokens")
-    total_latency_ns = max(
-        0,
-        _ns_total(a, "total_latency_ns", "latency_mean_ms")
-        - _ns_total(b, "total_latency_ns", "latency_mean_ms"),
-    )
-    busy_cadence_ns = max(
-        0,
-        _ns_total(a, "busy_cadence_ns", "cadence_ms")
-        - _ns_total(b, "busy_cadence_ns", "cadence_ms"),
-    )
-    steady_steps = _d("steady_steps")
-    steady_tokens = _d("steady_tokens")
-    steady_ns = _d("steady_ns")
 
-    step_lat_ms = (total_latency_ns / 1e6 / steps) if steps > 0 else None
-    step_cad_ms = (busy_cadence_ns / 1e6 / steps) if steps > 0 else None
-    steady_cad_ms = (steady_ns / 1e6 / steady_steps) if steady_steps > 0 else None
-
+def _step_summary(counts: dict[str, int]) -> dict[str, Any]:
+    steps = counts["steps"]
+    steady = counts["steady_steps"]
+    steady_ns = counts["steady_ns"]
+    drafted = counts["drafted_tokens"]
     return {
-        "steps": steps,
-        "rows": rows,
-        "input_tokens": input_tokens,
-        "committed_tokens": committed_tokens,
-        "drafted_tokens": drafted_tokens,
-        "accepted_tokens": accepted_tokens,
-        "total_latency_ns": total_latency_ns,
-        "busy_cadence_ns": busy_cadence_ns,
-        "step_latency_mean_ms": step_lat_ms,
-        "step_cadence_ms": step_cad_ms,
-        "steady_steps": steady_steps,
-        "steady_tokens": steady_tokens,
+        **counts,
+        "step_latency_mean_ms": counts["total_latency_ns"] / 1e6 / steps if steps else None,
+        "step_cadence_ms": counts["busy_cadence_ns"] / 1e6 / steps if steps else None,
         "steady_seconds": steady_ns / 1e9,
-        "steady_cadence_ms": steady_cad_ms,
+        "steady_cadence_ms": steady_ns / 1e6 / steady if steady else None,
         "steady_decode_tokens_per_second": (
-            (steady_tokens * 1e9 / steady_ns) if steady_ns > 0 else None
+            counts["steady_tokens"] * 1e9 / steady_ns if steady_ns else None
         ),
-        "speculative_acceptance_rate": (accepted_tokens / drafted_tokens) if drafted_tokens > 0 else None,
+        "speculative_acceptance_rate": counts["accepted_tokens"] / drafted if drafted else None,
+    }
+
+
+def _counters(snapshot: dict[str, Any]) -> dict[str, int]:
+    if "cluster_totals" in snapshot:
+        c = snapshot["cluster_totals"]
+        return {
+            **{key: c.get(key, 0) for key in (
+                "computed_prefill_tokens", "reused_prompt_tokens", "committed_decode_tokens",
+                "decode_steps", "decode_row_rounds", "preemptions", "spec_row_rounds",
+            )},
+            "speculative_drafts_proposed": c.get("spec_drafts_proposed", 0),
+            "speculative_drafts_accepted": c.get("spec_drafts_accepted", 0),
+        }
+    tokens = snapshot.get("tokens", {})
+    scheduling = snapshot.get("scheduling", {})
+    spec = snapshot.get("speculative", {})
+    return {
+        "computed_prefill_tokens": tokens.get("computed_prefill", 0),
+        "reused_prompt_tokens": tokens.get("reused_prompt", 0),
+        "committed_decode_tokens": tokens.get("committed_decode", 0),
+        "generated_total": tokens.get("generated_total", 0),
+        "decode_steps": scheduling.get("decode_steps", 0),
+        "decode_row_rounds": scheduling.get("decode_row_rounds", 0),
+        "preemptions": scheduling.get("preemptions", 0),
+        "optimistic_rollbacks": scheduling.get("optimistic_rollbacks", 0),
+        "speculative_drafts_proposed": spec.get("drafts_proposed", 0),
+        "speculative_drafts_accepted": spec.get("drafts_accepted", 0),
+        "spec_row_rounds": spec.get("spec_row_rounds", 0),
+        "fallback_steps": spec.get("fallback_steps", 0),
     }
 
 
 def compute_stats_delta(before: dict[str, Any], after: dict[str, Any]) -> dict[str, Any]:
-    """Computes exact monotonic counter deltas between two GET /stats snapshots."""
-    bt = before.get("totals") or {}
-    at = after.get("totals") or {}
+    """Diff drained /obs/snapshot counters. Derive rates only after subtraction."""
+    previous = before.get("worker_snapshots") or {"": before}
+    current = after.get("worker_snapshots") or {"": after}
+    if previous.keys() != current.keys():
+        raise RuntimeError("Worker membership changed during the benchmark wave")
 
-    def _dt(key: str) -> int:
-        return max(0, int(at.get(key, 0)) - int(bt.get(key, 0)))
+    totals: Counter[str] = Counter()
+    buckets = {kind: Counter() for kind in _STEP_KINDS}
+    decode_engines = []
+    for worker_id, end in current.items():
+        start = previous[worker_id]
+        counters = _counters(end)
+        totals.update(_counter_delta(_counters(start), counters, tuple(counters)))
+        for kind, bucket in buckets.items():
+            initial = start.get("steps", {}).get(kind, {})
+            final = end.get("steps", {}).get(kind, {})
+            bucket.update(_counter_delta(initial, final, _STEP_COUNTERS))
+        if end.get("instance", {}).get("role") != "prefill":
+            decode_engines.append((start, end))
 
-    bs = before.get("steps") or {}
-    as_ = after.get("steps") or {}
+    # Batch indices are global within one engine, never across independent decode engines.
+    by_batch = {}
+    if len(decode_engines) == 1:
+        start, end = decode_engines[0]
+        baseline = {b["batch"]: b for b in start.get("steps", {}).get("decode_by_batch", [])}
+        for bucket in end.get("steps", {}).get("decode_by_batch", []):
+            batch = bucket["batch"]
+            delta = _counter_delta(baseline.get(batch, {}), bucket, _STEP_COUNTERS)
+            if delta["steps"] > 0:
+                by_batch[str(batch)] = _step_summary(delta)
 
-    before_by_b = {
-        int(item["batch"]): item for item in (bs.get("decode_by_batch") or []) if "batch" in item
-    }
-    after_by_b = {
-        int(item["batch"]): item for item in (as_.get("decode_by_batch") or []) if "batch" in item
-    }
-    by_batch: dict[str, dict[str, Any]] = {}
-    for batch_sz in sorted(after_by_b.keys()):
-        delta = _bucket_delta(before_by_b.get(batch_sz), after_by_b[batch_sz])
-        if delta["steps"] > 0:
-            by_batch[str(batch_sz)] = delta
-
-    drafted = _dt("speculative_drafts_proposed")
-    accepted = _dt("speculative_drafts_accepted")
-    computed_prefill = _dt("computed_prefill_tokens")
-    reused_prompt = _dt("reused_prompt_tokens")
-    committed_decode = _dt("committed_decode_tokens")
-    decode_rounds = _dt("decode_rounds")
-    decode_row_rounds = _dt("decode_row_rounds")
-
-    amem = after.get("memory") or {}
+    drafted = totals["speculative_drafts_proposed"]
+    steps = totals["decode_steps"]
+    # Router peak_pressure_ratio is the highest current pressure among connected workers.
+    # Lifetime maxima are only available on the engines themselves.
+    peaks = [end.get("context", {}).get("device", {}).get("lifetime_max_pressure_ratio")
+             for end in current.values()]
     return {
         "totals": {
-            "computed_prefill_tokens": computed_prefill,
-            "reused_prompt_tokens": reused_prompt,
-            "committed_decode_tokens": committed_decode,
-            "decode_rounds": decode_rounds,
-            "decode_row_rounds": decode_row_rounds,
-            "speculative_drafts_proposed": drafted,
-            "speculative_drafts_accepted": accepted,
-            "speculative_acceptance_rate": (accepted / drafted) if drafted > 0 else None,
-            "preemptions": _dt("preemptions"),
-            "optimistic_rollbacks": _dt("optimistic_rollbacks"),
-            "average_batch": (decode_row_rounds / decode_rounds) if decode_rounds > 0 else None,
+            **totals,
+            "speculative_acceptance_rate": (
+                totals["speculative_drafts_accepted"] / drafted if drafted else None
+            ),
+            "average_batch": totals["decode_row_rounds"] / steps if steps else None,
         },
         "steps": {
-            "prefill": _bucket_delta(bs.get("prefill"), as_.get("prefill")),
-            "decode": _bucket_delta(bs.get("decode"), as_.get("decode")),
-            "speculative_verify": _bucket_delta(
-                bs.get("speculative_verify"), as_.get("speculative_verify")
-            ),
+            **{kind: _step_summary(counts) for kind, counts in buckets.items()},
             "decode_by_batch": by_batch,
         },
-        "peak_kv_utilization": float(amem.get("peak_kv_utilization", 0.0)),
+        "lifetime_max_pressure_ratio": max(peaks) if None not in peaks else None,
     }
 
 
@@ -367,7 +429,7 @@ def resolve_batch_bucket(
     *,
     dp_size: int = 1,
 ) -> tuple[dict[str, Any], int | None, str]:
-    """Resolves the exact global full-batch decode bucket from GET /stats decode_by_batch.
+    """Resolves the exact global full-batch decode bucket from /obs/snapshot steps.decode_by_batch.
 
     ninfer-serve's StepMetricsTable always indexes decode_by_batch by global active decode
     rows across all replicas (CC). Returns ``(bucket_dict, matched_batch_int, match_kind)``
@@ -410,20 +472,30 @@ def compute_normalized_decode(
     }
 
 
-async def wait_server_drained(client: AsyncHttpClient, timeout_s: float = 30.0) -> dict[str, Any]:
+async def wait_server_drained(
+    client: AsyncHttpClient, timeout_s: float = 30.0, *, model_id: str | None = None
+) -> dict[str, Any]:
     deadline = time.monotonic() + timeout_s
-    last_stats: dict[str, Any] = {}
     while time.monotonic() < deadline:
-        resp = await client.get_json("/stats", timeout_s=10.0)
-        if resp.status == 200 and isinstance(resp.data, dict):
-            last_stats = resp.data
-            reqs = resp.data.get("requests") or {}
-            active = int(reqs.get("active", 0))
-            queued = int(reqs.get("queued", 0))
-            if active == 0 and queued == 0:
-                return last_stats
+        snapshot = await _observation(client, "/obs/snapshot")
+        requests = snapshot["requests"]
+        if not requests["active"] and not requests["queued"]:
+            # Router rollups arrive asynchronously. Read idle engines at the measurement
+            # boundaries for exact counters and full step buckets, outside timed intervals.
+            workers = [
+                w["instance_id"] for w in snapshot.get("workers", [])
+                if w.get("healthy") and (not model_id or w.get("model_id") == model_id)
+            ]
+            if not workers:
+                return snapshot
+            details = await asyncio.gather(*(
+                _observation(client, f"/obs/workers/{worker}/snapshot") for worker in workers
+            ))
+            if all(not s["requests"]["active"] and not s["requests"]["queued"] for s in details):
+                snapshot["worker_snapshots"] = dict(zip(workers, details))
+                return snapshot
         await asyncio.sleep(0.05)
-    return last_stats
+    raise TimeoutError(f"Server did not drain within {timeout_s:g}s")
 
 
 class ManagedServer:
@@ -473,9 +545,7 @@ class ManagedServer:
                     )
                 resp = await client.get_json("/health", timeout_s=2.0)
                 if resp.status == 200:
-                    info = await client.get_json("/v1/system/info", timeout_s=5.0)
-                    if info.status == 200 and isinstance(info.data, dict):
-                        self.boot_info = info.data
+                    self.boot_info = await fetch_service_info(client)
                     return self
                 await asyncio.sleep(0.25)
             tail = self._read_log_tail()

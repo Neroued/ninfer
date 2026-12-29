@@ -13,7 +13,7 @@ from typing import Any
 from tools.bench.serve import SCHEMA_VERSION
 from tools.bench.serve.charts import main as charts_main
 from tools.bench.serve.cli import _build_serve_cmd, build_arg_parser, run_cli_async
-from tools.bench.serve.http_client import ChatStreamResult
+from tools.bench.serve.http_client import AsyncHttpClient, ChatStreamResult
 from tools.bench.serve.quality import (
     audit_stream_result,
     check_json_object,
@@ -27,6 +27,7 @@ from tools.bench.serve.server import (
     compute_stats_delta,
     resolve_batch_bucket,
 )
+from tools.bench.serve.suites_common import _build_record, _capacity_limits, _topology_dims
 from tools.bench.serve.suites_workstation import compute_step_overhead_comparison
 
 
@@ -46,7 +47,11 @@ class _MockNInferServer:
         draft_tokens: int = 7,
         speculative_adaptive: bool = False,
         enable_prefix_cache: bool = True,
+        router: bool = False,
+        messages_sse: bool = False,
     ) -> None:
+        self.router = router
+        self.messages_sse = messages_sse
         self.speculative_mode = speculative_mode
         self.draft_tokens = draft_tokens if speculative_mode != "none" else 0
         self.speculative_adaptive = speculative_adaptive
@@ -65,7 +70,9 @@ class _MockNInferServer:
             "computed_prefill_tokens": 0,
             "reused_prompt_tokens": 0,
             "committed_decode_tokens": 0,
-            "decode_rounds": 0,
+            "decode_steps": 0,
+            "generated_total": 0,
+            "spec_row_rounds": 0,
             "decode_row_rounds": 0,
             "speculative_drafts_proposed": 0,
             "speculative_drafts_accepted": 0,
@@ -167,10 +174,37 @@ class _MockNInferServer:
 
             if method == "GET" and path == "/health":
                 await self._send_json(writer, 200, {"status": "ok"})
-            elif method == "GET" and path == "/v1/system/info":
-                await self._send_json(writer, 200, self._boot_report())
-            elif method == "GET" and path == "/stats":
-                await self._send_json(writer, 200, self._stats_payload())
+            elif method == "GET" and path == "/obs/info":
+                info = self._instance_info()
+                if self.router:
+                    info = {
+                        "service": "router",
+                        "version": info["version"],
+                        "workers": [{
+                            "instance_id": info["instance_id"], "role": "unified",
+                            "model_id": info["model"]["model_id"], "connected": True,
+                            "hello_received": True, "topology": info["topology"],
+                            "features": {"speculative_mode": self.speculative_mode},
+                        }],
+                    }
+                await self._send_json(writer, 200, info)
+            elif method == "GET" and path == "/obs/snapshot":
+                snapshot = self._snapshot()
+                if self.router:
+                    snapshot = {
+                        "service": "router",
+                        "requests": snapshot["requests"],
+                        "workers": [
+                            {"instance_id": "unrelated", "healthy": True, "model_id": "other"},
+                            {"instance_id": "mock-0", "healthy": True, "model_id": "mock-model"},
+                        ],
+                        "cluster_totals": {"peak_pressure_ratio": 0.3, "decode_steps": 0},
+                    }
+                await self._send_json(writer, 200, snapshot)
+            elif self.router and method == "GET" and path == "/obs/workers/mock-0/info":
+                await self._send_json(writer, 200, self._instance_info())
+            elif self.router and method == "GET" and path == "/obs/workers/mock-0/snapshot":
+                await self._send_json(writer, 200, self._snapshot())
             elif method == "POST" and path == "/v1/responses/input_tokens":
                 msgs = payload.get("input") or []
                 toks = self._estimate_tokens(msgs if isinstance(msgs, list) else [])
@@ -189,63 +223,61 @@ class _MockNInferServer:
             except Exception:
                 pass
 
-    def _boot_report(self) -> dict[str, Any]:
+    def _instance_info(self) -> dict[str, Any]:
         return {
-            "schema_version": 3,
+            "service": "serve",
             "version": "1.0.0-test",
             "binary": "ninfer-serve",
             "instance_id": "mock-0",
             "role": "unified",
-            "listen_host": "127.0.0.1",
             "listen_port": self.port,
-            "hardware": {
-                "device_id": 0,
-                "device_name": "Mock GPU",
-                "compute_capability": "12.0",
-                "unified_memory": False,
-                "rdma_hca_count": 0,
-                "comm_backend": "noop",
-            },
             "topology": {
-                "world_size": self.world_size,
-                "tp_size": 1,
-                "pp_size": self.pp_size,
-                "dp_size": self.dp_size,
-                "cp_size": 1,
-                "ep_size": self.dp_size,
-                "etp_size": 1,
+                "world_size": self.world_size, "tp": 1, "pp": self.pp_size, "dp": self.dp_size,
+                "kv_cp": 1, "ep": self.dp_size, "etp": 1,
             },
             "model": {
-                "model_id": "mock-qwen4",
-                "architecture": "qwen4",
+                "model_id": "mock-model",
+                "architecture": "test",
                 "kv_quant": "fp8",
                 "linear_state_dtype": "fp32",
-                "ngram_placement": "device",
-                "speculative_mode": self.speculative_mode,
-                "draft_tokens": self.draft_tokens,
-                "proposal_head": "main" if self.speculative_mode != "none" else "none",
-                "speculative_adaptive": self.speculative_adaptive,
-                "graph_enabled": True,
-                "graph_buckets": [1, 2, 4, 8, 16, 32],
-                "overlap_enabled": True,
-                "prefix_cache": self.enable_prefix_cache,
-                "max_batch_size": self.max_batch_per_rank,
-                "max_context_tokens": self.max_context,
-                "prefill_chunk_tokens": 4096,
+                "ngram": {"placement": "device", "format": "none"},
+                "speculative": {
+                    "mode": self.speculative_mode,
+                    "draft_tokens": self.draft_tokens,
+                    "proposal_head": "main" if self.speculative_mode != "none" else "none",
+                    "adaptive": self.speculative_adaptive,
+                },
+                "graph": {"enabled": True, "buckets": [1, 2, 4, 8, 16, 32]},
+                "features": {"overlap": True, "prefix_cache": self.enable_prefix_cache},
+                "limits": {
+                    "max_batch_size_per_replica": self.max_batch_per_rank,
+                    "max_batch_size_total": self.max_batch_per_rank * self.dp_size,
+                    "max_context_tokens": self.max_context,
+                    "prefill_chunk_tokens": 4096,
+                },
             },
-            "model_startup_scope": "rank0",
-            "startup_timings_ms": {"model_load": 10.0, "warmup_total": 8.0},
-            "warmup_graphs_captured": 6,
-            "memory": {
-                "device_total_bytes": 32 * 1024**3,
-                "device_weights_bytes": 20 * 1024**3,
-                "device_arena_bytes": 8 * 1024**3,
-                "device_free_post_boot_bytes": 2 * 1024**3,
-                "kv_capacity_tokens_peak": self.kv_peak,
+            "startup_timings_ms": {"model_load_rank0": 10.0, "warmup_total_rank0": 8.0, "total_boot": 20.0},
+            "capacity": {
+                "kv_tokens_per_replica_peak": self.kv_peak,
+                "kv_tokens_total_peak": self.kv_peak * self.dp_size,
+                "kv_tokens_total_at_max_batch": (self.kv_peak - 128) * self.dp_size,
             },
+            "ranks": [{
+                "rank": rank,
+                "device_name": "Mock device",
+                "unified_memory": False,
+                "comm_backend": "noop",
+                "warmup_graphs_captured": 6,
+                "memory": {
+                    "device_total_bytes": 32 * 1024**3,
+                    "device_weights_bytes": 20 * 1024**3,
+                    "device_arena_bytes": 8 * 1024**3,
+                    "device_free_post_boot_bytes": 2 * 1024**3,
+                },
+            } for rank in range(self.world_size)],
         }
 
-    def _stats_payload(self) -> dict[str, Any]:
+    def _snapshot(self) -> dict[str, Any]:
         by_b = []
         for b, st in sorted(self.steps_by_batch.items()):
             steps = st["steps"]
@@ -273,14 +305,30 @@ class _MockNInferServer:
                 }
             )
         return {
-            "schema_version": 3,
+            "service": "serve",
+            "instance": {"id": "mock-0", "role": "unified"},
             "requests": {"active": self._active, "queued": 0, "completed": self.request_count},
-            "memory": {"peak_kv_utilization": 0.25},
-            "totals": dict(self.totals),
+            "context": {"device": {"pressure_ratio": 0.1, "lifetime_max_pressure_ratio": 0.25}},
+            "tokens": {
+                "computed_prefill": self.totals["computed_prefill_tokens"],
+                "reused_prompt": self.totals["reused_prompt_tokens"],
+                "committed_decode": self.totals["committed_decode_tokens"],
+                "generated_total": self.totals["generated_total"],
+            },
+            "scheduling": {key: self.totals[key] for key in (
+                "decode_steps", "decode_row_rounds", "preemptions", "optimistic_rollbacks"
+            )},
+            "speculative": {
+                "drafts_proposed": self.totals["speculative_drafts_proposed"],
+                "drafts_accepted": self.totals["speculative_drafts_accepted"],
+                "spec_row_rounds": self.totals["spec_row_rounds"],
+                "fallback_steps": 0,
+            },
             "steps": {
                 "prefill": {"steps": self.request_count, "rows": self.request_count},
                 "decode": {"steps": 0, "rows": 0},
                 "speculative_verify": {"steps": sum(v["steps"] for v in self.steps_by_batch.values())},
+                "mixed": {"steps": 0, "prefill_rows": 0, "decode_rows": 0},
                 "decode_by_batch": by_b,
             },
         }
@@ -374,7 +422,9 @@ class _MockNInferServer:
             self.totals["computed_prefill_tokens"] += computed_toks
             self.totals["reused_prompt_tokens"] += cached_toks
             self.totals["committed_decode_tokens"] += committed
-            self.totals["decode_rounds"] += rounds
+            self.totals["decode_steps"] += rounds
+            self.totals["generated_total"] += comp_toks
+            self.totals["spec_row_rounds"] += spec_rounds * batch_now
             self.totals["decode_row_rounds"] += rounds * batch_now
             self.totals["speculative_drafts_proposed"] += drafted
             self.totals["speculative_drafts_accepted"] += accepted
@@ -419,68 +469,75 @@ class _MockNInferServer:
             writer.write(hdr)
 
             def _send_sse(obj: dict[str, Any] | str) -> None:
-                data = (f"data: {obj}\n\n" if isinstance(obj, str) else f"data: {json.dumps(obj)}\n\n").encode("utf-8")
+                event = f"event: {obj['type']}\n" if isinstance(obj, dict) and "type" in obj else ""
+                payload = obj if isinstance(obj, str) else json.dumps(obj)
+                data = f"{event}data: {payload}\n\n".encode("utf-8")
                 writer.write(f"{len(data):x}\r\n".encode("latin-1") + data + b"\r\n")
 
-            if reasoning:
-                _send_sse({"choices": [{"index": 0, "delta": {"reasoning_content": reasoning}, "finish_reason": None}]})
-            if tool_calls:
-                _send_sse({"choices": [{"index": 0, "delta": {"tool_calls": tool_calls}, "finish_reason": None}]})
-            elif content:
-                mid = max(1, len(content) // 2)
-                _send_sse({"choices": [{"index": 0, "delta": {"content": content[:mid]}, "finish_reason": None}]})
-                if len(content) > 1:
-                    _send_sse({"choices": [{"index": 0, "delta": {"content": content[mid:]}, "finish_reason": None}]})
-
-            _send_sse({"choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]})
-
-            final_chunk: dict[str, Any] = {
-                "choices": [],
-                "usage": {
-                    "prompt_tokens": prompt_toks,
-                    "completion_tokens": comp_toks,
-                    "total_tokens": prompt_toks + comp_toks,
+            metrics = {
+                "request_id": self.request_count,
+                "finish_reason": finish_reason,
+                "route_mode": "direct" if self.router else "local",
+                "prefill_instance_id": "mock-0",
+                "decode_instance_id": "mock-0",
+                "timings_ms": {
+                    "preprocess": 0.5,
+                    "queue": 0.2,
+                    "pd_transfer": 0.0,
+                    "prefill": 12.0,
+                    "ttft": 13.0,
+                    "decode": 25.0 if committed > 0 else 0.0,
+                    "e2e": 38.0 if committed > 0 else 13.5,
+                    "tpot": (25.0 / committed) if committed > 0 else 0.0,
                 },
+                "prompt_tokens": prompt_toks,
+                "cached_prompt_tokens": cached_toks,
+                "computed_prefill_tokens": computed_toks,
+                "completion_tokens": comp_toks,
+                "reasoning_tokens": reas_toks,
+                "committed_decode_tokens": committed,
+                "decode_rounds": rounds,
+                "speculative_rounds": spec_rounds,
+                "drafted_tokens": drafted,
+                "accepted_tokens": accepted,
+                "fallback_steps": 0,
+                "acceptance_rate": accepted / drafted if drafted else 0.0,
+                "tokens_per_round": 1.0 + accepted / spec_rounds if spec_rounds else 1.0,
+                "preemptions": 0,
+                "host_restores": 0,
             }
-            if headers.get("x-ninfer-metrics") == "1":
-                final_chunk["ninfer_metrics"] = {
-                    "request_id": self.request_count,
-                    "finish_reason": finish_reason,
-                    "timings_ms": {
-                        "preprocess": 0.5,
-                        "queue": 0.2,
-                        "pd_transfer": 0.0,
-                        "prefill": 12.0,
-                        "ttft": 13.0,
-                        "decode": 25.0 if committed > 0 else 0.0,
-                        "e2e": 38.0 if committed > 0 else 13.5,
-                        "tpot": (25.0 / committed) if committed > 0 else 0.0,
+            extra = {"ninfer_metrics": metrics} if headers.get("x-ninfer-metrics") == "1" else {}
+            if self.messages_sse:
+                _send_sse({"type": "message_start", "message": {"role": "assistant"}})
+                _send_sse({"type": "content_block_delta", "delta": {"type": "text_delta", "text": content}})
+                _send_sse({
+                    "type": "message_delta",
+                    "delta": {"stop_reason": "end_turn", "stop_sequence": None},
+                    "usage": {"output_tokens": comp_toks},
+                    **extra,
+                })
+                _send_sse({"type": "message_stop"})
+            else:
+                if reasoning:
+                    _send_sse({"choices": [{"index": 0, "delta": {"reasoning_content": reasoning}, "finish_reason": None}]})
+                if tool_calls:
+                    _send_sse({"choices": [{"index": 0, "delta": {"tool_calls": tool_calls}, "finish_reason": None}]})
+                elif content:
+                    mid = max(1, len(content) // 2)
+                    _send_sse({"choices": [{"index": 0, "delta": {"content": content[:mid]}, "finish_reason": None}]})
+                    if len(content) > 1:
+                        _send_sse({"choices": [{"index": 0, "delta": {"content": content[mid:]}, "finish_reason": None}]})
+                _send_sse({"choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}]})
+                _send_sse({
+                    "choices": [],
+                    "usage": {
+                        "prompt_tokens": prompt_toks,
+                        "completion_tokens": comp_toks,
+                        "total_tokens": prompt_toks + comp_toks,
                     },
-                    "tokens": {
-                        "prompt": prompt_toks,
-                        "cached_prompt": cached_toks,
-                        "computed_prefill": computed_toks,
-                        "completion": comp_toks,
-                        "reasoning": reas_toks,
-                        "committed_decode": committed,
-                    },
-                    "rates": {
-                        "prefill_tokens_per_second": computed_toks * 1000.0 / 12.0,
-                        "decode_tokens_per_second": (committed * 1000.0 / 25.0) if committed > 0 else 0.0,
-                    },
-                    "speculative": {
-                        "decode_rounds": rounds,
-                        "speculative_rounds": spec_rounds,
-                        "drafted_tokens": drafted,
-                        "accepted_tokens": accepted,
-                        "fallback_steps": 0,
-                        "acceptance_rate": accepted / drafted if drafted else 0.0,
-                        "tokens_per_round": 1.0 + accepted / spec_rounds if spec_rounds else 1.0,
-                    },
-                    "scheduling": {"preemptions": 0, "host_restores": 0},
-                }
-            _send_sse(final_chunk)
-            _send_sse("[DONE]")
+                    **extra,
+                })
+                _send_sse("[DONE]")
             writer.write(b"0\r\n\r\n")
             await writer.drain()
         finally:
@@ -518,31 +575,161 @@ class ServeBenchUnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(check_jsonl('{"a":1}\nnot-json\n{"a":3}')["valid"])
         self.assertTrue(check_json_object('```json\n{"ok": true}\n```')["valid"])
 
-        low_boot = {"hardware": {"unified_memory": False}, "memory": {"device_free_post_boot_bytes": 100 * 1024 * 1024}}
+        low_boot = {"ranks": [{"unified_memory": False, "memory": {"device_free_post_boot_bytes": 100 * 1024**2}}]}
         with self.assertRaises(RuntimeError):
             check_vram_headroom(low_boot, allow_low_vram=False)
         self.assertTrue(check_vram_headroom(low_boot, allow_low_vram=True)["low_vram_headroom"])
 
+        low_boot["ranks"][0]["unified_memory"] = True
+        self.assertFalse(check_vram_headroom(low_boot)["low_vram_headroom"])
+        self.assertFalse(check_vram_headroom({"service": "router", "workers": []})["checked"])
+
         sr_ok = ChatStreamResult(
             http_status=200, content="ok", finish_reason="length",
-            ninfer_metrics={"tokens": {"prompt": 1000, "cached_prompt": 930, "computed_prefill": 70, "completion": 1, "reasoning": 0}},
+            ninfer_metrics={"prompt_tokens": 1000, "cached_prompt_tokens": 930,
+                            "computed_prefill_tokens": 70, "completion_tokens": 1, "reasoning_tokens": 0},
         )
         self.assertTrue(audit_stream_result(sr_ok, expected_hit_ratio_range=(0.905, 0.955))["ok"])
 
         sr_bad = ChatStreamResult(
             http_status=200, content="ok", finish_reason="length",
-            ninfer_metrics={"tokens": {"prompt": 1000, "cached_prompt": 400, "computed_prefill": 600, "completion": 1, "reasoning": 0}},
+            ninfer_metrics={"prompt_tokens": 1000, "cached_prompt_tokens": 400,
+                            "computed_prefill_tokens": 600, "completion_tokens": 1, "reasoning_tokens": 0},
         )
         a_bad = audit_stream_result(sr_bad, expected_hit_ratio_range=(0.905, 0.955))
         self.assertFalse(a_bad["ok"])
         self.assertIn("hit_ratio_mismatch", a_bad["flags"])
 
+    async def test_messages_sse_request_record(self) -> None:
+        srv = _MockNInferServer(messages_sse=True)
+        await srv.start()
+        try:
+            client = AsyncHttpClient(f"http://127.0.0.1:{srv.port}")
+            payload = {"messages": [{"role": "user", "content": "Measure"}], "max_tokens": 16}
+            result = await client.stream_chat_completion(payload)
+            self.assertIsNone(result.error)
+            self.assertEqual(result.finish_reason, "end_turn")
+            self.assertTrue(result.content)
+            record, _ = _build_record(result, suite="context", sample_id="1")
+            self.assertTrue(record["audit"]["ok"])
+            self.assertEqual(record["tokens"]["completion"], result.usage["output_tokens"])
+            self.assertEqual(record["timings_ms"]["ttft"], 13)
+            self.assertEqual(record["speculative"]["decode_rounds"], 4)
+            self.assertEqual(record["rates"]["decode_tokens_per_second"], 15 * 1000 / 25)
+            plain = await client.stream_chat_completion(payload, request_metrics=False)
+            self.assertIsNone(plain.ninfer_metrics)
+        finally:
+            await srv.stop()
+
+    def test_flat_metrics_account_for_recomputed_tokens(self) -> None:
+        result = ChatStreamResult(
+            http_status=200, content="output", finish_reason="stop",
+            ninfer_metrics={
+                "prompt_tokens": 70, "cached_prompt_tokens": 10, "computed_prefill_tokens": 90,
+                "completion_tokens": 7, "reasoning_tokens": 1, "committed_decode_tokens": 6,
+                "preemptions": 1, "host_restores": 2, "fallback_steps": 3,
+                "drafted_tokens": 10, "accepted_tokens": 6, "acceptance_rate": 0.6,
+                "tokens_per_round": 2.5, "prefill_ms": 120, "decode_ms": 60, "pd_transfer_ms": 1.5,
+                "prefill_tokens_per_second": 750, "decode_tokens_per_second": 100,
+            },
+        )
+        record, _ = _build_record(result, suite="step", sample_id="1", expect_reasoning=True)
+        self.assertTrue(record["audit"]["ok"])
+        self.assertEqual(record["timings_ms"]["pd_transfer"], 1.5)
+        self.assertEqual(record["scheduling"], {"preemptions": 1, "host_restores": 2})
+        self.assertEqual(record["speculative"]["fallback_steps"], 3)
+        self.assertEqual(record["speculative"]["acceptance_rate"], 0.6)
+        self.assertEqual(record["speculative"]["tokens_per_round"], 2.5)
+        result.ninfer_metrics["preemptions"] = 0
+        self.assertIn("token_conservation_mismatch", audit_stream_result(result)["flags"])
+
+    async def test_router_drill_down_measures_steps_before_delayed_rollup(self) -> None:
+        srv = _MockNInferServer(router=True, world_size=2, dp_size=2)
+        await srv.start()
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                rc = await run_cli_async([
+                    "--url", f"http://127.0.0.1:{srv.port}", "--suite", "step",
+                    "--step-context-lengths", "1024", "--step-batches", "2", "--run-dir", tmp,
+                ])
+                self.assertEqual(rc, 0)
+                manifest = json.loads((Path(tmp) / "manifest.json").read_text())
+                results = json.loads((Path(tmp) / "results.json").read_text())
+                report = (Path(tmp) / "report.md").read_text()
+                cluster = manifest["boot_reports"]["external"]
+                self.assertEqual(cluster["service"], "router")
+                self.assertEqual(cluster["workers"][0]["info"]["instance_id"], "mock-0")
+                self.assertEqual(manifest["model_id"], "mock-model")
+                self.assertEqual(manifest["vram_checks"]["external"]["device_free_post_boot_mib"], 2048)
+                self.assertTrue(all(p["model"] == "mock-model" for p in srv.chat_payloads))
+                self.assertIn("Mock device", report)
+                self.assertIn("rank 0 load 10.0 ms", report)
+                self.assertIn("KV tokens at peak `131072`", report)
+                self.assertIn("max_batch_total=`64`", report)
+                wave = results["suites"]["step"]["spec"]["by_context"]["1024"]["waves"][0]
+                self.assertGreater(wave["stats_delta"]["totals"]["decode_steps"], 0)
+                self.assertEqual(wave["stats_delta"]["lifetime_max_pressure_ratio"], 0.25)
+                self.assertEqual(wave["summary"]["bucket_matched_batch"], 2)
+                self.assertEqual(wave["samples"][0]["route_mode"], "direct")
+                self.assertEqual(wave["samples"][0]["decode_instance_id"], "mock-0")
+        finally:
+            await srv.stop()
+
+    def test_split_pool_topology_and_capacity(self) -> None:
+        def worker(role, ranks, dp):
+            info = _MockNInferServer(world_size=ranks, dp_size=dp, pp_size=ranks // dp,
+                                     kv_peak=4096, max_batch_per_rank=16)._instance_info()
+            info["role"] = role
+            return {"info": info}
+
+        cluster = {"workers": [worker("prefill", 4, 1), worker("decode", 2, 2), worker("decode", 1, 1)]}
+        self.assertEqual(_topology_dims(cluster, "prefill"), (4, 1, 4))
+        self.assertEqual(_topology_dims(cluster, "decode"), (3, 3, 1))
+        self.assertEqual(_capacity_limits(cluster, "prefill"), (65536, 4096, 16))
+        self.assertEqual(_capacity_limits(cluster, "decode"), (65536, 12288, 48))
+
+    def test_cluster_deltas_and_independent_engine_batches(self) -> None:
+        delta = compute_stats_delta(
+            {"cluster_totals": {"decode_steps": 2, "decode_row_rounds": 4}},
+            {"cluster_totals": {"decode_steps": 6, "decode_row_rounds": 16, "peak_pressure_ratio": 0.3,
+                                "spec_drafts_accepted": 5, "spec_drafts_proposed": 8}},
+        )
+        self.assertEqual(delta["totals"]["average_batch"], 3)
+        self.assertEqual(delta["totals"]["speculative_acceptance_rate"], 5 / 8)
+        self.assertIsNone(delta["lifetime_max_pressure_ratio"])
+
+        worker = {"instance": {"role": "decode"}, "tokens": {"committed_decode": 10},
+                  "steps": {"decode_by_batch": [{"batch": 2, "steps": 5}]}}
+        delta = compute_stats_delta(
+            {"worker_snapshots": {"a": {}, "b": {}}},
+            {"worker_snapshots": {"a": worker, "b": worker}},
+        )
+        self.assertEqual(delta["totals"]["committed_decode_tokens"], 20)
+        self.assertEqual(resolve_batch_bucket(delta, 2)[2], "missing")
+        with self.assertRaisesRegex(RuntimeError, "membership"):
+            compute_stats_delta({"worker_snapshots": {"a": worker}}, {"worker_snapshots": {"b": worker}})
+        with self.assertRaisesRegex(RuntimeError, "reset"):
+            compute_stats_delta(worker, {"tokens": {"committed_decode": 0}})
+
     def test_dp_bucket_resolution_normalized_decode_and_overhead(self) -> None:
         delta = compute_stats_delta(
-            {"totals": {}, "steps": {"decode_by_batch": []}},
             {
-                "totals": {"committed_decode_tokens": 640},
+                "tokens": {"computed_prefill": 50, "reused_prompt": 7, "committed_decode": 200},
+                "scheduling": {"decode_steps": 12, "decode_row_rounds": 72, "preemptions": 1},
+                "speculative": {"drafts_proposed": 12, "drafts_accepted": 7},
                 "steps": {
+                    "mixed": {"steps": 4, "prefill_rows": 7, "decode_rows": 12},
+                    "decode_by_batch": [{"batch": 64, "steps": 1, "total_latency_ns": 50_000_000}],
+                },
+            },
+            {
+                "tokens": {"computed_prefill": 125, "reused_prompt": 17, "committed_decode": 840},
+                "scheduling": {
+                    "decode_steps": 37, "decode_row_rounds": 247, "preemptions": 3, "optimistic_rollbacks": 1,
+                },
+                "speculative": {"drafts_proposed": 52, "drafts_accepted": 37},
+                "steps": {
+                    "mixed": {"steps": 5, "prefill_rows": 9, "decode_rows": 18},
                     "decode_by_batch": [
                         {
                             "batch": 24,
@@ -572,9 +759,21 @@ class ServeBenchUnitTests(unittest.IsolatedAsyncioTestCase):
                         },
                     ]
                 },
-                "memory": {"peak_kv_utilization": 0.4},
+                "context": {"device": {"lifetime_max_pressure_ratio": 0.4, "occupancy_ratio": 0.9}},
             },
         )
+        self.assertEqual(delta["totals"]["computed_prefill_tokens"], 75)
+        self.assertEqual(delta["totals"]["reused_prompt_tokens"], 10)
+        self.assertEqual(delta["totals"]["committed_decode_tokens"], 640)
+        self.assertEqual(delta["totals"]["decode_steps"], 25)
+        self.assertEqual(delta["totals"]["average_batch"], 7)
+        self.assertEqual(delta["totals"]["speculative_acceptance_rate"], 0.75)
+        self.assertEqual(delta["totals"]["preemptions"], 2)
+        self.assertEqual(delta["totals"]["optimistic_rollbacks"], 1)
+        self.assertEqual(delta["steps"]["mixed"]["prefill_rows"], 2)
+        self.assertEqual(delta["steps"]["mixed"]["decode_rows"], 6)
+        self.assertEqual(delta["lifetime_max_pressure_ratio"], 0.4)
+        self.assertEqual(delta["steps"]["decode_by_batch"]["64"]["steps"], 19)
         # DP=8, CC=64 -> matches exact global active batch 64!
         bucket, matched, kind = resolve_batch_bucket(delta, 64, dp_size=8)
         self.assertEqual(kind, "exact_global")

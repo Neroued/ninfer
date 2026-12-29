@@ -8,6 +8,7 @@ from typing import Any
 
 from . import SCHEMA_VERSION
 from .charts import generate_charts
+from .server import rank_zero, reference_engine
 
 
 def _fmt(val: Any, digits: int = 1, suffix: str = "") -> str:
@@ -58,9 +59,9 @@ def write_artifacts(
     out_dir.mkdir(parents=True, exist_ok=True)
     results_payload = {"schema_version": SCHEMA_VERSION, **results}
 
-    boot = _pick_primary_boot(manifest)
+    boot = reference_engine(_pick_primary_boot(manifest))
     model_name = (boot.get("model") or {}).get("model_id") or manifest.get("model_id") or "NInfer"
-    hw_name = (boot.get("hardware") or {}).get("device_name") or (manifest.get("gpu_snapshot") or {}).get("name") or ""
+    hw_name = rank_zero(boot).get("device_name") or (manifest.get("gpu_snapshot") or {}).get("name") or ""
     chart_title = f"{model_name} ({hw_name})" if hw_name else str(model_name)
 
     chart_paths: list[Path] = []
@@ -101,10 +102,12 @@ def _pick_primary_boot(manifest: dict[str, Any]) -> dict[str, Any]:
 
 def render_markdown_report(*, manifest: dict[str, Any], results: dict[str, Any]) -> str:
     lines: list[str] = []
-    boot = _pick_primary_boot(manifest)
-    hw = boot.get("hardware") or {}
+    service = _pick_primary_boot(manifest)
+    boot = reference_engine(service)
+    hw = rank_zero(boot)
     model = boot.get("model") or {}
-    mem = boot.get("memory") or {}
+    mem = hw.get("memory") or {}
+    capacity = boot.get("capacity") or {}
     topo = boot.get("topology") or {}
     git = manifest.get("git") or {}
     gpu = manifest.get("gpu_snapshot") or {}
@@ -143,6 +146,11 @@ def render_markdown_report(*, manifest: dict[str, Any], results: dict[str, Any])
     lines.append("")
     lines.append("| Field | Value |")
     lines.append("|---|---|")
+    if "workers" in service:
+        lines.append(
+            f"| Router | Build `{service['version']}`, {len(service['workers'])} selected workers, "
+            f"reference engine `{boot['instance_id']}` ({boot['role']}) |"
+        )
     dev_name = hw.get("device_name") or gpu.get("name") or "-"
     cc = hw.get("compute_capability") or "-"
     unified = hw.get("unified_memory")
@@ -163,52 +171,51 @@ def render_markdown_report(*, manifest: dict[str, Any], results: dict[str, Any])
             f"driver `{gpu.get('driver_version', '-')}` |"
         )
     if topo:
+        axes = ("tp", "pp", "dp", "pcp", "dcp", "kv_cp", "sp", "ep", "etp", "vocab_tp")
+        dims = ", ".join(f"{axis}=`{topo[axis]}`" for axis in axes if axis in topo)
         lines.append(
-            f"| Topology | world=`{topo.get('world_size', 1)}`, "
-            f"tp=`{topo.get('tp_size', topo.get('tp', 1))}`, "
-            f"pp=`{topo.get('pp_size', topo.get('pp', 1))}`, "
-            f"dp=`{topo.get('dp_size', topo.get('dp', 1))}`, "
-            f"cp=`{topo.get('cp_size', topo.get('cp', 1))}`, "
-            f"ep=`{topo.get('ep_size', topo.get('ep', 1))}`, "
-            f"comm=`{hw.get('comm_backend', '-')}` |"
+            f"| Topology | world=`{topo.get('world_size', 1)}`, {dims}, comm=`{hw.get('comm_backend', '-')}` |"
         )
     if model:
-        ngram_fmt = model.get("ngram_format")
-        ngram_fmt_str = f", ngram_format=`{ngram_fmt}`" if ngram_fmt and ngram_fmt != "none" else ""
+        ngram = model.get("ngram") or {}
+        limits = model.get("limits") or {}
+        features = model.get("features") or {}
+        spec = model.get("speculative") or {}
         lines.append(
             f"| Model & Quant | `{model.get('architecture', '-')}`, "
             f"kv_quant=`{model.get('kv_quant', '-')}`, "
             f"linear_state_dtype=`{model.get('linear_state_dtype', '-')}`, "
-            f"prefix_cache=`{model.get('prefix_cache', '-')}`, "
-            f"ngram_placement=`{model.get('ngram_placement', '-')}`{ngram_fmt_str} |"
+            f"prefix_cache=`{features.get('prefix_cache', '-')}`, "
+            f"ngram_placement=`{ngram.get('placement', '-')}`, ngram_format=`{ngram.get('format', '-')}` |"
         )
         lines.append(
-            f"| Engine & Speculative | max_context=`{model.get('max_context_tokens', '-')}`, "
-            f"max_batch=`{model.get('max_batch_size', '-')}`, "
-            f"prefill_chunk=`{model.get('prefill_chunk_tokens', '-')}`, "
-            f"spec=`{model.get('speculative_mode', '-')}`(K=`{model.get('draft_tokens', 0)}`, "
-            f"head=`{model.get('proposal_head', '-')}`, adaptive=`{model.get('speculative_adaptive', '-')}`), "
-            f"graph=`{model.get('graph_enabled', '-')}`, overlap=`{model.get('overlap_enabled', '-')}` |"
+            f"| Engine & Speculative | max_context=`{limits.get('max_context_tokens', '-')}`, "
+            f"max_batch_total=`{limits.get('max_batch_size_total', '-')}`, "
+            f"prefill_chunk=`{limits.get('prefill_chunk_tokens', '-')}`, "
+            f"spec=`{spec.get('mode', '-')}` (K=`{spec.get('draft_tokens', 0)}`, "
+            f"head=`{spec.get('proposal_head', '-')}`, adaptive=`{spec.get('adaptive', '-')}`), "
+            f"graph=`{model.get('graph', {}).get('enabled', '-')}`, overlap=`{features.get('overlap', '-')}` |"
         )
     timings = boot.get("startup_timings_ms") or {}
     if timings:
         lines.append(
-            f"| Model Startup ({boot.get('model_startup_scope', '-')}) | "
-            f"load {_fmt(timings.get('model_load'))} ms, warmup {_fmt(timings.get('warmup_total'))} ms, "
-            f"graphs captured {boot.get('warmup_graphs_captured', '-')} |"
+            f"| Startup | Total boot {_fmt(timings.get('total_boot'))} ms, "
+            f"rank 0 load {_fmt(timings.get('model_load_rank0'))} ms, "
+            f"warmup {_fmt(timings.get('warmup_total_rank0'))} ms, "
+            f"graphs captured {hw.get('warmup_graphs_captured', '-')} |"
         )
     if mem:
-        state_str = (
-            f", state_slots=`{mem.get('max_state_slots_peak')}`"
-            if mem.get("max_state_slots_peak")
-            else ""
-        )
         lines.append(
-            f"| Memory Ledger | total `{_gib(mem.get('device_total_bytes'))}`, "
+            f"| Memory Ledger (rank 0) | total `{_gib(mem.get('device_total_bytes'))}`, "
             f"weights `{_gib(mem.get('device_weights_bytes'))}`, "
             f"arena `{_gib(mem.get('device_arena_bytes'))}`, "
-            f"free_post_boot `{_gib(mem.get('device_free_post_boot_bytes'))}`, "
-            f"kv_peak_tokens=`{mem.get('kv_capacity_tokens_peak', '-')}`{state_str} |"
+            f"free_post_boot `{_gib(mem.get('device_free_post_boot_bytes'))}` |"
+        )
+    if capacity:
+        lines.append(
+            f"| Engine Capacity | KV tokens at peak `{capacity.get('kv_tokens_total_peak', '-')}`, "
+            f"at max batch `{capacity.get('kv_tokens_total_at_max_batch', '-')}`, "
+            f"peak state slots per replica `{capacity.get('max_state_slots_per_replica_peak', '-')}` |"
         )
 
     boots = manifest.get("boot_reports") or {}
@@ -216,10 +223,11 @@ def render_markdown_report(*, manifest: dict[str, Any], results: dict[str, Any])
         grp_parts = []
         for gname, gboot in boots.items():
             gm = (gboot or {}).get("model") or {}
-            gmem = (gboot or {}).get("memory") or {}
+            gspec = gm.get("speculative") or {}
+            gmem = rank_zero(gboot).get("memory") or {}
             grp_parts.append(
-                f"`{gname}`(spec={gm.get('speculative_mode', '-')}/adp={gm.get('speculative_adaptive', '-')}, "
-                f"prefix={gm.get('prefix_cache', '-')}, max_ctx={gm.get('max_context_tokens', '-')}, "
+                f"`{gname}`(spec={gspec.get('mode', '-')}/adp={gspec.get('adaptive', '-')}, "
+                f"prefix={gm.get('features', {}).get('prefix_cache', '-')}, max_ctx={gm.get('limits', {}).get('max_context_tokens', '-')}, "
                 f"free={_gib(gmem.get('device_free_post_boot_bytes'))})"
             )
         lines.append(f"| Managed Server Groups | {'; '.join(grp_parts)} |")
@@ -334,7 +342,7 @@ def render_markdown_report(*, manifest: dict[str, Any], results: dict[str, Any])
             lines.append(
                 "| C | Reqs | Makespan (s) | Aggregate Decode (tok/s) | Req/s | "
                 "Client TTFT p50/p95 (ms) | Chunk ITL p50/p95 (ms) | "
-                "Prefix Hit (%) | Wave Acc (%) | Full-B Steady (tok/s) | Peak KV (%) | Preempt |"
+                "Prefix Hit (%) | Wave Acc (%) | Full-B Steady (tok/s) | Lifetime Peak Pressure (%) | Preempt |"
             )
             lines.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
             for cr in concs:
@@ -352,7 +360,7 @@ def render_markdown_report(*, manifest: dict[str, Any], results: dict[str, Any])
                     f"{_fmt(s.get('chunk_itl_ms_p50'), 2)} / {_fmt(s.get('chunk_itl_ms_p95'), 2)} | "
                     f"{_fmt_pct(s.get('prefix_cache_hit_rate'), 1)} | "
                     f"{_fmt_pct(s.get('wave_speculative_acceptance_rate'), 1)} | "
-                    f"{steady_str} | {_fmt_pct(s.get('peak_kv_utilization'), 1)} | {s.get('preemptions', 0)} |"
+                    f"{steady_str} | {_fmt_pct(s.get('lifetime_max_pressure_ratio'), 1)} | {s.get('preemptions', 0)} |"
                 )
             lines.append("")
 
@@ -381,13 +389,13 @@ def render_markdown_report(*, manifest: dict[str, Any], results: dict[str, Any])
                 if norm_r:
                     lines.append(
                         "| B | Status | Step (ms) | Cadence (ms) | Host Gap (ms) | Norm TPS | Norm TPOT (ms) | "
-                        "Real Steady (tok/s) | Wave Acc (%) | Steady Steps | Peak KV (%) |"
+                        "Real Steady (tok/s) | Wave Acc (%) | Steady Steps | Lifetime Peak Pressure (%) |"
                     )
                     lines.append("|---|---|---|---|---|---|---|---|---|---|---|")
                 else:
                     lines.append(
                         "| B | Status | Step (ms) | Cadence (ms) | Host Gap (ms) | "
-                        "Real Steady (tok/s) | Wave Acc (%) | Tok/Round | Steady Steps | Peak KV (%) |"
+                        "Real Steady (tok/s) | Wave Acc (%) | Tok/Round | Steady Steps | Lifetime Peak Pressure (%) |"
                     )
                     lines.append("|---|---|---|---|---|---|---|---|---|---|")
                 for w in cl_run.get("waves") or []:
@@ -403,14 +411,14 @@ def render_markdown_report(*, manifest: dict[str, Any], results: dict[str, Any])
                             f"{_fmt(s.get('host_gap_ms'), 2)} | {_fmt(s.get('norm_decode_tokens_per_second'), 1)} | "
                             f"{_fmt(s.get('norm_tpot_ms'), 2)} | {_fmt(s.get('steady_decode_tokens_per_second'), 1)} | "
                             f"{_fmt_pct(s.get('wave_speculative_acceptance_rate'), 1)} | {s.get('steady_steps', 0)} | "
-                            f"{_fmt_pct(s.get('peak_kv_utilization'), 1)} |"
+                            f"{_fmt_pct(s.get('lifetime_max_pressure_ratio'), 1)} |"
                         )
                     else:
                         lines.append(
                             f"| {b} | ok | {_fmt(s.get('step_latency_mean_ms'), 2)} | {_fmt(s.get('steady_cadence_ms'), 2)} | "
                             f"{_fmt(s.get('host_gap_ms'), 2)} | {_fmt(s.get('steady_decode_tokens_per_second'), 1)} | "
                             f"{_fmt_pct(s.get('wave_speculative_acceptance_rate'), 1)} | {_fmt(s.get('tokens_per_round'), 2)} | "
-                            f"{s.get('steady_steps', 0)} | {_fmt_pct(s.get('peak_kv_utilization'), 1)} |"
+                            f"{s.get('steady_steps', 0)} | {_fmt_pct(s.get('lifetime_max_pressure_ratio'), 1)} |"
                         )
                 lines.append("")
 

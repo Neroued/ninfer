@@ -9,6 +9,7 @@ from typing import Any
 
 from .http_client import ChatStreamResult
 from .quality import audit_stream_result
+from .server import stage_engines
 from .workloads import build_chat_template_kwargs
 
 
@@ -42,24 +43,26 @@ def _log(msg: str) -> None:
     print(f"[bench] {msg}", file=sys.stderr, flush=True)
 
 
-def _topology_dims(boot_info: dict[str, Any]) -> tuple[int, int, int]:
-    """Returns (world_size, dp_size, pp_size) with safe defaults of 1."""
-    topo = boot_info.get("topology") or {}
-    world = max(1, int(topo.get("world_size") or 1))
-    dp = max(1, int(topo.get("dp_size", topo.get("dp")) or 1))
-    pp = max(1, int(topo.get("pp_size", topo.get("pp")) or 1))
-    return world, dp, pp
+def _topology_dims(boot_info: dict[str, Any], stage: str = "decode") -> tuple[int, int, int]:
+    """Sum ranks and replicas in the stage pool. Use its deepest pipeline for warmup."""
+    topologies = [engine["topology"] for engine in stage_engines(boot_info, stage)]
+    if not topologies:
+        raise RuntimeError(f"No {stage}-capable engine in /obs/info")
+    return (
+        sum(int(t["world_size"]) for t in topologies),
+        sum(int(t["dp"]) for t in topologies),
+        max(int(t["pp"]) for t in topologies),
+    )
 
 
-def _capacity_limits(boot_info: dict[str, Any]) -> tuple[int, int, int]:
-    """Returns (max_context_tokens, global_kv_capacity_tokens, global_max_batch)."""
-    model = boot_info.get("model") or {}
-    mem = boot_info.get("memory") or {}
-    _, dp, _ = _topology_dims(boot_info)
-    max_ctx = int(model.get("max_context_tokens") or 0)
-    kv_peak_per_rank = int(mem.get("kv_capacity_tokens_peak") or 0)
-    max_batch_per_rank = int(model.get("max_batch_size") or 0)
-    return max_ctx, kv_peak_per_rank * dp, max_batch_per_rank * dp
+def _capacity_limits(boot_info: dict[str, Any], stage: str = "decode") -> tuple[int, int, int]:
+    """Per-request context and total KV and batch capacity for this stage."""
+    engines = stage_engines(boot_info, stage)
+    return (
+        min(int(e["model"]["limits"]["max_context_tokens"]) for e in engines),
+        sum(int(e["capacity"]["kv_tokens_total_peak"]) for e in engines),
+        sum(int(e["model"]["limits"]["max_batch_size_total"]) for e in engines),
+    )
 
 
 def _build_record(
@@ -89,37 +92,26 @@ def _build_record(
         expected_hit_ratio_range=expected_hit_ratio_range,
     )
     m = result.ninfer_metrics or {}
-    timings = m.get("timings_ms") or {}
-    tokens = m.get("tokens") or {}
-    rates = m.get("rates") or {}
-    spec = m.get("speculative") or {}
-    sched = m.get("scheduling") or {}
     usage = result.usage or {}
+    prompt_toks = int(m.get("prompt_tokens", usage.get("prompt_tokens", 0)))
+    cached_toks = int(m.get("cached_prompt_tokens", 0))
+    computed_prefill = int(m.get("computed_prefill_tokens", 0))
+    completion_toks = int(m.get("completion_tokens", usage.get("completion_tokens", 0)))
+    reasoning_toks = int(m.get("reasoning_tokens", 0))
+    committed_decode = int(m.get("committed_decode_tokens", 0))
+    # RequestRecord counters are flat. The wire codec groups durations by unit.
+    durations = m.get("timings_ms") or {}
+    timings = {
+        name: float(m.get(f"{name}_ms", durations.get(name, 0.0)))
+        for name in ("preprocess", "queue", "pd_transfer", "prefill", "ttft", "decode", "e2e", "tpot")
+    }
 
-    prompt_toks = int(tokens.get("prompt", usage.get("prompt_tokens", 0)))
-    cached_toks = int(tokens.get("cached_prompt", 0))
-    computed_prefill = int(tokens.get("computed_prefill", max(0, prompt_toks - cached_toks)))
-    completion_toks = int(tokens.get("completion", usage.get("completion_tokens", 0)))
-    reasoning_toks = int(tokens.get("reasoning", 0))
-    committed_decode = int(tokens.get("committed_decode", max(0, completion_toks - 1)))
+    def rate(phase: str, tokens: int) -> float:
+        ms = timings[phase]
+        return float(m.get(f"{phase}_tokens_per_second", tokens * 1000.0 / ms if ms > 0 else 0.0))
 
-    prefill_ms = float(timings.get("prefill", 0.0))
-    decode_ms = float(timings.get("decode", 0.0))
-    prefill_tokens_per_second = float(
-        rates.get(
-            "prefill_tokens_per_second",
-            (computed_prefill * 1000.0 / prefill_ms) if prefill_ms > 0.0 else 0.0,
-        )
-    )
-    decode_tokens_per_second = float(
-        rates.get(
-            "decode_tokens_per_second",
-            (committed_decode * 1000.0 / decode_ms) if decode_ms > 0.0 else 0.0,
-        )
-    )
-
-    drafted = int(spec.get("drafted_tokens", 0))
-    accepted = int(spec.get("accepted_tokens", 0))
+    drafted = int(m.get("drafted_tokens", 0))
+    accepted = int(m.get("accepted_tokens", 0))
     rec: dict[str, Any] = {
         "suite": suite,
         "sample_id": sample_id,
@@ -136,16 +128,11 @@ def _build_record(
         "client_e2e_ms": result.client_e2e_ms,
         "chunk_itl_ms_p50": _percentile(result.chunk_itl_ms, 50.0),
         "chunk_itl_ms_p95": _percentile(result.chunk_itl_ms, 95.0),
-        "timings_ms": {
-            "preprocess": float(timings.get("preprocess", 0.0)),
-            "queue": float(timings.get("queue", 0.0)),
-            "pd_transfer": float(timings.get("pd_transfer", 0.0)),
-            "prefill": prefill_ms,
-            "ttft": float(timings.get("ttft", 0.0)),
-            "decode": decode_ms,
-            "e2e": float(timings.get("e2e", 0.0)),
-            "tpot": float(timings.get("tpot", 0.0)),
-        },
+        "request_id": m.get("request_id"),
+        "route_mode": m.get("route_mode"),
+        "prefill_instance_id": m.get("prefill_instance_id"),
+        "decode_instance_id": m.get("decode_instance_id"),
+        "timings_ms": timings,
         "tokens": {
             "prompt": prompt_toks,
             "cached_prompt": cached_toks,
@@ -155,21 +142,21 @@ def _build_record(
             "committed_decode": committed_decode,
         },
         "rates": {
-            "prefill_tokens_per_second": prefill_tokens_per_second,
-            "decode_tokens_per_second": decode_tokens_per_second,
+            "prefill_tokens_per_second": rate("prefill", computed_prefill),
+            "decode_tokens_per_second": rate("decode", committed_decode),
         },
         "speculative": {
-            "decode_rounds": int(spec.get("decode_rounds", 0)),
-            "speculative_rounds": int(spec.get("speculative_rounds", 0)),
+            "decode_rounds": int(m.get("decode_rounds", 0)),
+            "speculative_rounds": int(m.get("speculative_rounds", 0)),
             "drafted_tokens": drafted,
             "accepted_tokens": accepted,
-            "fallback_steps": int(spec.get("fallback_steps", 0)),
-            "acceptance_rate": accepted / drafted if drafted else None,
-            "tokens_per_round": float(spec.get("tokens_per_round", 1.0)),
+            "fallback_steps": int(m.get("fallback_steps", 0)),
+            "acceptance_rate": float(m["acceptance_rate"]) if drafted else None,
+            "tokens_per_round": float(m.get("tokens_per_round", 0.0)),
         },
         "scheduling": {
-            "preemptions": int(sched.get("preemptions", 0)),
-            "host_restores": int(sched.get("host_restores", 0)),
+            "preemptions": int(m.get("preemptions", 0)),
+            "host_restores": int(m.get("host_restores", 0)),
         },
         "tool_call_count": len(result.tool_calls),
         "output_chars": len(result.content),
@@ -345,7 +332,7 @@ def collect_anomalies(*, manifest: dict[str, Any], suites_data: dict[str, Any]) 
                 {
                     "code": "ADAPTIVE_ENABLED_IN_STEP_RULER",
                     "scope": "step[spec]",
-                    "detail": "Server reported speculative_adaptive=true during fixed-K step ruler; "
+                    "detail": "Server reported model.speculative.adaptive=true during fixed-K step ruler; "
                     "pass --spec-adaptive 0 for uncontaminated verify+draft step timing.",
                 }
             )
@@ -357,7 +344,7 @@ def collect_anomalies(*, manifest: dict[str, Any], suites_data: dict[str, Any]) 
                         {
                             "code": "BATCH_BUCKET_MISSING",
                             "scope": f"step[spec]@{cl_key}/B={w.get('concurrency')}",
-                            "detail": "No matching /stats decode_by_batch bucket for requested concurrency.",
+                            "detail": "No matching /obs/snapshot decode_by_batch bucket for requested concurrency.",
                         }
                     )
                 if w.get("status") == "ok" and int(s.get("preemptions") or 0) > 0:
@@ -403,7 +390,7 @@ def collect_anomalies(*, manifest: dict[str, Any], suites_data: dict[str, Any]) 
                 {
                     "code": "ADAPTIVE_ENABLED_IN_SLA_DECODE",
                     "scope": "sla_decode",
-                    "detail": "Server reported speculative_adaptive=true during fixed-K SLA decode.",
+                    "detail": "Server reported model.speculative.adaptive=true during fixed-K SLA decode.",
                 }
             )
         for w in sla_dec.get("waves") or []:
@@ -413,7 +400,7 @@ def collect_anomalies(*, manifest: dict[str, Any], suites_data: dict[str, Any]) 
                     {
                         "code": "BATCH_BUCKET_MISSING",
                         "scope": f"sla_decode/CC={w.get('concurrency')}",
-                        "detail": "No matching global decode_by_batch[CC] bucket in /stats.",
+                        "detail": "No matching global decode_by_batch[CC] bucket in /obs/snapshot.",
                     }
                 )
             if w.get("status") == "ok" and int(s.get("preemptions") or 0) > 0:

@@ -329,20 +329,31 @@ class AsyncHttpClient:
                 if isinstance(evt.get("ninfer_metrics"), dict):
                     result.ninfer_metrics = evt["ninfer_metrics"]
 
-                choices = evt.get("choices") or []
-                if not choices:
+                kind = evt.get("type")
+                if kind == "message_stop":
+                    break
+                if kind == "message_delta":
+                    # The final Messages usage and ninfer_metrics are siblings of delta.
+                    result.finish_reason = (evt.get("delta") or {}).get("stop_reason")
                     continue
-                ch0 = choices[0]
-                if ch0.get("finish_reason") is not None:
-                    result.finish_reason = ch0["finish_reason"]
-
-                delta = ch0.get("delta") or {}
+                if kind == "content_block_delta":
+                    delta = evt.get("delta") or {}
+                    c_delta = delta.get("text")
+                    r_delta = delta.get("thinking")
+                else:
+                    choices = evt.get("choices") or []
+                    if not choices:
+                        continue
+                    ch0 = choices[0]
+                    if ch0.get("finish_reason") is not None:
+                        result.finish_reason = ch0["finish_reason"]
+                    delta = ch0.get("delta") or {}
+                    c_delta = delta.get("content")
+                    r_delta = delta.get("reasoning_content") or delta.get("reasoning")
                 has_output = False
-                c_delta = delta.get("content")
                 if c_delta:
                     content_parts.append(c_delta)
                     has_output = True
-                r_delta = delta.get("reasoning_content") or delta.get("reasoning")
                 if r_delta:
                     reasoning_parts.append(r_delta)
                     has_output = True

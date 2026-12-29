@@ -81,14 +81,12 @@ def audit_stream_result(
         flags.append(f"http_{result.http_status}")
 
     metrics = result.ninfer_metrics or {}
-    tokens = metrics.get("tokens") or {}
-    sched = metrics.get("scheduling") or {}
-    prompt_toks = int(tokens.get("prompt", 0))
-    cached_toks = int(tokens.get("cached_prompt", 0))
-    computed_toks = int(tokens.get("computed_prefill", 0))
-    completion_toks = int(tokens.get("completion", 0))
-    reasoning_toks = int(tokens.get("reasoning", 0))
-    preemptions = int(sched.get("preemptions", 0))
+    prompt_toks = int(metrics.get("prompt_tokens", 0))
+    cached_toks = int(metrics.get("cached_prompt_tokens", 0))
+    computed_toks = int(metrics.get("computed_prefill_tokens", 0))
+    completion_toks = int(metrics.get("completion_tokens", 0))
+    reasoning_toks = int(metrics.get("reasoning_tokens", 0))
+    preemptions = int(metrics.get("preemptions", 0))
 
     token_conservation_ok = True
     if metrics:

@@ -4,14 +4,16 @@ NInfer measures performance across three layers so kernel efficiency, engine sch
 
 1. **Operator & collective microbenchmarks (`bench/ops/`, `bench/comm/`)**: Cold-cache roofline measurements, linear cost calibration, and collective latency sweeps.
 2. **Direct engine harness (`ninfer-bench`)**: In-process engine evaluation reusing production `serve.toml` configurations without HTTP overhead, including synthetic prefix-hit sweeps and profiler gating (`--profile-measured`).
-3. **End-to-end serving suite (`python3 -m tools.bench.serve`)**: Pure Python standard-library harness driving `ninfer-serve` and `ninfer-router` over OpenAI-compatible HTTP/SSE and native telemetry endpoints (`GET /v1/system/info`, `GET /stats`, `POST /v1/responses/input_tokens`, and `X-NInfer-Metrics: 1`).
+3. **End-to-end serving suite** (`python3 -m tools.bench.serve`) drives Serve or Router over HTTP/SSE. It reads `GET /obs/info` and `GET /obs/snapshot`, calibrates prompts with `POST /v1/responses/input_tokens` and requests execution metrics with `X-NInfer-Metrics: 1`.
 
 For CLI options, JSON result schemas, and cost calibration usage see [../../tools/bench/README.md](../../tools/bench/README.md).
 
 ## Measurement Boundaries & Telemetry
 
 - **Fixed-`K` step ruler (`--spec-adaptive 0`)**: End-to-end decode throughput (`tok/s`) scales with speculative acceptance rate, which depends on the model and prompt distribution. To isolate engine and kernel execution speed, step-latency sweeps run the full speculative path with adaptive draft shrinking disabled (`T = B * (K + 1)` verify + draft + execution graph) and report server-measured full-batch **`Step (ms)`** (`step_latency_mean_ms`) and **`Cadence (ms)`** (`steady_cadence_ms`). Non-speculative (`speculative = none`) runs establish the break-even ratio (`spec_step_ms / none_step_ms`).
-- **Server-side `/stats` buckets**: Step latency, cadence, and steady throughput come from monotonic `GET /stats` deltas on `steps.decode_by_batch`, indexed by active global decode concurrency (`B` or `CC`) across all data-parallel replicas.
+- **Step and row counts.** Subtract drained `GET /obs/snapshot` counters at the wave boundaries. `scheduling.decode_steps` counts steps containing decode or verification work. `scheduling.decode_row_rounds` counts the rows doing that work. Divide the row delta by the step delta for average batch size. The ratio is undefined for a prefill-only wave.
+- **Full-batch measurements.** Use the matching `steps.decode_by_batch` entry across all replicas of one engine. Mixed steps have their own bucket. Through Router, read full worker snapshots outside the timed interval to avoid asynchronous rollup lag. Independent decode engines have no common step, so a multi-engine wave reports aggregate throughput without a fabricated global step latency.
+- **Optional step timing.** With `--step-timing`, the direct harness computes `gpu_skew_ms` as the difference between the maximum and minimum measured GPU active times across ranks for a step. JSON reports the distribution as `step_timing.gpu_skew` with `mean_ms`, `p50_ms` and `p95_ms`. Keep the timing setting consistent across compared runs.
 - **Hardware telemetry & response checks**: Local runs poll device clocks, temperature, and power continuously under load. Responses are verified for HTTP/SSE completion, non-emptiness, structured output validity, needle recall, and server-reported prefix hit ratios. Startup and warmup are excluded from measured intervals.
 
 ## Track A — Workstation Protocol (`--track workstation`)

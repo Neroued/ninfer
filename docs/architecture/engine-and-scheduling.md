@@ -52,13 +52,20 @@ flowchart LR
     BG --> MUX
     PD --> MUX
     RT --> SNAP
-    SNAP -.->|"Lock-Free Read (/ready, /metrics)"| CALLERS
+    SNAP -.->|"Published State (/ready, /obs/snapshot, /metrics)"| CALLERS
 ```
 
 - **RT-Exclusive Single Writer**: External callers enqueue typed commands (submit, cancel, role switch, weight refit, P/D lease/import, host demotion) into an ingress queue and signal the RT thread. Each tick drains queued commands in one swap and drives all engine, context, and P/D state transitions without acquiring further locks.
 - **Disjoint Transfer Multiplexing**: When host-tier DMA and P/D disaggregation share one underlying `TransferSubmitter`, `TransferDispatchMux` partitions transfer ID spaces and demultiplexes completions cleanly across `PdCoordinator` and `AsyncBackgroundPlane` so neither lane can steal the other's completions.
 - **Active-Flight Yield vs. Symmetric Idle Wakeup**: While device steps or remote P/D pulls are in flight, the RT loop yields immediately so overlapped and speculative steps launch without kernel sleep slack. When idle, it waits on one condition variable woken symmetrically by every asynchronous producer—incoming commands, multimodal readiness, grammar readiness, and completed host-tier transfers (`AsyncBackgroundPlane`).
-- **Decoupled Observability**: `EngineRuntimeSnapshot` publishes health, serving role, drain status, engine counters, and bottleneck KV pressure on state transitions and on a periodic cadence, keeping `/ready` and `/metrics` isolated from step scheduling.
+
+### Engine observations
+
+The runtime publishes health, role, cumulative counters, host transfer pacing and per-replica, per-context-parallel shard accounting in `EngineRuntimeSnapshot`. The serving layer uses `ninfer::obs` to sum bytes across shards before computing pressure and occupancy. Evictable pages count toward live occupancy and remain available for allocation. The lifetime maximum tracks sampled pressure.
+
+On each commit, `EngineCore` increments `decode_steps` once if the step contains decode or verification work, and adds the number of such rows to `decode_row_rounds`. The Serve observer feeds `obs::StepMetricsTable` on the engine thread. It keeps separate prefill, decode, speculative verification and mixed buckets, sharing a single commit cursor to account for overlap. Only decode and verification steps enter `decode_by_batch`. Consecutive uninterrupted pure steps at the same batch size provide steady cadence samples.
+
+`EngineRuntime::set_step_timing_enabled` applies changes on the engine thread and resets the observer’s 256-sample timing window. With timing enabled, distributed step outcomes supply the maximum and minimum measured rank activity for the GPU skew summary. Readers take snapshots of the table using a sequence counter. HTTP serialization stays off the scheduling thread.
 
 ---
 

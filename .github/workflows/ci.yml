@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - master
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+jobs:
+  cpu-build-and-test:
+    name: CPU Build & Unit Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            build-essential \
+            cmake \
+            libavcodec-dev \
+            libavformat-dev \
+            libavutil-dev \
+            libcurl4-openssl-dev \
+            libhwloc-dev \
+            libjpeg-dev \
+            libpng-dev \
+            libswscale-dev \
+            liburing-dev \
+            ninja-build \
+            pkg-config
+
+      - name: Configure and build (cpu-only-release)
+        run: |
+          cmake --preset cpu-only-release -DNINFER_WARNINGS_AS_ERRORS=ON
+          cmake --build --preset cpu-only-release --parallel
+
+      - name: Run CPU unit tests
+        run: ctest --preset cpu-only-release --output-on-failure
+
+      - name: Verify CLI version banners
+        run: |
+          ./build/cpu-only-release/apps/ninfer-router --version
+          ./build/cpu-only-release/apps/ninfer-worker --version
+
+  router-only-build:
+    name: Pure-CPU Router Build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install minimal router dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            build-essential \
+            cmake \
+            libhwloc-dev \
+            liburing-dev \
+            ninja-build \
+            pkg-config
+
+      - name: Configure and build ninfer-router without media libraries
+        run: |
+          cmake -S . -B build-router -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DNINFER_TARGET=cpu-only \
+            -DNINFER_BUILD_ROUTER_ONLY=ON \
+            -DNINFER_BUILD_TESTS=OFF \
+            -DNINFER_BUILD_BENCH=OFF \
+            -DNINFER_WARNINGS_AS_ERRORS=ON
+          cmake --build build-router --parallel --target ninfer-router
+
+      - name: Verify pure-CPU linkage and version
+        run: |
+          ./build-router/apps/ninfer-router --version
+          ldd ./build-router/apps/ninfer-router
+          if ldd ./build-router/apps/ninfer-router | grep -qE 'libav|libswscale|libjpeg|libpng|libcurl|libcuda|libcudart|libnccl'; then
+            echo "Unexpected runtime dependency linked into ninfer-router" >&2
+            exit 1
+          fi

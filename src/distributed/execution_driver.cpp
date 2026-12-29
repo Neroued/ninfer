@@ -2747,10 +2747,9 @@ int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionB
             const auto decisions       = backend.poll_decisions(now_ns);
             for (const auto& dn : decisions) {
                 const auto enc = engine::encode_decision_needed(dn);
-                std::vector<std::byte> ack;
-                ack.reserve(1U + enc.size());
-                append_u8(ack, static_cast<std::uint8_t>(WorkerAckOp::DecisionNeeded));
-                ack.insert(ack.end(), enc.begin(), enc.end());
+                std::vector<std::byte> ack(1U + enc.size());
+                ack[0] = static_cast<std::byte>(WorkerAckOp::DecisionNeeded);
+                if (!enc.empty()) { std::memcpy(ack.data() + 1U, enc.data(), enc.size()); }
                 shm_worker.send_ack(dn.step_id, 0, ack);
             }
 
@@ -2758,10 +2757,9 @@ int run_rank_worker_loop(engine::ShmControlWorker& shm_worker, model::ExecutionB
             for (const auto& o : outcomes) {
                 if (o.device_retired && in_flight > 0U) { --in_flight; }
                 const auto enc = engine::encode_step_outcome(o);
-                std::vector<std::byte> ack;
-                ack.reserve(1U + enc.size());
-                append_u8(ack, static_cast<std::uint8_t>(WorkerAckOp::StepOutcome));
-                ack.insert(ack.end(), enc.begin(), enc.end());
+                std::vector<std::byte> ack(1U + enc.size());
+                ack[0] = static_cast<std::byte>(WorkerAckOp::StepOutcome);
+                if (!enc.empty()) { std::memcpy(ack.data() + 1U, enc.data(), enc.size()); }
                 shm_worker.send_ack(o.step_id, o.ok() ? 0 : -1, ack);
             }
 

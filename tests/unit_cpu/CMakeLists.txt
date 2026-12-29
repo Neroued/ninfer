@@ -76,6 +76,11 @@ ninfer_add_unit_test(test_router
   LIBS ninfer_base ninfer_context ninfer_replica_router
 )
 
+ninfer_add_unit_test(test_router_obs
+  SOURCES test_router_obs.cpp
+  LIBS ninfer_router_service
+)
+
 ninfer_add_unit_test(test_e2e
   SOURCES test_e2e_serve_router.cpp
   LIBS ninfer_base ninfer_net ninfer_protocol ninfer_frontends ninfer_replica_router ninfer_serve ninfer_router_service

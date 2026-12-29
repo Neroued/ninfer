@@ -2453,7 +2453,7 @@ TEST_CASE("HTTP input items, counting, sampling defaults and constraints on both
                                healthy);
         REQUIRE(wait_until([&] {
             return http_call(router.port(), "GET", "/metrics")
-                       .body.find("ninfer_mux_errors_total 1") != std::string::npos;
+                       .body.find("ninfer_router_mux_errors_total 1") != std::string::npos;
         }));
         CHECK_FALSE(router.ready());
         CHECK(http_call(router.port(), "GET", "/ready").status == 503);
@@ -2557,7 +2557,7 @@ TEST_CASE("E2E: Observability API (/stats, /v1/system/info, X-NInfer-Metrics, re
     CHECK(sdoc.root().ptr("/eplb/plans_committed").as_u64() == 2U);
     CHECK(sdoc.root().ptr("/eplb/primary_swaps").as_u64() == 1U);
 
-    // 5. Router GET /stats returns cluster snapshot with registered worker.
+    // 5. Router GET /obs/snapshot returns cluster snapshot with registered worker.
     router::RouterServerConfig rcfg;
     rcfg.model_id                 = "qwen-obs";
     rcfg.http.bind_host           = "127.0.0.1";
@@ -2585,10 +2585,10 @@ TEST_CASE("E2E: Observability API (/stats, /v1/system/info, X-NInfer-Metrics, re
     CHECK(snap->replicas.front().telemetry.prefill_ms_per_token ==
           doctest::Approx(static_cast<double>(busy_ns) / 1.0e6 / static_cast<double>(tokens)));
 
-    const auto rstats = http_call(router.port(), "GET", "/stats");
+    const auto rstats = http_call(router.port(), "GET", "/obs/snapshot");
     REQUIRE(rstats.status == 200);
     const auto rdoc = json::Doc::parse(rstats.body);
-    CHECK(rdoc.root().at("schema_version").as_u64() == 2U);
+    CHECK(rdoc.root().at("service").as_string() == "router");
     CHECK(rdoc.root().at("version").as_string() == ninfer::version_string());
     CHECK(rdoc.root().ptr("/instance/ha_role").as_string() == "active");
     REQUIRE(rdoc.root().ptr("/workers").size() == 1U);
@@ -2710,7 +2710,7 @@ TEST_CASE("Router binds prompt, input count, output codec and defaults to each l
 
     add_worker(router, "u3", replacement->port(), ServingRole::Unified, "first");
     REQUIRE(wait_until([&] {
-        return json::Doc::parse(http_call(router.port(), "GET", "/stats").body)
+        return json::Doc::parse(http_call(router.port(), "GET", "/obs/snapshot").body)
                    .ptr("/requests/mux_errors")
                    .as_u64() == 1;
     }));
@@ -3116,7 +3116,7 @@ TEST_CASE("Router selects each model family and rejects incompatible worker hand
         REQUIRE(wait_until([&] { return router.ready(); }));
         rejected->connect(router);
         REQUIRE(wait_until([&] {
-            return json::Doc::parse(http_call(router.port(), "GET", "/stats").body)
+            return json::Doc::parse(http_call(router.port(), "GET", "/obs/snapshot").body)
                        .ptr("/requests/mux_errors").as_u64() > 0;
         }));
         CHECK_FALSE(router.ready());
@@ -3990,10 +3990,12 @@ TEST_CASE("Router auto-discovers worker model IDs when model_id is omitted and r
                m.body.find("qwen3_6_27b") != std::string::npos;
     }));
 
-    const auto stats = http_call(router.port(), "GET", "/stats");
+    const auto stats = http_call(router.port(), "GET", "/obs/snapshot");
     REQUIRE(stats.status == 200);
     const auto sdoc = json::Doc::parse(stats.body);
-    CHECK(sdoc.root().ptr("/instance/model").as_string() == "qwen3_6_27b,qwen4_35b_a3b");
+    REQUIRE(sdoc.root().ptr("/instance/models").size() == 2U);
+    CHECK(sdoc.root().ptr("/instance/models/0").as_string() == "qwen3_6_27b");
+    CHECK(sdoc.root().ptr("/instance/models/1").as_string() == "qwen4_35b_a3b");
 
     // Known models succeed; unknown model returns 404 once all auto-model workers are connected.
     const auto ok_a = http_call(

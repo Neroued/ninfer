@@ -3,6 +3,7 @@
 #include "ninfer/context/types.h"
 #include "ninfer/model/remap.h"
 #include "ninfer/hash.h"
+#include "ninfer/obs/types.h"
 #include "ninfer/types.h"
 
 #include <cstddef>
@@ -270,12 +271,16 @@ public:
     // Joint-cost routing decision (lock-free RCU + atomic reservations + Top-K pruning).
     [[nodiscard]] RouteDecision route(const RouteRequest& req) const;
 
+    // Decision counters include admission probes, late binding and retries.
+    [[nodiscard]] obs::RouterRoutingStats routing_stats() const noexcept;
+    [[nodiscard]] std::vector<obs::PdBandwidthEntry> bandwidth_matrix_snapshot() const;
     [[nodiscard]] std::shared_ptr<const ClusterSnapshot> snapshot() const;
     [[nodiscard]] std::optional<std::uint32_t> slot_of(std::string_view instance_id) const;
     [[nodiscard]] ShardedPrefixIndex& prefix_index() noexcept;
     [[nodiscard]] const ShardedPrefixIndex& prefix_index() const noexcept;
 
 private:
+    [[nodiscard]] RouteDecision choose_route(const RouteRequest& req) const;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

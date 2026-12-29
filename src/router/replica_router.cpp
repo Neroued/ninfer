@@ -752,6 +752,16 @@ struct ReplicaRouter::Impl {
     ReplicaRouterConfig config;
     ShardedPrefixIndex prefix_index;
 
+    struct alignas(64) RouterCounters {
+        static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+        std::atomic<std::uint64_t> direct_unified_total{0};
+        std::atomic<std::uint64_t> disaggregated_pd_total{0};
+        std::atomic<std::uint64_t> rejected_overload_total{0};
+        std::atomic<std::uint64_t> rejected_capability_total{0};
+        std::atomic<std::uint64_t> prefix_route_hits_total{0};
+        std::atomic<std::uint64_t> prefix_route_misses_total{0};
+    } counters;
+
     mutable std::mutex write_mu;
     std::uint64_t revision = 0;
     std::vector<SlotState> slot_states;
@@ -1289,6 +1299,27 @@ void ReplicaRouter::observe_transfer(std::uint32_t src_slot, std::uint32_t dst_s
 }
 
 RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
+    auto decision = choose_route(req);
+    auto& c       = impl_->counters;
+    if (decision.mode == RouteMode::Rejected) {
+        auto& rejected = decision.reject_kind == RouteRejectKind::UnsupportedCapability
+                             ? c.rejected_capability_total
+                             : c.rejected_overload_total;
+        rejected.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        auto& routed = decision.mode == RouteMode::DirectUnified ? c.direct_unified_total
+                                                                 : c.disaggregated_pd_total;
+        routed.fetch_add(1, std::memory_order_relaxed);
+        if (!req.prefix_keys.empty()) {
+            const bool hit = decision.prefill_cached_blocks || decision.decode_cached_blocks;
+            (hit ? c.prefix_route_hits_total : c.prefix_route_misses_total)
+                .fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    return decision;
+}
+
+RouteDecision ReplicaRouter::choose_route(const RouteRequest& req) const {
     const ClusterSnapshot* snap = impl_->load_snapshot_tls();
     if (!snap || snap->replicas.empty()) {
         if (req.require_exact_swa) {
@@ -1826,6 +1857,36 @@ RouteDecision ReplicaRouter::route(const RouteRequest& req) const {
         return sc.candidates[(rng() & 1U)].decision;
     }
     return sc.candidates.front().decision;
+}
+
+obs::RouterRoutingStats ReplicaRouter::routing_stats() const noexcept {
+    const auto& c = impl_->counters;
+    obs::RouterRoutingStats stats;
+    stats.direct_unified_total        = c.direct_unified_total.load(std::memory_order_relaxed);
+    stats.disaggregated_pd_total      = c.disaggregated_pd_total.load(std::memory_order_relaxed);
+    stats.rejected_overload_total     = c.rejected_overload_total.load(std::memory_order_relaxed);
+    stats.rejected_capability_total   = c.rejected_capability_total.load(std::memory_order_relaxed);
+    stats.prefix_route_hits_total     = c.prefix_route_hits_total.load(std::memory_order_relaxed);
+    stats.prefix_route_misses_total   = c.prefix_route_misses_total.load(std::memory_order_relaxed);
+    stats.prefix_index_entries        = impl_->prefix_index.total_entries();
+    stats.prefix_index_approx_entries = impl_->prefix_index.approx_only_entries();
+    return stats;
+}
+
+std::vector<obs::PdBandwidthEntry> ReplicaRouter::bandwidth_matrix_snapshot() const {
+    std::vector<obs::PdBandwidthEntry> entries;
+    const auto snap = impl_->load_snapshot();
+    const auto bw   = impl_->bw_table.load(std::memory_order_acquire);
+    for (const auto& src : snap->replicas) {
+        for (const auto& dst : snap->replicas) {
+            const double bytes_per_ms = bw->load(src.slot_id, dst.slot_id);
+            if (bytes_per_ms <= 0.0) continue;
+            // Decimal Gbit/s = bytes/ms * 1000 ms/s * 8 bits/byte / 1e9 bits/Gbit.
+            entries.push_back(
+                {src.endpoint.instance_id, dst.endpoint.instance_id, bytes_per_ms * 8.e-6});
+        }
+    }
+    return entries;
 }
 
 std::shared_ptr<const ClusterSnapshot> ReplicaRouter::snapshot() const {

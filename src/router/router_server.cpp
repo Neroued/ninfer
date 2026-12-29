@@ -1,5 +1,4 @@
 #include "ninfer/router/router_server.h"
-#include "ninfer/version.h"
 #include "flat_map.h"
 
 #include "ninfer/core/log.h"
@@ -8,12 +7,16 @@
 #include "ninfer/hash.h"
 #include "ninfer/json/json.h"
 #include "ninfer/net/mux.h"
+#include "ninfer/obs/format_pretty.h"
+#include "ninfer/obs/json_codec.h"
+#include "ninfer/obs/prometheus.h"
 #include "ninfer/protocol/codec.h"
 #include "ninfer/protocol/sse_emitter.h"
 #include "ninfer/serve/mux_wire.h"
 
 #include <algorithm>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
@@ -33,6 +36,39 @@
 
 namespace ninfer::router {
 namespace {
+
+template <class Int = std::uint64_t>
+Int query_number(std::string_view value) {
+    Int number{};
+    const auto end    = value.data() + value.size();
+    const auto result = std::from_chars(value.data(), end, number);
+    if (result.ec != std::errc{} || result.ptr != end)
+        throw std::invalid_argument("expected an unsigned integer");
+    return number;
+}
+
+void query_params(std::string_view query, auto accept) {
+    while (!query.empty()) {
+        const auto split = query.find('&');
+        const auto field = query.substr(0, split);
+        const auto equal = field.find('=');
+        if (!equal || equal == field.npos || equal + 1 == field.size())
+            throw std::invalid_argument("expected a query parameter with a value");
+        accept(field.substr(0, equal), field.substr(equal + 1));
+        if (split == query.npos) break;
+        query.remove_prefix(split + 1);
+    }
+}
+
+bool compact_detail(std::string_view query) {
+    bool compact = false;
+    query_params(query, [&](auto key, auto value) {
+        if (key != "detail" || (value != "compact" && value != "full"))
+            throw std::invalid_argument("expected detail=compact or detail=full");
+        compact = value == "compact";
+    });
+    return compact;
+}
 
 struct HttpApi {
     protocol::ApiFormat api;
@@ -69,6 +105,36 @@ std::uint64_t steady_now_ns() noexcept {
     return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                           std::chrono::steady_clock::now().time_since_epoch())
                                           .count());
+}
+
+std::uint64_t unix_now_ms() noexcept {
+    using namespace std::chrono;
+    return static_cast<std::uint64_t>(
+        duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
+}
+
+std::string_view worker_role(ServingRole role) noexcept {
+    if (role == ServingRole::PrefillOnly) return "prefill";
+    if (role == ServingRole::DecodeOnly) return "decode";
+    return "unified";
+}
+
+std::string_view role_name(RouterHaRole role) noexcept {
+    return role == RouterHaRole::Active ? "active" : "standby";
+}
+
+std::string_view api_name(protocol::ApiFormat api) noexcept {
+    switch (api) {
+    case protocol::ApiFormat::OpenAiChat:
+        return "chat";
+    case protocol::ApiFormat::OpenAiCompletions:
+        return "completions";
+    case protocol::ApiFormat::OpenAiResponses:
+        return "responses";
+    case protocol::ApiFormat::AnthropicMessages:
+        return "messages";
+    }
+    return {};
 }
 
 protocol::TokenLogprobEntry materialize_token_logprob(const frontend::TextFrontend& fe,
@@ -189,7 +255,11 @@ struct RouterRuntime::Impl {
         std::size_t state_bytes          = 0;
         bool rejected                    = false;
         std::atomic<bool> hello_received{false};
-        router::ReplicaTelemetry initial_telemetry;
+        // Protected by peers_mu. Pool connections can deliver the same sample out of order.
+        router::ReplicaTelemetry last_telemetry;
+        obs::WorkerStaticInfo static_info;
+        obs::WorkerTelemetryRollup last_rollup;
+        bool sampled = false;
         std::vector<std::byte> pd_layout_blob{};
         std::vector<std::byte> pd_transport_caps_blob{};
         std::unique_ptr<net::MuxPool> pool;
@@ -201,11 +271,25 @@ struct RouterRuntime::Impl {
         bool connected            = false;
         std::uint32_t backoff_ms  = 500;
         std::uint64_t next_try_ns = 0;
+        // Preserve the cumulative cursor over a mux reconnect to the same incarnation.
+        PeerEpochKey last_identity{};
+        obs::WorkerTelemetryRollup last_rollup{};
+        std::string last_model{};
     };
+
+    struct RequestTrace {
+        obs::RequestRecord record;
+        std::uint64_t received_ns = 0;
+        bool return_metrics       = false;
+    };
+
+    enum class Outcome { Completed, Cancelled, Failed, Rejected };
 
     // Async state machine for one external HTTP request (confined strictly to delivery_thread!).
     struct RoutedRequestSession {
         enum class Phase : std::uint8_t {
+            Frontend,
+            Queued,
             WaitingPrefill,
             WaitingImport,
             StreamingDecode,
@@ -213,8 +297,8 @@ struct RouterRuntime::Impl {
             Done,
         };
 
-        std::uint64_t req_seq = 0;
-        Phase phase           = Phase::WaitingPrefill;
+        RequestTrace trace;
+        Phase phase = Phase::Frontend;
 
         protocol::CanonicalRequest creq;
         frontend::PreparedPrompt prepared;
@@ -224,7 +308,6 @@ struct RouterRuntime::Impl {
         std::unique_ptr<frontend::StreamingOutputDecoder> decoder;
         std::shared_ptr<net::ResponseStream> stream;
         std::vector<net::HttpHeader> thdrs;
-        std::string traceparent;
 
         std::string resp_id;
         std::int64_t created_ts = 0;
@@ -246,11 +329,8 @@ struct RouterRuntime::Impl {
         std::vector<Hash128> prefix_keys{};
         std::vector<Hash128> alt_prefix_keys{};
         std::vector<Hash128> mm_hashes{};
-        HttpApi api{""};
         std::vector<std::uint32_t> excluded_prefill_slots{};
         std::vector<std::uint32_t> excluded_decode_slots{};
-        std::uint32_t prefill_retries        = 0;
-        std::uint32_t decode_retries         = 0;
         router::PrefillDispatch dispatch{};
         std::uint64_t lease_deadline_ns = 0;
 
@@ -273,12 +353,13 @@ struct RouterRuntime::Impl {
         std::uint32_t active_stream_id   = 0;
 
         serve::MuxPrefillManifest manifest{};
-        std::uint64_t started_ns           = 0;
+        std::optional<obs::MuxRequestExecStats> end_stats;
+        std::uint64_t dispatched_ns        = 0;
         std::uint64_t import_start_ns      = 0;
         std::uint64_t last_activity_ns     = 0;
         bool saw_first_token               = false;
         bool headers_written               = false;
-        bool finish_pending                = false;
+        std::optional<Outcome> finish_pending;
         std::uint32_t completion_toks      = 0;
         std::uint32_t cached_prompt_tokens = 0;
         std::deque<std::string> pending_writes;
@@ -288,34 +369,39 @@ struct RouterRuntime::Impl {
         std::vector<protocol::TokenLogprobEntry> token_logprobs;
         std::vector<protocol::TokenLogprobEntry> pending_stream_logprobs;
 
-        RoutedRequestSession(std::uint64_t seq, protocol::CanonicalRequest req,
+        RoutedRequestSession(RequestTrace ingress, protocol::CanonicalRequest req,
                              frontend::PreparedPrompt pp,
                              std::unique_ptr<frontend::StreamingOutputDecoder> dec,
                              Binding model_binding, std::shared_ptr<net::ResponseStream> st,
-                             HttpApi http_api, std::vector<net::HttpHeader> hdrs, std::string tp,
-                             std::string rid, std::int64_t ts, router::RouteDecision rdec,
-                             std::uint32_t btoks, std::size_t bpb, std::size_t st_b,
-                             std::size_t kv_b, std::optional<Hash128> wk,
+                             std::vector<net::HttpHeader> hdrs, std::string rid, std::int64_t ts,
+                             router::RouteDecision rdec, std::uint32_t btoks, std::size_t bpb,
+                             std::size_t st_b, std::size_t kv_b, std::optional<Hash128> wk,
                              std::vector<Hash128> pkeys, std::vector<Hash128> alt_pkeys,
                              std::vector<Hash128> mmh)
-            : req_seq(seq), creq(std::move(req)), prepared(std::move(pp)), decoder(std::move(dec)),
-              stream(std::move(st)), thdrs(std::move(hdrs)), traceparent(std::move(tp)),
+            : trace(std::move(ingress)), creq(std::move(req)), prepared(std::move(pp)),
+              decoder(std::move(dec)), stream(std::move(st)), thdrs(std::move(hdrs)),
               resp_id(std::move(rid)), created_ts(ts),
               emitter(creq.api, resp_id, creq.model, created_ts, creq.include_usage),
               decision(std::move(rdec)),
               prompt_tok_n(static_cast<std::uint32_t>(prepared.token_ids.size())),
               block_tokens(btoks), bytes_per_kv_block(bpb), state_bytes(st_b), est_kv_bytes(kv_b),
-              warming_key(wk),
-              prefix_keys(std::move(pkeys)), alt_prefix_keys(std::move(alt_pkeys)),
-              mm_hashes(std::move(mmh)), api(std::move(http_api)),
-              binding(std::move(model_binding)) {
+              warming_key(wk), prefix_keys(std::move(pkeys)), alt_prefix_keys(std::move(alt_pkeys)),
+              mm_hashes(std::move(mmh)), binding(std::move(model_binding)) {
             emitter.set_response_context(creq);
         }
+    };
+
+    struct EventStream {
+        std::shared_ptr<net::ResponseStream> stream;
+        std::shared_ptr<obs::EventHub::Subscription> subscription;
+        std::uint64_t interval_ns       = 0;
+        std::uint64_t next_heartbeat_ns = 0;
     };
 
     struct DeliveryEvent {
         enum class Kind : std::uint8_t {
             StartSession,
+            Subscribe,
             WorkerFrame,
             WorkerSessionClosed,
             WorkerDead,
@@ -325,6 +411,7 @@ struct RouterRuntime::Impl {
         Kind kind                 = Kind::ClientWritable;
         std::uint64_t req_seq     = 0;
         std::uint64_t session_id  = 0;
+        std::unique_ptr<EventStream> subscriber;
         std::shared_ptr<RoutedRequestSession> sess;
         std::shared_ptr<WorkerPeer> peer;
         net::MuxFrame frame{};
@@ -353,13 +440,53 @@ struct RouterRuntime::Impl {
     std::atomic<std::uint64_t> requests_total{0};
     std::atomic<std::uint64_t> requests_active{0};
     std::atomic<std::uint64_t> mux_errors{0};
-    protocol::AtomicLatencyHistogram ttft_hist;
-    protocol::AtomicLatencyHistogram e2e_hist;
+    std::atomic<std::uint64_t> requests_completed{0};
+    std::atomic<std::uint64_t> requests_cancelled{0};
+    std::atomic<std::uint64_t> requests_failed{0};
+    std::atomic<std::uint64_t> requests_rejected{0};
+    std::atomic<std::uint64_t> pending_admissions_count{0};
+    std::atomic<std::uint64_t> waiting_prefill{0};
+    std::atomic<std::uint64_t> waiting_import{0};
+    std::atomic<std::uint64_t> streaming_decode{0};
+    std::atomic<std::uint64_t> prefill_retries_total{0};
+    std::atomic<std::uint64_t> decode_retries_total{0};
+    std::atomic<std::uint64_t> failovers_total{0};
+    std::atomic<std::uint64_t> admission_queue_timeouts_total{0};
+    obs::TtftHistogram ttft_hist;
+    obs::TpotHistogram tpot_hist;
+    obs::E2eHistogram e2e_hist;
+    obs::QueueHistogram queue_hist;
+    obs::PdTransferHistogram pd_transfer_hist;
+    obs::RequestLedger ledger{config.request_ledger_capacity};
+    obs::EventHub events;
+    std::vector<EventStream> subscribers;
+    std::uint64_t started_ns      = steady_now_ns();
+    std::uint64_t started_unix_ms = unix_now_ms();
+    obs::RollingWindow window;
+    std::uint64_t last_heartbeat_ns       = 0;
+    std::uint64_t last_heartbeat_requests = 0;
+    std::uint64_t last_heartbeat_tokens   = 0;
+
+    struct PendingQuery {
+        std::uint64_t session_id;
+        std::uint64_t deadline_ns;
+        std::shared_ptr<WorkerPeer> peer;
+        std::shared_ptr<net::ResponseStream> stream;
+        HttpApi api;
+    };
+
+    std::mutex queries_mu;
+    std::uint64_t next_query_id = 1;
+    std::unordered_map<std::uint64_t, PendingQuery> pending_queries;
+
 
     // Serialize expensive tokenizer construction without holding the membership
     // lock. Publication and retirement share peers_mu with worker selection.
     std::mutex handshake_mu;
     mutable std::mutex peers_mu;
+    obs::ClusterTotalsSnapshot cluster_counters;
+    obs::WindowSample window_counters;
+    double lifetime_max_pressure = 0.0;
     FlatMap<std::string, Binding> models;
     FlatMap<std::string, SmallVector<Hash128, 2>> model_prefix_abis;
     FlatMap<std::string, std::shared_ptr<WorkerPeer>> peers;
@@ -393,7 +520,6 @@ struct RouterRuntime::Impl {
     FlatMap<std::uint64_t, std::shared_ptr<RoutedRequestSession>> active_sessions;
     FlatMap<SessionStreamKey, std::uint64_t, SessionStreamKeyHash> stream_to_req;
     std::deque<PendingAdmission> pending_admissions;
-    std::atomic<std::size_t> pending_admissions_count{0};
     std::vector<PendingLeaseRelease> pending_lease_releases;
 
     void wake_delivery_for_admission() {
@@ -667,7 +793,93 @@ struct RouterRuntime::Impl {
         }
     }
 
+    static double pressure(const WorkerPeer& peer) {
+        const auto& r = peer.last_rollup;
+        return r.device_usable_bytes
+                   ? obs::context_pressure_ratio(r.device_usable_bytes, r.device_avail_bytes)
+                   : peer.last_telemetry.peak_kv_utilization;
+    }
+
+    // Counters survive departures. A worker's first sample contributes its lifetime totals
+    // but establishes a baseline for throughput, so joining a busy pool cannot cause a spike.
+    void record_rollup_locked(WorkerPeer& peer, obs::WorkerTelemetryRollup r) {
+        const auto& prev = peer.last_rollup;
+        auto& c          = cluster_counters;
+        auto& w          = window_counters;
+        // An unsequenced bootstrap sample after reconnect can precede fresh telemetry.
+        // Only a different incarnation can reset a cumulative counter.
+        const auto delta = [](std::uint64_t& value, std::uint64_t prior) {
+            value = std::max(value, prior);
+            return value - prior;
+        };
+        const auto add = [&](std::uint64_t& value, std::uint64_t prior, std::uint64_t& total,
+                             std::uint64_t& rolling) {
+            const auto increment = delta(value, prior);
+            total += increment;
+            if (peer.sampled) rolling += increment;
+        };
+        add(r.computed_prefill_tokens, prev.computed_prefill_tokens, c.computed_prefill_tokens,
+            w.computed_prefill_tokens);
+        add(r.reused_prompt_tokens, prev.reused_prompt_tokens, c.reused_prompt_tokens,
+            w.reused_prompt_tokens);
+        add(r.committed_decode_tokens, prev.committed_decode_tokens, c.committed_decode_tokens,
+            w.committed_decode_tokens);
+        add(r.decode_steps, prev.decode_steps, c.decode_steps, w.decode_steps);
+        add(r.decode_row_rounds, prev.decode_row_rounds, c.decode_row_rounds, w.decode_row_rounds);
+        add(r.decode_busy_ns, prev.decode_busy_ns, c.decode_busy_ns, w.decode_busy_ns);
+        add(r.spec_drafts_proposed, prev.spec_drafts_proposed, c.spec_drafts_proposed,
+            w.spec_drafts_proposed);
+        add(r.spec_drafts_accepted, prev.spec_drafts_accepted, c.spec_drafts_accepted,
+            w.spec_drafts_accepted);
+        add(r.spec_row_rounds, prev.spec_row_rounds, c.spec_row_rounds, w.spec_row_rounds);
+        c.preemptions += delta(r.preemptions, prev.preemptions);
+        peer.last_rollup      = r;
+        peer.sampled          = true;
+        lifetime_max_pressure = std::max(lifetime_max_pressure, pressure(peer));
+    }
+
+    void health_event(const WorkerPeer& peer, bool healthy, bool draining_now) {
+        const log::Field fields[] = {
+            {"instance_id", peer.ep.instance_id}, {"healthy", healthy}, {"draining", draining_now}};
+        events.publish_and_log(log::Level::Info, "router", "worker_health_changed",
+                               "worker " + peer.ep.instance_id +
+                                   (healthy ? " healthy" : " unhealthy") +
+                                   (draining_now ? " draining" : ""),
+                               fields);
+    }
+
+    void disconnected(const std::shared_ptr<WorkerPeer>& peer, std::string_view reason) {
+        fail_queries([&](const PendingQuery& q) { return q.peer == peer; }, 503);
+        const log::Field fields[] = {{"instance_id", peer->ep.instance_id}, {"reason", reason}};
+        events.publish_and_log(log::Level::Warn, "router", "worker_disconnected",
+                               "worker disconnected: " + peer->ep.instance_id + " (" +
+                                   std::string(reason) + ")",
+                               fields);
+    }
+
+    void change_role(RouterHaRole role) {
+        const auto previous = ha_role.exchange(role, std::memory_order_acq_rel);
+        if (previous == role) return;
+        const log::Field fields[] = {{"previous_role", role_name(previous)},
+                                     {"ha_role", role_name(role)}};
+        events.publish_and_log(log::Level::Info, "router", "ha_role_changed",
+                               "HA role changed to " + std::string(role_name(role)), fields);
+        maybe_log_readiness_transition("HA role changed");
+    }
+
+    void begin_drain() {
+        if (draining.exchange(true, std::memory_order_acq_rel)) return;
+        events.publish_and_log(log::Level::Info, "router", "drain_started", "draining requests");
+        http->begin_drain();
+        maybe_log_readiness_transition("draining");
+    }
+
     void retire_peer_locked(const std::shared_ptr<WorkerPeer>& peer) {
+        if (auto it = configured_workers.find(peer->ep.instance_id);
+            it != configured_workers.end() && peer->sampled) {
+            it->second.last_identity = peer->identity;
+            it->second.last_rollup   = peer->last_rollup;
+        }
         peers.erase(peer->ep.instance_id);
         (void)replica_router.remove_instance(peer->ep.instance_id);
         if (peer->binding) {
@@ -742,6 +954,13 @@ struct RouterRuntime::Impl {
             }
             first_hello                  = true;
             peer->identity               = identity;
+            peer->static_info            = h.static_info;
+            auto& configured             = configured_workers.at(id);
+            configured.last_model        = model_id;
+            if (configured.last_identity == identity && identity.epoch) {
+                peer->last_rollup = configured.last_rollup;
+                peer->sampled     = true;
+            }
             peer->max_context_tokens     = h.max_context_tokens;
             peer->replica_count          = std::max(1U, h.replica_count);
             peer->kv_abi_fingerprint     = h.kv_abi_fingerprint;
@@ -762,25 +981,30 @@ struct RouterRuntime::Impl {
             }
             endpoint.kv_bytes_per_block   = peer->kv_bytes_per_block;
             endpoint.state_bytes          = peer->state_bytes;
+            peer->ep.locality             = h.locality;
             endpoint.locality             = h.locality;
             endpoint.coupled_ep_domain_id = h.coupled_ep_domain_id;
             models[model_id]              = binding;
             peer->binding                 = std::move(binding);
             rebuild_model_prefix_abis_locked(model_id);
-            (void)replica_router.register_instance(std::move(endpoint), peer->initial_telemetry);
+            (void)replica_router.register_instance(std::move(endpoint), peer->last_telemetry);
             peer->hello_received.store(true, std::memory_order_release);
         }
         if (first_hello) {
-            const char* role_str = (peer->ep.role == ServingRole::PrefillOnly)
-                                       ? "prefill"
-                                       : (peer->ep.role == ServingRole::DecodeOnly ? "decode"
-                                                                                   : "unified");
-            log::info("router",
-                      "worker ready: id=" + id + " (" + peer->ep.host + ":" +
-                          std::to_string(peer->ep.port) + ") role=" + role_str + " model=" +
-                          model_id + " family=" + h.frontend_family + " max_context=" +
-                          std::to_string(h.max_context_tokens) + " replicas=" +
-                          std::to_string(std::max(1U, h.replica_count)));
+            const log::Field fields[] = {{"instance_id", id},
+                                         {"role", worker_role(peer->ep.role)},
+                                         {"model_id", model_id},
+                                         {"host", peer->ep.host},
+                                         {"port", peer->ep.port},
+                                         {"frontend_family", h.frontend_family},
+                                         {"max_context_tokens", h.max_context_tokens},
+                                         {"replica_count", peer->replica_count}};
+            events.publish_and_log(log::Level::Info, "router", "worker_connected",
+                                   "worker ready: id=" + id + " (" + peer->ep.host + ":" +
+                                       std::to_string(peer->ep.port) +
+                                       ") role=" + std::string(worker_role(peer->ep.role)) +
+                                       " model=" + model_id,
+                                   fields);
             maybe_log_readiness_transition("worker " + id + " joined");
         }
     }
@@ -808,24 +1032,31 @@ struct RouterRuntime::Impl {
             }
             return;
         }
+        if (frame.header.tag == net::MuxTag::ObsQueryResp && frame.header.stream_id == 0) {
+            resolve_query(session_id, frame.payload);
+            return;
+        }
         if (!peer->hello_received.load(std::memory_order_acquire)) return;
         if (frame.header.tag == net::MuxTag::TelemetryDelta) {
             try {
                 const auto td = serve::decode_mux_telemetry(frame.payload);
-                bool updated = false;
+                bool changed  = false;
                 {
                     std::lock_guard lk(peers_mu);
-                    if (current_peer_locked(peer) && peer->hello_received) {
-                        replica_router.update_telemetry(peer->ep.instance_id, td.telemetry,
-                                                        td.acked_prefill_dispatches);
-                        updated = true;
-                    }
+                    if (!current_peer_locked(peer) || !peer->hello_received) return;
+                    auto& previous = peer->last_telemetry;
+                    if (previous.sample_seq && td.telemetry.sample_seq <= previous.sample_seq)
+                        return;
+                    changed = previous.healthy != td.telemetry.healthy ||
+                              previous.draining != td.telemetry.draining;
+                    replica_router.update_telemetry(peer->ep.instance_id, td.telemetry,
+                                                    td.acked_prefill_dispatches);
+                    previous = td.telemetry;
+                    record_rollup_locked(*peer, td.rollup);
                 }
-                if (updated) {
-                    wake_delivery_for_admission();
-                    maybe_log_readiness_transition("telemetry update from " +
-                                                   peer->ep.instance_id);
-                }
+                if (changed) health_event(*peer, td.telemetry.healthy, td.telemetry.draining);
+                wake_delivery_for_admission();
+                maybe_log_readiness_transition("telemetry update from " + peer->ep.instance_id);
             } catch (...) {}
             return;
         }
@@ -846,7 +1077,17 @@ struct RouterRuntime::Impl {
         if (frame.header.tag == net::MuxTag::DrainNotice) {
             try {
                 const auto dn = serve::decode_mux_drain_notice(frame.payload);
-                (void)replica_router.set_draining(peer->ep.instance_id, dn.draining);
+                bool healthy;
+                {
+                    std::lock_guard lk(peers_mu);
+                    if (!current_peer_locked(peer) || peer->last_telemetry.draining == dn.draining)
+                        return;
+                    peer->last_telemetry.draining = dn.draining;
+                    healthy                       = peer->last_telemetry.healthy;
+                    (void)replica_router.set_draining(peer->ep.instance_id, dn.draining);
+                }
+                health_event(*peer, healthy, dn.draining);
+                maybe_log_readiness_transition("worker drain notice");
             } catch (...) {}
             return;
         }
@@ -902,6 +1143,7 @@ struct RouterRuntime::Impl {
 
     void on_worker_session_closed_io(const std::shared_ptr<WorkerPeer>& peer,
                                      std::uint64_t session_id, std::string reason) {
+        fail_queries([&](const PendingQuery& q) { return q.session_id == session_id; }, 503);
         DeliveryEvent ev;
         ev.kind       = DeliveryEvent::Kind::WorkerSessionClosed;
         ev.session_id = session_id;
@@ -933,10 +1175,7 @@ struct RouterRuntime::Impl {
             }
             if (was_present) {
                 mux_errors.fetch_add(1, std::memory_order_relaxed);
-                log::warn("router", "worker disconnected: id=" + dead_peer->ep.instance_id + " (" +
-                                        dead_peer->ep.host + ":" +
-                                        std::to_string(dead_peer->ep.port) + "): " + reason +
-                                        " (will auto-retry)");
+                disconnected(dead_peer, reason);
                 maybe_log_readiness_transition("worker " + dead_peer->ep.instance_id +
                                                " disconnected");
                 reconnect_cv.notify_one();
@@ -964,7 +1203,7 @@ struct RouterRuntime::Impl {
 
         auto peer     = std::make_shared<WorkerPeer>();
         peer->ep                = ep;
-        peer->initial_telemetry = initial;
+        peer->last_telemetry    = initial;
         peer->pool = std::make_unique<net::MuxPool>(
             *mux_client, ep.host, ep.port, config.mux_connections_per_peer, mcfg, "/internal/mux");
 
@@ -1034,6 +1273,7 @@ struct RouterRuntime::Impl {
             }
         }
         if (peer) {
+            disconnected(peer, "worker removed");
             if (peer->pool) peer->pool->close_all();
             DeliveryEvent ev;
             ev.kind        = DeliveryEvent::Kind::WorkerDead;
@@ -1187,14 +1427,253 @@ struct RouterRuntime::Impl {
         finish_export(s, allow_normal_lease_release);
     }
 
-    void complete_and_erase_session(const std::shared_ptr<RoutedRequestSession>& s,
-                                    bool allow_normal_lease_release = false) {
-        if (s->phase == RoutedRequestSession::Phase::Done) return;
-        s->phase = RoutedRequestSession::Phase::Done;
-        release_session_resources(*s, allow_normal_lease_release);
-        if (active_sessions.erase(s->req_seq) > 0) {
-            requests_active.fetch_sub(1, std::memory_order_relaxed);
+    RequestTrace begin_request(const net::HttpRequest& req, const HttpApi& api) {
+        RequestTrace trace;
+        trace.received_ns = steady_now_ns();
+        trace.return_metrics =
+            config.always_return_metrics || req.header("x-ninfer-metrics") == "1";
+        auto& r             = trace.record;
+        r.request_id        = next_req_seq.fetch_add(1, std::memory_order_relaxed);
+        r.client_request_id = req.header("x-request-id").value_or("");
+        r.trace_id          = req.trace.traceparent;
+        r.started_unix_ms   = unix_now_ms();
+        r.api               = api_name(api.api);
+        r.ingress           = obs::IngressKind::Router;
+        requests_total.fetch_add(1, std::memory_order_relaxed);
+        requests_active.fetch_add(1, std::memory_order_relaxed);
+        ledger.upsert_active(r);
+        return trace;
+    }
+
+    void log_request(const obs::RequestRecord& r) const {
+        if (!config.log_requests && log::level() > log::Level::Debug) return;
+        const auto level = config.log_requests ? log::Level::Info : log::Level::Debug;
+        if (log::format() == log::Format::Pretty) {
+            log::emit_event(level, "router", "request", obs::format_request_log_pretty(r));
+            return;
         }
+        const log::Field fields[] = {
+            {"client_request_id", r.client_request_id},
+            {"ingress", obs::ingress_name(r.ingress)},
+            {"api", r.api},
+            {"model", r.model},
+            {"stream", r.stream},
+            {"phase", r.phase},
+            {"route_mode", r.route_mode},
+            {"prefill_instance_id", r.prefill_instance_id},
+            {"decode_instance_id", r.decode_instance_id},
+            {"replica_id", r.replica_id},
+            {"http_status", r.http_status},
+            {"finish_reason", r.finish_reason},
+            {"error_code", r.error_code},
+            {"error_message", r.error_message},
+            {"prompt_tokens", r.prompt_tokens},
+            {"cached_prompt_tokens", r.cached_prompt_tokens},
+            {"computed_prefill_tokens", r.computed_prefill_tokens},
+            {"completion_tokens", r.completion_tokens},
+            {"reasoning_tokens", r.reasoning_tokens},
+            {"committed_decode_tokens", r.committed_decode_tokens},
+            {"preprocess_ms", static_cast<double>(r.preprocess_ns) / 1.e6},
+            {"queue_ms", static_cast<double>(r.queue_ns) / 1.e6},
+            {"prefill_ms", static_cast<double>(r.prefill_ns) / 1.e6},
+            {"pd_transfer_ms", static_cast<double>(r.pd_transfer_ns) / 1.e6},
+            {"ttft_ms", static_cast<double>(r.ttft_ns) / 1.e6},
+            {"decode_ms", static_cast<double>(r.decode_ns) / 1.e6},
+            {"tpot_ms", r.tpot_ms()},
+            {"e2e_ms", r.elapsed_ms},
+            {"decode_rounds", r.decode_rounds},
+            {"speculative_rounds", r.speculative_rounds},
+            {"drafted_tokens", r.drafted_tokens},
+            {"accepted_tokens", r.accepted_tokens},
+            {"acceptance_rate", r.acceptance_rate()},
+            {"tokens_per_round", r.tokens_per_round()},
+            {"fallback_steps", r.fallback_steps},
+            {"preemptions", r.preemptions},
+            {"host_restores", r.host_restores},
+            {"prefill_retries", r.prefill_retries},
+            {"decode_retries", r.decode_retries}};
+        log::emit_event(level, "router", "request", {}, fields, {r.trace_id, r.request_id});
+    }
+
+    static void stamp_result(RequestTrace& trace, Outcome outcome, int status,
+                             std::string_view error_code = {}, std::string_view error = {}) {
+        auto& r = trace.record;
+        switch (outcome) {
+        case Outcome::Completed:
+            r.phase = "completed";
+            break;
+        case Outcome::Cancelled:
+            r.phase = "cancelled";
+            break;
+        case Outcome::Failed:
+            r.phase = "failed";
+            break;
+        case Outcome::Rejected:
+            r.phase = "rejected";
+            break;
+        }
+        r.http_status   = static_cast<std::uint16_t>(status);
+        r.error_code    = error_code;
+        r.error_message = obs::bounded_error_message(error);
+        r.e2e_ns        = steady_now_ns() - trace.received_ns;
+        r.elapsed_ms    = static_cast<double>(r.e2e_ns) / 1.e6;
+    }
+
+    // Every inference ingress, including failures before a route exists, retires here once.
+    void finish_request(RequestTrace& trace, Outcome outcome) {
+        auto& r = trace.record;
+        if (outcome == Outcome::Completed) {
+            e2e_hist.observe_ns(r.e2e_ns);
+            if (r.committed_decode_tokens && r.decode_ns) tpot_hist.observe(r.tpot_ms() / 1.e3);
+        }
+        if (r.queue_ns) queue_hist.observe_ns(r.queue_ns);
+        log_request(r);
+        ledger.complete_request(std::move(r));
+        switch (outcome) {
+        case Outcome::Completed:
+            requests_completed.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case Outcome::Cancelled:
+            requests_cancelled.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case Outcome::Failed:
+            requests_failed.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case Outcome::Rejected:
+            requests_rejected.fetch_add(1, std::memory_order_relaxed);
+            break;
+        }
+        requests_active.fetch_sub(1, std::memory_order_relaxed);
+    }
+
+    static Outcome error_outcome(int status, std::string_view type) {
+        if (status == 499) return Outcome::Cancelled;
+        if ((status < 500 && type != "model_output_error" && type != "client_timeout") ||
+            status == 503)
+            return Outcome::Rejected;
+        return Outcome::Failed;
+    }
+
+    void frontend_error(RequestTrace& trace, const std::shared_ptr<net::ResponseStream>& stream,
+                        const HttpApi& api, const protocol::ApiErrorResponse& error) {
+        auto outcome = error_outcome(error.http_status, error.error_type);
+        if (stream->is_cancelled()) outcome = Outcome::Cancelled;
+        stamp_result(trace, outcome, outcome == Outcome::Cancelled ? 499 : error.http_status,
+                     error.code.empty() ? error.error_type : error.code, error.message);
+        auto& r         = trace.record;
+        r.preprocess_ns = r.e2e_ns - r.queue_ns;
+        finish_request(trace, outcome);
+        if (!stream->is_cancelled()) stream->send_response(api.error(error));
+    }
+
+    // Only the delivery thread moves a routed request through the live phase gauges.
+    using Phase = RoutedRequestSession::Phase;
+
+    void change_phase(RoutedRequestSession& s, Phase next) {
+        const auto gauge = [this](Phase phase) -> std::atomic<std::uint64_t>* {
+            switch (phase) {
+            case Phase::Queued:
+                return &pending_admissions_count;
+            case Phase::WaitingPrefill:
+                return &waiting_prefill;
+            case Phase::WaitingImport:
+                return &waiting_import;
+            case Phase::StreamingDecode:
+                return &streaming_decode;
+            default:
+                return nullptr;
+            }
+        };
+        if (s.phase != next) {
+            if (auto* prev = gauge(s.phase)) prev->fetch_sub(1, std::memory_order_relaxed);
+            if (auto* curr = gauge(next)) curr->fetch_add(1, std::memory_order_relaxed);
+            s.phase = next;
+        }
+        if (next == Phase::Done || next == Phase::FlushingEnd) return;
+        auto& r = s.trace.record;
+        if (next == Phase::WaitingPrefill) r.phase = "prefilling";
+        if (next == Phase::WaitingImport) r.phase = "waiting_import";
+        if (next == Phase::StreamingDecode) r.phase = "decoding";
+        update_execution(s);
+        ledger.upsert_active(r);
+    }
+
+    // Rebuild from the current attempt. A retried manifest replaces the old prefill sample.
+    static void update_execution(RoutedRequestSession& s) {
+        auto& r = s.trace.record;
+        if (s.decision.mode != RouteMode::Rejected) {
+            r.route_mode          = s.decision.mode == RouteMode::DirectUnified ? "direct" : "pd";
+            r.prefill_instance_id = s.decision.prefill_instance_id;
+            r.decode_instance_id  = s.decision.decode_instance_id;
+        }
+        const auto until          = s.dispatched_ns ? s.dispatched_ns : steady_now_ns();
+        const auto& p             = s.manifest.exec_stats;
+        const auto& d             = s.end_stats;
+        r.prompt_tokens           = s.prompt_tok_n;
+        r.cached_prompt_tokens    = s.cached_prompt_tokens;
+        r.completion_tokens       = s.completion_toks;
+        r.reasoning_tokens        = s.decoder ? s.decoder->reasoning_tokens() : 0;
+        r.committed_decode_tokens = s.completion_toks ? s.completion_toks - 1U : 0;
+        r.queue_ns                = until - s.trace.received_ns - r.preprocess_ns;
+        r.replica_id              = s.manifest.src_replica_id;
+        r.computed_prefill_tokens = 0;
+        r.prefill_ns              = 0;
+        r.decode_ns               = 0;
+        r.decode_rounds = r.speculative_rounds = r.drafted_tokens = r.accepted_tokens = 0;
+        r.fallback_steps = r.preemptions = r.host_restores = 0;
+        auto add = [&](const obs::MuxRequestExecStats& stats) {
+            r.replica_id = stats.replica_id;
+            r.computed_prefill_tokens += stats.computed_prefill_tokens;
+            r.queue_ns += stats.queue_ns;
+            r.prefill_ns += stats.prefill_ns;
+            r.decode_ns += stats.decode_ns;
+            r.decode_rounds += stats.decode_rounds;
+            r.speculative_rounds += stats.spec_rounds;
+            r.drafted_tokens += stats.drafted;
+            r.accepted_tokens += stats.accepted;
+            r.fallback_steps += stats.fallback_steps;
+            r.preemptions += stats.preemptions;
+            r.host_restores += stats.host_restores;
+        };
+        if (p)
+            add(*p);
+        else if (s.manifest.prefill_ms > 0)
+            r.prefill_ns = static_cast<std::uint64_t>(s.manifest.prefill_ms * 1.e6);
+        if (d) add(*d);
+    }
+
+    static Outcome completion_outcome(const RoutedRequestSession& s) {
+        return s.trace.record.finish_reason == "cancelled" ? Outcome::Cancelled
+                                                           : Outcome::Completed;
+    }
+
+    static void prepare_completion(RoutedRequestSession& s, std::string_view reason) {
+        update_execution(s);
+        auto& r         = s.trace.record;
+        r.finish_reason = reason;
+        stamp_result(s.trace, completion_outcome(s), 200);
+        if (!s.count_only) {
+            const bool direct = s.decision.mode == RouteMode::DirectUnified;
+            if (!(direct ? s.end_stats : s.manifest.exec_stats) &&
+                r.prompt_tokens >= r.cached_prompt_tokens)
+                r.computed_prefill_tokens = r.prompt_tokens - r.cached_prompt_tokens;
+            if (!r.ttft_ns) r.ttft_ns = r.e2e_ns;
+            if (!r.decode_ns && r.committed_decode_tokens) r.decode_ns = r.e2e_ns - r.ttft_ns;
+        }
+    }
+
+    void complete_and_erase_session(std::shared_ptr<RoutedRequestSession> s,
+                                    Outcome outcome                 = Outcome::Cancelled,
+                                    bool allow_normal_lease_release = false) {
+        if (s->phase == Phase::Done) return;
+        if (outcome == Outcome::Cancelled && s->trace.record.phase != "cancelled") {
+            update_execution(*s);
+            stamp_result(s->trace, outcome, 499, "cancelled", "client disconnected");
+        }
+        change_phase(*s, Phase::Done);
+        release_session_resources(*s, allow_normal_lease_release);
+        active_sessions.erase(s->trace.record.request_id);
+        finish_request(s->trace, outcome);
     }
 
     void fail_session(const std::shared_ptr<RoutedRequestSession>& s, int http_status,
@@ -1205,6 +1684,11 @@ struct RouterRuntime::Impl {
         if (cancel_upstream && s->active_mux_sess && s->active_stream_id != 0) {
             (void)s->active_mux_sess->send_cancel(s->active_stream_id);
         }
+        const auto outcome =
+            s->stream->is_cancelled() ? Outcome::Cancelled : error_outcome(http_status, err_type);
+        update_execution(*s);
+        stamp_result(s->trace, outcome, outcome == Outcome::Cancelled ? 499 : http_status,
+                     code.empty() ? err_type : std::string_view(code), err_msg);
         protocol::ApiErrorResponse err{http_status, std::string(err_type), std::move(code),
                                        std::string(err_msg), std::move(param)};
         if (!s->stream->is_cancelled()) {
@@ -1217,21 +1701,15 @@ struct RouterRuntime::Impl {
             } else {
                 std::string buf;
                 s->emitter.emit_error(buf, err, s->creq.request_id);
-                s->pending_writes.push_back(std::move(buf));
-                const auto deadline = std::chrono::steady_clock::now() +
-                                      std::chrono::milliseconds(config.stream_write_timeout_ms);
-                for (auto& chunk : s->pending_writes) {
-                    const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
-                        deadline - std::chrono::steady_clock::now());
-                    if (!s->stream->write_chunk_blocking(std::move(chunk), remaining)) {
-                        s->stream->abort();
-                        break;
-                    }
-                }
-                if (!s->stream->is_cancelled()) s->stream->finish();
+                enqueue_sse(s, std::move(buf));
+                release_session_resources(*s, allow_normal_lease_release);
+                change_phase(*s, Phase::FlushingEnd);
+                s->finish_pending = outcome;
+                flush_client_writes(s, steady_now_ns());
+                return;
             }
         }
-        complete_and_erase_session(s, allow_normal_lease_release);
+        complete_and_erase_session(s, outcome, allow_normal_lease_release);
     }
 
     void enqueue_sse(const std::shared_ptr<RoutedRequestSession>& s, std::string data) {
@@ -1268,7 +1746,7 @@ struct RouterRuntime::Impl {
         }
         if (s->finish_pending && s->pending_writes.empty()) {
             s->stream->finish();
-            complete_and_erase_session(s);
+            complete_and_erase_session(s, *s->finish_pending);
         }
     }
 
@@ -1294,9 +1772,10 @@ struct RouterRuntime::Impl {
         if (!count) return;
         if (!s->saw_first_token) {
             s->saw_first_token = true;
-            if (s->started_ns > 0 && now_ns >= s->started_ns) {
-                ttft_hist.observe_ns(now_ns - s->started_ns);
-            }
+            s->trace.record.ttft_ns = steady_now_ns() - s->trace.received_ns;
+            ttft_hist.observe_ns(s->trace.record.ttft_ns);
+            ledger.update_active(s->trace.record.request_id,
+                                 [&](auto& r) { r.ttft_ns = s->trace.record.ttft_ns; });
         }
         s->completion_toks += static_cast<std::uint32_t>(count);
         if (s->creq.sampling.return_logprobs && !logprobs.empty()) {
@@ -1379,6 +1858,11 @@ struct RouterRuntime::Impl {
         req.media_placeholders              = prompt.media_placeholders;
     }
 
+    void retry_decode(RoutedRequestSession& s) {
+        ++s.trace.record.decode_retries;
+        decode_retries_total.fetch_add(1, std::memory_order_relaxed);
+    }
+
     void begin_decode_phase(const std::shared_ptr<RoutedRequestSession>& s, std::uint64_t now_ns,
                             bool late_bind = false) {
         const bool is_pd = (s->decision.mode == router::RouteMode::DisaggregatedPd);
@@ -1398,6 +1882,8 @@ struct RouterRuntime::Impl {
                 return;
             }
             if (lb.mode == router::RouteMode::DisaggregatedPd) {
+                if (s->trace.record.decode_retries && lb.decode_slot != s->decision.decode_slot)
+                    failovers_total.fetch_add(1, std::memory_order_relaxed);
                 s->decision.decode_slot          = lb.decode_slot;
                 s->decision.decode_instance_id   = lb.decode_instance_id;
                 s->decision.decode_cached_blocks = lb.decode_cached_blocks;
@@ -1426,9 +1912,13 @@ struct RouterRuntime::Impl {
                 auto alt_peer = find_peer(alt.decode_instance_id, s->binding);
                 if (alt_peer && alt_peer->pool) {
                     if (auto alt_sess = alt_peer->pool->pick_session()) {
-                        s->decision.decode_slot          = alt.decode_slot;
-                        s->decision.decode_instance_id   = alt.decode_instance_id;
-                        s->decision.decode_cached_blocks = alt.decode_cached_blocks;
+                        if (alt.decode_slot != s->decision.decode_slot)
+                            failovers_total.fetch_add(1, std::memory_order_relaxed);
+                        s->decision = alt;
+                        if (!is_pd && alt.mode == RouteMode::DisaggregatedPd) {
+                            dispatch_phase1(s, now_ns);
+                            return;
+                        }
                         s->decode_peer                   = std::move(alt_peer);
                         dsess                            = std::move(alt_sess);
                     }
@@ -1492,17 +1982,16 @@ struct RouterRuntime::Impl {
                                       s->import_bytes);
         s->decode_reserved    = true;
         s->import_outstanding = (s->import_bytes > 0);
-        s->import_start_ns    = now_ns;
+
 
         const std::uint64_t mux_sid = dsess->session_id();
         const std::uint32_t dsid    = dsess->allocate_stream_id();
         s->active_mux_sess          = dsess;
         s->active_mux_sess_id       = mux_sid;
         s->active_stream_id         = dsid;
-        s->phase = is_pd ? RoutedRequestSession::Phase::WaitingImport
-                         : RoutedRequestSession::Phase::StreamingDecode;
+        change_phase(*s, is_pd ? Phase::WaitingImport : Phase::StreamingDecode);
         s->last_activity_ns = now_ns;
-        stream_to_req[SessionStreamKey{mux_sid, dsid}] = s->req_seq;
+        stream_to_req[SessionStreamKey{mux_sid, dsid}] = s->trace.record.request_id;
 
         serve::MuxDecodeRequest dreq;
         dreq.require_exact_swa   = s->creq.require_exact_swa;
@@ -1517,7 +2006,7 @@ struct RouterRuntime::Impl {
         dreq.thinking_budget        = s->prepared.thinking_budget;
         dreq.reasoning_close_tokens = s->prepared.reasoning_close_tokens;
         dreq.first_token         = s->manifest.first_token;
-        dreq.traceparent         = s->traceparent;
+        dreq.traceparent            = s->trace.record.trace_id;
         dreq.is_unified_direct   = !is_pd;
         dreq.sampling            = s->sampling;
         dreq.count_only          = s->count_only;
@@ -1561,7 +2050,9 @@ struct RouterRuntime::Impl {
             }
         }
         const auto tag = is_pd ? net::MuxTag::DecodeImportRequest : net::MuxTag::UnifiedRequest;
-        if (!dsess->send_frame(dsid, tag, serve::encode_mux_decode_req(dreq))) {
+        const auto payload = serve::encode_mux_decode_req(dreq);
+        if (is_pd) s->import_start_ns = steady_now_ns();
+        if (!dsess->send_frame(dsid, tag, payload)) {
             stream_to_req.erase(SessionStreamKey{mux_sid, dsid});
             s->active_mux_sess.reset();
             s->active_mux_sess_id = 0;
@@ -1575,9 +2066,9 @@ struct RouterRuntime::Impl {
                 s->decode_reserved       = false;
                 s->decode_reserved_bytes = 0;
             }
-            if (is_pd && s->decode_retries < 2U) {
+            if (is_pd && s->trace.record.decode_retries < 2U) {
                 s->excluded_decode_slots.push_back(s->decision.decode_slot);
-                ++s->decode_retries;
+                retry_decode(*s);
                 begin_decode_phase(s, now_ns, /*late_bind=*/true);
                 return;
             }
@@ -1621,9 +2112,9 @@ struct RouterRuntime::Impl {
         s->active_mux_sess          = psess;
         s->active_mux_sess_id       = mux_sid;
         s->active_stream_id         = psid;
-        s->phase                    = RoutedRequestSession::Phase::WaitingPrefill;
+        change_phase(*s, Phase::WaitingPrefill);
         s->last_activity_ns         = now_ns;
-        stream_to_req[SessionStreamKey{mux_sid, psid}] = s->req_seq;
+        stream_to_req[SessionStreamKey{mux_sid, psid}] = s->trace.record.request_id;
 
         serve::MuxPrefillRequest preq;
         preq.require_exact_swa      = s->creq.require_exact_swa;
@@ -1633,7 +2124,7 @@ struct RouterRuntime::Impl {
         preq.max_output_tokens      = s->effective_output;
         preq.thinking_budget        = s->prepared.thinking_budget;
         preq.reasoning_close_tokens = s->prepared.reasoning_close_tokens;
-        preq.traceparent       = s->traceparent;
+        preq.traceparent            = s->trace.record.trace_id;
         preq.sampling          = s->sampling;
         preq.count_only        = s->count_only;
         preq.constraint        = s->prepared.constraint;
@@ -1663,14 +2154,16 @@ struct RouterRuntime::Impl {
                           std::optional<std::uint32_t> exclude_p,
                           std::optional<std::uint32_t> exclude_d) {
         if (s->saw_first_token || s->headers_written || s->stream->is_cancelled() ||
-            s->prefill_retries >= 2U) {
+            s->trace.record.prefill_retries >= 2U) {
             return false;
         }
         if (exclude_p.has_value()) s->excluded_prefill_slots.push_back(*exclude_p);
         if (exclude_d.has_value()) s->excluded_decode_slots.push_back(*exclude_d);
         const auto next_dec = replica_router.route(make_route_request(*s, std::nullopt));
         if (next_dec.mode == router::RouteMode::Rejected) return false;
-        ++s->prefill_retries;
+        ++s->trace.record.prefill_retries;
+        prefill_retries_total.fetch_add(1, std::memory_order_relaxed);
+        failovers_total.fetch_add(1, std::memory_order_relaxed);
         s->decision           = next_dec;
         s->manifest           = {};
         s->last_heartbeat_ns    = 0;
@@ -1693,18 +2186,20 @@ struct RouterRuntime::Impl {
     void admit_routed_session(const std::shared_ptr<RoutedRequestSession>& s,
                               router::RouteDecision dec, std::uint64_t now_ns) {
         s->decision = std::move(dec);
-        requests_total.fetch_add(1, std::memory_order_relaxed);
-        requests_active.fetch_add(1, std::memory_order_relaxed);
+        s->dispatched_ns = steady_now_ns();
         start_routed_session(s, now_ns);
     }
 
     void handle_start_session(const std::shared_ptr<RoutedRequestSession>& s, std::uint64_t now_ns) {
-        if (!s || s->stream->is_cancelled()) return;
+        if (s->stream->is_cancelled()) {
+            complete_and_erase_session(s);
+            return;
+        }
         if (pending_admissions.empty() || s->creq.require_exact_swa) {
             const auto dec = replica_router.route(make_route_request(*s, std::nullopt));
             if (dec.reject_kind == RouteRejectKind::UnsupportedCapability) {
-                s->stream->send_response(s->api.error(
-                    {422, "invalid_request_error", "unsupported_capability", dec.reject_reason}));
+                fail_session(s, 422, "invalid_request_error", dec.reject_reason, false, false,
+                             "unsupported_capability");
                 return;
             }
             if (pending_admissions.empty() && dec.mode != router::RouteMode::Rejected) {
@@ -1713,32 +2208,33 @@ struct RouterRuntime::Impl {
             }
             if (dec.mode == RouteMode::Rejected &&
                 (!dec.transient_overload || config.max_pending_admissions == 0)) {
-                s->stream->send_response(
-                    s->api.error({503, "overloaded", "overloaded", dec.reject_reason}));
+                fail_session(s, 503, "overloaded", dec.reject_reason, false, false, "overloaded");
                 return;
             }
         }
         if (pending_admissions.size() >= config.max_pending_admissions) {
-            s->stream->send_response(s->api.error(
-                {503, "overloaded", "overloaded", "router admission queue full"}));
+            fail_session(s, 503, "overloaded", "router admission queue full", false, false,
+                         "overloaded");
             return;
         }
         s->stream->set_on_cancel([this]() { wake_delivery_for_admission(); });
+        change_phase(*s, Phase::Queued);
         pending_admissions.push_back(PendingAdmission{s, now_ns});
-        pending_admissions_count.store(pending_admissions.size(), std::memory_order_relaxed);
     }
 
     void pump_pending_admissions(std::uint64_t now_ns) {
         if (pending_admissions.empty()) return;
         const std::uint64_t to_ns = effective_admission_timeout_ns();
         for (auto it = pending_admissions.begin(); it != pending_admissions.end();) {
-            if (!it->sess || it->sess->stream->is_cancelled()) {
+            if (it->sess->stream->is_cancelled()) {
+                complete_and_erase_session(it->sess);
                 it = pending_admissions.erase(it);
                 continue;
             }
             if (to_ns > 0 && now_ns > it->enqueued_ns && (now_ns - it->enqueued_ns) >= to_ns) {
-                it->sess->stream->send_response(it->sess->api.error(
-                    {504, "queue_timeout", "queue_timeout", "router admission queue timeout"}));
+                admission_queue_timeouts_total.fetch_add(1, std::memory_order_relaxed);
+                fail_session(it->sess, 504, "queue_timeout", "router admission queue timeout",
+                             false, false, "queue_timeout");
                 it = pending_admissions.erase(it);
                 continue;
             }
@@ -1746,7 +2242,8 @@ struct RouterRuntime::Impl {
         }
         while (!pending_admissions.empty()) {
             auto& front = pending_admissions.front();
-            if (!front.sess || front.sess->stream->is_cancelled()) {
+            if (front.sess->stream->is_cancelled()) {
+                complete_and_erase_session(front.sess);
                 pending_admissions.pop_front();
                 continue;
             }
@@ -1761,29 +2258,26 @@ struct RouterRuntime::Impl {
                 auto s = std::move(front.sess);
                 pending_admissions.pop_front();
                 if (dec.reject_kind == RouteRejectKind::UnsupportedCapability)
-                    s->stream->send_response(
-                        s->api.error({422, "invalid_request_error", "unsupported_capability",
-                                      dec.reject_reason}));
+                    fail_session(s, 422, "invalid_request_error", dec.reject_reason, false, false,
+                                 "unsupported_capability");
                 else
-                    s->stream->send_response(
-                        s->api.error({503, "overloaded", "overloaded", dec.reject_reason}));
+                    fail_session(s, 503, "overloaded", dec.reject_reason, false, false,
+                                 "overloaded");
                 continue;
             }
             break;
         }
-        pending_admissions_count.store(pending_admissions.size(), std::memory_order_relaxed);
     }
 
     void start_routed_session(const std::shared_ptr<RoutedRequestSession>& s, std::uint64_t now_ns) {
-        s->started_ns = now_ns;
         if (s->stream->is_cancelled()) {
-            requests_active.fetch_sub(1, std::memory_order_relaxed);
+            complete_and_erase_session(s);
             return;
         }
-        active_sessions.emplace(s->req_seq, s);
+        active_sessions.emplace(s->trace.record.request_id, s);
         s->last_activity_ns = now_ns;
 
-        const std::uint64_t rseq = s->req_seq;
+        const std::uint64_t rseq = s->trace.record.request_id;
         s->stream->set_on_cancel([this, rseq]() {
             DeliveryEvent ev;
             ev.kind    = DeliveryEvent::Kind::ClientCancel;
@@ -1826,7 +2320,8 @@ struct RouterRuntime::Impl {
                 // Pre-output Decode 503 / import-busy failover: reuse SAME ExportLease with 0 P recompute!
                 const bool retryable_d_reject =
                     (s->phase == RoutedRequestSession::Phase::WaitingImport) &&
-                    !s->saw_first_token && !s->headers_written && s->decode_retries < 2U &&
+                    !s->saw_first_token && !s->headers_written &&
+                    s->trace.record.decode_retries < 2U &&
                     (err.http_status == 503 || err.error_type == "decode_import_busy" ||
                      err.error_type == "overloaded");
                 if (retryable_d_reject) {
@@ -1842,7 +2337,7 @@ struct RouterRuntime::Impl {
                     }
                     imports.erase(s->lease_key());
                     s->excluded_decode_slots.push_back(s->decision.decode_slot);
-                    ++s->decode_retries;
+                    retry_decode(*s);
                     begin_decode_phase(s, now_ns, /*late_bind=*/true);
                     return;
                 }
@@ -1875,6 +2370,10 @@ struct RouterRuntime::Impl {
                 const auto admitted     = serve::decode_mux_admitted(frame.payload);
                 s->prompt_tok_n         = admitted.prompt_tokens;
                 s->cached_prompt_tokens = admitted.cached_prompt_tokens;
+                ledger.update_active(rseq, [&](auto& r) {
+                    r.prompt_tokens        = s->prompt_tok_n;
+                    r.cached_prompt_tokens = s->cached_prompt_tokens;
+                });
                 if (s->creq.stream && config.sse_heartbeat_interval_ms)
                     s->last_heartbeat_ns = now_ns;
             } catch (const std::exception& ex) {
@@ -1956,12 +2455,13 @@ struct RouterRuntime::Impl {
 
         if (frame.header.tag == net::MuxTag::Imported) {
             if (s->phase != RoutedRequestSession::Phase::WaitingImport) return;
-            s->phase = RoutedRequestSession::Phase::StreamingDecode;
+            // Use the Imported frame arrival time, excluding delivery queue latency.
+            const auto transfer_ns         = received_ns - s->import_start_ns;
+            s->trace.record.pd_transfer_ns = transfer_ns;
+            pd_transfer_hist.observe_ns(transfer_ns);
+            change_phase(*s, Phase::StreamingDecode);
             if (s->import_outstanding) {
-                const double elapsed_ms =
-                    now_ns > s->import_start_ns
-                        ? static_cast<double>(now_ns - s->import_start_ns) / 1'000'000.0
-                        : 0.1;
+                const double elapsed_ms = static_cast<double>(transfer_ns) / 1.e6;
                 replica_router.observe_transfer(s->decision.prefill_slot, s->decision.decode_slot,
                                                 s->import_bytes, std::max(0.05, elapsed_ms));
                 replica_router.finish_decode_import(s->decision.decode_slot, s->import_bytes);
@@ -2009,11 +2509,14 @@ struct RouterRuntime::Impl {
             }
 
             release_session_resources(*s, true);
+            s->end_stats = end_info.exec_stats;
             if (s->count_only) {
-                s->stream->send_response(net::HttpResponse{
+                s->prompt_tok_n = end_info.prompt_tokens;
+                prepare_completion(*s, end_info.finish_reason);
+                const bool sent = s->stream->send_response(net::HttpResponse{
                     200, "application/json", s->thdrs,
                     protocol::encode_input_count(s->creq.api, end_info.prompt_tokens)});
-                complete_and_erase_session(s);
+                complete_and_erase_session(s, sent ? completion_outcome(*s) : Outcome::Cancelled);
                 return;
             }
 
@@ -2092,6 +2595,8 @@ struct RouterRuntime::Impl {
             comp.tool_choice          = request.tool_choice;
             comp.max_output_tokens    = request.sampling.max_tokens;
         }
+        prepare_completion(*s, comp.finish_reason);
+        if (s->trace.return_metrics) comp.metrics = s->trace.record;
         try {
             protocol::store_response(response_store, s->creq, comp, s->emitter.response_output());
         } catch (const RequestError& ex) {
@@ -2101,16 +2606,13 @@ struct RouterRuntime::Impl {
             return;
         }
 
-        if (s->started_ns > 0 && now_ns >= s->started_ns) {
-            e2e_hist.observe_ns(now_ns - s->started_ns);
-        }
         if (s->creq.stream) {
             if (!s->stream->is_cancelled()) {
                 std::string fin_buf;
                 s->emitter.emit_finish(fin_buf, comp);
                 enqueue_sse(s, std::move(fin_buf));
-                s->phase          = RoutedRequestSession::Phase::FlushingEnd;
-                s->finish_pending = true;
+                change_phase(*s, Phase::FlushingEnd);
+                s->finish_pending = completion_outcome(*s);
                 flush_client_writes(s, now_ns);
             } else {
                 complete_and_erase_session(s);
@@ -2118,17 +2620,19 @@ struct RouterRuntime::Impl {
             return;
         }
 
-        if (!s->stream->is_cancelled()) {
-            s->stream->send_response(
-                net::HttpResponse{200, "application/json", s->thdrs,
-                                  protocol::encode_completion_response(s->creq.api, comp)});
-        }
-        complete_and_erase_session(s);
+        const bool sent = !s->stream->is_cancelled() &&
+                          s->stream->send_response(net::HttpResponse{
+                              200, "application/json", s->thdrs,
+                              protocol::encode_completion_response(s->creq.api, comp)});
+        complete_and_erase_session(s, sent ? completion_outcome(*s) : Outcome::Cancelled);
     }
 
     void delivery_loop() {
+        auto last_sample_ns      = started_ns;
+        auto next_query_sweep_ns = started_ns;
+        last_heartbeat_ns        = started_ns;
+        sample_traffic(started_ns);
         while (!stop_flag.load(std::memory_order_acquire)) {
-            delivery_drain_buf.clear();
             {
                 std::unique_lock lk(delivery_mu);
                 delivery_cv.wait_for(lk, std::chrono::milliseconds(15), [this]() {
@@ -2144,6 +2648,9 @@ struct RouterRuntime::Impl {
             expire_detached(now_ns);
             for (auto& ev : delivery_drain_buf) {
                 switch (ev.kind) {
+                case DeliveryEvent::Kind::Subscribe:
+                    subscribers.push_back(std::move(*ev.subscriber));
+                    break;
                 case DeliveryEvent::Kind::StartSession:
                     if (ev.sess) handle_start_session(ev.sess, now_ns);
                     break;
@@ -2166,7 +2673,6 @@ struct RouterRuntime::Impl {
                     [[fallthrough]];
                 }
                 case DeliveryEvent::Kind::WorkerSessionClosed: {
-                    using Phase = RoutedRequestSession::Phase;
                     std::vector<std::shared_ptr<RoutedRequestSession>> affected;
                     for (const auto& [_, s] : active_sessions) {
                         if (ev.kind == DeliveryEvent::Kind::WorkerSessionClosed) {
@@ -2211,25 +2717,28 @@ struct RouterRuntime::Impl {
                 }
             }
 
+            delivery_drain_buf.clear();
             pump_pending_lease_releases(now_ns);
             pump_pending_admissions(now_ns);
+            if (now_ns >= next_query_sweep_ns) {
+                fail_queries(
+                    [now_ns](const PendingQuery& q) {
+                        return now_ns >= q.deadline_ns || q.stream->is_cancelled();
+                    },
+                    504);
+                next_query_sweep_ns = now_ns + 15'000'000ULL;
+            }
+            if (now_ns - last_sample_ns >= 1'000'000'000ULL) {
+                sample_traffic(now_ns);
+                last_sample_ns = now_ns;
+            }
+            if (!subscribers.empty()) pump_subscribers(now_ns);
 
             // Sweep phase-specific timeouts (Prefill / Import / Inter-Token) and slow-client write timeout.
-            const std::uint64_t prefill_to_ns =
-                static_cast<std::uint64_t>(config.upstream_timeout_ms > 0
-                                               ? config.upstream_timeout_ms
-                                               : config.prefill_timeout_ms) *
-                1'000'000ULL;
-            const std::uint64_t import_to_ns =
-                static_cast<std::uint64_t>(config.upstream_timeout_ms > 0
-                                               ? config.upstream_timeout_ms
-                                               : config.import_timeout_ms) *
-                1'000'000ULL;
-            const std::uint64_t idle_ms =
-                config.inter_token_timeout_ms > 0
-                    ? config.inter_token_timeout_ms
-                    : (config.upstream_timeout_ms > 0 ? config.upstream_timeout_ms : 30000U);
-            const std::uint64_t idle_to_ns = idle_ms * 1'000'000ULL;
+            const auto timeouts      = config_info();
+            const auto prefill_to_ns = timeouts.prefill_timeout_ms * 1'000'000ULL;
+            const auto import_to_ns  = timeouts.import_timeout_ms * 1'000'000ULL;
+            const auto idle_to_ns    = timeouts.inter_token_timeout_ms * 1'000'000ULL;
             const std::uint64_t write_to_ns =
                 static_cast<std::uint64_t>(config.stream_write_timeout_ms) * 1'000'000ULL;
 
@@ -2286,35 +2795,42 @@ struct RouterRuntime::Impl {
         for (auto& s : rem) {
             fail_session(s, 503, "unavailable", "router stopped", false);
         }
-        for (auto& item : pending_admissions) {
-            if (item.sess && !item.sess->stream->is_cancelled()) {
-                item.sess->stream->send_response(
-                    item.sess->api.error({503, "unavailable", "unavailable", "router stopped"}));
-            }
+        for (auto& item : pending_admissions)
+            fail_session(item.sess, 503, "unavailable", "router stopped", false);
+        // stop() drains all frontend producers before signalling delivery shutdown.
+        std::vector<DeliveryEvent> pending;
+        {
+            std::lock_guard lk(delivery_mu);
+            pending.swap(delivery_queue);
+        }
+        subscribers.clear();
+        for (auto* queue : {&delivery_drain_buf, &pending}) {
+            for (auto& ev : *queue)
+                if (ev.kind == DeliveryEvent::Kind::StartSession && ev.sess)
+                    complete_and_erase_session(ev.sess);
         }
         pending_admissions.clear();
-        pending_admissions_count.store(0, std::memory_order_relaxed);
         stream_to_req.clear();
     }
 
     // ---------- External HTTP/1.1 handling ----------
 
     bool is_ready() const noexcept {
+        std::lock_guard lk(peers_mu);
+        return ready_locked(*replica_router.snapshot());
+    }
+
+    bool ready_locked(const ClusterSnapshot& cluster) const noexcept {
         if (draining.load(std::memory_order_acquire)) return false;
         if (ha_role.load(std::memory_order_acquire) != RouterHaRole::Active) return false;
         // A conflicting handshake keeps the configured pool unready until removed.
-        {
-            std::lock_guard lk(peers_mu);
-            for (const auto& [_, peer] : peers) {
-                if (!peer->hello_received.load(std::memory_order_acquire)) return false;
-            }
-        }
-        const auto snap = replica_router.snapshot();
-        for (const auto& r : snap->replicas) {
+        for (const auto& [_, peer] : peers)
+            if (!peer->hello_received.load(std::memory_order_acquire)) return false;
+        for (const auto& r : cluster.replicas) {
             if (!r.telemetry.healthy || r.telemetry.draining) continue;
             if (r.endpoint.role == ServingRole::Unified) return true;
             if (r.endpoint.role != ServingRole::PrefillOnly) continue;
-            if (std::ranges::any_of(snap->replicas, [&](const auto& d) {
+            if (std::ranges::any_of(cluster.replicas, [&](const auto& d) {
                     return d.endpoint.role == ServingRole::DecodeOnly && d.telemetry.healthy &&
                            !d.telemetry.draining && d.endpoint.model_id == r.endpoint.model_id;
                 }))
@@ -2344,6 +2860,523 @@ struct RouterRuntime::Impl {
         return {max_bpb, max_state};
     }
 
+    obs::RouterConfigInfo config_info() const {
+        const auto fallback = config.upstream_timeout_ms;
+        obs::RouterConfigInfo c;
+        c.frontend_threads         = std::max(1U, config.frontend_threads);
+        c.mux_connections_per_peer = std::max(1U, config.mux_connections_per_peer);
+        c.max_pending_admissions   = static_cast<std::uint32_t>(config.max_pending_admissions);
+        c.admission_queue_timeout_ms =
+            static_cast<std::uint32_t>(effective_admission_timeout_ns() / 1'000'000);
+        c.prefill_timeout_ms     = fallback ? fallback : config.prefill_timeout_ms;
+        c.import_timeout_ms      = fallback ? fallback : config.import_timeout_ms;
+        c.inter_token_timeout_ms = config.inter_token_timeout_ms ? config.inter_token_timeout_ms
+                                                                 : (fallback ? fallback : 30000U);
+        return c;
+    }
+
+    obs::RouterInfo router_info() const {
+        obs::RouterInfo info;
+        info.listen_host         = config.http.bind_host;
+        info.listen_port         = http->port();
+        info.started_unix_ms     = started_unix_ms;
+        info.ha_role             = role_name(ha_role.load());
+        info.configured_model_id = config.model_id;
+        info.config              = config_info();
+        {
+            std::lock_guard lk(peers_mu);
+            for (const auto& [id, binding] : models)
+                info.models.push_back(
+                    {id, context_limit_locked(binding), std::string(binding->fe->family_name())});
+            for (const auto& [id, cw] : configured_workers) {
+                auto& worker             = info.workers.emplace_back();
+                worker.instance_id       = id;
+                worker.host              = cw.ep.host;
+                worker.port              = cw.ep.port;
+                worker.role              = worker_role(cw.ep.role);
+                worker.model_id          = cw.last_model.empty() ? cw.ep.model_id : cw.last_model;
+                worker.locality          = cw.ep.locality;
+                worker.incarnation_epoch = cw.ep.incarnation_epoch;
+                if (const auto it = peers.find(id); it != peers.end()) {
+                    const auto& peer      = *it->second;
+                    worker.connected      = peer.pool->alive_sessions() != 0;
+                    worker.hello_received = peer.hello_received.load();
+                    if (worker.hello_received) {
+                        worker.numeric_instance_id = peer.identity.instance_id;
+                        worker.incarnation_epoch   = peer.identity.epoch;
+                        worker.locality            = peer.ep.locality;
+                        worker.static_info         = peer.static_info;
+                    }
+                }
+            }
+        }
+        std::ranges::sort(info.models, {}, &obs::RouterModelInfo::id);
+        std::ranges::sort(info.workers, {}, &obs::WorkerInfo::instance_id);
+        return info;
+    }
+
+    obs::RequestCountsSnapshot request_counts() const {
+        obs::RequestCountsSnapshot r;
+        // Ingress and terminal accounting each change two atomics. Retry a concurrent
+        // scrape caught between those operations without serializing request producers.
+        do {
+            r.total            = requests_total.load(std::memory_order_relaxed);
+            r.active           = requests_active.load(std::memory_order_relaxed);
+            r.completed        = requests_completed.load(std::memory_order_relaxed);
+            r.cancelled        = requests_cancelled.load(std::memory_order_relaxed);
+            r.failed           = requests_failed.load(std::memory_order_relaxed);
+            r.rejected         = requests_rejected.load(std::memory_order_relaxed);
+            r.queued           = pending_admissions_count.load(std::memory_order_relaxed);
+            r.waiting_prefill  = waiting_prefill.load(std::memory_order_relaxed);
+            r.waiting_import   = waiting_import.load(std::memory_order_relaxed);
+            r.streaming_decode = streaming_decode.load(std::memory_order_relaxed);
+        } while (r.total != r.active + r.completed + r.cancelled + r.failed + r.rejected ||
+                 r.queued + r.waiting_prefill + r.waiting_import + r.streaming_decode > r.active);
+        r.mux_errors = mux_errors.load(std::memory_order_relaxed);
+        return r;
+    }
+
+    void populate_workers_locked(obs::RouterSnapshot& snap, const ClusterSnapshot& cluster) const {
+        auto& totals = snap.cluster_totals;
+        totals       = cluster_counters;
+        snap.workers.reserve(configured_workers.size());
+        for (const auto& replica : cluster.replicas) {
+            const auto& ep = replica.endpoint;
+            const auto it  = peers.find(ep.instance_id);
+            if (it == peers.end()) continue;
+            const auto& peer   = *it->second;
+            auto& worker       = snap.workers.emplace_back();
+            worker.instance_id = ep.instance_id;
+            worker.host        = ep.host;
+            worker.port        = ep.port;
+            worker.role        = worker_role(ep.role);
+            worker.model_id = ep.model_id.empty() ? configured_workers.at(ep.instance_id).last_model
+                                                  : ep.model_id;
+            worker.mux_sessions_alive = static_cast<std::uint32_t>(peer.pool->alive_sessions());
+            if (auto session = peer.pool->pick_session())
+                worker.mux_rtt_us = static_cast<double>(session->last_rtt_us());
+            if (!worker.mux_sessions_alive || !peer.hello_received) continue;
+            const auto& t                = replica.telemetry;
+            const auto& r                = peer.last_rollup;
+            worker.healthy               = t.healthy;
+            worker.draining              = t.draining;
+            worker.active_requests       = t.active_requests;
+            worker.prefilling_requests   = r.prefilling_requests;
+            worker.decoding_requests     = r.decoding_requests;
+            worker.queued_requests       = r.queued_requests;
+            worker.queued_prefill_tokens = t.queued_prefill_tokens;
+            worker.importing_count       = t.importing_count;
+            worker.active_export_leases  = t.active_export_leases;
+            worker.pressure_ratio        = pressure(peer);
+            worker.occupancy_ratio       = obs::ratio(r.device_live_bytes, r.device_usable_bytes);
+            worker.device_avail_bytes =
+                r.device_usable_bytes ? r.device_avail_bytes : t.device_avail_bytes;
+            worker.device_evictable_bytes =
+                r.device_usable_bytes ? r.device_evictable_bytes : t.device_evictable_bytes;
+            worker.host_avail_bytes = r.host_usable_bytes ? r.host_avail_bytes : t.host_avail_bytes;
+            worker.decode_step_ms   = t.decode_step_ms;
+            worker.prefill_ms_per_token = t.prefill_ms_per_token;
+            worker.graph_hit_rate =
+                obs::ratio(r.graph_body_hits, r.graph_body_hits + r.graph_body_misses);
+            worker.eplb_plans_committed   = r.eplb_plans_committed;
+            worker.eplb_last_drift_cosine = r.eplb_last_drift_cosine;
+            worker.router_prefill_active  = replica.router_prefill_active;
+            worker.router_decode_active   = replica.router_decode_active;
+            worker.router_leases          = replica.router_leases;
+            totals.device_usable_bytes += r.device_usable_bytes;
+            totals.device_live_bytes += r.device_live_bytes;
+            totals.device_avail_bytes += r.device_avail_bytes;
+            totals.peak_pressure_ratio =
+                std::max(totals.peak_pressure_ratio, worker.pressure_ratio);
+        }
+        // Keep offline targets visible to dashboards and worker_up until removed from discovery.
+        for (const auto& [id, cw] : configured_workers) {
+            if (peers.contains(id)) continue;
+            auto& worker       = snap.workers.emplace_back();
+            worker.instance_id = id;
+            worker.host        = cw.ep.host;
+            worker.port        = cw.ep.port;
+            worker.role        = worker_role(cw.ep.role);
+            worker.model_id    = cw.last_model.empty() ? cw.ep.model_id : cw.last_model;
+        }
+    }
+
+    obs::RouterSnapshot router_snapshot(bool compact) const {
+        obs::RouterSnapshot snap;
+        snap.monotonic_ns      = steady_now_ns();
+        snap.timestamp_unix_ms = unix_now_ms();
+        snap.uptime_seconds    = static_cast<double>(snap.monotonic_ns - started_ns) / 1.e9;
+        snap.latest_event_seq  = events.latest_seq();
+        snap.requests          = request_counts();
+        snap.routing           = replica_router.routing_stats();
+        snap.routing.prefill_retries_total = prefill_retries_total.load(std::memory_order_relaxed);
+        snap.routing.decode_retries_total  = decode_retries_total.load(std::memory_order_relaxed);
+        snap.routing.failovers_total       = failovers_total.load(std::memory_order_relaxed);
+        snap.routing.admission_queue_timeouts_total =
+            admission_queue_timeouts_total.load(std::memory_order_relaxed);
+        {
+            std::lock_guard lk(peers_mu);
+            const auto cluster     = replica_router.snapshot();
+            snap.instance.ha_role  = role_name(ha_role.load());
+            snap.instance.draining = draining.load();
+            snap.instance.ready    = ready_locked(*cluster);
+            for (const auto& [id, _] : models) snap.instance.models.push_back(id);
+            snap.window_10s = window.rates();
+            populate_workers_locked(snap, *cluster);
+        }
+        if (!compact) snap.pd_bandwidth_matrix = replica_router.bandwidth_matrix_snapshot();
+        std::ranges::sort(snap.instance.models);
+        std::ranges::sort(snap.workers, {}, &obs::WorkerLiveSummary::instance_id);
+        return snap;
+    }
+
+    obs::ShutdownSummary shutdown_summary() const {
+        obs::ShutdownSummary summary;
+        const auto counts          = request_counts();
+        summary.service            = "router";
+        summary.uptime_seconds     = static_cast<double>(steady_now_ns() - started_ns) / 1.e9;
+        summary.completed_requests = counts.completed;
+        summary.cancelled_requests = counts.cancelled;
+        summary.failed_requests    = counts.failed;
+        summary.rejected_requests  = counts.rejected;
+        std::lock_guard lk(peers_mu);
+        summary.computed_prefill_tokens     = cluster_counters.computed_prefill_tokens;
+        summary.reused_prompt_tokens        = cluster_counters.reused_prompt_tokens;
+        summary.committed_decode_tokens     = cluster_counters.committed_decode_tokens;
+        summary.spec_drafts_proposed        = cluster_counters.spec_drafts_proposed;
+        summary.spec_drafts_accepted        = cluster_counters.spec_drafts_accepted;
+        summary.lifetime_max_pressure_ratio = lifetime_max_pressure;
+        summary.preemptions                 = cluster_counters.preemptions;
+        return summary;
+    }
+
+    void sample_traffic(std::uint64_t now_ns) {
+        std::uint64_t tokens;
+        {
+            std::lock_guard lk(peers_mu);
+            window_counters.monotonic_ns = now_ns;
+            window.record(window_counters);
+            tokens =
+                window_counters.computed_prefill_tokens + window_counters.committed_decode_tokens;
+        }
+        const auto period = config.status_log_interval_sec * 1'000'000'000ULL;
+        if (!period || now_ns - last_heartbeat_ns < period) return;
+        last_heartbeat_ns = now_ns;
+        const auto total  = requests_total.load(std::memory_order_relaxed);
+        if (total == last_heartbeat_requests && tokens == last_heartbeat_tokens &&
+            !requests_active.load(std::memory_order_relaxed))
+            return;
+        last_heartbeat_requests = total;
+        last_heartbeat_tokens   = tokens;
+        const auto snap         = router_snapshot(true);
+        obs::HeartbeatSnapshot hb;
+        hb.service             = "router";
+        hb.running_requests    = snap.requests.active;
+        hb.prefilling_requests = snap.requests.waiting_prefill;
+        hb.decoding_requests   = snap.requests.streaming_decode;
+        hb.queued_requests     = snap.requests.queued;
+        hb.workers_total       = snap.workers.size();
+        for (const auto& worker : snap.workers)
+            if (worker.healthy) ++hb.workers_up;
+        hb.window                 = snap.window_10s;
+        hb.arena_live_bytes       = snap.cluster_totals.device_live_bytes;
+        hb.arena_usable_bytes     = snap.cluster_totals.device_usable_bytes;
+        hb.pressure_ratio         = snap.cluster_totals.peak_pressure_ratio;
+        hb.speculative_enabled    = snap.cluster_totals.spec_drafts_proposed != 0;
+        const log::Field fields[] = {
+            {"workers_up", hb.workers_up},
+            {"workers_total", hb.workers_total},
+            {"running_requests", hb.running_requests},
+            {"queued_requests", hb.queued_requests},
+            {"prefilling_requests", hb.prefilling_requests},
+            {"decoding_requests", hb.decoding_requests},
+            {"waiting_import", snap.requests.waiting_import},
+            {"requests_total", snap.requests.total},
+            {"prefill_tokens_per_second", hb.window.prefill_tokens_per_second},
+            {"decode_tokens_per_second", hb.window.decode_tokens_per_second},
+            {"average_decode_batch", hb.window.average_decode_batch},
+            {"step_cadence_ms", hb.window.step_cadence_ms},
+            {"prefix_cache_hit_ratio", hb.window.prefix_cache_hit_ratio},
+            {"speculative_acceptance_rate", hb.window.speculative_acceptance_rate},
+            {"pressure_ratio", hb.pressure_ratio}};
+        events.publish_and_log(log::Level::Info, "router", "heartbeat",
+                               obs::format_heartbeat_pretty(hb), fields);
+    }
+
+    // A drilldown never occupies a frontend thread while waiting for another process.
+    // The response, timeout and disconnect paths each take ownership by erasing the query.
+    void fail_queries(auto matches, int status) {
+        std::vector<PendingQuery> failures;
+        {
+            std::lock_guard lk(queries_mu);
+            for (auto it = pending_queries.begin(); it != pending_queries.end();) {
+                if (!matches(it->second)) {
+                    ++it;
+                    continue;
+                }
+                failures.push_back(std::move(it->second));
+                it = pending_queries.erase(it);
+            }
+        }
+        for (auto& query : failures) {
+            const auto message = status == 504 ? "worker query timed out" : "worker disconnected";
+            query.stream->send_response(
+                query.api.error({status, "upstream_error", "upstream_error", message}));
+        }
+    }
+
+    void resolve_query(std::uint64_t session_id, std::span<const std::byte> payload) {
+        serve::MuxObsQueryResp response;
+        try {
+            response = serve::decode_mux_obs_query_resp(payload);
+        } catch (const std::exception&) {
+            mux_errors.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        std::unique_lock lk(queries_mu);
+        const auto it = pending_queries.find(response.query_id);
+        if (it == pending_queries.end() || it->second.session_id != session_id) return;
+        auto query = std::move(it->second);
+        pending_queries.erase(it);
+        lk.unlock();
+        query.stream->send_response({response.http_status, "application/json", query.api.headers(),
+                                     std::move(response.body)});
+    }
+
+    void query_worker(const net::HttpRequest& req, const HttpApi& api,
+                      const std::shared_ptr<net::ResponseStream>& stream) {
+        using Kind       = serve::MuxObsQueryKind;
+        const bool admin = req.method == "POST";
+        const auto tail =
+            std::string_view(req.path).substr(admin ? std::string_view("/admin/workers/").size()
+                                                    : std::string_view("/obs/workers/").size());
+        const auto slash    = tail.find('/');
+        const auto endpoint = slash == tail.npos ? std::string_view{} : tail.substr(slash);
+        const std::string id(tail.substr(0, slash));
+        Kind kind    = Kind::Info;
+        bool enabled = false;
+        if (admin && endpoint == "/step-timing") {
+            const auto doc  = json::Doc::parse(req.body);
+            const auto flag = doc.root().find("enabled").try_bool();
+            if (!flag || doc.root().size() != 1)
+                throw std::invalid_argument("expected a boolean enabled field");
+            enabled = *flag;
+        } else if (!admin && endpoint == "/info") {
+            kind = Kind::Info;
+        } else if (!admin && endpoint == "/snapshot") {
+            kind = compact_detail(req.query) ? Kind::SnapshotCompact : Kind::Snapshot;
+        } else if (!admin && endpoint == "/requests") {
+            kind = Kind::Requests;
+        } else if (!admin && endpoint == "/events/recent") {
+            kind = Kind::EventsRecent;
+        } else {
+            stream->send_response(api.error({404, "not_found", "not_found", "unknown endpoint"}));
+            return;
+        }
+
+        std::shared_ptr<net::MuxSession> session;
+        std::uint64_t query_id = 0;
+        bool known             = false;
+        {
+            std::lock_guard peers_lock(peers_mu);
+            known         = configured_workers.contains(id);
+            const auto it = peers.find(id);
+            if (it != peers.end() && it->second->hello_received)
+                session = it->second->pool->pick_session();
+            if (session) {
+                std::lock_guard queries_lock(queries_mu);
+                if (session->alive()) {
+                    query_id = next_query_id++;
+                    pending_queries.emplace(query_id,
+                                            PendingQuery{session->session_id(),
+                                                         steady_now_ns() + 5'000'000'000ULL,
+                                                         it->second, stream, api});
+                }
+            }
+        }
+        if (!known) {
+            stream->send_response(api.error({404, "not_found", "not_found", "unknown worker"}));
+            return;
+        }
+        if (!query_id) {
+            stream->send_response(api.error({503, "unavailable", "unavailable", "worker offline"}));
+            return;
+        }
+        const auto tag     = admin ? net::MuxTag::SetStepTiming : net::MuxTag::ObsQueryReq;
+        const auto payload = admin ? serve::encode_mux_set_step_timing({query_id, enabled})
+                                   : serve::encode_mux_obs_query_req({query_id, kind, req.query});
+        if (!session->send_frame(0, tag, payload)) {
+            {
+                std::lock_guard lk(queries_mu);
+                if (!pending_queries.erase(query_id)) return;
+            }
+            stream->send_response(
+                api.error({503, "unavailable", "unavailable", "worker send failed"}));
+        }
+    }
+
+    void subscribe(const net::HttpRequest& req, const HttpApi& api,
+                   const std::shared_ptr<net::ResponseStream>& stream) {
+        const auto last        = req.header("last-event-id");
+        const auto since       = last ? query_number(*last) : 0;
+        std::size_t replay     = last ? obs::EventHub::kQueueFrames : 0;
+        std::uint64_t interval = 0;
+        query_params(req.query, [&](auto key, auto value) {
+            if (key == "replay")
+                replay = query_number(value);
+            else if (key == "heartbeat_ms")
+                interval = std::max(500U, query_number<std::uint32_t>(value)) * 1'000'000ULL;
+            else
+                throw std::invalid_argument("unknown event stream option");
+        });
+        auto sub = events.subscribe(since, replay);
+        if (!sub) {
+            stream->send_response(
+                api.error({503, "overloaded", "overloaded", "event stream limit reached"}));
+            return;
+        }
+        if (!stream->write_headers(200, "text/event-stream", api.headers())) return;
+        stream->set_on_cancel([sub] { sub->close(); });
+        DeliveryEvent ev;
+        ev.kind       = DeliveryEvent::Kind::Subscribe;
+        ev.subscriber = std::make_unique<EventStream>(
+            EventStream{stream, std::move(sub), interval, steady_now_ns() + interval});
+        push_event(std::move(ev));
+    }
+
+    void pump_subscribers(std::uint64_t now_ns) {
+        // begin_drain publishes its event before notifying HTTP. Sample this once so an
+        // overlapping drain can always be read from the journal before the stream ends.
+        const bool finishing = http->is_draining();
+        std::string heartbeat;
+        std::erase_if(subscribers, [&](EventStream& sub) {
+            auto drop = [&]() {
+                sub.subscription->close();
+                sub.stream->abort();
+                return true;
+            };
+            if (sub.stream->is_cancelled() || sub.subscription->closed()) return drop();
+            std::string frame;
+            while (sub.subscription->try_pop(frame))
+                if (sub.stream->try_write_chunk(std::move(frame)) != net::WriteStatus::Ok)
+                    return drop();
+            if (sub.subscription->closed()) return drop();
+            if (finishing) {
+                sub.subscription->close();
+                sub.stream->finish();
+                return true;
+            }
+            if (sub.interval_ns && now_ns >= sub.next_heartbeat_ns) {
+                if (heartbeat.empty())
+                    heartbeat = "event: snapshot\ndata: " +
+                                obs::encode_router_snapshot_json(router_snapshot(true), true) +
+                                "\n\n";
+                if (sub.stream->try_write_chunk(heartbeat) != net::WriteStatus::Ok) return drop();
+                sub.next_heartbeat_ns = now_ns + sub.interval_ns;
+            }
+            return false;
+        });
+    }
+
+    std::string requests_json(std::string_view query) const {
+        std::string_view state = "all";
+        std::string_view ingress;
+        std::size_t limit = 512;
+        query_params(query, [&](auto key, auto value) {
+            if (key == "state")
+                state = value;
+            else if (key == "limit")
+                limit = query_number(value);
+            else if (key == "ingress") {
+                if (value != obs::ingress_name(obs::IngressKind::Router) &&
+                    std::ranges::none_of(obs::kServeIngresses, [&](auto kind) {
+                        return obs::ingress_name(kind) == value;
+                    }))
+                    throw std::invalid_argument("unknown ingress filter");
+                ingress = value;
+            } else
+                throw std::invalid_argument("unknown request ledger option");
+        });
+        auto records    = ledger.query(state, limit, ingress);
+        records.service = "router";
+        const auto now  = unix_now_ms();
+        for (auto& r : records.active)
+            if (now >= r.started_unix_ms)
+                r.elapsed_ms = static_cast<double>(now - r.started_unix_ms);
+        return obs::encode_requests_ledger_json(records);
+    }
+
+    std::string recent_events_json(std::string_view query) const {
+        std::size_t limit   = 64;
+        std::uint64_t since = 0;
+        query_params(query, [&](auto key, auto value) {
+            if (key == "limit")
+                limit = query_number(value);
+            else if (key == "since_seq")
+                since = query_number(value);
+            else
+                throw std::invalid_argument("unknown event history option");
+        });
+        const auto latest = events.latest_seq();
+        const auto recent = events.recent(limit, since);
+        return obs::encode_events_recent_json(recent, recent.empty() ? latest : recent.back().seq,
+                                              "router");
+    }
+
+    void handle_observability(net::HttpRequest req, const HttpApi& api,
+                              const std::shared_ptr<net::ResponseStream>& stream) {
+        try {
+            if (req.path.starts_with("/obs/workers/") || req.path.starts_with("/admin/workers/")) {
+                TaskPool::Task task = [this, req = std::move(req), api, stream] {
+                    if (stream->is_cancelled()) return;
+                    try {
+                        query_worker(req, api, stream);
+                    } catch (const std::exception& ex) {
+                        stream->send_response(
+                            api.error({400, "invalid_request_error", "invalid_query", ex.what()}));
+                    }
+                };
+                if (frontend_pool.try_enqueue(task) != EnqueueResult::Accepted)
+                    stream->send_response(
+                        api.error({503, "overloaded", "overloaded", "router frontend queue full"}));
+                return;
+            }
+            std::string body;
+            if (req.path == "/obs/info") {
+                body = obs::encode_router_info_json(router_info());
+            } else if (req.path == "/obs/snapshot") {
+                const bool compact = compact_detail(req.query);
+                body = obs::encode_router_snapshot_json(router_snapshot(compact), compact);
+            } else if (req.path == "/obs/requests") {
+                body = requests_json(req.query);
+            } else if (req.path == "/obs/events/recent") {
+                body = recent_events_json(req.query);
+            } else if (req.path == "/obs/events") {
+                subscribe(req, api, stream);
+                return;
+            } else if (req.path == "/metrics") {
+                const auto snap = router_snapshot(true);
+                const obs::RouterPrometheusView view{snap,
+                                                     ttft_hist.snapshot(),
+                                                     tpot_hist.snapshot(),
+                                                     e2e_hist.snapshot(),
+                                                     queue_hist.snapshot(),
+                                                     pd_transfer_hist.snapshot()};
+                stream->send_response({200, "text/plain; version=0.0.4", api.headers(),
+                                       obs::render_prometheus_metrics(view)});
+                return;
+            } else {
+                stream->send_response(
+                    api.error({404, "not_found", "not_found", "unknown endpoint"}));
+                return;
+            }
+            stream->send_response({200, "application/json", api.headers(), std::move(body)});
+        } catch (const std::invalid_argument& ex) {
+            stream->send_response(
+                api.error({400, "invalid_request_error", "invalid_query", ex.what()}));
+        }
+    }
+
     void handle_http(net::HttpRequest req, std::shared_ptr<net::ResponseStream> stream) {
         const HttpApi api(req.path);
         if (req.method == "GET" && req.path == "/health") {
@@ -2353,9 +3386,18 @@ struct RouterRuntime::Impl {
         }
         if (req.method == "GET" && req.path == "/ready") {
             const bool ok = is_ready();
+            std::string body;
+            json::Writer w(body);
+            w.begin_obj();
+            w.key("ready");
+            w.val_bool(ok);
+            w.key("ha_role");
+            w.val_str(role_name(ha_role.load()));
+            w.key("draining");
+            w.val_bool(draining.load());
+            w.end_obj();
             stream->send_response(
-                net::HttpResponse{ok ? 200 : 503, "application/json", api.headers(),
-                                  ok ? R"({"ready":true})" : R"({"ready":false})"});
+                {ok ? 200 : 503, "application/json", api.headers(), std::move(body)});
             return;
         }
         if (req.method == "GET" && req.path == "/v1/models") {
@@ -2371,131 +3413,25 @@ struct RouterRuntime::Impl {
                                                     protocol::encode_models_list_json(cards)});
             return;
         }
-        if (req.method == "GET" && req.path == "/metrics") {
-            protocol::PrometheusMetricsSnapshot snap;
-            snap.healthy             = is_ready();
-            snap.requests_total      = requests_total.load(std::memory_order_relaxed);
-            snap.requests_active     = requests_active.load(std::memory_order_relaxed);
-            snap.mux_errors_total    = mux_errors.load(std::memory_order_relaxed);
-            snap.ttft_seconds        = ttft_hist.snapshot();
-            snap.e2e_latency_seconds = e2e_hist.snapshot();
-            const auto rsnap      = replica_router.snapshot();
-            for (const auto& r : rsnap->replicas) {
-                snap.peak_kv_utilization =
-                    std::max(snap.peak_kv_utilization, r.telemetry.peak_kv_utilization);
-                snap.instances.push_back(protocol::InstanceMetricRow{
-                    r.endpoint.instance_id,
-                    r.endpoint.role == ServingRole::PrefillOnly
-                        ? "prefill"
-                        : (r.endpoint.role == ServingRole::DecodeOnly ? "decode" : "unified"),
-                    r.telemetry.healthy, r.telemetry.draining, r.telemetry.active_requests,
-                    r.telemetry.active_export_leases, r.telemetry.peak_kv_utilization});
-            }
-            stream->send_response(net::HttpResponse{200, "text/plain; version=0.0.4", api.headers(),
-                                                    protocol::render_prometheus_metrics(snap)});
-            return;
-        }
-        if (req.method == "GET" && req.path == "/stats") {
-            const auto rsnap = replica_router.snapshot();
-            const std::uint64_t req_tot = requests_total.load(std::memory_order_relaxed);
-            const std::uint64_t req_act = requests_active.load(std::memory_order_relaxed);
-            const std::uint64_t req_cmp = req_tot >= req_act ? (req_tot - req_act) : 0ULL;
-            std::string out;
-            out.reserve(512 + rsnap->replicas.size() * 192);
-            json::Writer w(out);
-            w.begin_obj();
-            w.key("schema_version");
-            w.val_u64(2);
-            w.key("version");
-            w.val_str(ninfer::version_string());
-            std::string stats_model = config.model_id;
-            if (stats_model.empty()) {
-                std::vector<std::string> live_models;
-                {
-                    std::lock_guard lk(peers_mu);
-                    live_models.reserve(models.size());
-                    for (const auto& [mid, _] : models) live_models.push_back(mid);
-                }
-                std::ranges::sort(live_models);
-                for (std::size_t i = 0; i < live_models.size(); ++i) {
-                    if (i) stats_model.push_back(',');
-                    stats_model += live_models[i];
-                }
-            }
-            w.key("instance");
-            w.begin_obj();
-            w.key("model");
-            w.val_str(stats_model);
-            w.key("ha_role");
-            w.val_str(ha_role.load(std::memory_order_acquire) == RouterHaRole::Active ? "active"
-                                                                                      : "standby");
-            w.key("ready");
-            w.val_bool(is_ready());
-            w.key("draining");
-            w.val_bool(draining.load(std::memory_order_acquire));
-            w.end_obj();
-            w.key("requests");
-            w.begin_obj();
-            w.key("total");
-            w.val_u64(req_tot);
-            w.key("active");
-            w.val_u64(req_act);
-            w.key("completed");
-            w.val_u64(req_cmp);
-            w.key("mux_errors");
-            w.val_u64(mux_errors.load(std::memory_order_relaxed));
-            w.end_obj();
-            w.key("workers");
-            w.begin_arr();
-            for (const auto& r : rsnap->replicas) {
-                w.begin_obj();
-                w.key("instance_id");
-                w.val_str(r.endpoint.instance_id);
-                w.key("role");
-                w.val_str(r.endpoint.role == ServingRole::PrefillOnly
-                              ? "prefill"
-                              : (r.endpoint.role == ServingRole::DecodeOnly ? "decode"
-                                                                            : "unified"));
-                w.key("healthy");
-                w.val_bool(r.telemetry.healthy);
-                w.key("draining");
-                w.val_bool(r.telemetry.draining);
-                w.key("active_requests");
-                w.val_u64(r.telemetry.active_requests);
-                w.key("queued_prefill_tokens");
-                w.val_u64(r.telemetry.queued_prefill_tokens);
-                w.key("active_export_leases");
-                w.val_u64(r.telemetry.active_export_leases);
-                w.key("decode_step_ms");
-                w.val_f64(r.telemetry.decode_step_ms);
-                w.key("peak_kv_utilization");
-                w.val_f64(r.telemetry.peak_kv_utilization);
-                w.end_obj();
-            }
-            w.end_arr();
-            w.end_obj();
-            stream->send_response(
-                net::HttpResponse{200, "application/json", api.headers(), std::move(out)});
+        if ((req.method == "GET" && (req.path.starts_with("/obs/") || req.path == "/metrics")) ||
+            (req.method == "POST" && req.path.starts_with("/admin/workers/"))) {
+            handle_observability(std::move(req), api, stream);
             return;
         }
         if (req.method == "POST" && req.path == "/admin/promote") {
-            ha_role.store(RouterHaRole::Active, std::memory_order_release);
-            maybe_log_readiness_transition("promoted to active");
+            change_role(RouterHaRole::Active);
             stream->send_response(
                 net::HttpResponse{200, "application/json", api.headers(), R"({"role":"active"})"});
             return;
         }
         if (req.method == "POST" && req.path == "/admin/demote") {
-            ha_role.store(RouterHaRole::Standby, std::memory_order_release);
-            maybe_log_readiness_transition("demoted to standby");
+            change_role(RouterHaRole::Standby);
             stream->send_response(
                 net::HttpResponse{200, "application/json", api.headers(), R"({"role":"standby"})"});
             return;
         }
         if (req.method == "POST" && req.path == "/admin/drain") {
-            draining.store(true, std::memory_order_release);
-            http->begin_drain();
-            maybe_log_readiness_transition("draining");
+            begin_drain();
             stream->send_response(
                 net::HttpResponse{200, "application/json", api.headers(), R"({"draining":true})"});
             return;
@@ -2513,13 +3449,13 @@ struct RouterRuntime::Impl {
              protocol::is_input_count_path(req.path))) {
             // Frontend pool ONLY parses, runs Jinja/tokenize, computes PrefixKeys, routes,
             // hands off async RoutedRequestSession to delivery_thread, and RETURNS IMMEDIATELY!
-            auto stream_fallback = stream;
-            TaskPool::Task tsk = [this, api, r = std::move(req), st = std::move(stream)]() mutable {
-                prepare_and_dispatch(std::move(r), std::move(st), api);
+            auto trace         = begin_request(req, api);
+            TaskPool::Task tsk = [this, api, r = std::move(req), stream, trace]() mutable {
+                prepare_and_dispatch(std::move(r), std::move(stream), api, std::move(trace));
             };
             if (frontend_pool.try_enqueue(tsk) != EnqueueResult::Accepted) {
-                stream_fallback->send_response(
-                    api.error({503, "overloaded", "overloaded", "router frontend queue full"}));
+                frontend_error(trace, stream, api,
+                               {503, "overloaded", "overloaded", "router frontend queue full"});
             }
             return;
         }
@@ -2527,7 +3463,10 @@ struct RouterRuntime::Impl {
     }
 
     void prepare_and_dispatch(net::HttpRequest http_req,
-                              std::shared_ptr<net::ResponseStream> stream, const HttpApi& api) {
+                              std::shared_ptr<net::ResponseStream> stream, const HttpApi& api,
+                              RequestTrace trace) {
+        const auto frontend_start = steady_now_ns();
+        trace.record.queue_ns     = frontend_start - trace.received_ns;
         const auto thdrs      = api.headers();
         const bool count_only = protocol::is_input_count_path(http_req.path);
         protocol::CanonicalRequest creq;
@@ -2544,7 +3483,7 @@ struct RouterRuntime::Impl {
             }
             creq.request_id = api.id;
         } catch (const std::exception& e) {
-            stream->send_response(api.error(protocol::classify_request_error(e)));
+            frontend_error(trace, stream, api, protocol::classify_request_error(e));
             return;
         }
         Binding binding;
@@ -2575,16 +3514,24 @@ struct RouterRuntime::Impl {
                         });
             }
         }
+        trace.record.model  = creq.model;
+        trace.record.stream = creq.stream;
         if (!binding && !known) {
-            stream->send_response(api.error(protocol::classify_request_error(
-                RequestError(RequestErrorKind::ModelNotFound, "unknown model: " + creq.model))));
+            frontend_error(trace, stream, api,
+                           protocol::classify_request_error(RequestError(
+                               RequestErrorKind::ModelNotFound, "unknown model: " + creq.model)));
             return;
         }
         if (!binding || !is_ready()) {
-            stream->send_response(
-                api.error({503, "unavailable", "unavailable", "router not ready"}));
+            frontend_error(trace, stream, api,
+                           {503, "unavailable", "unavailable", "router not ready"});
             return;
         }
+        ledger.update_active(trace.record.request_id, [&](auto& r) {
+            r.model    = trace.record.model;
+            r.stream   = trace.record.stream;
+            r.queue_ns = trace.record.queue_ns;
+        });
         frontend::PreparedPrompt prepared;
         std::unique_ptr<frontend::StreamingOutputDecoder> decoder;
         try {
@@ -2597,19 +3544,28 @@ struct RouterRuntime::Impl {
                 effective_output = output_capacity(
                     creq, prepared, context, static_cast<std::uint32_t>(prepared.token_ids.size()));
             protocol::validate_prompt_tokens(prepared.token_ids, binding->vocab_size);
+            trace.record.prompt_tokens = static_cast<std::uint32_t>(prepared.token_ids.size());
             if (count_only && !prepared.has_multimodal()) {
-                stream->send_response(net::HttpResponse{
+                trace.record.preprocess_ns = steady_now_ns() - frontend_start;
+                const bool sent            = stream->send_response(net::HttpResponse{
                     200, "application/json", thdrs,
                     protocol::encode_input_count(creq.api, prepared.token_ids.size())});
+                const auto outcome         = sent ? Outcome::Completed : Outcome::Cancelled;
+                stamp_result(trace, outcome, sent ? 200 : 499);
+                finish_request(trace, outcome);
                 return;
             }
             if (!count_only) decoder = binding->fe->create_output_decoder(creq, &prepared);
         } catch (const std::exception& e) {
-            stream->send_response(api.error(protocol::classify_request_error(e)));
+            frontend_error(trace, stream, api, protocol::classify_request_error(e));
             return;
         }
 
-        if (stream->is_cancelled()) return;
+        if (stream->is_cancelled()) {
+            frontend_error(trace, stream, api,
+                           {499, "cancelled", "cancelled", "client disconnected"});
+            return;
+        }
 
         // Stateless prefix key computation for true prefix-cache affinity routing!
         const auto block_toks     = binding->block_tokens;
@@ -2635,7 +3591,7 @@ struct RouterRuntime::Impl {
         const std::size_t est_kv_bytes =
             std::max<std::size_t>(4096, total_blocks * eff_bpb + kv_state_bytes);
 
-        const std::uint64_t rseq = next_req_seq.fetch_add(1, std::memory_order_relaxed);
+        const auto rseq = trace.record.request_id;
         const std::string resp_id =
             (creq.api == protocol::ApiFormat::OpenAiResponses ? "resp_" : "chatcmpl-") +
             id_boot_salt + "_" +
@@ -2644,11 +3600,12 @@ struct RouterRuntime::Impl {
         const std::optional<Hash128> warming_key =
             prefix_keys.empty() ? std::nullopt : std::optional<Hash128>(prefix_keys.back());
 
-        auto sess = std::make_shared<RoutedRequestSession>(
-            rseq, std::move(creq), std::move(prepared), std::move(decoder), binding,
-            std::move(stream), api, thdrs, http_req.trace.traceparent, resp_id, now_ts,
-            router::RouteDecision{}, block_toks, eff_bpb, kv_state_bytes, est_kv_bytes, warming_key,
-            std::move(prefix_keys), std::move(alt_prefix_keys), std::move(mm_hashes));
+        trace.record.preprocess_ns = steady_now_ns() - frontend_start;
+        auto sess                  = std::make_shared<RoutedRequestSession>(
+            std::move(trace), std::move(creq), std::move(prepared), std::move(decoder), binding,
+            std::move(stream), thdrs, resp_id, now_ts, router::RouteDecision{}, block_toks, eff_bpb,
+            kv_state_bytes, est_kv_bytes, warming_key, std::move(prefix_keys),
+            std::move(alt_prefix_keys), std::move(mm_hashes));
 
         sess->max_context      = context;
         sess->effective_output = effective_output;
@@ -2671,23 +3628,23 @@ RouterRuntime::RouterRuntime(RouterServerConfig config,
 RouterRuntime::~RouterRuntime() { stop(); }
 
 void RouterRuntime::start() {
+    impl_->started_ns      = steady_now_ns();
+    impl_->started_unix_ms = unix_now_ms();
     impl_->stop_flag.store(false, std::memory_order_release);
     impl_->delivery_thread  = std::thread([this]() { impl_->delivery_loop(); });
     impl_->reconnect_thread = std::thread([this]() { impl_->reconnect_loop(); });
     impl_->http->start();
+    impl_->events.publish({.component = "router", .event = "boot_completed"});
 }
 
-void RouterRuntime::begin_drain() {
-    impl_->draining.store(true, std::memory_order_release);
-    impl_->http->begin_drain();
-}
+void RouterRuntime::begin_drain() { impl_->begin_drain(); }
 
 bool RouterRuntime::wait_drained(std::chrono::milliseconds timeout) {
     return impl_->http->wait_drained(timeout);
 }
 
 void RouterRuntime::stop() {
-    if (!impl_) return;
+    if (!impl_ || !impl_->mux_client) return;
     impl_->draining.store(true, std::memory_order_release);
     if (impl_->discovery) {
         impl_->discovery->set_on_change(nullptr);
@@ -2695,6 +3652,7 @@ void RouterRuntime::stop() {
     }
     if (impl_->http) impl_->http->stop();
     impl_->frontend_pool.shutdown();
+    impl_->fail_queries([](const auto&) { return true; }, 503);
 
     impl_->stop_flag.store(true, std::memory_order_release);
     impl_->reconnect_cv.notify_all();
@@ -2718,7 +3676,12 @@ void RouterRuntime::stop() {
     if (impl_->delivery_thread.joinable()) impl_->delivery_thread.join();
     all.clear();
     impl_->mux_client.reset();
+    impl_->events.publish({.component   = "router",
+                           .event       = "shutdown_summary",
+                           .fields_json = obs::encode_shutdown_summary_json(shutdown_summary())});
 }
+
+obs::ShutdownSummary RouterRuntime::shutdown_summary() const { return impl_->shutdown_summary(); }
 
 void RouterRuntime::register_worker(router::DiscoveredEndpoint ep,
                                     router::ReplicaTelemetry initial) {
@@ -2740,9 +3703,7 @@ void RouterRuntime::attach_discovery(std::shared_ptr<router::DiscoveryProvider> 
     });
 }
 
-void RouterRuntime::set_ha_role(RouterHaRole role) noexcept {
-    impl_->ha_role.store(role, std::memory_order_release);
-}
+void RouterRuntime::set_ha_role(RouterHaRole role) noexcept { impl_->change_role(role); }
 
 RouterHaRole RouterRuntime::ha_role() const noexcept {
     return impl_->ha_role.load(std::memory_order_acquire);

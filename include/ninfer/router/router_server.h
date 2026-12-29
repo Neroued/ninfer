@@ -5,6 +5,7 @@
 #include "ninfer/router/replica_router.h"
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -48,6 +49,10 @@ struct RouterServerConfig {
     std::size_t max_pending_admissions       = 1024;
     // Max wait in the router admission queue before returning HTTP 504 (0 = no queue timeout).
     std::uint32_t admission_queue_timeout_ms = 120000;
+    std::uint32_t status_log_interval_sec    = 10; // 0 disables traffic heartbeats.
+    bool log_requests                        = false;
+    bool always_return_metrics               = false;
+    std::size_t request_ledger_capacity      = 512; // 0 keeps only active requests.
 };
 
 // 100% pure-CPU cluster orchestrator (ninfer-router, zero GPU, zero src/media/):
@@ -79,6 +84,7 @@ public:
     [[nodiscard]] RouterHaRole ha_role() const noexcept;
     [[nodiscard]] std::uint16_t port() const noexcept;
     [[nodiscard]] bool ready() const noexcept;
+    [[nodiscard]] obs::ShutdownSummary shutdown_summary() const;
     [[nodiscard]] router::ReplicaRouter& replica_router() noexcept;
 
 private:

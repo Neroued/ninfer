@@ -1,6 +1,8 @@
 #include "ninfer/core/config.h"
 #include "ninfer/core/log.h"
 #include "ninfer/frontend/frontend.h"
+#include "ninfer/obs/format_pretty.h"
+#include "ninfer/obs/json_codec.h"
 #include "ninfer/router/router_server.h"
 #include "ninfer/version.h"
 
@@ -123,6 +125,10 @@ void print_usage() {
                  "  --standby                      Start in Standby HA role\n"
                  "  --log-level <lvl>              trace | debug | info | warn | error (default: info)\n"
                  "  --log-format <fmt>             pretty | json (default: pretty)\n"
+                 "  --status-interval <sec>        Active traffic heartbeat (default: 10, 0 disables)\n"
+                 "  --log-requests                 Log each inference request\n"
+                 "  --always-return-metrics        Include ninfer_metrics in every completion\n"
+                 "  --request-ledger-capacity <n>  Recent requests retained (default: 512, 0 disables history)\n"
                  "  --dry-run                      Validate config and print effective summary\n"
                  "  --version, -V                  Show build version and exit\n"
                  "  --help                         Show this help message\n");
@@ -161,9 +167,10 @@ int main(int argc, char** argv) {
     try {
         if (!config_path.empty()) {
             const auto root = ninfer::config::ConfigNode::load_file(config_path);
-            constexpr std::array<std::string_view, 15> kAllowedRoot = {
+            constexpr std::array<std::string_view, 16> kAllowedRoot = {
                 "log_level",
                 "log_format",
+                "observability",
                 "family",
                 "model_id",
                 "frontend_threads",
@@ -181,6 +188,22 @@ int main(int argc, char** argv) {
             root.reject_unknown_keys(kAllowedRoot);
             log_level            = root.string_or("log_level", log_level);
             log_format           = root.string_or("log_format", log_format);
+            if (const auto tbl = root.table("observability"); tbl.valid()) {
+                constexpr std::array<std::string_view, 6> kAllowedObs = {
+                    "log_level", "log_format", "status_interval", "log_requests",
+                    "always_return_metrics", "request_ledger_capacity"};
+                tbl.reject_unknown_keys(kAllowedObs);
+                log_level  = tbl.string_or("log_level", log_level);
+                log_format = tbl.string_or("log_format", log_format);
+                cfg.status_log_interval_sec =
+                    tbl.u32_or("status_interval", cfg.status_log_interval_sec);
+                cfg.log_requests = tbl.bool_or("log_requests", cfg.log_requests);
+                cfg.always_return_metrics =
+                    tbl.bool_or("always_return_metrics", cfg.always_return_metrics);
+                cfg.request_ledger_capacity =
+                    tbl.u32_or("request_ledger_capacity",
+                               static_cast<std::uint32_t>(cfg.request_ledger_capacity));
+            }
             family               = root.string_or("family", family);
             cfg.model_id         = root.string_or("model_id", cfg.model_id);
             cfg.frontend_threads = root.u32_or("frontend_threads", cfg.frontend_threads);
@@ -281,6 +304,14 @@ int main(int argc, char** argv) {
                 log_level = argv[++i];
             } else if (arg == "--log-format" && i + 1 < argc) {
                 log_format = argv[++i];
+            } else if (arg == "--status-interval" && i + 1 < argc) {
+                cfg.status_log_interval_sec = parse_u32_strict(argv[++i], arg);
+            } else if (arg == "--log-requests") {
+                cfg.log_requests = true;
+            } else if (arg == "--always-return-metrics") {
+                cfg.always_return_metrics = true;
+            } else if (arg == "--request-ledger-capacity" && i + 1 < argc) {
+                cfg.request_ledger_capacity = parse_u32_strict(argv[++i], arg);
             } else if (arg == "--dry-run") {
                 dry_run = true;
             } else if (arg == "--worker" && i + 1 < argc) {
@@ -322,6 +353,12 @@ int main(int argc, char** argv) {
                              ? "standby"
                              : "active",
                          workers.size());
+            std::fprintf(stdout,
+                         "  observability: log_level=%s log_format=%s status_interval=%u "
+                         "log_requests=%s always_return_metrics=%s request_ledger_capacity=%zu\n",
+                         log_level.c_str(), log_format.c_str(), cfg.status_log_interval_sec,
+                         cfg.log_requests ? "true" : "false",
+                         cfg.always_return_metrics ? "true" : "false", cfg.request_ledger_capacity);
             if (!workers.empty()) {
                 std::fprintf(stdout, "  workers:\n");
                 for (const auto& w : workers) {
@@ -356,12 +393,24 @@ int main(int argc, char** argv) {
     }
 
     const std::string model_label = cfg.model_id.empty() ? "auto" : cfg.model_id;
-    ninfer::log::info("router",
-                      "NInfer " + std::string(ninfer::version_string()) +
-                          " ninfer-router listening on http://" + cfg.http.bind_host + ":" +
-                          std::to_string(router.port()) + " (model=" + model_label +
-                          ", workers=" + std::to_string(worker_count) + ", pure-CPU, state=" +
-                          (router.ready() ? "ready" : "waiting-for-workers") + ")");
+    const bool ready                       = router.ready();
+    const ninfer::log::Field boot_fields[] = {
+        {"version", ninfer::version_string()},
+        {"binary", "ninfer-router"},
+        {"listen_host", cfg.http.bind_host},
+        {"listen_port", router.port()},
+        {"configured_model_id", cfg.model_id},
+        {"workers", worker_count},
+        {"ha_role",
+         router.ha_role() == ninfer::router::RouterHaRole::Active ? "active" : "standby"},
+        {"ready", ready}};
+    ninfer::log::emit_event(
+        ninfer::log::Level::Info, "router", "boot_completed",
+        "NInfer " + std::string(ninfer::version_string()) + " ninfer-router listening on http://" +
+            cfg.http.bind_host + ":" + std::to_string(router.port()) + " (model=" + model_label +
+            ", workers=" + std::to_string(worker_count) +
+            ", pure-CPU, state=" + (ready ? "ready" : "waiting-for-workers") + ")",
+        boot_fields);
     if (worker_count == 0U) {
         ninfer::log::warn("router", "no workers configured; waiting for discovery or registration");
     }
@@ -371,6 +420,9 @@ int main(int argc, char** argv) {
     router.begin_drain();
     (void)router.wait_drained(std::chrono::seconds(5));
     router.stop();
-    ninfer::log::info("router", "Shutdown completed");
+    const auto summary = router.shutdown_summary();
+    ninfer::log::emit_summary(ninfer::log::Level::Info, "router", "shutdown_summary",
+                              ninfer::obs::format_shutdown_summary_pretty(summary),
+                              ninfer::obs::encode_shutdown_summary_json(summary));
     return 0;
 }

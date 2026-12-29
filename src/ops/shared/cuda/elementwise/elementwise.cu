@@ -541,6 +541,29 @@ __global__ void gelu_scalar_kernel(const __nv_bfloat16* __restrict__ x,
     }
 }
 
+__device__ __forceinline__ float relu_dev(float z) { return z < 0.0F ? 0.0F : z; }
+
+__global__ void relu_vec8_kernel(const uint4* __restrict__ x, uint4* __restrict__ out,
+                                 std::int64_t vecs) {
+    for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         i < vecs; i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+        const uint4 xv = x[i];
+        auto pair_op   = [&](std::uint32_t xb) {
+            const float2 xf = common::bf16x2_bits_to_float2(xb);
+            return common::pack_bf16x2(relu_dev(xf.x), relu_dev(xf.y));
+        };
+        out[i] = make_uint4(pair_op(xv.x), pair_op(xv.y), pair_op(xv.z), pair_op(xv.w));
+    }
+}
+
+__global__ void relu_scalar_kernel(const __nv_bfloat16* __restrict__ x,
+                                   __nv_bfloat16* __restrict__ out, std::int64_t n) {
+    for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
+        out[i] = __float2bfloat16_rn(relu_dev(__bfloat162float(x[i])));
+    }
+}
+
 __global__ void logit_softcap_bf16_vec8_kernel(const uint4* __restrict__ x, uint4* __restrict__ out,
                                                std::int64_t vecs, float softcap,
                                                float inv_softcap) {
@@ -910,6 +933,22 @@ void gelu(const Tensor& x, Tensor& out, GeluMode mode, const ExecutionView& exec
             gelu_scalar_kernel<GeluMode::Tanh><<<grid_for_1d(n), 256, 0, cuda_stream_of(exec)>>>(
                 static_cast<const __nv_bfloat16*>(x.data), static_cast<__nv_bfloat16*>(out.data), n);
         }
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void relu(const Tensor& x, Tensor& out, const ExecutionView& exec) {
+    if (!exec.valid()) { throw std::invalid_argument("relu: invalid ExecutionView"); }
+    common::validate_relu(x, out, exec.device_id());
+    const std::int64_t n = common::tensor_numel(x);
+    if (n == 0) { return; }
+    if ((n % 8) == 0 && common::is_aligned_ptr(x.data, 16) && common::is_aligned_ptr(out.data, 16)) {
+        const std::int64_t vecs = n / 8;
+        relu_vec8_kernel<<<grid_for_1d(vecs), 256, 0, cuda_stream_of(exec)>>>(
+            static_cast<const uint4*>(x.data), static_cast<uint4*>(out.data), vecs);
+    } else {
+        relu_scalar_kernel<<<grid_for_1d(n), 256, 0, cuda_stream_of(exec)>>>(
+            static_cast<const __nv_bfloat16*>(x.data), static_cast<__nv_bfloat16*>(out.data), n);
     }
     CUDA_CHECK(cudaGetLastError());
 }

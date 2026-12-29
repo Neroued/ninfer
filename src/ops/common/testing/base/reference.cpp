@@ -69,6 +69,37 @@ void reference_gelu_f64(std::span<const std::uint16_t> x, GeluMode mode,
     }
 }
 
+void reference_relu_f64(std::span<const std::uint16_t> x, std::vector<double>& out_f64) {
+    out_f64.resize(x.size());
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        const double z = static_cast<double>(bf16_bits_to_float(x[i]));
+        out_f64[i]     = z < 0.0 ? 0.0 : z;
+    }
+}
+
+void reference_mean_pool_columns_f64(std::span<const std::uint16_t> source, std::int32_t rows,
+                                     std::int32_t cols, std::int32_t group_size,
+                                     std::vector<double>& out_f64) {
+    if (rows <= 0 || cols <= 0 || group_size <= 0) {
+        throw std::invalid_argument("reference_mean_pool_columns_f64: invalid geometry");
+    }
+    const std::int32_t groups = cols / group_size;
+    out_f64.resize(static_cast<std::size_t>(rows) * static_cast<std::size_t>(groups));
+    for (std::int32_t g = 0; g < groups; ++g) {
+        for (std::int32_t r = 0; r < rows; ++r) {
+            double acc = 0.0;
+            for (std::int32_t k = 0; k < group_size; ++k) {
+                const std::size_t src_idx =
+                    static_cast<std::size_t>(g * group_size + k) * static_cast<std::size_t>(rows) +
+                    static_cast<std::size_t>(r);
+                acc += static_cast<double>(bf16_bits_to_float(source[src_idx]));
+            }
+            out_f64[static_cast<std::size_t>(g) * static_cast<std::size_t>(rows) +
+                    static_cast<std::size_t>(r)] = acc / static_cast<double>(group_size);
+        }
+    }
+}
+
 void reference_logit_softcap_f64(std::span<const double> x, float softcap,
                                  std::vector<double>& out_f64) {
     out_f64.resize(x.size());

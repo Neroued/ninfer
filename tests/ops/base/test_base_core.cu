@@ -98,6 +98,18 @@ TEST_CASE("elementwise: residual_add, scaled_residual_add, add_bias, silu_mul, s
             CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 1e-2);
         }
 
+        // 5b. relu (out-of-place + in-place exact alias + Graph replay)
+        h2d_sync(tx.data, h_x.data(), n * 2);
+        capture_and_replay_graph(cuda_stream_of(exec), [&]() { relu(tx, tout, exec); });
+        CHECK(d_out.verify_guards());
+        CUDA_CHECK(cudaMemcpy(got.data(), tout.data, n * 2, cudaMemcpyDeviceToHost));
+        reference_relu_f64(h_x, ref);
+        CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 1e-6);
+        relu(tx, tx, exec);
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+        CUDA_CHECK(cudaMemcpy(got.data(), tx.data, n * 2, cudaMemcpyDeviceToHost));
+        CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 1e-6);
+
         // 6. logit_softcap (BF16 in-place + FP32 out-of-place)
         h2d_sync(tx.data, h_x.data(), n * 2);
         logit_softcap(tx, 3.0F, tx, exec);
@@ -813,5 +825,51 @@ TEST_CASE("indexing: vision_unfold_3x3 bit-exact C-order [C, 3, 3] single/multi-
         std::vector<std::uint16_t> got(expected.size());
         CUDA_CHECK(cudaMemcpy(got.data(), t_out.data, got.size() * 2, cudaMemcpyDeviceToHost));
         CHECK(got == expected); // 100% bit-exact including 0x0000 padding!
+    }
+}
+
+TEST_CASE("indexing: mean_pool_columns matches FP64 reference across exact, tail-truncated, and graph cases") {
+    DeviceContext dev(0);
+    auto exec      = dev.compute_view();
+    const int dev0 = dev.device_id();
+
+    struct PoolCase {
+        std::int32_t rows;
+        std::int32_t cols;
+        std::int32_t group_size;
+        bool graph;
+    };
+    const std::vector<PoolCase> cases = {
+        {1152, 1024, 4, true}, // MiniCPM vit_merger 2x2 window residual
+        {2048, 50, 5, false},  // Whisper Audio avg_pool1d(5) exact
+        {2048, 53, 5, true},   // Whisper Audio avg_pool1d(5) trailing tail ignored
+        {77, 15, 4, false},    // Odd unaligned dimensions
+    };
+    for (const auto& tc : cases) {
+        const std::int32_t groups = tc.cols / tc.group_size;
+        auto h_in = make_host_bf16(static_cast<std::size_t>(tc.rows) * tc.cols,
+                                   707ULL ^ tc.rows ^ tc.cols, 2.0F);
+        std::vector<double> ref;
+        reference_mean_pool_columns_f64(h_in, tc.rows, tc.cols, tc.group_size, ref);
+
+        CanaryDeviceBuffer d_in(dev0, h_in.size() * 2);
+        CanaryDeviceBuffer d_out(dev0, ref.size() * 2);
+        h2d_sync(d_in.span().data, h_in.data(), h_in.size() * 2);
+        Tensor t_in(d_in.span(), DType::BF16, {tc.rows, tc.cols});
+        Tensor t_out(d_out.span(), DType::BF16, {tc.rows, groups});
+
+        if (tc.graph) {
+            capture_and_replay_graph(cuda_stream_of(exec),
+                                     [&]() { mean_pool_columns(t_in, tc.group_size, t_out, exec); });
+        } else {
+            mean_pool_columns(t_in, tc.group_size, t_out, exec);
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+        }
+        CHECK(d_in.verify_guards());
+        CHECK(d_out.verify_guards());
+
+        std::vector<std::uint16_t> got(ref.size());
+        CUDA_CHECK(cudaMemcpy(got.data(), t_out.data, got.size() * 2, cudaMemcpyDeviceToHost));
+        CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 1e-2);
     }
 }

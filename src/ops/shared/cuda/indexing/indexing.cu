@@ -3,6 +3,8 @@
 #include "common/base/operands.h"
 #include "shared/cuda/primitives/memory.cuh"
 
+#include <cuda_bf16.h>
+
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -429,6 +431,23 @@ __global__ void vision_unfold_3x3_scalar_kernel(const std::uint16_t* __restrict_
         const std::int64_t p = s_patch[k];
         dst[idx]             = (p >= 0) ? patch_hidden[p * static_cast<std::int64_t>(C) + c]
                                         : static_cast<std::uint16_t>(0U);
+    }
+}
+
+__global__ void mean_pool_columns_kernel(const __nv_bfloat16* __restrict__ source,
+                                         __nv_bfloat16* __restrict__ out, std::int32_t rows,
+                                         std::int32_t groups, std::int32_t group_size) {
+    const std::int32_t row = static_cast<std::int32_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row >= rows) { return; }
+    const float inv_group = 1.0F / static_cast<float>(group_size);
+    for (std::int32_t group = static_cast<std::int32_t>(blockIdx.y); group < groups;
+         group += static_cast<std::int32_t>(gridDim.y)) {
+        float acc               = 0.0F;
+        const std::int64_t base = static_cast<std::int64_t>(group) * group_size;
+        for (std::int32_t g = 0; g < group_size; ++g) {
+            acc += __bfloat162float(source[(base + g) * rows + row]);
+        }
+        out[static_cast<std::int64_t>(group) * rows + row] = __float2bfloat16_rn(acc * inv_group);
     }
 }
 
@@ -988,6 +1007,21 @@ void vision_unfold_3x3(const Tensor& patch_hidden, const Tensor& grid_hw, Tensor
         vision_unfold_3x3_scalar_kernel<<<static_cast<unsigned>(total_out_tokens), 256, 0, stream>>>(
             src_ptr, hw_ptr, out_ptr, C, num_images);
     }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void mean_pool_columns(const Tensor& source, std::int32_t group_size, Tensor& out,
+                       const ExecutionView& exec) {
+    if (!exec.valid()) { throw std::invalid_argument("mean_pool_columns: invalid ExecutionView"); }
+    common::validate_mean_pool_columns(source, group_size, out, exec.device_id());
+    const std::int32_t rows   = source.ne[0];
+    const std::int32_t groups = out.ne[1];
+    constexpr int kBlock      = 256;
+    const dim3 grid(static_cast<unsigned>((rows + kBlock - 1) / kBlock),
+                    static_cast<unsigned>(std::min<std::int32_t>(groups, 65535)));
+    mean_pool_columns_kernel<<<grid, kBlock, 0, cuda_stream_of(exec)>>>(
+        static_cast<const __nv_bfloat16*>(source.data), static_cast<__nv_bfloat16*>(out.data), rows,
+        groups, group_size);
     CUDA_CHECK(cudaGetLastError());
 }
 

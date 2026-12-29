@@ -403,6 +403,16 @@ TEST_CASE("Tokenizer supports O200k and DeepSeek 4-stage Sequence pre_tokenizer"
     const auto o200k_tok = ninfer::text::Tokenizer({o200k_json, "{}"});
     const auto oids      = o200k_tok.encode("It's 123456\n  hello!");
     CHECK(o200k_tok.decode(oids) == "It's 123456\n  hello!");
+
+    // 3. LetterDigit1 split pattern (MiniCPM-o 5.5 / Qwen2 style: \p{L}+, single \p{N}, no \p{M})
+    const std::string ld1_json = R"({"normalizer":null,"added_tokens":[],"model":{"type":"BPE","vocab":{)" + vocab_json + R"(},"merges":[]},)"
+        R"("pre_tokenizer":{"type":"Sequence","pretokenizers":[)"
+        R"({"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},)"
+        R"({"type":"ByteLevel","add_prefix_space":false,"use_regex":false}]},)"
+        R"("decoder":{"type":"ByteLevel"}})";
+    const auto ld1_tok = ninfer::text::Tokenizer({ld1_json, "{}"});
+    const auto ld1_ids = ld1_tok.encode("It's 2026! e\u0301");
+    CHECK(ld1_tok.decode(ld1_ids) == "It's 2026! e\u0301");
 }
 
 TEST_CASE("Control token declarations may repeat an identical base vocabulary mapping") {

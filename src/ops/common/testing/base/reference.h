@@ -25,6 +25,12 @@ void reference_sigmoid_mul_f64(std::span<const std::uint16_t> gate, std::span<co
 void reference_gelu_f64(std::span<const std::uint16_t> x, GeluMode mode,
                         std::vector<double>& out_f64);
 
+void reference_relu_f64(std::span<const std::uint16_t> x, std::vector<double>& out_f64);
+
+void reference_mean_pool_columns_f64(std::span<const std::uint16_t> source, std::int32_t rows,
+                                     std::int32_t cols, std::int32_t group_size,
+                                     std::vector<double>& out_f64);
+
 void reference_logit_softcap_f64(std::span<const double> x, float softcap,
                                  std::vector<double>& out_f64);
 

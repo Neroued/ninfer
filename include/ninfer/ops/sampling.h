@@ -122,7 +122,7 @@ struct ShardedPenaltyTable {
     std::uint32_t* output_bits   = nullptr; // Device U32 [shard_words, max_slots] (1 bit/token, 0.125 B/elem)
     std::uint32_t* prompt_bits   = nullptr; // Device U32 [shard_words, max_slots] (read iff kFlagHasRepPen)
     std::uint16_t* output_counts = nullptr; // Device U16 [shard_rows,  max_slots] (read iff kFlagHasFreqPen & bit=1)
-    std::int32_t shard_begin     = 0;       // Global token ID for local row 0 (32-aligned when VTP > 1)
+    std::int32_t shard_begin     = 0;       // Global token ID for local row 0 (arbitrary offset; bitmaps are shard-local)
     std::int32_t shard_rows      = 0;       // V_local
     std::int32_t shard_words     = 0;       // ceil(shard_rows / 32)
     std::int32_t max_slots       = 0;       // R * max_active_seqs

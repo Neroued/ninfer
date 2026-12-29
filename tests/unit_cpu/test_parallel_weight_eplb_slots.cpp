@@ -225,6 +225,66 @@ TEST_CASE("Peer sampling metadata packs full and sharded masks by active column"
     CHECK(layout.mask_table(base, 0, 7).empty());
 }
 
+TEST_CASE("Sharded prompt bitmap packing supports arbitrary non-32-aligned VTP shard offsets") {
+    using namespace ninfer::models::common;
+    // Covers GLM-5.3-Flash VTP16 geometry (154880 / 16 = 9680, odd ranks begin % 32 == 16)
+    // as well as arbitrary unaligned offsets and non-multiple-of-32 shard lengths.
+    for (const auto& [vocab, begin, rows] : std::array{
+             std::tuple{154880, 9680, 9680},
+             std::tuple{154880, 9680 * 15, 9680},
+             std::tuple{256, 48, 48},
+             std::tuple{256, 33, 61},
+             std::tuple{256, 63, 17},
+         }) {
+        const auto full_words = static_cast<std::size_t>((vocab + 31) / 32);
+        std::vector<std::uint32_t> full(full_words, 0U);
+        auto set_bit = [&](int tok) { full[tok / 32] |= (1U << (tok & 31)); };
+        const std::array probes{
+            std::max(0, begin - 1),
+            begin,
+            begin + 1,
+            begin + 15,
+            begin + 16,
+            begin + 31,
+            begin + 32,
+            begin + rows - 2,
+            begin + rows - 1,
+            std::min(vocab - 1, begin + rows),
+        };
+        for (int tok : probes) {
+            if (tok >= 0 && tok < vocab) set_bit(tok);
+        }
+
+        const auto layout      = StepMetaLayout::build(1, 1, vocab, begin, rows, 1);
+        const auto shard_words = static_cast<std::size_t>((rows + 31) / 32);
+        std::vector<std::uint32_t> out_full(shard_words, 0xDEADBEEFU);
+        CHECK(pack_sharded_prompt_bitmap_words(full, 0U, begin, rows, out_full));
+
+        const std::size_t wire_begin = static_cast<std::size_t>(layout.shard_word_begin);
+        const std::size_t wire_count = static_cast<std::size_t>(layout.wire_mask_words());
+        std::vector<std::uint32_t> sliced(full.begin() + wire_begin,
+                                          full.begin() + wire_begin + wire_count);
+        std::vector<std::uint32_t> out_sliced(shard_words, 0xCAFEBABEU);
+        CHECK(pack_sharded_prompt_bitmap_words(
+            sliced, static_cast<std::uint32_t>(wire_begin), begin, rows, out_sliced));
+        CHECK(out_full == out_sliced);
+
+        for (int local = 0; local < rows; ++local) {
+            const int global    = begin + local;
+            const bool expected = ((full[global / 32] >> (global & 31)) & 1U) != 0U;
+            const bool actual   = ((out_full[local / 32] >> (local & 31)) & 1U) != 0U;
+            REQUIRE(actual == expected);
+        }
+        if (const unsigned rem = static_cast<unsigned>(rows & 31); rem != 0U) {
+            CHECK((out_full.back() >> rem) == 0U);
+        }
+    }
+
+    std::vector<std::uint32_t> empty_out(2, 0xFFFFFFFFU);
+    CHECK_FALSE(pack_sharded_prompt_bitmap_words({}, 0U, 9680, 64, empty_out));
+    CHECK(empty_out == std::vector<std::uint32_t>{0U, 0U});
+}
+
 TEST_CASE("EPLB complete matrix payloads include every fixed-stride plane") {
     constexpr std::size_t h = 512, i = 256, n = h * i;
 

@@ -218,6 +218,15 @@ void pack_compact_grammar_mask_row(const StepMetaLayout& layout, ops::SamplingRo
                                    std::int32_t& compact_cols_cursor,
                                    std::uint32_t mask_word_begin = 0U);
 
+// Extract shard-local [shard_begin, shard_begin + shard_rows) bits from a global or
+// word-sliced prompt bitmap into dst_words (size == ceil(shard_rows / 32)).
+// Returns false when the source has no words overlapping this shard.
+[[nodiscard]] bool pack_sharded_prompt_bitmap_words(std::span<const std::uint32_t> prompt_bitmap,
+                                                    std::uint32_t bitmap_word_begin,
+                                                    std::int32_t shard_begin,
+                                                    std::int32_t shard_rows,
+                                                    std::span<std::uint32_t> dst_words) noexcept;
+
 [[nodiscard]] model::TokenLogprob unpack_token_logprob(const model::SequenceStepWork& w,
                                                        const OutputStagingLayout& sl,
                                                        ConstMemorySpan staging,

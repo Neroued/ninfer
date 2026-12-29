@@ -340,6 +340,49 @@ void pack_compact_grammar_mask_row(const StepMetaLayout& layout, ops::SamplingRo
     compact_cols_cursor += active_cols;
 }
 
+bool pack_sharded_prompt_bitmap_words(std::span<const std::uint32_t> prompt_bitmap,
+                                      std::uint32_t bitmap_word_begin, std::int32_t shard_begin,
+                                      std::int32_t shard_rows,
+                                      std::span<std::uint32_t> dst_words) noexcept {
+    const std::size_t out_n = dst_words.size();
+    if (out_n == 0U || shard_rows <= 0 || shard_begin < 0 || prompt_bitmap.empty()) {
+        std::fill(dst_words.begin(), dst_words.end(), 0U);
+        return false;
+    }
+    const std::int64_t shard_word = static_cast<std::int64_t>(shard_begin / 32);
+    const unsigned bit_shift      = static_cast<unsigned>(shard_begin & 31);
+    const std::int64_t src_begin  = static_cast<std::int64_t>(bitmap_word_begin);
+    const std::int64_t src_end    = src_begin + static_cast<std::int64_t>(prompt_bitmap.size());
+    const std::int64_t need_end =
+        shard_word + static_cast<std::int64_t>(out_n) + (bit_shift != 0U ? 1 : 0);
+    if (src_end <= shard_word || src_begin >= need_end) {
+        std::fill(dst_words.begin(), dst_words.end(), 0U);
+        return false;
+    }
+    if (bit_shift == 0U && src_begin <= shard_word) {
+        const std::size_t offset     = static_cast<std::size_t>(shard_word - src_begin);
+        const std::size_t copy_words = std::min(out_n, prompt_bitmap.size() - offset);
+        std::copy_n(prompt_bitmap.data() + offset, copy_words, dst_words.data());
+        std::fill(dst_words.data() + copy_words, dst_words.data() + out_n, 0U);
+    } else {
+        const unsigned hi_shift = 32U - bit_shift;
+        const auto fetch        = [&](std::int64_t global_word) noexcept -> std::uint32_t {
+            if (global_word < src_begin || global_word >= src_end) return 0U;
+            return prompt_bitmap[static_cast<std::size_t>(global_word - src_begin)];
+        };
+        for (std::size_t i = 0; i < out_n; ++i) {
+            const std::int64_t gw  = shard_word + static_cast<std::int64_t>(i);
+            const std::uint32_t lo = fetch(gw);
+            dst_words[i] =
+                bit_shift != 0U ? ((lo >> bit_shift) | (fetch(gw + 1) << hi_shift)) : lo;
+        }
+    }
+    if (const unsigned rem = static_cast<unsigned>(shard_rows & 31); rem != 0U) {
+        dst_words.back() &= (1U << rem) - 1U;
+    }
+    return true;
+}
+
 model::TokenLogprob unpack_token_logprob(const model::SequenceStepWork& w,
                                          const OutputStagingLayout& sl, ConstMemorySpan staging,
                                          std::size_t flat_idx, TokenId tok_id) {

@@ -16,8 +16,7 @@ ShardedPenaltyState::ShardedPenaltyState(const DeviceContext& ctx,
                                          std::int32_t token_domain)
     : max_seqs_(max_seqs_per_replica),
       seed_rows_(token_domain ? std::min(shard_rows, token_domain - shard_begin) : shard_rows) {
-    if (max_seqs_ <= 0 || vtp_replicas <= 0 || shard_rows <= 0 || shard_begin < 0 ||
-        shard_begin % 32 != 0) {
+    if (max_seqs_ <= 0 || vtp_replicas <= 0 || shard_rows <= 0 || shard_begin < 0) {
         throw std::invalid_argument("invalid sharded penalty table geometry");
     }
     const auto slots = max_seqs_ * vtp_replicas;
@@ -80,7 +79,6 @@ void ShardedPenaltyState::prepare_penalty_slots(std::span<const model::SequenceS
     const auto bitmap_bytes = table_.shard_words * sizeof(std::uint32_t);
     const auto plane_bytes  = table_.max_slots * bitmap_bytes;
     const auto count_bytes  = table_.shard_rows * sizeof(std::uint16_t);
-    const auto shard_word   = static_cast<std::uint32_t>(table_.shard_begin / 32);
     const auto base_slot    = peer_replica_idx * max_seqs_;
     for (const auto& w : rows) {
         if (w.table_row == context::kInvalidIndex) continue;
@@ -99,16 +97,24 @@ void ShardedPenaltyState::prepare_penalty_slots(std::span<const model::SequenceS
                 storage.subspan(2 * plane_bytes + slot * count_bytes, count_bytes), exec);
         }
         if (repetition) {
-            auto dst          = storage.subspan(plane_bytes + slot * bitmap_bytes, bitmap_bytes);
-            const auto offset = shard_word - w.prompt_bitmap_word_begin;
-            if (offset >= w.prompt_bitmap.size()) {
+            auto dst                      = storage.subspan(plane_bytes + slot * bitmap_bytes, bitmap_bytes);
+            const std::int64_t shard_word = static_cast<std::int64_t>(table_.shard_begin / 32);
+            const std::int64_t src_begin  = static_cast<std::int64_t>(w.prompt_bitmap_word_begin);
+            const std::int64_t src_end =
+                src_begin + static_cast<std::int64_t>(w.prompt_bitmap.size());
+            const std::int64_t need_end =
+                shard_word + static_cast<std::int64_t>(table_.shard_words) +
+                ((table_.shard_begin & 31) != 0 ? 1 : 0);
+            if (w.prompt_bitmap.empty() || src_end <= shard_word || src_begin >= need_end) {
                 zero_device_bytes_kernel_async(dst, exec);
             } else {
-                auto& buf        = acquire_upload();
-                const auto bytes = std::min(bitmap_bytes, (w.prompt_bitmap.size() - offset) *
-                                                              sizeof(std::uint32_t));
-                std::memcpy(buf.host.data(), w.prompt_bitmap.data() + offset, bytes);
-                std::memset(buf.host.data() + bytes, 0, bitmap_bytes - bytes);
+                auto& buf = acquire_upload();
+                std::span<std::uint32_t> out_words(
+                    reinterpret_cast<std::uint32_t*>(buf.host.data()),
+                    static_cast<std::size_t>(table_.shard_words));
+                (void)pack_sharded_prompt_bitmap_words(w.prompt_bitmap, w.prompt_bitmap_word_begin,
+                                                       table_.shard_begin, table_.shard_rows,
+                                                       out_words);
                 upload(buf, dst, exec);
             }
         }

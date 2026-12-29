@@ -605,6 +605,62 @@ TEST_CASE("Sharded penalties restore distinct peer histories and both prompt bit
     CHECK(counts() == expected);
 }
 
+TEST_CASE("Sharded penalties support non-32-aligned VTP shard offsets") {
+    Fixture f;
+    constexpr int begin = 48, rows = 48, words = (rows + 31) / 32; // 2 words, 16-bit tail
+    static_assert(words == 2);
+    ShardedPenaltyState state(f.device, 1, 2, begin, rows);
+    const auto table = state.view();
+    WorkspaceArena ws(f.allocate(ShardedPenaltyState::kChunkBytes));
+    constexpr std::array served{1U, 2U};
+    // Global words covering tokens [0, 128):
+    //   word 1 (32..63): set tokens 47 (out), 48 (local 0), 63 (local 15)
+    //   word 2 (64..95): set tokens 64 (local 16), 80 (local 32), 95 (local 47)
+    //   word 3 (96..127): set token 96 (out)
+    const std::vector<std::uint32_t> full_prompt{
+        0U,
+        (1U << 15) | (1U << 16) | (1U << 31),
+        (1U << 0) | (1U << 16) | (1U << 31),
+        1U,
+    };
+    model::CollectiveEnvelope env;
+    for (auto replica : served) {
+        auto& cmd                     = env.replica_commands.emplace_back();
+        cmd.replica_id                = replica;
+        cmd.mode                      = model::StepMode::Prefill;
+        auto& w                       = cmd.work.emplace_back();
+        w.reset_penalties             = true;
+        w.table_row                   = 0;
+        w.sampling.frequency_penalty  = 0.5F;
+        w.sampling.repetition_penalty = 1.2F;
+        if (replica == 1U) {
+            w.prompt_bitmap = full_prompt;
+            w.own_generated_tokens({47, 48, 95, 95, 96});
+        } else {
+            w.prompt_bitmap_word_begin = 1U;
+            w.prompt_bitmap            = {full_prompt[1], full_prompt[2]};
+            w.own_generated_tokens({64});
+        }
+    }
+    state.prepare_penalty_slots(env, served, ws, f.exec);
+    const auto prompt_bits = f.read<std::uint32_t>(
+        {reinterpret_cast<const std::byte*>(table.prompt_bits), 4 * sizeof(std::uint32_t),
+         MemoryKind::Device, 0});
+    const auto output_bits = f.read<std::uint32_t>(
+        {reinterpret_cast<const std::byte*>(table.output_bits), 4 * sizeof(std::uint32_t),
+         MemoryKind::Device, 0});
+    const auto counts = f.read<std::uint16_t>(
+        {reinterpret_cast<const std::byte*>(table.output_counts),
+         2 * rows * sizeof(std::uint16_t), MemoryKind::Device, 0});
+    const std::uint32_t exp_w0 = (1U << 0) | (1U << 15) | (1U << 16);
+    const std::uint32_t exp_w1 = (1U << 0) | (1U << 15);
+    CHECK(prompt_bits == std::vector<std::uint32_t>{exp_w0, exp_w1, exp_w0, exp_w1});
+    CHECK(output_bits == std::vector<std::uint32_t>{1U, (1U << 15), (1U << 16), 0U});
+    CHECK(counts[0] == 1);
+    CHECK(counts[47] == 2);
+    CHECK(counts[rows + 16] == 1);
+}
+
 TEST_CASE("Only one authority per replica publishes penalty slots for replicated commits") {
     Fixture f;
     constexpr int rows = 64, ranks = 4, width = 3;

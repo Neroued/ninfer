@@ -199,211 +199,29 @@ StepSubmitStatus DeepSeekV41StepExecutor::execute_ragged(const GpuStepContext& c
         const bool begun =
             claimed || st.engram_driver->begin_ragged(cmd.flight_slot, static_cast<std::uint32_t>(N),
                                                       seg_offsets, history, flat_ids, act_mask);
+        PendingEngramState pe{};
+        pe.phase              = begun ? PendingEngramPhase::RaggedNextSeg
+                                      : PendingEngramPhase::WaitingSlotRagged;
+        pe.step_id            = cmd.step_id;
+        pe.si                 = si;
         if (!begun) {
-            PendingEngramState pe{};
-            pe.phase              = PendingEngramPhase::WaitingSlotRagged;
-            pe.step_id            = cmd.step_id;
-            pe.si                 = si;
-            pe.seg_offsets        = std::move(seg_offsets);
-            pe.history            = std::move(history);
-            pe.flat_ids           = std::move(flat_ids);
-            pe.active_mask        = std::move(act_mask);
-            pe.ragged_view        = std::move(view);
-            pe.ragged_ctx         = ctx_views;
-            pe.ragged_n           = N;
-            pe.ragged_slot_tokens = slot_tokens;
-            pe.ragged_enc_dom_max = enc_dom_max;
-            pe.ragged_dec_dom_max = dec_dom_max;
-            pe.ragged_pcp_split   = pcp_split;
-            pe.ragged_has_vision  = !vis_mask_host.empty();
-            pending_engram[cmd.flight_slot] = std::move(pe);
-            return StepSubmitStatus::InProgress;
+            pe.seg_offsets = std::move(seg_offsets);
+            pe.history     = std::move(history);
+            pe.flat_ids    = std::move(flat_ids);
+            pe.active_mask = std::move(act_mask);
         }
-
-        st.engram_driver->progress();
-        auto l0 = st.engram_driver->try_consume_layer(cmd.flight_slot, 0U);
-        if (!l0.has_value()) {
-            PendingEngramState pe{};
-            pe.phase              = PendingEngramPhase::WaitingLayer0Ragged;
-            pe.step_id            = cmd.step_id;
-            pe.si                 = si;
-            pe.ragged_view        = std::move(view);
-            pe.ragged_ctx         = ctx_views;
-            pe.ragged_n           = N;
-            pe.ragged_slot_tokens = slot_tokens;
-            pe.ragged_enc_dom_max = enc_dom_max;
-            pe.ragged_dec_dom_max = dec_dom_max;
-            pe.ragged_pcp_split   = pcp_split;
-            pe.ragged_has_vision  = !vis_mask_host.empty();
-            pending_engram[cmd.flight_slot] = std::move(pe);
-            return StepSubmitStatus::InProgress;
-        }
-
-        // Deterministic collective order across all ranks: ALWAYS stage Engram layer 0 BEFORE
-        // vision_runner->prepare() (matches WaitingLayer0Ragged verbatim, F-07).
-        const std::size_t slot0 = st.owned_engram_slots.front();
-        Tensor staged_l0        = stage_engram_layer(slot0, *l0, N, exec);
-        DeepSeekVisionChunk vis_chunk{};
-        if (st.vision_runner != nullptr && !vis_mask_host.empty()) {
-            vis_chunk = st.vision_runner->prepare(
-                work_span, st.slot_vision_cols_pinned[cmd.flight_slot].span(), ws, exec);
-        }
-
-        Tensor pp_res_in{}, pp_pre_in{};
-        if (has_pp && !st.stage_rt->is_first_stage() && pp_in_T > 0) {
-            pp_res_in = ws.alloc_tensor(DType::BF16, {H, S, pp_in_T});
-            pp_pre_in = ws.alloc_tensor(DType::FP32, {S, pp_in_T});
-            const std::array<MemorySpan, 2> fields{pp_res_in.memory_span(), pp_pre_in.memory_span()};
-            st.stage_rt->recv_from_prev_stage_multi(cmd.microbatch_id, fields, p_exec, exec);
-        }
-
-        if (st.text_exec->has_engram_split()) {
-            auto cont = bind_engram_continuation(N);
-            RaggedTextStepInput rin{};
-            rin.token_ids                 = view.token_ids;
-            rin.batch                     = view.ragged();
-            rin.ctx                       = &ctx_views;
-            rin.state                     = view.state(ctx_views);
-            rin.vision_chunk              = vis_chunk.has_vision_tokens() ? &vis_chunk : nullptr;
-            rin.image_mask                = view.image_mask;
-            rin.encoder_swa_valid_floor   = view.encoder_swa_valid_floor;
-            rin.decoder_swa_valid_floor   = view.decoder_swa_valid_floor;
-            rin.seq_end_positions         = view.seq_end_positions;
-            rin.seq_end_positions_host    = view.seq_end_positions_host;
-            rin.start_layer               = view.start_layer;
-            rin.is_kv_readonly_replay     = view.is_kv_readonly_replay;
-            rin.pcp_split_active          = pcp_split;
-            rin.engram.staged_rows[slot0] = staged_l0;
-            rin.engram.active_mask        = view.engram_active_mask;
-            rin.external_residual_in      = pp_res_in;
-            rin.external_pre_mix_in       = pp_pre_in;
-            rin.microbatch_id             = cmd.microbatch_id;
-            rin.slot_tokens               = slot_tokens;
-            rin.encoder_domain_max_tokens = enc_dom_max;
-            rin.decoder_domain_max_tokens = dec_dom_max;
-            st.text_exec->forward_ragged_prefix(rin, cont, ws, exec);
-
-            st.engram_driver->progress();
-            auto l1 = st.engram_driver->try_consume_layer(cmd.flight_slot, 1U);
-            if (!l1.has_value()) {
-                PendingEngramState pe{};
-                pe.phase              = PendingEngramPhase::RaggedSuffix;
-                pe.step_id            = cmd.step_id;
-                pe.si                 = si;
-                pe.ragged_view        = std::move(view);
-                pe.ragged_ctx         = ctx_views;
-                pe.ragged_n           = N;
-                pe.ragged_slot_tokens = slot_tokens;
-                pe.ragged_enc_dom_max = enc_dom_max;
-                pe.ragged_dec_dom_max = dec_dom_max;
-                pe.ragged_pcp_split   = pcp_split;
-                pe.ragged_has_vision  = !vis_mask_host.empty();
-                pe.cont               = cont;
-                pe.layer0_consumed    = true;
-                pending_engram[cmd.flight_slot] = std::move(pe);
-                return StepSubmitStatus::InProgress;
-            }
-
-            const std::size_t slot1 = st.owned_engram_slots[1];
-            Tensor staged_l1        = stage_engram_layer(slot1, *l1, N, exec);
-            Tensor norm_h           = (st.weights->owns_output_head && dec_T > 0)
-                                          ? ws.alloc_tensor(DType::BF16, {H, dec_T})
-                                          : Tensor{};
-            Tensor dspark_cap       = (st.dspark_exec != nullptr && nt > 0 && dec_T > 0)
-                                          ? ws.alloc_tensor(DType::BF16, {nt * H, dec_T})
-                                          : Tensor{};
-
-            Tensor pp_res_out{}, pp_pre_out{};
-            if (has_pp && !st.stage_rt->is_last_stage() && pp_out_T > 0) {
-                pp_res_out                = ws.alloc_tensor(DType::BF16, {H, S, pp_out_T});
-                pp_pre_out                = ws.alloc_tensor(DType::FP32, {S, pp_out_T});
-                rin.external_residual_out = pp_res_out;
-                rin.external_pre_mix_out  = pp_pre_out;
-            }
-
-            rin.compact                   = view.compaction.active ? &view.compaction : nullptr;
-            rin.bridge_ranges             = view.bridge_ranges;
-            rin.bridge_arena              = arena_span(ctx.device_arena);
-            rin.engram.staged_rows[slot1] = staged_l1;
-            rin.dspark_features_out       = dspark_cap;
-            st.text_exec->forward_ragged_suffix(rin, cont, norm_h, ws, exec);
-            st.engram_driver->mark_consumed(cmd.flight_slot, exec);
-
-            if (has_pp && !st.stage_rt->is_last_stage() && pp_out_T > 0) {
-                const std::array<ConstMemorySpan, 2> fields{pp_res_out.const_memory_span(),
-                                                            pp_pre_out.const_memory_span()};
-                st.stage_rt->send_to_next_stage_multi(cmd.microbatch_id, fields, exec, p_exec);
-            }
-
-            for (const auto& r : cmd.work) {
-                if (r.ngram_lookahead.token_count > 0U) {
-                    (void)st.engram_driver->prefetch(cmd.flight_slot, r.ngram_lookahead);
-                    break;
-                }
-            }
-            return finish_ragged_after_trunk(ctx, si, view, ctx_views, norm_h, dspark_cap);
-        }
-
-        // Single-Engram-layer stage (e.g., PP4 Stage 0 owning L1 or Stage 1 owning L14):
-        // execute stage in one pass with staged_rows[slot0], send PP relay, and mark_consumed!
-        Tensor norm_h     = (st.weights->owns_output_head && dec_T > 0)
-                                ? ws.alloc_tensor(DType::BF16, {H, dec_T})
-                                : Tensor{};
-        Tensor dspark_cap = (st.dspark_exec != nullptr && nt > 0 && dec_T > 0)
-                                ? ws.alloc_tensor(DType::BF16, {nt * H, dec_T})
-                                : Tensor{};
-
-        RaggedTextStepInput rin{};
-        rin.token_ids                 = view.token_ids;
-        rin.batch                     = view.ragged();
-        rin.ctx                       = &ctx_views;
-        rin.state                     = view.state(ctx_views);
-        rin.vision_chunk              = vis_chunk.has_vision_tokens() ? &vis_chunk : nullptr;
-        rin.image_mask                = view.image_mask;
-        rin.encoder_swa_valid_floor   = view.encoder_swa_valid_floor;
-        rin.decoder_swa_valid_floor   = view.decoder_swa_valid_floor;
-        rin.seq_end_positions         = view.seq_end_positions;
-        rin.seq_end_positions_host    = view.seq_end_positions_host;
-        rin.start_layer               = view.start_layer;
-        rin.is_kv_readonly_replay     = view.is_kv_readonly_replay;
-        rin.pcp_split_active          = pcp_split;
-        rin.compact                   = view.compaction.active ? &view.compaction : nullptr;
-        rin.bridge_ranges             = view.bridge_ranges;
-        rin.bridge_arena              = arena_span(ctx.device_arena);
-        rin.engram.staged_rows[slot0] = staged_l0;
-        rin.engram.active_mask        = view.engram_active_mask;
-        rin.external_residual_in      = pp_res_in;
-        rin.external_pre_mix_in       = pp_pre_in;
-        rin.dspark_features_out       = dspark_cap;
-        rin.microbatch_id             = cmd.microbatch_id;
-        rin.slot_tokens               = slot_tokens;
-        rin.encoder_domain_max_tokens = enc_dom_max;
-        rin.decoder_domain_max_tokens = dec_dom_max;
-
-        Tensor pp_res_out{}, pp_pre_out{};
-        if (has_pp && !st.stage_rt->is_last_stage() && pp_out_T > 0) {
-            pp_res_out                = ws.alloc_tensor(DType::BF16, {H, S, pp_out_T});
-            pp_pre_out                = ws.alloc_tensor(DType::FP32, {S, pp_out_T});
-            rin.external_residual_out = pp_res_out;
-            rin.external_pre_mix_out  = pp_pre_out;
-        }
-
-        st.text_exec->forward_ragged(rin, norm_h, ws, exec);
-        st.engram_driver->mark_consumed(cmd.flight_slot, exec);
-
-        if (has_pp && !st.stage_rt->is_last_stage() && pp_out_T > 0) {
-            const std::array<ConstMemorySpan, 2> fields{pp_res_out.const_memory_span(),
-                                                        pp_pre_out.const_memory_span()};
-            st.stage_rt->send_to_next_stage_multi(cmd.microbatch_id, fields, exec, p_exec);
-        }
-
-        for (const auto& r : cmd.work) {
-            if (r.ngram_lookahead.token_count > 0U) {
-                (void)st.engram_driver->prefetch(cmd.flight_slot, r.ngram_lookahead);
-                break;
-            }
-        }
-        return finish_ragged_after_trunk(ctx, si, view, ctx_views, norm_h, dspark_cap);
+        pe.ragged_view        = std::move(view);
+        pe.ragged_ctx         = ctx_views;
+        pe.ragged_n           = N;
+        pe.ragged_slot_tokens = slot_tokens;
+        pe.ragged_enc_dom_max = enc_dom_max;
+        pe.ragged_dec_dom_max = dec_dom_max;
+        pe.ragged_pcp_split   = pcp_split;
+        pe.ragged_has_vision  = !vis_mask_host.empty();
+        pe.next_seg           = 0U;
+        if (st.text_exec->has_engram_split()) { pe.cont = bind_engram_continuation(N); }
+        pending_engram[cmd.flight_slot] = std::move(pe);
+        return begun ? poll_step_progress(ctx) : StepSubmitStatus::InProgress;
     }
 
     // Direct single-pass ragged (no Engram on this stage, or Form II D start_layer=20).

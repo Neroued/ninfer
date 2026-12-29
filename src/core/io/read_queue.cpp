@@ -192,7 +192,15 @@ public:
 
     bool open(std::span<const FileView> files, std::span<const MemorySpan> buffers,
               std::uint32_t capacity, ReadQueueBackend backend) {
-        const auto result = io_uring_queue_init(capacity, &ring_, 0);
+        io_uring_params params{};
+#ifdef IORING_SETUP_COOP_TASKRUN
+        params.flags = IORING_SETUP_COOP_TASKRUN;
+#endif
+        int result = io_uring_queue_init_params(capacity, &ring_, &params);
+        if (result == -EINVAL && params.flags != 0U) {
+            params = {};
+            result = io_uring_queue_init_params(capacity, &ring_, &params);
+        }
         if (backend == ReadQueueBackend::Auto && (result == -EPERM || result == -ENOSYS))
             return false;
         check(result, "initialize io_uring direct read queue");
@@ -249,13 +257,17 @@ public:
 
     template <class Complete>
     void poll(std::size_t limit, Complete complete) {
-        while (limit--) {
-            io_uring_cqe* cqe = nullptr;
-            const auto result = io_uring_peek_cqe(&ring_, &cqe);
-            if (result == -EAGAIN) return;
-            check(result, "poll direct read completion");
-            complete(cqe->user_data, cqe->res);
-            io_uring_cqe_seen(&ring_, cqe);
+        std::array<io_uring_cqe*, 128> batch{};
+        while (limit > 0) {
+            const unsigned want = static_cast<unsigned>(std::min<std::size_t>(limit, batch.size()));
+            const unsigned got  = io_uring_peek_batch_cqe(&ring_, batch.data(), want);
+            if (got == 0) return;
+            for (unsigned i = 0; i < got; ++i) {
+                complete(batch[i]->user_data, batch[i]->res);
+            }
+            io_uring_cq_advance(&ring_, got);
+            limit -= got;
+            if (got < want) return;
         }
     }
 

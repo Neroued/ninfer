@@ -193,16 +193,32 @@ DeepSeekV41TextExecutor::DeepSeekV41TextExecutor(const DeepSeekV41Config& cfg,
         }
     }
 
-    // 2-Segment Engram split boundary: split immediately before the 2nd Engram layer (L14)
-    // ONLY when this stage owns BOTH Engram layers (L1 and L14).
-    if (cfg_.text.engram.present && cfg_.text.engram.layer_ids.size() >= 2U) {
-        const std::uint32_t first_eng  = cfg_.text.engram.layer_ids[0];
-        const std::uint32_t second_eng = cfg_.text.engram.layer_ids[1];
-        if (first_eng >= ctx_.stage_layer_begin && first_eng < ctx_.stage_layer_end &&
-            second_eng > ctx_.stage_layer_begin && second_eng < ctx_.stage_layer_end) {
-            engram_split_layer_ = second_eng;
-            has_engram_split_   = true;
+    // Multi-segment Engram split boundaries: split immediately before every owned Engram layer
+    // strictly inside (stage_layer_begin, stage_layer_end) so preceding layers (e.g., L0 before
+    // L1, and L1..L13 before L14) overlap async Engram NVMe/Host I/O on GPU.
+    {
+        std::vector<std::uint32_t> owned_lids;
+        if (cfg_.text.engram.present) {
+            for (const std::uint32_t lid : cfg_.text.engram.layer_ids) {
+                if (lid >= ctx_.stage_layer_begin && lid < ctx_.stage_layer_end) {
+                    owned_lids.push_back(lid);
+                }
+            }
+            std::sort(owned_lids.begin(), owned_lids.end());
         }
+        std::uint32_t cur_begin = ctx_.stage_layer_begin;
+        std::uint32_t cur_req   = UINT32_MAX;
+        for (std::uint32_t idx = 0U; idx < owned_lids.size(); ++idx) {
+            const std::uint32_t lid = owned_lids[idx];
+            if (lid == cur_begin) {
+                cur_req = idx;
+            } else {
+                engram_segments_.push_back(EngramSegment{cur_begin, lid, cur_req});
+                cur_begin = lid;
+                cur_req   = idx;
+            }
+        }
+        engram_segments_.push_back(EngramSegment{cur_begin, ctx_.stage_layer_end, cur_req});
     }
 
     // Precompute per-layer MoE workspace budgets for both Decode and Prefill regimes.
@@ -288,15 +304,16 @@ std::size_t DeepSeekV41TextExecutor::workspace_bytes(std::int32_t max_tokens,
 
 void DeepSeekV41TextExecutor::run_ragged_layers(
     const RaggedTextStepInput& in, std::uint32_t begin_layer, std::uint32_t end_layer,
-    bool is_prefix, bool is_suffix, ResidualContinuation* cont_out,
-    const ResidualContinuation* cont_in, Tensor& hidden_out, WorkspaceArena& ws,
-    const ExecutionView& exec) const {
+    ResidualContinuation* cont_out, const ResidualContinuation* cont_in, Tensor& hidden_out,
+    WorkspaceArena& ws, const ExecutionView& exec) const {
     const auto& tc                = cfg_.text;
     const std::int32_t H          = static_cast<std::int32_t>(tc.hidden_size);
     const std::int32_t S          = static_cast<std::int32_t>(tc.mhc.streams);
     const auto mhc_params         = make_text_mhc_params(cfg_);
     const std::uint32_t dec_start = tc.csa2.decoder_start_layer;
-    const bool form2_d_entry      = (!is_suffix && in.start_layer == dec_start);
+    const bool has_cont_in        = (cont_in != nullptr);
+    const bool has_cont_out       = (cont_out != nullptr);
+    const bool form2_d_entry      = (!has_cont_in && in.start_layer == dec_start);
     const std::uint32_t loop_begin = form2_d_entry ? std::max(begin_layer, dec_start) : begin_layer;
 
     // Two-domain collective geometry: encoder_domain_max_tokens governs L0..19 and
@@ -351,10 +368,10 @@ void DeepSeekV41TextExecutor::run_ragged_layers(
     auto sc = ws.scope();
 
     const bool stage_starts_past_compact =
-        (!is_suffix && !form2_d_entry && loop_begin > dec_start && in.compact != nullptr &&
+        (!has_cont_in && !form2_d_entry && loop_begin > dec_start && in.compact != nullptr &&
          in.compact->active);
     const bool stage_compacts_at_entry =
-        (!is_suffix && !form2_d_entry && loop_begin == dec_start && in.compact != nullptr &&
+        (!has_cont_in && !form2_d_entry && loop_begin == dec_start && in.compact != nullptr &&
          in.compact->active);
 
     if (stage_starts_past_compact && in.compact->dec_tokens <= 0) {
@@ -449,12 +466,9 @@ void DeepSeekV41TextExecutor::run_ragged_layers(
         plan_phase_kv_gather(loop_begin, end_layer);
     }
 
-    // 1. Entry initialization: L0 embedding + 4-type Vision overwrite, OR Form II D bridge import,
-    //    OR 2-segment Engram suffix resume, OR PP stage > 0 receive.
-    if (is_suffix) {
-        if (cont_in == nullptr) {
-            throw std::invalid_argument("deepseek_v41: suffix requires ResidualContinuation");
-        }
+    // 1. Entry initialization: continuation resume, OR Form II D bridge import,
+    //    OR L0 embedding + 4-type Vision overwrite, OR PP stage > 0 receive.
+    if (has_cont_in) {
         copy_bytes_async(residual.memory_span(), cont_in->residual.const_memory_span(), exec);
         copy_bytes_async(ffn_coeff.pre.memory_span(), cont_in->pre_mix.const_memory_span(), exec);
         attn_pre_ready = false;
@@ -644,11 +658,8 @@ void DeepSeekV41TextExecutor::run_ragged_layers(
 
         if (is_last_in_loop) {
             block_act.reset();
-            if (is_prefix) {
-                // Save (residual, ffn_coeff.pre) into ResidualContinuation for Segment 1 (L14..39).
-                if (cont_out == nullptr) {
-                    throw std::invalid_argument("deepseek_v41: prefix requires ResidualContinuation");
-                }
+            if (has_cont_out) {
+                // Save (residual, ffn_coeff.pre) into ResidualContinuation for the next segment.
                 ops::mhc_post(residual, block_out, ffn_coeff, cont_out->residual, exec, aux_shared);
                 copy_bytes_async(cont_out->pre_mix.memory_span(),
                                  ffn_coeff.pre.const_memory_span(), exec);
@@ -751,14 +762,15 @@ void DeepSeekV41TextExecutor::run_ragged_layers(
 
 void DeepSeekV41TextExecutor::run_batched_layers(
     const BatchedTextStepInput& in, std::uint32_t begin_layer, std::uint32_t end_layer,
-    bool is_prefix, bool is_suffix, ResidualContinuation* cont_out,
-    const ResidualContinuation* cont_in, Tensor& hidden_out, WorkspaceArena& ws,
-    const ExecutionView& exec) const {
+    ResidualContinuation* cont_out, const ResidualContinuation* cont_in, Tensor& hidden_out,
+    WorkspaceArena& ws, const ExecutionView& exec) const {
     const auto& tc         = cfg_.text;
     const std::int32_t H   = static_cast<std::int32_t>(tc.hidden_size);
     const std::int32_t S   = static_cast<std::int32_t>(tc.mhc.streams);
     const auto mhc_params  = make_text_mhc_params(cfg_);
     const std::uint32_t dec_start = tc.csa2.decoder_start_layer;
+    const bool has_cont_in        = (cont_in != nullptr);
+    const bool has_cont_out       = (cont_out != nullptr);
 
     const bool has_split_domain =
         (in.encoder_domain_max_tokens > 0 || in.decoder_domain_max_tokens > 0);
@@ -825,10 +837,7 @@ void DeepSeekV41TextExecutor::run_batched_layers(
     bool attn_pre_ready = false;
     BlockActivation block_act;
 
-    if (is_suffix) {
-        if (cont_in == nullptr) {
-            throw std::invalid_argument("deepseek_v41: batched suffix requires ResidualContinuation");
-        }
+    if (has_cont_in) {
         copy_bytes_async(residual.memory_span(), cont_in->residual.const_memory_span(), exec);
         copy_bytes_async(ffn_coeff.pre.memory_span(), cont_in->pre_mix.const_memory_span(), exec);
         attn_pre_ready = false;
@@ -943,11 +952,7 @@ void DeepSeekV41TextExecutor::run_batched_layers(
 
         if (is_last_in_loop) {
             block_act.reset();
-            if (is_prefix) {
-                if (cont_out == nullptr) {
-                    throw std::invalid_argument(
-                        "deepseek_v41: batched prefix requires ResidualContinuation");
-                }
+            if (has_cont_out) {
                 ops::mhc_post(residual, block_out, ffn_coeff, cont_out->residual, exec, aux_shared);
                 copy_bytes_async(cont_out->pre_mix.memory_span(),
                                  ffn_coeff.pre.const_memory_span(), exec);
@@ -1002,46 +1007,34 @@ void DeepSeekV41TextExecutor::run_batched_layers(
 
 void DeepSeekV41TextExecutor::forward_ragged(const RaggedTextStepInput& in, Tensor& hidden_out,
                                              WorkspaceArena& ws, const ExecutionView& exec) const {
-    run_ragged_layers(in, ctx_.stage_layer_begin, ctx_.stage_layer_end, false, false, nullptr,
-                      nullptr, hidden_out, ws, exec);
+    run_ragged_layers(in, ctx_.stage_layer_begin, ctx_.stage_layer_end, nullptr, nullptr,
+                      hidden_out, ws, exec);
 }
 
 void DeepSeekV41TextExecutor::forward_batched(const BatchedTextStepInput& in, Tensor& hidden_out,
                                               WorkspaceArena& ws, const ExecutionView& exec) const {
-    run_batched_layers(in, ctx_.stage_layer_begin, ctx_.stage_layer_end, false, false, nullptr,
-                       nullptr, hidden_out, ws, exec);
+    run_batched_layers(in, ctx_.stage_layer_begin, ctx_.stage_layer_end, nullptr, nullptr,
+                       hidden_out, ws, exec);
 }
 
-void DeepSeekV41TextExecutor::forward_ragged_prefix(const RaggedTextStepInput& in,
-                                                    ResidualContinuation& cont, WorkspaceArena& ws,
-                                                    const ExecutionView& exec) const {
-    Tensor dummy{};
-    run_ragged_layers(in, ctx_.stage_layer_begin, engram_split_layer_, true, false, &cont, nullptr,
-                      dummy, ws, exec);
-}
-
-void DeepSeekV41TextExecutor::forward_ragged_suffix(const RaggedTextStepInput& in,
-                                                    const ResidualContinuation& cont,
-                                                    Tensor& hidden_out, WorkspaceArena& ws,
-                                                    const ExecutionView& exec) const {
-    run_ragged_layers(in, engram_split_layer_, ctx_.stage_layer_end, false, true, nullptr, &cont,
-                      hidden_out, ws, exec);
-}
-
-void DeepSeekV41TextExecutor::forward_batched_prefix(const BatchedTextStepInput& in,
-                                                     ResidualContinuation& cont, WorkspaceArena& ws,
-                                                     const ExecutionView& exec) const {
-    Tensor dummy{};
-    run_batched_layers(in, ctx_.stage_layer_begin, engram_split_layer_, true, false, &cont, nullptr,
-                       dummy, ws, exec);
-}
-
-void DeepSeekV41TextExecutor::forward_batched_suffix(const BatchedTextStepInput& in,
-                                                     const ResidualContinuation& cont,
+void DeepSeekV41TextExecutor::forward_ragged_segment(std::size_t seg_idx,
+                                                     const RaggedTextStepInput& in,
+                                                     const ResidualContinuation* cont_in,
+                                                     ResidualContinuation* cont_out,
                                                      Tensor& hidden_out, WorkspaceArena& ws,
                                                      const ExecutionView& exec) const {
-    run_batched_layers(in, engram_split_layer_, ctx_.stage_layer_end, false, true, nullptr, &cont,
-                       hidden_out, ws, exec);
+    const auto& seg = engram_segments_.at(seg_idx);
+    run_ragged_layers(in, seg.begin_layer, seg.end_layer, cont_out, cont_in, hidden_out, ws, exec);
+}
+
+void DeepSeekV41TextExecutor::forward_batched_segment(std::size_t seg_idx,
+                                                      const BatchedTextStepInput& in,
+                                                      const ResidualContinuation* cont_in,
+                                                      ResidualContinuation* cont_out,
+                                                      Tensor& hidden_out, WorkspaceArena& ws,
+                                                      const ExecutionView& exec) const {
+    const auto& seg = engram_segments_.at(seg_idx);
+    run_batched_layers(in, seg.begin_layer, seg.end_layer, cont_out, cont_in, hidden_out, ws, exec);
 }
 
 void DeepSeekV41TextExecutor::commit_verify_swa(

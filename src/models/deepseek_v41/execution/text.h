@@ -166,25 +166,29 @@ public:
     void forward_batched(const BatchedTextStepInput& in, Tensor& hidden_out, WorkspaceArena& ws,
                          const ExecutionView& exec) const;
 
-    // 2-Segment Engram split:
-    //   Prefix: L0 .. split_layer - 1 (L0..13), consumes engram.layers[0] (L1) -> writes cont.
-    //   Suffix: split_layer .. stage_end - 1 (L14..39), consumes cont + engram.layers[1] (L14) -> hidden_out.
-    [[nodiscard]] std::uint32_t engram_split_layer() const noexcept { return engram_split_layer_; }
-    [[nodiscard]] bool has_engram_split() const noexcept { return has_engram_split_; }
+    // Multi-segment Engram split (e.g., PP=1: Seg 0 [L0], Seg 1 [L1..13], Seg 2 [L14..39]):
+    // overlaps each Engram layer's async NVMe/Host lookup behind the preceding layers' GPU compute.
+    struct EngramSegment {
+        std::uint32_t begin_layer         = 0;
+        std::uint32_t end_layer           = 0;
+        std::uint32_t required_engram_idx = UINT32_MAX; // Index into owned_engram_slots, or UINT32_MAX
+    };
 
-    void forward_ragged_prefix(const RaggedTextStepInput& in, ResidualContinuation& cont,
-                               WorkspaceArena& ws, const ExecutionView& exec) const;
+    [[nodiscard]] bool has_engram_split() const noexcept { return engram_segments_.size() > 1U; }
+    [[nodiscard]] std::size_t engram_segment_count() const noexcept { return engram_segments_.size(); }
+    [[nodiscard]] const EngramSegment& engram_segment(std::size_t seg_idx) const {
+        return engram_segments_.at(seg_idx);
+    }
 
-    void forward_ragged_suffix(const RaggedTextStepInput& in, const ResidualContinuation& cont,
-                               Tensor& hidden_out, WorkspaceArena& ws,
-                               const ExecutionView& exec) const;
-
-    void forward_batched_prefix(const BatchedTextStepInput& in, ResidualContinuation& cont,
-                                WorkspaceArena& ws, const ExecutionView& exec) const;
-
-    void forward_batched_suffix(const BatchedTextStepInput& in, const ResidualContinuation& cont,
+    void forward_ragged_segment(std::size_t seg_idx, const RaggedTextStepInput& in,
+                                const ResidualContinuation* cont_in, ResidualContinuation* cont_out,
                                 Tensor& hidden_out, WorkspaceArena& ws,
                                 const ExecutionView& exec) const;
+
+    void forward_batched_segment(std::size_t seg_idx, const BatchedTextStepInput& in,
+                                 const ResidualContinuation* cont_in,
+                                 ResidualContinuation* cont_out, Tensor& hidden_out,
+                                 WorkspaceArena& ws, const ExecutionView& exec) const;
 
     // SpeculativeVerify Decision stage: commits surviving accepted_columns[b] from verify_temp_swa_bank
     // into after_swa for all local main layers (100% Graph-safe).
@@ -195,16 +199,14 @@ public:
 
 private:
     void run_ragged_layers(const RaggedTextStepInput& in, std::uint32_t begin_layer,
-                           std::uint32_t end_layer, bool is_prefix, bool is_suffix,
-                           ResidualContinuation* cont_out, const ResidualContinuation* cont_in,
-                           Tensor& hidden_out, WorkspaceArena& ws,
-                           const ExecutionView& exec) const;
+                           std::uint32_t end_layer, ResidualContinuation* cont_out,
+                           const ResidualContinuation* cont_in, Tensor& hidden_out,
+                           WorkspaceArena& ws, const ExecutionView& exec) const;
 
     void run_batched_layers(const BatchedTextStepInput& in, std::uint32_t begin_layer,
-                            std::uint32_t end_layer, bool is_prefix, bool is_suffix,
-                            ResidualContinuation* cont_out, const ResidualContinuation* cont_in,
-                            Tensor& hidden_out, WorkspaceArena& ws,
-                            const ExecutionView& exec) const;
+                            std::uint32_t end_layer, ResidualContinuation* cont_out,
+                            const ResidualContinuation* cont_in, Tensor& hidden_out,
+                            WorkspaceArena& ws, const ExecutionView& exec) const;
 
     const DeepSeekV41Config& cfg_;
     const DeepSeekV41ContextLayout& ctx_;
@@ -212,8 +214,7 @@ private:
     model::RankIdentity rank_;
     model::EpInputSharing sharing_;
     ParallelCommBindings comm_;
-    std::uint32_t engram_split_layer_ = 14U;
-    bool has_engram_split_            = false;
+    std::vector<EngramSegment> engram_segments_;
     std::vector<std::uint32_t> feature_slot_for_layer_;
     std::vector<std::size_t> moe_ws_decode_;
     std::vector<std::size_t> moe_ws_prefill_;

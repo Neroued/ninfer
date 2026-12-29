@@ -96,16 +96,13 @@ struct PendingDecisionState {
 enum class PendingEngramPhase : std::uint8_t {
     None = 0,
     WaitingSlotRagged,
-    WaitingLayer0Ragged,
-    RaggedSuffix,
+    RaggedNextSeg,
     WaitingSlotDecode,
-    WaitingLayer0Decode,
     WaitingBothDecode,
-    DecodeSuffix,
+    DecodeNextSeg,
     WaitingSlotSpec,
-    WaitingLayer0Spec,
     WaitingBothSpec,
-    SpecSuffix,
+    SpecNextSeg,
 };
 
 struct PendingEngramState {
@@ -137,6 +134,7 @@ struct PendingEngramState {
     BatchedStepBinding binding{};
     ResidualContinuation cont{};
     std::array<Tensor, 2> staged_layers{};
+    std::size_t next_seg = 0;
     bool layer0_consumed = false;
     bool layer1_consumed = false;
 };
@@ -236,12 +234,11 @@ struct DeepSeekV41StepExecutor final : public GpuStepExecutor {
     void run_spec_target_unified(const model::StepCommand& cmd, const BatchedStepBinding& b,
                                  const std::array<Tensor, 2>& engram_staged, WorkspaceArena& ws,
                                  const ExecutionView& exec);
-    void run_spec_target_prefix(const model::StepCommand& cmd, const BatchedStepBinding& b,
-                                const Tensor& engram_l0, ResidualContinuation& cont,
-                                WorkspaceArena& ws, const ExecutionView& exec);
-    void run_spec_target_suffix(const model::StepCommand& cmd, const BatchedStepBinding& b,
-                                const ResidualContinuation& cont, const Tensor& engram_l1,
-                                WorkspaceArena& ws, const ExecutionView& exec);
+    void run_spec_target_segment(const model::StepCommand& cmd, const BatchedStepBinding& b,
+                                 std::size_t seg_idx, std::uint32_t engram_slot,
+                                 const Tensor& engram_staged, const ResidualContinuation* cont_in,
+                                 ResidualContinuation* cont_out, WorkspaceArena& ws,
+                                 const ExecutionView& exec);
     void run_spec_decision_stage(const BatchedStepBinding& b, WorkspaceArena& ws,
                                  const ExecutionView& exec, bool inline_head = false);
     StepSubmitStatus finish_spec_after_target(const GpuStepContext& ctx, const EnvelopeSyncInfo& si,
@@ -358,6 +355,14 @@ struct DeepSeekV41InstanceState {
 
     [[nodiscard]] common::GraphCapturePolicy
     graph_policy(model::NgramPlacement placement) const noexcept {
+        std::uint32_t split_segs = 2U;
+        if (model_cfg.text.engram.present && !model_cfg.text.engram.layer_ids.empty()) {
+            std::uint32_t boundaries = 0U;
+            for (const std::uint32_t lid : model_cfg.text.engram.layer_ids) {
+                if (lid > 0U && lid < model_cfg.text.num_hidden_layers) { ++boundaries; }
+            }
+            split_segs = std::max<std::uint32_t>(2U, 1U + boundaries);
+        }
         return common::GraphCapturePolicy{
             .segmented_offload        = false,
             .zero_source_vocab_verify = true,
@@ -366,6 +371,7 @@ struct DeepSeekV41InstanceState {
             .inline_spec_decision     = inline_spec_decision(),
             .ngram_placement          = placement,
             .has_ngram_table          = model_cfg.text.engram.present,
+            .ngram_split_segments     = split_segs,
         };
     }
 

@@ -89,6 +89,7 @@ struct GraphCapturePolicy {
     bool inline_spec_decision             = false;
     model::NgramPlacement ngram_placement = model::NgramPlacement::Device;
     bool has_ngram_table                  = false;
+    std::uint32_t ngram_split_segments    = 2U;
 };
 
 struct GraphCaptureInputs {

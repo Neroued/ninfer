@@ -215,49 +215,10 @@ void DeepSeekV41StepExecutor::run_spec_target_unified(
     }
 }
 
-void DeepSeekV41StepExecutor::run_spec_target_prefix(
-    const model::StepCommand& cmd, const BatchedStepBinding& b, const Tensor& engram_l0,
-    ResidualContinuation& cont, WorkspaceArena& ws, const ExecutionView& exec) {
-    const std::int32_t B = b.B;
-    const std::int32_t W = b.W;
-    auto swa_bank        = bind_verify_swa_bank(W, B);
-    Tensor v_ids(g_verify_ids.memory_span(), DType::I32, {W, B});
-    Tensor v_pos(g_verify_pos.memory_span(), DType::I32, {W, B});
-
-    const common::DecodeGraphKey pre_key{static_cast<std::uint32_t>(B),
-                                         static_cast<std::uint32_t>(W),
-                                         common::GraphPhaseKind::SpecTarget, 0, false};
-    auto pre_fn = [&]() {
-        auto sc = ws.scope();
-        BatchedTextStepInput bin{};
-        bin.token_ids               = v_ids;
-        bin.positions               = v_pos;
-        bin.valid_columns           = b.view.valid_columns;
-        bin.table_rows              = b.view.table_rows;
-        bin.ctx                     = &b.ctx_views;
-        bin.state                   = b.view.state(b.ctx_views);
-        bin.encoder_swa_valid_floor = b.view.encoder_swa_valid_floor;
-        bin.decoder_swa_valid_floor = b.view.decoder_swa_valid_floor;
-        bin.engram.staged_rows[0]   = engram_l0;
-        bin.verify_temp_swa_bank    = swa_bank;
-        bin.microbatch_id             = cmd.microbatch_id;
-        bin.slot_tokens               = b.collective_slot_tokens;
-        bin.encoder_domain_max_tokens = b.encoder_domain_max_tokens;
-        bin.decoder_domain_max_tokens = b.decoder_domain_max_tokens;
-        bin.moe_regime                = b.moe_regime;
-        bin.graph_capture_mode        = b.use_graph;
-        st.text_exec->forward_batched_prefix(bin, cont, ws, exec);
-    };
-    if (b.use_graph) {
-        (void)st.graph_suite.run_phase(pre_key, exec, pre_fn);
-    } else {
-        pre_fn();
-    }
-}
-
-void DeepSeekV41StepExecutor::run_spec_target_suffix(
-    const model::StepCommand& cmd, const BatchedStepBinding& b, const ResidualContinuation& cont,
-    const Tensor& engram_l1, WorkspaceArena& ws, const ExecutionView& exec) {
+void DeepSeekV41StepExecutor::run_spec_target_segment(
+    const model::StepCommand& cmd, const BatchedStepBinding& b, std::size_t seg_idx,
+    std::uint32_t engram_slot, const Tensor& engram_staged, const ResidualContinuation* cont_in,
+    ResidualContinuation* cont_out, WorkspaceArena& ws, const ExecutionView& exec) {
     const auto& rid      = st.topo.rank(st.config.rank);
     const std::int32_t B = b.B;
     const std::int32_t W = b.W;
@@ -265,29 +226,49 @@ void DeepSeekV41StepExecutor::run_spec_target_suffix(
     const std::int32_t S = static_cast<std::int32_t>(st.model_cfg.text.mhc.streams);
     const std::int32_t T = b.T;
     const bool has_pp    = (rid.pp.size > 1U && st.stage_rt != nullptr && !b.is_zero_src);
+    const bool is_first  = (cont_in == nullptr);
+    const bool is_last   = (cont_out == nullptr);
     const ExecutionView& p_exec =
         st.comm_bindings.pipeline_exec ? *st.comm_bindings.pipeline_exec : exec;
 
-    auto swa_bank = bind_verify_swa_bank(W, B);
-    Tensor v_pos(g_verify_pos.memory_span(), DType::I32, {W, B});
-    Tensor norm_wb(g_norm_h.memory_span(), DType::BF16, {H, T});
-    Tensor dspark_wb{};
-    if (st.dspark_exec != nullptr && g_dspark_cap.data != nullptr) {
-        const std::int32_t nt =
-            static_cast<std::int32_t>(st.model_cfg.dspark.target_layer_ids.size());
-        dspark_wb = Tensor(g_dspark_cap.memory_span(), DType::BF16, {nt * H, T});
+    Tensor pp_res_in =
+        (is_first && has_pp) ? Tensor(g_pp_res_in.memory_span(), DType::BF16, {H, S, T}) : Tensor{};
+    Tensor pp_pre_in =
+        (is_first && has_pp) ? Tensor(g_pp_pre_in.memory_span(), DType::FP32, {S, T}) : Tensor{};
+    if (is_first && has_pp && !st.stage_rt->is_first_stage()) {
+        const std::array<MemorySpan, 2> fields{pp_res_in.memory_span(), pp_pre_in.memory_span()};
+        st.stage_rt->recv_from_prev_stage_multi(cmd.microbatch_id, fields, p_exec, exec);
     }
-    Tensor pp_res_out = has_pp ? Tensor(g_pp_res_out.memory_span(), DType::BF16, {H, S, T}) : Tensor{};
-    Tensor pp_pre_out = has_pp ? Tensor(g_pp_pre_out.memory_span(), DType::FP32, {S, T}) : Tensor{};
 
-    const common::DecodeGraphKey suf_key{
+    auto swa_bank = bind_verify_swa_bank(W, B);
+    Tensor v_ids(g_verify_ids.memory_span(), DType::I32, {W, B});
+    Tensor v_pos(g_verify_pos.memory_span(), DType::I32, {W, B});
+    Tensor norm_wb{};
+    Tensor dspark_wb{};
+    Tensor pp_res_out{};
+    Tensor pp_pre_out{};
+    if (is_last) {
+        norm_wb = Tensor(g_norm_h.memory_span(), DType::BF16, {H, T});
+        if (st.dspark_exec != nullptr && g_dspark_cap.data != nullptr) {
+            const std::int32_t nt =
+                static_cast<std::int32_t>(st.model_cfg.dspark.target_layer_ids.size());
+            dspark_wb = Tensor(g_dspark_cap.memory_span(), DType::BF16, {nt * H, T});
+        }
+        if (has_pp) {
+            pp_res_out = Tensor(g_pp_res_out.memory_span(), DType::BF16, {H, S, T});
+            pp_pre_out = Tensor(g_pp_pre_out.memory_span(), DType::FP32, {S, T});
+        }
+    }
+
+    const common::DecodeGraphKey seg_key{
         static_cast<std::uint32_t>(B), static_cast<std::uint32_t>(W),
-        b.inline_decision ? common::GraphPhaseKind::SpecTargetWithDecision
-                          : common::GraphPhaseKind::SpecTarget,
-        1, false};
-    auto suf_fn = [&]() {
+        (is_last && b.inline_decision) ? common::GraphPhaseKind::SpecTargetWithDecision
+                                       : common::GraphPhaseKind::SpecTarget,
+        static_cast<std::int32_t>(seg_idx), false};
+    auto seg_fn = [&]() {
         auto sc = ws.scope();
         BatchedTextStepInput bin{};
+        if (is_first) { bin.token_ids = v_ids; }
         bin.positions               = v_pos;
         bin.valid_columns           = b.view.valid_columns;
         bin.table_rows              = b.view.table_rows;
@@ -295,27 +276,31 @@ void DeepSeekV41StepExecutor::run_spec_target_suffix(
         bin.state                   = b.view.state(b.ctx_views);
         bin.encoder_swa_valid_floor = b.view.encoder_swa_valid_floor;
         bin.decoder_swa_valid_floor = b.view.decoder_swa_valid_floor;
-        bin.engram.staged_rows[1]   = engram_l1;
-        bin.verify_temp_swa_bank    = swa_bank;
-        bin.external_residual_out   = pp_res_out;
-        bin.external_pre_mix_out    = pp_pre_out;
-        bin.dspark_features_out     = dspark_wb;
+        if (engram_slot < bin.engram.staged_rows.size() && engram_staged.data != nullptr) {
+            bin.engram.staged_rows[engram_slot] = engram_staged;
+        }
+        bin.verify_temp_swa_bank      = swa_bank;
+        bin.external_residual_in      = pp_res_in;
+        bin.external_pre_mix_in       = pp_pre_in;
+        bin.external_residual_out     = pp_res_out;
+        bin.external_pre_mix_out      = pp_pre_out;
+        bin.dspark_features_out       = dspark_wb;
         bin.microbatch_id             = cmd.microbatch_id;
         bin.slot_tokens               = b.collective_slot_tokens;
         bin.encoder_domain_max_tokens = b.encoder_domain_max_tokens;
         bin.decoder_domain_max_tokens = b.decoder_domain_max_tokens;
         bin.moe_regime                = b.moe_regime;
         bin.graph_capture_mode        = b.use_graph;
-        st.text_exec->forward_batched_suffix(bin, cont, norm_wb, ws, exec);
-        if (b.inline_decision) { run_spec_decision_stage(b, ws, exec, true); }
+        st.text_exec->forward_batched_segment(seg_idx, bin, cont_in, cont_out, norm_wb, ws, exec);
+        if (is_last && b.inline_decision) { run_spec_decision_stage(b, ws, exec, true); }
     };
     if (b.use_graph) {
-        (void)st.graph_suite.run_phase(suf_key, exec, suf_fn);
+        (void)st.graph_suite.run_phase(seg_key, exec, seg_fn);
     } else {
-        suf_fn();
+        seg_fn();
     }
 
-    if (has_pp && !st.stage_rt->is_last_stage()) {
+    if (is_last && has_pp && !st.stage_rt->is_last_stage()) {
         const std::array<ConstMemorySpan, 2> fields{pp_res_out.const_memory_span(),
                                                     pp_pre_out.const_memory_span()};
         st.stage_rt->send_to_next_stage_multi(cmd.microbatch_id, fields, exec, p_exec);

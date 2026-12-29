@@ -260,6 +260,93 @@ TEST_CASE("A short disk read retires outstanding writers before the same queue i
         files.check(output.data() + i * width, static_cast<int>(batch.rows[i]));
 }
 
+TEST_CASE("Parallel multi-ring disk gather matches exact bytes and avoids cold cache thrash") {
+    constexpr std::uint32_t kPages   = 1400U;
+    constexpr std::uint32_t kPerPage = kPageBytes / width;
+    constexpr std::uint32_t kRows    = kPages * kPerPage;
+    struct LargeHasher final : NgramHasher {
+        std::array<std::uint32_t, 1> counts{kRows};
+        std::uint32_t layer_count() const noexcept override { return 1U; }
+        std::uint32_t columns() const noexcept override { return 1U; }
+        std::uint32_t row_bytes() const noexcept override { return width; }
+        std::span<const std::uint32_t> table_rows() const noexcept override { return counts; }
+        std::uint32_t history_tokens() const noexcept override { return 1U; }
+        void hash(const TokenBatch&, LookupBatch&) const override {}
+    } hash;
+
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("ninfer_ngram_par_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    struct Cleanup {
+        std::filesystem::path p;
+        ~Cleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(p, ec);
+        }
+    } cleanup{dir};
+
+    std::vector<std::byte> paged(static_cast<std::size_t>(kPages) * kPageBytes, std::byte{0});
+    auto expected_byte = [](std::uint32_t row, std::size_t b) {
+        return static_cast<std::byte>((row * 37U + b * 13U + 7U) & 0xFFU);
+    };
+    for (std::uint32_t pg = 0U; pg < kPages; ++pg) {
+        const std::uint32_t row = pg * kPerPage + (pg % kPerPage);
+        auto* dst               = paged.data() + static_cast<std::size_t>(pg) * kPageBytes +
+                    static_cast<std::size_t>(row % kPerPage) * width;
+        for (std::size_t b = 0; b < width; ++b) dst[b] = expected_byte(row, b);
+    }
+    const auto path = dir / "large_paged.bin";
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(paged.data()),
+                  static_cast<std::streamsize>(paged.size()));
+        REQUIRE(static_cast<bool>(out));
+    }
+
+    const TableExtents ext{kRows, {{path, 0U, paged.size()}}};
+    const std::array tables{ext};
+    DiskIoUringTable table(hash, tables,
+                           {.cache_bytes = 64U * kPageBytes,
+                            .io_depth    = 64U,
+                            .mode        = io::ReadMode::Buffered});
+
+    // Request 1400 distinct pages (triggers 4-thread parallel ring path >= 1024 misses),
+    // plus one reused page (page 5 requested twice).
+    LookupBatch batch{};
+    batch.tokens = kPages + 1U;
+    batch.rows.reserve(batch.tokens);
+    for (std::uint32_t pg = 0U; pg < kPages; ++pg) {
+        batch.rows.push_back(static_cast<std::int64_t>(pg * kPerPage + (pg % kPerPage)));
+    }
+    batch.rows.push_back(static_cast<std::int64_t>(5U * kPerPage + (5U % kPerPage)));
+
+    std::vector<std::byte> output(table.layer_bytes(batch.tokens), std::byte{0xAA});
+    REQUIRE(table.prepare_layer(batch, 0U, output));
+    CHECK(table.stats().page_reads == kPages);
+    CHECK(table.stats().io_bytes == static_cast<std::size_t>(kPages) * kPageBytes);
+    CHECK(table.stats().evictions == 0U); // Anti-thrash: 1-off pages did not thrash the 64-page cache!
+
+    for (std::size_t t = 0U; t < batch.tokens; ++t) {
+        const auto row  = static_cast<std::uint32_t>(batch.rows[t]);
+        const auto* got = output.data() + t * width;
+        bool match      = true;
+        for (std::size_t b = 0; b < width; ++b) {
+            if (got[b] != expected_byte(row, b)) {
+                match = false;
+                break;
+            }
+        }
+        REQUIRE(match);
+    }
+
+    // Reused page 5 was cached -> second lookup hits PageCache with 0 new disk reads.
+    LookupBatch hot{1U, {static_cast<std::int64_t>(5U * kPerPage + (5U % kPerPage))}, {}};
+    std::vector<std::byte> hot_out(table.layer_bytes(1U));
+    REQUIRE(table.prepare_layer(hot, 0U, hot_out));
+    CHECK(table.stats().cache_hits == 1U);
+    CHECK(table.stats().page_reads == kPages);
+}
+
 TEST_CASE("Device shards emit disjoint local selectors and placement respects every rank") {
     Hasher hash;
     std::vector<std::byte> storage(width * 23);

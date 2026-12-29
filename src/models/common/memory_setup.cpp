@@ -332,9 +332,10 @@ GraphCapturePlan enumerate_graphs(const GraphCaptureInputs& in, const GraphCaptu
         if (offload) {
             if (rank.sp.size == 1U) spec.segmented_layer_graphs += in.local_layers;
         } else {
-            const bool split = handoff && in.owns_ngram_table && !inline_ngram;
-            spec.full_trunk_graphs += split ? 2U : 1U;
-            split_trunks += split;
+            const std::uint32_t segs = std::max<std::uint32_t>(2U, policy.ngram_split_segments);
+            const bool split         = handoff && in.owns_ngram_table && !inline_ngram;
+            spec.full_trunk_graphs += split ? segs : 1U;
+            if (split) { split_trunks += (segs - 1U); }
         }
         if (in.owns_lm_head) spec.lightweight_head_graphs += sampling_paths;
         if (verify) {

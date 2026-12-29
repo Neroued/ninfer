@@ -86,14 +86,14 @@ std::uint32_t parse_positive_u32(std::string_view flag, std::string_view value) 
     return parsed;
 }
 
-std::vector<std::uint32_t> parse_u32_csv(std::string_view s) {
+std::vector<std::uint32_t> parse_u32_csv(std::string_view flag, std::string_view s) {
     std::vector<std::uint32_t> out;
     std::size_t p = 0;
     while (p < s.size()) {
         auto c = s.find(',', p);
         if (c == std::string_view::npos) { c = s.size(); }
         if (c > p) {
-            out.push_back(static_cast<std::uint32_t>(std::stoul(std::string(s.substr(p, c - p)))));
+            out.push_back(ninfer::runtime::parse_u32_strict(flag, s.substr(p, c - p)));
         }
         p = c + 1;
     }
@@ -392,11 +392,11 @@ int main(int argc, char** argv) {
             } else if (arg == "--messages-file") {
                 bopt.messages_file = std::string(next());
             } else if (arg == "--prompt-tokens") {
-                bopt.prompt_tokens = parse_u32_csv(next());
+                bopt.prompt_tokens = parse_u32_csv(arg, next());
             } else if (arg == "--decode-tokens") {
-                bopt.decode_tokens = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+                bopt.decode_tokens = ninfer::runtime::parse_u32_strict(arg, next(), 0U);
             } else if (arg == "--batch") {
-                bopt.batches = parse_u32_csv(next());
+                bopt.batches = parse_u32_csv(arg, next());
             } else if (arg == "--ignore-eos") {
                 bopt.ignore_eos = ninfer::runtime::parse_bool_flag(arg, next());
             } else if (arg == "--prefix-hit-ratio") {
@@ -406,7 +406,7 @@ int main(int argc, char** argv) {
                 }
 
             } else if (arg == "--repeats") {
-                bopt.repeats = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+                bopt.repeats = ninfer::runtime::parse_u32_strict(arg, next(), 0U);
             } else if (arg == "--profile-measured") {
                 bopt.profile_measured = true;
             } else if (arg == "--step-timing") {
@@ -425,13 +425,13 @@ int main(int argc, char** argv) {
             } else if (arg == "--top-p") {
                 bopt.top_p = std::stof(std::string(next()));
             } else if (arg == "--top-k") {
-                bopt.top_k = std::stoi(std::string(next()));
+                bopt.top_k = ninfer::runtime::parse_i32_strict(arg, next(), 0);
             } else if (arg == "--presence-penalty") {
                 bopt.presence_penalty = std::stof(std::string(next()));
             } else if (arg == "--seed") {
-                bopt.seed = std::stoull(std::string(next()));
+                bopt.seed = ninfer::runtime::parse_u64_strict(arg, next());
             } else if (arg == "--logprobs") {
-                bopt.logprobs = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+                bopt.logprobs = ninfer::runtime::parse_u32_strict(arg, next(), 0U);
             } else if (arg == "--json-out") {
                 bopt.json_out = std::string(next());
             } else if (arg == "--csv-out") {
@@ -456,8 +456,7 @@ int main(int argc, char** argv) {
                     throw std::invalid_argument("invalid --batch-shape: " + std::string(v));
                 }
             } else if (arg == "--min-pp-chunk") {
-                eng_overrides.min_pp_chunk_tokens =
-                    static_cast<std::uint32_t>(std::stoul(std::string(next())));
+                eng_overrides.min_pp_chunk_tokens = ninfer::runtime::parse_u32_strict(arg, next(), 0U);
             } else if (arg == "--max-prefill-wait-steps") {
                 launch.serving.engine.scheduler.max_prefill_wait_steps =
                     parse_positive_u32(arg, next());

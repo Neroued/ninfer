@@ -645,7 +645,9 @@ void parse_common_sampling(Val root, SamplingParams& sp) {
     sp.frequency_penalty = number("frequency_penalty", -2, 2);
     if (const auto v = root.find("top_k"); v.valid() && !v.is_null()) {
         const auto k = v.try_i64();
-        if (!k || *k < 0 || *k > 20) bad_request("top_k must be an integer in [0, 20]", "/top_k");
+        if (!k || *k < 0 || *k > std::numeric_limits<std::int32_t>::max()) {
+            bad_request("top_k must be a non-negative 32-bit integer", "/top_k");
+        }
         sp.top_k = static_cast<std::int32_t>(*k);
     }
     if (const auto rp = number("repetition_penalty", 0, std::numeric_limits<float>::max())) {

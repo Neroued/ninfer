@@ -463,6 +463,30 @@ devices = [0]
         REQUIRE(apply("--eplb-step-chunk", "auto"));
         CHECK(opt.eplb.step_chunk_bytes == 0U);
         CHECK_THROWS_AS(apply("--eplb-step-chunk", "bad"), ConfigError);
+        CHECK_THROWS_AS(apply("--tp", "2abc"), std::invalid_argument);
+        CHECK_THROWS_AS(apply("--device", "-1"), std::invalid_argument);
+        CHECK_THROWS_AS((void)parse_port_strict("--port", "70000", true), std::invalid_argument);
+        CHECK_THROWS_AS((void)parse_port_strict("--bootstrap-port", "0", false),
+                        std::invalid_argument);
+        CHECK(parse_port_strict("--port", "0", true) == 0U);
+        CHECK(parse_port_strict("--port", "8000", true) == 8000U);
+    }
+    {
+        ServeLaunchConfig cfg;
+        CHECK_THROWS_AS(parse_serve_toml("[server]\nport = 70000\n", cfg), ConfigError);
+        CHECK_THROWS_AS(parse_serve_toml("[pd]\nrdma_traffic_class = 256\n", cfg), ConfigError);
+        CHECK_THROWS_AS(parse_serve_toml("[pd]\nrdma_sl = 300\n", cfg), ConfigError);
+
+        // Cross-section role vs pd.handoff_mode validation happens after CLI override merge.
+        ServeLaunchConfig hcfg;
+        parse_serve_toml("[pd]\nhandoff_mode = 'encoder-bridge'\n", hcfg);
+        CHECK_THROWS_AS(validate_serve_launch_config(hcfg), ConfigError);
+        hcfg.engine_overrides.initial_role     = ServingRole::PrefillOnly;
+        hcfg.driver.rank0_options.serving_role = ServingRole::PrefillOnly;
+        CHECK_NOTHROW(validate_serve_launch_config(hcfg));
+        const auto topo    = resolve_launch_topology(hcfg.driver, false, false);
+        const auto summary = format_effective_config_summary(hcfg, topo);
+        CHECK(summary.find("handoff_mode=encoder-bridge") != std::string::npos);
     }
 }
 

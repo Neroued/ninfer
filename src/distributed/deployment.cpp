@@ -4,12 +4,34 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
 
 namespace ninfer::distributed {
 namespace {
+
+std::uint32_t parse_u32_decimal(std::string_view text, std::string_view key) {
+    std::uint32_t value = 0U;
+    const auto* end     = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(text.data(), end, value);
+    if (text.empty() || ec != std::errc{} || ptr != end) {
+        throw ConfigError("invalid unsigned integer '" + std::string(text) + "'", std::string(key));
+    }
+    return value;
+}
+
+std::uint16_t parse_port_u16(const config::ConfigNode& tbl, std::string_view key,
+                             std::uint16_t fallback) {
+    const std::uint32_t value = tbl.u32_or(key, fallback);
+    if (value > std::numeric_limits<std::uint16_t>::max()) {
+        throw ConfigError("port out of range [0, 65535]: " + std::to_string(value),
+                          tbl.path().empty() ? std::string(key) : (tbl.path() + "." + std::string(key)));
+    }
+    return static_cast<std::uint16_t>(value);
+}
 
 void hash_u64(std::uint64_t& h, std::uint64_t v) noexcept {
     // 64-bit FNV-1a mix
@@ -28,8 +50,10 @@ std::vector<model::StageLayerRange> parse_stage_layer_ranges(const std::vector<s
             throw ConfigError("invalid stage_layers entry '" + item + "' (expected 'begin:end')",
                               "parallel.stage_layers");
         }
-        const auto b = static_cast<std::uint32_t>(std::stoul(item.substr(0U, colon)));
-        const auto e = static_cast<std::uint32_t>(std::stoul(item.substr(colon + 1U)));
+        const auto b = parse_u32_decimal(
+            std::string_view(item).substr(0U, colon), "parallel.stage_layers");
+        const auto e = parse_u32_decimal(
+            std::string_view(item).substr(colon + 1U), "parallel.stage_layers");
         if (e <= b) {
             throw ConfigError("invalid stage_layers range '" + item + "' (end <= begin)",
                               "parallel.stage_layers");
@@ -66,8 +90,9 @@ void parse_node_fields(const config::ConfigNode& nt, NodeLaunchSpec& n, bool is_
     }
     if (nt.contains("domain_id")) { n.domain_id = nt.u32_or("domain_id", n.domain_id); }
     if (nt.contains("clique_id")) {
-        n.clique_id = nt.u32_or("clique_id", n.clique_id);
-    } else if (!is_defaults) {
+        n.clique_id          = nt.u32_or("clique_id", n.clique_id);
+        n.clique_id_explicit = true;
+    } else if (!is_defaults && !n.clique_id_explicit) {
         n.clique_id = n.node_id;
     }
     if (nt.contains("host")) { n.host = nt.string_or("host", n.host); }
@@ -77,11 +102,11 @@ void parse_node_fields(const config::ConfigNode& nt, NodeLaunchSpec& n, bool is_
         n.data_ip = n.host;
     }
     if (nt.contains("control_port")) {
-        n.control_port = static_cast<std::uint16_t>(nt.u32_or("control_port", n.control_port));
+        n.control_port = parse_port_u16(nt, "control_port", n.control_port);
     }
     if (nt.contains("ssh_user")) { n.ssh_user = nt.string_or("ssh_user", n.ssh_user); }
     if (nt.contains("ssh_port")) {
-        n.ssh_port = static_cast<std::uint16_t>(nt.u32_or("ssh_port", n.ssh_port));
+        n.ssh_port = parse_port_u16(nt, "ssh_port", n.ssh_port);
     }
     if (nt.contains("ssh_options")) { n.ssh_options = nt.string_array("ssh_options"); }
     if (nt.contains("artifact")) { n.artifact_path = nt.string_or("artifact", n.artifact_path); }
@@ -127,15 +152,13 @@ void parse_cluster_fields(const config::ConfigNode& ct, DeploymentConfig& cfg) {
         cfg.bootstrap_bind_host = ct.string_or("bootstrap_bind_host", cfg.bootstrap_bind_host);
     }
     if (ct.contains("bootstrap_port")) {
-        cfg.bootstrap_port = static_cast<std::uint16_t>(ct.u32_or("bootstrap_port", cfg.bootstrap_port));
+        cfg.bootstrap_port = parse_port_u16(ct, "bootstrap_port", cfg.bootstrap_port);
     }
     if (ct.contains("control_port")) {
-        cfg.control_mux_port =
-            static_cast<std::uint16_t>(ct.u32_or("control_port", cfg.control_mux_port));
+        cfg.control_mux_port = parse_port_u16(ct, "control_port", cfg.control_mux_port);
     }
     if (ct.contains("control_mux_port")) {
-        cfg.control_mux_port =
-            static_cast<std::uint16_t>(ct.u32_or("control_mux_port", cfg.control_mux_port));
+        cfg.control_mux_port = parse_port_u16(ct, "control_mux_port", cfg.control_mux_port);
     }
     if (ct.contains("connect_timeout_ms")) {
         cfg.bootstrap_timeout_ms = ct.u32_or("connect_timeout_ms", cfg.bootstrap_timeout_ms);
@@ -371,10 +394,15 @@ model::ExecutionTopology build_deployment_topology(const DeploymentConfig& cfg) 
         pcfg.rank_device_ids.clear();
         for (std::uint32_t nid = 0; nid < cfg.expected_nodes; ++nid) {
             for (std::uint32_t li = 0; li < gpus_per_node; ++li) {
+                const std::uint32_t global_rank = nid * gpus_per_node + li;
                 ninfer::Locality loc{};
                 loc.node_id   = nid;
                 loc.domain_id = cfg.node_defaults.domain_id;
-                loc.clique_id = nid;
+                loc.clique_id = (pcfg.ranks_per_clique > 0U)
+                                    ? (global_rank / pcfg.ranks_per_clique)
+                                    : (cfg.node_defaults.clique_id_explicit
+                                           ? cfg.node_defaults.clique_id
+                                           : nid);
                 loc.numa_node = (li < cfg.node_defaults.numa_nodes.size())
                                     ? cfg.node_defaults.numa_nodes[li]
                                     : 0U;

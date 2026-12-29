@@ -3,6 +3,7 @@
 #include "ninfer/core/telemetry.h"
 #include "ninfer/engine/background.h"
 #include "ninfer/engine/engine.h"
+#include "ninfer/eplb/types.h"
 #include "ninfer/frontend/frontend.h"
 #include "ninfer/net/http.h"
 #include "ninfer/protocol/types.h"
@@ -49,6 +50,8 @@ struct ServingConfig {
     std::function<void(const protocol::CanonicalRequest&, frontend::PreparedPrompt&,
                        engine::RequestSpec&)>
         multimodal_hook{};
+    // Optional live EPLB runtime stats callback exposed via GET /stats.
+    std::function<eplb::EplbRuntimeStats()> eplb_stats_provider{};
     // Periodic SSE comment heartbeat while admitted prefill awaits first token (0 = disabled).
     std::uint32_t sse_heartbeat_interval_ms = 15000;
     // Aggregate live host vision staging cap across concurrent requests (0 = unlimited).

@@ -1865,6 +1865,41 @@ struct ServingRuntime::Impl {
             w.val_u64(pds.bytes_imported);
             w.end_obj();
 
+            if (config.eplb_stats_provider) {
+                const auto est = config.eplb_stats_provider();
+                w.key("eplb");
+                w.begin_obj();
+                w.key("steps_observed");
+                w.val_u64(est.steps_observed);
+                w.key("slow_windows");
+                w.val_u64(est.slow_windows);
+                w.key("fast_drifts");
+                w.val_u64(est.fast_drifts);
+                w.key("plans_proposed");
+                w.val_u64(est.plans_proposed);
+                w.key("plans_committed");
+                w.val_u64(est.plans_committed);
+                w.key("plans_aborted");
+                w.val_u64(est.plans_aborted);
+                w.key("slots_transferred");
+                w.val_u64(est.slots_transferred);
+                w.key("primary_swaps");
+                w.val_u64(est.primary_swaps);
+                w.key("replicas_created");
+                w.val_u64(est.replicas_created);
+                w.key("replicas_evicted");
+                w.val_u64(est.replicas_evicted);
+                w.key("calib_cache_hits");
+                w.val_u64(est.calib_cache_hits);
+                w.key("calib_cache_misses");
+                w.val_u64(est.calib_cache_misses);
+                w.key("last_drift_cosine");
+                w.val_f64(est.last_drift_cosine);
+                w.key("calibrated_slot_tax_us");
+                w.val_f64(est.calibrated_slot_tax_us);
+                w.end_obj();
+            }
+
             w.end_obj();
             stream->send_response(
                 net::HttpResponse{200, "application/json", api.headers(), std::move(out)});

@@ -44,6 +44,51 @@ bool parse_bool_flag(std::string_view flag, std::string_view value) {
                                 std::string(value) + "'");
 }
 
+std::uint32_t parse_u32_strict(std::string_view flag, std::string_view value,
+                               std::uint32_t minimum) {
+    std::uint32_t parsed = 0U;
+    const auto* end      = value.data() + value.size();
+    const auto [ptr, ec] = std::from_chars(value.data(), end, parsed);
+    if (value.empty() || ec != std::errc{} || ptr != end || parsed < minimum) {
+        throw std::invalid_argument(std::string(flag) + " must be an integer >= " +
+                                    std::to_string(minimum) + ", got '" + std::string(value) + "'");
+    }
+    return parsed;
+}
+
+std::uint64_t parse_u64_strict(std::string_view flag, std::string_view value) {
+    std::uint64_t parsed = 0U;
+    const auto* end      = value.data() + value.size();
+    const auto [ptr, ec] = std::from_chars(value.data(), end, parsed);
+    if (value.empty() || ec != std::errc{} || ptr != end) {
+        throw std::invalid_argument(std::string(flag) + " must be a non-negative integer, got '" +
+                                    std::string(value) + "'");
+    }
+    return parsed;
+}
+
+std::int32_t parse_i32_strict(std::string_view flag, std::string_view value,
+                              std::int32_t minimum) {
+    std::int32_t parsed  = 0;
+    const auto* end      = value.data() + value.size();
+    const auto [ptr, ec] = std::from_chars(value.data(), end, parsed);
+    if (value.empty() || ec != std::errc{} || ptr != end || parsed < minimum) {
+        throw std::invalid_argument(std::string(flag) + " must be an integer >= " +
+                                    std::to_string(minimum) + ", got '" + std::string(value) + "'");
+    }
+    return parsed;
+}
+
+std::uint16_t parse_port_strict(std::string_view flag, std::string_view value, bool allow_zero) {
+    const std::uint32_t parsed = parse_u32_strict(flag, value, allow_zero ? 0U : 1U);
+    if (parsed > std::numeric_limits<std::uint16_t>::max()) {
+        throw std::invalid_argument(std::string(flag) + " must be in [" +
+                                    (allow_zero ? "0" : "1") + ", 65535], got '" +
+                                    std::string(value) + "'");
+    }
+    return static_cast<std::uint16_t>(parsed);
+}
+
 namespace {
 
 constexpr std::pair<std::string_view, engine::BudgetPolicy> kBudgetPolicies[] = {
@@ -103,8 +148,8 @@ std::vector<model::StageLayerRange> parse_stage_layers(std::string_view s) {
             throw std::invalid_argument("invalid --stage-layers item (expected begin:end): " +
                                         std::string(part));
         }
-        const auto beg = static_cast<std::uint32_t>(std::stoul(std::string(part.substr(0, colon))));
-        const auto end = static_cast<std::uint32_t>(std::stoul(std::string(part.substr(colon + 1))));
+        const auto beg = parse_u32_strict("--stage-layers", part.substr(0, colon));
+        const auto end = parse_u32_strict("--stage-layers", part.substr(colon + 1));
         out.push_back(model::StageLayerRange{beg, end});
         p = comma + 1;
     }
@@ -138,6 +183,12 @@ void register_builtin_models() {
         models::deepseek_v41::register_deepseek_v41_model();
 #endif
     });
+}
+
+std::size_t artifact_total_bytes(const std::string& artifact_path) {
+    if (artifact_path.empty() || !std::filesystem::exists(artifact_path)) { return 0U; }
+    artifact::Reader reader(artifact_path);
+    return static_cast<std::size_t>(reader.file_bytes());
 }
 
 std::string detect_artifact_architecture(const std::string& artifact_path) {
@@ -471,7 +522,7 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
         return true;
     }
     if (arg == "--device") {
-        opt.device_id = std::stoi(std::string(next()));
+        opt.device_id = parse_i32_strict(arg, next(), 0);
         return true;
     }
     auto is_auto_tok = [](std::string_view v) {
@@ -528,17 +579,15 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
     }
     if (arg == "--max-context") {
         const auto v           = next();
-        opt.max_context_tokens = is_auto_tok(v)
-                                     ? 0U
-                                     : static_cast<std::uint32_t>(std::stoul(std::string(v)));
+        opt.max_context_tokens = is_auto_tok(v) ? 0U : parse_u32_strict(arg, v);
         return true;
     }
     if (arg == "--max-batch") {
-        opt.max_batch_size = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+        opt.max_batch_size = parse_u32_strict(arg, next());
         return true;
     }
     if (arg == "--prefill-chunk") {
-        opt.max_prefill_tokens = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+        opt.max_prefill_tokens = parse_u32_strict(arg, next());
         return true;
     }
     if (arg == "--speculative") {
@@ -546,7 +595,7 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
         return true;
     }
     if (arg == "--draft-tokens") {
-        opt.draft_tokens = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+        opt.draft_tokens = parse_u32_strict(arg, next());
         return true;
     }
     if (arg == "--proposal-head") {
@@ -618,7 +667,7 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
         return true;
     }
     if (arg == "--min-kv-tokens") {
-        opt.memory.min_kv_tokens = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+        opt.memory.min_kv_tokens = parse_u32_strict(arg, next());
         return true;
     }
     if (arg == "--host-cache-budget") {
@@ -668,47 +717,47 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
         return true;
     }
     if (arg == "--dp") {
-        opt.parallel.dp_size = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+        opt.parallel.dp_size = parse_u32_strict(arg, next());
         return true;
     }
     if (arg == "--pp") {
-        opt.parallel.pp_size = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+        opt.parallel.pp_size = parse_u32_strict(arg, next());
         return true;
     }
     if (arg == "--pcp") {
-        opt.parallel.pcp_size = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+        opt.parallel.pcp_size = parse_u32_strict(arg, next());
         return true;
     }
     if (arg == "--tp") {
-        opt.parallel.tp_size = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+        opt.parallel.tp_size = parse_u32_strict(arg, next());
         return true;
     }
     if (arg == "--dcp") {
-        opt.parallel.dcp_size = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+        opt.parallel.dcp_size = parse_u32_strict(arg, next());
         return true;
     }
     if (arg == "--sp") {
-        opt.parallel.sp_size = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+        opt.parallel.sp_size = parse_u32_strict(arg, next());
         return true;
     }
     if (arg == "--ep") {
-        opt.parallel.ep_size = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+        opt.parallel.ep_size = parse_u32_strict(arg, next());
         return true;
     }
     if (arg == "--etp") {
-        opt.parallel.etp_size = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+        opt.parallel.etp_size = parse_u32_strict(arg, next());
         return true;
     }
     if (arg == "--vocab-tp") {
-        opt.parallel.vocab_tp_size = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+        opt.parallel.vocab_tp_size = parse_u32_strict(arg, next());
         return true;
     }
     if (arg == "--ranks-per-node") {
-        opt.parallel.ranks_per_node = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+        opt.parallel.ranks_per_node = parse_u32_strict(arg, next());
         return true;
     }
     if (arg == "--ranks-per-clique") {
-        opt.parallel.ranks_per_clique = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+        opt.parallel.ranks_per_clique = parse_u32_strict(arg, next());
         return true;
     }
     if (arg == "--rank-localities") {
@@ -725,8 +774,7 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
                 auto colon = item.find(':', ipos);
                 if (colon == std::string_view::npos) { colon = item.size(); }
                 if (ipos < colon) {
-                    vals[k] = static_cast<std::uint32_t>(
-                        std::stoul(std::string(item.substr(ipos, colon - ipos))));
+                    vals[k] = parse_u32_strict(arg, item.substr(ipos, colon - ipos));
                 }
                 ipos = (colon < item.size()) ? (colon + 1) : item.size();
             }
@@ -744,8 +792,8 @@ bool parse_model_load_cli_arg(int& i, int argc, char** argv, model::ModelLoadOpt
             auto comma = spec.find(',', pos);
             if (comma == std::string_view::npos) { comma = spec.size(); }
             if (pos < comma) {
-                opt.parallel.rank_device_ids.push_back(static_cast<std::uint32_t>(
-                    std::stoul(std::string(spec.substr(pos, comma - pos)))));
+                opt.parallel.rank_device_ids.push_back(
+                    parse_u32_strict(arg, spec.substr(pos, comma - pos)));
             }
             pos = (comma < spec.size()) ? (comma + 1) : spec.size();
         }
@@ -875,8 +923,12 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
             out.serving.http.bind_host = tbl.string_or("host", out.serving.http.bind_host);
         }
         if (tbl.contains("port")) {
-            out.serving.http.port =
-                static_cast<std::uint16_t>(tbl.u32_or("port", out.serving.http.port));
+            const std::uint32_t port = tbl.u32_or("port", out.serving.http.port);
+            if (port > std::numeric_limits<std::uint16_t>::max()) {
+                throw ConfigError("server.port out of range [0, 65535]: " + std::to_string(port),
+                                  "server.port");
+            }
+            out.serving.http.port = static_cast<std::uint16_t>(port);
         }
         if (tbl.contains("io_threads")) {
             out.serving.http.io_threads = tbl.u32_or("io_threads", out.serving.http.io_threads);
@@ -1227,11 +1279,6 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
                                   "pd.handoff_mode");
             }
         }
-        if (out.driver.rank0_options.serving_role == ServingRole::Unified &&
-            out.driver.rank0_options.pd_handoff_mode == model::PdHandoffMode::EncoderBridge) {
-            throw ConfigError("pd.handoff_mode=encoder-bridge is invalid under role=unified",
-                              "pd.handoff_mode");
-        }
         pt.staging_chunk_kb = pd_tbl.u32_or("staging_chunk_kb", pt.staging_chunk_kb);
         pt.max_concurrent_staged_lanes = pd_tbl.u32_or("max_concurrent_staged_lanes", pt.max_concurrent_staged_lanes);
         pt.rdma_ctrl_srq_slots = pd_tbl.u32_or("rdma_ctrl_srq_slots", pt.rdma_ctrl_srq_slots);
@@ -1258,11 +1305,21 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
             pt.rdma_gid_index = static_cast<int>(*v);
         }
         if (pd_tbl.contains("rdma_traffic_class")) {
-            pt.rdma_traffic_class =
-                static_cast<std::uint8_t>(pd_tbl.u32_or("rdma_traffic_class", pt.rdma_traffic_class));
+            const std::uint32_t tc = pd_tbl.u32_or("rdma_traffic_class", pt.rdma_traffic_class);
+            if (tc > std::numeric_limits<std::uint8_t>::max()) {
+                throw ConfigError("pd.rdma_traffic_class out of range [0, 255]: " +
+                                      std::to_string(tc),
+                                  "pd.rdma_traffic_class");
+            }
+            pt.rdma_traffic_class = static_cast<std::uint8_t>(tc);
         }
         if (pd_tbl.contains("rdma_sl")) {
-            pt.rdma_sl = static_cast<std::uint8_t>(pd_tbl.u32_or("rdma_sl", pt.rdma_sl));
+            const std::uint32_t sl = pd_tbl.u32_or("rdma_sl", pt.rdma_sl);
+            if (sl > std::numeric_limits<std::uint8_t>::max()) {
+                throw ConfigError("pd.rdma_sl out of range [0, 255]: " + std::to_string(sl),
+                                  "pd.rdma_sl");
+            }
+            pt.rdma_sl = static_cast<std::uint8_t>(sl);
         }
         if (pd_tbl.contains("rdma_qps_per_rail")) {
             pt.rdma_qps_per_rail = pd_tbl.u32_or("rdma_qps_per_rail", pt.rdma_qps_per_rail);
@@ -1351,6 +1408,20 @@ void apply_deployment_config(distributed::DeploymentConfig dep, ServeLaunchConfi
 
 void apply_deployment_toml(const std::filesystem::path& path, ServeLaunchConfig& launch) {
     apply_deployment_config(distributed::load_deployment_toml(path), launch);
+}
+
+void validate_serve_launch_config(const ServeLaunchConfig& launch) {
+    const auto role = launch.engine_overrides.initial_role;
+    if ((role == ServingRole::PrefillOnly || role == ServingRole::DecodeOnly) &&
+        launch.pd_explicitly_disabled) {
+        throw ConfigError("prefill/decode requires PD, conflicts with [pd] enabled=false",
+                          "pd.enabled");
+    }
+    if (role == ServingRole::Unified &&
+        launch.driver.rank0_options.pd_handoff_mode == model::PdHandoffMode::EncoderBridge) {
+        throw ConfigError("pd.handoff_mode=encoder-bridge is invalid under role=unified",
+                          "pd.handoff_mode");
+    }
 }
 
 std::string format_effective_config_summary(const ServeLaunchConfig& cfg,
@@ -1450,8 +1521,12 @@ std::string format_effective_config_summary(const ServeLaunchConfig& cfg,
             (pd_cfg.pool_role == model::PdPoolRole::PrefillOnly)
                 ? "prefill"
                 : (pd_cfg.pool_role == model::PdPoolRole::DecodeOnly ? "decode" : "bidirectional");
+        const char* handoff_mode_str =
+            (o.pd_handoff_mode == model::PdHandoffMode::EncoderBridge) ? "encoder-bridge"
+                                                                       : "full-state";
         oss << "  pd:       enabled=" << (pd_cfg.enabled ? "on" : "off")
-            << "  pool_role=" << pool_role_str;
+            << "  pool_role=" << pool_role_str
+            << "  handoff_mode=" << handoff_mode_str;
         if (!pd_cfg.transfer_backends.empty()) {
             oss << "  backends=" << join_csv(pd_cfg.transfer_backends);
         }

@@ -662,6 +662,10 @@ TEST_CASE("Qwen generation resources and protocol select all six sampling defaul
         CHECK(presets.thinking == ninfer::SamplingPreset{1.0f, 20, 0.95f, 0, moe ? 1.5f : 0.0f, 0});
         CHECK(presets.non_thinking == non_thinking);
     }
+    const auto wide_topk = parse_qwen_sampling_defaults(R"({"top_k":50})", "");
+    CHECK(wide_topk.thinking.top_k == 50);
+    CHECK_THROWS_AS((void)parse_qwen_sampling_defaults(R"({"top_k":-1})", ""),
+                    std::invalid_argument);
 }
 
 TEST_CASE("Sampling overrides preserve explicit zeros independently of the rendered preset") {

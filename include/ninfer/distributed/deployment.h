@@ -26,6 +26,7 @@ struct NodeLaunchSpec {
     std::uint32_t node_id      = 0;
     std::uint32_t domain_id    = 0;
     std::uint32_t clique_id    = 0;
+    bool clique_id_explicit    = false;
     std::string host           = "127.0.0.1"; // Management / SSH / Mux host
     std::string data_ip        = "127.0.0.1"; // High-speed data / RoCE IP
     std::uint16_t control_port = 0;           // 0 = inherit DeploymentConfig::control_mux_port

@@ -5,6 +5,7 @@
 #include "ninfer/text/qwen_protocol.h"
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -13,7 +14,7 @@ namespace ninfer::models::qwen {
 ModelSamplingDefaults parse_qwen_sampling_defaults(std::string_view generation_config_json,
                                                    std::string_view tokenizer_config_json) {
     constexpr std::string_view resource = "generation_config.json";
-    constexpr std::int32_t kMaxTopK     = 20;
+    constexpr std::int32_t kDefaultTopK = 20;
 
     const json::Doc doc = generation_config_json.empty()
                               ? json::Doc::parse("{}")
@@ -38,14 +39,16 @@ ModelSamplingDefaults parse_qwen_sampling_defaults(std::string_view generation_c
         return static_cast<float>(d);
     };
 
-    std::int32_t top_k = kMaxTopK;
+    std::int32_t top_k = kDefaultTopK;
     if (const auto k = config.find("top_k"); k.valid()) {
         if (!k.is_int()) {
-            throw std::invalid_argument("generation_config.json.top_k must be an integer in [0,20]");
+            throw std::invalid_argument(
+                "generation_config.json.top_k must be a non-negative 32-bit integer");
         }
         const std::int64_t kv = k.as_i64();
-        if (kv < 0 || kv > kMaxTopK) {
-            throw std::invalid_argument("generation_config.json.top_k must be an integer in [0,20]");
+        if (kv < 0 || kv > std::numeric_limits<std::int32_t>::max()) {
+            throw std::invalid_argument(
+                "generation_config.json.top_k must be a non-negative 32-bit integer");
         }
         top_k = static_cast<std::int32_t>(kv);
     }
@@ -74,7 +77,7 @@ ModelSamplingDefaults parse_qwen_sampling_defaults(std::string_view generation_c
 
     const SamplingPreset non_thinking{
         .temperature       = do_sample ? 0.7F : 0.0F,
-        .top_k             = kMaxTopK,
+        .top_k             = kDefaultTopK,
         .top_p             = 0.80F,
         .min_p             = 0.0F,
         .presence_penalty  = 1.5F,

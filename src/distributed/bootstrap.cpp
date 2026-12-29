@@ -572,7 +572,7 @@ void BootstrapCoordinator::start() {
                                     impl_->bind_host);
     }
     if (::bind(srv, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
-        ::listen(srv, 128) != 0) {
+        ::listen(srv, SOMAXCONN) != 0) {
         const int err = errno;
         ::close(srv);
         throw std::runtime_error("BootstrapCoordinator: bind/listen failed on " + impl_->bind_host +

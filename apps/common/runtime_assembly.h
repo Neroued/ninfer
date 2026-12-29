@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -37,6 +38,9 @@ void register_builtin_models();
 
 // Inspects .ninfer artifact metadata and returns canonical architecture key (e.g. "qwen3_5").
 [[nodiscard]] std::string detect_artifact_architecture(const std::string& artifact_path);
+
+// Returns total byte size across all parts of a .ninfer artifact (0 if file does not exist).
+[[nodiscard]] std::size_t artifact_total_bytes(const std::string& artifact_path);
 
 // Normalizes parallel configuration (e.g. default balanced PP stage_layers) via ModelRegistry.
 void normalize_model_parallel_config(const std::string& artifact_path,
@@ -123,12 +127,23 @@ void load_serve_toml(const std::filesystem::path& path, ServeLaunchConfig& out);
 void apply_deployment_config(distributed::DeploymentConfig dep, ServeLaunchConfig& launch);
 void apply_deployment_toml(const std::filesystem::path& path, ServeLaunchConfig& launch);
 
+// Validates cross-section launch invariants after TOML, deployment, and CLI layers are merged.
+void validate_serve_launch_config(const ServeLaunchConfig& launch);
+
 // Formats a concise human-readable summary of the resolved config, topology, and node map.
 [[nodiscard]] std::string format_effective_config_summary(const ServeLaunchConfig& cfg,
                                                           const model::ExecutionTopology& topo);
 
 [[nodiscard]] engine::BudgetPolicy parse_budget_policy(std::string_view value);
 [[nodiscard]] bool parse_bool_flag(std::string_view flag, std::string_view value);
+[[nodiscard]] std::uint32_t parse_u32_strict(std::string_view flag, std::string_view value,
+                                             std::uint32_t minimum = 0U);
+[[nodiscard]] std::uint64_t parse_u64_strict(std::string_view flag, std::string_view value);
+[[nodiscard]] std::int32_t
+parse_i32_strict(std::string_view flag, std::string_view value,
+                 std::int32_t minimum = std::numeric_limits<std::int32_t>::min());
+[[nodiscard]] std::uint16_t parse_port_strict(std::string_view flag, std::string_view value,
+                                              bool allow_zero = false);
 
 // Shared CLI parser for serve, bench and worker model/parallel flags.
 // Returns true if argv[i] (and its argument) was consumed.

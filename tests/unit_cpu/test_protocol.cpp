@@ -214,7 +214,7 @@ TEST_CASE("Completions sends optional usage after the finish choice") {
 TEST_CASE("Sampling and raw prompt validation precedes numeric narrowing") {
     for (const auto field :
          {R"("temperature":2.5)", R"("temperature":"1")", R"("top_p":false)",
-          R"("top_p":1.000000001)", R"("min_p":[])", R"("min_p":-0.1)", R"("top_k":21)",
+          R"("top_p":1.000000001)", R"("min_p":[])", R"("min_p":-0.1)", R"("top_k":-1)",
           R"("top_k":4294967297)", R"("top_k":0.5)", R"("frequency_penalty":2.1)",
           R"("frequency_penalty":"1")", R"("presence_penalty":-3)", R"("presence_penalty":true)"}) {
         CAPTURE(field);
@@ -223,11 +223,15 @@ TEST_CASE("Sampling and raw prompt validation precedes numeric narrowing") {
             ninfer::RequestError);
     }
     const auto request = parse_openai_completions_request(R"({
-        "prompt":[0,2147483647],"temperature":2,"top_k":20,"top_p":0,"min_p":null,
+        "prompt":[0,2147483647],"temperature":2,"top_k":50,"top_p":0,"min_p":null,
         "presence_penalty":-2,"frequency_penalty":2})");
     CHECK(request.raw_prompt_tokens == std::vector<ninfer::TokenId>{0, INT32_MAX});
+    CHECK(request.sampling.top_k == 50);
     CHECK(request.sampling.top_p == 0.0f);
     CHECK_FALSE(request.sampling.min_p);
+    const auto large_topk =
+        parse_openai_completions_request(R"({"prompt":[1],"temperature":1,"top_k":1000})");
+    CHECK(large_topk.sampling.top_k == 1000);
     for (const auto value :
          {"-1", "1.0", "2147483648", "4294967297", "18446744073709551615", "true"}) {
         CAPTURE(value);

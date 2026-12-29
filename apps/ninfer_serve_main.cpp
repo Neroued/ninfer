@@ -29,24 +29,13 @@ namespace {
 volatile std::sig_atomic_t g_stop = 0;
 void on_signal(int) { g_stop = 1; }
 
-std::uint32_t parse_u32(std::string_view flag, std::string_view value, std::uint32_t minimum) {
-    std::uint32_t parsed = 0U;
-    const auto* end      = value.data() + value.size();
-    const auto [ptr, ec] = std::from_chars(value.data(), end, parsed);
-    if (ec != std::errc{} || ptr != end || parsed < minimum) {
-        throw std::invalid_argument(std::string(flag) + " must be an integer >= " +
-                                    std::to_string(minimum) + ", got '" + std::string(value) + "'");
-    }
-    return parsed;
-}
-
-std::vector<std::uint32_t> parse_u32_csv(std::string_view s) {
+std::vector<std::uint32_t> parse_u32_csv(std::string_view flag, std::string_view s) {
     std::vector<std::uint32_t> out;
     std::size_t p = 0;
     while (p < s.size()) {
         auto c = s.find(',', p);
         if (c == std::string_view::npos) { c = s.size(); }
-        out.push_back(static_cast<std::uint32_t>(std::stoul(std::string(s.substr(p, c - p)))));
+        out.push_back(ninfer::runtime::parse_u32_strict(flag, s.substr(p, c - p)));
         p = c + 1;
     }
     return out;
@@ -60,11 +49,11 @@ ninfer::distributed::ExternalNodeProxySpec parse_node_proxy_spec(std::string_vie
         throw std::invalid_argument("invalid --node-proxy (expected <node_id>=<host>:<port>[@r0,...]): " +
                                     std::string(spec));
     }
-    out.node_id = static_cast<std::uint32_t>(std::stoul(std::string(spec.substr(0, eq))));
+    out.node_id = ninfer::runtime::parse_u32_strict("--node-proxy node_id", spec.substr(0, eq));
     auto rest   = spec.substr(eq + 1);
     const auto at = rest.find('@');
     if (at != std::string_view::npos) {
-        out.global_ranks = parse_u32_csv(rest.substr(at + 1));
+        out.global_ranks = parse_u32_csv("--node-proxy ranks", rest.substr(at + 1));
         rest             = rest.substr(0, at);
     }
     const auto colon = rest.rfind(':');
@@ -72,7 +61,7 @@ ninfer::distributed::ExternalNodeProxySpec parse_node_proxy_spec(std::string_vie
         throw std::invalid_argument("invalid --node-proxy host:port: " + std::string(spec));
     }
     out.host = std::string(rest.substr(0, colon));
-    out.port = static_cast<std::uint16_t>(std::stoul(std::string(rest.substr(colon + 1))));
+    out.port = ninfer::runtime::parse_port_strict("--node-proxy port", rest.substr(colon + 1), false);
     return out;
 }
 
@@ -123,7 +112,7 @@ void print_usage() {
         "  --prefix-cache <0|1>         Enable Radix prefix cache reuse (default: 1)\n"
         "  --overlap <0|1>              Enable non-speculative Decode Overlap=1 (default: 1)\n"
         "  --batch-shape <policy>       graph-bucket | mixed-packed (default: graph-bucket)\n"
-        "  --speculative <mode>         none | mtp | dflash (default: none)\n"
+        "  --speculative <mode>         none | mtp | dflash | dspark (default: none)\n"
         "  --draft-tokens <K>           Speculative draft tokens (default: 0/3/7)\n"
         "  --proposal-head <dedicated|main>  Speculative proposal head (default: dedicated)\n"
         "  --spec-adaptive <0|1>        Enable adaptive speculative budget (default: 1)\n"
@@ -159,6 +148,7 @@ void print_usage() {
         "  --rdma-hcas <csv>            Comma-separated RoCE HCAs\n"
         "\nPD Disaggregation:\n"
         "  --pd-enable                  Enable PD transfers in unified mode\n"
+        "  --pd-handoff-mode <mode>     PD handoff mode: full-state | encoder-bridge (default: full-state)\n"
         "  --pd-transfer-backends <csv> PD data-plane backends (auto|direct_ipc,rdma_gdr,rdma_staged,tcp)\n"
         "  --pd-intra-backends <csv>    Intra-node PD backends override\n"
         "  --pd-inter-backends <csv>    Inter-node PD backends override\n"
@@ -255,13 +245,13 @@ int main(int argc, char** argv) {
             if (arg == "--host") {
                 cfg.http.bind_host = std::string(next());
             } else if (arg == "--port") {
-                cfg.http.port = static_cast<std::uint16_t>(std::stoul(std::string(next())));
+                cfg.http.port = ninfer::runtime::parse_port_strict(arg, next(), true);
             } else if (arg == "--frontend-threads") {
-                cfg.frontend_threads = parse_u32(arg, next(), 1U);
+                cfg.frontend_threads = ninfer::runtime::parse_u32_strict(arg, next(), 1U);
             } else if (arg == "--grammar-cache-size") {
                 fe_opts.grammar_cache_bytes = ninfer::config::parse_byte_size(next());
             } else if (arg == "--grammar-compiler-threads") {
-                fe_opts.grammar_compiler_threads = parse_u32(arg, next(), 0U);
+                fe_opts.grammar_compiler_threads = ninfer::runtime::parse_u32_strict(arg, next(), 0U);
             } else if (arg == "--model") {
                 cfg.model_id = std::string(next());
             } else if (arg == "--family") {
@@ -274,8 +264,7 @@ int main(int argc, char** argv) {
             } else if (arg == "--log-format") {
                 launch.log_format = std::string(next());
             } else if (arg == "--status-interval") {
-                cfg.status_log_interval_sec =
-                    static_cast<std::uint32_t>(std::stoul(std::string(next())));
+                cfg.status_log_interval_sec = ninfer::runtime::parse_u32_strict(arg, next(), 0U);
             } else if (arg == "--log-requests") {
                 cfg.log_requests = ninfer::runtime::parse_bool_flag(arg, next());
             } else if (arg == "--always-return-metrics") {
@@ -301,21 +290,23 @@ int main(int argc, char** argv) {
                     throw std::invalid_argument("invalid --batch-shape: " + std::string(v));
                 }
             } else if (arg == "--min-pp-chunk") {
-                eng_overrides.min_pp_chunk_tokens =
-                    static_cast<std::uint32_t>(std::stoul(std::string(next())));
+                eng_overrides.min_pp_chunk_tokens = ninfer::runtime::parse_u32_strict(arg, next(), 0U);
             } else if (arg == "--budget-policy") {
                 eng_overrides.budget_policy = ninfer::runtime::parse_budget_policy(next());
             } else if (arg == "--itl-prefill-chunk-cap") {
-                eng_overrides.itl_prefill_chunk_cap = parse_u32(arg, next(), 1U);
+                eng_overrides.itl_prefill_chunk_cap = ninfer::runtime::parse_u32_strict(arg, next(), 1U);
             } else if (arg == "--prefill-decode-credit-tokens") {
-                eng_overrides.prefill_decode_credit_tokens = parse_u32(arg, next(), 0U);
+                eng_overrides.prefill_decode_credit_tokens =
+                    ninfer::runtime::parse_u32_strict(arg, next(), 0U);
             } else if (arg == "--max-prefill-decode-credit-steps") {
-                eng_overrides.max_prefill_decode_credit_steps = parse_u32(arg, next(), 1U);
+                eng_overrides.max_prefill_decode_credit_steps =
+                    ninfer::runtime::parse_u32_strict(arg, next(), 1U);
             } else if (arg == "--max-prefill-wait-steps") {
-                cfg.engine.scheduler.max_prefill_wait_steps = parse_u32(arg, next(), 1U);
+                cfg.engine.scheduler.max_prefill_wait_steps =
+                    ninfer::runtime::parse_u32_strict(arg, next(), 1U);
             } else if (arg == "--max-consecutive-prefill-steps") {
                 cfg.engine.scheduler.max_consecutive_prefill_steps =
-                    parse_u32(arg, next(), 1U);
+                    ninfer::runtime::parse_u32_strict(arg, next(), 1U);
             } else if (arg == "--spec-adaptive") {
                 eng_overrides.spec_adaptive = ninfer::runtime::parse_bool_flag(arg, next());
             } else if (arg == "--spec-min-expand") {
@@ -323,7 +314,7 @@ int main(int argc, char** argv) {
             } else if (arg == "--spec-max-shrink") {
                 eng_overrides.spec_max_accept_to_shrink = std::stod(std::string(next()));
             } else if (arg == "--local-devices") {
-                dcfg.local_device_ids = parse_u32_csv(next());
+                dcfg.local_device_ids = parse_u32_csv(arg, next());
             } else if (arg == "--launcher") {
                 if (!dcfg.deployment.has_value()) {
                     dcfg.deployment = ninfer::distributed::DeploymentConfig{};
@@ -334,8 +325,7 @@ int main(int argc, char** argv) {
                 if (!dcfg.deployment.has_value()) {
                     dcfg.deployment = ninfer::distributed::DeploymentConfig{};
                 }
-                dcfg.deployment->expected_nodes =
-                    static_cast<std::uint32_t>(std::stoul(std::string(next())));
+                dcfg.deployment->expected_nodes = ninfer::runtime::parse_u32_strict(arg, next(), 0U);
             } else if (arg == "--node-proxy") {
                 dcfg.external_node_proxies.push_back(parse_node_proxy_spec(next()));
             } else if (arg == "--bootstrap-host") {
@@ -344,12 +334,12 @@ int main(int argc, char** argv) {
                     dcfg.deployment->master_host = dcfg.bootstrap_host;
                 }
             } else if (arg == "--bootstrap-port") {
-                dcfg.bootstrap_port = static_cast<std::uint16_t>(std::stoul(std::string(next())));
+                dcfg.bootstrap_port = ninfer::runtime::parse_port_strict(arg, next(), false);
                 if (dcfg.deployment.has_value()) {
                     dcfg.deployment->bootstrap_port = dcfg.bootstrap_port;
                 }
             } else if (arg == "--control-port") {
-                dcfg.control_mux_port = static_cast<std::uint16_t>(std::stoul(std::string(next())));
+                dcfg.control_mux_port = ninfer::runtime::parse_port_strict(arg, next(), false);
                 if (dcfg.deployment.has_value()) {
                     dcfg.deployment->control_mux_port = dcfg.control_mux_port;
                 }
@@ -359,7 +349,7 @@ int main(int argc, char** argv) {
                     dcfg.deployment->worker_binary = dcfg.worker_binary;
                 }
             } else if (arg == "--connect-timeout-ms") {
-                dcfg.connect_timeout_ms = std::stoi(std::string(next()));
+                dcfg.connect_timeout_ms = ninfer::runtime::parse_i32_strict(arg, next(), 1);
                 if (dcfg.deployment.has_value()) {
                     dcfg.deployment->bootstrap_timeout_ms =
                         static_cast<std::uint32_t>(dcfg.connect_timeout_ms);
@@ -387,12 +377,12 @@ int main(int argc, char** argv) {
             } else if (arg == "--pd-advertise-host") {
                 dcfg.rank0_options.pd_transfer.advertised_host = std::string(next());
             } else if (arg == "--pd-chunk-kb") {
-                pd.staging_chunk_kb = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+                pd.staging_chunk_kb = ninfer::runtime::parse_u32_strict(arg, next(), 0U);
             } else if (arg == "--pd-max-lanes") {
-                pd.max_concurrent_staged_lanes = static_cast<std::uint32_t>(std::stoul(std::string(next())));
+                pd.max_concurrent_staged_lanes = ninfer::runtime::parse_u32_strict(arg, next(), 0U);
             } else if (arg == "--pd-staging-mb") {
                 dcfg.rank0_options.pd_transfer.staging_ring_mb =
-                    static_cast<std::uint32_t>(std::stoul(std::string(next())));
+                    ninfer::runtime::parse_u32_strict(arg, next(), 0U);
             } else if (arg == "--default-chat-template-kwargs") {
                 fe_opts.default_chat_template_kwargs_json = std::string(next());
             } else if (arg == "--tool-strict-level") {
@@ -412,11 +402,9 @@ int main(int argc, char** argv) {
             }
         }
 
+        ninfer::runtime::validate_serve_launch_config(launch);
         if (eng_overrides.initial_role == ninfer::ServingRole::PrefillOnly ||
             eng_overrides.initial_role == ninfer::ServingRole::DecodeOnly) {
-            if (launch.pd_explicitly_disabled) {
-                throw std::invalid_argument("prefill/decode requires PD, conflicts with [pd] enabled=false");
-            }
             pd.enabled = true;
             pd.pool_role = eng_overrides.initial_role == ninfer::ServingRole::PrefillOnly
                                ? ninfer::model::PdPoolRole::PrefillOnly
@@ -612,10 +600,7 @@ int main(int argc, char** argv) {
             const auto t_load0 = std::chrono::steady_clock::now();
             single_instance    = ninfer::runtime::load_model_instance(single_opts);
             startup.model_load_ms = ms_since(t_load0);
-            const auto art_bytes =
-                std::filesystem::exists(node0_artifact)
-                    ? static_cast<std::size_t>(std::filesystem::file_size(node0_artifact))
-                    : 0U;
+            const auto art_bytes = ninfer::runtime::artifact_total_bytes(node0_artifact);
             char load_buf[256];
             std::snprintf(load_buf, sizeof(load_buf),
                           "Loaded %s (%s, %.2f GiB) in %.2fs",
@@ -697,9 +682,7 @@ int main(int argc, char** argv) {
         boot.model_id           = cfg.model_id;
         boot.architecture       = desc.architecture;
         boot.artifact_path      = node0_artifact;
-        boot.artifact_bytes     = std::filesystem::exists(node0_artifact)
-                                      ? static_cast<std::size_t>(std::filesystem::file_size(node0_artifact))
-                                      : 0U;
+        boot.artifact_bytes     = ninfer::runtime::artifact_total_bytes(node0_artifact);
         ninfer::runtime::populate_model_boot_report(boot, desc, startup);
         boot.speculative_adaptive = eng_overrides.spec_adaptive;
         boot.max_batch_size       = cfg.engine.scheduler.max_batch_size;
@@ -718,6 +701,9 @@ int main(int argc, char** argv) {
             boot.pd_staging_ring_mb   = pd_cfg.staging_ring_mb;
         }
 
+        if (local_inst != nullptr) {
+            cfg.eplb_stats_provider = [local_inst]() noexcept { return local_inst->eplb_stats(); };
+        }
         ninfer::serve::ServingRuntime server(cfg, *exec_backend, std::move(fe), grammar.get());
         server.start();
         boot.listen_port   = server.port();

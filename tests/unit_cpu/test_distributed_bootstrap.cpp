@@ -1104,6 +1104,53 @@ TEST_CASE("WorkerRuntimeSpec and worker CLI preserve draft and ngram policies") 
     spec.model_options.pd_handoff_mode = static_cast<model::PdHandoffMode>(2);
     bytes                              = encode_worker_runtime_spec(spec);
     CHECK_THROWS_AS((void)decode_worker_runtime_spec(bytes), std::invalid_argument);
+
+    spec.model_options.pd_handoff_mode = model::PdHandoffMode::FullState;
+    bytes                              = encode_worker_runtime_spec(spec);
+    REQUIRE(bytes.size() >= 8U);
+    bytes[4] = static_cast<std::byte>(99U);
+    CHECK_THROWS_AS((void)decode_worker_runtime_spec(bytes), std::runtime_error);
+}
+
+TEST_CASE("External expected_nodes honors ranks_per_clique and strict port parsing") {
+    {
+        const auto dep = parse_deployment_toml(R"(
+[cluster]
+launcher = "external"
+expected_nodes = 4
+[parallel]
+dp = 2
+tp = 4
+ranks_per_clique = 4
+)");
+        const auto topo = build_deployment_topology(dep);
+        REQUIRE(topo.world_size() == 8U);
+        for (std::uint32_t r = 0; r < 8U; ++r) {
+            CHECK(topo.rank(r).locality.node_id == r / 2U);
+            CHECK(topo.rank(r).locality.clique_id == r / 4U);
+        }
+    }
+    {
+        const auto dep = parse_deployment_toml(R"(
+[cluster]
+launcher = "external"
+expected_nodes = 2
+[parallel]
+tp = 2
+[node_defaults]
+clique_id = 0
+)");
+        const auto topo = build_deployment_topology(dep);
+        REQUIRE(topo.world_size() == 2U);
+        CHECK(topo.rank(0).locality.node_id == 0U);
+        CHECK(topo.rank(1).locality.node_id == 1U);
+        CHECK(topo.rank(0).locality.clique_id == 0U);
+        CHECK(topo.rank(1).locality.clique_id == 0U);
+    }
+    CHECK_THROWS_AS((void)parse_deployment_toml("[cluster]\nbootstrap_port = 70000\n"), ConfigError);
+    CHECK_THROWS_AS((void)parse_deployment_toml("[cluster]\ncontrol_port = 65536\n"), ConfigError);
+    CHECK_THROWS_AS((void)parse_deployment_toml("[parallel]\npp = 2\nstage_layers = ['0:12abc', '12:24']\n"),
+                    ConfigError);
 }
 
 TEST_CASE("Worker memory sizes preserve automatic, disabled and explicit values in wire and argv") {

@@ -2304,7 +2304,12 @@ TEST_CASE("HTTP input items, counting, sampling defaults and constraints on both
                 CHECK(sampling.min_p == doctest::Approx(c.expected.min_p));
                 CHECK(sampling.frequency_penalty == doctest::Approx(c.expected.frequency_penalty));
             }
-            for (auto field : {R"("top_k":21)", R"("top_k":4294967297)", R"("temperature":2.5)",
+            const auto large_topk =
+                post("/v1/chat/completions",
+                     R"({"model":"opaque","messages":[{"role":"user","content":"hi"}],"temperature":1,"top_k":50})");
+            REQUIRE(large_topk.status == 200);
+            CHECK(backend.last_sampling().top_k == 50);
+            for (auto field : {R"("top_k":-1)", R"("top_k":4294967297)", R"("temperature":2.5)",
                                R"("top_p":"0")", R"("presence_penalty":false)"}) {
                 CAPTURE(field);
                 const auto r =
@@ -2482,6 +2487,15 @@ TEST_CASE("E2E: Observability API (/stats, /v1/system/info, X-NInfer-Metrics, re
     br.max_batch_size     = 8;
     br.max_context_tokens = 4096;
     scfg.boot_report      = br;
+    scfg.eplb_stats_provider = []() noexcept {
+        eplb::EplbRuntimeStats st{};
+        st.steps_observed  = 128U;
+        st.slow_windows    = 1U;
+        st.plans_proposed  = 2U;
+        st.plans_committed = 2U;
+        st.primary_swaps   = 1U;
+        return st;
+    };
 
     serve::ServingRuntime server(scfg, backend, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
     server.start();
@@ -2537,6 +2551,9 @@ TEST_CASE("E2E: Observability API (/stats, /v1/system/info, X-NInfer-Metrics, re
     CHECK(sdoc.root().ptr("/steps/decode/steps").as_u64() > 0U);
     CHECK(sdoc.root().ptr("/steps/decode_by_batch").size() >= 1U);
     CHECK(sdoc.root().ptr("/memory/arena_usable_bytes").as_u64() > 0U);
+    CHECK(sdoc.root().ptr("/eplb/steps_observed").as_u64() == 128U);
+    CHECK(sdoc.root().ptr("/eplb/plans_committed").as_u64() == 2U);
+    CHECK(sdoc.root().ptr("/eplb/primary_swaps").as_u64() == 1U);
 
     // 5. Router GET /stats returns cluster snapshot with registered worker.
     router::RouterServerConfig rcfg;

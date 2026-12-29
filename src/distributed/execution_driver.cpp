@@ -200,7 +200,8 @@ struct StepReplicaKeyHash {
 
 } // namespace
 
-constexpr std::uint32_t kWorkerSpecMagic = 0x4E495753U; // "NIWS"
+constexpr std::uint32_t kWorkerSpecMagic   = 0x4E495753U; // "NIWS"
+constexpr std::uint32_t kWorkerSpecVersion = 1U;
 
 std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec) {
     const auto& o = spec.model_options;
@@ -208,6 +209,7 @@ std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec)
     std::vector<std::byte> buf;
     buf.reserve(512U);
     append_u32(buf, kWorkerSpecMagic);
+    append_u32(buf, kWorkerSpecVersion);
     append_str(buf, spec.log_level);
     append_u32(buf, spec.media_port);
     append_str(buf, o.artifact_path);
@@ -324,6 +326,12 @@ WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes) {
     const std::uint32_t magic = read_u32(bytes, pos);
     if (magic != kWorkerSpecMagic) {
         throw std::runtime_error("WorkerRuntimeSpec: invalid magic");
+    }
+    const std::uint32_t version = read_u32(bytes, pos);
+    if (version != kWorkerSpecVersion) {
+        throw std::runtime_error("WorkerRuntimeSpec: unsupported schema version " +
+                                 std::to_string(version) + " (expected " +
+                                 std::to_string(kWorkerSpecVersion) + ")");
     }
     WorkerRuntimeSpec spec{};
     auto& o                    = spec.model_options;

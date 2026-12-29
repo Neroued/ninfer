@@ -529,6 +529,39 @@ devices = [0]
 
 namespace ninfer::bench {
 
+TEST_CASE("Direct benchmark merges mixed prefill intervals and excludes fallback draft rows") {
+    using enum obs::StepKind;
+    const obs::StepCommitRecord steps[]{
+        {.kind = Prefill, .input_tokens = 16, .submitted_ns = 0, .committed_ns = 4'000'000},
+        {.kind                    = Mixed,
+         .active_rows             = 2,
+         .prefill_rows            = 1,
+         .decode_rows             = 1,
+         .input_tokens            = 9,
+         .committed_decode_tokens = 1,
+         .submitted_ns            = 3'000'000,
+         .committed_ns            = 6'000'000},
+        {.kind                    = SpeculativeVerify,
+         .active_rows             = 4,
+         .decode_rows             = 4,
+         .spec_rows               = 2,
+         .committed_decode_tokens = 7,
+         .drafted_tokens          = 4,
+         .accepted_tokens         = 3,
+         .submitted_ns            = 6'000'000,
+         .committed_ns            = 7'000'000,
+         .pure_decode             = true},
+    };
+    const auto wave = summarize_steps(steps, 4, 24);
+    CHECK(wave.prefill_steps == 2);
+    CHECK(wave.prefill_time_ms == doctest::Approx(6));
+    CHECK(wave.prefill_tokens_per_second.value() == doctest::Approx(4000));
+    CHECK(wave.decode_steps == 2);
+    CHECK(wave.committed_decode_tokens == 8);
+    CHECK(wave.step_latency_samples == 1);
+    CHECK(wave.tokens_per_round.value() == doctest::Approx(2.5));
+}
+
 TEST_CASE("Direct benchmark latency, commit cadence and draft acceptance have distinct samples") {
     using enum obs::StepKind;
     const obs::StepCommitRecord steps[]{
@@ -564,6 +597,7 @@ TEST_CASE("Direct benchmark latency, commit cadence and draft acceptance have di
     CHECK(wave.steady_cadence_ms.value() == doctest::Approx(5));
     CHECK(wave.steady_decode_tokens_per_second.value() == doctest::Approx(600));
     CHECK(wave.speculative_acceptance_rate.value() == doctest::Approx(0.25));
+    CHECK(wave.tokens_per_round.value() == doctest::Approx(1.5));
 
     const auto partial = summarize_steps(std::span(steps).first(5), 2, 32);
     CHECK(partial.step_latency_samples == 1);

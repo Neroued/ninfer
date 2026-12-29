@@ -114,8 +114,8 @@ The record uses the same fields as `/obs/requests`. Read execution counters such
 | `GET /obs/info` | Yes | Yes | Build `version`, model, topology and startup inventory. Serve includes `ranks[]` and capacity. Router lists models and worker summaries from Mux handshakes. |
 | `GET /obs/snapshot` | Yes | Yes | Current state, cumulative counters and `window_10s` rates. `detail=full` is the default. `detail=compact` omits Serve batch and shard arrays or the router’s `pd_bandwidth_matrix`. |
 | `GET /obs/requests` | Yes | Yes | Metadata in `active` and `recent`. Filter by `state` (`all`, `active`, `recent`, `failed`) and `ingress` (`direct`, `mux_unified`, `mux_prefill`, `mux_decode`, `router`). `limit` applies to each list. |
-| `GET /obs/events` | Yes | Yes | Operational SSE. Resume with `Last-Event-ID` or request `replay=N`. Add `heartbeat_ms=1000` for periodic compact `snapshot` events (minimum 500 ms). |
-| `GET /obs/events/recent` | Yes | Yes | JSON event history with `limit` and exclusive `since_seq` filters. |
+| `GET /obs/events` | Yes | Yes | Operational SSE. Resume with `Last-Event-ID` or request `replay=N`. Add `heartbeat_ms=1000` for periodic compact `snapshot` events (minimum 500 ms). With zero or omitted `heartbeat_ms`, only keepalive comments are sent during quiet periods (every 15 seconds by default). |
+| `GET /obs/events/recent` | Yes | Yes | JSON event history with `limit` and exclusive `since_seq` filters. Use the response’s `latest_seq` as the next cursor. |
 | `GET /obs/workers/{id}/info` | No | Yes | Full worker inventory, including all ranks. |
 | `GET /obs/workers/{id}/snapshot` | No | Yes | Serve snapshot for one worker, including step timing, context, graph and EPLB statistics. Supports `detail`. |
 | `GET /obs/workers/{id}/requests` | No | Yes | Worker request ledger with the same query filters. |

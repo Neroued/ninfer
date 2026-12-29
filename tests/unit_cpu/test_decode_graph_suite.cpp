@@ -3,6 +3,9 @@
 
 #include <doctest.h>
 
+#include <barrier>
+#include <thread>
+
 namespace ninfer {
 
 // Link this target with a CPU graph recorder so a replay invokes the original
@@ -72,7 +75,41 @@ TEST_CASE("All warmed decode phases replay across changes to sampling inputs") {
         CHECK_FALSE(suite.run_phase({.phase = phase}, exec, [] { FAIL("unexpected eager call"); }));
     }
     CHECK(output == 3 * static_cast<int>(phases.size()));
+    CHECK(suite.body_misses() == 3);
+    CHECK(suite.head_misses() == 3);
+    CHECK(suite.body_hits() == 3);
+    CHECK(suite.head_hits() == 3);
     CHECK(suite.cold_eager_fallbacks() == 0);
+}
+
+TEST_CASE("Decode counter sampling can overlap capture and replay") {
+    using namespace models::common;
+    DecodeGraphSuite suite;
+    ExecutionView exec;
+    std::barrier start{2};
+    constexpr unsigned rounds = 4096;
+    std::thread writer([&] {
+        start.arrive_and_wait();
+        for (unsigned i = 0; i < rounds; ++i) {
+            suite.run_phase({}, exec, [] {});
+            suite.run_phase({.phase = GraphPhaseKind::SplitHead}, exec, [] {});
+        }
+    });
+    start.arrive_and_wait();
+    std::uint64_t previous = 0;
+    bool monotone          = true;
+    for (unsigned i = 0; i < rounds; ++i) {
+        const auto sampled =
+            suite.body_hits() + suite.head_hits() + suite.body_misses() + suite.head_misses();
+        monotone &= sampled >= previous;
+        previous = sampled;
+    }
+    writer.join();
+    CHECK(monotone);
+    CHECK(suite.body_hits() == rounds - 1);
+    CHECK(suite.head_hits() == rounds - 1);
+    CHECK(suite.body_misses() == 1);
+    CHECK(suite.head_misses() == 1);
 }
 
 TEST_CASE("Eager light heads leave proposal graphs enabled") {

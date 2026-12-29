@@ -135,20 +135,24 @@ RepeatStats summarize_steps(std::span<const obs::StepCommitRecord> records,
         if (rec.timing.present) { any_timing_present = true; }
         const std::uint64_t elapsed_ns =
             (rec.committed_ns >= rec.submitted_ns) ? (rec.committed_ns - rec.submitted_ns) : 0ULL;
-        if (rec.kind == obs::StepKind::Prefill) {
+        if (rec.kind == obs::StepKind::Prefill ||
+            (rec.kind == obs::StepKind::Mixed && rec.prefill_rows)) {
             ++st.prefill_steps;
             if (rec.committed_ns > rec.submitted_ns) {
                 prefill_intervals.emplace_back(rec.submitted_ns, rec.committed_ns);
             }
-            prefill_toks_step += rec.input_tokens;
+            // Mixed input_tokens includes decode work. Use the request counters for those steps.
+            if (rec.kind == obs::StepKind::Prefill) prefill_toks_step += rec.input_tokens;
             last_pure_batch = 0;
             last_pure_ns    = 0;
-        } else {
+        }
+        if (rec.decode_rows || rec.kind != obs::StepKind::Prefill) {
             ++st.decode_steps;
             st.committed_decode_tokens += rec.committed_decode_tokens;
             st.drafted_tokens += rec.drafted_tokens;
             st.accepted_tokens += rec.accepted_tokens;
-            if (rec.kind == obs::StepKind::SpeculativeVerify) { spec_rounds += rec.active_rows; }
+            if (rec.kind == obs::StepKind::SpeculativeVerify || rec.spec_rows)
+                spec_rounds += rec.spec_rows ? rec.spec_rows : rec.active_rows;
 
             if (rec.pure_decode && !rec.preemption_occurred && rec.active_rows == batch_size) {
                 decode_lat_ms.push_back(static_cast<double>(elapsed_ns) / 1.0e6);

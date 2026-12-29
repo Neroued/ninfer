@@ -294,7 +294,7 @@ struct TierCapacity {
     std::size_t avail_bytes             = 0;
     std::uint64_t avail_tokens          = 0;
     std::size_t waterline_gap_bytes     = 0;
-    std::vector<TrackPoolCapacity> tracks;
+    SmallVector<TrackPoolCapacity, 8> tracks;
     StatePoolCapacity state;
 };
 

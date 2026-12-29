@@ -301,6 +301,8 @@ void write_counts(Writer& w, const RequestCountsSnapshot& v, bool router) {
     field(w, "cancelled", v.cancelled);
     field(w, "failed", v.failed);
     field(w, "rejected", v.rejected);
+    field(w, "promoting", v.promoting);
+    field(w, "queued_prefill_tokens", v.queued_prefill_tokens);
     if (router) {
         field(w, "waiting_prefill", v.waiting_prefill);
         field(w, "waiting_import", v.waiting_import);
@@ -310,8 +312,6 @@ void write_counts(Writer& w, const RequestCountsSnapshot& v, bool router) {
     }
     field(w, "prefilling", v.prefilling);
     field(w, "decoding", v.decoding);
-    field(w, "promoting", v.promoting);
-    field(w, "queued_prefill_tokens", v.queued_prefill_tokens);
     object(w, "by_ingress", [&] {
         for (const auto kind : kServeIngresses) {
             const auto& counts = v.by_ingress[static_cast<std::size_t>(kind)];

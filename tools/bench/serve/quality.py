@@ -90,12 +90,10 @@ def audit_stream_result(
 
     token_conservation_ok = True
     if metrics:
-        if preemptions == 0:
-            if prompt_toks != cached_toks + computed_toks:
-                token_conservation_ok = False
-                flags.append("token_conservation_mismatch")
-        elif cached_toks + computed_toks < prompt_toks:
-            token_conservation_ok = False
+        accounted = cached_toks + computed_toks
+        can_recompute = preemptions > 0 or metrics.get("route_mode") == "pd"
+        token_conservation_ok = accounted >= prompt_toks if can_recompute else accounted == prompt_toks
+        if not token_conservation_ok:
             flags.append("token_conservation_mismatch")
         if completion_toks <= 0:
             flags.append("zero_completion_tokens")

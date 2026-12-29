@@ -201,6 +201,7 @@ struct EngineRuntime::Impl {
     std::unique_ptr<TransferDispatchMux> dispatch_mux;
     std::unique_ptr<TransferDispatchMux::View> pd_submitter_view;
     std::unique_ptr<TransferDispatchMux::View> bg_submitter_view;
+    StepObserver* step_observer;
     EngineCore core;
     PdCoordinator pd;
     AsyncBackgroundPlane bg;
@@ -344,6 +345,7 @@ struct EngineRuntime::Impl {
                                          : nullptr),
           bg_submitter_view(dispatch_mux ? std::make_unique<TransferDispatchMux::View>(*dispatch_mux, false)
                                          : nullptr),
+          step_observer(observer),
           core(config.engine, backend, gc, observer, grammar_pool.get()),
           pd(pd_submitter_view.get(), config.pd),
           bg(config.pacer, bg_submitter_view.get(), 1024, config.allow_mock_host_transfers),
@@ -424,6 +426,10 @@ struct EngineRuntime::Impl {
         snap.lifetime_max_pressure_ratio =
             std::max(latest_snapshot.lifetime_max_pressure_ratio,
                      obs::context_pressure_ratio(kv.total_usable_bytes, kv.total_avail_bytes));
+        snap.lifetime_max_host_pressure_ratio =
+            std::max(latest_snapshot.lifetime_max_host_pressure_ratio,
+                     obs::context_pressure_ratio(kv.total_host_usable_bytes,
+                                                 kv.total_host_avail_bytes));
         for (std::size_t i = 0; i < latest_snapshot.context_shards.size(); ++i) {
             const auto& prev = latest_snapshot.context_shards[i];
             auto& shard      = snap.context_shards[i];
@@ -1602,6 +1608,7 @@ struct EngineRuntime::Impl {
                     // so Overlap=1 and speculative steps launch within microseconds of completion.
                     std::this_thread::yield();
                 } else {
+                    if (step_observer) step_observer->on_engine_idle();
                     std::unique_lock lk(wakeup->cmd_mu);
                     wakeup->cmd_cv.wait_for(lk, config.idle_wait, [this]() {
                         return stop_flag.load(std::memory_order_acquire) || wakeup->media_ready ||

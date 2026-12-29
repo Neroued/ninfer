@@ -13,7 +13,7 @@ bool DecodeGraphSuite::run_phase(const DecodeGraphKey& key, const ExecutionView&
     }
     if (const auto it = graphs_.find(key); it != graphs_.end()) {
         it->second.launch(exec);
-        ++(body ? body_hits_ : head_hits_);
+        (body ? body_hits_ : head_hits_).fetch_add(1, std::memory_order_relaxed);
         return false;
     }
     if (frozen_ || (max_entries_ && graphs_.size() >= max_entries_)) {
@@ -25,7 +25,7 @@ bool DecodeGraphSuite::run_phase(const DecodeGraphKey& key, const ExecutionView&
     ExecutionGraph graph;
     graph.capture(exec, fn);
     const auto it = graphs_.emplace(key, std::move(graph)).first;
-    ++(body ? body_misses_ : head_misses_);
+    (body ? body_misses_ : head_misses_).fetch_add(1, std::memory_order_relaxed);
     it->second.launch(exec);
     return true;
 }

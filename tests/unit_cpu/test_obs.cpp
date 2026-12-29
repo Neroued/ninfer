@@ -69,6 +69,33 @@ TEST_CASE("Observation step cadence spans modes, batches and mixed rows exactly 
     CHECK(s.decode_by_batch[1].bucket.busy_cadence_ns == 4);
 }
 
+TEST_CASE("Idle time separates equal decode batches without clearing earlier timing samples") {
+    StepMetricsTable table(2);
+    StepCommitRecord step{.kind         = StepKind::Decode,
+                          .active_rows  = 2,
+                          .decode_rows  = 2,
+                          .submitted_ns = 1'000'000,
+                          .committed_ns = 3'000'000,
+                          .pure_decode  = true};
+    step.timing.present       = true;
+    step.timing.gpu_active_ns = 1'500'000;
+    table.record_commit(step);
+    table.notify_idle();
+    step.submitted_ns += 1'000'000'000;
+    step.committed_ns += 1'000'000'000;
+    table.record_commit(step);
+    const auto s = table.snapshot();
+    CHECK(s.decode.steps == 2);
+    CHECK(s.decode.steady_ns == 0);
+    CHECK(s.decode.busy_cadence_ns == 4'000'000);
+    REQUIRE(s.decode_by_batch.size() == 1);
+    CHECK(s.decode_by_batch.front().bucket.steady_steps == 0);
+    REQUIRE(s.timing);
+    CHECK(s.timing->samples == 2);
+    CHECK(s.timing->total_cadence_ns == 4'000'000);
+    CHECK(s.timing->host_bubble.mean_ms == doctest::Approx(0.5));
+}
+
 TEST_CASE(
     "Timing ring retains the newest 256 samples, per-rank skew and all speculative positions") {
     StepMetricsTable table(2);
@@ -258,6 +285,13 @@ TEST_CASE(
     CHECK(all.front().seq == 9);
     CHECK(all.back().seq == 520);
     CHECK(hub.recent(10, 518).size() == 2);
+    const auto caught_up = hub.recent_snapshot(10, 520);
+    CHECK(caught_up.events.empty());
+    CHECK(caught_up.latest_seq == 520);
+    const auto tail = hub.recent_snapshot(1, 518);
+    REQUIRE(tail.events.size() == 1);
+    CHECK(tail.events.back().seq == tail.latest_seq);
+    CHECK(tail.latest_seq == 520);
     auto fast = hub.subscribe(518);
     REQUIRE(fast);
     std::string frame;
@@ -301,6 +335,8 @@ TEST_CASE("Concurrent event publishers share one sequence and a gap-free replay 
         });
     start.arrive_and_wait();
     const auto replay = hub.subscribe(0, 64);
+    const auto snapshot = hub.recent_snapshot(64);
+    CHECK(snapshot.events.size() == snapshot.latest_seq);
     for (auto& writer : publishers) writer.join();
     REQUIRE(replay);
     const auto recent = hub.recent(64);
@@ -421,11 +457,16 @@ TEST_CASE("Full and compact snapshots share exact math while omitting only expen
     a.device.live_bytes                            = 80;
     a.device.tracks.emplace_back().evictable_pages = 3;
     a.host.state.live_slots                        = 2;
+    a.host.usable_bytes                            = 100;
+    a.host.avail_bytes                             = 20;
     b.replica_id                                   = 1;
     b.device.usable_bytes                          = 300;
     b.device.avail_bytes                           = 250;
     b.device.live_bytes                            = 220;
-    s.context                                      = summarize_context({a, b}, 0.9);
+    b.host.usable_bytes                            = 300;
+    b.host.avail_bytes                             = 280;
+    s.context                                      = summarize_context({a, b}, 0.9, 0.6);
+    CHECK(summarize_context({a, b}).host.lifetime_max_pressure_ratio == doctest::Approx(0.25));
     RouterSnapshot r;
     r.pd_bandwidth_matrix.push_back({"p", "d", 123.4});
     r.workers.emplace_back().mux_rtt_us = 50;
@@ -442,6 +483,8 @@ TEST_CASE("Full and compact snapshots share exact math while omitting only expen
         CHECK(sd.ptr("/context/device/occupancy_ratio").as_f64() == doctest::Approx(0.75));
         CHECK(sd.ptr("/context/device/lifetime_max_pressure_ratio").as_f64() ==
               doctest::Approx(0.9));
+        CHECK(sd.ptr("/context/host/pressure_ratio").as_f64() == doctest::Approx(0.25));
+        CHECK(sd.ptr("/context/host/lifetime_max_pressure_ratio").as_f64() == doctest::Approx(0.6));
         CHECK(sd.ptr("/step_timing/gpu_skew/p95_ms").as_f64() == doctest::Approx(0.75));
         CHECK(sd.ptr("/speculative/per_position/0/position").as_u64() == 15);
         CHECK(sd.ptr("/speculative/per_position/0/acceptance_rate").as_f64() ==

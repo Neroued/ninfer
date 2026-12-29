@@ -299,6 +299,16 @@ def aggregate_quality_outcomes(suites_data: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _missing_batch_bucket(wave: dict[str, Any]) -> bool:
+    # Independent engines have no shared global batch bucket.
+    steps = (wave.get("stats_delta") or {}).get("steps") or {}
+    return (
+        wave.get("status") == "ok"
+        and (wave.get("summary") or {}).get("bucket_match_kind") == "missing"
+        and steps.get("decode_engine_count", 1) <= 1
+    )
+
+
 def collect_anomalies(*, manifest: dict[str, Any], suites_data: dict[str, Any]) -> list[dict[str, str]]:
     """Surfaces structural benchmark anomalies (adaptive K, hit mismatch, missing buckets, throttling)."""
     anomalies: list[dict[str, str]] = []
@@ -339,7 +349,7 @@ def collect_anomalies(*, manifest: dict[str, Any], suites_data: dict[str, Any]) 
         for cl_key, cl_run in (spec_step.get("by_context") or {}).items():
             for w in cl_run.get("waves") or []:
                 s = w.get("summary") or {}
-                if w.get("status") == "ok" and s.get("bucket_match_kind") == "missing":
+                if _missing_batch_bucket(w):
                     anomalies.append(
                         {
                             "code": "BATCH_BUCKET_MISSING",
@@ -395,7 +405,7 @@ def collect_anomalies(*, manifest: dict[str, Any], suites_data: dict[str, Any]) 
             )
         for w in sla_dec.get("waves") or []:
             s = w.get("summary") or {}
-            if w.get("status") == "ok" and s.get("bucket_match_kind") == "missing":
+            if _missing_batch_bucket(w):
                 anomalies.append(
                     {
                         "code": "BATCH_BUCKET_MISSING",

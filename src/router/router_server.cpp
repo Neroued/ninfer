@@ -396,6 +396,7 @@ struct RouterRuntime::Impl {
         std::shared_ptr<obs::EventHub::Subscription> subscription;
         std::uint64_t interval_ns       = 0;
         std::uint64_t next_heartbeat_ns = 0;
+        bool snapshots                  = false;
     };
 
     struct DeliveryEvent {
@@ -1190,6 +1191,12 @@ struct RouterRuntime::Impl {
         push_event(std::move(ev));
     }
 
+    static bool same_endpoint(const router::DiscoveredEndpoint& a,
+                              const router::DiscoveredEndpoint& b) {
+        return a.host == b.host && a.port == b.port && a.model_id == b.model_id &&
+               a.incarnation_epoch == b.incarnation_epoch;
+    }
+
     void connect_worker_now(const router::DiscoveredEndpoint& ep,
                             const router::ReplicaTelemetry& initial) {
         // A new endpoint cannot be selected, even by in-flight retries, before
@@ -1211,11 +1218,7 @@ struct RouterRuntime::Impl {
             std::lock_guard lk(peers_mu);
             const auto it = configured_workers.find(ep.instance_id);
             if (it == configured_workers.end() || peers.contains(ep.instance_id)) return;
-            const auto& current = it->second.ep;
-            if (current.host != ep.host || current.port != ep.port ||
-                current.incarnation_epoch != ep.incarnation_epoch ||
-                current.model_id != ep.model_id)
-                return;
+            if (!same_endpoint(it->second.ep, ep)) return;
             peer->slot_id = replica_router.register_instance(ep, pending);
             peers.emplace(ep.instance_id, peer);
         }
@@ -1250,26 +1253,31 @@ struct RouterRuntime::Impl {
     }
 
     void register_worker(router::DiscoveredEndpoint ep, router::ReplicaTelemetry initial) {
-        (void)remove_worker(ep.instance_id);
-        {
-            std::lock_guard lk(peers_mu);
-            configured_workers[ep.instance_id] = ConfiguredWorker{
-                ep, initial, false, std::max<std::uint32_t>(100U, config.reconnect_base_ms), 0ULL};
-        }
+        ConfiguredWorker replacement{ep, initial, false,
+                                     std::max<std::uint32_t>(100U, config.reconnect_base_ms), 0ULL};
+        (void)remove_worker(ep.instance_id, &replacement);
         connect_worker_now(ep, initial);
     }
 
-    bool remove_worker(std::string_view instance_id) {
+    bool remove_worker(std::string_view instance_id, ConfiguredWorker* replacement = nullptr) {
         std::shared_ptr<WorkerPeer> peer;
         bool removed_cfg = false;
         {
             std::lock_guard lk(peers_mu);
             const std::string key(instance_id);
-            removed_cfg = (configured_workers.erase(key) > 0);
             const auto it = peers.find(key);
             if (it != peers.end()) {
                 peer = it->second;
                 retire_peer_locked(peer);
+            }
+            if (replacement) {
+                // Retirement saves the last live sample. Hello validates its incarnation.
+                auto& current              = configured_workers[key];
+                replacement->last_identity = current.last_identity;
+                replacement->last_rollup   = current.last_rollup;
+                current                    = std::move(*replacement);
+            } else {
+                removed_cfg = configured_workers.erase(key) > 0;
             }
         }
         if (peer) {
@@ -1308,11 +1316,13 @@ struct RouterRuntime::Impl {
             }
             for (const auto& ep : eps) {
                 const auto it = peers.find(ep.instance_id);
-                if (it == peers.end() || it->second->ep.host != ep.host ||
-                    it->second->ep.port != ep.port || it->second->ep.model_id != ep.model_id ||
-                    it->second->ep.incarnation_epoch != ep.incarnation_epoch) {
-                    to_add.push_back(ep);
-                }
+                if (it != peers.end() && same_endpoint(it->second->ep, ep)) continue;
+                // A disconnected worker still owns its reconnect deadline and counter cursor.
+                const auto configured = configured_workers.find(ep.instance_id);
+                if (configured != configured_workers.end() &&
+                    same_endpoint(configured->second.ep, ep))
+                    continue;
+                to_add.push_back(ep);
             }
         }
         for (const auto& id : to_remove) (void)remove_worker(id);
@@ -1598,6 +1608,12 @@ struct RouterRuntime::Impl {
         ledger.upsert_active(r);
     }
 
+    static void update_token_progress(obs::RequestRecord& r, const RoutedRequestSession& s) {
+        r.completion_tokens       = s.completion_toks;
+        r.reasoning_tokens        = s.decoder ? s.decoder->reasoning_tokens() : 0;
+        r.committed_decode_tokens = s.completion_toks ? s.completion_toks - 1U : 0;
+    }
+
     // Rebuild from the current attempt. A retried manifest replaces the old prefill sample.
     static void update_execution(RoutedRequestSession& s) {
         auto& r = s.trace.record;
@@ -1611,9 +1627,7 @@ struct RouterRuntime::Impl {
         const auto& d             = s.end_stats;
         r.prompt_tokens           = s.prompt_tok_n;
         r.cached_prompt_tokens    = s.cached_prompt_tokens;
-        r.completion_tokens       = s.completion_toks;
-        r.reasoning_tokens        = s.decoder ? s.decoder->reasoning_tokens() : 0;
-        r.committed_decode_tokens = s.completion_toks ? s.completion_toks - 1U : 0;
+        update_token_progress(r, s);
         r.queue_ns                = until - s.trace.received_ns - r.preprocess_ns;
         r.replica_id              = s.manifest.src_replica_id;
         r.computed_prefill_tokens = 0;
@@ -1774,10 +1788,12 @@ struct RouterRuntime::Impl {
             s->saw_first_token = true;
             s->trace.record.ttft_ns = steady_now_ns() - s->trace.received_ns;
             ttft_hist.observe_ns(s->trace.record.ttft_ns);
-            ledger.update_active(s->trace.record.request_id,
-                                 [&](auto& r) { r.ttft_ns = s->trace.record.ttft_ns; });
         }
         s->completion_toks += static_cast<std::uint32_t>(count);
+        ledger.update_active(s->trace.record.request_id, [&](auto& r) {
+            r.ttft_ns = s->trace.record.ttft_ns;
+            update_token_progress(r, *s);
+        });
         if (s->creq.sampling.return_logprobs && !logprobs.empty()) {
             for (const auto& tlp : logprobs) {
                 auto entry = materialize_token_logprob(*s->binding->fe, tlp);
@@ -2983,6 +2999,8 @@ struct RouterRuntime::Impl {
             worker.router_prefill_active  = replica.router_prefill_active;
             worker.router_decode_active   = replica.router_decode_active;
             worker.router_leases          = replica.router_leases;
+            snap.requests.promoting += r.promoting_requests;
+            snap.requests.queued_prefill_tokens += t.queued_prefill_tokens;
             totals.device_usable_bytes += r.device_usable_bytes;
             totals.device_live_bytes += r.device_live_bytes;
             totals.device_avail_bytes += r.device_avail_bytes;
@@ -3224,9 +3242,10 @@ struct RouterRuntime::Impl {
         query_params(req.query, [&](auto key, auto value) {
             if (key == "replay")
                 replay = query_number(value);
-            else if (key == "heartbeat_ms")
-                interval = std::max(500U, query_number<std::uint32_t>(value)) * 1'000'000ULL;
-            else
+            else if (key == "heartbeat_ms") {
+                const auto ms = query_number<std::uint32_t>(value);
+                interval      = ms ? std::max(500U, ms) * 1'000'000ULL : 0;
+            } else
                 throw std::invalid_argument("unknown event stream option");
         });
         auto sub = events.subscribe(since, replay);
@@ -3239,8 +3258,9 @@ struct RouterRuntime::Impl {
         stream->set_on_cancel([sub] { sub->close(); });
         DeliveryEvent ev;
         ev.kind       = DeliveryEvent::Kind::Subscribe;
-        ev.subscriber = std::make_unique<EventStream>(
-            EventStream{stream, std::move(sub), interval, steady_now_ns() + interval});
+        const auto period = interval ? interval : 15'000'000'000ULL;
+        ev.subscriber     = std::make_unique<EventStream>(
+            EventStream{stream, std::move(sub), period, steady_now_ns() + period, interval != 0});
         push_event(std::move(ev));
     }
 
@@ -3266,12 +3286,14 @@ struct RouterRuntime::Impl {
                 sub.stream->finish();
                 return true;
             }
-            if (sub.interval_ns && now_ns >= sub.next_heartbeat_ns) {
-                if (heartbeat.empty())
+            if (now_ns >= sub.next_heartbeat_ns) {
+                if (sub.snapshots && heartbeat.empty())
                     heartbeat = "event: snapshot\ndata: " +
                                 obs::encode_router_snapshot_json(router_snapshot(true), true) +
                                 "\n\n";
-                if (sub.stream->try_write_chunk(heartbeat) != net::WriteStatus::Ok) return drop();
+                if (sub.stream->try_write_chunk(sub.snapshots ? heartbeat : ": keepalive\n\n") !=
+                    net::WriteStatus::Ok)
+                    return drop();
                 sub.next_heartbeat_ns = now_ns + sub.interval_ns;
             }
             return false;
@@ -3317,10 +3339,8 @@ struct RouterRuntime::Impl {
             else
                 throw std::invalid_argument("unknown event history option");
         });
-        const auto latest = events.latest_seq();
-        const auto recent = events.recent(limit, since);
-        return obs::encode_events_recent_json(recent, recent.empty() ? latest : recent.back().seq,
-                                              "router");
+        const auto snap = events.recent_snapshot(limit, since);
+        return obs::encode_events_recent_json(snap.events, snap.latest_seq, "router");
     }
 
     void handle_observability(net::HttpRequest req, const HttpApi& api,

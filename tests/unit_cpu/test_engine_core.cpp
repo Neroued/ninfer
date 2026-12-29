@@ -460,6 +460,36 @@ TEST_CASE("Engine validates prompt and imported tokens against the public vocabu
     CHECK_NOTHROW((void)engine.submit(std::move(valid)));
 }
 
+TEST_CASE("Cancellation counts only the prefill chunk already in flight") {
+    EngineConfig cfg;
+    cfg.model_spec.context_schema             = make_kv_only_schema(16, 65536);
+    cfg.model_spec.vocab_size                 = 257;
+    cfg.context_config.device_arena_bytes     = 8ULL << 20;
+    cfg.scheduler.max_prefill_tokens_per_step = 32;
+    MockExecutionBackend backend;
+    backend.hold_completions = true;
+    MetricsObserver observer;
+    EngineCore engine(cfg, backend, nullptr, &observer);
+    RequestSpec req;
+    req.prompt_tokens.assign(96, 7);
+    const auto id = engine.submit(std::move(req));
+    REQUIRE(engine.tick(1'000'000));
+    REQUIRE(backend.pending.size() == 1);
+    REQUIRE(engine.cancel(id));
+    CHECK(engine.stats().computed_prefill_tokens == 0);
+    backend.hold_completions = false;
+    REQUIRE(engine.tick(2'000'000));
+    CHECK(observer.table.snapshot().prefill.input_tokens == 32);
+    CHECK(engine.stats().computed_prefill_tokens == 32);
+    const auto events = engine.poll_events();
+    REQUIRE_FALSE(events.empty());
+    const auto& terminal = events.back();
+    REQUIRE(terminal.finished);
+    CHECK(terminal.finish_reason == FinishReason::Cancelled);
+    REQUIRE(terminal.metrics);
+    CHECK(terminal.metrics->computed_prefill_tokens == 32);
+}
+
 TEST_CASE("Control wire checks the complete checkpoint array before reservation") {
     CollectiveEnvelope env;
     auto& cmd                = env.replica_commands.emplace_back();
@@ -1439,6 +1469,31 @@ TEST_CASE(
     store.complete_demote_to_host(ev.migration_id, {}, /*drop_device=*/true);
     CHECK(store.node_block(pub.node_id, 0, StorageTier::Host).has_value());
     CHECK_FALSE(store.node_block(pub.node_id, 0, StorageTier::Device).has_value());
+}
+
+TEST_CASE("Context tracks stay inline through eight entries and preserve larger schemas") {
+    for (unsigned count : {8U, 9U}) {
+        ContextSchema raw;
+        raw.model_id = "context";
+        for (unsigned i = 0; i < count; ++i)
+            raw.paged_tracks.push_back(
+                {"kv" + std::to_string(i), TrackResidency::DeviceResident, 16, 0, 256, {}, 65536});
+        EngineConfig cfg;
+        cfg.model_spec.context_schema         = compile_schema(raw);
+        cfg.context_config.device_arena_bytes = 32ULL << 20;
+        MockExecutionBackend backend;
+        EngineCore engine(cfg, backend);
+        const auto capacity = engine.context_store(0).capacity();
+        const auto shards   = engine.context_shards();
+        REQUIRE(shards.size() == 1);
+        CHECK(capacity.device.tracks.is_inline() == (count <= 8));
+        CHECK(capacity.host.tracks.is_inline() == (count <= 8));
+        for (const auto* tier : {&shards[0].device, &shards[0].host}) {
+            CHECK(tier->tracks.is_inline() == (count <= 8));
+            REQUIRE(tier->tracks.size() == count);
+            CHECK(tier->tracks.back().track_id == count - 1);
+        }
+    }
 }
 
 TEST_CASE("Context shard separates pinned, evictable, retiring and quarantined pages") {
@@ -2846,6 +2901,15 @@ TEST_CASE("Runtime binds the RT thread once and publishes terminal state before 
     SUBCASE("Queued cancellation before the first tick") { cancel = true; }
     SUBCASE("PD import failure before the first tick") { pd_failure = true; }
     SUBCASE("Normal completion after prefill") {}
+    SUBCASE("Host pressure retains its peak after releasing the last request") {
+        ContextSchema schema;
+        schema.model_id     = "tiered";
+        schema.paged_tracks = {{"device", TrackResidency::DeviceResident, 16, 0, 256, {}, 4096},
+                               {"host", TrackResidency::HostDirect, 16, 0, 256, {}, 65536}};
+        cfg.engine.model_spec.context_schema       = compile_schema(schema);
+        cfg.engine.context_config.host_arena_bytes = 8ULL << 20;
+        cfg.allow_mock_host_transfers              = true;
+    }
     std::promise<std::pair<RequestDeltaEvent, EngineRuntimeSnapshot>> result;
     auto future = result.get_future();
     EngineRuntime rt(cfg, backend);
@@ -2883,6 +2947,11 @@ TEST_CASE("Runtime binds the RT thread once and publishes terminal state before 
     CHECK(snapshot.drained);
     CHECK(snapshot.engine_stats.active_requests == 0U);
     CHECK(snapshot.engine_stats.queued_requests == 0U);
+    if (cfg.engine.context_config.host_arena_bytes) {
+        REQUIRE(snapshot.context_shards.size() == 1);
+        CHECK(snapshot.context_shards[0].host.pressure_ratio() == doctest::Approx(0));
+        CHECK(snapshot.lifetime_max_host_pressure_ratio == doctest::Approx(1.0 / 128));
+    }
 }
 
 TEST_CASE("EngineRuntime provides thread-safe concurrent submit, cancel, snapshot, and refit with 0 races") {
@@ -5273,6 +5342,11 @@ TEST_CASE("PP Prefill dual-frontier: single-req P+1 fill, focused c4 handoff, ad
         }
         CHECK(cancel_events == 1);
         CHECK(backend.submitted_envelopes.size() == 3U);
+        std::uint64_t submitted = 0;
+        for (const auto& env : backend.submitted_envelopes)
+            for (const auto& cmd : env.replica_commands)
+                for (const auto& work : cmd.work) submitted += work.token_count;
+        CHECK(engine.stats().computed_prefill_tokens == submitted);
         CHECK(engine.context_store(0).sequence_count() == 0U);
     }
 

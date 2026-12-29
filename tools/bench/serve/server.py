@@ -417,6 +417,7 @@ def compute_stats_delta(before: dict[str, Any], after: dict[str, Any]) -> dict[s
         },
         "steps": {
             **{kind: _step_summary(counts) for kind, counts in buckets.items()},
+            "decode_engine_count": len(decode_engines),
             "decode_by_batch": by_batch,
         },
         "lifetime_max_pressure_ratio": max(peaks) if None not in peaks else None,

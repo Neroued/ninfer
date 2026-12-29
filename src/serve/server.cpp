@@ -272,6 +272,8 @@ struct ServeStepObserver final : public engine::StepObserver {
         table.record_commit(record);
     }
 
+    void on_engine_idle() noexcept override { table.notify_idle(); }
+
     void on_step_timing_changed(bool) override { table.clear_timing_window(); }
 
     void on_preempt(model::RequestId, std::uint32_t) override { table.notify_preemption(); }
@@ -1022,7 +1024,8 @@ struct ServingRuntime::Impl {
         s.steps = step_observer.table.snapshot();
         if (!rt.step_timing_enabled) s.steps.timing.reset();
         s.context =
-            obs::summarize_context(std::move(rt.context_shards), rt.lifetime_max_pressure_ratio);
+            obs::summarize_context(std::move(rt.context_shards), rt.lifetime_max_pressure_ratio,
+                                   rt.lifetime_max_host_pressure_ratio);
         s.host_cache   = {e.host_demotions_started,
                           e.host_demotions_completed,
                           e.host_promotions_started,
@@ -1128,10 +1131,10 @@ struct ServingRuntime::Impl {
                 return {q.query_id, 200, obs::encode_requests_ledger_json(rows)};
             }
             case QueryKind::EventsRecent: {
-                const auto events = event_hub.recent(unsigned_arg(arg("limit"), 64),
-                                                     unsigned_arg(arg("since_seq"), 0));
+                const auto snap = event_hub.recent_snapshot(unsigned_arg(arg("limit"), 64),
+                                                            unsigned_arg(arg("since_seq"), 0));
                 return {q.query_id, 200,
-                        obs::encode_events_recent_json(events, event_hub.latest_seq(), "serve")};
+                        obs::encode_events_recent_json(snap.events, snap.latest_seq, "serve")};
             }
             }
             return query_error(q.query_id, 400, "unknown query");
@@ -1205,19 +1208,23 @@ struct ServingRuntime::Impl {
 
     void drain_events(std::uint64_t now) {
         std::string heartbeat;
+        const auto keepalive_ms =
+            config.sse_heartbeat_interval_ms ? config.sse_heartbeat_interval_ms : 15'000U;
         std::erase_if(event_streams, [&](EventStream& writer) {
             auto& [sub, stream, interval, last] = writer;
             bool ok                             = !stream->is_cancelled();
             std::string frame;
             while (ok && sub->try_pop(frame))
                 ok = stream->try_write_chunk(std::move(frame)) == net::WriteStatus::Ok;
-            if (ok && !sub->closed() && interval && elapsed(last, now) >= interval) {
-                if (heartbeat.empty())
+            const auto period = interval ? interval : keepalive_ms * 1'000'000ULL;
+            if (ok && !sub->closed() && elapsed(last, now) >= period) {
+                if (interval && heartbeat.empty())
                     heartbeat =
                         "event: snapshot\ndata: " +
                         obs::encode_serve_snapshot_json(snapshot(engine_rt.snapshot()), true) +
                         "\n\n";
-                ok   = stream->try_write_chunk(heartbeat) == net::WriteStatus::Ok;
+                ok = stream->try_write_chunk(interval ? heartbeat : ": keepalive\n\n") ==
+                     net::WriteStatus::Ok;
                 last = now;
             }
             if (!ok || sub->closed()) {

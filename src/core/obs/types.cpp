@@ -230,7 +230,8 @@ StepTimingSummary summarize_step_timings(std::span<const StepCommitRecord> recor
 }
 
 ContextSnapshot summarize_context(std::vector<ContextShardSnapshot> shards,
-                                  double lifetime_max_pressure_ratio) {
+                                  double lifetime_max_pressure_ratio,
+                                  double lifetime_max_host_pressure_ratio) {
     ContextSnapshot result;
     result.shards  = std::move(shards);
     auto aggregate = [&](ContextTierSnapshot ContextShardSnapshot::*tier,
@@ -259,12 +260,13 @@ ContextSnapshot summarize_context(std::vector<ContextShardSnapshot> shards,
             dst.waterline_gap_bytes += src.waterline_gap_bytes;
             dst.host_direct_avail_bytes += src.host_direct_avail_bytes;
         }
-        dst.lifetime_max_pressure_ratio = dst.pressure_ratio();
     };
     aggregate(&ContextShardSnapshot::device, result.device);
     aggregate(&ContextShardSnapshot::host, result.host);
     result.device.lifetime_max_pressure_ratio =
         std::max(result.device.pressure_ratio(), lifetime_max_pressure_ratio);
+    result.host.lifetime_max_pressure_ratio =
+        std::max(result.host.pressure_ratio(), lifetime_max_host_pressure_ratio);
     return result;
 }
 

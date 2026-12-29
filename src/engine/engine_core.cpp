@@ -1199,6 +1199,12 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
                     }
                 }
 
+                // A cancelled pipeline can still retire successful prefill chunks.
+                if (w.kind == model::SequenceWorkKind::Prefill && !retiring && out.ok()) {
+                    stats.computed_prefill_tokens += w.token_count;
+                    req.computed_prefill_tokens += w.token_count;
+                }
+
                 if (req.phase == RequestPhase::Completed || req.phase == RequestPhase::Cancelled ||
                     req.phase == RequestPhase::Failed) {
                     if (req.in_flight_count == 0) {
@@ -1242,8 +1248,6 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
 
                 // Branch strictly on per-sequence SequenceWorkKind (supports MixedPacked!).
                 if (w.kind == model::SequenceWorkKind::Prefill) {
-                    stats.computed_prefill_tokens += w.token_count;
-                    req.computed_prefill_tokens += w.token_count;
                     if (req.replay_tokens_pending > 0) {
                         // E6: ExactBoundedReplay suffix step reconstructs state against bound KV.
                         req.replay_tokens_pending =
@@ -3330,6 +3334,7 @@ KvPressureSummary EngineCore::kv_pressure(std::vector<obs::ContextShardSnapshot>
             out.total_avail_bytes += cap.avail_bytes;
             out.total_evictable_bytes += cap.evictable_bytes;
             out.total_retiring_bytes += cap.retiring_bytes;
+            out.total_host_usable_bytes += tiered.host.usable_bytes;
             out.total_host_avail_bytes += tiered.host.avail_bytes;
             if (shard->schema().has_host_direct_tracks) {
                 out.total_host_direct_avail_bytes += tiered.host.avail_bytes;

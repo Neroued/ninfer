@@ -36,7 +36,8 @@ struct EngineRuntimeSnapshot {
     EngineStats engine_stats{};
     KvPressureSummary kv_pressure{};
     std::vector<obs::ContextShardSnapshot> context_shards{};
-    double lifetime_max_pressure_ratio = 0.0;
+    double lifetime_max_pressure_ratio      = 0.0;
+    double lifetime_max_host_pressure_ratio = 0.0;
     obs::PacerStats pacer_stats{};
     bool step_timing_enabled = false;
     PdStats pd_stats{};

@@ -23,6 +23,7 @@ public:
 
     void record_commit(const StepCommitRecord& record) noexcept;
     void notify_preemption() noexcept;
+    void notify_idle() noexcept;
     void clear_timing_window() noexcept;
     [[nodiscard]] StepMetricsSnapshot snapshot() const;
 
@@ -133,6 +134,11 @@ private:
     std::size_t head_ = 0, count_ = 0;
 };
 
+struct RecentEvents {
+    std::vector<ObsEvent> events;
+    std::uint64_t latest_seq = 0;
+};
+
 class EventHub {
     struct Journal;
 public:
@@ -162,8 +168,12 @@ public:
     // With a resume ID and no explicit limit, replay up to one queue of newer events.
     [[nodiscard]] std::shared_ptr<Subscription> subscribe(std::uint64_t last_event_id = 0,
                                                           std::size_t replay_limit    = 0);
+    [[nodiscard]] RecentEvents recent_snapshot(std::size_t limit, std::uint64_t since = 0) const;
+
     [[nodiscard]] std::vector<ObsEvent> recent(std::size_t limit       = 64,
-                                               std::uint64_t since_seq = 0) const;
+                                               std::uint64_t since_seq = 0) const {
+        return recent_snapshot(limit, since_seq).events;
+    }
 
     [[nodiscard]] std::uint64_t latest_seq() const noexcept;
 

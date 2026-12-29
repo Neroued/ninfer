@@ -2,6 +2,7 @@
 
 #include "ninfer/core/graph.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -79,13 +80,21 @@ public:
 
     [[nodiscard]] std::uint64_t evictions() const noexcept { return 0; }
 
-    [[nodiscard]] std::uint64_t body_hits() const noexcept { return body_hits_; }
+    [[nodiscard]] std::uint64_t body_hits() const noexcept {
+        return body_hits_.load(std::memory_order_relaxed);
+    }
 
-    [[nodiscard]] std::uint64_t body_misses() const noexcept { return body_misses_; }
+    [[nodiscard]] std::uint64_t body_misses() const noexcept {
+        return body_misses_.load(std::memory_order_relaxed);
+    }
 
-    [[nodiscard]] std::uint64_t head_hits() const noexcept { return head_hits_; }
+    [[nodiscard]] std::uint64_t head_hits() const noexcept {
+        return head_hits_.load(std::memory_order_relaxed);
+    }
 
-    [[nodiscard]] std::uint64_t head_misses() const noexcept { return head_misses_; }
+    [[nodiscard]] std::uint64_t head_misses() const noexcept {
+        return head_misses_.load(std::memory_order_relaxed);
+    }
 
 private:
     static bool is_body_phase(GraphPhaseKind phase) noexcept {
@@ -98,10 +107,10 @@ private:
     bool frozen_                        = false;
     std::size_t max_entries_            = 0;
     std::uint64_t cold_eager_fallbacks_ = 0;
-    std::uint64_t body_hits_            = 0;
-    std::uint64_t body_misses_          = 0;
-    std::uint64_t head_hits_            = 0;
-    std::uint64_t head_misses_          = 0;
+    std::atomic<std::uint64_t> body_hits_{0};
+    std::atomic<std::uint64_t> body_misses_{0};
+    std::atomic<std::uint64_t> head_hits_{0};
+    std::atomic<std::uint64_t> head_misses_{0};
 };
 
 } // namespace ninfer::models::common

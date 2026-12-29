@@ -159,6 +159,47 @@ struct Cluster {
     }
 };
 
+TEST_CASE("Live EPLB samples keep completed steps and synchronous windows together") {
+    EplbRuntimeConfig cfg;
+    cfg.config.enable_calibration  = false;
+    cfg.config.fast_window_steps   = 4;
+    cfg.config.slow_window_steps   = 4;
+    cfg.config.window_token_budget = 0;
+    EplbRuntime rt(cfg, nullptr, nullptr);
+    CHECK(rt.stats().last_drift_cosine == doctest::Approx(1.0));
+    EplbLayerRegistration layer;
+    layer.signature.global_experts = 8;
+    layer.signature.top_k          = 1;
+    (void)rt.register_layer(layer);
+    rt.finalize_and_calibrate();
+
+    std::barrier start{3};
+    std::atomic<bool> done{false}, inconsistent{false};
+    auto read = [&] {
+        start.arrive_and_wait();
+        std::uint64_t previous = 0;
+        do {
+            const auto s = rt.stats();
+            if (s.steps_observed < previous || s.slow_windows != s.steps_observed / 4)
+                inconsistent = true;
+            previous = s.steps_observed;
+        } while (!done.load());
+    };
+    std::thread a(read), b(read);
+    start.arrive_and_wait();
+    constexpr U32 steps = 16'384;
+    for (U32 step = 1; step <= steps; ++step) {
+        rt.on_step_begin(step, 1, {});
+        (void)rt.on_step_end(step);
+    }
+    done = true;
+    a.join();
+    b.join();
+    CHECK_FALSE(inconsistent.load());
+    CHECK(rt.stats().steps_observed == steps);
+    CHECK(rt.stats().slow_windows == steps / 4);
+}
+
 TEST_CASE("EPLB all-rank lockstep defers slow peers without blocking forward steps") {
     for (int stall : {0, 5}) {
         Cluster c;

@@ -158,6 +158,11 @@ StepMetricsTable::~StepMetricsTable() = default;
 
 void StepMetricsTable::notify_preemption() noexcept { storage_->preempted = true; }
 
+void StepMetricsTable::notify_idle() noexcept {
+    storage_->last_pure_batch       = 0;
+    storage_->timings.previous_done = 0;
+}
+
 void StepMetricsTable::clear_timing_window() noexcept {
     auto& s         = *storage_;
     const auto next = s.begin_write();
@@ -485,14 +490,15 @@ std::shared_ptr<EventHub::Subscription> EventHub::subscribe(std::uint64_t last_i
     return {};
 }
 
-std::vector<ObsEvent> EventHub::recent(std::size_t limit, std::uint64_t since) const {
+RecentEvents EventHub::recent_snapshot(std::size_t limit, std::uint64_t since) const {
     const auto view = journal_->current.load();
-    if (view->latest <= since) return {};
+    RecentEvents result;
+    result.latest_seq = view->latest;
+    if (view->latest <= since) return result;
     const auto count = std::min<std::size_t>({view->latest - since, limit, kCapacity});
-    std::vector<ObsEvent> result;
-    result.reserve(count);
+    result.events.reserve(count);
     for (auto i = view->latest - count; i < view->latest; ++i)
-        result.push_back(view->at(i + 1).event);
+        result.events.push_back(view->at(i + 1).event);
     return result;
 }
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/core/small_vector.h"
 #include "ninfer/types.h"
 #include "ninfer/version.h"
 
@@ -474,7 +475,7 @@ struct ContextTierSnapshot {
     double lifetime_max_pressure_ratio    = 0.0;
     std::uint32_t bottleneck_replica_id   = 0;
     std::uint64_t min_avail_tokens        = 0;
-    std::vector<ContextTrackSnapshot> tracks{};
+    SmallVector<ContextTrackSnapshot, 8> tracks{};
     ContextStatePoolSnapshot state{};
 
     [[nodiscard]] double pressure_ratio() const noexcept {
@@ -501,10 +502,11 @@ struct ContextSnapshot {
 };
 
 // Aggregates bytes before deriving ratios, retaining bottleneck and low-water metadata separately.
-// Pass the runtime's peak over aggregate device samples. Shard peaks can occur
-// at different instants, so they cannot be summed or averaged to recover this value.
+// Pass the runtime's aggregate peaks for each tier. Individual shard peaks can occur
+// at different instants, so they cannot be summed or averaged to recover these values.
 [[nodiscard]] ContextSnapshot summarize_context(std::vector<ContextShardSnapshot> shards,
-                                                double lifetime_max_pressure_ratio = 0.0);
+                                                double lifetime_max_pressure_ratio      = 0.0,
+                                                double lifetime_max_host_pressure_ratio = 0.0);
 
 enum class IngressKind : std::uint8_t { Direct, MuxPrefill, MuxDecode, MuxUnified, Router };
 inline constexpr std::array kServeIngresses{IngressKind::Direct, IngressKind::MuxPrefill,

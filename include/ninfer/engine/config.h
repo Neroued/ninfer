@@ -268,6 +268,7 @@ struct KvPressureSummary {
     std::size_t total_avail_bytes       = 0;
     std::size_t total_evictable_bytes         = 0;
     std::size_t total_retiring_bytes          = 0;
+    std::size_t total_host_usable_bytes       = 0;
     std::size_t total_host_avail_bytes        = 0;
     std::size_t total_host_direct_avail_bytes = 0;
 };
@@ -319,6 +320,8 @@ public:
     virtual void on_step_completed(const model::StepOutcome& outcome) { (void)outcome; }
 
     virtual void on_step_committed(const obs::StepCommitRecord& record) { (void)record; }
+
+    virtual void on_engine_idle() noexcept {}
 
     // Runs on the commit thread, so observers can reset their timing window safely.
     virtual void on_step_timing_changed(bool enabled) { (void)enabled; }

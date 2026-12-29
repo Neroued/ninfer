@@ -182,14 +182,18 @@ public:
         server_.start();
     }
 
-    void connect(RouterRuntime& router, std::uint32_t concurrency = 32) const {
+    router::DiscoveredEndpoint endpoint() const {
         router::DiscoveredEndpoint ep;
         ep.instance_id = hello_.instance_id;
         ep.port        = server_.port();
         ep.role        = hello_.role;
         ep.model_id    = hello_.model_id;
+        return ep;
+    }
+
+    void connect(RouterRuntime& router, std::uint32_t concurrency = 32) const {
         router.register_worker(
-            ep, {.max_prefill_concurrency = concurrency, .device_avail_bytes = 1ULL << 30});
+            endpoint(), {.max_prefill_concurrency = concurrency, .device_avail_bytes = 1ULL << 30});
     }
 
     void disconnect() {
@@ -218,6 +222,7 @@ public:
         delta.telemetry.sample_seq           = seq;
         delta.telemetry.healthy              = healthy;
         delta.telemetry.active_requests      = 3;
+        delta.telemetry.queued_prefill_tokens = 17;
         delta.telemetry.active_export_leases = 2;
         delta.telemetry.decode_step_ms       = 5.5;
         delta.telemetry.device_avail_bytes   = 1ULL << 30;
@@ -235,6 +240,7 @@ public:
         r.graph_body_misses                  = 1;
         r.prefilling_requests                = 1;
         r.decoding_requests                  = 2;
+        r.promoting_requests                  = 1;
         send(0, MuxTag::TelemetryDelta, serve::encode_mux_telemetry(delta));
     }
 
@@ -429,6 +435,15 @@ TEST_CASE("Router assembles cluster metrics and exact import latency for JSON an
             CHECK(recent.ptr("/recent/0/timings_ms/pd_transfer").as_f64() ==
                   doctest::Approx(ms.at("pd_transfer").as_f64()));
         }
+        if (split) {
+            prefill.telemetry(1, 10);
+            worker.telemetry(1, 20);
+            REQUIRE(eventually([&] {
+                const auto s = snapshot(router);
+                return s.ptr("/requests/promoting").as_u64() == 2 &&
+                       s.ptr("/requests/queued_prefill_tokens").as_u64() == 34;
+            }));
+        }
         const auto snap = snapshot(router);
         CHECK(snap.ptr("/pd_bandwidth_matrix").size() == (split ? 1 : 0));
         CHECK(snap.ptr("/requests/completed").as_u64() == 2);
@@ -441,6 +456,35 @@ TEST_CASE("Router assembles cluster metrics and exact import latency for JSON an
         CHECK(metrics.find(split ? "ninfer_pd_transfer_seconds_count 2\n"
                                  : "ninfer_pd_transfer_seconds_count 0\n") != metrics.npos);
     }
+}
+
+TEST_CASE("Router reports each streaming token chunk before the worker finishes") {
+    Worker worker;
+    RouterRuntime router(test_config());
+    router.start();
+    worker.connect(router);
+    REQUIRE(eventually([&] { return router.ready(); }));
+    Client client(router, "/v1/completions", stream_request, metrics_header);
+    const auto id = worker.next(MuxTag::UnifiedRequest).header.stream_id;
+    double ttft   = 0;
+    for (unsigned count : {1U, 3U}) {
+        serve::MuxTokenChunk chunk;
+        chunk.tokens.assign(count == 1 ? 1 : 2, 'X');
+        worker.send(id, MuxTag::TokenChunk, serve::encode_mux_token_chunk(chunk));
+        REQUIRE(eventually([&] {
+            const auto active = Client(router, "/obs/requests?state=active").json_body();
+            return active.ptr("/active/0/completion_tokens").as_u64() == count;
+        }));
+        const auto active = Client(router, "/obs/requests?state=active").json_body();
+        CHECK(active.ptr("/active/0/committed_decode_tokens").as_u64() == count - 1);
+        CHECK(active.ptr("/active/0/reasoning_tokens").as_u64() == 0);
+        const auto first = active.ptr("/active/0/timings_ms/ttft").as_f64();
+        CHECK(first > 0);
+        if (count == 1) ttft = first;
+        CHECK(first == doctest::Approx(ttft));
+    }
+    worker.send(id, MuxTag::StreamEnd, serve::encode_mux_stream_end({"stop", 3, 3, 0}));
+    CHECK(completion(client, true).ptr("/ninfer_metrics/completion_tokens").as_u64() == 3);
 }
 
 TEST_CASE("Router counts successful, failed, cancelled and rejected requests once") {
@@ -562,12 +606,16 @@ TEST_CASE("Router cluster inventory, reordered rollups, live gauges, histograms 
     CHECK(snap.ptr("/workers/0/mux_sessions_alive").as_u64() == 1);
     CHECK(snap.ptr("/workers/0/graph_hit_rate").as_f64() == doctest::Approx(0.9));
     CHECK(snap.ptr("/workers/0/decoding_requests").as_u64() == 2);
+    CHECK(snap.ptr("/requests/promoting").as_u64() == 1);
+    CHECK(snap.ptr("/requests/queued_prefill_tokens").as_u64() == 17);
     CHECK(snap.ptr("/pd_bandwidth_matrix").is_array());
     const auto compact = Client(router, "/obs/snapshot?detail=compact").json_body();
     CHECK_FALSE(compact.root().contains("pd_bandwidth_matrix"));
     const auto metrics = Client(router, "/metrics").body();
     CHECK(metrics.find("healthy=") == metrics.npos);
     CHECK(metrics.find("draining=") == metrics.npos);
+    CHECK(metrics.find("ninfer_requests_promoting 1\n") != metrics.npos);
+    CHECK(metrics.find("ninfer_queued_prefill_tokens 17\n") != metrics.npos);
     for (const auto name : {"up", "active_requests", "export_leases", "kv_pressure_ratio",
                             "decode_step_seconds", "mux_rtt_seconds"})
         CHECK(metrics.find(std::string("ninfer_worker_") + name +
@@ -592,6 +640,8 @@ TEST_CASE("Router cluster inventory, reordered rollups, live gauges, histograms 
     const auto offline = snapshot(router);
     CHECK(offline.ptr("/cluster_totals/computed_prefill_tokens").as_u64() == 125);
     CHECK(offline.ptr("/cluster_totals/device_live_bytes").as_u64() == 0);
+    CHECK(offline.ptr("/requests/promoting").as_u64() == 0);
+    CHECK(offline.ptr("/requests/queued_prefill_tokens").as_u64() == 0);
     CHECK_FALSE(offline.ptr("/workers/0/healthy").as_bool());
     CHECK(Client(router, "/obs/events/recent").body().find("worker_health_changed") !=
           std::string::npos);
@@ -602,29 +652,51 @@ TEST_CASE("Router cluster inventory, reordered rollups, live gauges, histograms 
     CHECK(router.shutdown_summary().computed_prefill_tokens == 125);
 }
 
-TEST_CASE("Reconnecting to the same worker contributes only newly computed tokens") {
+TEST_CASE("Discovery refresh preserves reconnect backoff and the worker counter baseline") {
     Worker worker;
     auto config              = test_config();
-    config.reconnect_base_ms = 100;
+    config.reconnect_base_ms = 500;
     RouterRuntime router(config);
     router.start();
-    worker.connect(router);
+    auto discovery = std::make_shared<router::StaticDiscoveryProvider>();
+    router.attach_discovery(discovery);
+    discovery->upsert(worker.endpoint());
     REQUIRE(eventually([&] { return router.ready(); }));
     worker.telemetry(1, 500);
     REQUIRE(eventually([&] {
         return snapshot(router).ptr("/cluster_totals/computed_prefill_tokens").as_u64() == 500;
     }));
+    const auto before_disconnect = std::chrono::steady_clock::now();
     worker.disconnect();
     REQUIRE(eventually([&] {
-        const auto snap = snapshot(router);
-        return snap.ptr("/requests/mux_errors").as_u64() > 0 && router.ready();
+        return snapshot(router).ptr("/requests/mux_errors").as_u64() > 0 && !router.ready();
     }));
+    discovery->upsert(worker.endpoint());
+    REQUIRE(eventually([&] { return router.ready(); }));
+    CHECK(std::chrono::steady_clock::now() - before_disconnect >= 500ms);
     // A reconnect can receive the unsequenced bootstrap sample before the next live one.
     worker.telemetry(0, 0);
     worker.telemetry(2, 510);
     REQUIRE(eventually([&] {
         return snapshot(router).ptr("/cluster_totals/computed_prefill_tokens").as_u64() == 510;
     }));
+
+    // Re-register a live worker without changing its Hello identity.
+    worker.connect(router);
+    REQUIRE(eventually([&] { return router.ready(); }));
+    worker.telemetry(3, 520);
+    REQUIRE(eventually([&] {
+        const auto snap = snapshot(router);
+        const auto win  = snap.ptr("/window_10s");
+        return snap.ptr("/cluster_totals/computed_prefill_tokens").as_u64() == 520 &&
+               win.at("prefill_tokens_per_second").as_f64() * win.at("window_seconds").as_f64() ==
+                   doctest::Approx(20);
+    }));
+    const auto snap = snapshot(router);
+    CHECK(snap.ptr("/cluster_totals/committed_decode_tokens").as_u64() == 260);
+    CHECK(snap.ptr("/window_10s/decode_tokens_per_second").as_f64() *
+              snap.ptr("/window_10s/window_seconds").as_f64() ==
+          doctest::Approx(10));
 }
 
 TEST_CASE(
@@ -632,7 +704,7 @@ TEST_CASE(
     Worker worker;
     RouterRuntime router(test_config());
     router.start();
-    Client live(router, "/obs/events");
+    Client live(router, "/obs/events?heartbeat_ms=0");
     REQUIRE(live.status() == 200);
     worker.connect(router);
     REQUIRE(eventually([&] { return router.ready(); }));

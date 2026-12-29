@@ -27,7 +27,12 @@ from tools.bench.serve.server import (
     compute_stats_delta,
     resolve_batch_bucket,
 )
-from tools.bench.serve.suites_common import _build_record, _capacity_limits, _topology_dims
+from tools.bench.serve.suites_common import (
+    _build_record,
+    _capacity_limits,
+    _topology_dims,
+    collect_anomalies,
+)
 from tools.bench.serve.suites_workstation import compute_step_overhead_comparison
 
 
@@ -640,7 +645,11 @@ class ServeBenchUnitTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record["speculative"]["fallback_steps"], 3)
         self.assertEqual(record["speculative"]["acceptance_rate"], 0.6)
         self.assertEqual(record["speculative"]["tokens_per_round"], 2.5)
-        result.ninfer_metrics["preemptions"] = 0
+        result.ninfer_metrics.update(preemptions=0, route_mode="direct")
+        self.assertIn("token_conservation_mismatch", audit_stream_result(result)["flags"])
+        result.ninfer_metrics.update(route_mode="pd", computed_prefill_tokens=61)
+        self.assertNotIn("token_conservation_mismatch", audit_stream_result(result)["flags"])
+        result.ninfer_metrics["computed_prefill_tokens"] = 59
         self.assertIn("token_conservation_mismatch", audit_stream_result(result)["flags"])
 
     async def test_router_drill_down_measures_steps_before_delayed_rollup(self) -> None:
@@ -705,7 +714,24 @@ class ServeBenchUnitTests(unittest.IsolatedAsyncioTestCase):
             {"worker_snapshots": {"a": worker, "b": worker}},
         )
         self.assertEqual(delta["totals"]["committed_decode_tokens"], 20)
+        self.assertEqual(delta["steps"]["decode_engine_count"], 2)
         self.assertEqual(resolve_batch_bucket(delta, 2)[2], "missing")
+        single = compute_stats_delta(
+            {"worker_snapshots": {"p": {}, "d": {}}},
+            {"worker_snapshots": {"p": {"instance": {"role": "prefill"}}, "d": worker}},
+        )
+        self.assertEqual(single["steps"]["decode_engine_count"], 1)
+        for stats, expected in ((delta, 0), (single, 2)):
+            wave = {
+                "status": "ok", "concurrency": 4, "stats_delta": stats,
+                "summary": {"bucket_match_kind": resolve_batch_bucket(stats, 4)[2]},
+            }
+            suites = {
+                "step": {"spec": {"by_context": {"1024": {"waves": [wave]}}}},
+                "sla_decode": {"waves": [wave]},
+            }
+            alerts = collect_anomalies(manifest={}, suites_data=suites)
+            self.assertEqual([a["code"] for a in alerts], ["BATCH_BUCKET_MISSING"] * expected)
         with self.assertRaisesRegex(RuntimeError, "membership"):
             compute_stats_delta({"worker_snapshots": {"a": worker}}, {"worker_snapshots": {"b": worker}})
         with self.assertRaisesRegex(RuntimeError, "reset"):

@@ -245,7 +245,24 @@ struct EplbRuntime::Impl {
     std::optional<EplbMigrationPlan> pending;
     bool failed = false, ready = false, finalized = false;
     std::uint64_t next_id = 1;
+    // Engine thread only. Publish the twelve counters and two doubles as atomic words.
     EplbRuntimeStats stats;
+    using StatsWords = std::array<std::uint64_t, 14>;
+    static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+    std::atomic<std::uint64_t> stats_seq{0};
+    std::array<std::atomic<std::uint64_t>, 14> published_stats{};
+
+    void publish_stats() noexcept {
+        const auto words = std::bit_cast<StatsWords>(stats);
+        const auto seq   = stats_seq.load(std::memory_order_relaxed);
+        stats_seq.store(seq + 1, std::memory_order_release);
+        // If a reader sees any new word, its acquire fence must also see the odd marker.
+        std::atomic_thread_fence(std::memory_order_release);
+        for (std::size_t i = 0; i < words.size(); ++i)
+            published_stats[i].store(words[i], std::memory_order_relaxed);
+        stats_seq.store(seq + 2, std::memory_order_release);
+    }
+
     // Rank-0 asynchronous CPU planner thread (GPU runtime only) keeps 48+ layer
     // planning completely off the step dispatch critical path.
     std::mutex plan_mu;
@@ -314,6 +331,7 @@ struct EplbRuntime::Impl {
 #else
         if (ctx) throw std::invalid_argument("GPU EPLB requires GPU build");
 #endif
+        publish_stats();
     }
 
     ExecutionView execution(const ExecutionView* exec) const {
@@ -446,6 +464,7 @@ struct EplbRuntime::Impl {
         retire(exec);
         stats.steps_observed = stats.fast_drifts = stats.slow_windows = 0;
         stats.last_drift_cosine                                       = 1;
+        publish_stats();
     }
 
     void collect(ExecutionView exec, U32 slot = 0U) {
@@ -701,6 +720,7 @@ struct EplbRuntime::Impl {
             if (channel) channel->abort_plan(d.abort_plan_id);
             pending.reset();
             ++stats.plans_aborted;
+            publish_stats();
         } else if (d.commit_plan_id) {
             if (!pending || pending->plan_id != d.commit_plan_id || failed || !ready)
                 throw std::logic_error("Unexpected EPLB commit");
@@ -728,6 +748,7 @@ struct EplbRuntime::Impl {
             const auto committed_gain  = pending->expected_gain_us;
             pending.reset();
             ++stats.plans_committed;
+            publish_stats();
             if (!cfg.ep_rank) {
                 char cbuf[192];
                 std::snprintf(cbuf, sizeof(cbuf),
@@ -953,8 +974,9 @@ EplbAckState EplbRuntime::on_step_end(std::uint64_t, const ExecutionView* comput
     if ((is_fast || is_slow) && !window_pending) {
         s.retire(exec);
         finish_window(ack);
-    } else if (!s.cfg.ep_rank) {
-        s.propose_next(ack);
+    } else {
+        if (!s.cfg.ep_rank) s.propose_next(ack);
+        s.publish_stats();
     }
     return ack;
 }
@@ -972,6 +994,8 @@ void EplbRuntime::finish_window(EplbAckState& ack) {
         s.plan_window(pw);
         s.propose_next(ack);
     }
+    // Publish the window, drift and proposal together, including deferred readbacks.
+    s.publish_stats();
     const auto t2 = std::chrono::steady_clock::now();
     if (log::level() <= log::Level::Debug && !s.cfg.ep_rank) {
         const double read_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
@@ -1031,5 +1055,16 @@ const EplbLayerPlacement& EplbRuntime::placement(U32 id) const {
 
 const CalibratedCurve& EplbRuntime::curve(U32 id) const { return impl_->layers.at(id).curve; }
 
-EplbRuntimeStats EplbRuntime::stats() const noexcept { return impl_->stats; }
+EplbRuntimeStats EplbRuntime::stats() const noexcept {
+    Impl::StatsWords words;
+    for (;;) {
+        const auto seq = impl_->stats_seq.load(std::memory_order_acquire);
+        if (seq & 1U) continue;
+        for (std::size_t i = 0; i < words.size(); ++i)
+            words[i] = impl_->published_stats[i].load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (impl_->stats_seq.load(std::memory_order_acquire) == seq)
+            return std::bit_cast<EplbRuntimeStats>(words);
+    }
+}
 } // namespace ninfer::eplb

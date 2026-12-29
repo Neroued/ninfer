@@ -583,6 +583,29 @@ TEST_CASE("Serve operational events replay, heartbeat, subscriber cap and drain"
     CHECK(w.server.wait_drained(2s));
 }
 
+TEST_CASE("Quiet event streams send comments and reclaim a disconnected subscriber") {
+    auto cfg                      = config();
+    cfg.sse_heartbeat_interval_ms = 50;
+    Worker w(cfg);
+    const auto port = w.server.port();
+    std::deque<Socket> clients;
+    for (std::size_t i = 0; i < obs::EventHub::kMaxSubscribers; ++i) {
+        auto& socket = clients.emplace_back(port);
+        socket.send("/obs/events?heartbeat_ms=0", {}, {}, true);
+        REQUIRE(socket.read(": connected\n\n").starts_with("HTTP/1.1 200"));
+    }
+    w.call("/obs/events", {}, 503);
+    clients.pop_back();
+    const auto frame = clients.front().read(": keepalive\n\n");
+    CHECK(frame.find(": keepalive\n\n") != frame.npos);
+    CHECK(frame.find("event: snapshot") == frame.npos);
+    REQUIRE(eventually([&] {
+        Socket replacement(port);
+        replacement.send("/obs/events");
+        return replacement.read(": connected\n\n").starts_with("HTTP/1.1 200");
+    }));
+}
+
 TEST_CASE("A backpressured events replay is disconnected without stalling generation") {
     auto cfg = config();
     // A chunk is accepted on an empty socket. A burst cannot queue a second

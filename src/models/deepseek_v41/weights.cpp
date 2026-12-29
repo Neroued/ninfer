@@ -381,6 +381,15 @@ load_weights(const artifact::Reader& reader, const DeepSeekV41Config& cfg,
                                  : w->host_expert_loader.materialized().stats().host_capacity_bytes;
 
     artifact::Binder binder(reader);
+    const auto& rid          = topo.rank(rank);
+    const std::int32_t hq_loc =
+        static_cast<std::int32_t>(cfg.text.csa2.num_attention_heads / rid.tp.size);
+    const std::int32_t dcp_size =
+        static_cast<std::int32_t>(std::max<std::uint32_t>(1U, rid.dcp.size));
+    const std::int32_t sink_loc_begin = static_cast<std::int32_t>(rid.tp.rank) * hq_loc;
+    const std::int32_t sink_dcp_begin =
+        static_cast<std::int32_t>(rid.tp.rank - rid.dcp.rank) * hq_loc;
+    const std::int32_t hq_dcp = hq_loc * dcp_size;
 
     // 1. Root text weights
     if (w->device_loader.owns("text/token_embedding")) {
@@ -447,9 +456,11 @@ load_weights(const artifact::Reader& reader, const DeepSeekV41Config& cfg,
         }
         lw.q_norm    = w->device_loader.bind_tensor(p + "attn/q_norm");
         lw.kv_norm   = w->device_loader.bind_tensor(p + "attn/kv_norm");
-        lw.wq_b      = bind_proj(binder, w->device_loader, p + "attn/wq_b");
-        lw.attn_sink = w->device_loader.bind_tensor(p + "attn/attn_sink");
-        lw.wo_a      = bind_proj(binder, w->device_loader, p + "attn/wo_a");
+        lw.wq_b          = bind_proj(binder, w->device_loader, p + "attn/wq_b");
+        const Tensor full_sink = w->device_loader.bind_tensor(p + "attn/attn_sink");
+        lw.attn_sink     = full_sink.slice(0, sink_loc_begin, hq_loc);
+        lw.attn_sink_dcp = full_sink.slice(0, sink_dcp_begin, hq_dcp);
+        lw.wo_a          = bind_proj(binder, w->device_loader, p + "attn/wo_a");
         lw.wo_b      = bind_proj(binder, w->device_loader, p + "attn/wo_b");
 
         if (cfg.text.csa2.is_kv_source[l]) {
@@ -505,7 +516,8 @@ load_weights(const artifact::Reader& reader, const DeepSeekV41Config& cfg,
                 dw.wq_a      = bind_proj(binder, w->device_loader, p + "attn/wq_a");
                 dw.q_norm    = w->device_loader.bind_tensor(p + "attn/q_norm");
                 dw.wq_b      = bind_proj(binder, w->device_loader, p + "attn/wq_b");
-                dw.attn_sink = w->device_loader.bind_tensor(p + "attn/attn_sink");
+                dw.attn_sink = w->device_loader.bind_tensor(p + "attn/attn_sink")
+                                   .slice(0, sink_loc_begin, hq_loc);
                 dw.wo_a      = bind_proj(binder, w->device_loader, p + "attn/wo_a");
                 dw.wo_b      = bind_proj(binder, w->device_loader, p + "attn/wo_b");
                 dw.ffn_mhc   = bind_mhc(w->device_loader, p, "ffn");

@@ -90,7 +90,8 @@ struct MainLayerWeights {
     Tensor q_norm{};       // BF16 [Qr]
     Tensor kv_norm{};      // BF16 [D]
     ProjWeight wq_b{};     // [Hq_loc * D, Qr]
-    Tensor attn_sink{};    // FP32 [Hq_loc]
+    Tensor attn_sink{};    // FP32 [Hq_loc] (local TP slice of replicated attn_sink)
+    Tensor attn_sink_dcp{}; // FP32 [Hq_loc * dcp] (dcp_group head slice for DCP > 1 Q/O exchange)
     ProjWeight wo_a{};     // Raw 3D [G_loc, Or, Kg]
     ProjWeight wo_b{};     // [H, G_loc * Or]
 

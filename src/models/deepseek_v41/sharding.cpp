@@ -483,9 +483,8 @@ DeepSeekV41ShardingPlan build_sharding_plan(const artifact::Reader& reader,
                  shard_tp ? stage_row_sharded(role, model::ParallelAxis::Tp, l)
                           : stage_replicated(role, l),
                  WeightUsage::LinearMatrix);
-        add_spec(plan.device_specs, p + "attn/attn_sink", {Hq},
-                 shard_tp ? stage_row_sharded(role, model::ParallelAxis::Tp, l)
-                          : stage_replicated(role, l),
+        // Replicated (256 B/layer = 11 KiB total): avoids 43x static AllGathers per step under DCP > 1.
+        add_spec(plan.device_specs, p + "attn/attn_sink", {Hq}, stage_replicated(role, l),
                  WeightUsage::DirectTensor);
         // Raw 3D wo_a [G, o_lora, Hq*D/G], sharded along G (axis 0) on TP, DirectTensor so raw!
         add_spec(plan.device_specs, p + "attn/wo_a", {G, Or, Kg},
@@ -584,9 +583,7 @@ DeepSeekV41ShardingPlan build_sharding_plan(const artifact::Reader& reader,
                          shard_tp ? stage_row_sharded(drole, model::ParallelAxis::Tp)
                                   : stage_replicated(drole),
                          WeightUsage::LinearMatrix);
-                add_spec(plan.device_specs, p + "attn/attn_sink", {Hq},
-                         shard_tp ? stage_row_sharded(drole, model::ParallelAxis::Tp)
-                                  : stage_replicated(drole),
+                add_spec(plan.device_specs, p + "attn/attn_sink", {Hq}, stage_replicated(drole),
                          WeightUsage::DirectTensor);
                 add_spec(plan.device_specs, p + "attn/wo_a", {G, Or, Kg},
                          shard_tp ? stage_row_sharded(drole, model::ParallelAxis::Tp)

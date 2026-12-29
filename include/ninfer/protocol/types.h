@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ninfer/core/telemetry.h"
+#include "ninfer/obs/types.h"
 #include "ninfer/text/constraint.h"
 #include "ninfer/types.h"
 
@@ -206,7 +206,7 @@ struct CanonicalStreamDelta {
     std::vector<TokenLogprobEntry> logprobs{};
     std::optional<std::string> finish_reason{};
     std::optional<UsageStats> usage{};
-    std::optional<obs::RequestTelemetry> metrics{};
+    std::optional<obs::RequestRecord> metrics{};
 };
 
 struct ResponseOutputItem {
@@ -228,7 +228,7 @@ struct CanonicalCompletion {
     std::string finish_reason = "stop";
     std::string stop_sequence{};
     UsageStats usage{};
-    std::optional<obs::RequestTelemetry> metrics{};
+    std::optional<obs::RequestRecord> metrics{};
     std::string thinking_signature{};
     std::optional<std::string> instructions{};
     std::optional<std::string> previous_response_id{};

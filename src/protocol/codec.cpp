@@ -3,6 +3,7 @@
 
 #include "ninfer/error.h"
 #include "ninfer/json/json.h"
+#include "ninfer/obs/json_codec.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1426,7 +1427,7 @@ void append_openai_chat_sse_chunk(std::string& out, std::string_view response_id
     }
     if (delta.metrics.has_value()) {
         w.key("ninfer_metrics");
-        obs::write_request_telemetry_json(w, *delta.metrics);
+        obs::write_request_record_json(w, *delta.metrics);
     }
     w.end_obj();
     out.append("\n\n");
@@ -1470,7 +1471,7 @@ void append_openai_completions_sse_chunk(std::string& out, std::string_view resp
     }
     if (delta.metrics.has_value()) {
         w.key("ninfer_metrics");
-        obs::write_request_telemetry_json(w, *delta.metrics);
+        obs::write_request_record_json(w, *delta.metrics);
     }
     w.end_obj();
     out.append("\n\n");
@@ -1746,7 +1747,7 @@ std::string encode_openai_chat_response(const CanonicalCompletion& comp) {
     write_usage_object(w, comp.usage);
     if (comp.metrics.has_value()) {
         w.key("ninfer_metrics");
-        obs::write_request_telemetry_json(w, *comp.metrics);
+        obs::write_request_record_json(w, *comp.metrics);
     }
     w.end_obj();
     return out;
@@ -1781,7 +1782,7 @@ std::string encode_openai_completions_response(const CanonicalCompletion& comp) 
     write_usage_object(w, comp.usage);
     if (comp.metrics.has_value()) {
         w.key("ninfer_metrics");
-        obs::write_request_telemetry_json(w, *comp.metrics);
+        obs::write_request_record_json(w, *comp.metrics);
     }
     w.end_obj();
     return out;
@@ -2117,7 +2118,7 @@ void detail::ResponseEnvelope::write(Writer& w, std::string_view phase) const {
     w.end_obj();
     if (comp.metrics.has_value()) {
         w.key("ninfer_metrics");
-        obs::write_request_telemetry_json(w, *comp.metrics);
+        obs::write_request_record_json(w, *comp.metrics);
     }
     w.end_obj();
 }
@@ -2189,7 +2190,7 @@ std::string encode_anthropic_messages_response(const CanonicalCompletion& comp) 
     write_usage_object(w, comp.usage, /*anthropic_style=*/true);
     if (comp.metrics.has_value()) {
         w.key("ninfer_metrics");
-        obs::write_request_telemetry_json(w, *comp.metrics);
+        obs::write_request_record_json(w, *comp.metrics);
     }
     w.end_obj();
     return out;

@@ -1,6 +1,7 @@
 #include "ninfer/protocol/sse_emitter.h"
 
 #include "ninfer/json/json.h"
+#include "ninfer/obs/json_codec.h"
 #include "ninfer/protocol/codec.h"
 
 #include <utility>
@@ -21,7 +22,7 @@ void write_part_position(Writer& w, std::string_view id) {
 void append_openai_usage_chunk(std::string& out, ApiFormat api, std::string_view response_id,
                                std::string_view model, std::int64_t created_ts,
                                const UsageStats& usage,
-                               const std::optional<obs::RequestTelemetry>& metrics) {
+                               const std::optional<obs::RequestRecord>& metrics) {
     out.append("data: ");
     Writer w(out);
     w.begin_obj();
@@ -59,7 +60,7 @@ void append_openai_usage_chunk(std::string& out, ApiFormat api, std::string_view
     w.end_obj();
     if (metrics.has_value()) {
         w.key("ninfer_metrics");
-        obs::write_request_telemetry_json(w, *metrics);
+        obs::write_request_record_json(w, *metrics);
     }
     w.end_obj();
     out.append("\n\n");

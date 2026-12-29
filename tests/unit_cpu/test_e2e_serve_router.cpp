@@ -2529,9 +2529,9 @@ TEST_CASE("E2E: Observability API (/stats, /v1/system/info, X-NInfer-Metrics, re
     REQUIRE(metrics_req.status == 200);
     const auto mdoc = json::Doc::parse(metrics_req.body);
     REQUIRE(mdoc.root().contains("ninfer_metrics"));
-    CHECK(mdoc.root().ptr("/ninfer_metrics/tokens/reasoning").as_u64() == 5U);
-    CHECK(mdoc.root().ptr("/ninfer_metrics/tokens/completion").as_u64() > 5U);
-    CHECK(mdoc.root().ptr("/ninfer_metrics/speculative/decode_rounds").as_u64() > 0U);
+    CHECK(mdoc.root().ptr("/ninfer_metrics/reasoning_tokens").as_u64() == 5U);
+    CHECK(mdoc.root().ptr("/ninfer_metrics/completion_tokens").as_u64() > 5U);
+    CHECK(mdoc.root().ptr("/ninfer_metrics/decode_rounds").as_u64() > 0U);
     CHECK(mdoc.root().ptr("/ninfer_metrics/timings_ms/e2e").as_f64() >= 0.0);
 
     const auto sse_metrics = http_call(

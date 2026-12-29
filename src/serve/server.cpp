@@ -1013,7 +1013,7 @@ struct ServingRuntime::Impl {
             comp.max_output_tokens    = request.sampling.max_tokens;
         }
 
-        obs::RequestTelemetry req_metrics{};
+        obs::RequestRecord req_metrics{};
         req_metrics.request_id              = sess->req_id;
         req_metrics.trace_id                = sess->trace_id;
         req_metrics.model                   = sess->creq.model;

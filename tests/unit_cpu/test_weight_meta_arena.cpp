@@ -187,6 +187,7 @@ TEST_CASE("Memory profiles resolve defaults, media ownership and explicit zero i
         {DeviceMemoryProfile::dedicated_discrete(), false, 256 * MiB, 4 * GiB, 0, 0, 14 * MiB},
         {DeviceMemoryProfile::wsl2_wddm_discrete(), false, 2 * GiB, 4 * GiB, 0, 0, 14 * MiB},
         {DeviceMemoryProfile::unified_soc(), true, 0, 2 * GiB, 512 * MiB, 11'000, 48 * MiB},
+        {DeviceMemoryProfile::unified_soc(128 * GiB), true, 0, 4 * GiB, GiB, 11'000, 48 * MiB},
     };
     const GraphCaptureMemorySpec spec{true, 32, 4, 3, 4, 8};
     for (const auto& c : cases) {

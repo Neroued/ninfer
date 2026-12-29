@@ -104,7 +104,8 @@ struct DeviceMemoryProfile {
         profile.default_device_headroom = std::size_t{2} << 30;
         return profile;
     }
-    [[nodiscard]] static DeviceMemoryProfile unified_soc() noexcept {
+    [[nodiscard]] static DeviceMemoryProfile unified_soc(
+        std::size_t system_total_bytes = 0) noexcept {
         DeviceMemoryProfile profile{};
         profile.shared_physical_memory        = true;
         profile.default_device_headroom       = 0;
@@ -113,6 +114,13 @@ struct DeviceMemoryProfile {
         profile.zone3_page_table_overhead_ppm = 11'000;
         profile.graph_model = {0, std::size_t{245} << 10, std::size_t{128} << 10,
                                std::size_t{384} << 10, std::size_t{256} << 10};
+        if (system_total_bytes >= (std::size_t{96} << 30)) {
+            // Large Linux unified-memory nodes (e.g. 128 GiB GB10 / DGX Spark) need full Linux
+            // host headroom (matching discrete hosts) and extra CUDA runtime/graph reserve so
+            // kswapd never swaps active cudaMalloc weights to disk under automatic Zone 3 sizing.
+            profile.default_host_headroom      = std::size_t{4} << 30;
+            profile.runtime_init_reserve_bytes = std::size_t{1} << 30;
+        }
         return profile;
     }
 };

@@ -47,7 +47,10 @@ DeviceMemorySnapshot device_memory_snapshot(std::int32_t device_id) {
 
 DeviceMemoryProfile probe_device_memory_profile(std::int32_t device_id) {
     const auto& fabric = probe_device_fabric(device_id);
-    auto profile = shares_host_memory(device_id) ? DeviceMemoryProfile::unified_soc()
+    const bool unified = shares_host_memory(device_id);
+    DeviceMemorySnapshot mem{};
+    if (unified) { read_system_memory(mem); }
+    auto profile = unified ? DeviceMemoryProfile::unified_soc(mem.system_total_bytes)
                  : fabric.wsl2_wddm ? DeviceMemoryProfile::wsl2_wddm_discrete()
                                     : DeviceMemoryProfile::dedicated_discrete();
     profile.host_node_id = derive_host_node_id(fabric.host.boot_id);

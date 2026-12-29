@@ -3,7 +3,7 @@
 #include "ninfer/core/device.h"
 #include "ninfer/core/log.h"
 #include "ninfer/core/nvtx.h"
-#include "ninfer/core/telemetry.h"
+#include "ninfer/obs/json_codec.h"
 #include "ninfer/version.h"
 #include "ninfer/distributed/deployment.h"
 #include "ninfer/distributed/execution_driver.h"
@@ -244,7 +244,7 @@ void print_usage() {
                  "  --rdma-hcas <csv>                         Comma-separated RDMA HCAs\n"
                  "  --warmup <0|1|true|false>                 Enable model graph/kernel startup warmup (default: 1)\n"
                  "  --repeats <N>                             Measured rounds per point (default: 3)\n"
-                 "  --profile-measured                        Gate cudaProfilerStart/Stop + NVTX on 1 single point\n"
+                 "  --profile-measured                        Gate the profiler around a single measured point\n"
                  "  --step-timing [0|1|true|false]            Enable per-step host/GPU timing breakdown (default: off)\n"
                  "  --temperature <f> / --top-p <f> / --top-k <N> / --presence-penalty <f> / --seed <u64>\n"
                  "  --logprobs <N>                           Return top N log probabilities (0 disables)\n"
@@ -261,14 +261,14 @@ void print_usage() {
     std::fputs(ninfer::runtime::kEplbHelp, stdout);
 }
 
-void write_json_report(const std::string& path, const ninfer::obs::BootReport& boot,
+void write_json_report(const std::string& path, const ninfer::obs::InstanceInfo& boot,
                        const BenchCliOptions& bopt, const std::vector<PointAggregate>& points) {
     std::string out;
     out.reserve(16384U);
     ninfer::json::Writer w(out);
     w.begin_obj();
-    w.key("schema_version");
-    w.val_u64(2);
+    w.key("version");
+    w.val_str(boot.version);
     w.key("input_mode");
     w.val_str(bopt.input_mode == InputMode::Synthetic
                   ? "synthetic"
@@ -281,8 +281,8 @@ void write_json_report(const std::string& path, const ninfer::obs::BootReport& b
     w.val_u64(bopt.repeats);
     w.key("profile_measured");
     w.val_bool(bopt.profile_measured);
-    w.key("boot");
-    ninfer::obs::write_boot_report_json(w, boot);
+    w.key("info");
+    w.val_raw_json(ninfer::obs::encode_instance_info_json(boot));
     w.key("points");
     ninfer::bench::write_points_json(w, points);
     w.end_obj();
@@ -525,6 +525,7 @@ int main(int argc, char** argv) {
         ninfer::distributed::Rank0StartupReport startup;
 
         if (topo.world_size() > 1U) {
+            dcfg.rank0_hardware = ninfer::runtime::rank_hardware(fabric, dev_env);
             dist_driver        = std::make_unique<ninfer::distributed::DistributedExecutionDriver>(
                 dcfg, [](const ninfer::model::ModelLoadOptions& opt) {
                     return ninfer::runtime::load_model_instance(opt);
@@ -540,6 +541,9 @@ int main(int argc, char** argv) {
                 startup.warmup =
                     single_instance->warmup(ninfer::model::ModelWarmupOptions{.enabled = true});
             }
+            startup.ranks.push_back(ninfer::runtime::build_rank_inventory(
+                0, topo, fabric, dev_env, single_instance->descriptor(),
+                dcfg.rank0_options.comm_backend, startup.model_load_ms, startup.warmup));
             exec_backend = &single_instance->execution_backend();
             local_inst   = single_instance.get();
         }
@@ -554,41 +558,23 @@ int main(int argc, char** argv) {
         rcfg.engine.enable_step_timing = bopt.step_timing;
         if (dist_driver) rcfg.engine.vision_transfer = dist_driver->vision_transfer();
 
-        ninfer::obs::BootReport boot{};
-        boot.binary        = "ninfer-bench";
-        boot.instance_id   = "bench-0";
-        boot.role          = "unified";
-        boot.device_id     = rank0_dev;
-        boot.device_name   = !desc.device_name.empty() ? desc.device_name : dev_env.gpu_name;
-        boot.compute_capability = desc.compute_capability;
-        boot.unified_memory     = desc.shared_physical_memory;
-        boot.numa_node          = fabric.numa_node;
-        boot.rdma_hca_count     = static_cast<std::uint32_t>(fabric.rdma_hcas.size());
-        boot.comm_backend       = dcfg.rank0_options.comm_backend;
-        boot.world_size         = topo.world_size();
-        boot.tp_size            = topo.config.tp_size;
-        boot.pp_size            = topo.config.pp_size;
-        boot.dp_size            = topo.config.dp_size;
-        boot.cp_size            = topo.config.resolved_kv_cp();
-        boot.ep_size            = topo.config.ep_size;
-        boot.etp_size           = topo.config.etp_size;
-        boot.model_id =
-            launch.serving.model_id.empty() ? desc.model_id : launch.serving.model_id;
-        boot.architecture               = desc.architecture;
-        boot.artifact_path              = artifact;
-        boot.artifact_bytes             = static_cast<std::size_t>(std::filesystem::file_size(artifact));
-        ninfer::runtime::populate_model_boot_report(boot, desc, startup);
-        boot.speculative_adaptive = eng_overrides.spec_adaptive;
-        boot.max_batch_size       = rcfg.engine.scheduler.max_batch_size;
-        boot.fabric_probe_ms      = fabric_ms;
-        boot.total_boot_ms        = ms_since(boot_t0);
+        ninfer::obs::InstanceInfo boot;
+        ninfer::runtime::populate_instance_info(boot, launch, desc, startup, artifact, fabric_ms,
+                                                ms_since(boot_t0));
+        if (launch.serving.model_id == "default-model" && !desc.model_id.empty())
+            boot.model.model_id = desc.model_id;
+        boot.binary      = "ninfer-bench";
+        boot.instance_id = "bench-0";
+        boot.listen_host.clear();
+        boot.listen_port = 0;
+        boot.locality    = ninfer::derive_default_locality(fabric);
 
         std::vector<ninfer::TokenId> fixed_real_prompt;
         if (bopt.input_mode != InputMode::Synthetic) {
             const auto& factory = ninfer::frontend::FrontendRegistry::instance().get(
                 launch.family_override.empty() ? desc.frontend_family : launch.family_override);
-            auto fe = factory.create(
-                ninfer::runtime::build_frontend_config(desc, factory, boot.model_id, fe_opts));
+            auto fe = factory.create(ninfer::runtime::build_frontend_config(
+                desc, factory, boot.model.model_id, fe_opts));
             ninfer::protocol::CanonicalRequest creq{};
             if (bopt.input_mode == InputMode::Messages) {
                 if (bopt.messages_file.empty()) {
@@ -603,7 +589,7 @@ int main(int argc, char** argv) {
                         "--input-mode prompt requires --prompt or --prompt-file");
                 }
                 creq.api   = ninfer::protocol::ApiFormat::OpenAiChat;
-                creq.model = boot.model_id;
+                creq.model = boot.model.model_id;
                 creq.messages.push_back(ninfer::protocol::ChatMessage{.role = "user", .content = ptxt});
             }
             auto prepared     = fe->prepare_prompt(creq);
@@ -731,17 +717,20 @@ int main(int argc, char** argv) {
             return stats;
         };
 
-        std::fprintf(stdout,
-                     "\nNInfer Engine Direct Benchmark (`%s` | %s | kv=%s | spec=%s K=%u | free=%.2f GiB)\n",
-                     boot.model_id.c_str(), boot.device_name.c_str(), boot.kv_quant.c_str(),
-                     boot.speculative_mode.c_str(), boot.draft_tokens,
-                     static_cast<double>(boot.device_free_post_boot_bytes) / (1024.0 * 1024.0 * 1024.0));
+        std::fprintf(
+            stdout,
+            "\nNInfer Engine Direct Benchmark (`%s` | %s | kv=%s | spec=%s K=%u | free=%.2f GiB)\n",
+            boot.model.model_id.c_str(), boot.ranks.front().device_name.c_str(),
+            boot.model.kv_quant.c_str(), boot.model.speculative.mode.c_str(),
+            boot.model.speculative.draft_tokens,
+            static_cast<double>(boot.ranks.front().memory.device_free_post_boot_bytes) /
+                (1024.0 * 1024.0 * 1024.0));
         std::fprintf(stdout,
                      "%-8s %-6s %-6s %-8s %-11s %-10s %-11s %-10s %-8s %-8s %-9s\n",
                      "Prompt", "Decode", "Batch", "Cached", "Prefill(t/s)", "StepP50ms",
                      "Steady(t/s)", "CadenceMs", "MeanAcc%", "Tok/Rnd", "Wall(ms)");
 
-        const auto free_before = ninfer::device_memory_snapshot(rank0_dev).cuda_free_bytes;
+        const auto free_before = ninfer::device_memory_snapshot(rank0_dev).available_bytes();
         std::vector<PointAggregate> results;
         for (std::uint32_t plen : bopt.prompt_tokens) {
             for (std::uint32_t bsz : bopt.batches) {
@@ -773,11 +762,12 @@ int main(int argc, char** argv) {
         }
 
         if (bopt.step_timing) {
-            std::fprintf(stdout,
-                         "\nStep Timing Breakdown (mean / p50 / p95):\n"
-                         "%-8s %-6s %-6s %-7s %-19s %-19s %-19s %-8s %-15s %-15s %-15s %-15s\n",
-                         "Prompt", "Decode", "Batch", "Samples", "Cadence(ms)", "GpuAct(ms)",
-                         "Bubble(ms)", "GpuUtil", "Poll(us)", "Sched(us)", "Wire(us)", "Launch(us)");
+            std::fprintf(
+                stdout,
+                "\nStep Timing Breakdown (mean / p50 / p95):\n"
+                "%-8s %-6s %-6s %-7s %-19s %-19s %-19s %-19s %-8s %-15s %-15s %-15s %-15s\n",
+                "Prompt", "Decode", "Batch", "Samples", "Cadence(ms)", "GpuAct(ms)", "GpuSkew(ms)",
+                "Bubble(ms)", "GpuUtil", "Poll(us)", "Sched(us)", "Wire(us)", "Launch(us)");
             auto fmt_ms = [](const ninfer::obs::TimingMetricStats& m) {
                 char buf[64];
                 std::snprintf(buf, sizeof(buf), "%.2f/%.2f/%.2f", m.mean_ms, m.p50_ms, m.p95_ms);
@@ -798,19 +788,20 @@ int main(int argc, char** argv) {
                 }
                 char util_buf[32];
                 std::snprintf(util_buf, sizeof(util_buf), "%.1f%%", st->gpu_utilization_pct);
-                std::fprintf(stdout,
-                             "%-8u %-6u %-6u %-7llu %-19s %-19s %-19s %-8s %-15s %-15s %-15s %-15s\n",
-                             pt.prompt_tokens, pt.decode_tokens, pt.batch_size,
-                             static_cast<unsigned long long>(st->samples),
-                             fmt_ms(st->cadence).c_str(), fmt_ms(st->gpu_active).c_str(),
-                             fmt_ms(st->host_bubble).c_str(), util_buf,
-                             fmt_us(st->poll_commit).c_str(), fmt_us(st->schedule_prep).c_str(),
-                             fmt_us(st->control_wire).c_str(), fmt_us(st->stage_launch).c_str());
+                std::fprintf(
+                    stdout,
+                    "%-8u %-6u %-6u %-7llu %-19s %-19s %-19s %-19s %-8s %-15s %-15s %-15s %-15s\n",
+                    pt.prompt_tokens, pt.decode_tokens, pt.batch_size,
+                    static_cast<unsigned long long>(st->samples), fmt_ms(st->cadence).c_str(),
+                    fmt_ms(st->gpu_active).c_str(), fmt_ms(st->gpu_skew).c_str(),
+                    fmt_ms(st->host_bubble).c_str(), util_buf, fmt_us(st->poll_commit).c_str(),
+                    fmt_us(st->schedule_prep).c_str(), fmt_us(st->control_wire).c_str(),
+                    fmt_us(st->stage_launch).c_str());
             }
             std::fflush(stdout);
         }
 
-        const auto free_after = ninfer::device_memory_snapshot(rank0_dev).cuda_free_bytes;
+        const auto free_after = ninfer::device_memory_snapshot(rank0_dev).available_bytes();
         std::fprintf(stdout, "Device free bytes before and after benchmark: %zu %zu\n", free_before,
                      free_after);
         runtime.stop();

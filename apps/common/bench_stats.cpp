@@ -90,6 +90,7 @@ std::optional<obs::StepTimingSummary> PointAggregate::mean_step_timing() const {
         acc.total_gpu_active_ns += s.total_gpu_active_ns;
         add_metric(acc.cadence, s.cadence);
         add_metric(acc.gpu_active, s.gpu_active);
+        add_metric(acc.gpu_skew, s.gpu_skew);
         add_metric(acc.host_bubble, s.host_bubble);
         add_metric(acc.poll_commit, s.poll_commit);
         add_metric(acc.schedule_prep, s.schedule_prep);
@@ -101,6 +102,7 @@ std::optional<obs::StepTimingSummary> PointAggregate::mean_step_timing() const {
     const double inv_n = 1.0 / static_cast<double>(count);
     div_metric(acc.cadence, inv_n);
     div_metric(acc.gpu_active, inv_n);
+    div_metric(acc.gpu_skew, inv_n);
     div_metric(acc.host_bubble, inv_n);
     div_metric(acc.poll_commit, inv_n);
     div_metric(acc.schedule_prep, inv_n);

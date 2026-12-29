@@ -25,6 +25,7 @@
 #include <sstream>
 #include <cctype>
 #include <charconv>
+#include <chrono>
 #include <cmath>
 #include <limits>
 #include <cstdlib>
@@ -430,54 +431,110 @@ build_multimodal_hook(model::ModelInstance& instance) {
     };
 }
 
-void populate_model_boot_report(obs::BootReport& boot, const model::ModelRuntimeDescriptor& desc,
-                                const distributed::Rank0StartupReport& startup) {
-    boot.kv_quant             = desc.kv_quant_name;
-    boot.index_cache_quant    = desc.index_cache_quant_name;
-    boot.linear_state_dtype   = desc.linear_state_dtype_name;
-    boot.ngram_placement      = desc.ngram_placement_name;
-    boot.ngram_format         = desc.ngram_format_name;
-    boot.ngram_artifact_path  = desc.ngram_artifact_path;
-    boot.ngram_table_bytes    = desc.ngram_table_bytes;
-    boot.speculative_mode     = desc.speculative_mode_name;
-    boot.draft_tokens         = desc.draft_tokens;
-    boot.proposal_head        = desc.proposal_head_name;
-    boot.graph_enabled        = desc.graph_enabled;
-    boot.graph_buckets        = desc.model_spec.graph_buckets;
-    boot.overlap_enabled      = desc.enable_decode_overlap;
-    boot.prefix_cache         = desc.enable_prefix_cache;
-    boot.vision_enabled       = desc.vision_enabled;
-    boot.offload_moe_enabled  = desc.offload_moe_enabled;
-    boot.max_context_tokens   = desc.effective_max_context_tokens;
-    boot.prefill_chunk_tokens = desc.max_prefill_tokens;
+obs::RankInventory rank_hardware(const DeviceFabricInfo& fabric, const DeviceEnvironmentInfo& env) {
+    obs::RankInventory out;
+    out.device_id                 = env.device_id;
+    out.device_name               = env.gpu_name;
+    out.memory.device_total_bytes = env.total_device_memory_bytes;
+    if (env.compute_capability_major > 0)
+        out.compute_capability = std::to_string(env.compute_capability_major) + "." +
+                                 std::to_string(env.compute_capability_minor);
+    out.pci_bus_id     = fabric.pci_bus_id;
+    out.numa_node      = fabric.numa_node;
+    out.rdma_hca_count = static_cast<std::uint32_t>(fabric.rdma_hcas.size());
+    return out;
+}
 
-    const auto& mrep                = desc.memory_report;
-    boot.device_total_bytes         = mrep.physical_device_total;
-    boot.device_ceiling_bytes       = mrep.device_ceiling_bytes;
-    boot.device_weights_bytes       = mrep.zone1_weights_device;
-    boot.device_expert_cache_bytes  = mrep.zone1_expert_cache_device;
-    boot.device_workspace_bytes     = mrep.zone2_workspace_device;
-    boot.device_aux_bytes           = mrep.zone2_aux_and_meta_device + mrep.zone2_backend_staging_dev;
-    boot.device_vision_pool_bytes   = mrep.zone2_vision_output_device;
-    boot.device_comm_retained_bytes = mrep.comm_and_retained_device;
-    boot.device_arena_bytes         = mrep.zone3_device_bytes;
-    boot.device_warmup_growth_bytes = mrep.warmup_driver_growth_dev;
-    boot.device_free_post_boot_bytes =
-        mrep.post_warmup_reconciled ? mrep.final_device_available : mrep.initial_device_available;
-    boot.host_total_bytes           = mrep.physical_host_total;
-    boot.host_arena_bytes           = mrep.zone3_host_bytes;
-    boot.host_pinned_bytes          = mrep.tracked_host_total();
-    boot.host_free_post_boot_bytes  =
-        mrep.post_warmup_reconciled ? mrep.final_host_available : mrep.initial_host_available;
-    boot.kv_capacity_tokens_peak         = desc.kv_capacity_tokens_peak;
-    boot.kv_capacity_tokens_at_max_batch = desc.kv_capacity_tokens_at_max_batch;
-    boot.max_state_slots_peak            = desc.max_state_slots_peak;
-    boot.model_load_ms                   = startup.model_load_ms;
-    boot.warmup_total_ms                 = startup.warmup.total_ms;
-    boot.warmup_prefill_ms               = startup.warmup.prefill_ms;
-    boot.warmup_graph_ms                 = startup.warmup.decode_graph_ms;
-    boot.warmup_vision_ms                = startup.warmup.vision_ms;
-    boot.warmup_graphs_captured          = startup.warmup.graphs_captured;
+obs::RankInventory
+build_rank_inventory(model::RankId rank, const model::ExecutionTopology& topology,
+                     const DeviceFabricInfo& fabric, const DeviceEnvironmentInfo& env,
+                     const model::ModelRuntimeDescriptor& desc, std::string_view comm_backend,
+                     double model_load_ms, const model::ModelWarmupReport& warmup) {
+    return distributed::describe_rank(rank_hardware(fabric, env), topology.rank(rank), desc,
+                                      comm_backend, model_load_ms, warmup);
+}
+
+void populate_instance_info(obs::InstanceInfo& info, const ServeLaunchConfig& launch,
+                            const model::ModelRuntimeDescriptor& desc,
+                            const distributed::Rank0StartupReport& startup,
+                            const std::string& artifact, double fabric_ms, double total_boot_ms) {
+    const auto& cfg          = launch.serving;
+    const auto& topo         = desc.topology;
+    const auto& p            = topo.config;
+    const auto& spec         = desc.model_spec;
+    const auto& pd           = launch.driver.rank0_options.pd_transfer;
+    const auto role          = launch.engine_overrides.initial_role;
+    info.instance_id         = cfg.instance_id;
+    info.numeric_instance_id = cfg.numeric_instance_id;
+    info.incarnation_epoch   = cfg.incarnation_epoch;
+    info.role                = role == ServingRole::PrefillOnly  ? "prefill"
+                               : role == ServingRole::DecodeOnly ? "decode"
+                                                                 : "unified";
+    info.listen_host         = cfg.http.bind_host;
+    info.listen_port         = cfg.http.port;
+    info.locality            = cfg.locality;
+    info.started_unix_ms =
+        static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::system_clock::now().time_since_epoch())
+                                       .count() -
+                                   static_cast<std::int64_t>(total_boot_ms));
+    info.topology  = {topo.world_size(),
+                      p.dp_size,
+                      p.pp_size,
+                      p.pcp_size,
+                      p.tp_size,
+                      p.dcp_size,
+                      p.resolved_kv_cp(),
+                      p.sp_size,
+                      p.ep_size,
+                      p.resolved_etp(),
+                      p.resolved_vocab_tp(),
+                      cfg.coupled_ep_domain_id};
+    auto& m        = info.model;
+    m.model_id     = cfg.model_id.empty() ? desc.model_id : cfg.model_id;
+    m.architecture = desc.architecture;
+    m.frontend_family =
+        launch.family_override.empty() ? desc.frontend_family : launch.family_override;
+    m.artifact_path      = artifact;
+    m.artifact_bytes     = artifact_total_bytes(artifact);
+    m.kv_quant           = desc.kv_quant_name;
+    m.index_cache_quant  = desc.index_cache_quant_name;
+    m.linear_state_dtype = desc.linear_state_dtype_name;
+    m.ngram         = {desc.ngram_placement_name, desc.ngram_format_name, desc.ngram_artifact_path,
+                       desc.ngram_table_bytes};
+    m.speculative   = {desc.speculative_mode_name, desc.draft_tokens, desc.proposal_head_name,
+                       desc.speculative_enabled && launch.engine_overrides.spec_adaptive};
+    m.graph         = {desc.graph_enabled, spec.graph_buckets};
+    m.features      = {desc.enable_decode_overlap, desc.enable_prefix_cache, desc.vision_enabled,
+                       desc.offload_moe_enabled,   desc.eplb_enabled,        desc.eplb_extra_slots};
+    m.limits        = {spec.max_batch_size, spec.max_batch_size * p.dp_size,
+                       desc.effective_max_context_tokens, desc.max_prefill_tokens};
+    info.pd.enabled = pd.enabled;
+    info.pd.pool_role         = pd.pool_role == model::PdPoolRole::PrefillOnly  ? "prefill"
+                                : pd.pool_role == model::PdPoolRole::DecodeOnly ? "decode"
+                                                                                : "bidirectional";
+    info.pd.handoff_mode      = spec.pd_handoff_mode == model::PdHandoffMode::EncoderBridge
+                                    ? "encoder_bridge"
+                                    : "full_state";
+    info.pd.transfer_backends = pd.transfer_backends;
+    info.pd.data_bind_host    = pd.data_bind_host;
+    info.pd.advertised_host   = pd.advertised_host;
+    info.pd.staging_ring_mb   = pd.staging_ring_mb;
+
+    const auto& sc               = spec.context_schema;
+    const std::uint64_t replicas = p.dp_size;
+    info.capacity                = {desc.kv_capacity_tokens_peak,
+                                    desc.kv_capacity_tokens_at_max_batch,
+                                    replicas * desc.kv_capacity_tokens_peak,
+                                    replicas * desc.kv_capacity_tokens_at_max_batch,
+                                    desc.max_state_slots_peak,
+                                    sc.block_tokens,
+                                    sc.device_paged_bytes_per_block + sc.host_direct_bytes_per_block,
+                                    sc.device_state_bytes};
+    const auto& w                = startup.warmup;
+    info.startup_timings_ms = {fabric_ms,         startup.model_load_ms, w.total_ms,   w.prefill_ms,
+                               w.decode_graph_ms, w.vision_ms,           total_boot_ms};
+    info.ranks              = startup.ranks;
 }
 
 namespace {
@@ -1200,9 +1257,14 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
 
     // [observability]
     if (const auto obs_tbl = root.table("observability"); obs_tbl.valid()) {
-        constexpr std::array<std::string_view, 6> kAllowedObs = {
-            "log_level", "log_format", "status_interval", "log_requests", "always_return_metrics",
+        constexpr std::array<std::string_view, 7> kAllowedObs = {
+            "log_level",
+            "log_format",
+            "status_interval",
+            "log_requests",
+            "always_return_metrics",
             "step_timing",
+            "request_ledger_capacity",
         };
         obs_tbl.reject_unknown_keys(kAllowedObs);
         if (obs_tbl.contains("log_level")) {
@@ -1223,6 +1285,8 @@ void parse_serve_root(const config::ConfigNode& root, ServeLaunchConfig& out,
             out.serving.always_return_metrics =
                 obs_tbl.bool_or("always_return_metrics", out.serving.always_return_metrics);
         }
+        if (obs_tbl.contains("request_ledger_capacity"))
+            out.serving.request_ledger_capacity = obs_tbl.u32_or("request_ledger_capacity", 512);
         if (obs_tbl.contains("step_timing")) {
             out.step_timing = obs_tbl.bool_or("step_timing", out.step_timing);
         }

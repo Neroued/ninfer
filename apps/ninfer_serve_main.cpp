@@ -2,7 +2,8 @@
 #include "ninfer/core/cpu_topology.h"
 #include "ninfer/core/device.h"
 #include "ninfer/core/log.h"
-#include "ninfer/core/telemetry.h"
+#include "ninfer/obs/json_codec.h"
+#include "ninfer/obs/format_pretty.h"
 #include "ninfer/hash.h"
 #include "ninfer/distributed/deployment.h"
 #include "ninfer/distributed/execution_driver.h"
@@ -163,6 +164,7 @@ void print_usage() {
         "  --log-level <lvl>            trace|debug|info|warn|error (default: info)\n"
         "  --log-format <fmt>           pretty | json (default: pretty)\n"
         "  --status-interval <sec>      Periodic active-traffic heartbeat seconds (0=off, default: 10)\n"
+        "  --request-ledger-capacity <N>  Finished request history (0=off, default: 512)\n"
         "  --log-requests <0|1>         Log per-request summary at INFO level (default: 0)\n"
         "  --always-return-metrics <0|1>  Include ninfer_metrics in all responses (default: 0)\n"
         "  --step-timing [0|1|true|false]  Enable per-step host/GPU timing breakdown (default: off)\n");
@@ -272,6 +274,8 @@ int main(int argc, char** argv) {
                 launch.log_format = std::string(next());
             } else if (arg == "--status-interval") {
                 cfg.status_log_interval_sec = ninfer::runtime::parse_u32_strict(arg, next(), 0U);
+            } else if (arg == "--request-ledger-capacity") {
+                cfg.request_ledger_capacity = ninfer::runtime::parse_u32_strict(arg, next());
             } else if (arg == "--log-requests") {
                 cfg.log_requests = ninfer::runtime::parse_bool_flag(arg, next());
             } else if (arg == "--always-return-metrics") {
@@ -547,17 +551,18 @@ int main(int argc, char** argv) {
             if (cfg.locality.node_id == 0U) { cfg.locality.node_id = auto_loc.node_id; }
             if (cfg.locality.clique_id == 0U) { cfg.locality.clique_id = auto_loc.clique_id; }
             if (cfg.locality.numa_node == 0U) { cfg.locality.numa_node = auto_loc.numa_node; }
-            const std::string sm_str =
+            const std::string capability =
                 dev_env.compute_capability_major > 0
-                    ? ("SM " + std::to_string(dev_env.compute_capability_major) + "." +
-                       std::to_string(dev_env.compute_capability_minor))
+                    ? ("compute capability " + std::to_string(dev_env.compute_capability_major) +
+                       "." + std::to_string(dev_env.compute_capability_minor))
                     : std::string("unknown");
-            ninfer::log::info("fabric",
-                              "GPU " + std::to_string(rank0_dev) + ": " +
-                                  (dev_env.gpu_name.empty() ? std::string("device") : dev_env.gpu_name) +
-                                  " (" + sm_str + ") | PCI " + fabric.pci_bus_id +
-                                  " | NUMA " + std::to_string(fabric.numa_node) +
-                                  " | RDMA HCAs: " + std::to_string(fabric.rdma_hcas.size()));
+            ninfer::log::info(
+                "fabric",
+                "GPU " + std::to_string(rank0_dev) + ": " +
+                    (dev_env.gpu_name.empty() ? std::string("device") : dev_env.gpu_name) + " (" +
+                    capability + ") | PCI " + fabric.pci_bus_id + " | NUMA " +
+                    std::to_string(fabric.numa_node) +
+                    " | RDMA HCAs: " + std::to_string(fabric.rdma_hcas.size()));
             if (fabric.translated_iommu_no_pt) {
                 ninfer::log::warn("fabric",
                                   "kernel cmdline has translated IOMMU without iommu=pt; "
@@ -583,6 +588,7 @@ int main(int argc, char** argv) {
         ninfer::distributed::Rank0StartupReport startup;
 
         if (topo.world_size() > 1U) {
+            dcfg.rank0_hardware = ninfer::runtime::rank_hardware(fabric, dev_env);
             dist_driver = std::make_unique<ninfer::distributed::DistributedExecutionDriver>(
                 dcfg, [](const ninfer::model::ModelLoadOptions& opt) {
                     return ninfer::runtime::load_model_instance(opt);
@@ -637,6 +643,9 @@ int main(int argc, char** argv) {
                 }
                 ninfer::log::info("boot", wbuf);
             }
+            startup.ranks.push_back(ninfer::runtime::build_rank_inventory(
+                0, topo, fabric, dev_env, single_instance->descriptor(),
+                dcfg.rank0_options.comm_backend, startup.model_load_ms, startup.warmup));
             exec_backend = &single_instance->execution_backend();
             local_inst   = single_instance.get();
         }
@@ -663,59 +672,28 @@ int main(int argc, char** argv) {
         auto grammar = ninfer::runtime::build_grammar_compiler(frontend_cfg, fe_opts);
         auto fe = factory.create(std::move(frontend_cfg));
 
-        ninfer::obs::BootReport boot{};
-        boot.binary        = "ninfer-serve";
-        boot.instance_id   = cfg.instance_id;
-        boot.role          = (eng_overrides.initial_role == ninfer::ServingRole::PrefillOnly)
-                                 ? "prefill"
-                                 : (eng_overrides.initial_role == ninfer::ServingRole::DecodeOnly
-                                        ? "decode"
-                                        : "unified");
-        boot.listen_host   = cfg.http.bind_host;
-        boot.device_id     = rank0_dev;
-        boot.device_name   = !desc.device_name.empty() ? desc.device_name : dev_env.gpu_name;
-        boot.compute_capability = desc.compute_capability;
-        boot.unified_memory     = desc.shared_physical_memory;
-        boot.numa_node          = fabric.numa_node;
-        boot.rdma_hca_count     = static_cast<std::uint32_t>(fabric.rdma_hcas.size());
-        boot.comm_backend       = dcfg.rank0_options.comm_backend;
-        boot.world_size         = topo.world_size();
-        boot.tp_size            = topo.config.tp_size;
-        boot.pp_size            = topo.config.pp_size;
-        boot.dp_size            = topo.config.dp_size;
-        boot.cp_size            = topo.config.resolved_kv_cp();
-        boot.ep_size            = topo.config.ep_size;
-        boot.etp_size           = topo.config.etp_size;
-        boot.model_id           = cfg.model_id;
-        boot.architecture       = desc.architecture;
-        boot.artifact_path      = node0_artifact;
-        boot.artifact_bytes     = ninfer::runtime::artifact_total_bytes(node0_artifact);
-        ninfer::runtime::populate_model_boot_report(boot, desc, startup);
-        boot.speculative_adaptive = eng_overrides.spec_adaptive;
-        boot.max_batch_size       = cfg.engine.scheduler.max_batch_size;
-        boot.fabric_probe_ms      = fabric_probe_ms;
-        boot.pd_enabled           = dcfg.rank0_options.pd_transfer.enabled;
-        if (boot.pd_enabled) {
-            const auto& pd_cfg = dcfg.rank0_options.pd_transfer;
-            boot.pd_pool_role  = (pd_cfg.pool_role == ninfer::model::PdPoolRole::PrefillOnly)
-                                     ? "prefill"
-                                     : (pd_cfg.pool_role == ninfer::model::PdPoolRole::DecodeOnly
-                                            ? "decode"
-                                            : "bidirectional");
-            boot.pd_transfer_backends = pd_cfg.transfer_backends;
-            boot.pd_data_bind_host    = pd_cfg.data_bind_host;
-            boot.pd_advertised_host   = pd_cfg.advertised_host;
-            boot.pd_staging_ring_mb   = pd_cfg.staging_ring_mb;
-        }
-
-        if (local_inst != nullptr) {
-            cfg.eplb_stats_provider = [local_inst]() noexcept { return local_inst->eplb_stats(); };
-        }
+        ninfer::obs::InstanceInfo boot;
+        ninfer::runtime::populate_instance_info(boot, launch, desc, startup, node0_artifact,
+                                                fabric_probe_ms, ms_since(boot_start));
+        cfg.instance_info          = boot;
+        cfg.backend_stats_provider = [local_inst]() noexcept {
+            const auto e = local_inst->eplb_stats();
+            ninfer::obs::BackendRuntimeStats stats;
+            stats.graph_body_hits   = local_inst->graph_body_hits();
+            stats.graph_body_misses = local_inst->graph_body_misses();
+            stats.eplb_enabled      = local_inst->descriptor().eplb_enabled;
+            stats.eplb              = {stats.eplb_enabled,   e.steps_observed,    e.slow_windows,
+                                       e.fast_drifts,        e.plans_proposed,    e.plans_committed,
+                                       e.plans_aborted,      e.slots_transferred, e.primary_swaps,
+                                       e.replicas_created,   e.replicas_evicted,  e.calib_cache_hits,
+                                       e.calib_cache_misses, e.last_drift_cosine, e.calibrated_slot_tax_us};
+            return stats;
+        };
         ninfer::serve::ServingRuntime server(cfg, *exec_backend, std::move(fe), grammar.get());
         server.start();
         boot.listen_port   = server.port();
-        boot.total_boot_ms = ms_since(boot_start);
-        server.set_boot_report(boot);
+        boot.startup_timings_ms.total_boot = ms_since(boot_start);
+        server.set_instance_info(boot);
 
         ninfer::log::info("boot",
                           "Ready — listening on http://" + cfg.http.bind_host + ":" +
@@ -723,49 +701,48 @@ int main(int argc, char** argv) {
                               ", role=" + boot.role + ")");
         ninfer::log::emit_summary(ninfer::log::Level::Info, "boot", "boot_summary",
                                   ninfer::obs::format_boot_summary_pretty(boot),
-                                  ninfer::obs::encode_boot_report_json(boot));
+                                  ninfer::obs::encode_instance_info_json(boot));
 
         while (!g_stop) std::this_thread::sleep_for(std::chrono::milliseconds(50));
         const auto t_drain0 = std::chrono::steady_clock::now();
         ninfer::log::info("boot", "Shutdown signal received; draining active requests...");
         server.begin_drain();
         (void)server.wait_drained(std::chrono::seconds(5));
-        const auto ssum = server.shutdown_summary();
         server.stop();
+        const auto ssum = server.shutdown_summary();
         char dbuf[128];
         std::snprintf(dbuf, sizeof(dbuf), "Drain completed in %.2fs", ms_since(t_drain0) / 1000.0);
         ninfer::log::info("boot", dbuf);
         ninfer::log::emit_summary(ninfer::log::Level::Info, "boot", "shutdown_summary",
                                   ninfer::obs::format_shutdown_summary_pretty(ssum),
                                   ninfer::obs::encode_shutdown_summary_json(ssum));
-        if (local_inst != nullptr) {
-            char gbuf[128];
-            std::snprintf(gbuf, sizeof(gbuf), "graph_body_hits=%llu graph_body_misses=%llu",
-                          static_cast<unsigned long long>(local_inst->graph_body_hits()),
-                          static_cast<unsigned long long>(local_inst->graph_body_misses()));
-            ninfer::log::info("serve", gbuf);
-            const auto est = local_inst->eplb_stats();
-            if (dcfg.rank0_options.eplb.mode != ninfer::eplb::EplbMode::Off ||
-                est.steps_observed > 0U || est.calib_cache_hits > 0U ||
-                est.calib_cache_misses > 0U) {
-                char ebuf[256];
-                std::snprintf(
-                    ebuf, sizeof(ebuf),
-                    "eplb_shutdown steps=%llu slow_windows=%llu fast_drifts=%llu proposed=%llu "
-                    "committed=%llu aborted=%llu swaps=%llu replicas=%llu evicts=%llu slots=%llu",
-                    static_cast<unsigned long long>(est.steps_observed),
-                    static_cast<unsigned long long>(est.slow_windows),
-                    static_cast<unsigned long long>(est.fast_drifts),
-                    static_cast<unsigned long long>(est.plans_proposed),
-                    static_cast<unsigned long long>(est.plans_committed),
-                    static_cast<unsigned long long>(est.plans_aborted),
-                    static_cast<unsigned long long>(est.primary_swaps),
-                    static_cast<unsigned long long>(est.replicas_created),
-                    static_cast<unsigned long long>(est.replicas_evicted),
-                    static_cast<unsigned long long>(est.slots_transferred));
-                ninfer::log::info("eplb", ebuf);
-            }
-        }
+        const auto stats                  = cfg.backend_stats_provider();
+        const auto& e                     = stats.eplb;
+        const ninfer::log::Field fields[] = {{"graph_body_hits", stats.graph_body_hits},
+                                             {"graph_body_misses", stats.graph_body_misses},
+                                             {"eplb_enabled", e.enabled},
+                                             {"steps_observed", e.steps_observed},
+                                             {"slow_windows", e.slow_windows},
+                                             {"fast_drifts", e.fast_drifts},
+                                             {"plans_proposed", e.plans_proposed},
+                                             {"plans_committed", e.plans_committed},
+                                             {"plans_aborted", e.plans_aborted},
+                                             {"slots_transferred", e.slots_transferred},
+                                             {"primary_swaps", e.primary_swaps},
+                                             {"replicas_created", e.replicas_created},
+                                             {"replicas_evicted", e.replicas_evicted},
+                                             {"calib_cache_hits", e.calib_cache_hits},
+                                             {"calib_cache_misses", e.calib_cache_misses},
+                                             {"last_drift_cosine", e.last_drift_cosine},
+                                             {"calibrated_slot_tax_us", e.calibrated_slot_tax_us}};
+        ninfer::log::emit_event(ninfer::log::Level::Info, "serve", "backend_shutdown",
+                                "Graph hits=" + std::to_string(stats.graph_body_hits) +
+                                    " misses=" + std::to_string(stats.graph_body_misses) +
+                                    " | EPLB plans committed=" + std::to_string(e.plans_committed) +
+                                    " aborted=" + std::to_string(e.plans_aborted),
+                                ninfer::log::format() == ninfer::log::Format::Json
+                                    ? std::span<const ninfer::log::Field>{fields}
+                                    : std::span<const ninfer::log::Field>{});
         return 0;
     } catch (const std::exception& ex) {
         std::fprintf(stderr, "ninfer-serve fatal error: %s\n", ex.what());

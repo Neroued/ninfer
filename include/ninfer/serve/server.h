@@ -1,18 +1,19 @@
 #pragma once
 
-#include "ninfer/core/telemetry.h"
+#include "ninfer/obs/types.h"
 #include "ninfer/engine/background.h"
 #include "ninfer/engine/engine.h"
-#include "ninfer/eplb/types.h"
 #include "ninfer/frontend/frontend.h"
 #include "ninfer/net/http.h"
 #include "ninfer/protocol/types.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <functional>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -33,7 +34,9 @@ struct ServingConfig {
     std::uint32_t status_log_interval_sec = 10; // 0 disables periodic active-traffic heartbeat
     bool log_requests                     = false;
     bool always_return_metrics            = false;
-    std::optional<obs::BootReport> boot_report{};
+    std::size_t request_ledger_capacity   = 512;
+    std::optional<obs::InstanceInfo> instance_info{};
+    obs::BackendStatsProvider backend_stats_provider{};
     net::HttpServerConfig http{};
     engine::EngineConfig engine{};
     engine::HostTransferPacerConfig pacer{};
@@ -50,8 +53,6 @@ struct ServingConfig {
     std::function<void(const protocol::CanonicalRequest&, frontend::PreparedPrompt&,
                        engine::RequestSpec&)>
         multimodal_hook{};
-    // Optional live EPLB runtime stats callback exposed via GET /stats.
-    std::function<eplb::EplbRuntimeStats()> eplb_stats_provider{};
     // Periodic SSE comment heartbeat while admitted prefill awaits first token (0 = disabled).
     std::uint32_t sse_heartbeat_interval_ms = 15000;
     // Aggregate live host vision staging cap across concurrent requests (0 = unlimited).
@@ -87,7 +88,7 @@ public:
     [[nodiscard]] engine::PdStats pd_stats() const noexcept;
     [[nodiscard]] engine::EngineStats engine_stats() const noexcept;
     [[nodiscard]] obs::ShutdownSummary shutdown_summary() const;
-    void set_boot_report(obs::BootReport report);
+    void set_instance_info(obs::InstanceInfo info);
 
 private:
     struct Impl;

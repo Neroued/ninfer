@@ -2469,7 +2469,7 @@ TEST_CASE("HTTP input items, counting, sampling defaults and constraints on both
     }
 }
 
-TEST_CASE("E2E: Observability API (/stats, /v1/system/info, X-NInfer-Metrics, reasoning_tokens, Router /stats)") {
+TEST_CASE("E2E: Observability API (/obs, X-NInfer-Metrics, reasoning_tokens, Router /stats)") {
     ScriptedCpuBackend backend("step1</think>final answer");
 
     frontend::TextFrontendConfig fcfg;
@@ -2478,22 +2478,23 @@ TEST_CASE("E2E: Observability API (/stats, /v1/system/info, X-NInfer-Metrics, re
 
     auto scfg = make_serve_cfg("obs-0", 77, ninfer::ServingRole::Unified, "qwen-obs");
     scfg.status_log_interval_sec = 0; // quiet in unit test
-    obs::BootReport br{};
-    br.instance_id        = "obs-0";
-    br.model_id           = "qwen-obs";
-    br.architecture       = "qwen4";
-    br.device_name        = "CPU-Mock";
-    br.kv_quant           = "fp8";
-    br.max_batch_size     = 8;
-    br.max_context_tokens = 4096;
-    scfg.boot_report      = br;
-    scfg.eplb_stats_provider = []() noexcept {
-        eplb::EplbRuntimeStats st{};
-        st.steps_observed  = 128U;
-        st.slow_windows    = 1U;
-        st.plans_proposed  = 2U;
-        st.plans_committed = 2U;
-        st.primary_swaps   = 1U;
+    obs::InstanceInfo info;
+    info.instance_id                             = "obs-0";
+    info.model.model_id                          = "qwen-obs";
+    info.model.architecture                      = "qwen4";
+    info.model.kv_quant                          = "fp8";
+    info.model.limits.max_batch_size_per_replica = 8;
+    info.model.limits.max_context_tokens         = 4096;
+    info.ranks.emplace_back().device_name        = "CPU-Mock";
+    scfg.instance_info                           = info;
+    scfg.backend_stats_provider                  = []() noexcept {
+        obs::BackendRuntimeStats st;
+        st.eplb_enabled         = true;
+        st.eplb.steps_observed  = 128U;
+        st.eplb.slow_windows    = 1U;
+        st.eplb.plans_proposed  = 2U;
+        st.eplb.plans_committed = 2U;
+        st.eplb.primary_swaps   = 1U;
         return st;
     };
 
@@ -2501,12 +2502,11 @@ TEST_CASE("E2E: Observability API (/stats, /v1/system/info, X-NInfer-Metrics, re
     server.start();
     const std::uint16_t port = server.port();
 
-    // 1. Removed v1 /monitor/snapshot returns 404; /v1/system/info returns BootReport JSON.
+    // 1. The startup inventory is available on the observability surface.
     CHECK(http_call(port, "GET", "/monitor/snapshot").status == 404);
-    const auto info_r = http_call(port, "GET", "/v1/system/info");
+    const auto info_r = http_call(port, "GET", "/obs/info");
     REQUIRE(info_r.status == 200);
     const auto info_doc = json::Doc::parse(info_r.body);
-    CHECK(info_doc.root().at("schema_version").as_u64() == 3U);
     CHECK(info_doc.root().at("version").as_string() == ninfer::version_string());
     CHECK(info_doc.root().ptr("/model/architecture").as_string() == "qwen4");
 
@@ -2542,17 +2542,16 @@ TEST_CASE("E2E: Observability API (/stats, /v1/system/info, X-NInfer-Metrics, re
     CHECK(sse_metrics.body.find("\"ninfer_metrics\"") != std::string::npos);
     CHECK(sse_metrics.body.find("data: [DONE]") != std::string::npos);
 
-    // 4. GET /stats returns step cadence & steady decode buckets.
-    const auto stats_r = http_call(port, "GET", "/stats");
+    // 4. The full serve snapshot returns cadence and steady decode buckets.
+    const auto stats_r = http_call(port, "GET", "/obs/snapshot");
     REQUIRE(stats_r.status == 200);
     const auto sdoc = json::Doc::parse(stats_r.body);
-    CHECK(sdoc.root().at("schema_version").as_u64() == 3U);
     CHECK(sdoc.root().at("version").as_string() == ninfer::version_string());
     CHECK(sdoc.root().ptr("/window_10s/speculative_acceptance_rate").is_number());
     CHECK(sdoc.root().ptr("/requests/completed").as_u64() == 3U);
     CHECK(sdoc.root().ptr("/steps/decode/steps").as_u64() > 0U);
     CHECK(sdoc.root().ptr("/steps/decode_by_batch").size() >= 1U);
-    CHECK(sdoc.root().ptr("/memory/arena_usable_bytes").as_u64() > 0U);
+    CHECK(sdoc.root().ptr("/context/device/usable_bytes").as_u64() > 0U);
     CHECK(sdoc.root().ptr("/eplb/steps_observed").as_u64() == 128U);
     CHECK(sdoc.root().ptr("/eplb/plans_committed").as_u64() == 2U);
     CHECK(sdoc.root().ptr("/eplb/primary_swaps").as_u64() == 1U);

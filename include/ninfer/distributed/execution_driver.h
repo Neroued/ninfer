@@ -8,6 +8,7 @@
 #include "ninfer/model/pd_transfer.h"
 #include "ninfer/model/registry.h"
 #include "ninfer/model/topology.h"
+#include "ninfer/obs/types.h"
 
 #include <atomic>
 #include <cstdint>
@@ -68,14 +69,33 @@ struct WorkerRuntimeSpec {
 [[nodiscard]] std::vector<std::byte> encode_worker_runtime_spec(const WorkerRuntimeSpec& spec);
 [[nodiscard]] WorkerRuntimeSpec decode_worker_runtime_spec(std::span<const std::byte> bytes);
 
+inline constexpr model::GroupId kObsRankInventoryGroupId = 0x4F425352U; // OBSR
+
+// Hardware probes are supplied by the application. The distributed library only
+// combines their values with the final post-warmup descriptor.
+[[nodiscard]] obs::RankInventory describe_rank(obs::RankInventory hardware,
+                                               const model::RankIdentity& rank,
+                                               const model::ModelRuntimeDescriptor& desc,
+                                               std::string_view comm_backend, double model_load_ms,
+                                               const model::ModelWarmupReport& warmup);
+
+class BootstrapClient;
+
+// All ranks rendezvous once. Only rank zero materializes the ordered report.
+[[nodiscard]] std::vector<obs::RankInventory>
+exchange_rank_inventory(BootstrapClient& client, std::uint32_t world_size,
+                        const obs::RankInventory& local, int timeout_ms);
+
 // Local model loader duration excludes bootstrap, the world barrier and warmup.
 struct Rank0StartupReport {
     double model_load_ms = 0.0;
     model::ModelWarmupReport warmup{};
+    std::vector<obs::RankInventory> ranks{};
 };
 
 struct DistributedDriverConfig {
     model::ModelLoadOptions rank0_options{};
+    obs::RankInventory rank0_hardware{};
     std::string log_level           = "info";
     std::string bootstrap_bind_host = "0.0.0.0";
     std::string bootstrap_host      = "127.0.0.1";

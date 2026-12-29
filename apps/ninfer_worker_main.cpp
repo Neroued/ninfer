@@ -141,11 +141,15 @@ int run_rank_worker(ninfer::model::ModelLoadOptions opts, const std::string& boo
                 gid, gsz, lrk, ep, std::max(tms, connect_timeout_ms));
         };
 
+        const auto load_start = std::chrono::steady_clock::now();
         auto instance = ninfer::runtime::load_model_instance(opts);
+        const double load_ms =
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - load_start)
+                .count();
+        ninfer::model::ModelWarmupReport wrep;
         if (opts.enable_warmup) {
             client.barrier(0x5741524DU, std::max(connect_timeout_ms, 120000));
-            const auto wrep =
-                instance->warmup(ninfer::model::ModelWarmupOptions{.enabled = true});
+            wrep = instance->warmup(ninfer::model::ModelWarmupOptions{.enabled = true});
             ninfer::log::info("ninfer-worker",
                               "rank " + std::to_string(opts.rank) + " warmup completed in " +
                                   std::to_string(static_cast<std::int64_t>(wrep.total_ms)) +
@@ -157,6 +161,18 @@ int run_rank_worker(ninfer::model::ModelLoadOptions opts, const std::string& boo
                                   std::to_string(static_cast<std::int64_t>(wrep.vision_ms)) +
                                   " ms)");
         }
+#ifdef NINFER_HAS_DEVICE
+        const auto& fabric = ninfer::probe_device_fabric(opts.device_id);
+        const auto env     = ninfer::query_device_environment(opts.device_id);
+#else
+        const ninfer::DeviceFabricInfo fabric{};
+        ninfer::DeviceEnvironmentInfo env{};
+        env.device_id = opts.device_id;
+#endif
+        const auto inventory = ninfer::runtime::build_rank_inventory(
+            opts.rank, topo, fabric, env, instance->descriptor(), opts.comm_backend, load_ms, wrep);
+        (void)ninfer::distributed::exchange_rank_inventory(client, topo.world_size(), inventory,
+                                                           connect_timeout_ms);
         ninfer::log::info("ninfer-worker",
                           "rank " + std::to_string(opts.rank) + " loaded " +
                               instance->descriptor().architecture + " and entering control loop");

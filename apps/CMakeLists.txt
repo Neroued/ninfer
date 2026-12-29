@@ -53,6 +53,10 @@ endif()
 
   add_executable(ninfer-worker ninfer_worker_main.cpp)
   target_link_libraries(ninfer-worker PRIVATE ninfer_runtime)
+  if(TARGET ninfer_device)
+    target_link_libraries(ninfer-worker PRIVATE ninfer_device)
+    target_compile_definitions(ninfer-worker PRIVATE NINFER_HAS_DEVICE=1)
+  endif()
   ninfer_apply_warnings(ninfer-worker)
 endif()
 

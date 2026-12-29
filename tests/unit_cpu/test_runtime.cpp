@@ -2,9 +2,13 @@
 
 #include "common/bench_stats.h"
 #include "common/runtime_assembly.h"
+#include "ninfer/distributed/bootstrap.h"
 #include "ninfer/error.h"
+#include "ninfer/obs/format_pretty.h"
+#include "ninfer/obs/json_codec.h"
 #include "ninfer/json/json.h"
 
+#include <future>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -285,13 +289,13 @@ grammar_compiler_threads = 0
     }
 }
 
-TEST_CASE("Boot report separates rank zero loading, warmup timings and graph count") {
+TEST_CASE("Instance inventory separates rank zero loading, warmup timings and graph count") {
     model::ModelRuntimeDescriptor desc;
     desc.bind_ngram(2U, model::NgramPlacement::Host, "q8_g32_fp16",
                     "/models/override.q8.ninfer", 21846036480ULL);
     desc.enable_prefix_cache = true;
     desc.index_cache_quant_name = "bf16";
-    const distributed::Rank0StartupReport startup{
+    distributed::Rank0StartupReport startup{
         .model_load_ms = 75.0,
         .warmup        = {.total_ms        = 16,
                           .prefill_ms      = 3,
@@ -300,34 +304,66 @@ TEST_CASE("Boot report separates rank zero loading, warmup timings and graph cou
                           .graphs_captured = 7},
     };
     for (const auto world : {1U, 2U}) {
-        obs::BootReport boot;
-        boot.world_size = world;
-        populate_model_boot_report(boot, desc, startup);
+        ServeLaunchConfig cfg;
+        cfg.driver.rank0_options.parallel.dp_size = world;
+        desc.topology                = model::build_topology(cfg.driver.rank0_options.parallel);
+        desc.kv_capacity_tokens_peak = 2000;
+        auto inventory               = [&](std::uint32_t rank) {
+            DeviceFabricInfo fabric;
+            fabric.pci_bus_id = "bus-" + std::to_string(rank);
+            DeviceEnvironmentInfo env;
+            env.device_id = static_cast<std::int32_t>(rank);
+            return build_rank_inventory(rank, desc.topology, fabric, env, desc, "auto",
+                                                      startup.model_load_ms + rank, startup.warmup);
+        };
+        if (world == 1) {
+            startup.ranks = {inventory(0)};
+        } else {
+            const auto digest = desc.topology.digest.lo ^ desc.topology.digest.hi;
+            distributed::BootstrapCoordinator coordinator("127.0.0.1", 0, world, digest);
+            coordinator.start();
+            distributed::BootstrapClient leader, worker;
+            leader.connect("127.0.0.1", coordinator.bound_port(), 0, digest, 3000);
+            worker.connect("127.0.0.1", coordinator.bound_port(), 1, digest, 3000);
+            auto peer     = std::async(std::launch::async, [&] {
+                return distributed::exchange_rank_inventory(worker, world, inventory(1), 3000);
+            });
+            startup.ranks = distributed::exchange_rank_inventory(leader, world, inventory(0), 3000);
+            CHECK(peer.get().empty());
+            coordinator.stop();
+        }
+        obs::InstanceInfo boot;
+        populate_instance_info(boot, cfg, desc, startup, {}, 4, 100);
         const auto pretty = obs::format_boot_summary_pretty(boot);
-        CHECK(pretty.find("KV: fp8  |  IndexCache: bf16") != std::string::npos);
-        CHECK(pretty.find("Ngram: host (q8_g32_fp16, override)") != std::string::npos);
-        const auto doc  = json::Doc::parse(obs::encode_boot_report_json(boot));
+        CHECK(pretty.find("Rank " + std::to_string(world - 1)) != std::string::npos);
+        const auto doc  = json::Doc::parse(obs::encode_instance_info_json(boot));
         const auto root = doc.root();
         CHECK(root.ptr("/model/kv_quant").as_string() == "fp8");
         CHECK(root.ptr("/model/index_cache_quant").as_string() == "bf16");
-        CHECK(root.ptr("/model/ngram_placement").as_string() == "host");
-        CHECK(root.ptr("/model/ngram_format").as_string() == "q8_g32_fp16");
-        CHECK(root.ptr("/model/ngram_artifact_path").as_string() == "/models/override.q8.ninfer");
-        CHECK(root.ptr("/model/ngram_table_bytes").as_u64() == 21846036480ULL);
-        CHECK(root.ptr("/model/prefix_cache").as_bool());
-        CHECK(root.at("model_startup_scope").as_string() == "rank0");
-        CHECK(root.at("warmup_graphs_captured").as_u64() == 7);
+        CHECK(root.ptr("/model/ngram/placement").as_string() == "host");
+        CHECK(root.ptr("/model/ngram/format").as_string() == "q8_g32_fp16");
+        CHECK(root.ptr("/model/ngram/artifact_path").as_string() == "/models/override.q8.ninfer");
+        CHECK(root.ptr("/model/ngram/table_bytes").as_u64() == 21846036480ULL);
+        CHECK(root.ptr("/model/features/prefix_cache").as_bool());
+        CHECK(root.ptr("/capacity/kv_tokens_total_peak").as_u64() == 2000 * world);
+        CHECK(root.ptr("/topology/dp").as_u64() == world);
+        REQUIRE(root.at("ranks").size() == world);
+        const auto last = root.at("ranks").at(world - 1);
+        CHECK(last.at("warmup_graphs_captured").as_u64() == 7);
+        CHECK(last.at("model_load_ms").as_f64() == 75 + world - 1);
+        CHECK(last.ptr("/coords/dp").as_u64() == world - 1);
+        CHECK(last.at("pci_bus_id").as_string() == "bus-" + std::to_string(world - 1));
         const auto ms = root.at("startup_timings_ms");
         CHECK_FALSE(ms.contains("warmup_graphs_captured"));
-        CHECK(ms.at("model_load").as_f64() == 75);
-        CHECK(ms.at("warmup_total").as_f64() == 16);
-        CHECK(ms.at("warmup_prefill").as_f64() == 3);
-        CHECK(ms.at("warmup_graphs").as_f64() == 9);
-        CHECK(ms.at("warmup_vision").as_f64() == 4);
+        CHECK(ms.at("model_load_rank0").as_f64() == 75);
+        CHECK(ms.at("warmup_total_rank0").as_f64() == 16);
+        CHECK(ms.at("warmup_prefill_rank0").as_f64() == 3);
+        CHECK(ms.at("warmup_graphs_rank0").as_f64() == 9);
+        CHECK(ms.at("warmup_vision_rank0").as_f64() == 4);
     }
 }
 
-TEST_CASE("PD configuration is visible in both dry-run summary and BootReport") {
+TEST_CASE("PD configuration is visible in both dry-run summary and InstanceInfo") {
     ServeLaunchConfig cfg;
     parse_serve_toml(R"(
 [server]
@@ -335,6 +371,8 @@ host = "0.0.0.0"
 port = 8001
 role = "prefill"
 instance_id = "p-0"
+[observability]
+request_ledger_capacity = 0
 [model]
 artifact = "/models/base.ninfer"
 [pd]
@@ -346,6 +384,7 @@ rdma_hcas = ["rocep1s0f0"]
 staging_ring_mb = 64
 )",
                      cfg);
+    CHECK(cfg.serving.request_ledger_capacity == 0);
     cfg.driver.rank0_options.pd_transfer.pool_role = model::PdPoolRole::PrefillOnly;
     const auto topo    = model::build_topology(cfg.driver.rank0_options.parallel);
     const auto summary = format_effective_config_summary(cfg, topo);
@@ -358,20 +397,16 @@ staging_ring_mb = 64
     CHECK(summary.find("advertise_host=198.51.100.50") != std::string::npos);
     CHECK(summary.find("staging=64MiB") != std::string::npos);
 
-    obs::BootReport boot;
-    boot.role                 = "prefill";
-    boot.pd_enabled           = true;
-    boot.pd_pool_role         = "prefill";
-    boot.pd_transfer_backends = {"rdma_gdr", "tcp"};
-    boot.pd_data_bind_host    = "198.51.100.50";
-    boot.pd_advertised_host   = "198.51.100.50";
-    boot.pd_staging_ring_mb   = 64;
-    const auto pretty         = obs::format_boot_summary_pretty(boot);
-    CHECK(pretty.find("PD          Role: prefill") != std::string::npos);
-    CHECK(pretty.find("Backends: rdma_gdr,tcp") != std::string::npos);
-    CHECK(pretty.find("Bind: 198.51.100.50") != std::string::npos);
-    CHECK(pretty.find("Staging: 64 MiB") != std::string::npos);
-    const auto doc = json::Doc::parse(obs::encode_boot_report_json(boot));
+    model::ModelRuntimeDescriptor desc;
+    desc.topology = topo;
+    obs::InstanceInfo boot;
+    populate_instance_info(boot, cfg, desc, {}, {}, 0, 0);
+    const auto pretty = obs::format_boot_summary_pretty(boot);
+    CHECK(pretty.find("prefill  full_state") != std::string::npos);
+    CHECK(pretty.find("staging=64 MiB") != std::string::npos);
+    const auto doc = json::Doc::parse(obs::encode_instance_info_json(boot));
+    CHECK(doc.root().ptr("/pd/transfer_backends/1").as_string() == "tcp");
+    CHECK(doc.root().ptr("/pd/advertised_host").as_string() == "198.51.100.50");
     CHECK(doc.root().ptr("/pd/enabled").as_bool());
     CHECK(doc.root().ptr("/pd/pool_role").as_string() == "prefill");
     CHECK(doc.root().ptr("/pd/data_bind_host").as_string() == "198.51.100.50");

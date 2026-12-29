@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ninfer/core/telemetry.h"
+#include "ninfer/obs/json_codec.h"
 
 #include <cstdint>
 #include <iosfwd>

@@ -1,6 +1,7 @@
 #pragma once
 
-#include "ninfer/core/telemetry.h"
+#include "ninfer/core/device.h"
+#include "ninfer/obs/types.h"
 #include "ninfer/engine/config.h"
 #include "ninfer/frontend/frontend.h"
 #include "ninfer/model/registry.h"
@@ -98,8 +99,13 @@ void populate_serving_frontend_bootstrap(const model::ModelRuntimeDescriptor& de
                                  engine::RequestSpec&)>
 build_multimodal_hook(model::ModelInstance& instance);
 
-void populate_model_boot_report(obs::BootReport& boot, const model::ModelRuntimeDescriptor& desc,
-                                const distributed::Rank0StartupReport& startup);
+[[nodiscard]] obs::RankInventory rank_hardware(const DeviceFabricInfo& fabric,
+                                               const DeviceEnvironmentInfo& env);
+[[nodiscard]] obs::RankInventory
+build_rank_inventory(model::RankId rank, const model::ExecutionTopology& topology,
+                     const DeviceFabricInfo& fabric, const DeviceEnvironmentInfo& env,
+                     const model::ModelRuntimeDescriptor& desc, std::string_view comm_backend,
+                     double model_load_ms, const model::ModelWarmupReport& warmup);
 
 // Unified serving configuration (single source of truth for TOML + CLI + --dry-run).
 struct ServeLaunchConfig {
@@ -115,6 +121,11 @@ struct ServeLaunchConfig {
     bool step_timing       = false;
     bool dry_run           = false;
 };
+
+void populate_instance_info(obs::InstanceInfo& info, const ServeLaunchConfig& launch,
+                            const model::ModelRuntimeDescriptor& desc,
+                            const distributed::Rank0StartupReport& startup,
+                            const std::string& artifact, double fabric_ms, double total_boot_ms);
 
 // Parses unified serve.toml ([server], [model], [engine], [frontend], [parallel],
 // [cluster], [node_defaults], [[nodes]], optional topology_file) with strict unknown-key checks.

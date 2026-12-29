@@ -79,6 +79,13 @@ void Qwen35InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
             : "none";
     runtime_desc.offload_moe_enabled = offload_moe;
     runtime_desc.vision_enabled      = config.enable_vision && model_cfg.vision.has_value();
+    if (audio_synthesizer != nullptr && model_cfg.tts.has_value()) {
+        runtime_desc.audio_output_enabled = true;
+        runtime_desc.audio_voices         = audio_synthesizer->available_voices();
+        runtime_desc.default_audio_voice  = audio_synthesizer->default_voice();
+        runtime_desc.tts_bos_token_id     = model_cfg.tts->tts_bos_token_id;
+        runtime_desc.tts_eos_token_id     = model_cfg.tts->tts_eos_token_id;
+    }
     runtime_desc.device_name         = dev_ctx.properties().name;
     if (dev_ctx.properties().compute_capability_major > 0) {
         runtime_desc.compute_capability =
@@ -447,6 +454,9 @@ public:
     }
     model::MultimodalPreprocessor* multimodal_preprocessor() noexcept override {
         return state_->mm_preprocessor.get();
+    }
+    model::AudioSynthesizer* audio_synthesizer() noexcept override {
+        return state_->audio_synthesizer.get();
     }
     ArenaBacking* device_arena() noexcept override { return &state_->zone3_device_arena; }
     ArenaBacking* host_arena() noexcept override {

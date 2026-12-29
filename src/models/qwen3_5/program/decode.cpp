@@ -162,8 +162,17 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
     }
 
     Tensor ltok_t(st.last_tokens_dev.span(), DType::I32, {max_active_seqs});
+    bool any_capture_hidden = false;
+    if (!is_zero_src && !is_spec) {
+        for (const auto& w : cmd.work) {
+            if (w.capture_hidden_state) {
+                any_capture_hidden = true;
+                break;
+            }
+        }
+    }
     const bool use_graph =
-        allow_graph &&
+        allow_graph && !any_capture_hidden &&
         !(si.coupled && (si.domain_any_ragged || si.max_tokens > T || si.max_samp > B));
     const auto moe_regime = (si.coupled && si.domain_any_ragged) ? comm::MoeRegime::Prefill
                                                                  : comm::MoeRegime::Decode;
@@ -178,6 +187,7 @@ BatchedStepBinding Qwen35StepExecutor::pack_batched_step(const GpuStepContext& c
     out.max_top_lp_k           = sampling.max_top_logprobs;
     out.any_spec_grammar       = is_spec && sampling_stage.defer_masks;
     out.split_head_decision    = !is_spec && sampling_stage.defer_masks;
+    out.any_capture_hidden     = any_capture_hidden;
     out.use_graph           = use_graph;
     out.B_act               = B_act;
     out.B                   = B;

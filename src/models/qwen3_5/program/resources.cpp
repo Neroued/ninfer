@@ -338,18 +338,24 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     // Capture rows remain live across the asynchronous grammar decision, one per request.
     const auto slot_bytes = meta_layout.total_bytes +
                             static_cast<std::size_t>(max_b) * sizeof(model::SpecCaptureTarget);
+    const std::size_t hidden_capture_bytes = align_up(
+        static_cast<std::size_t>(max_b) * static_cast<std::size_t>(model_cfg.text.hidden_size) *
+            sizeof(std::uint16_t),
+        256U);
     slot_meta_pinned.reserve(max_flight_slots);
     slot_decision_pinned.reserve(max_flight_slots);
     slot_draft_readback_pinned.reserve(max_flight_slots);
+    slot_hidden_capture_pinned.reserve(max_flight_slots);
     proposal_ready_events.reserve(max_flight_slots);
     for (std::uint32_t i = 0; i < max_flight_slots; ++i) {
         slot_meta_pinned.emplace_back(slot_bytes);
         slot_decision_pinned.emplace_back(meta_layout.decision_bytes);
         slot_draft_readback_pinned.emplace_back(draft_readback_bytes);
+        slot_hidden_capture_pinned.emplace_back(hidden_capture_bytes);
         proposal_ready_events.emplace_back(dev_ctx);
         mem_planner->record_host_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
                                        slot_bytes + meta_layout.decision_bytes +
-                                           draft_readback_bytes);
+                                           draft_readback_bytes + hidden_capture_bytes);
     }
 
     const bool has_mtp_weights    = (enable_mtp && weights.mtp.loaded);
@@ -456,6 +462,12 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     if (weights.audio.has_value() && model_cfg.audio.has_value()) {
         audio_encoder = std::make_unique<qwen::audio::WhisperAudioEncoder>(
             *model_cfg.audio, std::move(*weights.audio));
+    }
+    if (model_cfg.tts.has_value() && config.rank == 0U) {
+        audio_synthesizer = std::make_unique<qwen::tts::MiniCpmSpeechSynthesizer>(
+            reader, *model_cfg.tts, config.device_id);
+        mem_planner->record_device_alloc(MemoryAllocCategory::Zone1Weights,
+                                         audio_synthesizer->device_weight_bytes());
     }
 
     // The text trunk, draft history and sampling reuse storage above the live outputs.

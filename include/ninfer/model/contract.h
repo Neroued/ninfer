@@ -171,6 +171,7 @@ struct SequenceStepWork {
     std::uint32_t dspark_swa_valid_floor  = 0;
     bool require_exact_swa                = false;
     bool is_kv_readonly_replay            = false;
+    bool capture_hidden_state             = false;
     TailImageMask tail_image_mask{};
     std::uint64_t bridge_arena_offset = context::kInvalidByteOffset;
 
@@ -309,6 +310,8 @@ struct SequenceStepOutput {
     std::optional<float> target_top1_prob;
     // Per-generated-token exact tau=1.0 logprobs (1-to-1 with generated_tokens when return_logprobs=true).
     std::vector<TokenLogprob> token_logprobs{};
+    // Optional post-final_norm BF16 hidden vector [hidden_size] for the input token of a decode step.
+    std::vector<std::uint16_t> input_hidden_bf16{};
 };
 
 struct StepOutcome {

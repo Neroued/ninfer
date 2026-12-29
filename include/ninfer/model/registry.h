@@ -2,6 +2,7 @@
 
 #include "ninfer/core/memory_planner.h"
 #include "ninfer/eplb/types.h"
+#include "ninfer/model/audio_synthesizer.h"
 #include "ninfer/model/contract.h"
 #include "ninfer/model/multimodal.h"
 #include "ninfer/model/pd_transfer.h"
@@ -155,6 +156,11 @@ struct ModelRuntimeDescriptor {
     std::uint32_t eplb_extra_slots      = 0;
     bool offload_moe_enabled            = false;
     bool vision_enabled                 = false;
+    bool audio_output_enabled           = false;
+    std::vector<std::string> audio_voices{};
+    std::string default_audio_voice{};
+    TokenId tts_bos_token_id            = -1;
+    TokenId tts_eos_token_id            = -1;
     std::string device_name{};
     std::string compute_capability{};
     ModelTextResources text_resources;
@@ -210,6 +216,7 @@ public:
     [[nodiscard]] virtual MultimodalPreprocessor* multimodal_preprocessor() noexcept {
         return nullptr;
     }
+    [[nodiscard]] virtual AudioSynthesizer* audio_synthesizer() noexcept { return nullptr; }
     [[nodiscard]] virtual ArenaBacking* device_arena() noexcept { return nullptr; }
     [[nodiscard]] virtual ArenaBacking* host_arena() noexcept { return nullptr; }
 

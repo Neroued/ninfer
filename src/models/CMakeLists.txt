@@ -62,6 +62,7 @@ if(TARGET ninfer_ops_base AND TARGET ninfer_ops_linear AND TARGET ninfer_ops_moe
     add_library(ninfer_qwen_vision STATIC
       common/qwen/audio/sharding.cpp
       common/qwen/audio/encoder.cpp
+      common/qwen/tts/synthesizer.cpp
       common/qwen/vision/preprocessor.cpp
       common/qwen/vision/media_cache.cpp
       common/qwen/vision/sharding.cpp

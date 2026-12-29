@@ -218,6 +218,9 @@ Qwen35Config parse_config(const artifact::Reader& reader) {
         }
     }
 
+    // Optional TTS component (MiniCPM-o 20L Llama + Flow DiT + HiFT vocoder)
+    if (dir.components.contains("tts")) { out.tts = qwen::tts::parse_tts_config(reader); }
+
     // Optional MTP component
     if (dir.components.contains("mtp")) {
         // Converted artifacts may inherit all geometry from text and declare only the architecture.

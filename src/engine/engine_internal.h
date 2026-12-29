@@ -147,6 +147,7 @@ struct EngineCore::Impl {
         std::uint32_t max_output_tokens     = 0;
         model::SamplingConfig sampling{};
         std::uint64_t lora_id               = 0;
+        bool capture_hidden_states          = false;
         std::uint32_t kv_computed_tokens    = 0;
         // Launch frontier (always >= kv_computed_tokens; advances ahead on PP > 1 multi-chunk prefill).
         std::uint32_t kv_scheduled_tokens   = 0;

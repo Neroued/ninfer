@@ -4,6 +4,7 @@
 #include "common/coupled_vocab.h"
 #include "common/decode_graph_suite.h"
 #include "common/qwen/audio/encoder.h"
+#include "common/qwen/tts/synthesizer.h"
 #include "common/qwen/vision/encoder.h"
 #include "common/qwen/vision/preprocessor.h"
 #include "common/stage_program.h"
@@ -124,6 +125,7 @@ struct BatchedStepBinding {
     std::int32_t max_top_lp_k   = 0;
     bool any_spec_grammar       = false;
     bool split_head_decision    = false;
+    bool any_capture_hidden     = false;
     bool use_graph              = false;
     std::int32_t B_act          = 0;
     std::int32_t B              = 1;
@@ -352,6 +354,7 @@ struct Qwen35InstanceState {
     std::vector<PinnedHostBuffer> slot_meta_pinned;
     std::vector<PinnedHostBuffer> slot_decision_pinned;
     std::vector<PinnedHostBuffer> slot_draft_readback_pinned;
+    std::vector<PinnedHostBuffer> slot_hidden_capture_pinned;
     std::vector<CompletionEvent> proposal_ready_events;
     DeviceBuffer fixed_meta_dev;
     DeviceBuffer graph_scratch_dev;
@@ -371,6 +374,7 @@ struct Qwen35InstanceState {
     std::unique_ptr<comm::PdTransferHub> pd_hub;
     std::unique_ptr<GpuExecutionBackend> gpu_backend;
     std::unique_ptr<model::MultimodalPreprocessor> mm_preprocessor;
+    std::unique_ptr<qwen::tts::MiniCpmSpeechSynthesizer> audio_synthesizer;
     model::ModelRuntimeDescriptor runtime_desc{};
 
     explicit Qwen35InstanceState(model::ModelLoadOptions opt);

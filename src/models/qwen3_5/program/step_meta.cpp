@@ -262,6 +262,13 @@ void Qwen35StepExecutor::enqueue_batched_output_d2h(std::uint32_t flight_slot,
                              g_top_logprobs.const_memory_span().subspan(0, sl.tlp_bytes), exec);
         }
     }
+    if (!b.is_spec && b.any_capture_hidden &&
+        flight_slot < st.slot_hidden_capture_pinned.size()) {
+        const std::size_t h_bytes =
+            static_cast<std::size_t>(rows) * static_cast<std::size_t>(b.H) * sizeof(std::uint16_t);
+        copy_bytes_async(st.slot_hidden_capture_pinned[flight_slot].span().subspan(0, h_bytes),
+                         g_norm_h.const_memory_span().subspan(0, h_bytes), exec);
+    }
 }
 
 void Qwen35StepExecutor::execute_zero_source_non_spec(const GpuStepContext& ctx,
@@ -444,6 +451,13 @@ Qwen35StepExecutor::decode_outputs(const model::StepCommand& cmd, ConstMemorySpa
             if (w.sampling.return_logprobs && sl.has_logprobs) {
                 o.token_logprobs.push_back(unpack_token_lp(w, sl, idx, tok_id));
             }
+            if (w.capture_hidden_state &&
+                cmd.flight_slot < st.slot_hidden_capture_pinned.size()) {
+                const auto H = static_cast<std::size_t>(st.model_cfg.text.hidden_size);
+                const auto* h_src = reinterpret_cast<const std::uint16_t*>(
+                    st.slot_hidden_capture_pinned[cmd.flight_slot].data());
+                o.input_hidden_bf16.assign(h_src + idx * H, h_src + (idx + 1U) * H);
+            }
             out.push_back(std::move(o));
             ++idx;
         }
@@ -462,6 +476,13 @@ Qwen35StepExecutor::decode_outputs(const model::StepCommand& cmd, ConstMemorySpa
             o.generated_tokens.push_back(tok_id);
             if (w.sampling.return_logprobs && sl.has_logprobs) {
                 o.token_logprobs.push_back(unpack_token_lp(w, sl, i, tok_id));
+            }
+            if (w.capture_hidden_state &&
+                cmd.flight_slot < st.slot_hidden_capture_pinned.size()) {
+                const auto H = static_cast<std::size_t>(st.model_cfg.text.hidden_size);
+                const auto* h_src = reinterpret_cast<const std::uint16_t*>(
+                    st.slot_hidden_capture_pinned[cmd.flight_slot].data());
+                o.input_hidden_bf16.assign(h_src + i * H, h_src + (i + 1U) * H);
             }
             out.push_back(std::move(o));
         }

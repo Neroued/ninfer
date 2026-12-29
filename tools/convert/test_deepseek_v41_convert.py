@@ -508,9 +508,11 @@ class ConversionTest(unittest.TestCase):
         with self.convert("spark_exl3") as art:
             payloads = {obj.id: art.read_object(obj.id) for obj in art.objects}
             self.check_common(art, payloads, spark=True)
+            policies = {u["parameter"]: u["activation_policy"] for u in art.directory.uses}
             for path, key, experts in LAYERS:
                 for role in ("w1", "w3", "w2"):
                     name = path + "/ffn/experts/" + role
+                    self.assertEqual(policies[name], "AllowA8")
                     obj = art.object(art.directory.bindings[name]["object"])
                     down = role == "w2"
                     shape = (experts, 256, 512) if down else (experts, 512, 256)

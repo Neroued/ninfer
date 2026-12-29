@@ -459,6 +459,7 @@ def _configure(model, recipe, base, exl3=None):
                 layout=layout,
                 source=bank.source,
                 method=bank.import_exl3,
+                activation_policy="AllowA8",
             )
             # Each EXL3 projection has its own input and output transforms.
             recipe.group(name, shape=field.shape)

@@ -12,7 +12,6 @@
 #include <unordered_set>
 #include <chrono>
 #include <cmath>
-#include <cstdio>
 #include <limits>
 #include <random>
 #include <stdexcept>
@@ -802,20 +801,6 @@ void write_usage_object(Writer& w, const UsageStats& u, bool anthropic_style = f
         }
     }
     w.end_obj();
-}
-
-void append_prom_escaped_label(std::string& out, std::string_view v) {
-    for (char c : v) {
-        if (c == '\\') {
-            out.append("\\\\");
-        } else if (c == '"') {
-            out.append("\\\"");
-        } else if (c == '\n') {
-            out.append("\\n");
-        } else {
-            out.push_back(c);
-        }
-    }
 }
 
 } // namespace
@@ -1654,7 +1639,8 @@ void append_anthropic_sse_block_stop(std::string& out, std::uint32_t block_index
 }
 
 void append_anthropic_sse_stop(std::string& out, std::string_view stop_reason,
-                               std::uint32_t output_tokens, std::string_view stop_sequence) {
+                               std::uint32_t output_tokens, std::string_view stop_sequence,
+                               const std::optional<obs::RequestRecord>& metrics) {
     out.append("event: message_delta\ndata: ");
     {
         Writer w(out);
@@ -1677,6 +1663,10 @@ void append_anthropic_sse_stop(std::string& out, std::string_view stop_reason,
         w.key("output_tokens");
         w.val_u64(output_tokens);
         w.end_obj();
+        if (metrics) {
+            w.key("ninfer_metrics");
+            obs::write_request_record_json(w, *metrics);
+        }
         w.end_obj();
     }
     out.append("\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
@@ -2582,143 +2572,6 @@ std::string encode_models_list_json(std::span<const std::string> model_ids) {
     cards.reserve(model_ids.size());
     for (const auto& id : model_ids) { cards.push_back(ModelCardInfo{id, 0U, "ninfer"}); }
     return encode_models_list_json(cards);
-}
-
-std::string render_prometheus_metrics(const PrometheusMetricsSnapshot& snap) {
-    std::string out;
-    out.reserve(1024 + snap.instances.size() * 256);
-
-    const auto add_metric_u64 = [&](std::string_view name, std::string_view type,
-                                    std::string_view help, std::uint64_t val) {
-        out.append("# HELP ").append(name).append(" ").append(help).push_back('\n');
-        out.append("# TYPE ").append(name).append(" ").append(type).push_back('\n');
-        out.append(name).push_back(' ');
-        out.append(std::to_string(val));
-        out.push_back('\n');
-    };
-    const auto format_f64 = [](double v) {
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), "%.6f", v);
-        return std::string(buf);
-    };
-    const auto add_metric_f64 = [&](std::string_view name, std::string_view type,
-                                    std::string_view help, double val) {
-        out.append("# HELP ").append(name).append(" ").append(help).push_back('\n');
-        out.append("# TYPE ").append(name).append(" ").append(type).push_back('\n');
-        out.append(name).push_back(' ');
-        out.append(format_f64(val));
-        out.push_back('\n');
-    };
-
-    const auto add_histogram = [&](std::string_view name, std::string_view help,
-                                   const PrometheusHistogramSnapshot& h) {
-        out.append("# HELP ").append(name).append(" ").append(help).push_back('\n');
-        out.append("# TYPE ").append(name).append(" histogram\n");
-        for (std::size_t i = 0; i < PrometheusHistogramSnapshot::kBucketCount; ++i) {
-            char bbuf[32];
-            std::snprintf(bbuf, sizeof(bbuf), "%g", PrometheusHistogramSnapshot::kBoundsSec[i]);
-            out.append(name).append("_bucket{le=\"").append(bbuf).append("\"} ")
-                .append(std::to_string(h.bucket_counts[i])).push_back('\n');
-        }
-        out.append(name).append("_bucket{le=\"+Inf\"} ")
-            .append(std::to_string(h.count)).push_back('\n');
-        out.append(name).append("_sum ").append(format_f64(h.sum_seconds)).push_back('\n');
-        out.append(name).append("_count ").append(std::to_string(h.count)).push_back('\n');
-    };
-
-    add_metric_u64(snap.has_engine_metrics ? "ninfer_engine_healthy" : "ninfer_router_healthy",
-                   "gauge", "Health status (1=healthy, 0=unhealthy)", snap.healthy ? 1ULL : 0ULL);
-    add_metric_u64("ninfer_requests_total", "counter", "Total serving requests accepted",
-                   snap.requests_total);
-    add_metric_u64("ninfer_requests_active", "gauge", "Currently active requests",
-                   snap.requests_active);
-    add_metric_u64("ninfer_requests_queued", "gauge", "Currently queued requests",
-                   snap.requests_queued);
-    add_metric_u64("ninfer_tokens_generated_total", "counter", "Total output tokens generated",
-                   snap.tokens_generated_total);
-    add_metric_u64("ninfer_preemptions_total", "counter", "Total KV preemptions",
-                   snap.preemptions_total);
-    add_metric_u64("ninfer_mux_errors_total", "counter", "Total internal mux errors",
-                   snap.mux_errors_total);
-
-    out.append("# HELP ninfer_kv_peak_utilization Peak KV cache utilization across replicas\n");
-    out.append("# TYPE ninfer_kv_peak_utilization gauge\n");
-    out.append("ninfer_kv_peak_utilization ").append(format_f64(snap.peak_kv_utilization)).push_back('\n');
-
-    if (snap.has_engine_metrics) {
-        add_metric_u64("ninfer_requests_prefilling", "gauge", "Currently prefilling requests",
-                       snap.requests_prefilling);
-        add_metric_u64("ninfer_requests_decoding", "gauge", "Currently decoding requests",
-                       snap.requests_decoding);
-        add_metric_u64("ninfer_requests_promoting", "gauge", "Currently promoting requests from host tier",
-                       snap.requests_promoting);
-        add_metric_u64("ninfer_queued_prefill_tokens", "gauge", "Uncomputed prompt tokens across queued/active requests",
-                       snap.queued_prefill_tokens);
-        add_metric_u64("ninfer_committed_decode_tokens_total", "counter", "Total committed decode tokens (excluding prefill first token)",
-                       snap.committed_decode_tokens);
-        add_metric_u64("ninfer_decode_rounds_total", "counter", "Total decode and speculative verify rounds",
-                       snap.decode_rounds);
-        add_metric_u64("ninfer_kv_device_used_bytes", "gauge", "Live device bytes used in unified KV/State context store",
-                       snap.kv_device_used_bytes);
-        add_metric_u64("ninfer_kv_device_usable_bytes", "gauge", "Total usable device bytes in unified KV/State context store",
-                       snap.kv_device_usable_bytes);
-        add_metric_u64("ninfer_prompt_tokens_computed_total", "counter", "Total prompt tokens computed on GPU",
-                       snap.prompt_tokens_computed);
-        add_metric_u64("ninfer_prompt_tokens_reused_total", "counter", "Total prompt tokens reused from prefix cache",
-                       snap.prompt_tokens_reused);
-        add_metric_u64("ninfer_speculative_drafts_proposed_total", "counter", "Total speculative draft tokens proposed",
-                       snap.spec_drafts_proposed_total);
-        add_metric_u64("ninfer_speculative_drafts_accepted_total", "counter", "Total speculative draft tokens accepted",
-                       snap.spec_drafts_accepted_total);
-        add_metric_u64("ninfer_host_demotions_completed_total", "counter", "Total KV/State host tier demotions completed",
-                       snap.host_demotions_completed);
-        add_metric_u64("ninfer_host_promotions_completed_total", "counter", "Total KV/State host tier promotions completed",
-                       snap.host_promotions_completed);
-        add_metric_u64("ninfer_pd_active_export_leases", "gauge", "Currently active PD export leases",
-                       snap.pd_active_export_leases);
-        add_metric_u64("ninfer_pd_active_imports", "gauge", "Currently active PD KV/State imports",
-                       snap.pd_active_imports);
-        add_metric_u64("ninfer_pd_expired_export_leases_total", "counter", "Total expired PD export leases",
-                       snap.pd_expired_export_leases);
-        add_metric_u64("ninfer_pd_quarantined_peers_total", "counter", "Total quarantined PD peers",
-                       snap.pd_quarantined_peers);
-        add_metric_u64("ninfer_pd_pulls_completed_total", "counter", "Total completed PD KV/State transfer pulls",
-                       snap.pd_pulls_completed);
-        add_metric_u64("ninfer_pd_pulls_failed_total", "counter", "Total failed PD KV/State transfer pulls",
-                       snap.pd_pulls_failed);
-        add_metric_u64("ninfer_pd_bytes_imported_total", "counter", "Total PD KV/State bytes imported",
-                       snap.pd_bytes_imported);
-        add_metric_f64("ninfer_pd_pull_duration_seconds_total", "counter",
-                       "Cumulative PD KV/State transfer pull duration in seconds",
-                       snap.pd_pull_duration_seconds_total);
-    }
-
-    add_histogram("ninfer_ttft_seconds", "Time to first output token in seconds", snap.ttft_seconds);
-    if (snap.has_engine_metrics) {
-        add_histogram("ninfer_tpot_seconds", "Time per output token during decode in seconds",
-                      snap.tpot_seconds);
-    }
-    add_histogram("ninfer_e2e_request_latency_seconds", "End-to-end request latency in seconds",
-                  snap.e2e_latency_seconds);
-
-    if (!snap.instances.empty()) {
-        out.append("# HELP ninfer_instance_kv_utilization Per-instance KV cache utilization\n");
-        out.append("# TYPE ninfer_instance_kv_utilization gauge\n");
-        for (const auto& inst : snap.instances) {
-            out.append("ninfer_instance_kv_utilization{instance=\"");
-            append_prom_escaped_label(out, inst.instance_id);
-            out.append("\",role=\"");
-            append_prom_escaped_label(out, inst.role);
-            out.append("\",healthy=\"");
-            out.push_back(inst.healthy ? '1' : '0');
-            out.append("\",draining=\"");
-            out.push_back(inst.draining ? '1' : '0');
-            out.append("\"} ");
-            out.append(format_f64(inst.kv_utilization));
-            out.push_back('\n');
-        }
-    }
-    return out;
 }
 
 std::uint64_t next_sampling_seed() noexcept {

@@ -190,6 +190,39 @@ TEST_CASE("Anthropic usage excludes cached tokens and thinking has a replayable 
     }
 }
 
+TEST_CASE("Anthropic streaming returns optional request metrics only in message_delta") {
+    for (bool include : {false, true}) {
+        SseStreamEmitter emitter(ApiFormat::AnthropicMessages, "msg_1", "m", 1);
+        CanonicalCompletion comp;
+        comp.usage         = {11, 6, 2, 3};
+        comp.stop_sequence = "end";
+        if (include) {
+            auto& record                   = comp.metrics.emplace();
+            record.computed_prefill_tokens = 8;
+            record.decode_rounds           = 5;
+            record.pd_transfer_ns          = 1'500'000;
+        }
+        std::string wire;
+        emitter.emit_finish(wire, comp);
+        const auto events = sse_payloads(wire);
+        REQUIRE(events.size() == 3);
+        CHECK_FALSE(events.front().root().contains("ninfer_metrics"));
+        const auto delta = events[1].root();
+        CHECK(delta.at("type").as_string() == "message_delta");
+        CHECK(delta.ptr("/delta/stop_sequence").as_string() == "end");
+        CHECK(delta.ptr("/usage/output_tokens").as_u64() == 6);
+        REQUIRE(delta.contains("ninfer_metrics") == include);
+        if (include) {
+            const auto metrics = delta.at("ninfer_metrics");
+            CHECK(metrics.at("computed_prefill_tokens").as_u64() == 8);
+            CHECK(metrics.at("decode_rounds").as_u64() == 5);
+            CHECK(metrics.ptr("/timings_ms/pd_transfer").as_f64() == doctest::Approx(1.5));
+        }
+        CHECK(events.back().ptr("/type").as_string() == "message_stop");
+        CHECK_FALSE(events.back().root().contains("ninfer_metrics"));
+    }
+}
+
 TEST_CASE("Completions sends optional usage after the finish choice") {
     for (bool include : {false, true}) {
         SseStreamEmitter emitter(ApiFormat::OpenAiCompletions, "c", "m", 1, include);
@@ -1020,18 +1053,6 @@ TEST_CASE("Zero-DOM SSE writer formats valid OpenAI/Anthropic events under 1 us/
 #endif
 }
 
-TEST_CASE("Prometheus metrics renderer formats valid exposition lines") {
-    PrometheusMetricsSnapshot snap;
-    snap.requests_total         = 42;
-    snap.requests_active        = 3;
-    snap.tokens_generated_total = 1234;
-    snap.peak_kv_utilization    = 0.75;
-    snap.instances.push_back(InstanceMetricRow{"prefill-0", "prefill", true, false, 2, 1, 0.42});
-    const auto text = render_prometheus_metrics(snap);
-    CHECK(text.find("ninfer_requests_total 42\n") != std::string::npos);
-    CHECK(text.find("ninfer_instance_kv_utilization{instance=\"prefill-0\"") != std::string::npos);
-}
-
 TEST_CASE("Protocol SDK compliance: Anthropic SSE lifecycle, OpenAI multi-turn tool_calls, Responses function_call_output, and true LRU ResponseStore") {
     // 1. Anthropic Messages native blocks + SseStreamEmitter full block_start/delta/stop lifecycle!
     {
@@ -1130,7 +1151,7 @@ TEST_CASE("Protocol SDK compliance: Anthropic SSE lifecycle, OpenAI multi-turn t
         CHECK(out.find("data: [DONE]\n\n") != std::string::npos);
     }
 
-    // 3. Responses API function_call_output + no duplicate system on chaining + Prometheus escaping.
+    // 3. Responses API function_call_output + no duplicate system on chaining.
     {
         InMemoryResponseStore store(2, 1024 * 1024, std::chrono::seconds{60});
         store.put({"r1", "m", "{}", {ChatMessage{.role = "system", .content = "old_sys"}, ChatMessage{.role = "user", .content = "u1"}}});
@@ -1153,12 +1174,6 @@ TEST_CASE("Protocol SDK compliance: Anthropic SSE lifecycle, OpenAI multi-turn t
         CHECK(chained.instructions == "new_sys");
         CHECK(chained.messages[2].role == "tool");
         CHECK(chained.messages[2].tool_call_id == "c1");
-
-        PrometheusMetricsSnapshot ps;
-        ps.instances.push_back(InstanceMetricRow{"node-\"a\"\\1", "prefill", true, false, 1, 0, 0.5});
-        const auto prom = render_prometheus_metrics(ps);
-        CHECK(prom.find("# TYPE ninfer_requests_total counter\n") != std::string::npos);
-        CHECK(prom.find(R"(instance="node-\"a\"\\1")") != std::string::npos);
     }
 }
 
@@ -1442,7 +1457,7 @@ TEST_CASE("protocol: sanitize_utf8_lossy emits canonical U+FFFD (EF BF BD) for s
 } // namespace
 
 
-TEST_CASE("Pre-PD contract: optional max_tokens default, non-zero seed entropy, max_model_len, and Prometheus histograms") {
+TEST_CASE("Pre-PD contract: optional max_tokens default, non-zero seed entropy, and max_model_len") {
     using namespace ninfer::protocol;
     // Omitted max_tokens stays nullopt on both OpenAI and Anthropic endpoints (no 256 truncation).
     {
@@ -1465,37 +1480,10 @@ TEST_CASE("Pre-PD contract: optional max_tokens default, non-zero seed entropy, 
         CHECK(s2 != 0ULL);
         CHECK(s1 != s2);
     }
-    // /v1/models max_model_len & expanded Prometheus metrics.
+    // /v1/models max_model_len.
     {
         const std::array<ModelCardInfo, 1> cards{ModelCardInfo{"qwen35", 32768U, "ninfer"}};
         const auto mj = encode_models_list_json(cards);
         CHECK(mj.find(R"("max_model_len":32768)") != std::string::npos);
-
-        AtomicLatencyHistogram h;
-        h.observe_ns(50'000'000ULL);  // 0.05s
-        h.observe_ns(750'000'000ULL); // 0.75s
-        PrometheusMetricsSnapshot ps;
-        ps.healthy                = false;
-        ps.has_engine_metrics     = true;
-        ps.spec_drafts_proposed_total = 18;
-        ps.spec_drafts_accepted_total = 12;
-        ps.prompt_tokens_reused   = 512;
-        ps.ttft_seconds           = h.snapshot();
-        ps.e2e_latency_seconds    = h.snapshot();
-        const auto prom           = render_prometheus_metrics(ps);
-        CHECK(prom.find("ninfer_engine_healthy 0") != std::string::npos);
-        CHECK(prom.find("ninfer_router_healthy") == std::string::npos);
-        CHECK(prom.find("ninfer_speculative_drafts_proposed_total 18") != std::string::npos);
-        CHECK(prom.find("ninfer_speculative_drafts_accepted_total 12") != std::string::npos);
-        ps.has_engine_metrics = false;
-        ps.healthy = true;
-        const auto router = render_prometheus_metrics(ps);
-        CHECK(router.find("ninfer_router_healthy 1") != std::string::npos);
-        CHECK(router.find("ninfer_engine_healthy") == std::string::npos);
-        CHECK(router.find("ninfer_speculative_drafts") == std::string::npos);
-        CHECK(prom.find("ninfer_prompt_tokens_reused_total 512") != std::string::npos);
-        CHECK(prom.find(R"(ninfer_ttft_seconds_bucket{le="0.05"} 1)") != std::string::npos);
-        CHECK(prom.find(R"(ninfer_ttft_seconds_bucket{le="1"} 2)") != std::string::npos);
-        CHECK(prom.find("ninfer_e2e_request_latency_seconds_count 2") != std::string::npos);
     }
 }

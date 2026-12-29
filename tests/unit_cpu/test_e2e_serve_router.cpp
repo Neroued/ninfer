@@ -29,6 +29,7 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -37,7 +38,7 @@ using namespace ninfer;
 
 // Deterministic scripted CPU backend that emits chosen UTF-8 text tokens one step at a time,
 // with optional per-step delay (for mid-stream cancel & 504 timeout fault injection).
-class ScriptedCpuBackend final : public model::ExecutionBackend {
+class ScriptedCpuBackend : public model::ExecutionBackend {
 public:
     explicit ScriptedCpuBackend(std::string scripted_output, std::uint32_t step_delay_ms = 0,
                                 bool stall_forever = false, bool emit_on_prefill = false)
@@ -314,6 +315,56 @@ bool wait_until(Pred&& pred, std::chrono::milliseconds timeout = std::chrono::mi
     return pred();
 }
 
+json::Doc get_observation(std::uint16_t port, std::string_view path) {
+    const auto response = http_call(port, "GET", path);
+    INFO(path, " ", response.body);
+    REQUIRE(response.status == 200);
+    return json::Doc::parse(response.body);
+}
+
+json::Doc stream_metrics(const RawHttpResp& response, bool messages = false) {
+    REQUIRE(response.status == 200);
+    const std::string_view body(response.body);
+    const auto key = body.find("\"ninfer_metrics\"");
+    REQUIRE(key != body.npos);
+    CHECK(body.find("\"ninfer_metrics\"", key + 1) == body.npos);
+    const auto line = body.rfind("data: ", key);
+    REQUIRE(line != body.npos);
+    const auto start = line + 6;
+    auto doc         = json::Doc::parse(body.substr(start, body.find('\n', start) - start));
+    if (messages) {
+        CHECK(doc.ptr("/type").as_string() == "message_delta");
+        CHECK(body.find("event: message_stop\n", key) != body.npos);
+    } else {
+        CHECK(doc.ptr("/choices").array().size() == 0);
+        CHECK(body.ends_with("data: [DONE]\n\n"));
+    }
+    const auto metrics = doc.ptr("/ninfer_metrics");
+    REQUIRE(metrics.is_object());
+    CHECK(metrics.at("ingress").as_string() == "router");
+    CHECK(metrics.at("phase").as_string() == "completed");
+    CHECK(metrics.at("stream").as_bool());
+    CHECK(metrics.at("computed_prefill_tokens").as_u64() > 0);
+    CHECK(metrics.at("decode_rounds").as_u64() > 0);
+    CHECK(metrics.at("committed_decode_tokens").as_u64() > 0);
+    CHECK(metrics.ptr("/timings_ms/ttft").as_f64() > 0);
+    return doc;
+}
+
+std::string scrape_metrics(std::uint16_t port) {
+    const auto response = http_call(port, "GET", "/metrics");
+    REQUIRE(response.status == 200);
+    CHECK(response.headers.find("text/plain; version=0.0.4") != response.headers.npos);
+    const auto& text = response.body;
+    CHECK(text.ends_with('\n'));
+    for (auto line : {"# TYPE ninfer_requests_total counter\n",
+                      "# TYPE ninfer_request_ttft_seconds histogram\n",
+                      "ninfer_request_ttft_seconds_bucket{le=\"+Inf\"} ", "ninfer_up 1\n"})
+        CHECK(text.find(line) != text.npos);
+    for (auto label : {"healthy=", "draining=", "ready=", "state="})
+        CHECK(text.find(label) == text.npos);
+    return text;
+}
 
 struct SseChatAccum {
     std::string reasoning;
@@ -696,18 +747,65 @@ TEST_CASE("Mux rejects an invalid body schema and accepts a fresh stream on the 
 }
 
 TEST_CASE("E2E: Disaggregated PD (Router -> 12B Mux -> Prefill -> AfterImport Decode -> SSE) & DirectUnified") {
-    ScriptedCpuBackend prefill_backend("X");
-    ScriptedCpuBackend decode_backend("PD-disagg-answer!");
-
     frontend::TextFrontendConfig fcfg;
     fcfg.model_id = "qwen3-pd";
     fcfg.default_chat_template_kwargs_json = R"({"enable_thinking":false})";
 
+    // Exercise manifest import and adoption. The CPU backend has no physical KV payload,
+    // but it retires the real remap jobs and accounts for their transfer sizes.
+    struct ManifestBackend final : ScriptedCpuBackend {
+        model::PdInstanceLayout layout;
+        std::vector<model::PdTransferResult> transfers;
+
+        ManifestBackend(const serve::ServingConfig& cfg, std::string output)
+            : ScriptedCpuBackend(std::move(output), 0, false, true) {
+            const auto& schema      = cfg.engine.model_spec.context_schema;
+            const auto& page        = schema.paged_tracks.front();
+            layout.topology         = cfg.engine.topology;
+            layout.logical_abi_hash = schema.logical_abi_fingerprint;
+            layout.block_tokens     = schema.block_tokens;
+            auto& rank              = layout.rank_layouts.emplace_back();
+            rank.block_tokens       = schema.block_tokens;
+            rank.tracks             = {{.name         = page.spec.name,
+                                        .block_tokens = schema.block_tokens,
+                                        .planes       = {{.name           = "kv",
+                                                          .logical_layers = {0},
+                                                          .row_bytes      = page.record_bytes / schema.block_tokens,
+                                                          .head_stride_bytes  = page.record_bytes,
+                                                          .layer_stride_bytes = page.record_bytes}}}};
+        }
+
+        std::optional<model::PdInstanceLayout> pd_instance_layout() const override {
+            return layout;
+        }
+
+        bool pd_is_peer_connected(std::uint32_t, const model::PdPeerHandle&,
+                                  context::StorageTier) const override {
+            return true;
+        }
+
+        bool submit_pd_transfer(std::uint64_t id,
+                                std::span<const model::PdRankTransferJob> jobs) override {
+            auto& result       = transfers.emplace_back();
+            result.transfer_id = id;
+            for (const auto& job : jobs)
+                for (const auto& op : job.ops) result.bytes += op.height * op.bytes;
+            return true;
+        }
+
+        std::vector<model::PdTransferResult> poll_pd_transfers() override {
+            return std::exchange(transfers, {});
+        }
+    };
+
+    const auto pcfg = make_serve_cfg("prefill-0", 10, ServingRole::PrefillOnly, fcfg.model_id);
+    const auto dcfg = make_serve_cfg("decode-0", 20, ServingRole::DecodeOnly, fcfg.model_id);
+    ManifestBackend prefill_backend(pcfg, "P"), decode_backend(dcfg, "D-disagg-answer!");
     serve::ServingRuntime prefill_worker(
-        make_serve_cfg("prefill-0", 10, ninfer::ServingRole::PrefillOnly, "qwen3-pd"),
+        pcfg,
         prefill_backend, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
     serve::ServingRuntime decode_worker(
-        make_serve_cfg("decode-0", 20, ninfer::ServingRole::DecodeOnly, "qwen3-pd"),
+        dcfg,
         decode_backend, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
     prefill_worker.start();
     decode_worker.start();
@@ -719,6 +817,7 @@ TEST_CASE("E2E: Disaggregated PD (Router -> 12B Mux -> Prefill -> AfterImport De
     rcfg.http.io_threads          = 1;
     rcfg.mux_connections_per_peer = 1;
     rcfg.upstream_timeout_ms      = 3000;
+    rcfg.routing.min_bw_sample_bytes = 1; // Include the small test prompt in the bandwidth matrix.
 
     router::RouterRuntime router(rcfg, frontend::FrontendRegistry::instance().get("qwen").create(fcfg));
     router.start();
@@ -759,7 +858,7 @@ TEST_CASE("E2E: Disaggregated PD (Router -> 12B Mux -> Prefill -> AfterImport De
     const auto r = http_call(
         router.port(), "POST", "/v1/chat/completions",
         R"({"model":"qwen3-pd","stream":true,"messages":[{"role":"user","content":"Please summarize disaggregated prefill and decode KV cache transfer architecture."}],"max_tokens":64})",
-        "traceparent: " + tp + "\r\n");
+        "traceparent: " + tp + "\r\nX-NInfer-Metrics: 1\r\n");
     REQUIRE(r.status == 200);
     CHECK(r.headers.find(tp) != std::string::npos);
     INFO("pd_headers=", r.headers);
@@ -768,6 +867,48 @@ TEST_CASE("E2E: Disaggregated PD (Router -> 12B Mux -> Prefill -> AfterImport De
     CHECK(pd_sse.content == "PD-disagg-answer!");
     CHECK(pd_sse.saw_done);
     CHECK(pd_sse.chunks >= 10);
+
+    const auto result = stream_metrics(r);
+    const auto record = result.ptr("/ninfer_metrics");
+    CHECK(record.at("route_mode").as_string() == "pd");
+    CHECK(record.at("prefill_instance_id").as_string() == ep_p.instance_id);
+    CHECK(record.at("decode_instance_id").as_string() == ep_d.instance_id);
+    const auto prefill = get_observation(router.port(), "/obs/workers/prefill-0/requests");
+    const auto decode  = get_observation(router.port(), "/obs/workers/decode-0/requests");
+    CHECK(prefill.ptr("/recent/0/ingress").as_string() == "mux_prefill");
+    CHECK(decode.ptr("/recent/0/ingress").as_string() == "mux_decode");
+    CHECK(prefill.ptr("/recent/0/computed_prefill_tokens").as_u64() > 0);
+    CHECK(decode.ptr("/recent/0/decode_rounds").as_u64() > 0);
+    CHECK(decode.ptr("/recent/0/computed_prefill_tokens").as_u64() == 0);
+    CHECK(record.at("computed_prefill_tokens").as_u64() == record.at("prompt_tokens").as_u64());
+    CHECK(get_observation(router.port(), "/obs/workers/decode-0/snapshot")
+              .ptr("/pd/bytes_imported")
+              .as_u64() > 0);
+    for (auto field : {"computed_prefill_tokens", "decode_rounds", "preemptions"})
+        CHECK(record.at(field).as_u64() == prefill.ptr("/recent/0").at(field).as_u64() +
+                                               decode.ptr("/recent/0").at(field).as_u64());
+    const double transfer_ms = record.ptr("/timings_ms/pd_transfer").as_f64();
+    CHECK(transfer_ms > 0);
+    CHECK(get_observation(router.port(), "/obs/requests")
+              .ptr("/recent/0/timings_ms/pd_transfer")
+              .as_f64() == doctest::Approx(transfer_ms));
+    const auto cluster = get_observation(router.port(), "/obs/snapshot");
+    CHECK(cluster.ptr("/requests/total").as_u64() == 1);
+    CHECK(cluster.ptr("/requests/completed").as_u64() == 1);
+    for (auto field : {"active", "failed", "rejected", "cancelled", "mux_errors"})
+        CHECK(cluster.ptr("/requests").at(field).as_u64() == 0);
+    // Routing counts evaluations, including a possible admission probe and late binding.
+    CHECK(cluster.ptr("/routing/disaggregated_pd_total").as_u64() >= 1);
+    CHECK(cluster.ptr("/routing/direct_unified_total").as_u64() == 0);
+    CHECK(cluster.ptr("/routing/prefill_retries_total").as_u64() == 0);
+    CHECK(cluster.ptr("/routing/decode_retries_total").as_u64() == 0);
+    REQUIRE(cluster.ptr("/pd_bandwidth_matrix").size() == 1);
+    const auto link = cluster.ptr("/pd_bandwidth_matrix/0");
+    CHECK(link.at("src_instance_id").as_string() == ep_p.instance_id);
+    CHECK(link.at("dst_instance_id").as_string() == ep_d.instance_id);
+    CHECK(link.at("ewma_gbps").as_f64() > 0);
+    const auto metrics = scrape_metrics(router.port());
+    CHECK(metrics.find("ninfer_pd_transfer_seconds_count 1\n") != metrics.npos);
 
     // Verify W3C traceparent reached BOTH Prefill and Decode workers, AND Prefill export lease was
     // issued and subsequently released after Decode sent TAG_IMPORTED!
@@ -2469,7 +2610,7 @@ TEST_CASE("HTTP input items, counting, sampling defaults and constraints on both
     }
 }
 
-TEST_CASE("E2E: Observability API (/obs, X-NInfer-Metrics, reasoning_tokens, Router /stats)") {
+TEST_CASE("E2E: Serve and unified Router observations, request metrics and remote step timing") {
     ScriptedCpuBackend backend("step1</think>final answer");
 
     frontend::TextFrontendConfig fcfg;
@@ -2486,9 +2627,15 @@ TEST_CASE("E2E: Observability API (/obs, X-NInfer-Metrics, reasoning_tokens, Rou
     info.model.limits.max_batch_size_per_replica = 8;
     info.model.limits.max_context_tokens         = 4096;
     info.ranks.emplace_back().device_name        = "CPU-Mock";
+    info.model.graph.enabled                     = true;
+    info.model.features.eplb                     = true;
+    info.capacity.kv_tokens_total_peak           = 8192;
+    info.ranks.front().memory.device_total_bytes = 1U << 28;
     scfg.instance_info                           = info;
     scfg.backend_stats_provider                  = []() noexcept {
         obs::BackendRuntimeStats st;
+        st.graph_body_hits      = 9;
+        st.graph_body_misses    = 3;
         st.eplb_enabled         = true;
         st.eplb.steps_observed  = 128U;
         st.eplb.slow_windows    = 1U;
@@ -2593,8 +2740,110 @@ TEST_CASE("E2E: Observability API (/obs, X-NInfer-Metrics, reasoning_tokens, Rou
     REQUIRE(rdoc.root().ptr("/workers").size() == 1U);
     CHECK(rdoc.root().ptr("/workers/0/instance_id").as_string() == "obs-0");
 
+    const auto cluster_info = get_observation(router.port(), "/obs/info");
+    REQUIRE(cluster_info.ptr("/workers").size() == 1);
+    const auto worker = cluster_info.ptr("/workers/0");
+    CHECK(worker.at("hello_received").as_bool());
+    CHECK(worker.at("numeric_instance_id").as_u64() == scfg.numeric_instance_id);
+    CHECK(worker.at("architecture").as_string() == info.model.architecture);
+    CHECK(worker.ptr("/hardware/device_name").as_string() == info.ranks.front().device_name);
+    CHECK(worker.ptr("/hardware/device_total_bytes").as_u64() ==
+          info.ranks.front().memory.device_total_bytes);
+    CHECK(worker.ptr("/memory/kv_tokens_total_peak").as_u64() ==
+          info.capacity.kv_tokens_total_peak);
+    CHECK(worker.ptr("/features/graph_enabled").as_bool());
+    CHECK(worker.ptr("/features/eplb").as_bool());
+    const auto inventory = get_observation(router.port(), "/obs/workers/obs-0/info");
+    CHECK(inventory.ptr("/service").as_string() == "serve");
+    CHECK(inventory.ptr("/instance_id").as_string() == scfg.instance_id);
+    CHECK(inventory.ptr("/ranks/0/device_name").as_string() == info.ranks.front().device_name);
+
+    for (bool enabled : {true, false}) {
+        CAPTURE(enabled);
+        const auto toggle = http_call(router.port(), "POST", "/admin/workers/obs-0/step-timing",
+                                      enabled ? R"({"enabled":true})" : R"({"enabled":false})");
+        REQUIRE(toggle.status == 200);
+        CHECK(json::Doc::parse(toggle.body).ptr("/step_timing_enabled").as_bool() == enabled);
+        CHECK(
+            get_observation(port, "/obs/snapshot").ptr("/instance/step_timing_enabled").as_bool() ==
+            enabled);
+        const auto compact =
+            get_observation(router.port(), "/obs/workers/obs-0/snapshot?detail=compact");
+        CHECK(compact.ptr("/service").as_string() == "serve");
+        CHECK(compact.ptr("/instance/step_timing_enabled").as_bool() == enabled);
+        CHECK_FALSE(compact.ptr("/steps/decode_by_batch").valid());
+        CHECK_FALSE(compact.ptr("/context/shards").valid());
+        const auto events =
+            get_observation(router.port(), "/obs/workers/obs-0/events/recent?limit=1");
+        REQUIRE(events.ptr("/events").size() == 1);
+        CHECK(events.ptr("/events/0/event").as_string() == "step_timing_toggled");
+        CHECK(events.ptr("/events/0/fields/enabled").as_bool() == enabled);
+    }
+
+    for (bool messages : {false, true}) {
+        CAPTURE(messages);
+        const std::string body =
+            R"({"stream":true,"max_tokens":64,"messages":[{"role":"user","content":")" +
+            std::string(messages ? "Stream messages" : "Stream chat") + R"("}]})";
+        const auto response =
+            http_call(router.port(), "POST", messages ? "/v1/messages" : "/v1/chat/completions",
+                      body, "X-NInfer-Metrics: 1\r\n");
+        const auto data   = stream_metrics(response, messages);
+        const auto record = data.ptr("/ninfer_metrics");
+        CHECK(record.at("route_mode").as_string() == "direct");
+        CHECK(record.at("prefill_instance_id").as_string() == scfg.instance_id);
+        CHECK(record.at("decode_instance_id").as_string() == scfg.instance_id);
+        const auto rows = get_observation(
+            router.port(), "/obs/workers/obs-0/requests?state=recent&ingress=mux_unified&limit=1");
+        CHECK(rows.ptr("/service").as_string() == "serve");
+        REQUIRE(rows.ptr("/recent").size() == 1);
+        const auto local = rows.ptr("/recent/0");
+        CHECK(local.at("ingress").as_string() == "mux_unified");
+        for (auto field : {"computed_prefill_tokens", "decode_rounds", "completion_tokens"})
+            CHECK(record.at(field).as_u64() == local.at(field).as_u64());
+    }
+
+    const auto after = get_observation(port, "/obs/snapshot");
+    const auto steps = after.ptr("/scheduling/decode_steps").as_u64();
+    REQUIRE(steps > sdoc.ptr("/scheduling/decode_steps").as_u64());
+    // Wait for the periodic Mux telemetry sample that includes both routed requests.
+    REQUIRE(wait_until([&] {
+        return get_observation(router.port(), "/obs/snapshot")
+                   .ptr("/cluster_totals/decode_steps")
+                   .as_u64() == steps;
+    }));
+    const auto live   = get_observation(router.port(), "/obs/snapshot");
+    const auto totals = live.ptr("/cluster_totals");
+    CHECK(live.ptr("/requests/completed").as_u64() == 2);
+    CHECK(live.ptr("/routing/direct_unified_total").as_u64() >= 2);
+    CHECK(totals.at("computed_prefill_tokens").as_u64() ==
+          after.ptr("/tokens/computed_prefill").as_u64());
+    CHECK(totals.at("committed_decode_tokens").as_u64() ==
+          after.ptr("/tokens/committed_decode").as_u64());
+    CHECK(totals.at("decode_row_rounds").as_u64() ==
+          after.ptr("/scheduling/decode_row_rounds").as_u64());
+    CHECK(totals.at("device_usable_bytes").as_u64() ==
+          after.ptr("/context/device/usable_bytes").as_u64());
+    CHECK(totals.at("device_avail_bytes").as_u64() ==
+          after.ptr("/context/device/avail_bytes").as_u64());
+    CHECK(live.ptr("/workers/0/graph_hit_rate").as_f64() == doctest::Approx(0.75));
+    CHECK(live.ptr("/workers/0/eplb_plans_committed").as_u64() == 2);
+    CHECK(live.ptr("/workers/0/mux_sessions_alive").as_u64() == 1);
+
+    const auto serve_text = scrape_metrics(port);
+    CHECK(serve_text.find(
+              "ninfer_requests_total{ingress=\"mux_unified\",outcome=\"completed\"} 2\n") !=
+          serve_text.npos);
+    CHECK(serve_text.find("ninfer_decode_steps_total " + std::to_string(steps) + "\n") !=
+          serve_text.npos);
+    CHECK(serve_text.find("ninfer_context_device_pressure_ratio ") != serve_text.npos);
+    const auto router_text = scrape_metrics(router.port());
+    CHECK(router_text.find("ninfer_requests_total{outcome=\"completed\"} 2\n") != router_text.npos);
+    CHECK(router_text.find("ninfer_router_routes_total{mode=\"direct\"}") != router_text.npos);
+    CHECK(router_text.find("ninfer_worker_up{instance=\"obs-0\"") != router_text.npos);
+
     const auto ssum = server.shutdown_summary();
-    CHECK(ssum.completed_requests == 3U);
+    CHECK(ssum.completed_requests == 5U);
     router.stop();
     server.stop();
 }

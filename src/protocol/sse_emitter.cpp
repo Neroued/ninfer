@@ -360,7 +360,7 @@ void SseStreamEmitter::emit_finish(std::string& out, const CanonicalCompletion& 
             out,
             map_anthropic_stop_reason(comp.finish_reason, !comp.tool_calls.empty(),
                                       !comp.stop_sequence.empty()),
-            comp.usage.completion_tokens, comp.stop_sequence);
+            comp.usage.completion_tokens, comp.stop_sequence, comp.metrics);
         break;
     }
 }

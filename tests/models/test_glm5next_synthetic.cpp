@@ -24,7 +24,7 @@
 #include "ninfer/core/context_bridge.h"
 #include "ninfer/core/device.h"
 #include "ninfer/core/execution_arena.h"
-#include "ninfer/core/telemetry.h"
+#include "ninfer/obs/types.h"
 #include "ninfer/core/transfer.h"
 #include "ninfer/core/weight_view.h"
 #include "ninfer/engine/engine.h"

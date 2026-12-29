@@ -9,10 +9,11 @@
 #include "ninfer/core/log.h"
 #include "ninfer/core/read_queue.h"
 #include "ninfer/core/task_pool.h"
-#include "ninfer/core/telemetry.h"
 #include "ninfer/error.h"
 #include "ninfer/hash.h"
 #include "ninfer/json/json.h"
+#include "ninfer/obs/collectors.h"
+#include "ninfer/obs/format_pretty.h"
 #include "ninfer/types.h"
 #include "ninfer/version.h"
 
@@ -219,48 +220,6 @@ TEST_CASE("L0 obs::RollingWindow and pretty formatters avoid ugly abbreviations"
     CHECK(rates.step_cadence_ms == doctest::Approx(10.0));
     CHECK(rates.speculative_acceptance_rate == doctest::Approx(0.8));
     CHECK(rates.tokens_per_round == doctest::Approx(5.0));
-
-    obs::BootReport br{};
-    br.model_id                        = "qwen4-35b-a3b";
-    br.architecture                    = "qwen4";
-    br.device_name                     = "RTX 5090";
-    br.compute_capability              = "12.0";
-    br.kv_quant                        = "fp8";
-    br.speculative_mode                = "dflash";
-    br.draft_tokens                    = 7;
-    br.proposal_head                   = "main";
-    br.speculative_adaptive            = true;
-    br.graph_enabled                   = true;
-    br.max_batch_size                  = 32;
-    br.max_context_tokens              = 131072;
-    br.prefill_chunk_tokens            = 4096;
-    br.kv_capacity_tokens_peak         = 822543;
-    br.kv_capacity_tokens_at_max_batch = 593920;
-    const std::string card             = obs::format_boot_summary_pretty(br);
-    CHECK(card.find("NInfer Serving Summary") != std::string::npos);
-    CHECK(card.find("MaxContext") != std::string::npos);
-    CHECK(card.find("Workspace") != std::string::npos);
-    const auto bdoc = json::Doc::parse(obs::encode_boot_report_json(br));
-    CHECK(bdoc.root().at("schema_version").as_u64() == 3U);
-    CHECK(bdoc.root().ptr("/model/speculative_mode").as_string() == "dflash");
-    CHECK(bdoc.root().ptr("/memory/kv_capacity_tokens_total_peak").as_u64() == 822543U);
-
-    // Multi-replica DP > 1 clarifies both total instance KV pool and per-replica capacity.
-    obs::BootReport br_dp = br;
-    br_dp.dp_size                        = 8;
-    br_dp.max_batch_size                 = 32;
-    br_dp.kv_capacity_tokens_peak        = 16634880;
-    br_dp.kv_capacity_tokens_at_max_batch = 16573440;
-    br_dp.max_state_slots_peak           = 8664;
-    const std::string card_dp = obs::format_boot_summary_pretty(br_dp);
-    CHECK(card_dp.find("256 (32/rep)") != std::string::npos);
-    CHECK(card_dp.find("133,079,040") != std::string::npos);
-    CHECK(card_dp.find("total across 8 DP replicas") != std::string::npos);
-    CHECK(card_dp.find("Per-Replica: 16,634,880") != std::string::npos);
-    const auto bdoc_dp = json::Doc::parse(obs::encode_boot_report_json(br_dp));
-    CHECK(bdoc_dp.root().ptr("/memory/kv_capacity_tokens_peak").as_u64() == 16634880U);
-    CHECK(bdoc_dp.root().ptr("/memory/kv_capacity_tokens_total_peak").as_u64() == 133079040ULL);
-    CHECK(bdoc_dp.root().ptr("/memory/kv_capacity_tokens_total_at_max_batch").as_u64() == 132587520ULL);
 
     obs::HeartbeatSnapshot hb{};
     hb.running_requests    = 8;

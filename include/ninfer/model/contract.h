@@ -2,7 +2,7 @@
 
 #include "ninfer/context/schema.h"
 #include "ninfer/context/types.h"
-#include "ninfer/core/telemetry.h"
+#include "ninfer/obs/types.h"
 #include "ninfer/eplb/types.h"
 #include "ninfer/model/pd_transfer.h"
 #include "ninfer/model/remap.h"

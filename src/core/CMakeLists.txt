@@ -1,7 +1,6 @@
 add_library(ninfer_base STATIC
   hash.cpp
   log.cpp
-  telemetry.cpp
   obs/types.cpp
   obs/collectors.cpp
   obs/json_codec.cpp

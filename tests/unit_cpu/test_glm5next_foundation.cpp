@@ -1763,14 +1763,14 @@ TEST_CASE("GLM5Next accounts for inline decision graphs in each speculative buck
     const auto topo       = model::build_topology(cfg.parallel);
 
     DeviceProperties device{};
-    device.max_graph_executables      = 96;
+    device.max_graph_executables      = 104;
     device.prefer_eager_light_heads   = true;
     device.min_graph_executable_bytes = 4U << 20;
     for (const auto& [batch, spec, drafts, graphs] : {
-             std::tuple{64U, model::SpeculativeKind::None, 0U, 13U},
-             std::tuple{40U, model::SpeculativeKind::Mtp, 4U, 40U},
-             std::tuple{64U, model::SpeculativeKind::DFlash, 7U, 52U},
-             std::tuple{256U, model::SpeculativeKind::DFlash, 7U, 68U},
+             std::tuple{64U, model::SpeculativeKind::None, 0U, 18U},
+             std::tuple{40U, model::SpeculativeKind::Mtp, 4U, 60U},
+             std::tuple{64U, model::SpeculativeKind::DFlash, 7U, 72U},
+             std::tuple{256U, model::SpeculativeKind::DFlash, 7U, 88U},
          }) {
         CAPTURE(batch);
         cfg.max_batch_size = batch;
@@ -1913,7 +1913,7 @@ TEST_CASE("Coupled decode plans and dispatch agree on every captured width and b
             const auto topology                         = model::build_topology(cfg.parallel);
             for (bool limited : {false, true}) {
                 DeviceProperties device{};
-                device.max_graph_executables    = limited ? 96U : 0U;
+                device.max_graph_executables    = limited ? 104U : 0U;
                 device.prefer_eager_light_heads = limited;
                 const GraphCapturePolicy policy{.zero_source_vtp_proposal = true,
                                                 .inline_spec_decision        = limited};
@@ -1924,8 +1924,12 @@ TEST_CASE("Coupled decode plans and dispatch agree on every captured width and b
                     CAPTURE(batch);
                     cfg.max_batch_size = batch;
                     auto expected      = make_fine_graph_buckets(batch);
-                    if (limited && batch == 65U) {
-                        expected = {1, 2, 4, 6, 8, 12, 16, 24, 32, 40, 48, 56, batch};
+                    if (limited && batch == 40U) {
+                        expected = {1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 28, 32, 40};
+                    } else if (limited && batch == 48U) {
+                        expected = {1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 32, 40, 48};
+                    } else if (limited && (batch == 64U || batch == 65U)) {
+                        expected = {1, 2, 3, 4, 6, 8, 12, 16, 20, 24, 32, 40, 48, batch};
                     }
                     const auto buckets = select_graph_buckets(cfg, topology, 45, device, policy);
                     REQUIRE(buckets == expected);

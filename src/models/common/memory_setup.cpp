@@ -456,7 +456,8 @@ planned_spec_verify_widths(std::uint32_t bucket, std::uint32_t max_draft_tokens,
 
 std::vector<std::uint32_t> make_fine_graph_buckets(std::uint32_t max_batch) {
     std::vector<std::uint32_t> buckets;
-    for (auto b : {1U, 2U, 4U, 6U, 8U, 12U, 16U, 24U, 32U, 40U, 48U, 56U, 64U}) {
+    for (auto b : {1U, 2U, 3U, 4U, 6U, 8U, 10U, 12U, 16U, 20U, 24U, 28U, 32U, 36U, 40U, 48U,
+                   56U, 64U}) {
         if (b < max_batch) buckets.push_back(b);
     }
     for (std::uint64_t base = 64U; base < max_batch; base *= 2U) {

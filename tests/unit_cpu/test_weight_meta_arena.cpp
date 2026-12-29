@@ -685,8 +685,9 @@ TEST_CASE("Zone 3 accounts whole multi-slot state slabs and caps tiny-arena stat
 
 TEST_CASE("Decode buckets cover every requested maximum and sparse verify rounds up") {
     using namespace models::common;
-    const std::vector<std::uint32_t> grid{1,  2,  4,  6,   8,   12,  16,  24,  32,  40,  48,
-                                          56, 64, 96, 128, 192, 256, 384, 512, 768, 1024};
+    const std::vector<std::uint32_t> grid{1,  2,  3,  4,  6,  8,  10, 12, 16, 20, 24,  28,  32,
+                                          36, 40, 48, 56, 64, 96, 128, 192, 256, 384, 512, 768,
+                                          1024};
     for (auto max : {0U, 1U, 4U, 6U, 8U, 16U, 40U, 64U, 256U, 300U, 1024U}) {
         CAPTURE(max);
         auto expected = grid;
@@ -727,7 +728,7 @@ TEST_CASE("Limited executable budgets retain the full grid with eager light head
     model::ModelLoadOptions cfg{};
     const auto topo = model::build_topology(cfg.parallel);
     for (const auto [batch, drafts, graphs] :
-         {std::array{64U, 0U, 13U}, std::array{64U, 4U, 39U}, std::array{256U, 4U, 51U}}) {
+         {std::array{64U, 0U, 18U}, std::array{64U, 4U, 54U}, std::array{256U, 4U, 66U}}) {
         cfg.max_batch_size = batch;
         cfg.speculative    = drafts ? model::SpeculativeKind::Mtp : model::SpeculativeKind::None;
         cfg.draft_tokens   = drafts;
@@ -757,9 +758,9 @@ TEST_CASE("Inline and asynchronous embedding graph costs match the execution pat
         std::uint32_t heavy, light;
     };
     using enum model::NgramPlacement;
-    for (const Case& c : {Case{Host, 8, 0, false, 10, 0}, Case{Host, 16, 7, false, 34, 20},
-                          Case{Disk, 8, 0, false, 10, 5}, Case{Host, 65, 0, false, 28, 1},
-                          Case{Host, 8, 0, true, 5, 0}, Case{Disk, 16, 7, true, 34, 10}}) {
+    for (const Case& c : {Case{Host, 8, 0, false, 12, 0}, Case{Host, 16, 7, false, 44, 26},
+                          Case{Disk, 8, 0, false, 12, 6}, Case{Host, 65, 0, false, 38, 1},
+                          Case{Host, 8, 0, true, 6, 0}, Case{Disk, 16, 7, true, 44, 13}}) {
         cfg.max_batch_size = c.batch;
         cfg.draft_tokens   = c.drafts;
         cfg.speculative = c.drafts ? model::SpeculativeKind::DFlash : model::SpeculativeKind::None;
@@ -979,8 +980,8 @@ TEST_CASE("Graph budgets merge buckets consistently across ranks") {
     };
     // Decode uses two graphs, each verification width adds three.
     for (const auto& c : std::vector<Case>{
-             {0, fine, 74},
-             {65, fine, 65},
+             {0, fine, 102},
+             {90, fine, 90},
              {50, {1, 2, 4, 8, 12, 16, 24, 32, 48, 64}, 50},
              {32, {1, 4, 8, 16, 32, 64}, 30},
              {10, {1, 64}, 10},
@@ -1014,17 +1015,18 @@ TEST_CASE("Graph budgets merge buckets consistently across ranks") {
     CHECK(total_planned_graphs(stage1_plan.memory) == 78U);
 
     // Budget fits the fine grid on the head stage alone, but not with a disk table.
-    device.max_graph_executables = 100U;
+    device.max_graph_executables = 115U;
     const GraphCapturePolicy disk{.ngram_placement = model::NgramPlacement::Disk,
                                   .has_ngram_table = true};
     for (auto rank : {0U, 1U}) {
         pp_cfg.rank = rank;
         CHECK(select_graph_buckets(pp_cfg, pp_topo, 20U, device, {}) == fine);
         CHECK(select_graph_buckets(pp_cfg, pp_topo, 20U, device, disk) ==
-              std::vector<std::uint32_t>{1, 2, 4, 6, 8, 12, 16, 24, 32, 40, 48, 64});
+              std::vector<std::uint32_t>{1, 2, 3, 4, 6, 8, 12, 16, 20, 24, 32, 40, 48, 64});
     }
 
     // Segmented capture must also agree when the two pipeline stages have different depths.
+    device.max_graph_executables    = 100U;
     pp_cfg.parallel.stage_layers    = {{0, 5}, {5, 13}};
     pp_cfg.memory.expert_cache_auto = true;
     const auto uneven = model::build_topology(pp_cfg.parallel);

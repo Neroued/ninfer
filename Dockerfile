@@ -15,12 +15,14 @@ ARG CUDA_DEVEL_IMAGE=nvidia/cuda:13.1.2-devel-ubuntu24.04
 ARG CUDA_RUNTIME_IMAGE=nvidia/cuda:13.1.2-runtime-ubuntu24.04
 ARG UBUNTU_IMAGE=ubuntu:24.04
 ARG NINFER_TARGET=rtx5090
+ARG NINFER_VERSION=
 
 # ---------------------------------------------------------------------------
 # Optional pure-CPU stage: ninfer-router only (no CUDA toolchain or driver)
 # ---------------------------------------------------------------------------
 FROM ${UBUNTU_IMAGE} AS router-build
 
+ARG NINFER_VERSION
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends \
@@ -38,6 +40,7 @@ COPY . .
 RUN cmake -S . -B /build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DNINFER_TARGET=cpu-only \
+        -DNINFER_VERSION=${NINFER_VERSION} \
         -DNINFER_BUILD_ROUTER_ONLY=ON \
         -DNINFER_BUILD_TESTS=OFF \
         -DNINFER_BUILD_BENCH=OFF \
@@ -66,6 +69,7 @@ CMD ["ninfer-router", "--help"]
 FROM ${CUDA_DEVEL_IMAGE} AS build
 
 ARG NINFER_TARGET
+ARG NINFER_VERSION
 ARG DEBIAN_FRONTEND=noninteractive
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends \
@@ -94,6 +98,7 @@ COPY . .
 RUN cmake -S . -B /build -G Ninja \
         -DCMAKE_BUILD_TYPE=Release \
         -DNINFER_TARGET=${NINFER_TARGET} \
+        -DNINFER_VERSION=${NINFER_VERSION} \
         -DNINFER_BUILD_TESTS=OFF \
         -DNINFER_BUILD_BENCH=OFF \
     && cmake --build /build --parallel --target \

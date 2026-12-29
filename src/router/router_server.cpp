@@ -1,4 +1,5 @@
 #include "ninfer/router/router_server.h"
+#include "ninfer/version.h"
 #include "flat_map.h"
 
 #include "ninfer/core/log.h"
@@ -2405,6 +2406,8 @@ struct RouterRuntime::Impl {
             w.begin_obj();
             w.key("schema_version");
             w.val_u64(2);
+            w.key("version");
+            w.val_str(ninfer::version_string());
             std::string stats_model = config.model_id;
             if (stats_model.empty()) {
                 std::vector<std::string> live_models;

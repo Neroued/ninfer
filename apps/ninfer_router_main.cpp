@@ -2,6 +2,7 @@
 #include "ninfer/core/log.h"
 #include "ninfer/frontend/frontend.h"
 #include "ninfer/router/router_server.h"
+#include "ninfer/version.h"
 
 #include <array>
 #include <charconv>
@@ -123,6 +124,7 @@ void print_usage() {
                  "  --log-level <lvl>              trace | debug | info | warn | error (default: info)\n"
                  "  --log-format <fmt>             pretty | json (default: pretty)\n"
                  "  --dry-run                      Validate config and print effective summary\n"
+                 "  --version, -V                  Show build version and exit\n"
                  "  --help                         Show this help message\n");
 }
 
@@ -146,6 +148,11 @@ int main(int argc, char** argv) {
         const std::string_view arg = argv[i];
         if (arg == "--help" || arg == "-h") {
             print_usage();
+            return 0;
+        }
+        if (arg == "--version" || arg == "-V") {
+            const auto line = ninfer::format_version_line("ninfer-router");
+            std::fprintf(stdout, "%s\n", line.c_str());
             return 0;
         }
         if (arg == "--config" && i + 1 < argc) config_path = argv[++i];
@@ -350,7 +357,8 @@ int main(int argc, char** argv) {
 
     const std::string model_label = cfg.model_id.empty() ? "auto" : cfg.model_id;
     ninfer::log::info("router",
-                      "Listening on http://" + cfg.http.bind_host + ":" +
+                      "NInfer " + std::string(ninfer::version_string()) +
+                          " ninfer-router listening on http://" + cfg.http.bind_host + ":" +
                           std::to_string(router.port()) + " (model=" + model_label +
                           ", workers=" + std::to_string(worker_count) + ", pure-CPU, state=" +
                           (router.ready() ? "ready" : "waiting-for-workers") + ")");

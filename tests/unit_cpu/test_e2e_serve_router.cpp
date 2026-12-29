@@ -2507,6 +2507,7 @@ TEST_CASE("E2E: Observability API (/stats, /v1/system/info, X-NInfer-Metrics, re
     REQUIRE(info_r.status == 200);
     const auto info_doc = json::Doc::parse(info_r.body);
     CHECK(info_doc.root().at("schema_version").as_u64() == 3U);
+    CHECK(info_doc.root().at("version").as_string() == ninfer::version_string());
     CHECK(info_doc.root().ptr("/model/architecture").as_string() == "qwen4");
 
     // 2. Default OpenAI response omits ninfer_metrics and reports real reasoning_tokens!
@@ -2546,6 +2547,7 @@ TEST_CASE("E2E: Observability API (/stats, /v1/system/info, X-NInfer-Metrics, re
     REQUIRE(stats_r.status == 200);
     const auto sdoc = json::Doc::parse(stats_r.body);
     CHECK(sdoc.root().at("schema_version").as_u64() == 3U);
+    CHECK(sdoc.root().at("version").as_string() == ninfer::version_string());
     CHECK(sdoc.root().ptr("/window_10s/speculative_acceptance_rate").is_number());
     CHECK(sdoc.root().ptr("/requests/completed").as_u64() == 3U);
     CHECK(sdoc.root().ptr("/steps/decode/steps").as_u64() > 0U);
@@ -2587,6 +2589,7 @@ TEST_CASE("E2E: Observability API (/stats, /v1/system/info, X-NInfer-Metrics, re
     REQUIRE(rstats.status == 200);
     const auto rdoc = json::Doc::parse(rstats.body);
     CHECK(rdoc.root().at("schema_version").as_u64() == 2U);
+    CHECK(rdoc.root().at("version").as_string() == ninfer::version_string());
     CHECK(rdoc.root().ptr("/instance/ha_role").as_string() == "active");
     REQUIRE(rdoc.root().ptr("/workers").size() == 1U);
     CHECK(rdoc.root().ptr("/workers/0/instance_id").as_string() == "obs-0");

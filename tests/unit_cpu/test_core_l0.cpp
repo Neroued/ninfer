@@ -14,6 +14,7 @@
 #include "ninfer/hash.h"
 #include "ninfer/json/json.h"
 #include "ninfer/types.h"
+#include "ninfer/version.h"
 
 #include <doctest.h>
 
@@ -552,6 +553,16 @@ MODEL_ROOT = "${NINFER_TEST_MODEL_DIR}"
 
     CHECK_THROWS_AS((void)ninfer::config::expand_env_vars("${NINFER_TEST_UNSET_VAR}"), ninfer::ConfigError);
     ::unsetenv("NINFER_TEST_MODEL_DIR");
+}
+
+TEST_CASE("Build version metadata is non-empty and formatted cleanly") {
+    CHECK_FALSE(ninfer::version_string().empty());
+    CHECK_FALSE(ninfer::git_sha().empty());
+    CHECK_FALSE(ninfer::build_target().empty());
+    const auto line = ninfer::format_version_line("ninfer-serve");
+    CHECK(line.starts_with("ninfer-serve "));
+    CHECK(line.find(ninfer::version_string()) != std::string::npos);
+    CHECK(line.find(ninfer::build_target()) != std::string::npos);
 }
 
 } // namespace

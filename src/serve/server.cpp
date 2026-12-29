@@ -1,4 +1,5 @@
 #include "ninfer/serve/server.h"
+#include "ninfer/version.h"
 #include "ninfer/frontend/grammar.h"
 #include "flat_map.h"
 
@@ -1702,6 +1703,8 @@ struct ServingRuntime::Impl {
             w.begin_obj();
             w.key("schema_version");
             w.val_u64(3);
+            w.key("version");
+            w.val_str(ninfer::version_string());
             w.key("monotonic_ns");
             w.val_u64(now_ns);
             w.key("uptime_seconds");

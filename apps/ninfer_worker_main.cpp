@@ -7,6 +7,7 @@
 #include "ninfer/distributed/mux_control_transport.h"
 #include "ninfer/engine/control_bus.h"
 #include "ninfer/net/http.h"
+#include "ninfer/version.h"
 #include "common/runtime_assembly.h"
 
 #include <algorithm>
@@ -50,7 +51,8 @@ void print_usage() {
                  "  --artifact <path>         Optional node-local .ninfer path override\n"
                  "  --ngram-artifact <path>   Optional node-local companion n-gram .ninfer override\n"
                  "  --echo-test               Spawn shm-echo workers under node-proxy (pure-CPU tests)\n"
-                 "  --log-level <lvl>         trace|debug|info|warn|error\n");
+                 "  --log-level <lvl>         trace|debug|info|warn|error\n"
+                 "  --version, -V             Show build version and exit\n");
     std::fputs(ninfer::runtime::kEplbHelp, stdout);
 }
 
@@ -412,6 +414,11 @@ int main(int argc, char** argv) {
             const std::string_view a = argv[i];
             if (a == "--help" || a == "-h") {
                 print_usage();
+                return 0;
+            }
+            if (a == "--version" || a == "-V") {
+                const auto line = ninfer::format_version_line("ninfer-worker");
+                std::fprintf(stdout, "%s\n", line.c_str());
                 return 0;
             }
             if (a == "--artifact" && i + 1 < argc) { cli_artifact = argv[i + 1]; }

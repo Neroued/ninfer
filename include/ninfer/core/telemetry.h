@@ -1,5 +1,7 @@
 #pragma once
 
+#include "ninfer/version.h"
+
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -18,7 +20,7 @@ namespace ninfer::obs {
 // ---------- Stage 1: Immutable Startup & Configuration Snapshot ----------
 
 struct BootReport {
-    std::string version        = "2.0";
+    std::string version        = std::string(ninfer::version_string());
     std::string binary         = "ninfer-serve";
     std::string instance_id    = "serve-0";
     std::string role           = "unified";

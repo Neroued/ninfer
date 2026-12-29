@@ -4,6 +4,7 @@
 #include "ninfer/core/log.h"
 #include "ninfer/core/nvtx.h"
 #include "ninfer/core/telemetry.h"
+#include "ninfer/version.h"
 #include "ninfer/distributed/deployment.h"
 #include "ninfer/distributed/execution_driver.h"
 #include "ninfer/engine/runtime.h"
@@ -255,6 +256,7 @@ void print_usage() {
                  "  --media-cache <auto|SZ>      Per-producer media cache (auto 512 MiB discrete, 0 unified or text-only)\n"
                  "  --max-prefill-wait-steps <N> Max decode steps before forcing waiting prefill (>= 1, default: 1)\n"
                  "  --max-consecutive-prefill-steps <N>  Max consecutive prefill steps when decode waits (>= 1, default: 4)\n"
+                 "  --version, -V             Show build version and exit\n"
                  "  (All standard ninfer-serve model/kv/speculative/graph/memory/parallel flags are supported.)\n");
     std::fputs(ninfer::runtime::kEplbHelp, stdout);
 }
@@ -322,6 +324,11 @@ int main(int argc, char** argv) {
             const std::string_view arg = argv[i];
             if (arg == "--help" || arg == "-h") {
                 print_usage();
+                return 0;
+            }
+            if (arg == "--version" || arg == "-V") {
+                const auto line = ninfer::format_version_line("ninfer-bench");
+                std::fprintf(stdout, "%s\n", line.c_str());
                 return 0;
             }
             if (arg == "--config") {

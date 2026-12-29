@@ -2,3 +2,4 @@
 # default whitespace checks.
 /third_party/spdlog/include/** -whitespace
 /third_party/spdlog/src/** -whitespace
+/cmake/git_export_version.txt export-subst

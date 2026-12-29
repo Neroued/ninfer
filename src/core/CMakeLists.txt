@@ -2,10 +2,13 @@ add_library(ninfer_base STATIC
   hash.cpp
   log.cpp
   telemetry.cpp
+  version.cpp
   config.cpp
   json/json.cpp
   cpu/system.cpp
   cpu/task_pool.cpp)
+add_dependencies(ninfer_base ninfer_version_header)
+target_include_directories(ninfer_base PRIVATE "${CMAKE_BINARY_DIR}/generated")
 target_link_libraries(ninfer_base
   PUBLIC ninfer_headers Threads::Threads
   PRIVATE ninfer_yyjson ninfer::xxhash ninfer::toml PkgConfig::HWLOC ninfer_third_party_spdlog)

@@ -9,6 +9,7 @@
 #include "common/runtime_assembly.h"
 #include "ninfer/model/pd_transfer.h"
 #include "ninfer/serve/server.h"
+#include "ninfer/version.h"
 
 #include <atomic>
 #include <charconv>
@@ -73,6 +74,7 @@ void print_usage() {
         "  --config <path>              Load unified serve.toml configuration\n"
         "  --deployment <toml>          Optional standalone topology TOML (merged before CLI)\n"
         "  --dry-run                    Validate config, print effective topology, and exit\n"
+        "  --version, -V                Show build version and exit\n"
         "  --help, -h                   Show this help message\n"
         "\nServer & Frontend:\n"
         "  --host <addr>                HTTP bind host (default: 0.0.0.0)\n"
@@ -184,6 +186,11 @@ int main(int argc, char** argv) {
             const std::string_view arg = argv[i];
             if (arg == "--help" || arg == "-h") {
                 print_usage();
+                return 0;
+            }
+            if (arg == "--version" || arg == "-V") {
+                const auto line = ninfer::format_version_line("ninfer-serve");
+                std::fprintf(stdout, "%s\n", line.c_str());
                 return 0;
             }
             if (arg == "--config") {
@@ -525,8 +532,8 @@ int main(int argc, char** argv) {
             return 0;
         }
 
-        ninfer::log::info("boot", "NInfer starting ninfer-serve (instance=" +
-                                      cfg.instance_id + ")");
+        ninfer::log::info("boot", "NInfer " + std::string(ninfer::version_string()) +
+                                      " starting ninfer-serve (instance=" + cfg.instance_id + ")");
 
         // Probe L1 physical fabric on rank-0 GPU to fill auto Locality (clique_id / numa_node)
         // without overriding explicit TOML/CLI locality fields.

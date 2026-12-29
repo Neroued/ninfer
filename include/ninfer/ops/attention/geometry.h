@@ -129,6 +129,7 @@ struct AttentionMathOptions {
     const Tensor* sinks          = nullptr; // Optional Device FP32/BF16 [Hq] per-head sink logit
     const Tensor* output_gate    = nullptr; // Optional Device BF16 [D, Hq, ...] fused sigmoid gate
     Tensor* lse_out              = nullptr; // Optional Device FP32 [Hq, W, B] or [Hq, N] natural LSE
+    std::int32_t causal_block_size = 0;     // 0 => off; > 0 => block-causal chunk mask (stateless dense/packed)
 };
 
 } // namespace ninfer::ops

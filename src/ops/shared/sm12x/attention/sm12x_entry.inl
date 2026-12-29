@@ -62,8 +62,8 @@ void dense_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                      AttentionMathOptions opts, bool causal) {
     const auto desc = common::validate_dense_attention(q, k, v, geometry, out, opts,
                                                        exec.device_id(), "dense_attention");
-    const bool simple =
-        opts.logit_softcap == 0.0F && opts.sinks == nullptr && opts.output_gate == nullptr;
+    const bool simple = opts.logit_softcap == 0.0F && opts.sinks == nullptr &&
+                        opts.output_gate == nullptr && opts.causal_block_size == 0;
     float* lse = opts.lse_out != nullptr ? static_cast<float*>(opts.lse_out->data) : nullptr;
     if (simple && (geometry.head_dim == 64 || geometry.head_dim == 72)) {
         const std::int32_t tile =
@@ -103,8 +103,8 @@ void packed_attention(const Tensor& q, const Tensor& k, const Tensor& v, const T
         dense_attention(q, k, v, geometry, out, exec, opts, causal);
         return;
     }
-    const bool simple =
-        opts.logit_softcap == 0.0F && opts.sinks == nullptr && opts.output_gate == nullptr;
+    const bool simple = opts.logit_softcap == 0.0F && opts.sinks == nullptr &&
+                        opts.output_gate == nullptr && opts.causal_block_size == 0;
     const bool use_mma64 = simple && (geometry.head_dim == 64 || geometry.head_dim == 72);
     const std::int32_t qrows     = use_mma64 ? 64 : 16;
     const std::int32_t max_tiles = segments + (desc.tokens - segments) / qrows;
@@ -135,8 +135,8 @@ void packed_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     const auto desc = common::validate_packed_uniform_attention(
         q, k, v, segment_length, geometry, out, opts, exec.device_id());
     const std::int32_t segments = desc.tokens / segment_length;
-    const bool simple =
-        opts.logit_softcap == 0.0F && opts.sinks == nullptr && opts.output_gate == nullptr;
+    const bool simple = opts.logit_softcap == 0.0F && opts.sinks == nullptr &&
+                        opts.output_gate == nullptr && opts.causal_block_size == 0;
     float* lse = opts.lse_out != nullptr ? static_cast<float*>(opts.lse_out->data) : nullptr;
     if (simple && (geometry.head_dim == 64 || geometry.head_dim == 72)) {
         const std::int32_t tile = common::select_packed_uniform_tile(

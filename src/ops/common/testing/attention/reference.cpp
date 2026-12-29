@@ -314,7 +314,10 @@ void reference_packed_attention_f64(std::span<const std::uint16_t> q, std::int64
                     q_row[static_cast<std::size_t>(d)] =
                         static_cast<double>(bf16_bits_to_float(q[static_cast<std::size_t>(qb + d)]));
                 }
-                const std::int32_t nkeys = causal ? (i + 1) : len;
+                const std::int32_t nkeys =
+                    mods.causal_block_size > 0
+                        ? std::min(len, ((i / mods.causal_block_size) + 1) * mods.causal_block_size)
+                        : (causal ? (i + 1) : len);
                 const std::size_t ob     = (static_cast<std::size_t>(tok) * static_cast<std::size_t>(Hq) +
                                         static_cast<std::size_t>(h)) *
                                        static_cast<std::size_t>(D);

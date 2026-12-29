@@ -566,4 +566,35 @@ std::vector<std::uint16_t> reference_vision_unfold_3x3_u16(
     return out;
 }
 
+void reference_conv1d_f64(std::span<const double> input, std::span<const double> weight,
+                          std::span<const double> bias, std::int32_t c_in, std::int32_t t_in,
+                          std::int32_t k_size, std::int32_t c_out, const Conv1dOptions& opts,
+                          std::vector<double>& out_f64) {
+    const std::int32_t eff_k = opts.dilation * (k_size - 1) + 1;
+    const std::int32_t t_out = (t_in + opts.pad_left + opts.pad_right - eff_k) / opts.stride + 1;
+    out_f64.assign(static_cast<std::size_t>(c_out) * static_cast<std::size_t>(t_out), 0.0);
+    for (std::int32_t t = 0; t < t_out; ++t) {
+        const std::int32_t t_base = t * opts.stride - opts.pad_left;
+        for (std::int32_t oc = 0; oc < c_out; ++oc) {
+            double acc = bias.empty() ? 0.0 : bias[static_cast<std::size_t>(oc)];
+            const std::size_t w_oc =
+                static_cast<std::size_t>(oc) * static_cast<std::size_t>(c_in) *
+                static_cast<std::size_t>(k_size);
+            for (std::int32_t k = 0; k < k_size; ++k) {
+                const std::int32_t ti = t_base + k * opts.dilation;
+                if (ti < 0 || ti >= t_in) { continue; }
+                const std::size_t x_col =
+                    static_cast<std::size_t>(ti) * static_cast<std::size_t>(c_in);
+                for (std::int32_t ic = 0; ic < c_in; ++ic) {
+                    acc += input[x_col + static_cast<std::size_t>(ic)] *
+                           weight[w_oc + static_cast<std::size_t>(ic) * k_size +
+                                  static_cast<std::size_t>(k)];
+                }
+            }
+            out_f64[static_cast<std::size_t>(t) * static_cast<std::size_t>(c_out) +
+                    static_cast<std::size_t>(oc)] = acc;
+        }
+    }
+}
+
 } // namespace ninfer::ops::common

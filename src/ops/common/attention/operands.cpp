@@ -207,6 +207,7 @@ ValidatedDenseOperands validate_dense_attention(const Tensor& q, const Tensor& k
     const float scale = resolve_attention_scale(geometry, opts.scale, op_name);
     require(opts.sliding_window == 0U && !opts.hadamard_k && !opts.hadamard_v, op_name,
             "stateless dense/packed attention does not accept paged sliding_window or KV Hadamard");
+    require(opts.causal_block_size >= 0, op_name, "causal_block_size must be non-negative");
     const std::int32_t tokens = q.ne[2];
     require(tokens > 0, op_name, "token count T must be positive");
     require(is_bf16_3d_padded(q, geometry.head_dim, geometry.query_heads, tokens, exec_device),
@@ -309,6 +310,8 @@ ValidatedCausalBatchedOperands validate_causal_paged_batched(
             kOp, "table_rows shape must be [B]");
 
     const auto kv = validate_paged_kv_track(track, layer_idx, geometry, opts, exec_device, kOp);
+    require(opts.causal_block_size == 0, kOp,
+            "causal_block_size is only supported by stateless dense/packed attention");
     validate_math_options(opts, geometry, width, batch, false, exec_device, kOp);
     return ValidatedCausalBatchedOperands{
         .width      = width,
@@ -368,6 +371,8 @@ ValidatedCausalRaggedOperands validate_causal_paged_ragged(
     }
 
     const auto kv = validate_paged_kv_track(track, layer_idx, geometry, opts, exec_device, kOp);
+    require(opts.causal_block_size == 0, kOp,
+            "causal_block_size is only supported by stateless dense/packed attention");
     validate_math_options(opts, geometry, batch.total_tokens, 1, true, exec_device, kOp);
     return ValidatedCausalRaggedOperands{
         .total_tokens = batch.total_tokens,
@@ -386,8 +391,9 @@ ValidatedContextQueryOperands validate_context_query_attention(
     const AttentionMathOptions& opts, std::int32_t exec_device) {
     constexpr const char* kOp = "context_query_attention";
     const float scale         = resolve_attention_scale(geometry, opts.scale, kOp);
-    require(opts.sliding_window == 0U && !opts.hadamard_k && !opts.hadamard_v, kOp,
-            "context_query_attention uses unrotated persistent context without paged sliding_window");
+    require(opts.sliding_window == 0U && !opts.hadamard_k && !opts.hadamard_v &&
+                opts.causal_block_size == 0,
+            kOp, "context_query_attention uses unrotated persistent context without paged sliding_window or causal_block_size");
     check_contiguous_dtype(q, DType::BF16, "q", exec_device, kOp, false);
     check_contiguous_dtype(query_k, DType::BF16, "query_k", exec_device, kOp, false);
     check_contiguous_dtype(query_v, DType::BF16, "query_v", exec_device, kOp, false);
@@ -440,8 +446,9 @@ ValidatedCyclicSwaOperands validate_cyclic_swa_attention(
     constexpr const char* kOp = "cyclic_sliding_window_attention";
     const float scale         = resolve_attention_scale(geometry, opts.scale, kOp);
     require(window >= 1U, kOp, "window must be positive");
-    require(opts.sliding_window == 0U && !opts.hadamard_k && !opts.hadamard_v, kOp,
-            "pass window via parameter, not opts.sliding_window; cyclic SWA does not use Hadamard");
+    require(opts.sliding_window == 0U && !opts.hadamard_k && !opts.hadamard_v &&
+                opts.causal_block_size == 0,
+            kOp, "pass window via parameter, not opts.sliding_window; cyclic SWA does not use Hadamard or causal_block_size");
     check_contiguous_dtype(q, DType::BF16, "q", exec_device, kOp, false);
     check_contiguous_dtype(query_k, DType::BF16, "query_k", exec_device, kOp, false);
     check_contiguous_dtype(query_v, DType::BF16, "query_v", exec_device, kOp, false);

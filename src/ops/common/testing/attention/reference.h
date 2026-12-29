@@ -34,6 +34,7 @@ struct ReferenceAttentionModifiers {
     float logit_softcap          = 0.0F;
     std::span<const double> sinks{};          // Empty or [Hq]
     std::span<const std::uint16_t> gate{};    // Empty or BF16 matching out layout
+    std::int32_t causal_block_size = 0;       // 0 => off; > 0 => block-causal chunk mask
 };
 
 // 1. Stateless single-segment / packed dense attention FP64 reference.

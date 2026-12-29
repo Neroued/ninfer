@@ -10,8 +10,9 @@ __global__ void packed_general_warp_kernel(
     const __nv_bfloat16* __restrict__ q, const __nv_bfloat16* __restrict__ k,
     const __nv_bfloat16* __restrict__ v, const PackedAttentionTile* __restrict__ tiles,
     std::int32_t tokens, std::int32_t uniform_seg, std::int32_t head_dim, std::int32_t q_heads,
-    std::int32_t group_size, bool causal, std::int64_t q_stride, std::int64_t k_stride,
-    std::int64_t v_stride, DeviceMathModifiers mod, __nv_bfloat16* __restrict__ out) {
+    std::int32_t group_size, bool causal, std::int32_t causal_block_size, std::int64_t q_stride,
+    std::int64_t k_stride, std::int64_t v_stride, DeviceMathModifiers mod,
+    __nv_bfloat16* __restrict__ out) {
     constexpr int kWarpsPerBlock = 4;
     const int warp = static_cast<int>(threadIdx.x) >> 5;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -48,7 +49,11 @@ __global__ void packed_general_warp_kernel(
         }
         float m = load_sink_logit(mod, head);
         float l = isfinite(m) ? 1.0F : 0.0F;
-        const int k_end = causal ? min(tile.end, q_tok + 1) : tile.end;
+        const int k_end =
+            causal_block_size > 0
+                ? min(tile.end, tile.begin + (((q_tok - tile.begin) / causal_block_size + 1) *
+                                              causal_block_size))
+                : (causal ? min(tile.end, q_tok + 1) : tile.end);
 
         for (int kt = tile.begin; kt < k_end; ++kt) {
             const __nv_bfloat16* k_row = k + static_cast<std::int64_t>(kt) * k_stride +
@@ -102,8 +107,8 @@ void launch_noncausal_general(const Tensor& q, const Tensor& k, const Tensor& v,
                               const PackedAttentionTile* tiles, std::int32_t query_tiles,
                               std::int32_t uniform_seg, bool causal,
                               const AttentionMathOptions& opts, Tensor& out, cudaStream_t stream) {
-    const bool simple_math =
-        opts.logit_softcap == 0.0F && opts.sinks == nullptr && opts.output_gate == nullptr;
+    const bool simple_math = opts.logit_softcap == 0.0F && opts.sinks == nullptr &&
+                             opts.output_gate == nullptr && opts.causal_block_size == 0;
     if (g.head_dim == 128 && simple_math && tiles == nullptr) {
         // Tier 1 D=128 MMA fast path for uniform/single-segment packed attention
         float* lse = opts.lse_out != nullptr ? static_cast<float*>(opts.lse_out->data) : nullptr;
@@ -125,8 +130,8 @@ void launch_noncausal_general(const Tensor& q, const Tensor& k, const Tensor& v,
     packed_general_warp_kernel<<<grid, 128, 0, stream>>>(
         static_cast<const __nv_bfloat16*>(q.data), static_cast<const __nv_bfloat16*>(k.data),
         static_cast<const __nv_bfloat16*>(v.data), tiles, desc.tokens, uniform_seg, g.head_dim,
-        g.query_heads, g.group_size(), causal, desc.q_stride, desc.k_stride, desc.v_stride, mod,
-        static_cast<__nv_bfloat16*>(out.data));
+        g.query_heads, g.group_size(), causal, opts.causal_block_size, desc.q_stride,
+        desc.k_stride, desc.v_stride, mod, static_cast<__nv_bfloat16*>(out.data));
     CUDA_CHECK(cudaGetLastError());
 }
 

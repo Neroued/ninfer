@@ -555,4 +555,50 @@ void validate_mean_pool_columns(const Tensor& source, std::int32_t group_size, c
     check_disjoint(source, out, "source and out", kOp);
 }
 
+void validate_conv1d(const Tensor& input, const Tensor& weight, const Tensor& bias,
+                     const Tensor& out, const Conv1dOptions& opts, std::int32_t exec_device) {
+    constexpr const char* kOp = "conv1d";
+    if (opts.stride <= 0 || opts.dilation <= 0 || opts.pad_left < 0 || opts.pad_right < 0) {
+        throw std::invalid_argument("conv1d: stride and dilation must be > 0 and padding >= 0");
+    }
+    if (input.dtype != DType::BF16 && input.dtype != DType::FP32) {
+        throw std::invalid_argument("conv1d: input dtype must be BF16 or FP32");
+    }
+    const DType dt = input.dtype;
+    check_contiguous_dtype(input, dt, "input", exec_device, kOp, false);
+    check_contiguous_dtype(weight, dt, "weight", exec_device, kOp, false);
+    check_contiguous_dtype(out, dt, "out", exec_device, kOp, false);
+    if (input.ne[2] != 1 || input.ne[3] != 1 || input.ne[0] <= 0 || input.ne[1] <= 0) {
+        throw std::invalid_argument("conv1d: input must be 2D [C_in, T_in] with positive extents");
+    }
+    if (weight.ne[3] != 1 || weight.ne[0] <= 0 || weight.ne[1] <= 0 || weight.ne[2] <= 0) {
+        throw std::invalid_argument("conv1d: weight must be 3D [K, C_in, C_out]");
+    }
+    const std::int32_t c_in  = input.ne[0];
+    const std::int32_t t_in  = input.ne[1];
+    const std::int32_t k     = weight.ne[0];
+    const std::int32_t c_out = weight.ne[2];
+    if (weight.ne[1] != c_in) {
+        throw std::invalid_argument("conv1d: weight.ne[1] must match input C_in");
+    }
+    const std::int64_t eff_k = static_cast<std::int64_t>(opts.dilation) * (k - 1) + 1;
+    const std::int64_t span  = static_cast<std::int64_t>(t_in) + opts.pad_left + opts.pad_right;
+    if (span < eff_k) {
+        throw std::invalid_argument("conv1d: padded input shorter than effective kernel width");
+    }
+    const std::int64_t expected_t_out = (span - eff_k) / opts.stride + 1;
+    if (out.ne[0] != c_out || out.ne[1] != expected_t_out || out.ne[2] != 1 || out.ne[3] != 1) {
+        throw std::invalid_argument("conv1d: out shape must be [C_out, T_out]");
+    }
+    if (bias.data != nullptr) {
+        check_contiguous_dtype(bias, dt, "bias", exec_device, kOp, false);
+        if (bias.ne[0] != c_out || bias.ne[1] != 1 || bias.ne[2] != 1 || bias.ne[3] != 1) {
+            throw std::invalid_argument("conv1d: bias shape must be [C_out]");
+        }
+        check_disjoint(bias, out, "bias and out", kOp);
+    }
+    check_disjoint(input, out, "input and out", kOp);
+    check_disjoint(weight, out, "weight and out", kOp);
+}
+
 } // namespace ninfer::ops::common

@@ -9,6 +9,16 @@ NInfer is a C++ LLM inference engine built around hardware efficiency and clean 
 - **Unified single-node and cluster serving**: `ninfer-serve` handles direct inference and multi-node execution; `ninfer-router` provides a pure-CPU front door for multi-instance routing and disaggregated Prefill/Decode pools.
 - **Predictable deployment**: Offline conversion packages models into self-contained `.ninfer` artifacts, and startup validates topology and physical memory budgets (`--dry-run`) before allocating GPUs.
 
+## Supported Targets & Models
+
+| Target (`NINFER_TARGET`) | Hardware / Architecture | Produced Binaries |
+|---|---|---|
+| `rtx5090` | NVIDIA RTX 5090 (`sm_120a`, `x86_64`) | `ninfer-serve`, `ninfer-worker`, `ninfer-bench`, `ninfer-router` |
+| `spark` | NVIDIA DGX Spark / GB10 (`sm_121a`, `aarch64`) | `ninfer-serve`, `ninfer-worker`, `ninfer-bench`, `ninfer-router` |
+| `cpu-only` | Any Linux host (`x86_64` / `aarch64`, no GPU toolkit) | `ninfer-router`, `ninfer-worker`, CPU test suite |
+
+Supported open-source model families: **Qwen4** (`Qwen4-35B-A3B`, including companion n-gram tables and DFlash/DFlash2), **Qwen3.5 / 3.6 / 3.8** (dense and MoE, including vision and MTP), **GLM-5.3-Flash** (`glm5next`, including vision and MTP/DFlash2), and **DeepSeek-V4.1-Flash** (`deepseek_v41`, including vision, CSA2/Engram, and DSpark). See [Adding New Models](docs/architecture/model-onboarding.md) and [Operator & Platform Extension](docs/architecture/op-and-platform-extension.md) to extend support to additional architectures or GPU targets.
+
 ## Quick Start
 
 Requires Linux, CMake `>= 3.25`, Ninja, a C++20 compiler, and standard system development packages (see [Build & Deployment](docs/deployment.md) for prerequisites, container builds via [Dockerfile](Dockerfile), and pure-CPU builds).
@@ -28,10 +38,14 @@ ctest --preset cpu-only-release --output-on-failure
 
 ### Convert a Model
 
+Install the Python converter dependencies (`pip install -r tools/convert/requirements.txt`), inspect built-in official recipes with `--list-recipes`, and convert a checkpoint:
+
 ```bash
+python3 -m tools.convert --list-recipes
+
 python3 -m tools.convert \
   --model /path/to/checkpoint \
-  --recipe <recipe_name_or_path.py> \
+  --recipe <official_recipe_or_path.py> \
   --out /path/to/model.ninfer
 ```
 
@@ -55,7 +69,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 
 ## Benchmarks
 
-Evaluation covers cold-cache operator microbenchmarks, direct engine sweeps (`ninfer-bench`), and native end-to-end serving suites (`python3 -m tools.bench.serve`). See [docs/performance/methodology.md](docs/performance/methodology.md) and [tools/bench/README.md](tools/bench/README.md) for methodology and CLI usage; locked-clock target reports live under `docs/performance/<target>/`.
+Evaluation covers cold-cache operator microbenchmarks, direct engine sweeps (`ninfer-bench`), and native end-to-end serving suites (`python3 -m tools.bench.serve`). See [docs/performance/methodology.md](docs/performance/methodology.md) and [tools/bench/README.md](tools/bench/README.md) for methodology and CLI usage; target reports with documented clock and power conditions live under `docs/performance/<target>/`.
 
 ## Documentation
 

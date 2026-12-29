@@ -1,50 +1,49 @@
 # AGENTS.md
 
-## 项目定位
+Permanent engineering contracts for NInfer. Keep this file strictly about enduring architectural, testing, and performance invariants—never put transient progress logs, hardware inventories, or migration checklists here.
 
-ninfer 是纯 C++20 的多硬件高性能推理系统，面向从单机（1× RTX 5090、2× DGX Spark）到多节点集群与超节点（H200、B200、B300 等多架构）的生产部署。`ninfer-serve` 统一模型推理执行，`ninfer-router` 承担纯 CPU 的集群编排，模型产物统一采用 v3 `.ninfer` 格式。以真实硬件效率为设计依据，同时优化单卡和集群的整体效率，保证架构长期可演进。
+## Project Scope
 
-## 架构分层与平台边界
+NInfer is a pure-C++20 LLM inference engine designed for minimal runtime dependencies, static memory predictability, and hardware-native performance from single-GPU workstations to multi-node clusters and disaggregated Prefill/Decode (P/D) pools.
 
-五层各自负责独立的职责：L1 硬件基础层、L2 模型层、L3 统一多态上下文存储、L4 双通道实时引擎、L5 服务与集群平面。L1 与 L2–L5 之间只有一道编译期平台边界，L2–L5 完全平台无关。
+## Layered Architecture & Platform Boundary
 
-芯片实现集中在 `src/ops/targets/<target>/`，芯片宏、微架构特性与 Graph 驱动差异仅在 L1 内部以 `PRIVATE` 可见。L2–L5 禁止使用芯片宏、`kHasFused*` 能力标志及硬编码的硬件规模上限。纯 CPU 的路由、协议和前端模块禁止引入 GPU 或媒体解码依赖。
+- **L0 (`core/`, `text/`, `media/`)**: Hardware-agnostic base types, strict TOML/CLI config, I/O, JSON, telemetry, tokenizer, grammar compiler, and media decoding.
+- **L1 (`ops/`, `comm/`, `core/targets/`)**: The **sole compile-time hardware platform boundary**. Target-specific kernels, weight packing (`WeightStoragePreparer`), hardware profiles, and collective/transfer backends stay isolated under their target directories (`cmake/targets/*.cmake`, `src/ops/targets/<target>/`, `src/ops/shared/<arch>/`, `src/comm/`).
+- **L2 (`artifact/`, `model_contract/`, `models/`)**: Portable `.ninfer v3` container reader/materializer, 9-axis parallel topology (`dp`/`pp`/`pcp`/`tp`/`dcp`/`sp`/`ep`/`etp`/`vocab_tp`), and model programs. Disk artifacts remain hardware-neutral; target-specific weight layout preparation happens strictly at load time.
+- **L3 (`context/`)**: Pure-CPU unified context control plane (`ContextStore`, bidirectional `ChunkArena`, radix prefix sharing, tiered eviction, epoch-safe retirement) bridging to L1 via incremental `ContextStepPatch` descriptors.
+- **L4 (`engine/`, `distributed/`, `eplb/`)**: Continuous-batching scheduler, `EngineCore`, speculative verification orchestration, distributed bootstrap/SHM control plane, and cross-model dynamic expert load balancing (`eplb`).
+- **L5 (`protocol/`, `net/`, `frontends/`, `serve/`, `router/`)**: OpenAI and Anthropic HTTP/SSE codecs, `ninfer-serve`, and pure-CPU `ninfer-router`.
 
-下层实现细节与支持范围严禁向上层渗透。禁止下层模块向上暴露 `supports_*()`、`has_*_capability()` 等能力探测接口或编译期功能开关供上层分支决策；上层只表达目标语义并直接按公开合同调用，不支持的组合由无法履约的下层在启动规划/构造或首次调用时显式报错失败，严禁静默降级、测试静默跳过或在上层复制下层支持矩阵。
+Hard boundary rules:
+- `ninfer-router` must remain 100% pure CPU and must never link GPU, weight, engine, grammar, or media libraries (enforced by CMake `ninfer_assert_no_link_dependency`).
+- L0 and L2–L5 must never include GPU runtime headers or vendor/private hardware identifiers.
+- Public headers under `include/ninfer/` must remain clean of third-party implementation leakage and platform macros.
 
-容器格式规范见 [artifact-format.md](docs/artifact-format.md)，权重格式选择、离线量化与加载期重排边界见 [weight-conversion.md](docs/weight-conversion.md)。
+## Naming, Contracts & Lifecycle
 
-## 跨架构命名与边界
+- Keep cross-architecture abstractions named by semantic contract (e.g., `ngram`, `linear_attention`, `speculative`, `pd_transfer`), never by a single model or vendor alias.
+- Every resource allocation, ownership transfer, synchronization point, and release must have one explicit owner. Asynchronous buffers, pages, and radix pins are recycled only after all local streams and remote P/D readers have retired.
+- Do not retain obsolete internal compatibility shims, legacy version suffixes (`v2`), or dead fallback paths inside internal contracts. External protocol compatibility applies strictly to the public OpenAI and Anthropic HTTP/SSE APIs.
+- Follow Conventional Commits with concise lowercase types. Commit messages, branch names, and trailers must never include AI tool names, model identifiers, or `Co-Authored-By` trailers.
 
-- 跨架构静态查表契约与配置统一用 `ngram`，模型内部保留 PLE、Engram 等模块名。线性注意力状态精度统一用 `linear_state_dtype`，草稿头模式统一用 `dedicated | main`。
-- L2–L5 公共契约和网络线协议禁止暴露模型家族专属枚举或布尔特判，前端和模型通过注册表解耦。L1 算子和打包布局保留原生算法与硬件命名。
+## Testing & Numerical Verification
 
-## 职责、合同与资源生命周期
+- Use doctest across `tests/unit_cpu/`, `tests/gpu/`, `tests/ops/`, and `tests/models/` to verify observable contracts, and pytest for Python tooling under `tools/` and `eval/`.
+- Validate floating-point operators against independent mathematical references (FP64/FP32) and explicit numerical tolerances on real production paths.
+- Floating-point arithmetic is non-associative across batch shapes, reduction orders, parallel sharding, and execution paths. Never require end-to-end bit-exactness or greedy token-for-token identity across distinct execution paths; enforce exact equality only for integer/index/byte-transport contracts.
+- Avoid white-box mirror tests that replicate private helpers or internal branches; append new cases to existing data-driven test tables rather than creating one file per bug or shape; do not duplicate shared-layer tests inside individual model directories.
 
-每个模块负责自身的语义、支持范围、决策、状态和资源。同一约束及其派生事实只有一个权威来源：模块的支持范围仅在自身实现内裁定，不向外拆分独立的能力查询面；调用方仅通过公开合同表达目标语义，或使用必要的启动期资源容量规划与运行期动态容量准入，不得反向探测下层实现能力。错误由无法履行合同的模块报告，调用方保留根因、补充上下文并负责自身的恢复、取消、回收或对外呈现。输入与结构合法性在外部入口、加载或启动绑定期一次性校验；内部层间调用与设备热路径遵循契约前置条件，严禁为非生产可达的非法构造在每步或内核内增加驱动查询与防御性分支。
+## Performance & Benchmarking Discipline
 
-资源的创建、修改、借用、同步和释放必须有明确归属。异步资源只有在本地和远端的全部读取者退出后才能复用。设备资源申请和权重物化由所属模块明确管理。
+- Verify measurement validity before optimizing: ensure cache state, in-place state resets, synchronization boundaries, and clock/power conditions match real production physics. Investigate any super-roofline or physically inconsistent result immediately.
+- Operator benchmarks call only public `include/ninfer/ops/` interfaces and default to cold-cache measurements (flushing LLC and resetting mutated state between timed calls); explicitly label any hot-cache probe.
+- Anchor performance acceptance against measured target hardware rooflines (bandwidth / compute `RF%`) alongside zero-regression checks across the full continuous dynamic axis (`T`, `B`, `W`, `L`)—never optimize only for isolated benchmark points or hide regressions behind averages.
+- Keep cost-model parameters physically valid (e.g., efficiency factors `<= 1.0`).
+- Engine benchmarks evaluate Prefill (cold and prefix-hit) and Decode separately, excluding prefill time and speculative acceptance variance when reporting per-step decode latency at exact batch size `B`.
 
-内部合同禁止保留兼容别名、兼容分支和对应的历史测试。仅对外公开的 OpenAI 和 Anthropic API 保持协议兼容。提交遵循 Conventional Commits，类型小写、标题简洁。分支名及提交消息的标题、正文和尾注禁止包含 AI 工具名或模型标识，大小写均适用。
+## Documentation & Workspace Hygiene
 
-## 测试与数值验证
-
-统一使用 doctest，按 `tests/unit_cpu/`、`tests/gpu/`、`tests/ops/`、`tests/models/` 分层执行，覆盖可观察合同。数值验证使用独立数学参考或合同明确规定的精确参考，验证实际生产路径。浮点加法不满足结合律，归约顺序和中间舍入可以随批形状、并行规模及实现变化，按数值合同判断正确性。不同执行路径、并行配置及推测与非推测解码均独立按数值合同与任务质量验证，严禁以端到端 bit-exact 或 greedy 逐 token 一致作为验收标准。
-
-- 禁止白盒镜像测试：通过公开合同验证行为，禁止测试私有辅助函数或在测试里复制业务分支和日志格式。
-- 禁止按缺陷或形状逐项建文件：将同一合同的新增用例追加到数据驱动表。
-- 禁止在各模型目录重复共享层测试：共享行为由所属层统一验证。
-
-## 性能与基准纪律
-
-性能结论必须符合实际测量边界。先证测量装置真实还原目标物理状态，再谈对比与优化；比较前核实跨基线底层测量机制、清缓存粒度、数据分布、环境、指标和判断标准一致，报告实测差异及不确定性。出现违背一阶物理下界或实测硬件屋顶的反常数据时，先排查测量与流量公式，严禁据此设定目标或拟合缓存策略。全覆盖矩阵逐点零可复现退化仅为防回归底线，不得作为算子重写或性能优化的达标线；性能优化以目标硬件实测屋顶（带宽/算力）为第一锚点，稳态区间须考核绝对硬件达成率（`RF%`；核池/分派场景须拆列全池最优 `Oracle RF%` 与留出集 `H/Or%`），极小尺寸受发射/波次限制区间按发射开销、波次填充与缓存放大判优，架构重写主力区间不得以低效率噪声打平放行。成本模型与标定参数须物理合法（如效率系数 `<= 1.0`），严禁填造反物理系数掩盖慢核；优先复用或扩展仓库既有官方基准、正交标定集与留出集，严禁绕开官方全集改用缩水脚本充当验收门禁，严禁以几何均值、中位数或总胜率掩盖落后或低效区间。
-
-算子基准只调用 `include/ninfer/ops/` 的公开接口，禁止耦合模型或仅因算子规模小而跳过测量。单算子微基准默认测量冷操作数状态（逐次计时前刷清末级缓存并按需重置就地变异状态），严禁将未全操作数轮转的多调用重放冒充冷态；链式基准仅允许真实上下游间的中间激活驻留、禁止跨调用复用权重；片上热缓存探针须显式标注，禁止冒充生产基线。
-
-引擎分别测量 Prefill 和 Decode。Prefill 覆盖各并发度下的冷启动和前缀缓存命中场景。Decode 排除 Prefill 时间和推测接受率波动，按每步实际批大小精确等于 `B` 的样本统计步延迟。
-
-## 文档维护与本地环境
-
-本文件只记录永久工程规则，禁止记录开发进度、支持矩阵和临时迁移步骤。稳定要求只保留一个权威来源，引用必须指向实际存在的资料。
-
-临时工作材料归入仓库根目录 `.agent-tmp/<task>/`，任务结束时清理无须保留的内容。`out/` 用于权重、配套文件和明确保留的产物。文档与共享配置使用可移植路径，模型产物通过明确路径选择。
+- Keep a single authoritative source for each stable rule or contract; verify all documentation links and code symbols remain valid as code evolves.
+- Use portable paths in shared configs, docs, and tests—never hardcode personal home directories or machine-specific paths.
+- Place temporary scratch files under `.agent-tmp/<task>/` (cleaned up on completion) and explicit retained outputs under `out/`.

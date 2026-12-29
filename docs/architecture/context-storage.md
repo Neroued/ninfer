@@ -61,7 +61,7 @@ Models declare their context requirements through a hardware-agnostic `ContextSc
 | Primitive | Purpose | Key Capabilities |
 |---|---|---|
 | **`PagedTrackSpec`** | Variable-length block-paged sequences packed into 256-byte-aligned records across a track's layers. | Multiple independent tracks per model (full KV, sliding-window KV, draft/speculative KV, auxiliary index tracks); `DeviceResident` or `HostDirect` residency; bounded sliding windows; and shifted-frontier trailing write lag for multi-block lookback tracks. |
-| **`StateImageSpec`** | Fixed-size contiguous per-sequence state (such as linear-attention matrices and short-convolution histories). | Supports `Durable` state (deep receptive field requiring explicit prefix checkpoints) and `ExactBoundedReplay` state (short exact receptive field reconstructible by replaying a bounded KV tail). |
+| **`StateImageSpec`** | Fixed-size contiguous per-sequence state (such as linear-attention matrices and short-convolution histories). | Supports `Durable` state (deep receptive field requiring explicit prefix checkpoints), `ExactBoundedReplay` state (short exact receptive field reconstructible by replaying a bounded KV tail), and `HybridBoundedReplay` state (long-range paged KV paired with bounded SWA/encoder state that retains warm checkpoints without dead-tail KV cascades). |
 
 Many-to-one layer bindings let layer-sharing or compressed-cache attention architectures map logical layers onto shared tracks without duplicating storage.
 
@@ -105,7 +105,7 @@ Prefix keys are computed incrementally block-by-block through a pure stateless h
 Prefix matching validates three track-level invariants simultaneously:
 - **Sliding-Window Intactness**: Windowed tracks match only when every locally owned block in the trailing window remains resident on the permitted tier(s); advancing sequences release blocks falling behind the window without touching full-history tracks.
 - **Shifted-Frontier Templates**: Tracks with trailing write lag preserve an immutable frontier template block that forks clone via copy-on-write into a private tail block.
-- **Recurrent State Alignment**: `Durable` state models step back to the deepest valid checkpoint; `ExactBoundedReplay` models retain the full KV match and report the exact bounded suffix length to replay.
+- **Recurrent State Alignment**: `Durable` state models step back to the deepest valid checkpoint; `ExactBoundedReplay` models retain the full KV match and report the exact bounded suffix length to replay; `HybridBoundedReplay` models distinguish `KvProvenance` (`Exact` vs. `ApproxEncoderReplay`) and monotonic `CheckpointScope` tiers (`EncoderRegion1Only` < `FullYoCo` < `FullExact`) so cold bounded replay never contaminates exact prefix hits or P/D exports.
 
 ### Copy-on-Write `StateBinding` & Checkpoint Tiers
 

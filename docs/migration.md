@@ -22,6 +22,7 @@ The `.ninfer v3` binary container format, quantization layouts, and weight bindi
 | **Qwen3.6-35B-A3B** | Supported | None — reuse existing files directly |
 | **Qwen3.8-Flash-Next** | Supported | None — reuse existing files directly |
 | **GLM-5.3-Flash** | Supported | None — reuse existing files directly |
+| **DeepSeek-V4.1-Flash** | Added | Convert with `deepseek_v41_spark_exl3` or `deepseek_v41_f4f8` |
 | **Inkling-2-Mini** | Removed | Stay on `archive/v1` |
 | **Pre-v3 `.ninfer` artifacts** | Upgrade tool removed | Upgrade on `archive/v1` or re-convert via `tools.convert` |
 
@@ -84,6 +85,6 @@ Removed sections (`[cli]`, `[generation]`, `[generation.sampling]`, `[media]`, `
 
 ## HTTP Serving, Auth & Monitoring
 
-- **Inference endpoints**: `/v1/chat/completions`, `/v1/responses` (plus `/v1/responses/input_tokens` and `GET`/`DELETE` stored responses), `/v1/messages` (plus `/v1/messages/count_tokens`), `/v1/models`, `/health`, and `/metrics` remain supported, alongside new `/v1/completions`, `/ready`, `/stats`, and `/v1/system/info`.
+- **Inference endpoints**: `/v1/chat/completions`, `/v1/responses` (plus `/v1/responses/input_tokens` and `GET`/`DELETE` stored responses), `/v1/messages` (plus `/v1/messages/count_tokens`), `/v1/models`, `/health`, and `/metrics` remain supported, alongside new `/v1/completions`, `/ready`, `/stats`, and `/v1/system/info`. Note that stored `/v1/responses` state (`previous_response_id`) uses an in-process `InMemoryResponseStore` and is not shared across separate `ninfer-router` or `ninfer-serve` replicas.
 - **Auth & CORS**: `[server].api_key`, `[server].cors`, and `GET /v1/models/{id}` have been removed. Terminate TLS, bearer/API-key authentication, and CORS in a reverse proxy or edge gateway in front of `ninfer-serve`.
-- **Monitoring**: Legacy `/monitor/{info,snapshot,events}` routes and the legacy `dashboard/` subproject have been removed from mainline (a new dashboard for the current engine will be built separately). Scrape Prometheus metrics from `GET /metrics` or inspect live JSON state via `GET /stats` and `GET /v1/system/info`.
+- **Monitoring**: Legacy `/monitor/{info,snapshot,events}` routes and the legacy `dashboard/` subproject have been removed from mainline (a new dashboard for the current engine will be built separately). Scrape Prometheus metrics from `GET /metrics` or inspect live JSON state (including runtime EPLB counters when active) via `GET /stats` and `GET /v1/system/info`.

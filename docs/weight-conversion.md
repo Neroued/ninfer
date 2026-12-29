@@ -25,9 +25,11 @@ Weight formats should match the compute-to-vector ratio and native tensor-core i
 
 ## 2. Offline Conversion CLI & Programmable `Recipe` API
 
-Model adapters construct a declarative `Model` of logical `Parameter`s backed by lazy `LogicalSource` streams (with MoE experts composed into `[E, N, K]` banks preserving per-expert scalars). Recipes assign formats, methods, packing, and activation policies in ordinary Python without executing quantization until `convert` streams the artifact to disk:
+Install converter dependencies via `pip install -r tools/convert/requirements.txt` and run `python3 -m tools.convert --list-recipes` to inspect built-in official recipes. Model adapters construct a declarative `Model` of logical `Parameter`s backed by lazy `LogicalSource` streams (with MoE experts composed into `[E, N, K]` banks preserving per-expert scalars). Recipes assign formats, methods, packing, and activation policies in ordinary Python without executing quantization until `convert` streams the artifact to disk:
 
 ```bash
+python3 -m tools.convert --list-recipes
+
 python3 -m tools.convert \
   --model /path/to/checkpoint \
   --recipe <official_name | path/to/recipe.py[:function]> \
@@ -39,6 +41,12 @@ python3 -m tools.convert \
   [--device cuda] [--rows-per-chunk N] [--cpu-threads N] \
   [--source-cache-mib 2048] [--max-file-bytes BYTES]
 ```
+
+Built-in official recipes (`tools/convert/official_recipes.py`):
+- **Qwen4**: `qwen4_35b_a3b`, `qwen4_35b_a3b_a16`, `qwen4_ngram_q8`, `qwen4_ngram_bf16`
+- **Qwen3.6 / 3.8**: `qwen3_6_27b`, `qwen3_6_27b_nvfp4`, `qwen3_8_27b`, `qwen3_8_27b_nvfp4`, `qwen3_6_35b_a3b`, `qwen3_8_flash_next`
+- **GLM-5.3-Flash (`glm5next`)**: `glm5next`, `glm5next_fp8_orig`, `glm5next_f4f8_perf`, `glm5next_fp4_local`
+- **DeepSeek-V4.1-Flash (`deepseek_v41`)**: `deepseek_v41_spark_exl3`, `deepseek_v41_f4f8`
 
 - **Named Sources & Components**: Optional `--source NAME=PATH` inputs (such as `quantized`, `exl3`, `dflash`, or `dflash2`) open lazily only when requested by the recipe or selected `--components`. Passing `--components ngram_table` builds a standalone table-override artifact without reading backbone weights.
 - **Declarative `Recipe` Primitives**:

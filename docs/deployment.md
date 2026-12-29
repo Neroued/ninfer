@@ -9,7 +9,7 @@ This guide covers build prerequisites, CMake presets, and Docker images; launch 
 ## 1. Build Prerequisites, CMake Presets & Container Images
 
 ### Native Build Requirements
-- **Core Toolchain (All Targets)**: Linux, CMake `>= 3.25`, Ninja, C++20/C11 compiler, `pkg-config`, `hwloc >= 2.5`, optional `liburing >= 2.5` (enables async disk I/O), `libjpeg`, `libpng`, `libcurl >= 7.85`, and `FFmpeg` development libraries (`libavformat`, `libavcodec`, `libavutil`, `libswscale`).
+- **Core Toolchain (All Targets)**: Linux, CMake `>= 3.25`, Ninja, C++20/C11 compiler, `pkg-config`, `hwloc >= 2.5`, optional `liburing >= 2.5` (enables async disk I/O), `libjpeg`, `libpng`, `libcurl >= 7.85`, and `FFmpeg` development libraries (`libavformat`, `libavcodec`, `libavutil`, `libswscale`). Pass `-DNINFER_BUILD_ROUTER_ONLY=ON` with `NINFER_TARGET=cpu-only` to build `ninfer-router` without media/FFmpeg dependencies.
 - **GPU Targets**: Target GPU toolkit (e.g., CUDA Toolkit for `rtx5090` / `spark`), `libibverbs-dev` (for RoCE collectives and P/D RDMA), and `libnccl-dev` (for NCCL collective support). Target plugins under `cmake/targets/*.cmake` automatically set `CMAKE_CUDA_ARCHITECTURES` and validate host CPU architecture (`x86_64` for `rtx5090`, `aarch64` for `spark`).
 
 ### CMake Presets & Produced Binaries ([CMakePresets.json](../CMakePresets.json))
@@ -93,7 +93,7 @@ All inference endpoints accept W3C `traceparent` headers (propagated across mux 
 | Endpoint | `ninfer-serve` | `ninfer-router` | Purpose & Key Semantics |
 |---|---|---|---|
 | `POST /v1/chat/completions`, `/v1/completions` | Yes | Yes | OpenAI-compatible streaming (SSE) and non-streaming generation. |
-| `POST /v1/responses`, `/v1/responses/input_tokens` | Yes | Yes | OpenAI Responses API generation and exact token counting. |
+| `POST /v1/responses`, `/v1/responses/input_tokens` | Yes | Yes | OpenAI Responses API generation and exact token counting (`previous_response_id` uses process-local `InMemoryResponseStore`, not shared across HA routers). |
 | `GET`/`DELETE /v1/responses/{id}`, `GET .../input_items` | Yes | Yes | Stored response retrieval, deletion, and paginated input-item inspection. |
 | `POST /v1/messages`, `/v1/messages/count_tokens` | Yes | Yes | Anthropic Messages API generation and exact token counting. |
 | `GET /health` | Yes | Yes | Liveness probe: `200 {"status":"ok"}` (`503` if engine fatal error on `ninfer-serve`). |
@@ -101,7 +101,7 @@ All inference endpoints accept W3C `traceparent` headers (propagated across mux 
 | `GET /v1/models` | Yes | Yes | OpenAI model listing (auto-aggregated from connected workers on `ninfer-router`). |
 | `GET /v1/system/info` | Yes | No | Full JSON `BootReport` (device, memory zones, KV token capacity, warmup timings, PD config). |
 | `GET /metrics` | Yes | Yes | Prometheus text exposition (`text/plain; version=0.0.4`). |
-| `GET /stats` | Yes | Yes | Structured JSON telemetry (10 s rolling throughput, memory/KV, step buckets, host cache & PD on `ninfer-serve`; HA role & worker list on `ninfer-router`). |
+| `GET /stats` | Yes | Yes | Structured JSON telemetry (10 s rolling throughput, memory/KV, step buckets, host cache, PD, and runtime EPLB counters on `ninfer-serve`; HA role & worker list on `ninfer-router`). |
 | `POST /admin/drain` | Yes | Yes | Marks instance draining (`/ready -> 503`), rejects new ingress, and broadcasts drain over mux on `ninfer-serve`. |
 | `POST /admin/refit` | Yes | No | Queues weight-epoch refit (optional JSON body `{"epoch": N}`). |
 | `POST /admin/promote`, `POST /admin/demote` | No | Yes | Switches `ninfer-router` HA role between `active` and `standby` without dropping worker mux links. |

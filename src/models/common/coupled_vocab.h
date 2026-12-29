@@ -69,24 +69,21 @@ public:
                                    WorkspaceArena& workspace, const ExecutionView& exec) const;
 
     // Greedy top-1 draft proposal from hidden [H, B].
-    void propose_top1(const Tensor& hidden, const Weight& lm_head, const Tensor& logical_positions,
-                      const Tensor& live_rows, Tensor& out_tokens, WorkspaceArena& workspace,
+    void propose_top1(const Tensor& hidden, const Weight& lm_head, const Tensor& live_rows,
+                      Tensor& out_tokens, WorkspaceArena& workspace,
                       const ExecutionView& exec) const;
 
     static constexpr std::int32_t kMarkovSteps = 5;
 
-    // Step-major hidden [H, B, 5] and local anchors [B]. Rows, masks and RNG metadata
-    // are already in peer order. Each peer produces the full proposal distribution,
-    // with a local slice of drafts [5, B_eff] and proposal support [20, 5, B_eff].
+    // Hidden [H, 5, B], local anchors [B], and peer-aligned SamplingBatchView.
+    // Produces local drafts [5, B] and proposal support [20, 5, B].
     [[nodiscard]] static std::size_t markov_workspace_bytes(const CoupledVocabConfig& cfg);
     void propose_markov_block(const Tensor& hidden, const Weight& proposal_head,
                               const Weight& markov_embed, const Weight& markov_head,
-                              const ops::SamplingRowDesc* proposal_rows_all,
-                              const ops::ShardedGrammarMaskTable& proposal_masks,
-                              const Tensor& anchors, const Tensor& positions_all,
-                              const Tensor& nonces_all, const Tensor& live_rows_all, Tensor& drafts,
-                              Tensor& proposal_ids, Tensor& proposal_probs,
-                              WorkspaceArena& workspace, const ExecutionView& exec) const;
+                              const SamplingBatchView& batch, const Tensor& anchors,
+                              Tensor& drafts_local, Tensor& proposal_ids_local,
+                              Tensor& proposal_probs_local, WorkspaceArena& workspace,
+                              const ExecutionView& exec) const;
 
     [[nodiscard]] const CoupledVocabConfig& config() const noexcept { return cfg_; }
 

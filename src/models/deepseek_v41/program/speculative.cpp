@@ -37,14 +37,13 @@ void DeepSeekV41StepExecutor::run_spec_proposal_stage(const model::StepCommand& 
                 din.graph_capture_mode = b.use_graph;
                 din.zero_source      = true;
 
-                const std::int32_t B_eff =
-                    B * (vtp_replicas > 1U ? static_cast<std::int32_t>(st.topo.rank(st.config.rank).vocab_tp.size) : 1);
-                DsparkProposeOutputs dout{};
-                dout.drafts = ws.alloc_tensor(DType::I32, {K, B_eff});
-                dout.proposal_ids =
-                    ws.alloc_tensor(DType::I32, {ops::kMarkovProposalCandidates, K, B_eff});
-                dout.proposal_probs =
-                    ws.alloc_tensor(DType::FP32, {ops::kMarkovProposalCandidates, K, B_eff});
+                DsparkProposeOutputs dout{
+                    .drafts         = Tensor(g_drafts.memory_span(), DType::I32, {K, B}),
+                    .proposal_ids   = Tensor(g_proposal_ids.memory_span(), DType::I32,
+                                             {ops::kMarkovProposalCandidates, K, B}),
+                    .proposal_probs = Tensor(g_proposal_probs.memory_span(), DType::FP32,
+                                             {ops::kMarkovProposalCandidates, K, B}),
+                };
                 st.dspark_exec->propose_block(din, *st.proposal_vocab_exec, dout, ws, exec);
             };
             if (b.use_graph) {
@@ -67,11 +66,6 @@ void DeepSeekV41StepExecutor::run_spec_proposal_stage(const model::StepCommand& 
                                  anc_b, exec);
         if (!st.weights->owns_output_head || K <= 0) { return; }
 
-        const auto& rid          = st.topo.rank(st.config.rank);
-        const std::int32_t ranks = static_cast<std::int32_t>(rid.vocab_tp.size);
-        const bool cross         = (vtp_replicas > 1U && ranks > 1);
-        const std::int32_t B_eff = cross ? (B * ranks) : B;
-
         DsparkProposeInput din{};
         din.anchors            = anc_b;
         din.valid_columns      = b.view.dspark_valid_columns;
@@ -82,38 +76,15 @@ void DeepSeekV41StepExecutor::run_spec_proposal_stage(const model::StepCommand& 
         din.graph_capture_mode = b.use_graph;
         din.zero_source        = false;
 
-        DsparkProposeOutputs dout{};
-        if (cross) {
-            dout.drafts = ws.alloc_tensor(DType::I32, {K, B_eff});
-            dout.proposal_ids =
-                ws.alloc_tensor(DType::I32, {ops::kMarkovProposalCandidates, K, B_eff});
-            dout.proposal_probs =
-                ws.alloc_tensor(DType::FP32, {ops::kMarkovProposalCandidates, K, B_eff});
-        } else {
-            dout.drafts = Tensor(g_drafts.memory_span(), DType::I32, {K, B});
-            dout.proposal_ids   = Tensor(g_proposal_ids.memory_span(), DType::I32,
-                                         {ops::kMarkovProposalCandidates, K, B});
-            dout.proposal_probs = Tensor(g_proposal_probs.memory_span(), DType::FP32,
-                                         {ops::kMarkovProposalCandidates, K, B});
-        }
+        DsparkProposeOutputs dout{
+            .drafts         = Tensor(g_drafts.memory_span(), DType::I32, {K, B}),
+            .proposal_ids   = Tensor(g_proposal_ids.memory_span(), DType::I32,
+                                     {ops::kMarkovProposalCandidates, K, B}),
+            .proposal_probs = Tensor(g_proposal_probs.memory_span(), DType::FP32,
+                                     {ops::kMarkovProposalCandidates, K, B}),
+        };
 
         st.dspark_exec->propose_block(din, *st.proposal_vocab_exec, dout, ws, exec);
-
-        if (cross) {
-            // Slice local peer's [0..B) slice into fixed g_drafts / g_proposal_ids / g_proposal_probs.
-            const std::int32_t r_off = static_cast<std::int32_t>(rid.vocab_tp.rank) * B;
-            Tensor local_d(g_drafts.memory_span(), DType::I32, {K, B});
-            Tensor local_ids(g_proposal_ids.memory_span(), DType::I32,
-                             {ops::kMarkovProposalCandidates, K, B});
-            Tensor local_p(g_proposal_probs.memory_span(), DType::FP32,
-                           {ops::kMarkovProposalCandidates, K, B});
-            copy_bytes_async(local_d.memory_span(), dout.drafts.slice(1, r_off, B).const_memory_span(),
-                             exec);
-            copy_bytes_async(local_ids.memory_span(),
-                             dout.proposal_ids.slice(2, r_off, B).const_memory_span(), exec);
-            copy_bytes_async(local_p.memory_span(),
-                             dout.proposal_probs.slice(2, r_off, B).const_memory_span(), exec);
-        }
     };
 
     if (b.use_graph) {

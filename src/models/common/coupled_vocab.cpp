@@ -252,8 +252,8 @@ void CoupledVocabExecutor::commit_and_sync_penalties(
 }
 
 void CoupledVocabExecutor::propose_top1(const Tensor& hidden, const Weight& lm_head,
-                                        const Tensor& logical_positions, const Tensor& live_rows,
-                                        Tensor& out_tokens, WorkspaceArena& workspace,
+                                        const Tensor& live_rows, Tensor& out_tokens,
+                                        WorkspaceArena& workspace,
                                         const ExecutionView& exec) const {
     auto scope       = workspace.scope();
     const auto b     = hidden.ne[1];
@@ -264,93 +264,106 @@ void CoupledVocabExecutor::propose_top1(const Tensor& hidden, const Weight& lm_h
         ranks > 1 ? workspace.alloc_tensor(DType::I64, {1, input.ne[1]}) : keys.view({1, b});
     ops::linear_candidates(input, lm_head, local, top1_spec(cfg_), cfg_.policy, workspace, exec);
     if (ranks > 1) exchange(cfg_, local, keys, exec);
-    (void)logical_positions;
     ops::reduce_top1_candidates(keys, live_rows, out_tokens, exec);
 }
 
 std::size_t CoupledVocabExecutor::markov_workspace_bytes(const CoupledVocabConfig& cfg) {
     constexpr auto k = ops::kMarkovProposalCandidates;
     const auto ranks = static_cast<int>(cfg.vtp_size);
-    const auto batch = cfg.max_batch * (cfg.vtp_replicas > 1 ? ranks : 1);
-    const auto cols  = batch * kMarkovSteps;
+    const bool cross = cfg.vtp_replicas > 1;
+    const auto batch = std::max(1, cfg.max_batch);
+    const auto eff   = cross ? batch * ranks : batch;
+    const auto cols  = eff * kMarkovSteps;
     SizingArena arena;
-    (void)arena.alloc_tensor(DType::BF16, {cfg.shard_rows, cols});
+    (void)arena.alloc_tensor(DType::BF16, {cfg.shard_rows, kMarkovSteps, eff});
     {
         auto projection = arena.scope();
-        if (cfg.vtp_replicas > 1) {
-            (void)arena.alloc_tensor(DType::BF16, {cfg.hidden_size, cols});
-            (void)arena.alloc_tensor(DType::BF16, {cfg.hidden_size, cols});
-        }
+        if (cross) (void)arena.alloc_tensor(DType::BF16, {cfg.hidden_size, cols});
         (void)arena.alloc_bytes(linear_scratch(cfg, cols));
     }
-    if (cfg.vtp_replicas > 1) {
-        (void)arena.alloc_tensor(DType::I32, {batch}); // anchors
+    if (cross) {
+        (void)arena.alloc_tensor(DType::I32, {eff});                   // gathered anchors
+        (void)arena.alloc_tensor(DType::I32, {eff, kMarkovSteps - 1}); // step-major all drafts
+        (void)arena.alloc_tensor(DType::I32, {batch});                 // local step draft
     }
     (void)arena.alloc_tensor(DType::I64, {k, 1, batch, ranks});
-    if (ranks > 1) (void)arena.alloc_tensor(DType::I64, {k, 1, batch});
-    (void)arena.alloc_bytes(
-        ops::markov_logits_candidates_workspace_capacity_bytes(cfg.shard_rows, batch, k));
+    if (ranks > 1) (void)arena.alloc_tensor(DType::I64, {k, 1, eff});
+    {
+        auto scratch = arena.scope();
+        (void)arena.alloc_bytes(
+            ops::markov_logits_candidates_workspace_capacity_bytes(cfg.shard_rows, eff, k));
+    }
     return arena.peak_bytes();
 }
 
 void CoupledVocabExecutor::propose_markov_block(
     const Tensor& hidden, const Weight& proposal_head, const Weight& markov_embed,
-    const Weight& markov_head, const ops::SamplingRowDesc* proposal_rows_all,
-    const ops::ShardedGrammarMaskTable& proposal_masks, const Tensor& anchors,
-    const Tensor& positions_all, const Tensor& nonces_all, const Tensor& live_rows_all,
-    Tensor& drafts, Tensor& proposal_ids, Tensor& proposal_probs, WorkspaceArena& workspace,
-    const ExecutionView& exec) const {
+    const Weight& markov_head, const SamplingBatchView& batch, const Tensor& anchors,
+    Tensor& drafts_local, Tensor& proposal_ids_local, Tensor& proposal_probs_local,
+    WorkspaceArena& workspace, const ExecutionView& exec) const {
     constexpr auto k      = ops::kMarkovProposalCandidates;
     constexpr auto format = ops::CandidateFormat::Keys;
     const auto ranks      = static_cast<int>(cfg_.vtp_size);
     const bool cross      = cfg_.vtp_replicas > 1;
-    const int batch       = hidden.ne[1] * (cross ? ranks : 1);
-    if (!proposal_rows_all || hidden.ne[2] != kMarkovSteps || drafts.ne[0] != kMarkovSteps ||
-        drafts.ne[1] != batch || proposal_ids.ne[0] != k)
-        throw std::invalid_argument("Markov block expects five steps and top-20 proposal support");
-    auto scope  = workspace.scope();
-    auto logits = workspace.alloc_tensor(DType::BF16, {cfg_.shard_rows, batch * kMarkovSteps});
+    const int b           = hidden.ne[2];
+    const int eff         = cross ? b * ranks : b;
+    if (!batch.rows_all_dev || !batch.rows_local_dev || hidden.ne[0] != cfg_.hidden_size ||
+        hidden.ne[1] != kMarkovSteps || b <= 0 || hidden.ne[3] != 1 || !hidden.is_contiguous() ||
+        anchors.dtype != DType::I32 || anchors.ne[0] != b || anchors.numel() != b ||
+        !anchors.is_contiguous() || drafts_local.ne[0] != kMarkovSteps ||
+        drafts_local.ne[1] != b || proposal_ids_local.ne[0] != k ||
+        proposal_ids_local.ne[1] != kMarkovSteps || proposal_ids_local.ne[2] != b ||
+        proposal_probs_local.ne[0] != k || proposal_probs_local.ne[1] != kMarkovSteps ||
+        proposal_probs_local.ne[2] != b) {
+        throw std::invalid_argument(
+            "Markov block expects [H, 5, B] hidden, local [B] anchors, and [5, B] / [20, 5, B] "
+            "outputs");
+    }
+    auto scope     = workspace.scope();
+    auto logits_3d = workspace.alloc_tensor(DType::BF16, {cfg_.shard_rows, kMarkovSteps, eff});
     {
-        auto projection = workspace.scope();
-        auto input      = hidden.view({cfg_.hidden_size, hidden.ne[1] * kMarkovSteps});
-        if (cross) {
-            auto peers =
-                workspace.alloc_tensor(DType::BF16, {cfg_.hidden_size, batch * kMarkovSteps});
-            gather(*cfg_.vtp_group, input, peers, exec);
-            input = workspace.alloc_tensor(DType::BF16, {cfg_.hidden_size, batch * kMarkovSteps});
-            // Transpose only the outer peer/step dimensions before a single GEMM.
-            const auto bytes = hidden.bytes() / kMarkovSteps;
-            for (int step = 0; step < kMarkovSteps; ++step) {
-                auto dst       = input.memory_span();
-                auto src       = peers.const_memory_span();
-                const auto off = step * bytes;
-                copy_rows_async(dst.subspan(off * ranks, bytes * ranks), bytes,
-                                src.subspan(off, src.bytes - off), hidden.bytes(), bytes, ranks,
-                                exec);
-            }
-        }
-        ops::linear(input, proposal_head, logits, cfg_.policy, workspace, exec);
+        auto projection  = workspace.scope();
+        const auto input = gather_hidden(cfg_, hidden.view({cfg_.hidden_size, kMarkovSteps * b}),
+                                         workspace, exec);
+        auto flat        = logits_3d.view({cfg_.shard_rows, kMarkovSteps * eff});
+        ops::linear(input, proposal_head, flat, cfg_.policy, workspace, exec);
     }
 
     auto prev = anchors;
     if (cross) {
-        prev = workspace.alloc_tensor(DType::I32, {batch});
+        prev = workspace.alloc_tensor(DType::I32, {eff});
         gather(*cfg_.vtp_group, anchors, prev, exec);
     }
-    auto keys = workspace.alloc_tensor(DType::I64, {k, 1, batch, ranks});
+    Tensor all_drafts_sm =
+        cross ? workspace.alloc_tensor(DType::I32, {eff, kMarkovSteps - 1}) : Tensor{};
+    Tensor local_step_draft = cross ? workspace.alloc_tensor(DType::I32, {b}) : Tensor{};
+    const Tensor history    = cross ? all_drafts_sm.permute({1, 0, 2, 3}) : drafts_local;
+
+    auto keys = workspace.alloc_tensor(DType::I64, {k, 1, b, ranks});
     auto local =
-        ranks > 1 ? workspace.alloc_tensor(DType::I64, {k, 1, batch}) : keys.view({k, 1, batch});
+        ranks > 1 ? workspace.alloc_tensor(DType::I64, {k, 1, eff}) : keys.view({k, 1, b});
     for (int step = 0; step < kMarkovSteps; ++step) {
-        auto scratch = workspace.scope();
-        ops::markov_logits_candidates(logits.slice(1, step * batch, batch), prev, markov_embed,
-                                      markov_head, cfg_.shard_begin, cfg_.vocab_size,
-                                      proposal_rows_all, proposal_masks, drafts, step,
-                                      live_rows_all, format, local, nullptr, workspace, exec);
-        if (ranks > 1) gather(*cfg_.vtp_group, local, keys, exec);
-        ops::sample_proposal_candidates(keys, format, proposal_rows_all, positions_all, nonces_all,
-                                        step, live_rows_all, drafts, proposal_ids, proposal_probs,
-                                        exec);
-        prev = drafts.slice(0, step, 1).permute({1, 0, 2, 3});
+        auto scratch             = workspace.scope();
+        const Tensor step_logits = logits_3d.slice(1, step, 1).permute({0, 2, 1, 3});
+        ops::markov_logits_candidates(step_logits, prev, markov_embed, markov_head,
+                                      cfg_.shard_begin, cfg_.vocab_size, batch.rows_all_dev,
+                                      batch.masks, history, step, batch.live_rows_all, format,
+                                      local, nullptr, workspace, exec);
+        if (ranks > 1) exchange(cfg_, local, keys, exec);
+        const bool need_sync = cross && (step + 1 < kMarkovSteps);
+        ops::sample_proposal_candidates(keys, format, batch.rows_local_dev, batch.positions_local,
+                                        batch.nonces_local, step, batch.live_rows_local,
+                                        drafts_local, proposal_ids_local, proposal_probs_local,
+                                        need_sync ? local_step_draft : Tensor{}, exec);
+        if (step + 1 < kMarkovSteps) {
+            if (cross) {
+                auto step_all = all_drafts_sm.slice(1, step, 1).view({eff});
+                gather(*cfg_.vtp_group, local_step_draft, step_all, exec);
+                prev = step_all;
+            } else {
+                prev = drafts_local.slice(0, step, 1).permute({1, 0, 2, 3});
+            }
+        }
     }
 }
 

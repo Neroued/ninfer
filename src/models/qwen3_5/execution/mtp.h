@@ -72,9 +72,9 @@ public:
     // Proposes greedy Top-1 token IDs [B] from normalized hidden [H, B] using Indexed Proposal Head
     // in Dedicated mode when loaded, otherwise the full CoupledVocabExecutor::propose_top1.
     void propose_top1(const Tensor& norm_hidden, const common::CoupledVocabExecutor& vocab,
-                      const Tensor& logical_positions, const Tensor& live_rows,
-                      model::ProposalHeadMode proposal_head, Tensor& out_tokens,
-                      WorkspaceArena& workspace, const ExecutionView& exec) const;
+                      const Tensor& live_rows, model::ProposalHeadMode proposal_head,
+                      Tensor& out_tokens, WorkspaceArena& workspace,
+                      const ExecutionView& exec) const;
 
 private:
     void run_mtp_core(const Tensor& token_ids_flat, const Tensor& conditioning,

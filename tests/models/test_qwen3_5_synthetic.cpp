@@ -863,7 +863,7 @@ void run_fullstack_exercise(bool is_moe, bool dflash_v2, model::KvQuantKind kv_k
         min.mtp_kv            = mtp_kv;
         mtp_exec.forward_batched(min, mtp_norm, nullptr, ws, exec);
         Tensor mtp_tok = ws.alloc_tensor(DType::I32, {1});
-        mtp_exec.propose_top1(mtp_norm, vocab_exec, d_fp, d_lv, model::ProposalHeadMode::Dedicated,
+        mtp_exec.propose_top1(mtp_norm, vocab_exec, d_lv, model::ProposalHeadMode::Dedicated,
                               mtp_tok, ws, exec);
 
         // DFlash1/DFlash2 propose K=3 block

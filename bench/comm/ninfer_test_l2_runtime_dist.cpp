@@ -392,8 +392,8 @@ int main(int argc, char** argv) {
             Tensor t_prob_dist(d_prob_dist.span(), DType::FP32, {B});
 
             // 1a. Greedy draft head (linear_candidates Top1 -> 8 B/tok AllGather)
-            ref_exec.propose_top1(t_h1, w_lm_full, t_pos, t_live, t_tok_ref, ws_ref, compute_exec);
-            dist_exec.propose_top1(t_h1, w_lm_shard, t_pos, t_live, t_tok_dist, ws_dist, compute_exec);
+            ref_exec.propose_top1(t_h1, w_lm_full, t_live, t_tok_ref, ws_ref, compute_exec);
+            dist_exec.propose_top1(t_h1, w_lm_shard, t_live, t_tok_dist, ws_dist, compute_exec);
             synchronize_execution(compute_exec);
             std::vector<std::int32_t> tok_r(B), tok_d(B);
             d_tok_ref.copy_to_host(tok_r.data(), d_tok_ref.size());

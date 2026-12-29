@@ -35,9 +35,9 @@ struct DsparkProposeInput {
 };
 
 struct DsparkProposeOutputs {
-    Tensor drafts{};         // Device I32  [5, B_eff]
-    Tensor proposal_ids{};   // Device I32  [20, 5, B_eff]
-    Tensor proposal_probs{}; // Device FP32 [20, 5, B_eff]
+    Tensor drafts{};         // Device I32  [5, B]
+    Tensor proposal_ids{};   // Device I32  [20, 5, B]
+    Tensor proposal_probs{}; // Device FP32 [20, 5, B]
 };
 
 class DeepSeekV41DsparkExecutor {
@@ -71,7 +71,7 @@ public:
 
     // Speculative draft proposal (Full DSpark only): runs 5-token bidirectional draft block
     // [anchor, noise, noise, noise, noise] through mtp.0..2 -> mhc_post_mean_norm ->
-    // step-major [H, B, 5] -> CoupledVocabExecutor::propose_markov_block.
+    // [H, 5, B] -> CoupledVocabExecutor::propose_markov_block.
     void propose_block(const DsparkProposeInput& in,
                        const common::CoupledVocabExecutor& proposal_vocab,
                        DsparkProposeOutputs& out, WorkspaceArena& ws,

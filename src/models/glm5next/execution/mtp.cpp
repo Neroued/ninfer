@@ -417,14 +417,12 @@ void Glm5NextMtpExecutor::propose_chain_zero_source(std::int32_t batch, std::int
     Tensor z_x    = ws.alloc_tensor(DType::BF16, {h, batch});
     Tensor z_y    = ws.alloc_tensor(DType::BF16, {h, batch});
     Tensor z_val  = ws.alloc_tensor(DType::I32, {batch});
-    Tensor z_pos  = ws.alloc_tensor(DType::I32, {batch});
     Tensor z_out  = ws.alloc_tensor(DType::I32, {batch});
     zero_device_bytes_kernel_async(z_x.memory_span(), exec);
     zero_device_bytes_kernel_async(z_val.memory_span(), exec);
-    zero_device_bytes_kernel_async(z_pos.memory_span(), exec);
     for (std::int32_t j = 0; j < draft_steps; ++j) {
         if (has_ep) { run_moe(z_x, z_val, z_y, ws, exec, graph_capture, /*zero_source=*/true); }
-        if (has_vtp) { vocab.propose_top1(z_x, head.weight, z_pos, z_val, z_out, ws, exec); }
+        if (has_vtp) { vocab.propose_top1(z_x, head.weight, z_val, z_out, ws, exec); }
     }
 }
 
@@ -542,7 +540,7 @@ void Glm5NextMtpExecutor::propose_chain(const Glm5NextStepView& s, const Glm5Nex
                          .residual_out = &residual,
                      });
 
-        vocab.propose_top1(cond_out, head.weight, pos_1d, valid, sampled, ws, exec);
+        vocab.propose_top1(cond_out, head.weight, valid, sampled, ws, exec);
         copy_rows_async(drafts.memory_span().subspan(
                             static_cast<std::size_t>(j) * sizeof(TokenId),
                             drafts.bytes() - static_cast<std::size_t>(j) * sizeof(TokenId)),

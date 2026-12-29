@@ -471,15 +471,13 @@ void Qwen4MtpExecutor::propose_chain_zero_source(int batch, int draft_steps,
     Tensor z_x           = ws.alloc_tensor(DType::BF16, {h, batch});
     Tensor z_y           = ws.alloc_tensor(DType::BF16, {h, batch});
     Tensor z_valid       = ws.alloc_tensor(DType::I32, {batch});
-    Tensor z_pos         = ws.alloc_tensor(DType::I32, {batch});
     Tensor z_out         = ws.alloc_tensor(DType::I32, {batch});
     zero_device_bytes_kernel_async(z_x.memory_span(), exec);
     zero_device_bytes_kernel_async(z_valid.memory_span(), exec);
-    zero_device_bytes_kernel_async(z_pos.memory_span(), exec);
     for (int j = 0; j < draft_steps; ++j) {
         if (has_ep) { feed_forward(z_x, z_valid, z_y, ws, exec, graph_capture); }
         if (has_vtp) {
-            vocab.propose_top1(z_x, head.weight, z_pos, z_valid, z_out, ws, exec);
+            vocab.propose_top1(z_x, head.weight, z_valid, z_out, ws, exec);
         }
     }
 }
@@ -562,7 +560,7 @@ void Qwen4MtpExecutor::propose_chain(const Qwen4StepView& s, const Qwen4ContextV
                                 text_.rms_norm_eps, m.final_hc.mix, ws, residual, x, exec,
                                 {m.final_hc.policy});
         }
-        vocab.propose_top1(x, head.weight, pos.view({b}), valid, sampled, ws, exec);
+        vocab.propose_top1(x, head.weight, valid, sampled, ws, exec);
         copy_rows_async(
             drafts.memory_span().subspan(j * sizeof(TokenId), drafts.bytes() - j * sizeof(TokenId)),
             k * sizeof(TokenId), sampled.const_memory_span(), sizeof(TokenId), sizeof(TokenId), b,

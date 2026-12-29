@@ -64,7 +64,7 @@ void Qwen35StepExecutor::run_spec_proposal_stage(const model::StepCommand& /*cmd
                 Tensor dn{};
                 st.mtp_exec->forward_batched(min, dn, nullptr, ws, exec);
                 if (vtp_replicas > 1U) {
-                    st.mtp_exec->propose_top1(z_norm, (*st.vocab_exec), b.d_pos, b.d_live,
+                    st.mtp_exec->propose_top1(z_norm, (*st.vocab_exec), b.d_live,
                                               st.config.proposal_head, z_out, ws, exec);
                 }
             }
@@ -116,9 +116,8 @@ void Qwen35StepExecutor::run_spec_proposal_stage(const model::StepCommand& /*cmd
 
                 Tensor& next_raw = (d % 2 == 0) ? raw_a : raw_b;
                 st.mtp_exec->forward_batched(min, mnorm, &next_raw, ws, exec);
-                st.mtp_exec->propose_top1(mnorm, (*st.vocab_exec), min.positions.view({B}),
-                                          min.valid_columns, st.config.proposal_head, step_tok, ws,
-                                          exec);
+                st.mtp_exec->propose_top1(mnorm, (*st.vocab_exec), min.valid_columns,
+                                          st.config.proposal_head, step_tok, ws, exec);
 
                 copy_rows_async(
                     drafts_kb.memory_span().subspan(static_cast<std::size_t>(d) * 4U,

@@ -329,6 +329,9 @@ void candidate_selector_path(const Tensor& keys, const Tensor& projected_hidden,
                              WorkspaceArena& workspace, const ExecutionView& exec);
 
 // Markov Draft Head (DSpark)
+// base_logits is a 2D [V_local, B] BF16/FP32 device tensor with contiguous dim 0 (nb[0] ==
+// elem_bytes) and optional column stride (batch <= 1 || (nb[1] >= V_local * elem_bytes &&
+// nb[1] % elem_bytes == 0)), allowing zero-copy strided step slices over [V_local, K, B].
 [[nodiscard]] std::size_t markov_logits_candidates_workspace_capacity_bytes(
     std::int32_t physical_rows, std::int32_t max_batch, std::int32_t candidates,
     CandidateFormat format = CandidateFormat::Keys);
@@ -350,12 +353,14 @@ void markov_logits_candidates(const Tensor& base_logits, const Tensor& prev_toke
                               Tensor* markov_embed_out, WorkspaceArena& workspace,
                               const ExecutionView& exec);
 
+// step_drafts_out: empty or contiguous Device I32 [B] receiving the drawn token for step_index
+// (0 for inactive rows, -1 for empty support), mirroring drafts[step_index, :].
 void sample_proposal_candidates(const Tensor& keys, CandidateFormat format,
                                 const SamplingRowDesc* rows, const Tensor& base_positions,
                                 const Tensor& step_nonces, std::int32_t step_index,
                                 const Tensor& live_rows, Tensor& drafts,
                                 Tensor& proposal_candidate_ids, Tensor& proposal_probs,
-                                const ExecutionView& exec);
+                                Tensor step_drafts_out, const ExecutionView& exec);
 
 void markov_confidence_head(const Tensor& hidden, const Tensor& markov_embeds, const Tensor& proj,
                             Tensor& out_confidence, const ExecutionView& exec);

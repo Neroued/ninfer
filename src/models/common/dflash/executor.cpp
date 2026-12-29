@@ -807,7 +807,7 @@ void DFlashExecutor::propose_block(const DFlashProposeInput& in,
         auto cfg        = vocab.config();
         cfg.policy      = output_head_.policy;
         common::CoupledVocabExecutor(cfg).propose_top1(tail_h, output_head_.weight, Tensor{},
-                                                       Tensor{}, out_flat, workspace, exec);
+                                                       out_flat, workspace, exec);
         return;
     }
 

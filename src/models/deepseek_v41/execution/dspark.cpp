@@ -221,15 +221,9 @@ std::size_t DeepSeekV41DsparkExecutor::workspace_bytes(
         peak = std::max(peak, sa.peak_bytes());
     }
 
-    // 2. Full propose_block peak (including concurrent cross-VTP dout scratch if vtp_replicas > 1)
+    // 2. Full propose_block peak
     if (!w_.dspark.light_swa_only && !w_.dspark.layers.empty()) {
         SizingArena sa;
-        if (proposal_vcfg.vtp_replicas > 1U && proposal_vcfg.vtp_size > 1U) {
-            const std::int32_t B_eff = B * static_cast<std::int32_t>(proposal_vcfg.vtp_size);
-            (void)sa.alloc_tensor(DType::I32, {K, B_eff});
-            (void)sa.alloc_tensor(DType::I32, {ops::kMarkovProposalCandidates, K, B_eff});
-            (void)sa.alloc_tensor(DType::FP32, {ops::kMarkovProposalCandidates, K, B_eff});
-        }
         const ops::MhcGeometry mg{H, S};
         (void)sa.alloc_tensor(DType::I32, {K, B});
         (void)sa.alloc_tensor(DType::I32, {K, B});
@@ -314,7 +308,7 @@ std::size_t DeepSeekV41DsparkExecutor::workspace_bytes(
         }
         {
             auto s = sa.scope();
-            (void)sa.alloc_tensor(DType::BF16, {H, B, K});
+            (void)sa.alloc_tensor(DType::BF16, {H, T_prop});
             (void)sa.alloc_bytes(common::CoupledVocabExecutor::markov_workspace_bytes(proposal_vcfg));
         }
         peak = std::max(peak, sa.peak_bytes());
@@ -709,30 +703,10 @@ void DeepSeekV41DsparkExecutor::propose_block(
         zero_device_bytes_kernel_async(norm_x.memory_span(), exec);
     }
 
-    // 5. Transpose [H, K=5, B] -> step-major [H, B, K=5] for CoupledVocabExecutor::propose_markov_block.
-    Tensor step_major{};
-    if (B == 1) {
-        step_major = norm_x.view({H, 1, K});
-    } else {
-        step_major = ws.alloc_tensor(DType::BF16, {H, B, K});
-        const std::size_t col_bytes = static_cast<std::size_t>(H) * 2U;
-        const std::size_t src_pitch = static_cast<std::size_t>(K) * col_bytes;
-        const std::size_t step_span = static_cast<std::size_t>(B) * col_bytes;
-        const auto src_span         = norm_x.const_memory_span();
-        const auto dst_span         = step_major.memory_span();
-        for (std::int32_t s = 0; s < K; ++s) {
-            const std::size_t src_off = static_cast<std::size_t>(s) * col_bytes;
-            copy_rows_async(dst_span.subspan(static_cast<std::size_t>(s) * step_span, step_span),
-                            col_bytes, src_span.subspan(src_off, src_span.bytes - src_off),
-                            src_pitch, col_bytes, static_cast<std::uint32_t>(B), exec);
-        }
-    }
-
-    // 6. 5-step Markov proposal via CoupledVocabExecutor (prefers FP8_ROW proposal/head when loaded).
+    // 5. 5-step Markov proposal via CoupledVocabExecutor (zero-copy [H, K=5, B]).
     proposal_vocab.propose_markov_block(
-        step_major, w_.dspark.dspark_head.weight, w_.dspark.markov_embed, w_.dspark.markov_head,
-        in.sampling.rows_all_dev, in.sampling.masks, in.anchors, in.sampling.positions_all,
-        in.sampling.nonces_all, in.sampling.live_rows_all, out.drafts, out.proposal_ids,
+        norm_x.view({H, K, B}), w_.dspark.dspark_head.weight, w_.dspark.markov_embed,
+        w_.dspark.markov_head, in.sampling, in.anchors, out.drafts, out.proposal_ids,
         out.proposal_probs, ws, exec);
 }
 

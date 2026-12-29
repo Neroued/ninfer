@@ -755,4 +755,245 @@ TEST_CASE("Peer grammar shards and strided drafts use the same VTP summary excha
     }
 }
 
+TEST_CASE("VTP propose_markov_block uses AllToAll keys, step drafts and local outputs") {
+    constexpr int B = 3, H = 256, rank_dim = 256, rows = 256;
+    constexpr int K = CoupledVocabExecutor::kMarkovSteps;
+    constexpr int cap = ops::kMarkovProposalCandidates;
+    using Row = ops::SamplingRowDesc;
+
+    struct TopologyCase {
+        unsigned ranks;
+        unsigned replicas;
+    };
+    const std::array cases{TopologyCase{2U, 1U}, TopologyCase{2U, 2U}, TopologyCase{4U, 2U}};
+
+    for (const auto tc : cases) {
+        CAPTURE(tc.ranks);
+        CAPTURE(tc.replicas);
+        Fixture f;
+        const bool cross = tc.replicas > 1U;
+        const int domain = rows * static_cast<int>(tc.ranks);
+        const int peers  = cross ? static_cast<int>(tc.ranks) : 1;
+        const int eff    = B * peers;
+
+        auto bf16_table = [&](int n, int k, const auto& value) {
+            const auto g = weight_geometry(QType::BF16, QuantLayout::Contiguous,
+                                           std::array{std::uint64_t(n), std::uint64_t(k)});
+            std::vector<std::uint16_t> words(static_cast<std::size_t>(n) * k, 0U);
+            for (int r = 0; r < n; ++r) {
+                for (int c = 0; c < k; ++c) { words[static_cast<std::size_t>(r) * k + c] = bf16(value(r, c)); }
+            }
+            auto dst = f.allocate(g.bytes);
+            copy_bytes(dst, {reinterpret_cast<const std::byte*>(words.data()), g.bytes}, f.exec);
+            WeightParent parent{g, MemoryKind::Device, 0, dst.data, {}};
+            return native_weight({g.shape, {{&parent, 0, g.elements}}});
+        };
+
+        // Dyadic base logits & Markov transition weights -> exact parity across VTP sharding.
+        const auto head_score = [](int token, int ch) {
+            if (ch >= 4) return 0.F;
+            const int v = token % rows;
+            if (v >= 24) return -8.F;
+            return 4.F - 0.125F * static_cast<float>(v) +
+                   0.25F * static_cast<float>((token / rows + ch) % 3);
+        };
+        const auto m_embed_val = [](int token, int ch) {
+            if (ch >= 4) return 0.F;
+            return ((token + ch) % 4 == 0) ? 1.F : ((token + ch) % 4 == 1 ? -0.5F : 0.25F);
+        };
+        const auto m_head_val = [](int token, int ch) {
+            if (ch >= 4) return 0.F;
+            const int v = token % rows;
+            if (v >= 24) return 0.F;
+            return (((v + ch) % 2 == 0) ? 0.5F : -0.25F) * (1.F + 0.125F * static_cast<float>(token / rows));
+        };
+
+        auto full_head   = f.matrix(domain, H, head_score);
+        auto markov_emb  = bf16_table(domain, rank_dim, m_embed_val);
+        auto full_mhead  = bf16_table(domain, rank_dim, m_head_val);
+        std::vector<Weight> shard_heads, shard_mheads;
+        for (unsigned r = 0; r < tc.ranks; ++r) {
+            const int begin = static_cast<int>(r) * rows;
+            shard_heads.push_back(
+                f.matrix(rows, H, [&](int v, int c) { return head_score(begin + v, c); }));
+            shard_mheads.push_back(
+                bf16_table(rows, rank_dim, [&](int v, int c) { return m_head_val(begin + v, c); }));
+        }
+
+        // Hidden [H, K=5, B] per peer (for hybrid TPxDP, peers in the same replica share hidden).
+        std::vector<std::vector<std::uint16_t>> peer_h(tc.ranks);
+        std::vector<std::vector<int>> peer_anc(tc.ranks);
+        std::vector<Row> cfgs_all(eff);
+        std::vector<int> pos_all(eff), live_all(eff, 1);
+        std::vector<std::uint64_t> nonces_all(eff);
+
+        const int mask_words = rows / 32;
+        std::vector<std::vector<std::uint32_t>> shard_masks(
+            tc.ranks, std::vector<std::uint32_t>(static_cast<std::size_t>(mask_words) * K, 0xFFFFFFFFU));
+        // Ban token 0 on shard 0 at step 0..4 to verify sharded grammar masks in proposal.
+        for (int s = 0; s < K; ++s) { shard_masks[0][s * mask_words] &= ~1U; }
+        std::vector<ops::ShardedGrammarMaskTable> mask_tables(tc.ranks);
+        for (unsigned r = 0; r < tc.ranks; ++r) {
+            mask_tables[r] = {
+                reinterpret_cast<const std::uint32_t*>(f.upload(shard_masks[r]).data), mask_words,
+                static_cast<int>(r) * rows, K, 0};
+        }
+        // Full-vocab grammar mask for single-shard reference.
+        const int full_mask_words = domain / 32;
+        std::vector<std::uint32_t> full_mask(static_cast<std::size_t>(full_mask_words) * K, 0xFFFFFFFFU);
+        for (int s = 0; s < K; ++s) { full_mask[s * full_mask_words] &= ~1U; }
+        const ops::ShardedGrammarMaskTable full_mask_tbl{
+            reinterpret_cast<const std::uint32_t*>(f.upload(full_mask).data), full_mask_words, 0, K,
+            0};
+
+        const unsigned tp_per_rep = tc.ranks / tc.replicas;
+        for (unsigned r = 0; r < tc.ranks; ++r) {
+            const unsigned rep = cross ? (r / tp_per_rep) : 0U;
+            peer_h[r].assign(static_cast<std::size_t>(H) * K * B, 0U);
+            peer_anc[r].resize(B);
+            for (int b = 0; b < B; ++b) {
+                peer_anc[r][b] = static_cast<int>((rep * 13U + static_cast<unsigned>(b) * 7U + 3U) %
+                                                  static_cast<unsigned>(domain));
+                for (int s = 0; s < K; ++s) {
+                    const int ch = (static_cast<int>(rep) + b + s) % 4;
+                    peer_h[r][(static_cast<std::size_t>(b) * K + s) * H + ch] = bf16(1.F);
+                }
+            }
+        }
+        for (int p = 0; p < peers; ++p) {
+            const unsigned rep = cross ? (static_cast<unsigned>(p) / tp_per_rep) : 0U;
+            for (int b = 0; b < B; ++b) {
+                const int idx  = p * B + b;
+                auto& row      = cfgs_all[idx];
+                pos_all[idx]   = 20 + static_cast<int>(rep) * 10 + b;
+                nonces_all[idx] = 1001ULL + rep * 17ULL + static_cast<std::uint64_t>(b);
+                if (b == 0) {
+                    row.temperature        = 0.F;
+                    row.presence_penalty   = 1.25F;
+                    row.frequency_penalty  = 0.5F;
+                    row.repetition_penalty = 1.5F;
+                    row.mask_slot          = 0;
+                    row.flags              = Row::kFlagHasOutputPen | Row::kFlagHasFreqPen |
+                                Row::kFlagHasRepPen | Row::kFlagHasMask;
+                } else if (b == 1) {
+                    row.temperature        = 0.75F;
+                    row.top_k              = 12;
+                    row.top_p              = 0.9F;
+                    row.min_p              = 0.05F;
+                    row.presence_penalty   = 0.5F;
+                    row.seed               = 777ULL + rep * 31ULL;
+                    row.flags              = Row::kFlagHasOutputPen;
+                } else {
+                    live_all[idx] = 0;
+                }
+            }
+        }
+
+        const auto* dev_cfg = reinterpret_cast<const Row*>(f.upload(cfgs_all).data);
+        Tensor t_pos_all(f.upload(pos_all), DType::I32, {eff});
+        Tensor t_non_all(f.upload(nonces_all), DType::U64, {eff});
+        Tensor t_live_all(f.upload(live_all), DType::I32, {eff});
+
+        std::vector<Tensor> t_hidden, t_anc;
+        for (unsigned r = 0; r < tc.ranks; ++r) {
+            t_hidden.push_back(Tensor(f.upload(peer_h[r]), DType::BF16, {H, K, B}));
+            t_anc.push_back(Tensor(f.upload(peer_anc[r]), DType::I32, {B}));
+        }
+
+        SimulatedVtp group(tc.ranks);
+        const CoupledVocabConfig base{.vocab_size   = domain,
+                                      .shard_rows   = rows,
+                                      .vtp_size     = tc.ranks,
+                                      .vtp_replicas = tc.replicas,
+                                      .hidden_size  = H,
+                                      .max_batch    = B,
+                                      .vtp_group    = &group};
+        const CoupledVocabConfig single{
+            .vocab_size = domain, .shard_rows = domain, .hidden_size = H, .max_batch = B};
+
+        WorkspaceArena ws(f.allocate(CoupledVocabExecutor::markov_workspace_bytes(base)));
+        WorkspaceArena ref_ws(f.allocate(CoupledVocabExecutor::markov_workspace_bytes(single)));
+
+        std::vector<Tensor> out_d, out_i, out_p;
+        for (unsigned r = 0; r < tc.ranks; ++r) {
+            out_d.push_back(f.output(DType::I32, {K, B}));
+            out_i.push_back(f.output(DType::I32, {cap, K, B}));
+            out_p.push_back(f.output(DType::FP32, {cap, K, B}));
+        }
+        auto ref_d = f.output(DType::I32, {K, B});
+        auto ref_i = f.output(DType::I32, {cap, K, B});
+        auto ref_p = f.output(DType::FP32, {cap, K, B});
+
+        group.run(f.exec, [&](unsigned r) {
+            auto cfg        = base;
+            cfg.shard_begin = static_cast<int>(r) * rows;
+            cfg.vtp_rank    = r;
+            const int loff  = cross ? static_cast<int>(r) * B : 0;
+            SamplingBatchView batch;
+            batch.rows_all_dev    = dev_cfg;
+            batch.rows_local_dev  = dev_cfg + loff;
+            batch.masks           = mask_tables[r];
+            batch.positions_all   = t_pos_all;
+            batch.positions_local = t_pos_all.slice(0, loff, B);
+            batch.nonces_all      = t_non_all;
+            batch.nonces_local    = t_non_all.slice(0, loff, B);
+            batch.live_rows_all   = t_live_all;
+            batch.live_rows_local = t_live_all.slice(0, loff, B);
+            CoupledVocabExecutor(cfg).propose_markov_block(
+                t_hidden[r], shard_heads[r], markov_emb, shard_mheads[r], batch, t_anc[r], out_d[r],
+                out_i[r], out_p[r], ws, f.exec);
+        });
+
+        if (cross) {
+            REQUIRE(group.rounds.size() == 2U + static_cast<std::size_t>(K - 1) * 2U + 1U);
+            CHECK(group.rounds[0].call ==
+                  CollectiveCall{Collective::AllGather, DType::BF16, H * K * B});
+            CHECK(group.rounds[1].call == CollectiveCall{Collective::AllGather, DType::I32, B});
+            for (int s = 0; s < K; ++s) {
+                const std::size_t k_idx = 2U + static_cast<std::size_t>(s) * 2U;
+                CHECK(group.rounds[k_idx].call ==
+                      CollectiveCall{Collective::AllToAll, DType::I64, cap * B});
+                if (s + 1 < K) {
+                    CHECK(group.rounds[k_idx + 1U].call ==
+                          CollectiveCall{Collective::AllGather, DType::I32, B});
+                }
+            }
+        } else {
+            REQUIRE(group.rounds.size() == static_cast<std::size_t>(K));
+            for (int s = 0; s < K; ++s) {
+                CHECK(group.rounds[s].call ==
+                      CollectiveCall{Collective::AllGather, DType::I64, cap * B});
+            }
+        }
+
+        for (unsigned r = 0; r < tc.ranks; ++r) {
+            const int loff = cross ? static_cast<int>(r) * B : 0;
+            SamplingBatchView ref_batch;
+            ref_batch.rows_all_dev    = dev_cfg + loff;
+            ref_batch.rows_local_dev  = dev_cfg + loff;
+            ref_batch.masks           = full_mask_tbl;
+            ref_batch.positions_all   = t_pos_all.slice(0, loff, B);
+            ref_batch.positions_local = t_pos_all.slice(0, loff, B);
+            ref_batch.nonces_all      = t_non_all.slice(0, loff, B);
+            ref_batch.nonces_local    = t_non_all.slice(0, loff, B);
+            ref_batch.live_rows_all   = t_live_all.slice(0, loff, B);
+            ref_batch.live_rows_local = t_live_all.slice(0, loff, B);
+            CoupledVocabExecutor(single).propose_markov_block(
+                t_hidden[r], full_head, markov_emb, full_mhead, ref_batch, t_anc[r], ref_d, ref_i,
+                ref_p, ref_ws, f.exec);
+
+            CHECK(f.read<int>(out_d[r].const_memory_span()) ==
+                  f.read<int>(ref_d.const_memory_span()));
+            CHECK(f.read<int>(out_i[r].const_memory_span()) ==
+                  f.read<int>(ref_i.const_memory_span()));
+            const auto gp = f.read<float>(out_p[r].const_memory_span());
+            const auto rp = f.read<float>(ref_p.const_memory_span());
+            REQUIRE(gp.size() == rp.size());
+            for (std::size_t j = 0; j < gp.size(); ++j) {
+                CHECK(std::abs(gp[j] - rp[j]) < 1.e-5F);
+            }
+        }
+    }
+}
+
 } // namespace

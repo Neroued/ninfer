@@ -674,30 +674,35 @@ TEST_CASE("DSpark sample_proposal_candidates matches CPU reference across R=1..1
             auto dk = upload(keys), dc = upload(cfgs), dp = upload(pos), dn = upload(nonces),
                  dl = upload(live);
             DeviceBuffer dd(0, sizeof(int) * D * B), di(0, sizeof(int) * k_q * D * B),
-                dq(0, sizeof(float) * k_q * D * B);
+                dq(0, sizeof(float) * k_q * D * B), d_step(0, sizeof(int) * B);
             memset_sync(dd.data(), 0, dd.size());
             memset_sync(di.data(), 0, di.size());
             memset_sync(dq.data(), 0, dq.size());
+            memset_sync(d_step.data(), 0x5A, d_step.size());
 
             Tensor t_keys(dk.span(), DType::I64, {k_in, 1, B, ranks});
             Tensor t_drafts(dd.span(), DType::I32, {D, B});
             Tensor t_ids(di.span(), DType::I32, {k_q, D, B});
             Tensor t_probs(dq.span(), DType::FP32, {k_q, D, B});
+            Tensor t_step(d_step.span(), DType::I32, {B});
             replay(
                 exec,
                 [&] {
                     sample_proposal_candidates(
                         t_keys, fmt, reinterpret_cast<const SamplingRowDesc*>(dc.data()),
                         Tensor(dp.span(), DType::I32, {B}), Tensor(dn.span(), DType::U64, {B}),
-                        step, Tensor(dl.span(), DType::I32, {B}), t_drafts, t_ids, t_probs, exec);
+                        step, Tensor(dl.span(), DType::I32, {B}), t_drafts, t_ids, t_probs, t_step,
+                        exec);
                 },
                 dd);
 
-            const auto got_d = download<int>(dd);
-            const auto got_i = download<int>(di);
-            const auto got_q = download<float>(dq);
+            const auto got_d    = download<int>(dd);
+            const auto got_i    = download<int>(di);
+            const auto got_q    = download<float>(dq);
+            const auto got_step = download<int>(d_step);
             for (int b = 0; b < B; ++b) {
                 CHECK(got_d[b * D + step] == ref.drafts[b]);
+                CHECK(got_step[b] == ref.drafts[b]);
                 for (int k = 0; k < k_q; ++k) {
                     const std::size_t off = (static_cast<std::size_t>(b) * D + step) * k_q + k;
                     CHECK(got_i[off] == ref.candidate_ids[b * k_q + k]);
@@ -719,27 +724,31 @@ TEST_CASE("DSpark sample_proposal_candidates matches CPU reference across R=1..1
         }
         auto dk = upload(keys_g);
         DeviceBuffer dd_e(0, sizeof(int) * ed * eb), di_e(0, sizeof(int) * ekq * ed * eb),
-            dq_e(0, sizeof(float) * ekq * ed * eb);
+            dq_e(0, sizeof(float) * ekq * ed * eb), ds_e(0, sizeof(int) * eb);
         std::vector<int> init_d(ed * eb, 777), init_i(ekq * ed * eb, 888);
         std::vector<float> init_q(ekq * ed * eb, 0.5F);
         dd_e.copy_from_host(init_d.data(), dd_e.size());
         di_e.copy_from_host(init_i.data(), di_e.size());
         dq_e.copy_from_host(init_q.data(), dq_e.size());
+        memset_sync(ds_e.data(), 0x5A, ds_e.size());
         Tensor t_k(dk.span(), DType::I64, {2, 1, eb, 2});
         Tensor t_d(dd_e.span(), DType::I32, {ed, eb});
         Tensor t_i(di_e.span(), DType::I32, {ekq, ed, eb});
         Tensor t_q(dq_e.span(), DType::FP32, {ekq, ed, eb});
+        Tensor t_s(ds_e.span(), DType::I32, {eb});
         sample_proposal_candidates(t_k, CandidateFormat::KeysWithLogprobLse,
                                    static_cast<const SamplingRowDesc*>(nullptr), {}, {}, 2, {}, t_d,
-                                   t_i, t_q, exec);
+                                   t_i, t_q, t_s, exec);
         CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
         const auto gd = download<int>(dd_e);
         const auto gi = download<int>(di_e);
         const auto gq = download<float>(dq_e);
+        const auto gs = download<int>(ds_e);
         const auto ref_g = reference_sample_proposal_f64(keys_g, 2, eb, 2,
                                                          CandidateFormat::KeysWithLogprobLse, {},
                                                          {}, {}, 2, {}, ekq);
         for (int b = 0; b < eb; ++b) {
+            CHECK(gs[b] == ref_g.drafts[b]);
             for (int s = 0; s < ed; ++s) {
                 if (s != 2) {
                     CHECK(gd[b * ed + s] == 777);
@@ -786,7 +795,7 @@ TEST_CASE("DSpark sample_proposal_candidates matches CPU reference across R=1..1
         Tensor(dqk.span(), DType::I64, {cap, 1, trials, 1}), CandidateFormat::Keys,
         reinterpret_cast<const SamplingRowDesc*>(dc.data()),
         Tensor(tb.span(), DType::I32, {trials}), Tensor(tn.span(), DType::U64, {trials}), 0, {},
-        t_drafts, t_ids, t_probs, exec);
+        t_drafts, t_ids, t_probs, {}, exec);
     verify_marginal(exec, p, reinterpret_cast<const SamplingRowDesc*>(dc.data()), t_drafts, t_ids,
                     t_probs, Tensor(te.span(), DType::I32, {trials}),
                     Tensor(tb.span(), DType::I32, {trials}),
@@ -812,4 +821,191 @@ TEST_CASE("DSpark sample_proposal_candidates matches CPU reference across R=1..1
     CHECK(chi2 < 24.0);
     CHECK(tv < 0.006);
     CHECK(std::abs(accepted / double(trials) - 0.6) < 0.006);
+}
+
+TEST_CASE("DSpark markov_logits_candidates strided base_logits, step-major drafts & contracts") {
+    DeviceContext dev(0);
+    auto exec = dev.compute_view();
+
+    struct StridedCase {
+        int v_local;
+        int rank;
+        int batch;
+        int step;
+        bool fp32;
+        bool fused;
+    };
+    const std::vector<StridedCase> cases = {
+        {1024, 256, 1, 2, false, false},
+        {1024, 256, 7, 4, false, true},
+        {1024, 256, 17, 3, false, true},
+        {1024, 256, 32, 4, false, true},
+        {1024, 256, 17, 2, true, true},
+        {133, 256, 9, 4, false, true},
+        {133, 13, 5, 3, true, false},
+    };
+
+    constexpr int K = 5, cap = 20;
+    for (const auto& c : cases) {
+        INFO("V=" << c.v_local << " rank=" << c.rank << " B=" << c.batch << " step=" << c.step
+                  << " fp32=" << c.fp32 << " fused=" << c.fused);
+        const int v_full = std::max(c.v_local * 2, 2048);
+        const int begin  = 128;
+        auto tbl         = make_test_weight(dev, QType::BF16, v_full, c.rank, 911 ^ c.batch);
+        auto head        = make_test_weight(dev, QType::BF16, c.v_local, c.rank, 912 ^ c.batch);
+
+        // Interleaved 3D base logits [V_local, K=5, B], sliced at dim 1 == c.step -> strided [V_local, B].
+        auto all_bf16 = make_host_bf16(c.v_local * K * c.batch, 913 ^ c.v_local);
+        auto all_f32  = make_host_f32(c.v_local * K * c.batch, 914 ^ c.v_local);
+        std::vector<std::uint16_t> contig_bf16(static_cast<std::size_t>(c.v_local) * c.batch);
+        std::vector<float> contig_f32(static_cast<std::size_t>(c.v_local) * c.batch);
+        for (int b = 0; b < c.batch; ++b) {
+            const std::size_t src_off = static_cast<std::size_t>(b * K + c.step) * c.v_local;
+            const std::size_t dst_off = static_cast<std::size_t>(b) * c.v_local;
+            if (c.fp32) {
+                std::copy_n(all_f32.data() + src_off, c.v_local, contig_f32.data() + dst_off);
+            } else {
+                std::copy_n(all_bf16.data() + src_off, c.v_local, contig_bf16.data() + dst_off);
+            }
+        }
+
+        // Contiguous drafts [K, B] vs step-major drafts_sm [B, K - 1] permuted to [K - 1, B].
+        std::vector<int> drafts_kb(K * c.batch, 0);
+        std::vector<int> drafts_sm(c.batch * (K - 1), 0);
+        std::vector<int> prev(c.batch, 0), live(c.batch, 1);
+        if (c.batch > 2) { live[c.batch - 1] = 0; }
+        for (int b = 0; b < c.batch; ++b) {
+            for (int s = 0; s < K - 1; ++s) {
+                const int tok = begin + ((b * 11 + s * 3) % std::min(c.v_local, 32));
+                drafts_kb[b * K + s]       = tok;
+                drafts_sm[s * c.batch + b] = tok;
+            }
+            prev[b] = live[b] ? ((b * 41 + c.step * 7) % v_full) : -777;
+        }
+        const auto* tbl_u16 = reinterpret_cast<const std::uint16_t*>(tbl.host_bytes.data());
+        std::vector<std::uint16_t> emb(static_cast<std::size_t>(c.rank) * c.batch, 0U);
+        for (int b = 0; b < c.batch; ++b) {
+            if (!live[b]) { continue; }
+            std::copy_n(tbl_u16 + static_cast<std::size_t>(prev[b]) * c.rank, c.rank,
+                        emb.data() + static_cast<std::size_t>(b) * c.rank);
+        }
+
+        std::vector<SamplingRowDesc> cfgs(c.batch);
+        for (int b = 0; b < c.batch; ++b) {
+            auto& row              = cfgs[b];
+            row.temperature        = (b % 3 == 0) ? 0.0F : 0.8F;
+            row.top_k              = 20;
+            row.presence_penalty   = 0.5F;
+            row.frequency_penalty  = 0.25F;
+            row.repetition_penalty = 1.5F;
+            row.flags = SamplingRowDesc::kFlagHasOutputPen | SamplingRowDesc::kFlagHasFreqPen |
+                        SamplingRowDesc::kFlagHasRepPen;
+        }
+
+        auto d_all    = c.fp32 ? upload(all_f32) : upload(all_bf16);
+        auto d_contig = c.fp32 ? upload(contig_f32) : upload(contig_bf16);
+        auto d_dkb    = upload(drafts_kb);
+        auto d_dsm    = upload(drafts_sm);
+        auto d_prev   = upload(prev);
+        auto d_live   = upload(live);
+        auto d_emb    = upload(emb);
+        auto d_cfg    = upload(cfgs);
+
+        const DType bdt = c.fp32 ? DType::FP32 : DType::BF16;
+        Tensor base_3d(d_all.span(), bdt, {c.v_local, K, c.batch});
+        Tensor base_strided = base_3d.slice(1, c.step, 1).permute({0, 2, 1, 3});
+        Tensor base_contig(d_contig.span(), bdt, {c.v_local, c.batch});
+        Tensor drafts_c(d_dkb.span(), DType::I32, {K, c.batch});
+        Tensor drafts_s = Tensor(d_dsm.span(), DType::I32, {c.batch, K - 1}).permute({1, 0, 2, 3});
+        Tensor prev_t(d_prev.span(), DType::I32, {c.batch});
+        Tensor live_t(d_live.span(), DType::I32, {c.batch});
+        Tensor emb_t(d_emb.span(), DType::BF16, {c.rank, c.batch});
+
+        const auto fmt   = CandidateFormat::Keys;
+        const auto ws_sz = markov_logits_candidates_workspace_capacity_bytes(c.v_local, c.batch,
+                                                                             cap, fmt);
+        DeviceBuffer ws_buf(0, std::max<std::size_t>(256, ws_sz));
+        DeviceBuffer out_ref_buf(0, sizeof(std::int64_t) * cap * c.batch);
+        DeviceBuffer out_str_buf(0, sizeof(std::int64_t) * cap * c.batch);
+        Tensor out_ref(out_ref_buf.span(), DType::I64, {cap, 1, c.batch});
+        Tensor out_str(out_str_buf.span(), DType::I64, {cap, 1, c.batch});
+        WorkspaceArena ws(ws_buf.span());
+        const auto* cfg_ptr = reinterpret_cast<const SamplingRowDesc*>(d_cfg.data());
+
+        if (c.fused) {
+            markov_logits_candidates(base_contig, prev_t, tbl.weight, head.weight, begin, v_full,
+                                     cfg_ptr, {}, drafts_c, c.step, live_t, fmt, out_ref, nullptr,
+                                     ws, exec);
+            replay(
+                exec,
+                [&] {
+                    markov_logits_candidates(base_strided, prev_t, tbl.weight, head.weight, begin,
+                                             v_full, cfg_ptr, {}, drafts_s, c.step, live_t, fmt,
+                                             out_str, nullptr, ws, exec);
+                },
+                out_str_buf);
+        } else {
+            markov_logits_candidates(base_contig, emb_t, head.weight, begin, v_full, cfg_ptr, {},
+                                     drafts_c, c.step, live_t, fmt, out_ref, ws, exec);
+            replay(
+                exec,
+                [&] {
+                    markov_logits_candidates(base_strided, emb_t, head.weight, begin, v_full,
+                                             cfg_ptr, {}, drafts_s, c.step, live_t, fmt, out_str,
+                                             ws, exec);
+                },
+                out_str_buf);
+        }
+        CHECK(download<std::uint64_t>(out_str_buf) == download<std::uint64_t>(out_ref_buf));
+    }
+
+    // Contract rejection for invalid base_logits strides and invalid/overlapping step_drafts_out.
+    {
+        constexpr int V = 64, rank = 32, B = 2;
+        auto head = make_test_weight(dev, QType::BF16, V, rank, 955);
+        DeviceBuffer db(0, sizeof(std::uint16_t) * V * 4), de(0, sizeof(std::uint16_t) * rank * B),
+            dc(0, sizeof(SamplingRowDesc) * B), dout(0, sizeof(std::int64_t) * cap * B),
+            dws(0, std::max<std::size_t>(
+                       256, markov_logits_candidates_workspace_capacity_bytes(V, B, cap)));
+        memset_sync(dc.data(), 0, dc.size());
+        Tensor emb_t(de.span(), DType::BF16, {rank, B});
+        Tensor out_t(dout.span(), DType::I64, {cap, 1, B});
+        WorkspaceArena ws(dws.span());
+        const auto* cp = reinterpret_cast<const SamplingRowDesc*>(dc.data());
+
+        Tensor bad_nb0(db.data(), MemoryKind::Device, 0, DType::BF16, {V, B});
+        bad_nb0.nb[0] = 4;
+        CHECK_THROWS_AS(markov_logits_candidates(bad_nb0, emb_t, head.weight, 0, V, cp, {}, {}, 0,
+                                                 {}, CandidateFormat::Keys, out_t, ws, exec),
+                        std::invalid_argument);
+
+        Tensor bad_nb1_small(db.data(), MemoryKind::Device, 0, DType::BF16, {V, B});
+        bad_nb1_small.nb[1] = static_cast<std::int64_t>(V - 1) * 2;
+        CHECK_THROWS_AS(markov_logits_candidates(bad_nb1_small, emb_t, head.weight, 0, V, cp, {},
+                                                 {}, 0, {}, CandidateFormat::Keys, out_t, ws, exec),
+                        std::invalid_argument);
+
+        Tensor bad_nb1_unaligned(db.data(), MemoryKind::Device, 0, DType::BF16, {V, B});
+        bad_nb1_unaligned.nb[1] = static_cast<std::int64_t>(V) * 2 + 1;
+        CHECK_THROWS_AS(markov_logits_candidates(bad_nb1_unaligned, emb_t, head.weight, 0, V, cp,
+                                                 {}, {}, 0, {}, CandidateFormat::Keys, out_t, ws,
+                                                 exec),
+                        std::invalid_argument);
+
+        DeviceBuffer dk(0, sizeof(std::int64_t) * cap * B), dd(0, sizeof(int) * K * B),
+            di(0, sizeof(int) * cap * K * B), dq(0, sizeof(float) * cap * K * B),
+            ds_bad(0, sizeof(int) * (B + 1));
+        Tensor tk(dk.span(), DType::I64, {cap, 1, B, 1});
+        Tensor td(dd.span(), DType::I32, {K, B});
+        Tensor ti(di.span(), DType::I32, {cap, K, B});
+        Tensor tq(dq.span(), DType::FP32, {cap, K, B});
+        Tensor ts_wrong(ds_bad.span(), DType::I32, {B + 1});
+        CHECK_THROWS_AS(sample_proposal_candidates(tk, CandidateFormat::Keys, nullptr, {}, {}, 0,
+                                                   {}, td, ti, tq, ts_wrong, exec),
+                        std::invalid_argument);
+        Tensor ts_alias(dd.data(), MemoryKind::Device, 0, DType::I32, {B});
+        CHECK_THROWS_AS(sample_proposal_candidates(tk, CandidateFormat::Keys, nullptr, {}, {}, 0,
+                                                   {}, td, ti, tq, ts_alias, exec),
+                        std::invalid_argument);
+    }
 }

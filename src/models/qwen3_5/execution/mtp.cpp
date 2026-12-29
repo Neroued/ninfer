@@ -545,15 +545,14 @@ void Qwen35MtpExecutor::forward_ragged_history(
 
 void Qwen35MtpExecutor::propose_top1(const Tensor& norm_hidden,
                                      const common::CoupledVocabExecutor& vocab,
-                                     const Tensor& logical_positions, const Tensor& live_rows,
+                                     const Tensor& live_rows,
                                      model::ProposalHeadMode proposal_head, Tensor& out_tokens,
                                      WorkspaceArena& workspace, const ExecutionView& exec) const {
     if (proposal_head == model::ProposalHeadMode::Main) {
         auto cfg   = vocab.config();
         cfg.policy = w_.mtp_output_head.policy;
         common::CoupledVocabExecutor(cfg).propose_top1(norm_hidden, w_.mtp_output_head.weight,
-                                                       logical_positions, live_rows, out_tokens,
-                                                       workspace, exec);
+                                                       live_rows, out_tokens, workspace, exec);
         return;
     }
 

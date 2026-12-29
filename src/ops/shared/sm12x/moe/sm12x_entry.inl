@@ -191,7 +191,11 @@ bool routed_produces_fp32_sum(const RoutedMoeSpec& spec, const ExpertActivationC
     }
     if (sm12x::moe::is_exl3_qtype(spec.ffn.gate_up_qtype) &&
         sm12x::moe::is_exl3_qtype(spec.ffn.down_qtype)) {
-        return tokens > 8;
+        // When full routed_sum exceeds L2/3, EXL3 uses L2-pinned windowed down+finalize
+        // (eliminating DRAM routed_sum zero + atomic RMW traffic), which is strictly faster than
+        // deferring shared_down over a DRAM-resident full routed_sum.
+        return (tokens > 8) &&
+               !sm12x::moe::exl3_uses_l2_win_down(tokens, spec.ffn.hidden, pol.hw.l2_bytes, false);
     }
     return false;
 }
@@ -788,25 +792,38 @@ void dispatch_routed_moe_core(const __nv_bfloat16* x_bf16, std::int32_t tokens,
             sc.grp     = alloc_grouping_buffers(ws, tokens, spec.experts, spec.top_k);
             sc.mid_had = reinterpret_cast<__half*>(ws.alloc_bytes(A * I * sizeof(__half)).data);
             if (!defer_shared_down) {
-                // For tokens > 8, allocate one contiguous slab covering routed_sum plus optional
-                // compacted mid_s8 [A, I+16] (or up to 16 MiB for L2-resident x_s8 staging).
-                // During GateUp (before routed_sum/mid_s8 are used), GateUp reuses the whole slab!
+                // For tokens > 8, allocate one contiguous slab covering routed_sum (or only the
+                // L2-pinned window + x_stage slice when windowed down+finalize is active) plus
+                // optional compacted mid_s8 [A, I+16]. During GateUp (before routed_sum/mid_s8 are
+                // used), GateUp reuses the whole slab!
+                const bool l2_win =
+                    sm12x::moe::exl3_uses_l2_win_down(tokens, spec.ffn.hidden, pol.hw.l2_bytes,
+                                                      false);
+                std::size_t rsum_need = sc.routed_sum_bytes;
+                if (l2_win) {
+                    const std::size_t win_blks = static_cast<std::size_t>(
+                        sm12x::moe::exl3_l2_win_blks(tokens, spec.ffn.hidden, pol.hw.l2_bytes));
+                    const std::size_t win_bytes =
+                        win_blks * static_cast<std::size_t>(tokens) * 128U * sizeof(float);
+                    const std::size_t l2_cap = (pol.hw.l2_bytes * 7U) / 12U;
+                    rsum_need = std::max(win_bytes, std::min(sc.routed_sum_bytes, l2_cap));
+                }
                 const std::size_t avail = (ws.remaining_bytes() > 256U)
                                               ? ((ws.remaining_bytes() - 256U) & ~std::size_t{255U})
-                                              : sc.routed_sum_bytes;
-                const std::size_t rsum_aligned = (sc.routed_sum_bytes + 255U) & ~std::size_t{255U};
+                                              : rsum_need;
+                const std::size_t rsum_aligned = (rsum_need + 255U) & ~std::size_t{255U};
                 const std::size_t mid_s8_need  = A * (I + 16U);
                 const bool fit_mid_s8 =
                     (tokens > 8) && (avail >= rsum_aligned + mid_s8_need);
                 const std::size_t base_need =
-                    fit_mid_s8 ? (rsum_aligned + mid_s8_need) : sc.routed_sum_bytes;
+                    fit_mid_s8 ? (rsum_aligned + mid_s8_need) : rsum_need;
                 const std::size_t alloc_b =
                     (tokens > 8)
                         ? std::max(base_need,
                                    std::min<std::size_t>(
                                        avail, std::max<std::size_t>(base_need,
                                                                     16U * 1024U * 1024U)))
-                        : sc.routed_sum_bytes;
+                        : rsum_need;
                 std::byte* slab  = ws.alloc_bytes(alloc_b).data;
                 sc.routed_sum    = reinterpret_cast<float*>(slab);
                 sc.x_stage       = slab;

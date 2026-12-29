@@ -616,9 +616,15 @@ void DeepSeekV41TextExecutor::run_ragged_layers(
                                   block_out, ws, exec);
 
         // 2d. Attention -> FFN mhc_post_pre (interleaved pre_mix = &attn_coeff.pre)
+        auto* moe_backend = comm_.main_moe_for(l, in.moe_regime);
+        const bool use_split_shared =
+            (moe_backend != nullptr && moe_backend->plan_additive_output().shared_width > 0U);
+        const bool want_ffn_packet = (use_split_shared || rank_.ep.size > 1U);
         {
-            auto ffn_pre_out = block_act.bind(ws, block_in, ffn_coeff,
-                                              plan_ffn_input_packet(lw.moe, cur_T, cur_T));
+            auto ffn_pre_out = block_act.bind(
+                ws, block_in, ffn_coeff,
+                want_ffn_packet ? plan_ffn_input_packet(lw.moe, cur_T, cur_T)
+                                : ops::ActivationPacketPlan{});
             ops::MhcPostPreOptions mopts{};
             mopts.external_pre_mix = &attn_coeff.pre;
             ops::mhc_post_pre(residual, block_out, attn_coeff, lw.ffn_mhc.pre, mhc_params, residual,
@@ -626,9 +632,6 @@ void DeepSeekV41TextExecutor::run_ragged_layers(
         }
 
         // 2e. MoE FFN (384E top-6 + 1 shared expert, with image_mask for bias_vl)
-        auto* moe_backend = comm_.main_moe_for(l, in.moe_regime);
-        const bool use_split_shared =
-            (moe_backend != nullptr && moe_backend->plan_additive_output().shared_width > 0U);
         const std::int32_t layer_dom_max = is_decoder_layer ? dec_dom_max : enc_dom_max;
         MoeDispatchParams mdisp{};
         mdisp.rank                = rank_;
@@ -914,9 +917,15 @@ void DeepSeekV41TextExecutor::run_batched_layers(
         run_csa2_attention_batched(cfg_, w_, lw, l, rank_, comm_, block_in, csa_args, csa2_shared,
                                    block_out, ws, exec);
 
+        auto* moe_backend = comm_.main_moe_for(l, in.moe_regime);
+        const bool use_split_shared =
+            (moe_backend != nullptr && moe_backend->plan_additive_output().shared_width > 0U);
+        const bool want_ffn_packet = (use_split_shared || rank_.ep.size > 1U);
         {
-            auto ffn_pre_out =
-                block_act.bind(ws, block_in, ffn_coeff, plan_ffn_input_packet(lw.moe, T, T));
+            auto ffn_pre_out = block_act.bind(
+                ws, block_in, ffn_coeff,
+                want_ffn_packet ? plan_ffn_input_packet(lw.moe, T, T)
+                                : ops::ActivationPacketPlan{});
             ops::MhcPostPreOptions mopts{};
             mopts.external_pre_mix = &attn_coeff.pre;
             ops::mhc_post_pre(residual, block_out, attn_coeff, lw.ffn_mhc.pre, mhc_params, residual,
@@ -924,9 +933,6 @@ void DeepSeekV41TextExecutor::run_batched_layers(
         }
 
         // Decode / Verify tokens are never vision tokens (empty image_token_mask -> text bias).
-        auto* moe_backend = comm_.main_moe_for(l, in.moe_regime);
-        const bool use_split_shared =
-            (moe_backend != nullptr && moe_backend->plan_additive_output().shared_width > 0U);
         const std::int32_t layer_dom_max = is_decoder_layer ? dec_dom_max : enc_dom_max;
         MoeDispatchParams mdisp{};
         mdisp.rank                = rank_;

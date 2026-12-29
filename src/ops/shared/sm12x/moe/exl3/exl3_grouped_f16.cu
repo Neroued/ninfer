@@ -592,7 +592,8 @@ template <int Bits, bool NMajor, int TileM, int KStage>
 __global__ __launch_bounds__(256, TileM >= 64 ? 3 : 4) void exl3_grouped_f16_down_kernel(
     const __half* __restrict__ mid_had, ExpertMatrixDeviceView down_bank,
     GroupedRoutingBuffers grp, float* __restrict__ routed_sum, std::int32_t hidden,
-    std::int32_t intermediate, std::int32_t row_window) {
+    std::int32_t intermediate, std::int32_t row_window, std::int32_t h_blk_beg,
+    std::int32_t h_blk_end, std::int32_t out_stride) {
     constexpr int kWarps        = 8;
     constexpr int kNSteps       = TileM / 8;
     constexpr int kHalfSteps    = (kNSteps + 1) / 2;
@@ -617,7 +618,7 @@ __global__ __launch_bounds__(256, TileM >= 64 ? 3 : 4) void exl3_grouped_f16_dow
     const B3LanePlan b3 = B3LanePlan::make(lane);
 
     const std::int32_t num_jobs = grp.select_jobs();
-    const std::int32_t h_blks   = hidden >> 7;
+    const std::int32_t h_blks   = h_blk_end - h_blk_beg;
     const std::int32_t n_tiles  = hidden >> 4;
     const std::int32_t k_tiles  = intermediate >> 4;
     const std::int32_t k_blocks = intermediate >> 7;
@@ -629,25 +630,26 @@ __global__ __launch_bounds__(256, TileM >= 64 ? 3 : 4) void exl3_grouped_f16_dow
 
     for (std::int32_t work = static_cast<std::int32_t>(blockIdx.x); work < total;
          work += static_cast<std::int32_t>(gridDim.x)) {
-        std::int32_t job   = 0;
-        std::int32_t h_blk = 0;
+        std::int32_t job       = 0;
+        std::int32_t local_blk = 0;
         if (full_wins > 0) {
             if (work < full_tasks) {
                 const std::int32_t w_sz  = num_jobs * row_window;
                 const std::int32_t w_idx = work / w_sz;
                 const std::int32_t rem   = work - w_idx * w_sz;
                 job                      = rem / row_window;
-                h_blk                    = w_idx * row_window + (rem - job * row_window);
+                local_blk                = w_idx * row_window + (rem - job * row_window);
             } else {
                 const std::int32_t rem    = work - full_tasks;
                 const std::int32_t last_w = h_blks - full_wins * row_window;
                 job                       = rem / last_w;
-                h_blk                     = full_wins * row_window + (rem - job * last_w);
+                local_blk                 = full_wins * row_window + (rem - job * last_w);
             }
         } else {
-            job   = work / h_blks;
-            h_blk = work - job * h_blks;
+            job       = work / h_blks;
+            local_blk = work - job * h_blks;
         }
+        const std::int32_t h_blk = h_blk_beg + local_blk;
 
         const std::int32_t exp  = grp.job_experts[job];
         const std::int32_t p0   = grp.job_starts[job];
@@ -863,8 +865,9 @@ __global__ __launch_bounds__(256, TileM >= 64 ? 3 : 4) void exl3_grouped_f16_dow
 
                 const std::int32_t tok = grp.sorted_tokens[p0 + c];
                 red_global_add_v4(
-                    routed_sum + static_cast<std::int64_t>(tok) * hidden + h0 + lane * 4, o0, o1,
-                    o2, o3);
+                    routed_sum + static_cast<std::int64_t>(tok) * out_stride +
+                        local_blk * 128 + lane * 4,
+                    o0, o1, o2, o3);
             }
             __syncthreads();
         }
@@ -923,8 +926,11 @@ void launch_exl3_grouped_f16_gate_up(const __nv_bfloat16* x, const ExpertBankDev
 void launch_exl3_grouped_f16_down(const __half* mid_had, const ExpertBankDeviceView& bank,
                                   const GroupedRoutingBuffers& grp, const MoeFfnSpec& ffn,
                                   float* routed_sum, int tile_m, int row_window, int sm_count,
-                                  int device_id, cudaStream_t stream) {
-    const int grid = std::max(1, sm_count * 6);
+                                  int device_id, cudaStream_t stream, std::int32_t h_blk_beg,
+                                  std::int32_t h_blk_end, std::int32_t out_stride) {
+    const std::int32_t eff_end    = (h_blk_end >= 0) ? h_blk_end : (ffn.hidden >> 7);
+    const std::int32_t eff_stride = (out_stride > 0) ? out_stride : ffn.hidden;
+    const int grid                = std::max(1, sm_count * 6);
     auto run = [&]<int TileM, int KStage>() {
         dispatch_exl3_cfg(ffn.down_qtype, ffn.down_layout, [&]<int Bits, bool NMajor>() {
             constexpr auto kKernel = exl3_grouped_f16_down_kernel<Bits, NMajor, TileM, KStage>;
@@ -932,7 +938,8 @@ void launch_exl3_grouped_f16_down(const __half* mid_had, const ExpertBankDeviceV
                 common::prepare_shared<sizeof(Exl3F16DownSmem<Bits, NMajor, TileM, KStage>),
                                        kKernel>(device_id);
             kKernel<<<grid, 256, smem_b, stream>>>(
-                mid_had, bank.down, grp, routed_sum, ffn.hidden, ffn.intermediate, row_window);
+                mid_had, bank.down, grp, routed_sum, ffn.hidden, ffn.intermediate, row_window,
+                h_blk_beg, eff_end, eff_stride);
         });
     };
     if (tile_m <= 8) { run.template operator()<8, 3>(); }

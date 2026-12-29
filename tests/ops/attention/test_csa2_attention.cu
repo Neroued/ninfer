@@ -880,6 +880,16 @@ TEST_CASE("csa2_swa_commit: >4GiB 64-bit arena offsets with distinct src/dst off
 // ============================================================================
 // Helper: run a complete CSA2 Attention test (Batched or Ragged) & verify vs FP64 reference!
 // ============================================================================
+// FP8 QK and PV round the on-chip operands independently. Page size and
+// the index format have no bearing on the attention error budget.
+constexpr double attention_rel_l2_limit(const Csa2KvFormat& fmt, double other = 0.015) {
+    constexpr auto fp8 = [](context::KvQuantFormat q) {
+        return q == context::KvQuantFormat::Fp8PerTokenFp32 ||
+               q == context::KvQuantFormat::Fp8Group128Ue8m0;
+    };
+    return fp8(fmt.swa_kv_quant) || fp8(fmt.compressed_kv_quant) ? 0.03 : other;
+}
+
 struct AttnTestSpec {
     Csa2Geometry geom{};
     Csa2KvFormat fmt = Csa2KvFormat::native_fp4_fp8();
@@ -895,7 +905,6 @@ struct AttnTestSpec {
     std::uint32_t cp_rank      = 0;
     std::uint32_t cp_size      = 1;
     std::uint64_t seed         = 1;
-    double tol_rel_l2          = 0.015;
     std::size_t high_arena_base_offset = 0; // Optional >4 GiB base shift for 64-bit addressing tests
 };
 
@@ -1204,7 +1213,7 @@ AttnRunOutput run_and_verify_attention(const DeviceContext& dev, const AttnTestS
         INFO("seed=", sp.seed, " ragged=", sp.is_ragged, " cp=", sp.cp_rank, "/", sp.cp_size,
              " swa_q=", static_cast<int>(sp.fmt.swa_kv_quant),
              " comp_q=", static_cast<int>(sp.fmt.compressed_kv_quant), " total_q=", total_q);
-        CHECK(o_err.rel_l2 < sp.tol_rel_l2);
+        CHECK(o_err.rel_l2 < attention_rel_l2_limit(sp.fmt));
         // Check LSE row-by-row (allowing exact -inf match on empty/inert rows)
         for (std::size_t i = 0; i < res.lse_f32.size(); ++i) {
             if (!std::isfinite(res.ref_lse_f64[i])) {
@@ -1261,11 +1270,6 @@ TEST_CASE("csa2_attention: all 3 formats, batched decode/verify/wide, SWA-only &
             sp.padded_t       = 6;
             sp.use_compressed = true;
             sp.seed           = 1003;
-            // FP8-QK / FP8-PV paths quantize Q or P to FP8 on-chip (slightly wider tol ~2.5% rel L2)
-            sp.tol_rel_l2     = (fmt == Csa2KvFormat::fp8_g128_unified() ||
-                             fmt == Csa2KvFormat::fp8_pertoken_static_idx())
-                                    ? 0.03
-                                    : 0.015;
             run_and_verify_attention(dev, sp);
         }
         // D. SWA-only layer (compress_ratio=0, compressed_track=nullptr), B=2, T=32
@@ -1333,10 +1337,6 @@ TEST_CASE("csa2_attention: ragged short max_seqlen<=6, empty segments & long pre
             sp.use_compressed = true;
             sp.geom.index_topk = 64; // fast golden CPU ref while exercising full tile pipeline
             sp.seed           = 2002;
-            sp.tol_rel_l2     = (fmt == Csa2KvFormat::fp8_g128_unified() ||
-                             fmt == Csa2KvFormat::fp8_pertoken_static_idx())
-                                    ? 0.03
-                                    : 0.015;
             run_and_verify_attention(dev, sp);
         }
     }
@@ -1410,7 +1410,7 @@ TEST_CASE("csa2_attention: DCP=2 sharded attention + attention_lse_merge & empty
         const auto got_mo  = merged_o.download();
         const auto got_ml  = merged_lse.download();
         const auto err_mo  = compare_bf16_vs_f64(got_mo, res_full.ref_out_f64);
-        CHECK(err_mo.rel_l2 < 0.02);
+        CHECK(err_mo.rel_l2 < attention_rel_l2_limit(fmt, 0.02));
         for (std::size_t i = 0; i < got_ml.size(); ++i) {
             if (!std::isfinite(res_full.ref_lse_f64[i])) {
                 CHECK(std::isinf(got_ml[i]));
@@ -1669,7 +1669,7 @@ TEST_CASE("csa2_attention: epilogue inverse_rope (DCP=1 & DCP=2) and out_packet 
                 std::copy(o_seq.begin(), o_seq.end(),
                           ref_full_out.begin() + static_cast<std::ptrdiff_t>(s * T * Hq * D));
             }
-            CHECK(compare_bf16_vs_f64(got_o, ref_full_out).rel_l2 < 0.02);
+            CHECK(compare_bf16_vs_f64(got_o, ref_full_out).rel_l2 < attention_rel_l2_limit(fmt, 0.02));
 
             // Contract rejection: lse_out != nullptr && out_packet != nullptr MUST throw!
             ActivationPacketPlan bad_plan{};
@@ -1714,7 +1714,7 @@ TEST_CASE("csa2_attention: epilogue inverse_rope (DCP=1 & DCP=2) and out_packet 
     attention_lse_merge(partial_o.tensor(DType::BF16, {D, Hq, total_q, 2}),
                         partial_lse.tensor(DType::FP32, {Hq, total_q, 2}), mo_t, exec);
     CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
-    CHECK(compare_bf16_vs_f64(merged_o.download(), ref_full_out).rel_l2 < 0.02);
+    CHECK(compare_bf16_vs_f64(merged_o.download(), ref_full_out).rel_l2 < attention_rel_l2_limit(fmt, 0.02));
 }
 
 namespace {
@@ -2018,7 +2018,7 @@ TEST_CASE("csa2_attention: pos=1M inverse_rope across all MMA paths, split_merge
                                             static_cast<std::size_t>(base_q) * tc.Hq * tc.D));
         }
         const auto err = compare_bf16_vs_f64(got_o, ref_out);
-        CHECK(err.rel_l2 < 0.03);
+        CHECK(err.rel_l2 < attention_rel_l2_limit(tc.fmt));
     }
 }
 
@@ -2277,7 +2277,7 @@ TEST_CASE("csa2_attention: fused out_packet (all tags, +/- inverse_rope, empty o
 
         if (!tc.empty_out) {
             const auto got_bf16 = d_out.download();
-            CHECK(compare_bf16_vs_f64(got_bf16, ref_out).rel_l2 < 0.03);
+            CHECK(compare_bf16_vs_f64(got_bf16, ref_out).rel_l2 < attention_rel_l2_limit(tc.fmt));
         }
         if (tc.tag == kPktTagBf16Alias) {
             CHECK(pkt.bf16_view.data == o_t.data);
@@ -2285,14 +2285,14 @@ TEST_CASE("csa2_attention: fused out_packet (all tags, +/- inverse_rope, empty o
             const auto got_raw = pkt_storage.download();
             const auto dec_pkt = decode_packet_to_f64(got_raw, tc.tag, tc.pkt_k, ptoks);
             const double rl2   = rel_l2_f64(dec_pkt, ref_out);
-            // BF16 copy matches unquantized FP64 <= 0.03; FP8 E4M3 quantized packets carry
+            // BF16 copies use the attention budget. FP8 E4M3 quantized packets carry
             // an inherent ~0.026 3-bit-mantissa floor on uniform activations (checked <= 0.04).
-            CHECK(rl2 < (is_bf16_tag ? 0.03 : 0.04));
+            CHECK(rl2 < (is_bf16_tag ? attention_rel_l2_limit(tc.fmt) : 0.04));
             if (tc.require_bf16 && !tc.alias_bf16 && !is_bf16_tag) {
                 CHECK(pkt.bf16_view.data != nullptr);
                 std::vector<std::uint16_t> copy_bf16(ref_out.size());
                 std::memcpy(copy_bf16.data(), got_raw.data() + sub.quant_bytes, bf16_bytes);
-                CHECK(compare_bf16_vs_f64(copy_bf16, ref_out).rel_l2 < 0.03);
+                CHECK(compare_bf16_vs_f64(copy_bf16, ref_out).rel_l2 < attention_rel_l2_limit(tc.fmt));
             }
         }
     }

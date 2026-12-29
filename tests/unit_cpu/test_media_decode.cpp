@@ -249,3 +249,111 @@ TEST_CASE("ninfer_media: libpng fast decode (RGB, RGBA alpha modes, grayscale, i
         MESSAGE("1024x1024 libpng decode time: " << ms << " ms");
     }
 }
+
+#include "ninfer/media/audio.h"
+
+#include <cstring>
+
+namespace {
+
+std::vector<std::uint8_t> encode_test_wav_pcm16(std::uint32_t sample_rate,
+                                                std::uint16_t channels,
+                                                std::span<const std::int16_t> samples) {
+    const std::uint32_t data_bytes = static_cast<std::uint32_t>(samples.size() * sizeof(std::int16_t));
+    const std::uint32_t riff_size  = 36U + data_bytes;
+    const std::uint32_t byte_rate  = sample_rate * channels * 2U;
+    const std::uint16_t block_align = static_cast<std::uint16_t>(channels * 2U);
+
+    std::vector<std::uint8_t> out(44U + data_bytes);
+    auto put_u16 = [&](std::size_t off, std::uint16_t v) {
+        out[off + 0] = static_cast<std::uint8_t>(v & 0xFFU);
+        out[off + 1] = static_cast<std::uint8_t>((v >> 8U) & 0xFFU);
+    };
+    auto put_u32 = [&](std::size_t off, std::uint32_t v) {
+        out[off + 0] = static_cast<std::uint8_t>(v & 0xFFU);
+        out[off + 1] = static_cast<std::uint8_t>((v >> 8U) & 0xFFU);
+        out[off + 2] = static_cast<std::uint8_t>((v >> 16U) & 0xFFU);
+        out[off + 3] = static_cast<std::uint8_t>((v >> 24U) & 0xFFU);
+    };
+    std::memcpy(out.data() + 0, "RIFF", 4);
+    put_u32(4, riff_size);
+    std::memcpy(out.data() + 8, "WAVE", 4);
+    std::memcpy(out.data() + 12, "fmt ", 4);
+    put_u32(16, 16U);
+    put_u16(20, 1U); // PCM
+    put_u16(22, channels);
+    put_u32(24, sample_rate);
+    put_u32(28, byte_rate);
+    put_u16(32, block_align);
+    put_u16(34, 16U);
+    std::memcpy(out.data() + 36, "data", 4);
+    put_u32(40, data_bytes);
+    std::memcpy(out.data() + 44, samples.data(), data_bytes);
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("ninfer_media: FFmpeg audio decode, resample to 16kHz mono, and Whisper Log-Mel") {
+    using namespace ninfer::media::audio;
+    using namespace ninfer::media::decode;
+
+    // 1. Synthesize 1.0s 48kHz stereo 1000Hz sine wave, decode & resample to 16kHz mono.
+    constexpr std::uint32_t kSrcSr = 48'000U;
+    constexpr std::size_t kFrames  = kSrcSr; // 1.0s
+    std::vector<std::int16_t> stereo(kFrames * 2U);
+    for (std::size_t i = 0; i < kFrames; ++i) {
+        const double t = static_cast<double>(i) / static_cast<double>(kSrcSr);
+        const auto s   = static_cast<std::int16_t>(
+            std::round(0.5 * 32767.0 * std::sin(2.0 * 3.14159265358979323846 * 1000.0 * t)));
+        stereo[2U * i + 0U] = s;
+        stereo[2U * i + 1U] = s;
+    }
+    const auto wav = encode_test_wav_pcm16(kSrcSr, 2U, stereo);
+
+    Policy policy{};
+    const auto decoded = decode_audio_pcm(wav, policy, kWhisperSampleRate);
+    CHECK(decoded.sample_rate == kWhisperSampleRate);
+    CHECK(decoded.samples.size() >= 15'950U);
+    CHECK(decoded.samples.size() <= 16'050U);
+
+    // 2. Whisper 80-bin Log-Mel spectrogram checks.
+    const auto mel = compute_whisper_log_mel_80(decoded.samples);
+    CHECK(mel.num_mels == 80);
+    CHECK(mel.frames == whisper_mel_frames(decoded.samples.size()));
+    REQUIRE(mel.data.size() == static_cast<std::size_t>(mel.num_mels) * mel.frames);
+
+    // Center frame energy should peak near 1000 Hz (Slaney mel bin ~25-29 out of 80).
+    const std::int32_t mid_t = mel.frames / 2;
+    int best_bin             = 0;
+    float best_val           = -1e9F;
+    float min_val            = 1e9F;
+    for (int m = 0; m < 80; ++m) {
+        const float v = mel.data[static_cast<std::size_t>(mid_t) * 80U + m];
+        CHECK(std::isfinite(v));
+        if (v > best_val) {
+            best_val = v;
+            best_bin = m;
+        }
+        min_val = std::min(min_val, v);
+    }
+    CHECK(best_bin >= 23);
+    CHECK(best_bin <= 31);
+    CHECK(best_val - min_val > 1.0F); // Strong tonal peak over noise floor
+
+    // 3. Length helper formulas match MiniCPM-o 5.5 (96256 samples -> 602 mel -> 301 cnn -> 60 tokens).
+    CHECK(whisper_mel_frames(96'256U) == 602);
+    CHECK(whisper_cnn_frames(602) == 301);
+    CHECK(whisper_audio_tokens(96'256U, 5) == 60);
+
+    // 4. Budget enforcement and missing/invalid stream handling.
+    Policy short_policy{};
+    short_policy.max_audio_duration_seconds = 0.25;
+    try {
+        (void)decode_audio_pcm(wav, short_policy, kWhisperSampleRate);
+        FAIL("expected BudgetExceeded");
+    } catch (const Error& e) {
+        CHECK(e.kind() == ErrorKind::BudgetExceeded);
+    }
+    CHECK_THROWS_AS((void)decode_audio_pcm({}, policy), Error);
+}

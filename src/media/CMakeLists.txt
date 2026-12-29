@@ -1,5 +1,6 @@
 add_library(ninfer_media STATIC
   acquire.cpp
+  decode/audio.cpp
   decode/decode.cpp
   decode/jpeg.cpp
   decode/png.cpp

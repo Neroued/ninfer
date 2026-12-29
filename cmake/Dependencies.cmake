@@ -76,5 +76,5 @@ if(NOT NINFER_BUILD_ROUTER_ONLY)
   find_package(PNG REQUIRED)
   pkg_check_modules(LIBCURL REQUIRED IMPORTED_TARGET libcurl>=7.85)
   pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
-    libavformat libavcodec libavutil libswscale)
+    libavformat libavcodec libavutil libswscale libswresample)
 endif()

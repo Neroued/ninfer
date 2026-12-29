@@ -3105,7 +3105,7 @@ TEST_CASE("csa2_comp_kv_pack + build_page_table + global topk_merge: bit-exact D
                 auto swa_ring = SwaRingFixture::create(B, 134, D, fmt.swa_kv_quant, 0, 1);
                 auto cur_temp = TempSwaFixture::create(total_q, D, fmt.swa_kv_quant);
                 for (std::size_t i = 0; i < swa_ring.arena.host.size(); ++i) {
-                    swa_ring.arena.host[i] = static_cast<std::uint8_t>((i * 19 + 3) & 0x7FU);
+                    swa_ring.arena.host[i] = static_cast<std::uint8_t>((i * 19 + 3) & 0x3FU);
                 }
                 swa_ring.arena.upload();
                 for (std::size_t i = 0; i < cur_temp.codes.host.size(); ++i) {
@@ -3181,6 +3181,363 @@ TEST_CASE("csa2_comp_kv_pack + build_page_table + global topk_merge: bit-exact D
                 const auto got_mids = d_m_ids.download();
                 CHECK(got_mcnt == d_ref_cnt.host);
                 CHECK(got_mids == d_ref_ids.host);
+
+                const auto got_ref = d_out_ref.download();
+                const auto got_gat = d_out_gat.download();
+                float max_diff     = 0.0F;
+                for (std::size_t i = 0; i < got_ref.size(); ++i) {
+                    max_diff = std::max(max_diff, std::fabs(bf16_bits_to_float(got_ref[i]) -
+                                                            bf16_bits_to_float(got_gat[i])));
+                }
+                CHECK(max_diff == 0.0F);
+            }
+        }
+    }
+}
+
+TEST_CASE("csa2_swa_ring multi-layer pack/unpack & csa2_comp_kv_pack_sparse: bit-exact batched DCP=2/4 vs cp=1") {
+    DeviceContext ctx(0);
+    auto exec = ctx.compute_view();
+
+    constexpr int D    = 512;
+    constexpr int Di   = 128;
+    constexpr int Hq   = 16;
+    constexpr int B    = 3;
+    constexpr int W    = 4;
+    constexpr int T    = B * W;
+    constexpr int top_k = 64;
+
+    // 1. Multi-layer SWA ring pack + unpack_interleave bit-exact check (num_layers=4, inert row)
+    for (const std::uint32_t cp : {2U, 4U}) {
+        constexpr std::uint32_t L = 4U;
+        const auto q = context::KvQuantFormat::Fp8Group32Ue8m0;
+        Csa2KvFormat fmt{};
+        fmt.swa_kv_quant = q;
+        constexpr int swa_slots = 134;
+        const int local_slots   = (swa_slots + static_cast<int>(cp) - 1) / static_cast<int>(cp);
+        const int full_slots    = static_cast<int>(cp) * local_slots;
+        const std::size_t local_b = fmt.swa_layer_bytes(D, local_slots);
+        const std::size_t full_b  = fmt.swa_layer_bytes(D, full_slots);
+        const std::size_t stride  = (full_b + 255ULL) & ~255ULL;
+
+        std::vector<DevBuf<std::uint8_t>> shard_arenas;
+        std::vector<DevBuf<std::int64_t>> shard_offs;
+        const std::size_t shard_img = static_cast<std::size_t>(L) * local_b;
+        for (std::uint32_t r = 0U; r < cp; ++r) {
+            shard_arenas.emplace_back(static_cast<std::size_t>(B) * shard_img);
+            shard_offs.emplace_back(B);
+            for (int b = 0; b < B; ++b) {
+                shard_offs.back().host[b] =
+                    (b == 1) ? static_cast<std::int64_t>(context::kInvalidByteOffset)
+                             : static_cast<std::int64_t>(b) * static_cast<std::int64_t>(shard_img);
+            }
+            for (std::size_t i = 0; i < shard_arenas.back().host.size(); ++i) {
+                shard_arenas.back().host[i] =
+                    static_cast<std::uint8_t>(((i * 31 + r * 17 + 7) & 0xFFU));
+            }
+            shard_arenas.back().upload();
+            shard_offs.back().upload();
+        }
+
+        DevBuf<std::uint8_t> gathered_all(static_cast<std::size_t>(cp) * L * B * local_b);
+        for (std::uint32_t r = 0U; r < cp; ++r) {
+            Csa2SwaRingStateView sv{};
+            sv.state.arena_base  = shard_arenas[r].span();
+            sv.state.src_offsets = shard_offs[r].tensor(DType::I64, {B});
+            sv.state.dst_offsets = sv.state.src_offsets;
+            sv.state.image_bytes = shard_img;
+            sv.state.num_seqs    = B;
+            sv.swa_field         = StateFieldSlice{0U, local_b, local_b, DType::U8, L};
+            sv.layer_idx         = 0U;
+            sv.cp_rank           = r;
+            sv.cp_size           = cp;
+            sv.swa_ring_slots    = swa_slots;
+            sv.head_dim          = D;
+            sv.quant             = q;
+
+            DevBuf<std::uint8_t> send_b(static_cast<std::size_t>(L) * B * local_b);
+            Tensor t_send = send_b.tensor(DType::U8, {static_cast<std::int32_t>(local_b), B,
+                                                      static_cast<std::int32_t>(L)});
+            csa2_swa_ring_pack(sv, t_send, exec, L);
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+            const auto h_send = send_b.download();
+            std::copy(h_send.begin(), h_send.end(),
+                      gathered_all.host.begin() +
+                          static_cast<std::ptrdiff_t>(r * L * B * local_b));
+        }
+        gathered_all.upload();
+
+        Csa2SwaRingStateView sv0{};
+        sv0.state.arena_base  = shard_arenas[0].span();
+        sv0.state.src_offsets = shard_offs[0].tensor(DType::I64, {B});
+        sv0.state.dst_offsets = sv0.state.src_offsets;
+        sv0.state.image_bytes = shard_img;
+        sv0.state.num_seqs    = B;
+        sv0.swa_field         = StateFieldSlice{0U, local_b, local_b, DType::U8, L};
+        sv0.layer_idx         = 0U;
+        sv0.cp_rank           = 0U;
+        sv0.cp_size           = cp;
+        sv0.swa_ring_slots    = swa_slots;
+        sv0.head_dim          = D;
+        sv0.quant             = q;
+
+        DevBuf<std::uint8_t> unpacked(static_cast<std::size_t>(B) * L * stride);
+        DevBuf<std::int64_t> unp_offs(B);
+        Tensor t_g = gathered_all.tensor(DType::U8, {static_cast<std::int32_t>(local_b), B,
+                                                     static_cast<std::int32_t>(L),
+                                                     static_cast<std::int32_t>(cp)});
+        Tensor t_u = unpacked.tensor(DType::U8, {static_cast<std::int32_t>(stride),
+                                                 static_cast<std::int32_t>(L), B});
+        Tensor t_o = unp_offs.tensor(DType::I64, {B});
+        csa2_swa_ring_unpack_interleave(t_g, sv0, stride, t_u, t_o, exec, L);
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+
+        const auto got_o = unp_offs.download();
+        const auto got_u = unpacked.download();
+        CHECK(got_o[0] == 0);
+        CHECK(got_o[1] == static_cast<std::int64_t>(context::kInvalidByteOffset));
+        CHECK(got_o[2] == static_cast<std::int64_t>(2U * L * stride));
+        const std::size_t row_b = fmt.swa_code_row_bytes(D);
+        for (int b : {0, 2}) {
+            for (std::uint32_t l = 0U; l < L; ++l) {
+                for (int fs = 0; fs < full_slots; ++fs) {
+                    const std::uint32_t r  = static_cast<std::uint32_t>(fs) % cp;
+                    const int ls           = fs / static_cast<int>(cp);
+                    const std::size_t dst0 = (static_cast<std::size_t>(b) * L + l) * stride +
+                                             static_cast<std::size_t>(fs) * row_b;
+                    const std::size_t src0 =
+                        static_cast<std::size_t>(b) * shard_img + l * local_b +
+                        static_cast<std::size_t>(ls) * row_b;
+                    for (std::size_t k = 0; k < row_b; ++k) {
+                        REQUIRE(got_u[dst0 + k] == shard_arenas[r].host[src0 + k]);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Sparse Top-K KV-gather (csa2_comp_kv_pack_sparse + I32 sum AllReduce) vs cp=1 batched csa2_attention!
+    const std::array<Csa2KvFormat, 3> fmts{{
+        Csa2KvFormat::native_fp4_fp8(64),
+        Csa2KvFormat::fp8_g128_unified(64),
+        Csa2KvFormat::fp8_pertoken_static_idx(64),
+    }};
+    for (const auto& fmt : fmts) {
+        for (const int ratio : {1, 2}) {
+            const std::uint32_t spp = fmt.page_tokens / static_cast<std::uint32_t>(ratio);
+            const int pages_per_tok = top_k / static_cast<int>(spp);
+            const std::size_t stride = fmt.compressed_kv_only_page_stride(D, ratio);
+            const std::size_t sc_off = fmt.compressed_kv_only_scale_offset(D, ratio);
+
+            const std::array<int, B> end_pos{512, 320, 448};
+            const std::array<int, B> valid_cols{W, 2, W};
+            const std::array<int, B> orig_rows{2, 0, 1};
+            const int max_gp = 12;
+
+            auto ref_comp = CompressedTrackFixture::create(fmt, D, Di, ratio, 0U, 1U, B,
+                                                           static_cast<std::uint32_t>(max_gp));
+            for (int b = 0; b < B; ++b) {
+                const int tr = orig_rows[b];
+                for (int gp = 0; gp < max_gp; ++gp) {
+                    const std::size_t pg_b =
+                        static_cast<std::size_t>(
+                            static_cast<std::uint32_t>(ref_comp.page_table.host[tr * max_gp + gp]))
+                        << 8;
+                    for (std::uint32_t ip = 0U; ip < spp; ++ip) {
+                        for (std::size_t j = 0; j < ref_comp.code_row_bytes; ++j) {
+                            ref_comp.arena.host[pg_b + ref_comp.code_off + ip * ref_comp.code_row_bytes + j] =
+                                static_cast<std::uint8_t>(((b * 37 + gp * 19 + ip * 13 + j * 5 + 7) & 0x7EU));
+                        }
+                        if (fmt.compressed_kv_quant == context::KvQuantFormat::Fp8PerTokenFp32) {
+                            const float sc = 0.025F + 0.001F * float((b * 17 + gp * 7 + ip) % 41);
+                            std::memcpy(ref_comp.arena.host.data() + pg_b + ref_comp.scale_off +
+                                            ip * ref_comp.scale_row_bytes,
+                                        &sc, sizeof(float));
+                        } else {
+                            for (std::size_t j = 0; j < ref_comp.scale_row_bytes; ++j) {
+                                ref_comp.arena.host[pg_b + ref_comp.scale_off +
+                                                    ip * ref_comp.scale_row_bytes + j] =
+                                    static_cast<std::uint8_t>(0x38U + ((gp + ip + j) & 0x0FU));
+                            }
+                        }
+                    }
+                }
+            }
+            ref_comp.arena.upload();
+
+            for (const std::uint32_t cp : {2U, 4U}) {
+                const int max_lp = (max_gp + static_cast<int>(cp) - 1) / static_cast<int>(cp);
+                std::vector<CompressedTrackFixture> shards;
+                shards.reserve(cp);
+                for (std::uint32_t r = 0U; r < cp; ++r) {
+                    shards.push_back(CompressedTrackFixture::create(
+                        fmt, D, Di, ratio, r, cp, B, static_cast<std::uint32_t>(max_lp)));
+                    auto& sh = shards.back();
+                    for (int b = 0; b < B; ++b) {
+                        const int tr = orig_rows[b];
+                        for (int gp = static_cast<int>(r); gp < max_gp;
+                             gp += static_cast<int>(cp)) {
+                            const int lp      = gp / static_cast<int>(cp);
+                            const auto s_off  = static_cast<std::uint64_t>(
+                                                   ref_comp.page_table.host[tr * max_gp + gp])
+                                               << 8;
+                            const auto d_off =
+                                static_cast<std::uint64_t>(sh.page_table.host[tr * max_lp + lp])
+                                << 8;
+                            std::copy_n(ref_comp.arena.host.data() + s_off, sh.track.record_bytes,
+                                        sh.arena.host.data() + d_off);
+                        }
+                    }
+                    sh.arena.upload();
+                }
+
+                DevBuf<std::int32_t> d_orig_rows(std::vector<std::int32_t>(orig_rows.begin(),
+                                                                           orig_rows.end()));
+                DevBuf<std::int32_t> d_valid(std::vector<std::int32_t>(valid_cols.begin(),
+                                                                       valid_cols.end()));
+                DevBuf<std::int32_t> d_pos(T);
+                DevBuf<std::int32_t> d_slot_ids(static_cast<std::size_t>(top_k) * T);
+                DevBuf<std::int32_t> d_slot_cnt(T);
+                for (int b = 0; b < B; ++b) {
+                    const int max_s = end_pos[b] / ratio;
+                    for (int w = 0; w < W; ++w) {
+                        const int q = b * W + w;
+                        d_pos.host[q] = end_pos[b] - W + w;
+                        const int keep = (w < valid_cols[b]) ? std::min(top_k, (w == 1 ? 37 : top_k))
+                                                             : 0;
+                        d_slot_cnt.host[q] = keep;
+                        for (int k = 0; k < top_k; ++k) {
+                            d_slot_ids.host[q * top_k + k] =
+                                (k < keep) ? ((k * 3 + w + b * 5) % max_s) : -1;
+                        }
+                    }
+                }
+                d_orig_rows.upload();
+                d_valid.upload();
+                d_pos.upload();
+                d_slot_ids.upload();
+                d_slot_cnt.upload();
+
+                const int total_pages        = T * pages_per_tok;
+                const std::size_t packed_b   = static_cast<std::size_t>(total_pages) * stride;
+                const std::size_t packed_i32 = packed_b / sizeof(std::int32_t);
+                std::vector<std::int32_t> reduced_i32(packed_i32, 0);
+
+                DevBuf<std::int32_t> d_remapped(static_cast<std::size_t>(top_k) * T);
+                DevBuf<std::int32_t> d_gpt(static_cast<std::size_t>(W * pages_per_tok) * B);
+                DevBuf<std::int32_t> d_grows(B);
+
+                for (std::uint32_t r = 0U; r < cp; ++r) {
+                    DevBuf<std::uint8_t> d_pack(packed_b);
+                    Tensor t_pack = d_pack.tensor(DType::U8, {static_cast<std::int32_t>(stride),
+                                                              total_pages});
+                    Tensor t_rem  = d_remapped.tensor(DType::I32, {top_k, W, B});
+                    Tensor t_gpt  = d_gpt.tensor(DType::I32, {W * pages_per_tok, B});
+                    Tensor t_gr   = d_grows.tensor(DType::I32, {B});
+                    csa2_comp_kv_pack_sparse(shards[r].binding(), fmt, D, ratio,
+                                             d_orig_rows.tensor(DType::I32, {B}),
+                                             d_slot_ids.tensor(DType::I32, {top_k, W, B}),
+                                             d_slot_cnt.tensor(DType::I32, {W, B}), B, W, t_pack,
+                                             t_rem, t_gpt, t_gr, exec);
+                    CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+                    const auto h_pack = d_pack.download();
+                    const auto* pi32  = reinterpret_cast<const std::int32_t*>(h_pack.data());
+                    for (std::size_t i = 0; i < packed_i32; ++i) { reduced_i32[i] += pi32[i]; }
+                }
+
+                DevBuf<std::uint8_t> d_reduced(packed_b);
+                std::memcpy(d_reduced.host.data(), reduced_i32.data(), packed_b);
+                d_reduced.upload();
+
+                PagedKvTrackView gtr{};
+                gtr.arena_base            = d_reduced.span();
+                gtr.page_table            = d_gpt.tensor(DType::I32, {W * pages_per_tok, B});
+                gtr.residency             = context::TrackResidency::DeviceResident;
+                gtr.block_tokens          = fmt.page_tokens;
+                gtr.max_pages_per_seq     = static_cast<std::uint32_t>(W * pages_per_tok);
+                gtr.sliding_window_blocks = 0U;
+                gtr.cp_rank               = 0U;
+                gtr.cp_size               = 1U;
+                gtr.num_planes            = fmt.planes_per_group();
+                for (std::uint32_t p = 0U; p < gtr.num_planes; ++p) {
+                    gtr.planes[p]                    = ref_comp.track.planes[p];
+                    gtr.planes[p].layers             = 1U;
+                    gtr.planes[p].layer_stride_bytes = 0U;
+                    gtr.planes[p].offset_bytes       = 0U;
+                }
+                gtr.planes[1].offset_bytes = sc_off;
+                Csa2CompressedTrackBinding gbinding{gtr, 0U, 0U};
+
+                auto swa_ring = SwaRingFixture::create(B, 134, D, fmt.swa_kv_quant, 0, 1);
+                auto cur_temp = TempSwaFixture::create(T, D, fmt.swa_kv_quant);
+                for (std::size_t i = 0; i < swa_ring.arena.host.size(); ++i) {
+                    swa_ring.arena.host[i] = static_cast<std::uint8_t>((i * 19 + 3) & 0x3FU);
+                }
+                swa_ring.arena.upload();
+                for (std::size_t i = 0; i < cur_temp.codes.host.size(); ++i) {
+                    cur_temp.codes.host[i] = static_cast<std::uint8_t>((i * 11 + 5) & 0x7EU);
+                }
+                if (cur_temp.planar) {
+                    std::fill(cur_temp.scales.host.begin(), cur_temp.scales.host.end(), 0.05F);
+                }
+                cur_temp.upload();
+
+                DevBuf<std::uint16_t> d_q(static_cast<std::size_t>(D) * Hq * T);
+                for (std::size_t i = 0; i < d_q.host.size(); ++i) {
+                    d_q.host[i] = float_to_bf16_bits_rn(0.05F * std::sin(float((i * 17) % 251)));
+                }
+                d_q.upload();
+                DevBuf<float> d_sink(Hq);
+                for (int h = 0; h < Hq; ++h) { d_sink.host[h] = -0.25F + 0.02F * float(h); }
+                d_sink.upload();
+
+                Csa2Geometry geom{};
+                geom.query_heads           = Hq;
+                geom.head_dim              = D;
+                geom.rope_dim              = 64;
+                geom.window_size           = 128;
+                geom.swa_ring_slots        = 134;
+                geom.compress_ratio        = ratio;
+                geom.index_heads           = 32;
+                geom.index_dim             = Di;
+                geom.index_topk            = top_k;
+                geom.candidate_topk_blocks = 0;
+                geom.candidate_block_size  = 0;
+
+                const std::size_t ws_b =
+                    csa2_attention_workspace_capacity_bytes(geom, fmt, B, 1, W);
+                DeviceBuffer ws_buf(0, std::max<std::size_t>(ws_b, 4096U));
+                WorkspaceArena ws(ws_buf.span());
+
+                DevBuf<std::uint16_t> d_out_ref(d_q.host.size());
+                DevBuf<std::uint16_t> d_out_gat(d_q.host.size());
+                Tensor t_q       = d_q.tensor(DType::BF16, {D, Hq, W, B});
+                Tensor t_sink    = d_sink.tensor(DType::FP32, {Hq});
+                Tensor t_out_ref = d_out_ref.tensor(DType::BF16, {D, Hq, W, B});
+                Tensor t_out_gat = d_out_gat.tensor(DType::BF16, {D, Hq, W, B});
+                auto ctb         = cur_temp.view(false, W, B);
+
+                Csa2IndexerSelection sel_ref{};
+                sel_ref.slot_ids    = d_slot_ids.tensor(DType::I32, {top_k, W, B});
+                sel_ref.slot_counts = d_slot_cnt.tensor(DType::I32, {W, B});
+
+                Csa2IndexerSelection sel_gat{};
+                sel_gat.slot_ids    = d_remapped.tensor(DType::I32, {top_k, W, B});
+                sel_gat.slot_counts = d_slot_cnt.tensor(DType::I32, {W, B});
+
+                Csa2AttentionOptions aopts{};
+                aopts.attn_sink = &t_sink;
+
+                const auto ref_bind = ref_comp.binding();
+                csa2_attention(t_q, swa_ring.view(), ctb, &ref_bind, &sel_ref,
+                               d_pos.tensor(DType::I32, {W, B}), d_valid.tensor(DType::I32, {B}),
+                               d_orig_rows.tensor(DType::I32, {B}), geom, fmt, ws, t_out_ref, exec,
+                               aopts);
+                csa2_attention(t_q, swa_ring.view(), ctb, &gbinding, &sel_gat,
+                               d_pos.tensor(DType::I32, {W, B}), d_valid.tensor(DType::I32, {B}),
+                               d_grows.tensor(DType::I32, {B}), geom, fmt, ws, t_out_gat, exec,
+                               aopts);
+                CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
 
                 const auto got_ref = d_out_ref.download();
                 const auto got_gat = d_out_gat.download();

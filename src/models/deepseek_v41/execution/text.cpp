@@ -263,6 +263,21 @@ std::size_t DeepSeekV41TextExecutor::workspace_bytes(std::int32_t max_tokens,
     }
     (void)sa.alloc_bytes(
         csa2_shared_state_workspace_bytes(cfg_, max_tokens, rank_.kv_cp.size > 1U));
+    if (rank_.dcp.size > 1U && rank_.pcp.size == 1U) {
+        const std::uint32_t enc_l =
+            (ctx_.encoder_layer_end > ctx_.encoder_layer_begin)
+                ? (ctx_.encoder_layer_end - ctx_.encoder_layer_begin)
+                : 0U;
+        const std::uint32_t dec_l =
+            (ctx_.decoder_layer_end > ctx_.decoder_layer_begin)
+                ? (ctx_.decoder_layer_end - ctx_.decoder_layer_begin)
+                : 0U;
+        reserve_dcp_swa_ring_range(sa, ctx_.kv_format, static_cast<std::int32_t>(tc.csa2.head_dim),
+                                   ctx_.swa_ring_slots, rank_.dcp.size, enc_l, max_batch);
+        reserve_dcp_swa_ring_range(sa, ctx_.kv_format, static_cast<std::int32_t>(tc.csa2.head_dim),
+                                   ctx_.swa_ring_slots, rank_.dcp.size, dec_l, max_batch);
+        reserve_dcp_sparse_kv_gather_batched(sa, cfg_, ctx_, rank_, max_batch, max_batched_w);
+    }
 
     // Per-sublayer peaks (disjoint scopes)
     std::size_t sub_peak = std::max({
@@ -439,7 +454,9 @@ void DeepSeekV41TextExecutor::run_ragged_layers(
     auto plan_phase_kv_gather = [&](std::uint32_t phase_begin, std::uint32_t phase_end) {
         block_act.reset();
         kv_gather_scope.reset();
-        csa2_shared.gathered_kv = {};
+        csa2_shared.gathered_kv      = {};
+        csa2_shared.gathered_swa_enc = {};
+        csa2_shared.gathered_swa_dec = {};
         if (kv_gather_ws_cap == 0U || phase_begin >= phase_end) { return; }
         const bool is_dec_phase = (phase_begin >= dec_start);
         const std::int32_t ratio = is_dec_phase ? 1 : 2;
@@ -457,6 +474,15 @@ void DeepSeekV41TextExecutor::run_ragged_layers(
         plan_dcp_compressed_kv_gather(cfg_, ctx_, rank_, cur_seq_end_host, cur_seq_end_dev, cur_T,
                                       ratio, consumers, kv_gather_ws_cap, csa2_shared.gathered_kv,
                                       ws);
+        if (csa2_shared.gathered_kv.enabled && in.ctx != nullptr && cur_state.num_seqs > 0) {
+            auto swa_g = gather_dcp_swa_ring_range(cfg_, *in.ctx, cur_state, phase_begin, phase_end,
+                                                   comm_.dcp_group, ws, exec);
+            if (is_dec_phase) {
+                csa2_shared.gathered_swa_dec = std::move(swa_g);
+            } else {
+                csa2_shared.gathered_swa_enc = std::move(swa_g);
+            }
+        }
         if (!csa2_shared.gathered_kv.enabled) { kv_gather_scope.reset(); }
     };
 
@@ -714,7 +740,9 @@ void DeepSeekV41TextExecutor::run_ragged_layers(
             if (in.compact != nullptr && in.compact->active) {
                 block_act.reset();
                 kv_gather_scope.reset();
-                csa2_shared.gathered_kv = {};
+                csa2_shared.gathered_kv      = {};
+                csa2_shared.gathered_swa_enc = {};
+                csa2_shared.gathered_swa_dec = {};
                 ops::mhc_post(residual, block_out, ffn_coeff, residual, exec, aux_shared);
                 if (!apply_yoco_compaction()) { return; }
                 continue;
@@ -836,6 +864,35 @@ void DeepSeekV41TextExecutor::run_batched_layers(
 
     auto csa2_shared =
         allocate_csa2_shared_state(cfg_, T, B, W, rank_.kv_cp.size > 1U, ws);
+
+    // DCP > 1 batched decode: plan O(top_k) sparse selected-slot KV gather and batch-gather
+    // Zone-3 SWA rings once per SWA field (encoder L0..19 / decoder L20..39) in a single AllGather
+    // each, while keeping Zone-3 KV Cache 100% DCP-sharded.
+    if (rank_.dcp.size > 1U && rank_.pcp.size == 1U && in.ctx != nullptr && in.state.num_seqs == B) {
+        plan_dcp_sparse_kv_gather_batched(cfg_, ctx_, w_, rank_, begin_layer, end_layer, B, W,
+                                          csa2_shared.sparse_kv, ws);
+        auto slice_needs_swa = [&](std::uint32_t lb, std::uint32_t le) -> bool {
+            for (std::uint32_t ll = lb; ll < le && ll < w_.layers.size(); ++ll) {
+                if (!w_.layers[ll].loaded || w_.layers[ll].kv_bridge_only) { continue; }
+                if (tc.csa2.ratio_for(ll) == 0U) { return true; }
+                if (csa2_shared.sparse_kv.enabled && ll < 64U &&
+                    ((csa2_shared.sparse_kv.layer_mask >> ll) & 1ULL) != 0ULL) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        const std::uint32_t enc_end = std::min(end_layer, dec_start);
+        if (begin_layer < enc_end && slice_needs_swa(begin_layer, enc_end)) {
+            csa2_shared.gathered_swa_enc = gather_dcp_swa_ring_range(
+                cfg_, *in.ctx, in.state, begin_layer, enc_end, comm_.dcp_group, ws, exec);
+        }
+        const std::uint32_t dec_beg = std::max(begin_layer, dec_start);
+        if (dec_beg < end_layer && slice_needs_swa(dec_beg, end_layer)) {
+            csa2_shared.gathered_swa_dec = gather_dcp_swa_ring_range(
+                cfg_, *in.ctx, in.state, dec_beg, end_layer, comm_.dcp_group, ws, exec);
+        }
+    }
 
     bool attn_pre_ready = false;
     BlockActivation block_act;

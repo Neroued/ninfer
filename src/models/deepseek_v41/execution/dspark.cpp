@@ -246,6 +246,10 @@ std::size_t DeepSeekV41DsparkExecutor::workspace_bytes(
                 std::max(dspark_pkt_peak, plan_dspark_ffn_packet(dl, 1, T_prop).packet_bytes);
         }
         if (dspark_pkt_peak > 0U) { (void)sa.alloc_bytes(dspark_pkt_peak, 256U); }
+        if (rank_.dcp.size > 1U && !w_.dspark.layers.empty()) {
+            reserve_dcp_swa_ring_range(sa, ctx_.kv_format, D, ctx_.swa_ring_slots, rank_.dcp.size,
+                                       static_cast<std::uint32_t>(w_.dspark.layers.size()), B);
+        }
         // Layer sub-peaks
         {
             auto s = sa.scope();
@@ -275,17 +279,14 @@ std::size_t DeepSeekV41DsparkExecutor::workspace_bytes(
                     : ctx_.swa_ring_slots;
             const auto geom = make_dspark_geometry(cfg_, static_cast<std::uint32_t>(Hq_loc),
                                                    swa_slots_eff);
-            if (rank_.dcp.size > 1U) {
-                reserve_dcp_swa_ring_gather(sa, ctx_.kv_format, D, ctx_.swa_ring_slots,
-                                            rank_.dcp.size, B);
-            }
             const auto wp = plan_wo_a_packet(cfg_, dl.wo_a, static_cast<std::uint32_t>(G_loc),
-                                             T_prop);
-            if (wp.packet_bytes > 0U && !wp.requires_bf16) {
-                (void)sa.alloc_bytes(wp.packet_bytes);
-            } else {
-                (void)sa.alloc_tensor(DType::BF16, {D, Hq_loc, T_prop});
-            }
+                                             T_prop, T_prop);
+            const std::size_t bf16_o_bytes =
+                static_cast<std::size_t>(D) * static_cast<std::size_t>(Hq_loc) *
+                static_cast<std::size_t>(T_prop) * sizeof(std::uint16_t);
+            const std::size_t pkt_o_bytes =
+                (wp.packet_bytes > 0U && !wp.requires_bf16) ? wp.packet_bytes : 0U;
+            (void)sa.alloc_bytes(std::max(bf16_o_bytes, pkt_o_bytes));
             (void)sa.alloc_bytes(ops::csa2_attention_workspace_capacity_bytes(
                 geom, ctx_.kv_format, B, 1, K));
             (void)sa.alloc_tensor(DType::BF16, {Or, G_loc, T_prop});
@@ -496,6 +497,13 @@ void DeepSeekV41DsparkExecutor::propose_block(
     };
 
     Tensor init_pre = init_pre_mix_.slice(1, 0, T);
+    Csa2GatheredSwaWorkspace dspark_gathered_swa{};
+    if (!in.zero_source && rank_.dcp.size > 1U && !w_.dspark.layers.empty()) {
+        const auto swa0 = in.ctx->dspark_swa_view(cfg_, 0U, in.state);
+        dspark_gathered_swa = gather_dcp_swa_ring_view_range(
+            swa0, 0U, static_cast<std::uint32_t>(w_.dspark.layers.size()), ctx_.kv_format,
+            comm_.dcp_group, ws, exec);
+    }
     DsparkBlockActivation block_act;
     if (!in.zero_source) {
         auto pre_out = block_act.bind(ws, block_in, attn_coeff,
@@ -568,12 +576,20 @@ void DeepSeekV41DsparkExecutor::propose_block(
                 ops::ActivationPacket wo_a_pkt{};
                 bool use_fused_wo_a_pkt = false;
                 const auto wo_a_plan =
-                    plan_wo_a_packet(cfg_, dl.wo_a, static_cast<std::uint32_t>(G_loc), T);
+                    plan_wo_a_packet(cfg_, dl.wo_a, static_cast<std::uint32_t>(G_loc), T, T);
 
-                const auto effective_swa =
-                    (rank_.dcp.size > 1U)
-                        ? gather_dcp_swa_ring(before_swa, ctx_.kv_format, comm_.dcp_group, ws, exec)
-                        : before_swa;
+                ops::Csa2SwaRingStateView effective_swa = before_swa;
+                if (rank_.dcp.size > 1U) {
+                    if (dspark_gathered_swa.enabled && d >= dspark_gathered_swa.layer_begin &&
+                        d < dspark_gathered_swa.layer_end) {
+                        effective_swa           = dspark_gathered_swa.view;
+                        effective_swa.layer_idx = d - dspark_gathered_swa.layer_begin;
+                    } else {
+                        effective_swa =
+                            gather_dcp_swa_ring(before_swa, ctx_.kv_format, comm_.dcp_group, ws,
+                                                exec);
+                    }
+                }
                 const auto geom = make_dspark_geometry(
                     cfg_, static_cast<std::uint32_t>(Hq_loc),
                     static_cast<std::uint32_t>(effective_swa.swa_ring_slots));
@@ -614,8 +630,10 @@ void DeepSeekV41DsparkExecutor::propose_block(
             }
 
             // Attention -> FFN mhc_post_pre (interleaved pre_mix = &attn_coeff.pre)
-            auto ffn_pre_out =
-                block_act.bind(ws, block_in, ffn_coeff, plan_dspark_ffn_packet(dl, T, T));
+            const ops::ActivationPacketPlan ffn_plan =
+                (use_split_shared || rank_.ep.size > 1U) ? plan_dspark_ffn_packet(dl, T, T)
+                                                         : ops::ActivationPacketPlan{};
+            auto ffn_pre_out = block_act.bind(ws, block_in, ffn_coeff, ffn_plan);
             ops::MhcPostPreOptions mopts{};
             mopts.external_pre_mix = &attn_coeff.pre;
             ops::mhc_post_pre(residual, block_out, attn_coeff, dl.ffn_mhc.pre, mhc_params, residual,

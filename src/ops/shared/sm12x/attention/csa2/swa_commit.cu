@@ -647,6 +647,7 @@ struct SwaRingGatherArgs {
     const std::uint8_t* before_arena   = nullptr;
     const std::int64_t* before_offsets = nullptr;
     std::size_t before_field_off       = 0;
+    std::size_t before_layer_stride    = 0;
 
     std::uint8_t* packed_out           = nullptr;
     const std::uint8_t* gathered_in    = nullptr;
@@ -659,6 +660,7 @@ struct SwaRingGatherArgs {
     std::size_t full_scale_off         = 0;
 
     std::int32_t num_seqs              = 0;
+    std::uint32_t num_layers           = 1;
     std::int32_t local_slots           = 0;
     std::int32_t full_slots            = 0;
     std::int32_t code_row_bytes        = 0;
@@ -675,13 +677,19 @@ __global__ __launch_bounds__(WarpsPerBlock * 32) void csa2_swa_ring_pack_kernel(
     const int warp = (WarpsPerBlock == 1) ? 0 : static_cast<int>(threadIdx.x >> 5);
     const int lane = static_cast<int>(threadIdx.x & 31U);
     const int slot = static_cast<int>(blockIdx.x) * WarpsPerBlock + warp;
-    if (slot >= a.local_slots) { return; }
+    const std::uint32_t l_rel = blockIdx.z;
+    if (slot >= a.local_slots || l_rel >= a.num_layers) { return; }
+
+    const std::size_t layer_field_off =
+        a.before_field_off + static_cast<std::size_t>(l_rel) * a.before_layer_stride;
+    const std::size_t dst_layer_base =
+        static_cast<std::size_t>(l_rel) * static_cast<std::size_t>(a.num_seqs);
 
     for (int seq = static_cast<int>(blockIdx.y); seq < a.num_seqs;
          seq += static_cast<int>(gridDim.y)) {
         const std::int64_t src_off = a.before_offsets[seq];
         std::uint8_t* dst_seq =
-            a.packed_out + static_cast<std::size_t>(seq) * a.local_layer_bytes;
+            a.packed_out + (dst_layer_base + static_cast<std::size_t>(seq)) * a.local_layer_bytes;
         std::uint8_t* dst_slot =
             dst_seq + static_cast<std::size_t>(slot) * static_cast<std::size_t>(a.code_row_bytes);
         if (src_off == static_cast<std::int64_t>(context::kInvalidByteOffset)) {
@@ -691,7 +699,7 @@ __global__ __launch_bounds__(WarpsPerBlock * 32) void csa2_swa_ring_pack_kernel(
             }
         } else {
             const std::uint8_t* src_seq =
-                a.before_arena + static_cast<std::size_t>(src_off) + a.before_field_off;
+                a.before_arena + static_cast<std::size_t>(src_off) + layer_field_off;
             const std::uint8_t* src_slot =
                 src_seq +
                 static_cast<std::size_t>(slot) * static_cast<std::size_t>(a.code_row_bytes);
@@ -707,10 +715,11 @@ __global__ __launch_bounds__(WarpsPerBlock * 32) void csa2_swa_ring_pack_kernel(
 template <bool CpPow2, int WarpsPerBlock>
 __global__ __launch_bounds__(WarpsPerBlock * 32) void csa2_swa_ring_unpack_interleave_kernel(
     const __grid_constant__ SwaRingGatherArgs a) {
-    const int warp  = (WarpsPerBlock == 1) ? 0 : static_cast<int>(threadIdx.x >> 5);
-    const int lane  = static_cast<int>(threadIdx.x & 31U);
-    const int fslot = static_cast<int>(blockIdx.x) * WarpsPerBlock + warp;
-    if (fslot >= a.full_slots) { return; }
+    const int warp            = (WarpsPerBlock == 1) ? 0 : static_cast<int>(threadIdx.x >> 5);
+    const int lane            = static_cast<int>(threadIdx.x & 31U);
+    const int fslot           = static_cast<int>(blockIdx.x) * WarpsPerBlock + warp;
+    const std::uint32_t l_rel = blockIdx.z;
+    if (fslot >= a.full_slots || l_rel >= a.num_layers) { return; }
 
     std::uint32_t s = 0U;
     std::uint32_t r = 0U;
@@ -726,20 +735,25 @@ __global__ __launch_bounds__(WarpsPerBlock * 32) void csa2_swa_ring_unpack_inter
         const std::int64_t src_off = a.before_offsets[seq];
         const bool inert =
             (src_off == static_cast<std::int64_t>(context::kInvalidByteOffset));
-        if (fslot == 0 && lane == 0) {
+        if (fslot == 0 && l_rel == 0U && lane == 0) {
             a.unpacked_offsets[seq] =
                 inert ? static_cast<std::int64_t>(context::kInvalidByteOffset)
-                      : static_cast<std::int64_t>(seq) *
+                      : static_cast<std::int64_t>(seq) * static_cast<std::int64_t>(a.num_layers) *
                             static_cast<std::int64_t>(a.unpacked_seq_stride);
         }
         if (inert) { continue; }
 
         const std::size_t peer_seq_idx =
-            static_cast<std::size_t>(r) * static_cast<std::size_t>(a.num_seqs) +
+            (static_cast<std::size_t>(r) * static_cast<std::size_t>(a.num_layers) +
+             static_cast<std::size_t>(l_rel)) *
+                static_cast<std::size_t>(a.num_seqs) +
             static_cast<std::size_t>(seq);
         const std::uint8_t* src_seq = a.gathered_in + peer_seq_idx * a.local_layer_bytes;
         std::uint8_t* dst_seq =
-            a.unpacked_out + static_cast<std::size_t>(seq) * a.unpacked_seq_stride;
+            a.unpacked_out +
+            (static_cast<std::size_t>(seq) * static_cast<std::size_t>(a.num_layers) +
+             static_cast<std::size_t>(l_rel)) *
+                a.unpacked_seq_stride;
         warp_copy_bytes(
             dst_seq + static_cast<std::size_t>(fslot) * static_cast<std::size_t>(a.code_row_bytes),
             src_seq + static_cast<std::size_t>(s) * static_cast<std::size_t>(a.code_row_bytes),
@@ -754,9 +768,12 @@ __global__ __launch_bounds__(WarpsPerBlock * 32) void csa2_swa_ring_unpack_inter
 } // namespace
 
 void run_swa_ring_pack(const Csa2SwaRingStateView& before_swa, Tensor& packed_out,
-                       const ExecutionView& exec) {
+                       const ExecutionView& exec, std::uint32_t num_layers) {
     constexpr const char* kOp = "csa2_swa_ring_pack";
     if (!exec.valid()) { throw std::invalid_argument(std::string(kOp) + ": invalid ExecutionView"); }
+    if (num_layers == 0U || before_swa.layer_idx + num_layers > before_swa.swa_field.layers) {
+        throw std::invalid_argument(std::string(kOp) + ": invalid num_layers range");
+    }
     const int dev             = exec.device_id();
     const std::int32_t B      = before_swa.state.num_seqs;
     common::validate_csa2_swa_ring_view(before_swa, B, dev, kOp);
@@ -779,38 +796,45 @@ void run_swa_ring_pack(const Csa2SwaRingStateView& before_swa, Tensor& packed_ou
 
     common::check_contiguous_dtype(packed_out, DType::U8, "packed_out", dev, kOp, false);
     if (static_cast<std::size_t>(packed_out.ne[0]) != local_layer_bytes ||
-        packed_out.ne[1] != B || packed_out.ne[2] != 1 || packed_out.ne[3] != 1) {
-        throw std::invalid_argument(std::string(kOp) +
-                                    ": packed_out must be U8 [local_layer_bytes, B]");
+        packed_out.ne[1] != B || packed_out.ne[2] != static_cast<std::int32_t>(num_layers) ||
+        packed_out.ne[3] != 1) {
+        throw std::invalid_argument(
+            std::string(kOp) + ": packed_out must be U8 [local_layer_bytes, B, num_layers]");
     }
 
     SwaRingGatherArgs args{};
-    args.before_arena      = reinterpret_cast<const std::uint8_t*>(before_swa.state.arena_base.data);
-    args.before_offsets    = static_cast<const std::int64_t*>(before_swa.state.src_offsets.data);
-    args.before_field_off  = before_swa.swa_field.offset_bytes +
-                             static_cast<std::size_t>(before_swa.layer_idx) *
-                                 before_swa.swa_field.layer_stride_bytes;
-    args.packed_out        = static_cast<std::uint8_t*>(packed_out.data);
-    args.local_layer_bytes = local_layer_bytes;
+    args.before_arena        = reinterpret_cast<const std::uint8_t*>(before_swa.state.arena_base.data);
+    args.before_offsets      = static_cast<const std::int64_t*>(before_swa.state.src_offsets.data);
+    args.before_field_off    = before_swa.swa_field.offset_bytes +
+                               static_cast<std::size_t>(before_swa.layer_idx) *
+                                   before_swa.swa_field.layer_stride_bytes;
+    args.before_layer_stride = before_swa.swa_field.layer_stride_bytes;
+    args.packed_out          = static_cast<std::uint8_t*>(packed_out.data);
+    args.local_layer_bytes   = local_layer_bytes;
     args.local_scale_off =
         is_planar ? fmt.swa_ring_scale_offset_bytes(before_swa.head_dim, local_slots) : 0U;
     args.num_seqs       = B;
+    args.num_layers     = num_layers;
     args.local_slots    = local_slots;
     args.code_row_bytes = code_row_bytes;
     args.is_planar      = is_planar;
 
     auto stream              = cuda_stream_of(exec);
     const unsigned grid_y    = static_cast<unsigned>(std::min<std::int32_t>(B, 65535));
-    const std::int64_t total = static_cast<std::int64_t>(B) * static_cast<std::int64_t>(local_slots);
+    const unsigned grid_z    = static_cast<unsigned>(num_layers);
+    const std::int64_t total = static_cast<std::int64_t>(B) * static_cast<std::int64_t>(local_slots) *
+                               static_cast<std::int64_t>(num_layers);
     if (total <= 512) {
         csa2_swa_ring_pack_kernel<1>
-            <<<dim3(static_cast<unsigned>(local_slots), grid_y), 32, 0, stream>>>(args);
+            <<<dim3(static_cast<unsigned>(local_slots), grid_y, grid_z), 32, 0, stream>>>(args);
     } else if (total <= 2048) {
         csa2_swa_ring_pack_kernel<2>
-            <<<dim3(static_cast<unsigned>((local_slots + 1) / 2), grid_y), 64, 0, stream>>>(args);
+            <<<dim3(static_cast<unsigned>((local_slots + 1) / 2), grid_y, grid_z), 64, 0, stream>>>(
+                args);
     } else {
         csa2_swa_ring_pack_kernel<4>
-            <<<dim3(static_cast<unsigned>((local_slots + 3) / 4), grid_y), 128, 0, stream>>>(args);
+            <<<dim3(static_cast<unsigned>((local_slots + 3) / 4), grid_y, grid_z), 128, 0,
+               stream>>>(args);
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -820,9 +844,12 @@ void run_swa_ring_unpack_interleave(const Tensor& gathered_packed,
                                     std::size_t unpacked_seq_stride_bytes,
                                     Tensor& unpacked_rings_out,
                                     Tensor& unpacked_offsets_out,
-                                    const ExecutionView& exec) {
+                                    const ExecutionView& exec, std::uint32_t num_layers) {
     constexpr const char* kOp = "csa2_swa_ring_unpack_interleave";
     if (!exec.valid()) { throw std::invalid_argument(std::string(kOp) + ": invalid ExecutionView"); }
+    if (num_layers == 0U || before_swa.layer_idx + num_layers > before_swa.swa_field.layers) {
+        throw std::invalid_argument(std::string(kOp) + ": invalid num_layers range");
+    }
     const int dev             = exec.device_id();
     const std::int32_t B      = before_swa.state.num_seqs;
     common::validate_csa2_swa_ring_view(before_swa, B, dev, kOp);
@@ -852,19 +879,35 @@ void run_swa_ring_unpack_interleave(const Tensor& gathered_packed,
             ": unpacked_seq_stride_bytes must be >= full_layer_bytes and 16-byte aligned");
     }
     common::check_contiguous_dtype(gathered_packed, DType::U8, "gathered_packed", dev, kOp, false);
-    if (static_cast<std::size_t>(gathered_packed.ne[0]) != local_layer_bytes ||
-        gathered_packed.ne[1] != B ||
-        gathered_packed.ne[2] != static_cast<std::int32_t>(cp) || gathered_packed.ne[3] != 1) {
+    const bool gathered_ok =
+        (num_layers == 1U)
+            ? (static_cast<std::size_t>(gathered_packed.ne[0]) == local_layer_bytes &&
+               gathered_packed.ne[1] == B &&
+               gathered_packed.ne[2] == static_cast<std::int32_t>(cp) &&
+               gathered_packed.ne[3] == 1)
+            : (static_cast<std::size_t>(gathered_packed.ne[0]) == local_layer_bytes &&
+               gathered_packed.ne[1] == B &&
+               gathered_packed.ne[2] == static_cast<std::int32_t>(num_layers) &&
+               gathered_packed.ne[3] == static_cast<std::int32_t>(cp));
+    if (!gathered_ok) {
         throw std::invalid_argument(
-            std::string(kOp) + ": gathered_packed must be U8 [local_layer_bytes, B, cp_size]");
+            std::string(kOp) +
+            ": gathered_packed must be U8 [local_layer_bytes, B, (num_layers,) cp_size]");
     }
     common::check_contiguous_dtype(unpacked_rings_out, DType::U8, "unpacked_rings_out", dev, kOp,
                                    false);
-    if (static_cast<std::size_t>(unpacked_rings_out.ne[0]) != unpacked_seq_stride_bytes ||
-        unpacked_rings_out.ne[1] != B || unpacked_rings_out.ne[2] != 1 ||
-        unpacked_rings_out.ne[3] != 1) {
+    const bool unpacked_ok =
+        (num_layers == 1U)
+            ? (static_cast<std::size_t>(unpacked_rings_out.ne[0]) == unpacked_seq_stride_bytes &&
+               unpacked_rings_out.ne[1] == B && unpacked_rings_out.ne[2] == 1 &&
+               unpacked_rings_out.ne[3] == 1)
+            : (static_cast<std::size_t>(unpacked_rings_out.ne[0]) == unpacked_seq_stride_bytes &&
+               unpacked_rings_out.ne[1] == static_cast<std::int32_t>(num_layers) &&
+               unpacked_rings_out.ne[2] == B && unpacked_rings_out.ne[3] == 1);
+    if (!unpacked_ok) {
         throw std::invalid_argument(
-            std::string(kOp) + ": unpacked_rings_out must be U8 [unpacked_seq_stride_bytes, B]");
+            std::string(kOp) +
+            ": unpacked_rings_out must be U8 [unpacked_seq_stride_bytes, (num_layers,) B]");
     }
     common::check_contiguous_dtype(unpacked_offsets_out, DType::I64, "unpacked_offsets_out", dev,
                                    kOp, false);
@@ -887,6 +930,7 @@ void run_swa_ring_unpack_interleave(const Tensor& gathered_packed,
     args.full_scale_off =
         is_planar ? fmt.swa_ring_scale_offset_bytes(before_swa.head_dim, full_slots) : 0U;
     args.num_seqs       = B;
+    args.num_layers     = num_layers;
     args.local_slots    = local_slots;
     args.full_slots     = full_slots;
     args.code_row_bytes = code_row_bytes;
@@ -898,19 +942,21 @@ void run_swa_ring_unpack_interleave(const Tensor& gathered_packed,
 
     auto stream              = cuda_stream_of(exec);
     const unsigned grid_y    = static_cast<unsigned>(std::min<std::int32_t>(B, 65535));
-    const std::int64_t total = static_cast<std::int64_t>(B) * static_cast<std::int64_t>(full_slots);
+    const unsigned grid_z    = static_cast<unsigned>(num_layers);
+    const std::int64_t total = static_cast<std::int64_t>(B) * static_cast<std::int64_t>(full_slots) *
+                               static_cast<std::int64_t>(num_layers);
     auto launch = [&]<bool P>() {
         if (total <= 512) {
             csa2_swa_ring_unpack_interleave_kernel<P, 1>
-                <<<dim3(static_cast<unsigned>(full_slots), grid_y), 32, 0, stream>>>(args);
+                <<<dim3(static_cast<unsigned>(full_slots), grid_y, grid_z), 32, 0, stream>>>(args);
         } else if (total <= 2048) {
             csa2_swa_ring_unpack_interleave_kernel<P, 2>
-                <<<dim3(static_cast<unsigned>((full_slots + 1) / 2), grid_y), 64, 0, stream>>>(
-                    args);
+                <<<dim3(static_cast<unsigned>((full_slots + 1) / 2), grid_y, grid_z), 64, 0,
+                   stream>>>(args);
         } else {
             csa2_swa_ring_unpack_interleave_kernel<P, 4>
-                <<<dim3(static_cast<unsigned>((full_slots + 3) / 4), grid_y), 128, 0, stream>>>(
-                    args);
+                <<<dim3(static_cast<unsigned>((full_slots + 3) / 4), grid_y, grid_z), 128, 0,
+                   stream>>>(args);
         }
     };
     if (cp_pow2) launch.template operator()<true>();
@@ -1235,6 +1281,245 @@ void run_comp_kv_build_page_table(const Tensor& seq_end_positions, std::int32_t 
         csa2_comp_kv_build_pt_kernel<true><<<grid, 256, 0, stream>>>(args);
     } else {
         csa2_comp_kv_build_pt_kernel<false><<<grid, 256, 0, stream>>>(args);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+namespace {
+
+struct CompKvSparsePackArgs {
+    const std::uint8_t* comp_arena   = nullptr;
+    const std::int32_t* page_table   = nullptr;
+    const std::int32_t* table_rows   = nullptr;
+    const std::int32_t* slot_ids     = nullptr;
+    const std::int32_t* slot_counts  = nullptr;
+
+    std::uint8_t* packed_out         = nullptr;
+    std::int32_t* remapped_slot_ids  = nullptr;
+    std::int32_t* page_table_out     = nullptr;
+    std::int32_t* table_rows_out     = nullptr;
+
+    std::size_t src_code_off         = 0;
+    std::size_t src_scale_off        = 0;
+    std::size_t dst_scale_off        = 0;
+    std::size_t page_kv_stride       = 0;
+    std::size_t page_kv_stride_256   = 0;
+
+    std::int32_t code_row_bytes      = 0;
+    std::int32_t scale_row_bytes     = 0;
+    std::int32_t batch_size          = 0;
+    std::int32_t width               = 0;
+    std::int32_t top_k               = 0;
+    std::int32_t pages_per_tok       = 0;
+    std::int32_t total_pages         = 0;
+    std::uint32_t spp                = 32;
+    std::uint32_t spp_shift          = 5;
+    std::uint32_t max_pages          = 0;
+    std::uint32_t swa_blocks         = 0;
+    std::uint32_t cp_rank            = 0;
+    std::uint32_t cp_size            = 1;
+    std::uint32_t cp_shift           = 0;
+    std::uint32_t cp_mask            = 0;
+    FastDiv32 cp_div{};
+};
+
+template <bool CpPow2>
+__global__ __launch_bounds__(256) void csa2_comp_kv_pack_sparse_kernel(
+    const __grid_constant__ CompKvSparsePackArgs a) {
+    const int flat_p = static_cast<int>(blockIdx.x);
+    if (flat_p >= a.total_pages) { return; }
+
+    const int q       = flat_p / a.pages_per_tok;
+    const int p_local = flat_p - q * a.pages_per_tok;
+    const int b       = q / a.width;
+    const int w       = q - b * a.width;
+
+    const int tid  = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    if (tid == 0) {
+        a.page_table_out[static_cast<std::int64_t>(b) * (a.width * a.pages_per_tok) +
+                         w * a.pages_per_tok + p_local] =
+            static_cast<std::int32_t>(static_cast<std::size_t>(flat_p) * a.page_kv_stride_256);
+        if (w == 0 && p_local == 0) { a.table_rows_out[b] = b; }
+    }
+
+    const int c  = a.slot_counts[q];
+    const int tr = a.table_rows[b];
+    std::uint8_t* dst_page =
+        a.packed_out + static_cast<std::size_t>(flat_p) * a.page_kv_stride;
+
+    const std::size_t code_end =
+        static_cast<std::size_t>(a.spp) * static_cast<std::size_t>(a.code_row_bytes);
+    if (a.dst_scale_off > code_end) {
+        block_zero_bytes_256(dst_page + code_end, a.dst_scale_off - code_end);
+    }
+    const std::size_t scale_end =
+        a.dst_scale_off +
+        static_cast<std::size_t>(a.spp) * static_cast<std::size_t>(a.scale_row_bytes);
+    if (a.page_kv_stride > scale_end) {
+        block_zero_bytes_256(dst_page + scale_end, a.page_kv_stride - scale_end);
+    }
+
+    const std::int64_t q_slot_base = static_cast<std::int64_t>(q) * a.top_k;
+    for (int ip_local = warp; ip_local < static_cast<int>(a.spp); ip_local += 8) {
+        const int j  = p_local * static_cast<int>(a.spp) + ip_local;
+        const int sl = (j < c) ? a.slot_ids[q_slot_base + j] : -1;
+        if (lane == 0) {
+            a.remapped_slot_ids[q_slot_base + j] = (sl >= 0) ? (w * a.top_k + j) : -1;
+        }
+
+        bool copy_local       = false;
+        std::uint32_t raw_off = context::PageOffset256::kInvalidRaw;
+        std::uint32_t src_ip  = 0U;
+        if (sl >= 0 && tr >= 0) {
+            const std::uint32_t uslot = static_cast<std::uint32_t>(sl);
+            const std::uint32_t gp    = uslot >> a.spp_shift;
+            src_ip                    = uslot & (a.spp - 1U);
+            std::uint32_t lp          = 0U;
+            std::uint32_t owner       = 0U;
+            if constexpr (CpPow2) {
+                lp    = gp >> a.cp_shift;
+                owner = gp & a.cp_mask;
+            } else {
+                a.cp_div.divmod(gp, lp, owner);
+            }
+            if (owner == a.cp_rank) {
+                if (a.swa_blocks > 0U) { lp %= a.swa_blocks; }
+                if (lp < a.max_pages) {
+                    raw_off = static_cast<std::uint32_t>(
+                        a.page_table[static_cast<std::int64_t>(tr) * a.max_pages + lp]);
+                    copy_local = (raw_off != context::PageOffset256::kInvalidRaw);
+                }
+            }
+        }
+
+        std::uint8_t* dst_code =
+            dst_page + static_cast<std::size_t>(ip_local) * static_cast<std::size_t>(a.code_row_bytes);
+        std::uint8_t* dst_scale =
+            dst_page + a.dst_scale_off +
+            static_cast<std::size_t>(ip_local) * static_cast<std::size_t>(a.scale_row_bytes);
+        if (copy_local) {
+            const std::uint8_t* src_page =
+                a.comp_arena + (static_cast<std::uint64_t>(raw_off) << 8);
+            warp_copy_bytes(dst_code,
+                            src_page + a.src_code_off +
+                                static_cast<std::size_t>(src_ip) *
+                                    static_cast<std::size_t>(a.code_row_bytes),
+                            a.code_row_bytes, lane);
+            if (a.scale_row_bytes > 0) {
+                warp_copy_bytes(dst_scale,
+                                src_page + a.src_scale_off +
+                                    static_cast<std::size_t>(src_ip) *
+                                        static_cast<std::size_t>(a.scale_row_bytes),
+                                a.scale_row_bytes, lane);
+            }
+        } else {
+            warp_zero_bytes(dst_code, a.code_row_bytes, lane);
+            if (a.scale_row_bytes > 0) { warp_zero_bytes(dst_scale, a.scale_row_bytes, lane); }
+        }
+    }
+}
+
+} // namespace
+
+void run_comp_kv_pack_sparse(const Csa2CompressedTrackBinding& src_track,
+                             const Csa2KvFormat& kv_format, std::int32_t head_dim,
+                             std::int32_t compress_ratio, const Tensor& table_rows,
+                             const Tensor& slot_ids, const Tensor& slot_counts,
+                             std::int32_t batch_size, std::int32_t width, Tensor& packed_out,
+                             Tensor& remapped_slot_ids_out, Tensor& gathered_page_table_out,
+                             Tensor& gathered_table_rows_out, const ExecutionView& exec) {
+    constexpr const char* kOp = "csa2_comp_kv_pack_sparse";
+    if (!exec.valid()) { throw std::invalid_argument(std::string(kOp) + ": invalid ExecutionView"); }
+    const int dev  = exec.device_id();
+    const auto& tr = src_track.track;
+    const auto& p_ik = tr.planes[src_track.plane_base + 2];
+    common::validate_csa2_compressed_track(src_track, kv_format, head_dim,
+                                           static_cast<std::int32_t>(p_ik.leading_extent),
+                                           compress_ratio, dev, kOp);
+    if (batch_size <= 0 || width <= 0 || compress_ratio <= 0 ||
+        (tr.block_tokens % static_cast<std::uint32_t>(compress_ratio)) != 0U) {
+        throw std::invalid_argument(std::string(kOp) + ": invalid batch/width/ratio");
+    }
+    const std::uint32_t spp = tr.block_tokens / static_cast<std::uint32_t>(compress_ratio);
+    if (!std::has_single_bit(spp)) {
+        throw std::invalid_argument(std::string(kOp) + ": slots_per_page must be power of two");
+    }
+    common::check_contiguous_dtype(table_rows, DType::I32, "table_rows", dev, kOp, false);
+    common::check_contiguous_dtype(slot_ids, DType::I32, "slot_ids", dev, kOp, false);
+    common::check_contiguous_dtype(slot_counts, DType::I32, "slot_counts", dev, kOp, false);
+    common::check_contiguous_dtype(packed_out, DType::U8, "packed_out", dev, kOp, true);
+    common::check_contiguous_dtype(remapped_slot_ids_out, DType::I32, "remapped_slot_ids_out", dev,
+                                   kOp, false);
+    common::check_contiguous_dtype(gathered_page_table_out, DType::I32, "gathered_page_table_out",
+                                   dev, kOp, false);
+    common::check_contiguous_dtype(gathered_table_rows_out, DType::I32, "gathered_table_rows_out",
+                                   dev, kOp, false);
+
+    const std::int32_t K = slot_ids.ne[0];
+    const std::int32_t T = batch_size * width;
+    if (K <= 0 || (static_cast<std::uint32_t>(K) % spp) != 0U) {
+        throw std::invalid_argument(std::string(kOp) + ": top_k must be positive multiple of spp");
+    }
+    const std::int32_t pages_per_tok  = K / static_cast<std::int32_t>(spp);
+    const std::int32_t total_pages    = T * pages_per_tok;
+    const std::size_t page_kv_stride  = kv_format.compressed_kv_only_page_stride(head_dim, compress_ratio);
+    const std::size_t dst_scale_off   = kv_format.compressed_kv_only_scale_offset(head_dim, compress_ratio);
+    if (table_rows.ne[0] != batch_size || slot_ids.numel() != static_cast<std::int64_t>(K) * T ||
+        slot_counts.numel() != static_cast<std::int64_t>(T) ||
+        remapped_slot_ids_out.numel() != static_cast<std::int64_t>(K) * T ||
+        static_cast<std::size_t>(packed_out.ne[0]) != page_kv_stride ||
+        packed_out.ne[1] != total_pages ||
+        gathered_page_table_out.ne[0] != width * pages_per_tok ||
+        gathered_page_table_out.ne[1] != batch_size ||
+        gathered_table_rows_out.ne[0] != batch_size) {
+        throw std::invalid_argument(std::string(kOp) + ": tensor shape mismatch");
+    }
+
+    const auto& p_kv  = tr.planes[src_track.plane_base + 0];
+    const auto& p_kvs = tr.planes[src_track.plane_base + 1];
+    const bool cp_pow2 = std::has_single_bit(tr.cp_size);
+    CompKvSparsePackArgs args{};
+    args.comp_arena         = reinterpret_cast<const std::uint8_t*>(tr.arena_base.data);
+    args.page_table         = static_cast<const std::int32_t*>(tr.page_table.data);
+    args.table_rows         = static_cast<const std::int32_t*>(table_rows.data);
+    args.slot_ids           = static_cast<const std::int32_t*>(slot_ids.data);
+    args.slot_counts        = static_cast<const std::int32_t*>(slot_counts.data);
+    args.packed_out         = static_cast<std::uint8_t*>(packed_out.data);
+    args.remapped_slot_ids  = static_cast<std::int32_t*>(remapped_slot_ids_out.data);
+    args.page_table_out     = static_cast<std::int32_t*>(gathered_page_table_out.data);
+    args.table_rows_out     = static_cast<std::int32_t*>(gathered_table_rows_out.data);
+    args.src_code_off       = p_kv.offset_bytes +
+                              static_cast<std::size_t>(src_track.layer_idx) * p_kv.layer_stride_bytes;
+    args.src_scale_off      = p_kvs.offset_bytes +
+                              static_cast<std::size_t>(src_track.layer_idx) * p_kvs.layer_stride_bytes;
+    args.dst_scale_off      = dst_scale_off;
+    args.page_kv_stride     = page_kv_stride;
+    args.page_kv_stride_256 = page_kv_stride >> 8;
+    args.code_row_bytes     = static_cast<std::int32_t>(kv_format.compressed_kv_code_row_bytes(head_dim));
+    args.scale_row_bytes    = static_cast<std::int32_t>(kv_format.compressed_kv_scale_row_bytes(head_dim));
+    args.batch_size         = batch_size;
+    args.width              = width;
+    args.top_k              = K;
+    args.pages_per_tok      = pages_per_tok;
+    args.total_pages        = total_pages;
+    args.spp                = spp;
+    args.spp_shift          = static_cast<std::uint32_t>(std::countr_zero(spp));
+    args.max_pages          = tr.max_pages_per_seq;
+    args.swa_blocks         = tr.sliding_window_blocks;
+    args.cp_rank            = tr.cp_rank;
+    args.cp_size            = tr.cp_size;
+    args.cp_shift           = cp_pow2 ? static_cast<std::uint32_t>(std::countr_zero(tr.cp_size)) : 0U;
+    args.cp_mask            = cp_pow2 ? (tr.cp_size - 1U) : 0U;
+    args.cp_div             = FastDiv32::make(tr.cp_size);
+
+    auto stream = cuda_stream_of(exec);
+    if (cp_pow2) {
+        csa2_comp_kv_pack_sparse_kernel<true><<<static_cast<unsigned>(total_pages), 256, 0, stream>>>(args);
+    } else {
+        csa2_comp_kv_pack_sparse_kernel<false><<<static_cast<unsigned>(total_pages), 256, 0, stream>>>(args);
     }
     CUDA_CHECK(cudaGetLastError());
 }

@@ -1009,8 +1009,8 @@ void csa2_swa_commit(const Csa2SwaRingStateView& before_swa, const Csa2TempSwaBu
 }
 
 void csa2_swa_ring_pack(const Csa2SwaRingStateView& before_swa, Tensor& packed_out,
-                        const ExecutionView& exec) {
-    sm12x_attn::csa2::run_swa_ring_pack(before_swa, packed_out, exec);
+                        const ExecutionView& exec, std::uint32_t num_layers) {
+    sm12x_attn::csa2::run_swa_ring_pack(before_swa, packed_out, exec, num_layers);
 }
 
 void csa2_swa_ring_unpack_interleave(const Tensor& gathered_packed,
@@ -1018,10 +1018,10 @@ void csa2_swa_ring_unpack_interleave(const Tensor& gathered_packed,
                                      std::size_t unpacked_seq_stride_bytes,
                                      Tensor& unpacked_rings_out,
                                      Tensor& unpacked_offsets_out,
-                                     const ExecutionView& exec) {
+                                     const ExecutionView& exec, std::uint32_t num_layers) {
     sm12x_attn::csa2::run_swa_ring_unpack_interleave(gathered_packed, before_swa,
                                                      unpacked_seq_stride_bytes, unpacked_rings_out,
-                                                     unpacked_offsets_out, exec);
+                                                     unpacked_offsets_out, exec, num_layers);
 }
 
 void csa2_comp_kv_pack(const Csa2CompressedTrackBinding& src_track, const Csa2KvFormat& kv_format,
@@ -1040,6 +1040,19 @@ void csa2_comp_kv_build_page_table(const Tensor& seq_end_positions, std::int32_t
     sm12x_attn::csa2::run_comp_kv_build_page_table(
         seq_end_positions, compress_ratio, page_tokens, page_kv_stride, total_local_pages, cp_size,
         gathered_page_table_out, gathered_table_rows_out, exec);
+}
+
+void csa2_comp_kv_pack_sparse(const Csa2CompressedTrackBinding& src_track,
+                              const Csa2KvFormat& kv_format, std::int32_t head_dim,
+                              std::int32_t compress_ratio, const Tensor& table_rows,
+                              const Tensor& slot_ids, const Tensor& slot_counts,
+                              std::int32_t batch_size, std::int32_t width, Tensor& packed_out,
+                              Tensor& remapped_slot_ids_out, Tensor& gathered_page_table_out,
+                              Tensor& gathered_table_rows_out, const ExecutionView& exec) {
+    sm12x_attn::csa2::run_comp_kv_pack_sparse(
+        src_track, kv_format, head_dim, compress_ratio, table_rows, slot_ids, slot_counts,
+        batch_size, width, packed_out, remapped_slot_ids_out, gathered_page_table_out,
+        gathered_table_rows_out, exec);
 }
 
 std::size_t csa2_sparse_indexer_workspace_capacity_bytes(Csa2IndexerGeometry geometry,

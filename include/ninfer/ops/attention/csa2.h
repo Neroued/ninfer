@@ -379,14 +379,15 @@ void csa2_swa_commit(const Csa2SwaRingStateView& before_swa, const Csa2TempSwaBu
 //     kInvalidByteOffset in unpacked_offsets_out.
 // ============================================================================
 void csa2_swa_ring_pack(const Csa2SwaRingStateView& before_swa, Tensor& packed_out,
-                        const ExecutionView& exec);
+                        const ExecutionView& exec, std::uint32_t num_layers = 1U);
 
 void csa2_swa_ring_unpack_interleave(const Tensor& gathered_packed,
                                      const Csa2SwaRingStateView& before_swa,
                                      std::size_t unpacked_seq_stride_bytes,
                                      Tensor& unpacked_rings_out,
                                      Tensor& unpacked_offsets_out,
-                                     const ExecutionView& exec);
+                                     const ExecutionView& exec,
+                                     std::uint32_t num_layers = 1U);
 
 // ============================================================================
 // 2c. csa2_comp_kv_pack / csa2_comp_kv_build_page_table (Zero workspace, Graph-safe):
@@ -406,6 +407,25 @@ void csa2_comp_kv_build_page_table(const Tensor& seq_end_positions, std::int32_t
                                    std::int32_t total_local_pages, std::uint32_t cp_size,
                                    Tensor& gathered_page_table_out,
                                    Tensor& gathered_table_rows_out, const ExecutionView& exec);
+
+// ============================================================================
+// 2d. csa2_comp_kv_pack_sparse (Zero workspace, Graph-safe, O(top_k) in context length L):
+//     Given global Top-K selected slot IDs (slot_ids [K, W, B], slot_counts [W, B]) produced by
+//     csa2_index_topk_merge(..., filter_local_rank=false), packs locally owned compressed KV
+//     slots (codes + scales ONLY) from Zone-3 main_compressed into contiguous page-aligned U8
+//     [page_kv_stride, W * B * (K / spp)] while zero-filling remote and padding slots so a single
+//     group_all_reduce_sum(dcp_group, I32) reconstructs every selected slot bit-exactly across all
+//     DCP ranks. Also emits remapped_slot_ids_out [K, W, B], gathered_page_table_out
+//     [W * (K / spp), B], and gathered_table_rows_out [B] = {0..B-1} for zero-copy cp_size=1
+//     consumption by csa2_attention.
+// ============================================================================
+void csa2_comp_kv_pack_sparse(const Csa2CompressedTrackBinding& src_track,
+                              const Csa2KvFormat& kv_format, std::int32_t head_dim,
+                              std::int32_t compress_ratio, const Tensor& table_rows,
+                              const Tensor& slot_ids, const Tensor& slot_counts,
+                              std::int32_t batch_size, std::int32_t width, Tensor& packed_out,
+                              Tensor& remapped_slot_ids_out, Tensor& gathered_page_table_out,
+                              Tensor& gathered_table_rows_out, const ExecutionView& exec);
 
 // ============================================================================
 // 3. csa2_compress_prepare (Zero workspace, Graph-safe):

@@ -1,0 +1,63 @@
+@font-face {
+  font-family: 'Instrument Sans';
+  src: url('/fonts/instrument-sans.woff2') format('woff2');
+  font-weight: 400 600;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'IBM Plex Mono';
+  src: url('/fonts/plex-mono-400.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'IBM Plex Mono';
+  src: url('/fonts/plex-mono-500.woff2') format('woff2');
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --sans: 'Instrument Sans', system-ui, sans-serif;
+  --mono: 'IBM Plex Mono', ui-monospace, monospace;
+  --micro: 10.5px;
+  --small: 11.5px;
+  --body: 13px;
+  --heading: 15px;
+  --headline: clamp(24px, 2.1vw, 36px);
+  --axis-font: 11px 'IBM Plex Mono', monospace;
+  --unit: 4px;
+  --space: calc(2 * var(--unit));
+  --inset: clamp(13px, 1.15vw, 20px);
+  --gutter: clamp(14px, 1.8vw, 36px);
+  --gap: clamp(12px, 1.1vw, 20px);
+  --radius: 7px;
+  --control-radius: 5px;
+  --control-height: 31px;
+  --max-width: 2080px;
+  --rail: clamp(340px, 26vw, 430px);
+  --plot-height: clamp(152px, 12.2vw, 226px);
+  --bg: #f4f2eb;
+  --surface: #fffef9;
+  --plot: #fbfaf5;
+  --ink: #242521;
+  --secondary: #50524b;
+  --muted: #70736a;
+  --faint: #928f84;
+  --rule: #d6d3c7;
+  --grid: #e7e4da;
+  --decode: #126961;
+  --decode-fill: #12696126;
+  --prefill: #ba532a;
+  --prefill-fill: #ba532a23;
+  --transfer: #63559a;
+  --transfer-fill: #63559a24;
+  --ok: #2b754c;
+  --alert: #b5372c;
+  --hover: #edeae0;
+}

@@ -69,6 +69,37 @@ void reference_gelu_f64(std::span<const std::uint16_t> x, GeluMode mode,
     }
 }
 
+void reference_relu_f64(std::span<const std::uint16_t> x, std::vector<double>& out_f64) {
+    out_f64.resize(x.size());
+    for (std::size_t i = 0; i < x.size(); ++i) {
+        const double z = static_cast<double>(bf16_bits_to_float(x[i]));
+        out_f64[i]     = z < 0.0 ? 0.0 : z;
+    }
+}
+
+void reference_mean_pool_columns_f64(std::span<const std::uint16_t> source, std::int32_t rows,
+                                     std::int32_t cols, std::int32_t group_size,
+                                     std::vector<double>& out_f64) {
+    if (rows <= 0 || cols <= 0 || group_size <= 0) {
+        throw std::invalid_argument("reference_mean_pool_columns_f64: invalid geometry");
+    }
+    const std::int32_t groups = cols / group_size;
+    out_f64.resize(static_cast<std::size_t>(rows) * static_cast<std::size_t>(groups));
+    for (std::int32_t g = 0; g < groups; ++g) {
+        for (std::int32_t r = 0; r < rows; ++r) {
+            double acc = 0.0;
+            for (std::int32_t k = 0; k < group_size; ++k) {
+                const std::size_t src_idx =
+                    static_cast<std::size_t>(g * group_size + k) * static_cast<std::size_t>(rows) +
+                    static_cast<std::size_t>(r);
+                acc += static_cast<double>(bf16_bits_to_float(source[src_idx]));
+            }
+            out_f64[static_cast<std::size_t>(g) * static_cast<std::size_t>(rows) +
+                    static_cast<std::size_t>(r)] = acc / static_cast<double>(group_size);
+        }
+    }
+}
+
 void reference_logit_softcap_f64(std::span<const double> x, float softcap,
                                  std::vector<double>& out_f64) {
     out_f64.resize(x.size());
@@ -533,6 +564,37 @@ std::vector<std::uint16_t> reference_vision_unfold_3x3_u16(
         out_base += static_cast<std::size_t>(oh_n) * static_cast<std::size_t>(ow_n);
     }
     return out;
+}
+
+void reference_conv1d_f64(std::span<const double> input, std::span<const double> weight,
+                          std::span<const double> bias, std::int32_t c_in, std::int32_t t_in,
+                          std::int32_t k_size, std::int32_t c_out, const Conv1dOptions& opts,
+                          std::vector<double>& out_f64) {
+    const std::int32_t eff_k = opts.dilation * (k_size - 1) + 1;
+    const std::int32_t t_out = (t_in + opts.pad_left + opts.pad_right - eff_k) / opts.stride + 1;
+    out_f64.assign(static_cast<std::size_t>(c_out) * static_cast<std::size_t>(t_out), 0.0);
+    for (std::int32_t t = 0; t < t_out; ++t) {
+        const std::int32_t t_base = t * opts.stride - opts.pad_left;
+        for (std::int32_t oc = 0; oc < c_out; ++oc) {
+            double acc = bias.empty() ? 0.0 : bias[static_cast<std::size_t>(oc)];
+            const std::size_t w_oc =
+                static_cast<std::size_t>(oc) * static_cast<std::size_t>(c_in) *
+                static_cast<std::size_t>(k_size);
+            for (std::int32_t k = 0; k < k_size; ++k) {
+                const std::int32_t ti = t_base + k * opts.dilation;
+                if (ti < 0 || ti >= t_in) { continue; }
+                const std::size_t x_col =
+                    static_cast<std::size_t>(ti) * static_cast<std::size_t>(c_in);
+                for (std::int32_t ic = 0; ic < c_in; ++ic) {
+                    acc += input[x_col + static_cast<std::size_t>(ic)] *
+                           weight[w_oc + static_cast<std::size_t>(ic) * k_size +
+                                  static_cast<std::size_t>(k)];
+                }
+            }
+            out_f64[static_cast<std::size_t>(t) * static_cast<std::size_t>(c_out) +
+                    static_cast<std::size_t>(oc)] = acc;
+        }
+    }
 }
 
 } // namespace ninfer::ops::common

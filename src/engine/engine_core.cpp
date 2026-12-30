@@ -1442,14 +1442,17 @@ void EngineCore::Impl::handle_committed_flight(const InFlightStep& flight, std::
 
                 stats.committed_decode_tokens += committed_tokens.size();
                 rec.committed_decode_tokens += static_cast<std::uint32_t>(committed_tokens.size());
-                if (!committed_tokens.empty()) {
-                    if (req.first_token_ns == 0U) req.first_token_ns = now_ns;
+                if (!committed_tokens.empty() || !so.input_hidden_bf16.empty()) {
+                    if (!committed_tokens.empty() && req.first_token_ns == 0U) {
+                        req.first_token_ns = now_ns;
+                    }
                     RequestDeltaEvent ev;
-                    ev.request_id     = req.id;
-                    ev.prompt_tokens = req.prompt_len;
+                    ev.request_id           = req.id;
+                    ev.prompt_tokens        = req.prompt_len;
                     ev.new_tokens           = std::move(committed_tokens);
                     ev.cached_prompt_tokens = req.cached_prompt_tokens;
-                    ev.token_logprobs = std::move(committed_logprobs);
+                    ev.token_logprobs       = std::move(committed_logprobs);
+                    ev.input_hidden_bf16    = std::move(so.input_hidden_bf16);
                     events.push_back(std::move(ev));
                 }
 
@@ -1623,6 +1626,8 @@ bool EngineCore::Impl::prepare_and_launch_envelope(model::CollectiveEnvelope env
                     }
                 }
                 w.lora_id = req.lora_id;
+                w.capture_hidden_state =
+                    req.capture_hidden_states && (w.kind == model::SequenceWorkKind::Decode);
 
                 // E10: Reserve strictly through this step's write frontier (not full 1M prompt)!
                 std::uint32_t horizon_tokens = w.token_offset + w.token_count;
@@ -2325,7 +2330,8 @@ bool EngineCore::Impl::try_submit_next_step(std::uint64_t now_ns, bool* out_pure
                     // so discarding k+1 cannot double-count surviving rows' token_counts_dev.
                     if (w.sampling.presence_penalty != 0.0f ||
                         w.sampling.frequency_penalty != 0.0f ||
-                        w.sampling.repetition_penalty != 1.0f) {
+                        w.sampling.repetition_penalty != 1.0f ||
+                        w.capture_hidden_state) {
                         return false;
                     }
                 }
@@ -2785,8 +2791,9 @@ model::RequestId EngineCore::submit(RequestSpec spec) {
     }
     rec.max_output_tokens = spec.max_output_tokens;
     rec.sampling          = std::move(spec.sampling);
-    rec.lora_id           = spec.lora_id;
-    rec.imported_from_pd   = spec.imported_from_pd;
+    rec.lora_id               = spec.lora_id;
+    rec.capture_hidden_states = spec.capture_hidden_states;
+    rec.imported_from_pd      = spec.imported_from_pd;
     rec.pd_imported_tokens = spec.pd_imported_tokens;
     rec.pd_first_token     = spec.pd_first_token;
     rec.phase             = RequestPhase::Queued;
@@ -2848,6 +2855,7 @@ model::RequestId EngineCore::adopt_imported_sequence(RequestSpec spec,
     rec.max_output_tokens         = spec.max_output_tokens;
     rec.sampling                  = std::move(spec.sampling);
     rec.lora_id                   = spec.lora_id;
+    rec.capture_hidden_states     = spec.capture_hidden_states;
     rec.imported_from_pd          = true;
     rec.pd_imported_tokens        = rec.prompt_len;
     rec.pd_first_token            = spec.pd_first_token;

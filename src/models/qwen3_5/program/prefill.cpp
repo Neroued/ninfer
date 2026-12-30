@@ -426,6 +426,20 @@ StepSubmitStatus Qwen35StepExecutor::execute_ragged(const GpuStepContext& ctx,
                                      exec);
                 }
             }
+            bool any_capture_hidden = false;
+            for (const auto& w : cmd.work) {
+                if (w.capture_hidden_state) {
+                    any_capture_hidden = true;
+                    break;
+                }
+            }
+            if (any_capture_hidden && cmd.flight_slot < st.slot_hidden_capture_pinned.size()) {
+                const std::size_t h_bytes = static_cast<std::size_t>(B_out) *
+                                            static_cast<std::size_t>(H) * sizeof(std::uint16_t);
+                copy_bytes_async(
+                    st.slot_hidden_capture_pinned[cmd.flight_slot].span().subspan(0, h_bytes),
+                    samp_h.const_memory_span().subspan(0, h_bytes), exec);
+            }
         }
     };
 

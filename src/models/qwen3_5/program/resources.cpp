@@ -169,6 +169,7 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     // 2. Load Zone 1 weights via ParallelWeightLoader.
     Qwen35LoadOptions lopts{};
     lopts.load_vision         = vision_active;
+    lopts.load_audio          = vision_active && model_cfg.audio.has_value();
     lopts.load_mtp            = enable_mtp;
     lopts.load_dflash         = enable_dflash;
     lopts.load_proposal       = dedicated;
@@ -337,18 +338,24 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
     // Capture rows remain live across the asynchronous grammar decision, one per request.
     const auto slot_bytes = meta_layout.total_bytes +
                             static_cast<std::size_t>(max_b) * sizeof(model::SpecCaptureTarget);
+    const std::size_t hidden_capture_bytes = align_up(
+        static_cast<std::size_t>(max_b) * static_cast<std::size_t>(model_cfg.text.hidden_size) *
+            sizeof(std::uint16_t),
+        256U);
     slot_meta_pinned.reserve(max_flight_slots);
     slot_decision_pinned.reserve(max_flight_slots);
     slot_draft_readback_pinned.reserve(max_flight_slots);
+    slot_hidden_capture_pinned.reserve(max_flight_slots);
     proposal_ready_events.reserve(max_flight_slots);
     for (std::uint32_t i = 0; i < max_flight_slots; ++i) {
         slot_meta_pinned.emplace_back(slot_bytes);
         slot_decision_pinned.emplace_back(meta_layout.decision_bytes);
         slot_draft_readback_pinned.emplace_back(draft_readback_bytes);
+        slot_hidden_capture_pinned.emplace_back(hidden_capture_bytes);
         proposal_ready_events.emplace_back(dev_ctx);
         mem_planner->record_host_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
                                        slot_bytes + meta_layout.decision_bytes +
-                                           draft_readback_bytes);
+                                           draft_readback_bytes + hidden_capture_bytes);
     }
 
     const bool has_mtp_weights    = (enable_mtp && weights.mtp.loaded);
@@ -452,6 +459,16 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         vision_encoder = std::make_unique<qwen::vision::QwenVisionEncoder>(
             *model_cfg.vision, std::move(*weights.vision));
     }
+    if (weights.audio.has_value() && model_cfg.audio.has_value()) {
+        audio_encoder = std::make_unique<qwen::audio::WhisperAudioEncoder>(
+            *model_cfg.audio, std::move(*weights.audio));
+    }
+    if (model_cfg.tts.has_value() && config.rank == 0U) {
+        audio_synthesizer = std::make_unique<qwen::tts::MiniCpmSpeechSynthesizer>(
+            reader, *model_cfg.tts, config.device_id);
+        mem_planner->record_device_alloc(MemoryAllocCategory::Zone1Weights,
+                                         audio_synthesizer->device_weight_bytes());
+    }
 
     // The text trunk, draft history and sampling reuse storage above the live outputs.
     {
@@ -501,10 +518,20 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         const std::size_t bytes_per_feature =
             static_cast<std::size_t>(model_cfg.text.hidden_size) * 2U;
         const std::uint64_t pm =
-            static_cast<std::uint64_t>(vcfg_m.patch_size) * vcfg_m.spatial_merge_size;
+            static_cast<std::uint64_t>(vcfg_m.patch_size) * vcfg_m.spatial_align();
         const std::uint64_t px_per_feat = std::max<std::uint64_t>(1ULL, pm * pm);
-        const std::uint32_t model_max_unit_features = static_cast<std::uint32_t>(
-            std::max<std::uint64_t>(1ULL, model_cfg.vision_preprocessor.image_max_pixels / px_per_feat));
+        const std::uint64_t vit_max_pixels =
+            (vcfg_m.kind == qwen::vision::VisionKind::MiniCpmV4_7)
+                ? (static_cast<std::uint64_t>(model_cfg.vision_preprocessor.scale_resolution) + pm) *
+                      static_cast<std::uint64_t>(model_cfg.vision_preprocessor.scale_resolution)
+                : model_cfg.vision_preprocessor.image_max_pixels;
+        const std::uint32_t max_vit_unit_features =
+            static_cast<std::uint32_t>(std::max<std::uint64_t>(1ULL, vit_max_pixels / px_per_feat));
+        std::uint32_t model_max_unit_features = max_vit_unit_features;
+        if (audio_encoder != nullptr && model_cfg.audio.has_value()) {
+            model_max_unit_features =
+                std::max(model_max_unit_features, model_cfg.audio->max_segment_tokens());
+        }
 
         vision::VisionPoolPlanInputs vpin{};
         vpin.llm_workspace_bytes     = llm_ws_bytes;
@@ -518,11 +545,23 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
         vpin.max_prefill_tokens      = config.max_prefill_tokens;
 
         auto query_vis_ws = [&](std::uint32_t f) -> std::size_t {
+            const std::uint32_t vit_f = std::min(f, max_vit_unit_features);
             SizingArena sizing;
             (void)sizing.alloc_tensor(DType::BF16, {hidden, max_tok});
-            (void)sizing.alloc_tensor(DType::BF16, {hidden, static_cast<int>(f)});
-            (void)sizing.alloc_bytes(vision_encoder->workspace_bytes(f));
-            return sizing.peak_bytes(256U);
+            (void)sizing.alloc_tensor(DType::BF16, {hidden, static_cast<int>(vit_f)});
+            (void)sizing.alloc_bytes(vision_encoder->workspace_bytes(vit_f));
+            std::size_t peak = sizing.peak_bytes(256U);
+            if (audio_encoder != nullptr && model_cfg.audio.has_value()) {
+                const std::int32_t mel_frames = std::min<std::int32_t>(
+                    3000, static_cast<std::int32_t>(f) *
+                              static_cast<std::int32_t>(model_cfg.audio->pool_step) * 2);
+                SizingArena asizing;
+                (void)asizing.alloc_tensor(DType::BF16, {hidden, max_tok});
+                (void)asizing.alloc_tensor(DType::BF16, {hidden, static_cast<int>(f)});
+                (void)asizing.alloc_bytes(audio_encoder->workspace_bytes(mel_frames));
+                peak = std::max(peak, asizing.peak_bytes(256U));
+            }
+            return peak;
         };
         vision_pool_plan  = vision::plan_vision_pool_capacity(vpin, query_vis_ws);
         if (vision_pool_plan.output_bytes)
@@ -534,14 +573,26 @@ Qwen35InstanceState::Qwen35InstanceState(model::ModelLoadOptions opt)
                                            vision_pool_plan.pool_blocks},
             vision_output_dev.span());
 
-        const std::uint32_t m2 = vcfg_m.spatial_merge_size * vcfg_m.spatial_merge_size;
+        const std::uint32_t m2 = static_cast<std::uint32_t>(vcfg_m.raw_patches_per_token());
         const auto init_stage_feats = std::clamp(vision_pool_plan.max_unit_features, 1U, 1024U);
-        const auto vision_slot_bytes = vision_encoder->staging_bytes(init_stage_feats * m2, 1U);
+        std::size_t vision_slot_bytes = vision_encoder->staging_bytes(init_stage_feats * m2, 1U);
+        if (audio_encoder != nullptr) {
+            vision_slot_bytes =
+                std::max(vision_slot_bytes, audio_encoder->staging_bytes(3000));
+        }
         vision_staging_ring.emplace(dev_ctx, vision_slot_bytes);
         mem_planner->record_host_alloc(MemoryAllocCategory::Zone2AuxAndMeta,
                                        qwen::vision::VisionStagingRing::kSlots * vision_slot_bytes);
 
-        ws_bytes = align_up(std::max(llm_ws_bytes, vision_pool_plan.workspace_bytes), 256U);
+        std::size_t multimodal_ws = vision_pool_plan.workspace_bytes;
+        if (audio_encoder != nullptr) {
+            SizingArena asizing;
+            (void)asizing.alloc_tensor(DType::BF16, {hidden, max_tok});
+            (void)asizing.alloc_tensor(DType::BF16, {hidden, 300});
+            (void)asizing.alloc_bytes(audio_encoder->workspace_bytes(3000));
+            multimodal_ws = std::max(multimodal_ws, asizing.peak_bytes(256U));
+        }
+        ws_bytes = align_up(std::max(llm_ws_bytes, multimodal_ws), 256U);
     }
 
     ws_dev   = DeviceBuffer(config.device_id, ws_bytes);

@@ -138,8 +138,15 @@ def main(argv=None):
     )
     parser.add_argument(
         "--components",
-        help="comma-separated text,vision,mtp,dflash,dflash2,dspark or standalone ngram_table "
+        help="comma-separated text,vision,audio,tts,mtp,dflash,dflash2,dspark or standalone ngram_table "
              "(default: text, or text,vision,dspark for DeepSeek V4.1)",
+    )
+    parser.add_argument(
+        "--voice",
+        action="append",
+        default=[],
+        metavar="NAME=WAV",
+        help="override reference voice WAV(s) embedded into the tts component",
     )
     parser.add_argument(
         "--resource",
@@ -222,6 +229,7 @@ def main(argv=None):
     if "base" in paths:
         raise ValueError("select the base source with --model")
     overrides = _pairs(args.resource, "resource")
+    voices = _pairs(args.voice, "voice")
     if args.chat_template is not None:
         if "chat_template.jinja" in overrides:
             parser.error("provide only one chat_template.jinja override")
@@ -266,6 +274,7 @@ def main(argv=None):
                 deepseek_v41.ARCH: deepseek_v41.build_model,
                 "Glm5NextForCausalLM": build_glm5next,
                 "Glm5NextForConditionalGeneration": build_glm5next,
+                "MiniCPMO": build_qwen3_5,
                 "Qwen3_5ForCausalLM": build_qwen3_5,
                 "Qwen3_5ForConditionalGeneration": build_qwen3_5,
                 "Qwen3_5MoeForCausalLM": build_qwen3_5,
@@ -280,12 +289,14 @@ def main(argv=None):
             if len(architectures) != 1 or architectures[0] not in adapters:
                 raise ValueError(f"unsupported source architectures: {architectures!r}")
             build_model = adapters[architectures[0]]
-            model = build_model(
-                base,
-                components=components,
-                companions=companions,
-                resource_overrides=overrides,
-            )
+            build_kwargs = {
+                "components": components,
+                "companions": companions,
+                "resource_overrides": overrides,
+            }
+            if voices:
+                build_kwargs["voice_overrides"] = voices
+            model = build_model(base, **build_kwargs)
         recipe = Recipe(model)
         _function(args.recipe, RECIPES)(model, recipe, sources)
         if args.proposal and "proposal" not in model.components["text"]:

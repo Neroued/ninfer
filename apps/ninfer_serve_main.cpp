@@ -661,6 +661,14 @@ int main(int argc, char** argv) {
         if (dcfg.rank0_options.enable_vision) {
             cfg.multimodal_hook = ninfer::runtime::build_multimodal_hook(*local_inst);
         }
+        if (local_inst->audio_synthesizer() != nullptr) {
+            cfg.audio_synthesizer = local_inst->audio_synthesizer();
+            cfg.tts_bos_token_id  = desc.tts_bos_token_id;
+            cfg.tts_eos_token_id  = desc.tts_eos_token_id;
+            ninfer::log::info("model", "Native audio output enabled (default_voice=" +
+                                           desc.default_audio_voice + ", voices=" +
+                                           std::to_string(desc.audio_voices.size()) + ")");
+        }
         ninfer::runtime::populate_serving_frontend_bootstrap(desc, cfg);
         cfg.frontend_bootstrap.default_chat_template_kwargs_json =
             fe_opts.default_chat_template_kwargs_json;

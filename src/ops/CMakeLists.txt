@@ -2,6 +2,7 @@
 add_library(ninfer_ops_common STATIC
   common/linear/operands.cpp
   common/base/operands.cpp
+  common/base/vocoder_operands.cpp
   common/attention/operands.cpp
   common/attention/indexer_operands.cpp
   common/attention/qsa_operands.cpp

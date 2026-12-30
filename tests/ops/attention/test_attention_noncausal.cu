@@ -52,7 +52,7 @@ void d2h_sync(void* dst, const void* src, std::size_t bytes) {
 void run_packed_case(const DeviceContext& dev, AttentionHeadGeometry g,
                      const std::vector<std::int32_t>& seg_lens, bool uniform, bool causal,
                      bool with_lse, bool with_modifiers, std::uint64_t seed,
-                     bool replay = false) {
+                     bool replay = false, std::int32_t causal_block_size = 0) {
     const auto exec = dev.compute_view();
     std::vector<std::int32_t> cu{0};
     for (auto l : seg_lens) { cu.push_back(cu.back() + l); }
@@ -77,6 +77,8 @@ void run_packed_case(const DeviceContext& dev, AttentionHeadGeometry g,
 
     AttentionMathOptions opts{};
     ReferenceAttentionModifiers rmods{};
+    opts.causal_block_size  = causal_block_size;
+    rmods.causal_block_size = causal_block_size;
     DeviceBuffer dlse_buf, dsink_buf, dgate_buf;
     Tensor dlse, dsink, dgate;
     std::vector<double> hsinks_d;
@@ -220,4 +222,14 @@ TEST_CASE("ViT non-causal attention matches FP64 for full images and packed segm
         run_packed_case(dev, geometry, {tokens}, false, false, false, false, 200 + tokens);
     }
     run_packed_case(dev, geometry, {576, 1024, 2304}, false, false, false, false, 201, true);
+}
+
+TEST_CASE("block-causal attention matches FP64 for Whisper audio chunks and packed segments") {
+    DeviceContext dev(0);
+    // Whisper-medium: D=64, H=16, chunk_size=50 frames (1.0s), non-multiple T=301 (6.02s).
+    run_packed_case(dev, {64, 16, 16}, {301}, false, false, true, false, 301, false, 50);
+    // Packed multi-segment block-causal with CUDA Graph replay.
+    run_packed_case(dev, {64, 16, 16}, {49, 123, 50}, false, false, false, false, 302, true, 50);
+    // Block size 1 must equal exact causal attention on D=128 GQA.
+    run_packed_case(dev, {128, 16, 4}, {73}, false, false, true, false, 303, false, 1);
 }

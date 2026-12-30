@@ -113,7 +113,8 @@ VisionPrefillArtifacts Qwen35StepExecutor::prepare_vision_and_mrope(
                 if (!st.vision_encoder) throw std::runtime_error("Vision producer unavailable");
                 qwen::vision::encode_slices(slices, all_vis_feats, st.vision_store,
                                             *st.vision_encoder, *st.vision_output_pool,
-                                            *st.vision_staging_ring, ws, exec);
+                                            *st.vision_staging_ring, ws, exec,
+                                            st.audio_encoder.get());
             }
             // Only the producer's PCP slice has a valid TP root. Populate all PCP roots first.
             if (rid.pcp.rank == 0U) {

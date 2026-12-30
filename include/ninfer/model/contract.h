@@ -63,14 +63,16 @@ struct SamplingConfig {
 };
 
 struct MultimodalSliceRef {
-    std::uint64_t media_handle   = 0;
-    Hash128 cache_key{};             // Content+modality+options+temporal key for Stage-0 VisionOutputPool
-    std::uint32_t temporal_index = 0; // Frame-pair index inside multi-frame video item
-    std::uint32_t token_position = 0;
-    std::uint32_t token_count    = 0;
-    std::uint32_t grid_t         = 0;
-    std::uint32_t grid_h         = 0;
-    std::uint32_t grid_w         = 0;
+    std::uint64_t media_handle    = 0;
+    Hash128 cache_key{};               // Content+modality+options+temporal key for Stage-0 VisionOutputPool
+    std::uint32_t temporal_index  = 0; // Frame-pair / slice / audio-segment index inside media item
+    std::uint32_t token_position  = 0;
+    std::uint32_t token_count     = 0;
+    std::uint32_t grid_t          = 0;
+    std::uint32_t grid_h          = 0;
+    std::uint32_t grid_w          = 0;
+    std::uint32_t unit_offset     = 0; // Sub-slice start within underlying unit (for chunked audio)
+    std::uint32_t unit_token_count = 0; // Full unit feature count when > 0 (0 => equals token_count)
 
     [[nodiscard]] Hash128 unit_key() const noexcept {
         return cache_key == Hash128{} ? Hash128{media_handle, temporal_index} : cache_key;
@@ -169,6 +171,7 @@ struct SequenceStepWork {
     std::uint32_t dspark_swa_valid_floor  = 0;
     bool require_exact_swa                = false;
     bool is_kv_readonly_replay            = false;
+    bool capture_hidden_state             = false;
     TailImageMask tail_image_mask{};
     std::uint64_t bridge_arena_offset = context::kInvalidByteOffset;
 
@@ -307,6 +310,8 @@ struct SequenceStepOutput {
     std::optional<float> target_top1_prob;
     // Per-generated-token exact tau=1.0 logprobs (1-to-1 with generated_tokens when return_logprobs=true).
     std::vector<TokenLogprob> token_logprobs{};
+    // Optional post-final_norm BF16 hidden vector [hidden_size] for the input token of a decode step.
+    std::vector<std::uint16_t> input_hidden_bf16{};
 };
 
 struct StepOutcome {

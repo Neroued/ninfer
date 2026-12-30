@@ -309,4 +309,227 @@ TEST_CASE("Vision cache identity follows file bytes and preprocessing options") 
     CHECK(cache.stats().misses == 3);
 }
 
+TEST_CASE("MiniCPM-V 4.7 Vision slicing, prompt expansion, encoder batch, and Canvas M-RoPE") {
+    using namespace ninfer::models::qwen::vision;
+
+    VisionConfig cfg{};
+    cfg.depth                    = 27;
+    cfg.hidden_size              = 1152;
+    cfg.intermediate_size        = 4304;
+    cfg.num_heads                = 16;
+    cfg.patch_size               = 14;
+    cfg.temporal_patch_size      = 1;
+    cfg.spatial_merge_size       = 2;
+    cfg.num_position_embeddings  = 4900;
+    cfg.position_grid_side       = 70;
+    cfg.output_hidden_size       = 2048;
+    cfg.kind                     = VisionKind::MiniCpmV4_7;
+    cfg.insert_layer_id          = 6;
+    cfg.window_kernel_size       = 2;
+    cfg.window_intermediate_size = 17216;
+    cfg.padded_patch_width       = 640;
+    cfg.scale_resolution         = 448;
+    cfg.max_slice_nums           = 9;
+    cfg.use_image_id             = true;
+
+    CHECK(cfg.patch_width() == 640);
+    CHECK(cfg.raw_patches_per_token() == 16);
+    CHECK(cfg.spatial_align() == 4);
+
+    // Build a synthetic 2x2 sliced image item (thumb 32x32 -> 64 tokens, 4 slices of 32x32 -> 64 each)
+    PreparedVisionItem sliced{};
+    sliced.modality           = MediaModality::Image;
+    sliced.slice_rows         = 2;
+    sliced.slice_cols         = 2;
+    sliced.sub_grids          = {{1, 32, 32}, {1, 32, 32}, {1, 32, 32}, {1, 32, 32}, {1, 32, 32}};
+    sliced.grid               = {5, 32, 32};
+    sliced.patch_count        = 5U * 1024U;
+    sliced.feature_count      = 5U * 64U;
+    sliced.features_per_patch = 640;
+    sliced.patches_bf16.assign(static_cast<std::size_t>(sliced.patch_count) * 640U, 0x3C00U);
+
+    // Verify build_unit_encoder_batch for unit 2 (slice 1)
+    const auto vb = build_unit_encoder_batch(sliced, 2U, cfg);
+    CHECK(vb.patches == 1024U);
+    CHECK(vb.features == 64U);
+    CHECK(vb.cu_seqlens == std::vector<std::int32_t>{0, 1024});
+    CHECK(vb.downsampled_cu_seqlens == std::vector<std::int32_t>{0, 256});
+    REQUIRE(vb.position_indices.size() == 1024U);
+    REQUIRE(vb.window_index.size() == 1024U);
+    REQUIRE(vb.resampler_index.size() == 256U);
+    CHECK(vb.position_indices.front() == 0);
+    CHECK(vb.window_index[0] == 0);
+    CHECK(vb.window_index[1] == 1);
+    CHECK(vb.window_index[2] == 32);
+    CHECK(vb.window_index[3] == 33);
+    CHECK(vb.resampler_index[0] == 0);
+    CHECK(vb.resampler_index[1] == 1);
+    CHECK(vb.resampler_index[2] == 16);
+    CHECK(vb.resampler_index[3] == 17);
+
+    // Verify locate_media + expand_vision_prompt for MiniCPM (<image>./</image>)
+    VisionPreprocessorOptions opts{};
+    const std::string rendered = "Hi (<image>./</image>) bye";
+    const ninfer::model::MediaInput media_in{"image", "mem://img", {}};
+    ninfer::model::MultimodalExpandInput exp_in{};
+    exp_in.rendered_prompt = rendered;
+    exp_in.media           = std::span(&media_in, 1);
+    const auto pads        = locate_media(exp_in);
+    REQUIRE(pads.size() == 1U);
+    CHECK_FALSE(pads[0].is_video);
+    const auto vp = expand_vision_prompt(exp_in, pads, std::span(&sliced, 1), &cfg, &opts);
+    REQUIRE(vp.units.size() == 5U);
+    CHECK(vp.text ==
+          "Hi <image_id>0</image_id><image><unk></image>"
+          "<slice><unk></slice><slice><unk></slice>\n"
+          "<slice><unk></slice><slice><unk></slice> bye");
+
+    // Verify Canvas M-RoPE positions match between token-aware and run-only variants
+    std::string vocab;
+    int next_cp = 256;
+    for (int b = 0; b < 256; ++b) {
+        const bool vis = (b >= 33 && b <= 126) || (b >= 161 && b <= 172) || (b >= 174 && b <= 255);
+        const int cp   = vis ? b : next_cp++;
+        std::string utf8;
+        if (cp < 0x80) {
+            utf8.push_back(static_cast<char>(cp));
+        } else {
+            utf8.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            utf8.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+        std::string escaped;
+        for (char ch : utf8) {
+            if (ch == '"' || ch == '\\') { escaped.push_back('\\'); }
+            escaped.push_back(ch);
+        }
+        if (b > 0) { vocab += ','; }
+        vocab += '"' + escaped + "\":" + std::to_string(b);
+    }
+    const auto make_added = [](int id, std::string_view content) {
+        return std::string(R"({"id":)") + std::to_string(id) + R"(,"content":")" +
+               std::string(content) +
+               R"(","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true})";
+    };
+    const std::string added =
+        "[" + make_added(256, "<image>") + "," + make_added(257, "</image>") + "," +
+        make_added(258, "<slice>") + "," + make_added(259, "</slice>") + "," +
+        make_added(260, "<unk>") + "," + make_added(261, "<image_id>") + "," +
+        make_added(262, "</image_id>") + "]";
+    const std::string tok_json =
+        R"({"normalizer":null,"added_tokens":)" + added +
+        R"(,"model":{"type":"BPE","vocab":{)" + vocab +
+        R"(,"<image>":256,"</image>":257,"<slice>":258,"</slice>":259,"<unk>":260,"<image_id>":261,"</image_id>":262},"merges":[]},)"
+        R"("pre_tokenizer":{"type":"Sequence","pretokenizers":[)"
+        R"({"type":"Split","pattern":{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},"behavior":"Isolated","invert":false},)"
+        R"({"type":"ByteLevel","add_prefix_space":false,"use_regex":false}]},)"
+        R"("decoder":{"type":"ByteLevel"}})";
+    const ninfer::text::Tokenizer tok({tok_json, "{}"});
+
+    // Build expanded token sequence: "a" + <image>64x<unk></image> + 2x2 slices (with \n) + "b"
+    std::vector<ninfer::TokenId> ids = {static_cast<ninfer::TokenId>('a'), 256};
+    std::vector<MediaTokenRun> runs;
+    runs.push_back({static_cast<std::uint32_t>(ids.size()), 64U, 0U, 0U});
+    ids.insert(ids.end(), 64, 260);
+    ids.push_back(257); // </image>
+    for (int r = 0; r < 2; ++r) {
+        if (r > 0) { ids.push_back(static_cast<ninfer::TokenId>('\n')); }
+        for (int c = 0; c < 2; ++c) {
+            ids.push_back(258); // <slice>
+            runs.push_back({static_cast<std::uint32_t>(ids.size()), 64U, 0U,
+                            static_cast<std::uint32_t>(1 + r * 2 + c)});
+            ids.insert(ids.end(), 64, 260);
+            ids.push_back(259); // </slice>
+        }
+    }
+    ids.push_back(static_cast<ninfer::TokenId>('b'));
+
+    const auto m_tok =
+        compute_canvas_mrope_positions(ids, std::span(&sliced, 1), runs, tok, cfg, opts);
+    const auto m_run = compute_canvas_mrope_positions_from_runs(
+        static_cast<std::uint32_t>(ids.size()), std::span(&sliced, 1), runs, cfg);
+    CHECK(m_tok.positions == m_run.positions);
+    CHECK(m_tok.rope_delta == m_run.rope_delta);
+    const std::size_t L = ids.size();
+    // "a" at 0 has (0, 0, 0); <image> at 1 has (base=1, halo_lo=0, halo_lo=0)
+    CHECK(m_tok.positions[0] == 0);
+    CHECK(m_tok.positions[1] == 1);
+    CHECK(m_tok.positions[L + 1] == 0);
+    CHECK(m_tok.positions[2 * L + 1] == 0);
+    // Canvas is 16x16 (2x2 slices of 8x8), so </image> at index 66 gets (1, 1+16, 1+16) = (1, 17, 17)
+    CHECK(m_tok.positions[66] == 1);
+    CHECK(m_tok.positions[L + 66] == 17);
+    CHECK(m_tok.positions[2 * L + 66] == 17);
+    // Trailing "b" at L-1 gets base + max(16, 16) + 1 = 18
+    CHECK(m_tok.positions[L - 1] == 18);
+    CHECK(m_tok.positions[L + L - 1] == 18);
+    CHECK(m_tok.positions[2 * L + L - 1] == 18);
+
+    // 4. Standalone Audio and interleaved Video+Audio prompt expansion
+    {
+        VisionPreprocessorOptions aopts = opts;
+        aopts.enable_audio              = true;
+        aopts.audio_stream_input        = true;
+        aopts.audio_chunk_tokens        = 10;
+
+        PreparedVisionItem audio_item{};
+        audio_item.modality      = MediaModality::Audio;
+        audio_item.feature_count = 25;
+        audio_item.audio_segments.push_back({0U, 40'000U, 250, 25U});
+
+        ninfer::model::MediaInput a_in{"audio", "data:audio/wav;base64,AA=="};
+        ninfer::model::MultimodalExpandInput ein{};
+        ein.rendered_prompt = "Listen: (<audio>./</audio>) done";
+        ein.media           = std::span(&a_in, 1);
+        const auto apads    = locate_media(ein);
+        REQUIRE(apads.size() == 1U);
+        CHECK(apads[0].is_audio);
+        CHECK_FALSE(apads[0].is_video);
+
+        const auto aprompt =
+            expand_vision_prompt(ein, apads, std::span(&audio_item, 1), &cfg, &aopts);
+        // 25 tokens -> 3 chunks: 10 + 10 + 5, all referencing unit 0 with offsets 0, 10, 20.
+        REQUIRE(aprompt.units.size() == 3U);
+        CHECK(aprompt.units[0].is_audio);
+        CHECK(aprompt.units[0].unit_offset == 0U);
+        CHECK(aprompt.units[0].slice_tokens == 10U);
+        CHECK(aprompt.units[0].unit_tokens == 25U);
+        CHECK(aprompt.units[1].unit_offset == 10U);
+        CHECK(aprompt.units[1].slice_tokens == 10U);
+        CHECK(aprompt.units[2].unit_offset == 20U);
+        CHECK(aprompt.units[2].slice_tokens == 5U);
+        CHECK(aprompt.text ==
+              "Listen: <|audio_start|><unk><|audio_end|><|audio_start|><unk><|audio_end|>"
+              "<|audio_start|><unk><|audio_end|> done");
+
+        // Interleaved Video (2 frames) + Audio (2 chunks of 10)
+        PreparedVisionItem omni_vid{};
+        omni_vid.modality = MediaModality::Video;
+        omni_vid.grid     = {2, 32, 32};
+        omni_vid.sub_grids = {{1, 32, 32}, {1, 32, 32}};
+        omni_vid.audio_segments.push_back({0U, 32'000U, 200, 20U});
+
+        ninfer::model::MediaInput v_in{"video", "data:video/mp4;base64,AA=="};
+        ninfer::model::MultimodalExpandInput vein{};
+        vein.rendered_prompt = "(<video>./</video>)";
+        vein.media           = std::span(&v_in, 1);
+        const auto vpads     = locate_media(vein);
+        const auto vprompt =
+            expand_vision_prompt(vein, vpads, std::span(&omni_vid, 1), &cfg, &aopts);
+        REQUIRE(vprompt.units.size() == 4U);
+        CHECK_FALSE(vprompt.units[0].is_audio);
+        CHECK(vprompt.units[0].temporal_index == 0U);
+        CHECK(vprompt.units[1].is_audio);
+        CHECK(vprompt.units[1].temporal_index == 2U); // Audio segment 0 sits after 2 video frames
+        CHECK(vprompt.units[1].unit_offset == 0U);
+        CHECK_FALSE(vprompt.units[2].is_audio);
+        CHECK(vprompt.units[2].temporal_index == 1U);
+        CHECK(vprompt.units[3].is_audio);
+        CHECK(vprompt.units[3].temporal_index == 2U);
+        CHECK(vprompt.units[3].unit_offset == 10U);
+        CHECK(vprompt.text ==
+              "<image><unk></image><|audio_start|><unk><|audio_end|>"
+              "<image><unk></image><|audio_start|><unk><|audio_end|>");
+    }
+}
+
 } // namespace

@@ -135,6 +135,52 @@ def qwen3_6_35b_a3b(model, recipe, sources):
         _assign(recipe, name, format)
 
 
+def minicpm_o_5_5(model, recipe, sources):
+    """MiniCPM-o 5.5 (Qwen3.5 MoE 35B-A3B text + MiniCPMV4_7 Vision + Whisper Audio) for 32 GiB GPUs."""
+    if "num_experts" not in model.config:
+        raise ValueError("minicpm_o_5_5 requires Qwen3.5 MoE mathematics")
+    recipe.provenance.update(
+        mapping="minicpm_o_5_5_v2",
+        vocab_padding="zero_padded_to_248320",
+        vision_patch_padding="zero_padded_k588_to_k640",
+        audio_precision="bf16_lossless",
+    )
+    _assign(recipe, "text/token_embedding", Q8)
+    _assign(recipe, "text/output_head", Q6)
+    for name, parameter in model.parameters.items():
+        if not parameter.projection:
+            continue
+        if name.startswith("vision/"):
+            if name == "vision/vit_merger/fc1":
+                _assign(recipe, name, Q4)
+            elif name == "vision/vit_merger/fc2":
+                _assign(recipe, name, Q5)
+            elif name == "vision/merger/fc2":
+                _assign(recipe, name, Q8)
+            # Keep patch_embedding, 27 SigLIP encoder layers, vit_merger attention, and
+            # merger/fc1 in lossless BF16 (~0.9994 cosine vs FP32 for +0.55 GiB VRAM).
+            continue
+        if not name.startswith("text/layers/"):
+            continue
+        if name.endswith(
+            (
+                "/gdn/a_projection",
+                "/gdn/b_projection",
+                "/moe/router",
+                "/moe/shared_score",
+            )
+        ):
+            continue
+        if "/moe/experts/" in name:
+            layer = int(name.split("/")[2])
+            format = (
+                (Q6 if layer in (34, 38, 39) else Q5) if name.endswith("/down") else Q4
+            )
+        else:
+            format = Q8
+        _assign(recipe, name, format)
+
+
 def qwen3_6_27b_nvfp4(model, recipe, sources):
     if "num_experts" in model.config:
         raise ValueError("this official recipe requires Qwen3.5 Dense mathematics")
@@ -1004,6 +1050,7 @@ RECIPES = {
     "glm5next_fp8_orig": glm5next_fp8_orig,
     "glm5next_f4f8_perf": glm5next_f4f8_perf,
     "glm5next_fp4_local": glm5next_fp4_local,
+    "minicpm_o_5_5": minicpm_o_5_5,
     "qwen3_6_27b": qwen3_6_27b,
     "qwen3_6_27b_nvfp4": qwen3_6_27b_nvfp4,
     "qwen3_8_27b": qwen3_8_27b,

@@ -92,30 +92,74 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
                                "chat template omitted a media anchor");
     }
 
+    constexpr std::string_view kAudioPad         = "<|audio_pad|>";
+    constexpr std::string_view kMiniImage        = "<image>./</image>";
+    constexpr std::string_view kMiniImageWrapped = "(<image>./</image>)";
+    constexpr std::string_view kMiniVideo        = "<video>./</video>";
+    constexpr std::string_view kMiniVideoWrapped = "(<video>./</video>)";
+    constexpr std::string_view kMiniAudio        = "<audio>./</audio>";
+    constexpr std::string_view kMiniAudioWrapped = "(<audio>./</audio>)";
+
     for (std::size_t pos = 0; pos < source.size();) {
-        const auto image = find_marker(output, kImagePad, pos);
-        const auto video = find_marker(output, kVideoPad, pos);
-        const auto pad   = std::min(image, video);
+        const auto qwen_img  = find_marker(output, kImagePad, pos);
+        const auto qwen_vid  = find_marker(output, kVideoPad, pos);
+        const auto qwen_aud  = find_marker(output, kAudioPad, pos);
+        const auto mini_imgw = find_marker(output, kMiniImageWrapped, pos);
+        const auto mini_img  = find_marker(output, kMiniImage, pos);
+        const auto mini_vidw = find_marker(output, kMiniVideoWrapped, pos);
+        const auto mini_vid  = find_marker(output, kMiniVideo, pos);
+        const auto mini_audw = find_marker(output, kMiniAudioWrapped, pos);
+        const auto mini_aud  = find_marker(output, kMiniAudio, pos);
+        const auto pad       = std::min({qwen_img, qwen_vid, qwen_aud, mini_imgw, mini_img,
+                                         mini_vidw, mini_vid, mini_audw, mini_aud});
         if (pad == std::string::npos) break;
-        const bool is_video           = (pad == video && pad != image);
-        const std::string_view token  = is_video ? kVideoPad : kImagePad;
-        const std::size_t wrapper_end = pad + token.size() + kVisionEnd.size();
-        if (pad < kVisionStart.size() || wrapper_end > source.size() ||
-            source.substr(pad - kVisionStart.size(), kVisionStart.size()) != kVisionStart ||
-            source.substr(pad + token.size(), kVisionEnd.size()) != kVisionEnd ||
-            !template_bytes(output, pad - kVisionStart.size(), wrapper_end)) {
-            throw RequestError(RequestErrorKind::InvalidRequest,
-                               "chat template media pad requires a complete Qwen vision wrapper");
+
+        std::uint8_t kind    = 0U; // 0 = image, 1 = video, 2 = audio
+        std::size_t span_len = 0;
+        if (pad == qwen_img || pad == qwen_vid) {
+            const bool is_video           = (pad == qwen_vid && pad != qwen_img);
+            kind                          = is_video ? 1U : 0U;
+            const std::string_view token  = is_video ? kVideoPad : kImagePad;
+            const std::size_t wrapper_end = pad + token.size() + kVisionEnd.size();
+            if (pad < kVisionStart.size() || wrapper_end > source.size() ||
+                source.substr(pad - kVisionStart.size(), kVisionStart.size()) != kVisionStart ||
+                source.substr(pad + token.size(), kVisionEnd.size()) != kVisionEnd ||
+                !template_bytes(output, pad - kVisionStart.size(), wrapper_end)) {
+                throw RequestError(RequestErrorKind::InvalidRequest,
+                                   "chat template media pad requires a complete Qwen vision wrapper");
+            }
+            span_len = token.size();
+        } else if (pad == qwen_aud) {
+            kind     = 2U;
+            span_len = kAudioPad.size();
+        } else if (pad == mini_imgw) {
+            kind     = 0U;
+            span_len = kMiniImageWrapped.size();
+        } else if (pad == mini_img) {
+            kind     = 0U;
+            span_len = kMiniImage.size();
+        } else if (pad == mini_vidw) {
+            kind     = 1U;
+            span_len = kMiniVideoWrapped.size();
+        } else if (pad == mini_vid) {
+            kind     = 1U;
+            span_len = kMiniVideo.size();
+        } else if (pad == mini_audw) {
+            kind     = 2U;
+            span_len = kMiniAudioWrapped.size();
+        } else {
+            kind     = 2U;
+            span_len = kMiniAudio.size();
         }
         const auto ordinal = result.media_placeholders.size();
         const auto index   = ordinal < media_order.size() ? media_order[ordinal] : ordinal;
-        if (index >= media_is_video.size() || (media_is_video[index] != 0) != is_video) {
+        if (index >= media_is_video.size() || media_is_video[index] != kind) {
             throw RequestError(RequestErrorKind::InvalidRequest,
                                "chat template media placeholders do not match input media items");
         }
         result.media_placeholders.push_back(
-            MediaPlaceholder{pad, pad + token.size(), index, is_video});
-        pos = pad + token.size();
+            MediaPlaceholder{pad, pad + span_len, index, kind == 1U, kind == 2U});
+        pos = pad + span_len;
     }
     if (result.media_placeholders.size() != media_is_video.size()) {
         throw RequestError(RequestErrorKind::InvalidRequest,

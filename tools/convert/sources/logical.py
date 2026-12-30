@@ -350,3 +350,51 @@ def gather_source(source: LogicalSource, indices: torch.Tensor) -> LogicalSource
     if not ids or min(ids) < 0 or max(ids) >= source.shape[0]:
         raise ValueError("gather indices are outside source rows")
     return select_rows(source, tuple((row, row + 1) for row in ids))
+
+
+def pad_rows_source(source: LogicalSource, target_rows: int) -> LogicalSource:
+    if len(source.shape) != 2:
+        raise ValueError("row padding requires a 2D matrix")
+    n, k = source.shape
+    if target_rows < n:
+        raise ValueError(f"{source.label}: target_rows {target_rows} < {n}")
+    if target_rows == n:
+        return source
+    orig_elements = n * k
+
+    def read(begin: int, end: int) -> torch.Tensor:
+        if begin == end:
+            return source.values(0, 0)
+        if end <= orig_elements:
+            return source.values(begin, end)
+        if begin >= orig_elements:
+            dtype = source.values(0, 0).dtype
+            return torch.zeros(end - begin, dtype=dtype)
+        head = source.values(begin, orig_elements)
+        tail = torch.zeros(end - orig_elements, dtype=head.dtype)
+        return torch.cat((head, tail))
+
+    return LogicalSource((target_rows, k), f"pad_rows({source.label},{target_rows})", read)
+
+
+def pad_cols_source(source: LogicalSource, target_cols: int) -> LogicalSource:
+    if len(source.shape) != 2:
+        raise ValueError("column padding requires a 2D matrix")
+    n, k = source.shape
+    if target_cols < k:
+        raise ValueError(f"{source.label}: target_cols {target_cols} < {k}")
+    if target_cols == k:
+        return source
+
+    def read(begin: int, end: int) -> torch.Tensor:
+        if begin == end:
+            return source.values(0, 0)
+        row_begin = begin // target_cols
+        row_end = (end + target_cols - 1) // target_cols
+        rows = source.values(row_begin * k, row_end * k).reshape(row_end - row_begin, k)
+        padded = torch.zeros((row_end - row_begin, target_cols), dtype=rows.dtype)
+        padded[:, :k] = rows
+        offset = begin - row_begin * target_cols
+        return padded.reshape(-1)[offset : offset + (end - begin)]
+
+    return LogicalSource((n, target_cols), f"pad_cols({source.label},{target_cols})", read)

@@ -119,4 +119,12 @@ void copy_state_region_if_cow(const StateImageBatchView& state, std::size_t regi
 void vision_unfold_3x3(const Tensor& patch_hidden, const Tensor& grid_hw, Tensor& out,
                        const ExecutionView& exec);
 
+// Mean-pools consecutive column groups along ne[1] (FP32 accumulation, RNE BF16 store):
+//   source: contiguous Device BF16 [D, T_in]
+//   out:    contiguous Device BF16 [D, T_out], disjoint from source, with T_out = T_in / group_size
+//           (trailing remainder < group_size is ignored, matching PyTorch AvgPool1d(k, stride=k)).
+//   out[d, g] = RN_BF16( (1 / group_size) * sum_{k=0..group_size-1} FP32(source[d, g * group_size + k]) ).
+void mean_pool_columns(const Tensor& source, std::int32_t group_size, Tensor& out,
+                       const ExecutionView& exec);
+
 } // namespace ninfer::ops

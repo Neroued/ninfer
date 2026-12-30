@@ -79,6 +79,13 @@ void Qwen35InstanceState::build_runtime_descriptor(std::uint32_t max_seqs) {
             : "none";
     runtime_desc.offload_moe_enabled = offload_moe;
     runtime_desc.vision_enabled      = config.enable_vision && model_cfg.vision.has_value();
+    if (audio_synthesizer != nullptr && model_cfg.tts.has_value()) {
+        runtime_desc.audio_output_enabled = true;
+        runtime_desc.audio_voices         = audio_synthesizer->available_voices();
+        runtime_desc.default_audio_voice  = audio_synthesizer->default_voice();
+        runtime_desc.tts_bos_token_id     = model_cfg.tts->tts_bos_token_id;
+        runtime_desc.tts_eos_token_id     = model_cfg.tts->tts_eos_token_id;
+    }
     runtime_desc.device_name         = dev_ctx.properties().name;
     if (dev_ctx.properties().compute_capability_major > 0) {
         runtime_desc.compute_capability =
@@ -305,7 +312,7 @@ model::ModelWarmupReport Qwen35InstanceState::warmup_once(const model::ModelWarm
     if (opts.vision && vision_encoder != nullptr) {
         const auto t0        = Clock::now();
         const auto& vcfg     = *model_cfg.vision;
-        const std::int32_t m = static_cast<std::int32_t>(vcfg.spatial_merge_size);
+        const std::int32_t m = static_cast<std::int32_t>(vcfg.spatial_align());
         const std::uint32_t max_u = std::max<std::uint32_t>(1U, vision_pool_plan.max_unit_features);
         std::vector<std::uint32_t> feat_sides;
         for (std::uint32_t side : {std::uint32_t{8U}, std::uint32_t{16U}}) {
@@ -320,6 +327,7 @@ model::ModelWarmupReport Qwen35InstanceState::warmup_once(const model::ModelWarm
             qwen::vision::PreparedVisionItem dummy{};
             dummy.modality           = qwen::vision::MediaModality::Image;
             dummy.grid               = qwen::vision::VisionGrid{1, pside, pside};
+            dummy.sub_grids          = {qwen::vision::VisionGrid{1, pside, pside}};
             dummy.patch_count        = patches;
             dummy.feature_count      = feats;
             dummy.features_per_patch = static_cast<std::uint32_t>(vcfg.patch_width());
@@ -332,6 +340,19 @@ model::ModelWarmupReport Qwen35InstanceState::warmup_once(const model::ModelWarm
                 {static_cast<std::int32_t>(model_cfg.text.hidden_size), static_cast<std::int32_t>(feats)});
             vision_encoder->encode(vb, dummy_out, ws_arena, *vision_staging_ring,
                                    dev_ctx.compute_view());
+        }
+        if (audio_encoder != nullptr) {
+            constexpr std::int32_t kWarmMelFrames = 100; // 1.0s audio -> 50 CNN -> 10 tokens
+            const auto& acfg = audio_encoder->config();
+            const std::int32_t warm_toks =
+                ((kWarmMelFrames - 1) / 2 + 1) / static_cast<std::int32_t>(acfg.pool_step);
+            std::vector<std::uint16_t> dummy_mel(
+                static_cast<std::size_t>(acfg.num_mel_bins) * kWarmMelFrames, 0U);
+            auto asc         = ws_arena.scope();
+            Tensor dummy_out = ws_arena.alloc_tensor(
+                DType::BF16, {static_cast<std::int32_t>(acfg.output_hidden_size), warm_toks});
+            audio_encoder->encode(dummy_mel, kWarmMelFrames, dummy_out, ws_arena,
+                                  *vision_staging_ring, dev_ctx.compute_view());
         }
         dev_ctx.synchronize(StreamDomain::Compute);
         report.vision_ms = ms_since(t0);
@@ -433,6 +454,9 @@ public:
     }
     model::MultimodalPreprocessor* multimodal_preprocessor() noexcept override {
         return state_->mm_preprocessor.get();
+    }
+    model::AudioSynthesizer* audio_synthesizer() noexcept override {
+        return state_->audio_synthesizer.get();
     }
     ArenaBacking* device_arena() noexcept override { return &state_->zone3_device_arena; }
     ArenaBacking* host_arena() noexcept override {

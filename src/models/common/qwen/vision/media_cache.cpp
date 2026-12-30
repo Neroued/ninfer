@@ -23,6 +23,7 @@ struct MediaCacheKeyHash {
 
 std::size_t approx_item_bytes(const PreparedVisionItem& item) noexcept {
     return sizeof(PreparedVisionItem) + item.patches_bf16.size() * sizeof(std::uint16_t) +
+           item.audio_mel_bf16.size() * sizeof(std::uint16_t) +
            item.timestamps.size() * sizeof(double);
 }
 
@@ -185,9 +186,12 @@ read_media_snapshot(std::string_view uri, const media::MediaAcquirePolicy& polic
 Hash128 hash_vision_options(const VisionConfig& cfg,
                             const VisionPreprocessorOptions& opts) noexcept {
     Hasher128 h;
+    h.update_value(static_cast<std::uint32_t>(cfg.kind));
     h.update_value(cfg.patch_size);
     h.update_value(cfg.temporal_patch_size);
     h.update_value(cfg.spatial_merge_size);
+    h.update_value(cfg.window_kernel_size);
+    h.update_value(cfg.padded_patch_width);
     h.update_value(opts.image_min_pixels);
     h.update_value(opts.image_max_pixels);
     h.update_value(opts.video_min_pixels);
@@ -195,6 +199,16 @@ Hash128 hash_vision_options(const VisionConfig& cfg,
     h.update_value(opts.video_min_frames);
     h.update_value(opts.video_max_frames);
     h.update_value(std::bit_cast<std::uint64_t>(opts.video_fps));
+    if (cfg.kind == VisionKind::MiniCpmV4_7) {
+        h.update_value(static_cast<std::uint8_t>(opts.slice_mode ? 1 : 0));
+        h.update_value(opts.scale_resolution);
+        h.update_value(opts.max_slice_nums);
+        h.update_value(static_cast<std::uint8_t>(opts.use_image_id ? 1 : 0));
+        h.update_value(static_cast<std::uint8_t>(opts.enable_audio ? 1 : 0));
+        h.update_value(static_cast<std::uint8_t>(opts.audio_stream_input ? 1 : 0));
+        h.update_value(opts.audio_pool_step);
+        h.update_value(opts.audio_chunk_tokens);
+    }
     return h.finish();
 }
 
@@ -239,6 +253,9 @@ MediaMetaCache::inspect(const media::CompressedMedia& snapshot, MediaModality mo
         return impl_
             ->get({snapshot.content_hash, modality, options_hash}, 0, 1,
                   [&](auto, auto) {
+                      if (modality == MediaModality::Audio) {
+                          return std::array{inspect_audio_meta(snapshot.bytes, options)};
+                      }
                       return std::array{modality == MediaModality::Image
                                             ? inspect_image_meta(snapshot.bytes, config, options)
                                             : inspect_video_meta(snapshot.bytes, config, options)};
@@ -357,7 +374,8 @@ VisionPreprocessor::VisionPreprocessor(const VisionConfig& config,
 
 bool VisionPreprocessor::is_slice_ready(const model::MultimodalSliceRef& slice,
                                          std::uint32_t offset, std::uint32_t count) const {
-    if (pool_ && pool_->has_fragment(slice.unit_key(), offset, count)) return true;
+    if (pool_ && pool_->has_fragment(slice.unit_key(), slice.unit_offset + offset, count))
+        return true;
     const auto entry = store_.find(slice.media_handle);
     return entry && entry->ready(slice.temporal_index);
 }
@@ -385,7 +403,7 @@ void VisionPreprocessor::release_slices(std::span<const model::MultimodalSliceRe
 VisionHostEntry
 VisionPreprocessor::make_entry(std::shared_ptr<const media::CompressedMedia> snapshot,
                                std::shared_ptr<const InspectedMediaMeta> meta) const {
-    const auto count = meta->layout.grid.temporal;
+    const auto count = meta->layout.unit_count();
     return VisionHostEntry(count, [snapshot = std::move(snapshot), meta = std::move(meta),
                                    cache = cache_, config = config_, options = options_,
                                    hash = options_hash_](std::uint32_t begin, std::uint32_t end,
@@ -397,17 +415,42 @@ VisionPreprocessor::make_entry(std::shared_ptr<const media::CompressedMedia> sna
             };
         return cache->get_units({snapshot->content_hash, meta->layout.modality, hash}, begin, end,
                                 [&](auto first, auto last) {
-                                    std::vector<PreparedVisionItem> units;
-                                    units.reserve(last - first);
-                                    if (meta->layout.modality == MediaModality::Image)
+                                    if (meta->layout.modality == MediaModality::Audio) {
+                                        return preprocess_audio_units(snapshot->bytes, *meta, first,
+                                                                      last, policy);
+                                    }
+                                    if (meta->layout.modality == MediaModality::Image) {
+                                        if (config.kind == VisionKind::MiniCpmV4_7) {
+                                            return preprocess_minicpm_image_units(
+                                                snapshot->bytes, config, options, first, last,
+                                                policy);
+                                        }
+                                        std::vector<PreparedVisionItem> units;
+                                        units.reserve(1);
                                         units.push_back(preprocess_image_bytes(
                                             snapshot->bytes, config, options, policy));
-                                    else
+                                        return units;
+                                    }
+                                    std::vector<PreparedVisionItem> units;
+                                    units.reserve(last - first);
+                                    const auto v_cnt = meta->layout.vision_unit_count();
+                                    if (first < v_cnt) {
+                                        const auto v_last = std::min<std::uint32_t>(last, v_cnt);
                                         stream_video_units(snapshot->bytes, config, *meta, first,
-                                                           last, policy,
+                                                           v_last, policy,
                                                            [&](PreparedVisionItem unit) {
                                                                units.push_back(std::move(unit));
                                                            });
+                                    }
+                                    if (last > v_cnt) {
+                                        const auto a_first =
+                                            first > v_cnt ? static_cast<std::size_t>(first - v_cnt)
+                                                          : 0U;
+                                        const auto a_last = static_cast<std::size_t>(last - v_cnt);
+                                        auto aunits = preprocess_audio_units(
+                                            snapshot->bytes, *meta, a_first, a_last, policy);
+                                        for (auto& au : aunits) { units.push_back(std::move(au)); }
+                                    }
                                     return units;
                                 });
     });
@@ -417,6 +460,7 @@ std::shared_ptr<void> VisionPreprocessor::register_remote(const model::VisionReg
     if (reg.mrope_handle == 0U) {
         throw std::invalid_argument("Invalid remote M-RoPE handle");
     }
+    const bool minicpm           = config_.kind == VisionKind::MiniCpmV4_7;
     const std::size_t item_count = reg.items.size();
     std::vector<std::shared_ptr<InspectedMediaMeta>> metas;
     metas.reserve(item_count);
@@ -449,11 +493,25 @@ std::shared_ptr<void> VisionPreprocessor::register_remote(const model::VisionReg
                 throw std::invalid_argument("Remote video media missing timestamps");
             }
             expected_temporal[idx] = item.timestamps.size();
-        } else {
+        } else if (!minicpm) {
             expected_temporal[idx] = 1U;
         }
         metas.push_back(std::move(meta));
         ids.push_back(d.media_handle);
+    }
+
+    if (minicpm) {
+        for (const auto& slice : reg.slices) {
+            const auto it = handle_to_idx.find(slice.media_handle);
+            if (it != handle_to_idx.end() && !reg.items[it->second].video) {
+                ++expected_temporal[it->second];
+            }
+        }
+        for (std::size_t idx = 0; idx < item_count; ++idx) {
+            if (!reg.items[idx].video && expected_temporal[idx] == 0U) {
+                throw std::invalid_argument("Remote MiniCPM image has no slices");
+            }
+        }
     }
 
     // Pass 2: join slices by media_handle while preserving rendered prompt order for M-RoPE runs.
@@ -468,12 +526,22 @@ std::shared_ptr<void> VisionPreprocessor::register_remote(const model::VisionReg
         auto& item            = metas[idx]->layout;
         const auto seen       = seen_temporal[idx];
         if (slice.temporal_index != seen || seen >= expected_temporal[idx] ||
-            (seen > 0U && (slice.grid_h != static_cast<std::uint32_t>(item.grid.height) ||
-                           slice.grid_w != static_cast<std::uint32_t>(item.grid.width)))) {
+            (!minicpm && seen > 0U &&
+             (slice.grid_h != static_cast<std::uint32_t>(item.grid.height) ||
+              slice.grid_w != static_cast<std::uint32_t>(item.grid.width)))) {
             throw std::invalid_argument("Inconsistent remote media slices");
         }
-        item.grid = {static_cast<int>(expected_temporal[idx]), static_cast<int>(slice.grid_h),
-                     static_cast<int>(slice.grid_w)};
+        if (minicpm) {
+            const VisionGrid ug{1, static_cast<int>(slice.grid_h), static_cast<int>(slice.grid_w)};
+            item.sub_grids.push_back(ug);
+            if (seen == 0U) {
+                item.grid = {static_cast<int>(expected_temporal[idx]), ug.height, ug.width};
+            }
+            item.patch_count += ug.patches_per_frame();
+        } else {
+            item.grid = {static_cast<int>(expected_temporal[idx]), static_cast<int>(slice.grid_h),
+                         static_cast<int>(slice.grid_w)};
+        }
         item.feature_count += slice.token_count;
         ++seen_temporal[idx];
         runs.push_back({slice.token_position, slice.token_count,
@@ -489,16 +557,19 @@ std::shared_ptr<void> VisionPreprocessor::register_remote(const model::VisionReg
         if (seen_temporal[idx] != expected_temporal[idx]) {
             throw std::invalid_argument("Inconsistent remote media slices");
         }
-        auto& item              = metas[idx]->layout;
-        item.patch_count        = item.grid.total_patches();
-        item.features_per_patch = config_.patch_width();
+        auto& item = metas[idx]->layout;
+        if (!minicpm) { item.patch_count = item.grid.total_patches(); }
+        item.features_per_patch = static_cast<std::uint32_t>(config_.patch_width());
         grids.push_back(item);
         entries.push_back(make_entry(reg.items[idx].snapshot, std::move(metas[idx])));
     }
 
-    auto& coords           = entries.emplace_back();
-    coords.seq_len         = reg.seq_len;
-    coords.mrope_positions = compute_mrope_positions(reg.seq_len, grids, runs, config_).positions;
+    auto& coords   = entries.emplace_back();
+    coords.seq_len = reg.seq_len;
+    coords.mrope_positions =
+        (minicpm ? compute_canvas_mrope_positions_from_runs(reg.seq_len, grids, runs, config_)
+                 : compute_mrope_positions(reg.seq_len, grids, runs, config_))
+            .positions;
     ids.push_back(reg.mrope_handle);
     std::vector<std::uint64_t> handles;
     return store_.insert_batch(std::move(entries), handles, ids);
@@ -513,8 +584,11 @@ VisionPreprocessor::expand(const model::MultimodalExpandInput& input) {
     auto [prompt, encoded, snapshots, items, grids] = prepare_media_prompt(
         input, pads, *tok_, metadata_, config_, options_, options_hash_, max_unit_);
     const auto semantic_count = input.semantic_byte_boundaries.size();
+    const auto ratio          = static_cast<std::uint32_t>(config_.raw_patches_per_token());
     std::vector<MediaTokenRun> runs;
+    std::vector<std::size_t> slice_media_indices;
     std::vector<std::size_t> expanded_ends;
+    std::vector<bool> tagged_media(grids.size(), false);
     std::size_t cursor = 0;
     for (std::size_t i = 0; i < prompt.units.size(); ++i) {
         const auto& ph   = prompt.units[i];
@@ -527,22 +601,38 @@ VisionPreprocessor::expand(const model::MultimodalExpandInput& input) {
                       encoded.input_ids.begin() + *begin);
         cursor             = *end;
         const auto& item   = grids[ph.media_index];
-        const auto count   = item.feature_count / static_cast<std::uint32_t>(item.grid.temporal);
         const auto pos     = static_cast<std::uint32_t>(tokens.size());
         const auto content = snapshots[ph.media_index]->content_hash;
-        if (t == 0) result.mm_tags.push_back({pos / block_tokens_, content});
+        if (!tagged_media[ph.media_index]) {
+            result.mm_tags.push_back({pos / block_tokens_, content});
+            tagged_media[ph.media_index] = true;
+        }
+        std::uint32_t count = 0;
+        std::uint32_t gh = 0, gw = 0, gt = 0;
+        std::uint32_t u_off = 0, u_total = 0;
+        if (ph.is_audio) {
+            count   = ph.slice_tokens;
+            u_off   = ph.unit_offset;
+            u_total = ph.unit_tokens;
+        } else {
+            const auto ug = item.unit_grid(t);
+            count         = ug.patches_per_frame() / ratio;
+            gt            = 1U;
+            gh            = static_cast<std::uint32_t>(ug.height);
+            gw            = static_cast<std::uint32_t>(ug.width);
+            runs.push_back({pos, count, static_cast<std::uint32_t>(ph.media_index), t});
+        }
         tokens.insert(tokens.end(), count, encoded.input_ids[*begin]);
         expanded_ends.push_back(tokens.size());
         Hasher128 hash;
         hash.update(key_domain_);
         hash.update_value(content);
-        hash.update_value(static_cast<std::uint32_t>(item.modality));
+        hash.update_value(static_cast<std::uint32_t>(ph.is_audio ? MediaModality::Audio
+                                                                 : item.modality));
         hash.update_value(options_hash_);
         hash.update_value(t);
-        runs.push_back({pos, count, static_cast<std::uint32_t>(ph.media_index), t});
-        result.slices.push_back({0, hash.finish(), t, pos, count, 1,
-                                 static_cast<std::uint32_t>(item.grid.height),
-                                 static_cast<std::uint32_t>(item.grid.width)});
+        slice_media_indices.push_back(ph.media_index);
+        result.slices.push_back({0, hash.finish(), t, pos, count, gt, gh, gw, u_off, u_total});
     }
     tokens.insert(tokens.end(), encoded.input_ids.begin() + cursor, encoded.input_ids.end());
     for (std::size_t i = 0; i < semantic_count; ++i) {
@@ -557,7 +647,10 @@ VisionPreprocessor::expand(const model::MultimodalExpandInput& input) {
         result.semantic_token_boundaries.push_back(static_cast<std::uint32_t>(expanded));
     }
     auto mrope =
-        compute_mrope_positions(static_cast<std::uint32_t>(tokens.size()), grids, runs, config_);
+        config_.kind == VisionKind::MiniCpmV4_7
+            ? compute_canvas_mrope_positions(tokens, grids, runs, *tok_, config_, options_)
+            : compute_mrope_positions(static_cast<std::uint32_t>(tokens.size()), grids, runs,
+                                      config_);
     const auto delta = mrope.rope_delta;
     result.mrope     = {delta, delta, delta, true, 0};
     if (input.count_only) return result;
@@ -575,8 +668,8 @@ VisionPreprocessor::expand(const model::MultimodalExpandInput& input) {
     result.host_guard = store_.insert_batch(std::move(entries), handles);
     if (auto* prep = media::VisionPreparation::current())
         result.host_guard = prep->bind(std::move(result.host_guard));
-    for (std::size_t i = 0; i < runs.size(); ++i)
-        result.slices[i].media_handle = handles[runs[i].item_index];
+    for (std::size_t i = 0; i < slice_media_indices.size(); ++i)
+        result.slices[i].media_handle = handles[slice_media_indices[i]];
     result.mrope.host_positions_handle = handles.back();
     if (input.export_media) {
         auto reg = std::make_shared<model::VisionRegistration>();

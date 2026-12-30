@@ -11,6 +11,7 @@ struct MediaPlaceholder {
     std::uint64_t byte_end    = 0;
     std::uint64_t media_index = 0;
     bool is_video             = false;
+    bool is_audio             = false;
 };
 
 } // namespace ninfer

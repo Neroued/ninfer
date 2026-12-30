@@ -206,6 +206,21 @@ Qwen35Config parse_config(const artifact::Reader& reader) {
         out.vision_preprocessor = qwen::vision::parse_vision_preprocessor_options(reader);
     }
 
+    // Optional Audio component (Whisper-medium encoder + ReLU projector)
+    if (dir.components.contains("audio")) {
+        out.audio = qwen::audio::parse_audio_config(reader);
+        if (out.audio.has_value()) {
+            out.vision_preprocessor.enable_audio       = true;
+            out.vision_preprocessor.audio_stream_input = out.audio->stream_input;
+            out.vision_preprocessor.audio_pool_step    = out.audio->pool_step;
+            const auto tpc                             = out.audio->tokens_per_chunk();
+            if (tpc > 0U) { out.vision_preprocessor.audio_chunk_tokens = tpc; }
+        }
+    }
+
+    // Optional TTS component (MiniCPM-o 20L Llama + Flow DiT + HiFT vocoder)
+    if (dir.components.contains("tts")) { out.tts = qwen::tts::parse_tts_config(reader); }
+
     // Optional MTP component
     if (dir.components.contains("mtp")) {
         // Converted artifacts may inherit all geometry from text and declare only the architecture.

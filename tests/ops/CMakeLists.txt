@@ -28,6 +28,8 @@ if(TARGET ninfer_ops_base)
     LIBS ninfer_ops_base)
   ninfer_add_ops_test(test_ops_base_markov base/test_base_markov.cu
     LIBS ninfer_ops_base)
+  ninfer_add_ops_test(test_ops_vocoder base/test_vocoder_ops.cu
+    LIBS ninfer_ops_base)
 endif()
 
 if(TARGET ninfer_ops_base AND TARGET ninfer_ops_linear)

@@ -1,5 +1,6 @@
 #include "qwen3_5/sharding.h"
 
+#include "common/qwen/audio/sharding.h"
 #include "common/qwen/vision/sharding.h"
 
 #include <array>
@@ -482,10 +483,14 @@ Qwen35ShardingPlan build_sharding_plan(const artifact::Reader& reader, const Qwe
         }
     }
 
-    // 3. Optional Vision component (StageOwned on Stage 0)
+    // 3. Optional Vision & Audio components (StageOwned on Stage 0)
     if (opts.load_vision && cfg.vision.has_value()) {
         qwen::vision::register_vision_weight_specs(reader, *cfg.vision, plan.device_specs,
                                                    plan.device_composites);
+    }
+    if (opts.load_audio && cfg.audio.has_value()) {
+        qwen::audio::register_audio_weight_specs(reader, *cfg.audio, plan.device_specs,
+                                                 plan.device_composites);
     }
 
     // 4. Optional Proposal Head (StageOwned on LmHead stage)

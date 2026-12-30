@@ -1766,4 +1766,184 @@ TEST_CASE("Prefix cache leading system anchor marks all contiguous leading syste
     }
 }
 
+TEST_CASE("Qwen frontend accepts MiniCPM image and video placeholders") {
+    using namespace ninfer::frontend;
+    using namespace ninfer::protocol;
+
+    TextFrontendConfig cfg{};
+    cfg.model_id = "minicpm-o-5.5";
+    cfg.chat_template_source =
+        "{%- for m in messages -%}<|im_start|>{{ m.role }}\n"
+        "{%- if m.content is string -%}{{ m.content }}"
+        "{%- else -%}{%- for it in m.content -%}"
+        "{%- if it.type == 'image' -%}(<image>./</image>)"
+        "{%- elif it.type == 'video' -%}(<video>./</video>)"
+        "{%- elif it.type == 'text' -%}{{ it.text }}{%- endif -%}"
+        "{%- endfor -%}{%- endif -%}<|im_end|>\n{%- endfor -%}"
+        "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
+    auto fe = FrontendRegistry::instance().get("qwen").create(cfg);
+
+    const auto req = parse_openai_chat_request(R"({
+        "model": "minicpm-o-5.5",
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                {"type": "video_url", "video_url": {"url": "data:video/mp4;base64,AA=="}},
+                {"type": "text", "text": "describe both"}
+            ]}
+        ]
+    })");
+    const auto pp = fe->prepare_prompt(req);
+    REQUIRE(pp.media_refs.size() == 2U);
+    REQUIRE(pp.media_placeholders.size() == 2U);
+    CHECK(pp.media_placeholders[0].media_index == 0U);
+    CHECK_FALSE(pp.media_placeholders[0].is_video);
+    CHECK(pp.rendered_prompt.substr(pp.media_placeholders[0].byte_begin,
+                                    pp.media_placeholders[0].byte_end -
+                                        pp.media_placeholders[0].byte_begin) ==
+          "(<image>./</image>)");
+    CHECK(pp.media_placeholders[1].media_index == 1U);
+    CHECK(pp.media_placeholders[1].is_video);
+    CHECK_FALSE(pp.media_placeholders[1].is_audio);
+    CHECK(pp.rendered_prompt.substr(pp.media_placeholders[1].byte_begin,
+                                    pp.media_placeholders[1].byte_end -
+                                        pp.media_placeholders[1].byte_begin) ==
+          "(<video>./</video>)");
+}
+
+TEST_CASE("Qwen frontend and OpenAI codec accept input_audio and audio_url") {
+    using namespace ninfer::frontend;
+    using namespace ninfer::protocol;
+
+    TextFrontendConfig cfg{};
+    cfg.model_id = "minicpm-o-5.5";
+    cfg.chat_template_source =
+        "{%- for m in messages -%}<|im_start|>{{ m.role }}\n"
+        "{%- if m.content is string -%}{{ m.content }}"
+        "{%- else -%}{%- for it in m.content -%}"
+        "{%- if it.type == 'image' -%}(<image>./</image>)"
+        "{%- elif it.type == 'video' -%}(<video>./</video>)"
+        "{%- elif it.type == 'audio' -%}(<audio>./</audio>)"
+        "{%- elif it.type == 'text' -%}{{ it.text }}{%- endif -%}"
+        "{%- endfor -%}{%- endif -%}<|im_end|>\n{%- endfor -%}"
+        "{%- if add_generation_prompt -%}<|im_start|>assistant\n{%- endif -%}";
+    auto fe = FrontendRegistry::instance().get("qwen").create(cfg);
+
+    const auto req = parse_openai_chat_request(R"({
+        "model": "minicpm-o-5.5",
+        "messages": [
+            {"role": "user", "content": [
+                {"type": "input_audio", "input_audio": {"data": "UklGRg==", "format": "wav"}},
+                {"type": "audio_url", "audio_url": {"url": "data:audio/mp3;base64,AA=="}},
+                {"type": "text", "text": "transcribe"}
+            ]}
+        ]
+    })");
+    const auto pp = fe->prepare_prompt(req);
+    REQUIRE(pp.media_refs.size() == 2U);
+    CHECK(pp.media_refs[0].kind == "audio");
+    CHECK(pp.media_refs[0].uri == "data:audio/wav;base64,UklGRg==");
+    CHECK(pp.media_refs[1].kind == "audio");
+    CHECK(pp.media_refs[1].uri == "data:audio/mp3;base64,AA==");
+    REQUIRE(pp.media_placeholders.size() == 2U);
+    CHECK_FALSE(pp.media_placeholders[0].is_video);
+    CHECK(pp.media_placeholders[0].is_audio);
+    CHECK_FALSE(pp.media_placeholders[1].is_video);
+    CHECK(pp.media_placeholders[1].is_audio);
+    CHECK(pp.rendered_prompt.substr(pp.media_placeholders[0].byte_begin,
+                                    pp.media_placeholders[0].byte_end -
+                                        pp.media_placeholders[0].byte_begin) ==
+          "(<audio>./</audio>)");
+}
+
+TEST_CASE("OpenAI audio output modalities, use_tts_template injection, and response/SSE encoding") {
+    using namespace ninfer::frontend;
+    using namespace ninfer::protocol;
+
+    const auto req = parse_openai_chat_request(R"({
+        "model": "minicpm-o-5.5",
+        "modalities": ["text", "audio"],
+        "audio": {"voice": "zh", "format": "wav"},
+        "messages": [{"role": "user", "content": "hello"}]
+    })");
+    CHECK(req.audio_output.enabled);
+    CHECK(req.audio_output.voice == "zh");
+    CHECK(req.audio_output.format == "wav");
+
+    const auto req_text_only = parse_openai_chat_request(R"({
+        "model": "minicpm-o-5.5",
+        "modalities": ["text"],
+        "audio": {"voice": "en", "format": "pcm16"},
+        "messages": [{"role": "user", "content": "hello"}]
+    })");
+    CHECK_FALSE(req_text_only.audio_output.enabled);
+    CHECK(req_text_only.audio_output.format == "pcm16");
+
+    CHECK_THROWS_AS(
+        (void)parse_openai_chat_request(R"({
+            "model": "minicpm-o-5.5",
+            "modalities": ["video"],
+            "messages": [{"role": "user", "content": "hi"}]
+        })"),
+        ninfer::RequestError);
+    CHECK_THROWS_AS(
+        (void)parse_openai_chat_request(R"({
+            "model": "minicpm-o-5.5",
+            "modalities": ["text", "audio"],
+            "audio": {"format": "ogg"},
+            "messages": [{"role": "user", "content": "hi"}]
+        })"),
+        ninfer::RequestError);
+
+    // MiniCPM-o 5.5 template injects <|tts_bos|> when audio output is enabled.
+    const auto root =
+        std::filesystem::path(NINFER_TEST_FIXTURES_DIR).parent_path().parent_path().parent_path();
+    std::ifstream input(root / "tools" / "chat_templates" / "minicpm_o_5_5.jinja");
+    REQUIRE(input);
+    TextFrontendConfig cfg{};
+    cfg.model_id = "minicpm-o-5.5";
+    cfg.chat_template_source.assign(std::istreambuf_iterator<char>(input), {});
+    auto fe = FrontendRegistry::instance().get("qwen").create(std::move(cfg));
+
+    const auto pp_audio = fe->prepare_prompt(req);
+    CHECK_FALSE(pp_audio.starts_in_reasoning);
+    CHECK(pp_audio.rendered_prompt.ends_with("<|tts_bos|>"));
+
+    const auto pp_text = fe->prepare_prompt(req_text_only);
+    CHECK_FALSE(pp_text.rendered_prompt.ends_with("<|tts_bos|>"));
+
+    // Non-streaming OpenAI chat response encodes choices[0].message.audio.
+    CanonicalCompletion comp{};
+    comp.response_id = "chatcmpl-1";
+    comp.model       = "minicpm-o-5.5";
+    comp.created_ts  = 1700000000;
+    comp.content     = "Hello world";
+    comp.audio       = AudioOutputPayload{
+              .id          = "audio_chatcmpl-1",
+              .data_base64 = "UklGRg==",
+              .transcript  = "Hello world",
+              .expires_at  = 1700003600,
+    };
+    const auto encoded = encode_openai_chat_response(comp);
+    const auto doc     = ninfer::json::Doc::parse(encoded);
+    CHECK(doc.ptr("/choices/0/message/content").as_string() == "Hello world");
+    CHECK(doc.ptr("/choices/0/message/audio/id").as_string() == "audio_chatcmpl-1");
+    CHECK(doc.ptr("/choices/0/message/audio/data").as_string() == "UklGRg==");
+    CHECK(doc.ptr("/choices/0/message/audio/transcript").as_string() == "Hello world");
+    CHECK(doc.ptr("/choices/0/message/audio/expires_at").as_i64() == 1700003600);
+
+    // Streaming OpenAI chat SSE encodes choices[0].delta.audio.
+    SseStreamEmitter emitter(ApiFormat::OpenAiChat, "chatcmpl-1", "minicpm-o-5.5", 1700000000);
+    std::string sse;
+    CanonicalStreamDelta d{};
+    d.audio_delta = comp.audio;
+    emitter.emit_delta(sse, d);
+    REQUIRE(sse.starts_with("data: "));
+    const auto nl  = sse.find('\n');
+    const auto sdoc = ninfer::json::Doc::parse(sse.substr(6, nl - 6));
+    CHECK(sdoc.ptr("/choices/0/delta/audio/id").as_string() == "audio_chatcmpl-1");
+    CHECK(sdoc.ptr("/choices/0/delta/audio/data").as_string() == "UklGRg==");
+    CHECK(sdoc.ptr("/choices/0/delta/audio/transcript").as_string() == "Hello world");
+}
+
 } // namespace

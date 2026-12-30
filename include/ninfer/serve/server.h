@@ -4,6 +4,7 @@
 #include "ninfer/engine/background.h"
 #include "ninfer/engine/engine.h"
 #include "ninfer/frontend/frontend.h"
+#include "ninfer/model/audio_synthesizer.h"
 #include "ninfer/net/http.h"
 #include "ninfer/protocol/types.h"
 
@@ -53,6 +54,10 @@ struct ServingConfig {
     std::function<void(const protocol::CanonicalRequest&, frontend::PreparedPrompt&,
                        engine::RequestSpec&)>
         multimodal_hook{};
+    // Optional L2 native speech synthesizer (populated by GPU serving binary; null in router).
+    model::AudioSynthesizer* audio_synthesizer = nullptr;
+    TokenId tts_bos_token_id                   = -1;
+    TokenId tts_eos_token_id                   = -1;
     // Periodic SSE comment heartbeat while admitted prefill awaits first token (0 = disabled).
     std::uint32_t sse_heartbeat_interval_ms = 15000;
     // Aggregate live host vision staging cap across concurrent requests (0 = unlimited).

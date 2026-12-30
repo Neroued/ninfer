@@ -1,6 +1,7 @@
 #include "../common/test_support.h"
 #include "ninfer/core/buffer.h"
 #include "cuda_bridge.h"
+#include "ninfer/ops/conv1d.h"
 #include "ninfer/ops/elementwise.h"
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/indexing.h"
@@ -97,6 +98,18 @@ TEST_CASE("elementwise: residual_add, scaled_residual_add, add_bias, silu_mul, s
             reference_gelu_f64(h_x, mode, ref);
             CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 1e-2);
         }
+
+        // 5b. relu (out-of-place + in-place exact alias + Graph replay)
+        h2d_sync(tx.data, h_x.data(), n * 2);
+        capture_and_replay_graph(cuda_stream_of(exec), [&]() { relu(tx, tout, exec); });
+        CHECK(d_out.verify_guards());
+        CUDA_CHECK(cudaMemcpy(got.data(), tout.data, n * 2, cudaMemcpyDeviceToHost));
+        reference_relu_f64(h_x, ref);
+        CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 1e-6);
+        relu(tx, tx, exec);
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+        CUDA_CHECK(cudaMemcpy(got.data(), tx.data, n * 2, cudaMemcpyDeviceToHost));
+        CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 1e-6);
 
         // 6. logit_softcap (BF16 in-place + FP32 out-of-place)
         h2d_sync(tx.data, h_x.data(), n * 2);
@@ -813,5 +826,138 @@ TEST_CASE("indexing: vision_unfold_3x3 bit-exact C-order [C, 3, 3] single/multi-
         std::vector<std::uint16_t> got(expected.size());
         CUDA_CHECK(cudaMemcpy(got.data(), t_out.data, got.size() * 2, cudaMemcpyDeviceToHost));
         CHECK(got == expected); // 100% bit-exact including 0x0000 padding!
+    }
+}
+
+TEST_CASE("indexing: mean_pool_columns matches FP64 reference across exact, tail-truncated, and graph cases") {
+    DeviceContext dev(0);
+    auto exec      = dev.compute_view();
+    const int dev0 = dev.device_id();
+
+    struct PoolCase {
+        std::int32_t rows;
+        std::int32_t cols;
+        std::int32_t group_size;
+        bool graph;
+    };
+    const std::vector<PoolCase> cases = {
+        {1152, 1024, 4, true}, // MiniCPM vit_merger 2x2 window residual
+        {2048, 50, 5, false},  // Whisper Audio avg_pool1d(5) exact
+        {2048, 53, 5, true},   // Whisper Audio avg_pool1d(5) trailing tail ignored
+        {77, 15, 4, false},    // Odd unaligned dimensions
+    };
+    for (const auto& tc : cases) {
+        const std::int32_t groups = tc.cols / tc.group_size;
+        auto h_in = make_host_bf16(static_cast<std::size_t>(tc.rows) * tc.cols,
+                                   707ULL ^ tc.rows ^ tc.cols, 2.0F);
+        std::vector<double> ref;
+        reference_mean_pool_columns_f64(h_in, tc.rows, tc.cols, tc.group_size, ref);
+
+        CanaryDeviceBuffer d_in(dev0, h_in.size() * 2);
+        CanaryDeviceBuffer d_out(dev0, ref.size() * 2);
+        h2d_sync(d_in.span().data, h_in.data(), h_in.size() * 2);
+        Tensor t_in(d_in.span(), DType::BF16, {tc.rows, tc.cols});
+        Tensor t_out(d_out.span(), DType::BF16, {tc.rows, groups});
+
+        if (tc.graph) {
+            capture_and_replay_graph(cuda_stream_of(exec),
+                                     [&]() { mean_pool_columns(t_in, tc.group_size, t_out, exec); });
+        } else {
+            mean_pool_columns(t_in, tc.group_size, t_out, exec);
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+        }
+        CHECK(d_in.verify_guards());
+        CHECK(d_out.verify_guards());
+
+        std::vector<std::uint16_t> got(ref.size());
+        CUDA_CHECK(cudaMemcpy(got.data(), t_out.data, got.size() * 2, cudaMemcpyDeviceToHost));
+        CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 1e-2);
+    }
+}
+
+TEST_CASE("conv1d: BF16 Whisper stems and FP32 dilated causal convolutions match FP64 reference") {
+    DeviceContext dev(0);
+    auto exec      = dev.compute_view();
+    const int dev0 = dev.device_id();
+
+    // 1. BF16 Whisper conv1 (80->1024, k=3, s=1, p=1) and conv2 (1024->1024, k=3, s=2, p=1) + Graph
+    struct Bf16Case {
+        std::int32_t c_in, t_in, k, c_out;
+        Conv1dOptions opts;
+        bool with_bias;
+        bool graph;
+    };
+    const std::vector<Bf16Case> bf16_cases = {
+        {80, 125, 3, 1024, {.stride = 1, .pad_left = 1, .pad_right = 1, .dilation = 1}, true, false},
+        {1024, 125, 3, 1024, {.stride = 2, .pad_left = 1, .pad_right = 1, .dilation = 1}, true, true},
+        {37, 41, 5, 53, {.stride = 1, .pad_left = 4, .pad_right = 0, .dilation = 1}, false, false},
+    };
+    for (const auto& tc : bf16_cases) {
+        const std::int32_t eff_k = tc.opts.dilation * (tc.k - 1) + 1;
+        const std::int32_t t_out =
+            (tc.t_in + tc.opts.pad_left + tc.opts.pad_right - eff_k) / tc.opts.stride + 1;
+        const std::uint64_t seed = 909ULL ^ (static_cast<std::uint64_t>(tc.c_in) << 16) ^ tc.c_out;
+        auto h_x = make_host_bf16(static_cast<std::size_t>(tc.c_in) * tc.t_in, seed, 0.5F);
+        auto h_w = make_host_bf16(static_cast<std::size_t>(tc.k) * tc.c_in * tc.c_out, seed + 1, 0.1F);
+        auto h_b = tc.with_bias ? make_host_bf16(static_cast<std::size_t>(tc.c_out), seed + 2, 0.2F)
+                                : std::vector<std::uint16_t>{};
+
+        std::vector<double> x_f64(h_x.size()), w_f64(h_w.size()), b_f64(h_b.size()), ref;
+        for (std::size_t i = 0; i < h_x.size(); ++i) x_f64[i] = bf16_bits_to_float(h_x[i]);
+        for (std::size_t i = 0; i < h_w.size(); ++i) w_f64[i] = bf16_bits_to_float(h_w[i]);
+        for (std::size_t i = 0; i < h_b.size(); ++i) b_f64[i] = bf16_bits_to_float(h_b[i]);
+        reference_conv1d_f64(x_f64, w_f64, b_f64, tc.c_in, tc.t_in, tc.k, tc.c_out, tc.opts, ref);
+
+        DeviceBuffer dx(dev0, h_x.size() * 2), dw(dev0, h_w.size() * 2);
+        DeviceBuffer db = tc.with_bias ? DeviceBuffer(dev0, h_b.size() * 2) : DeviceBuffer();
+        CanaryDeviceBuffer dout(dev0, ref.size() * 2);
+        h2d_sync(dx.data(), h_x.data(), h_x.size() * 2);
+        h2d_sync(dw.data(), h_w.data(), h_w.size() * 2);
+        if (tc.with_bias) { h2d_sync(db.data(), h_b.data(), h_b.size() * 2); }
+        Tensor tx(dx.span(), DType::BF16, {tc.c_in, tc.t_in});
+        Tensor tw(dw.span(), DType::BF16, {tc.k, tc.c_in, tc.c_out});
+        Tensor tb = tc.with_bias ? Tensor(db.span(), DType::BF16, {tc.c_out}) : Tensor{};
+        Tensor tout(dout.span(), DType::BF16, {tc.c_out, t_out});
+
+        if (tc.graph) {
+            capture_and_replay_graph(cuda_stream_of(exec),
+                                     [&]() { conv1d(tx, tw, tb, tout, tc.opts, exec); });
+        } else {
+            conv1d(tx, tw, tb, tout, tc.opts, exec);
+            CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+        }
+        CHECK(dout.verify_guards());
+        std::vector<std::uint16_t> got(ref.size());
+        CUDA_CHECK(cudaMemcpy(got.data(), tout.data, got.size() * 2, cudaMemcpyDeviceToHost));
+        CHECK(compare_bf16_vs_f64(got, ref).rel_l2 < 1e-2);
+    }
+
+    // 2. FP32 dilated convolution (HiFT ResBlock dilation=5, k=7, pad=15)
+    {
+        constexpr std::int32_t c_in = 64, t_in = 97, k = 7, c_out = 64;
+        const Conv1dOptions opts{.stride = 1, .pad_left = 15, .pad_right = 15, .dilation = 5};
+        auto h_x = make_host_f32(static_cast<std::size_t>(c_in) * t_in, 1201ULL, 0.5F);
+        auto h_w = make_host_f32(static_cast<std::size_t>(k) * c_in * c_out, 1202ULL, 0.1F);
+        auto h_b = make_host_f32(static_cast<std::size_t>(c_out), 1203ULL, 0.2F);
+        std::vector<double> x_f64(h_x.begin(), h_x.end()), w_f64(h_w.begin(), h_w.end()),
+            b_f64(h_b.begin(), h_b.end()), ref;
+        reference_conv1d_f64(x_f64, w_f64, b_f64, c_in, t_in, k, c_out, opts, ref);
+
+        DeviceBuffer dx(dev0, h_x.size() * 4), dw(dev0, h_w.size() * 4), db(dev0, h_b.size() * 4);
+        CanaryDeviceBuffer dout(dev0, ref.size() * 4);
+        h2d_sync(dx.data(), h_x.data(), h_x.size() * 4);
+        h2d_sync(dw.data(), h_w.data(), h_w.size() * 4);
+        h2d_sync(db.data(), h_b.data(), h_b.size() * 4);
+        Tensor tx(dx.span(), DType::FP32, {c_in, t_in});
+        Tensor tw(dw.span(), DType::FP32, {k, c_in, c_out});
+        Tensor tb(db.span(), DType::FP32, {c_out});
+        Tensor tout(dout.span(), DType::FP32, {c_out, t_in});
+
+        conv1d(tx, tw, tb, tout, opts, exec);
+        CUDA_CHECK(cudaStreamSynchronize(cuda_stream_of(exec)));
+        CHECK(dout.verify_guards());
+        std::vector<float> got(ref.size());
+        CUDA_CHECK(cudaMemcpy(got.data(), tout.data, got.size() * 4, cudaMemcpyDeviceToHost));
+        CHECK(compare_f32_vs_f64(got, ref).max_abs < 1e-4);
     }
 }

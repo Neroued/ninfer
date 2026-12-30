@@ -3,6 +3,7 @@
 #include "ninfer/core/tensor.h"
 #include "ninfer/core/weight.h"
 #include "ninfer/ops/activation_packet.h"
+#include "ninfer/ops/conv1d.h"
 #include "ninfer/ops/elementwise.h"
 #include "ninfer/ops/embedding.h"
 #include "ninfer/ops/indexing.h"
@@ -45,6 +46,7 @@ void validate_silu_mul(const Tensor& gate, const Tensor& up, const Tensor& out, 
                        std::int32_t exec_device);
 void validate_sigmoid_mul(const Tensor& gate, const Tensor& x, std::int32_t exec_device);
 void validate_gelu(const Tensor& x, const Tensor& out, std::int32_t exec_device);
+void validate_relu(const Tensor& x, const Tensor& out, std::int32_t exec_device);
 void validate_logit_softcap(const Tensor& x, float softcap, const Tensor& out,
                             std::int32_t exec_device);
 void validate_cast(const Tensor& src, const Tensor& dst, std::int32_t exec_device);
@@ -72,5 +74,9 @@ void validate_state_image_batch(const StateImageBatchView& state, const StateFie
                                 const char* op_name);
 void validate_vision_unfold_3x3(const Tensor& patch_hidden, const Tensor& grid_hw,
                                 const Tensor& out, std::int32_t exec_device);
+void validate_mean_pool_columns(const Tensor& source, std::int32_t group_size, const Tensor& out,
+                                std::int32_t exec_device);
+void validate_conv1d(const Tensor& input, const Tensor& weight, const Tensor& bias,
+                     const Tensor& out, const Conv1dOptions& opts, std::int32_t exec_device);
 
 } // namespace ninfer::ops::common

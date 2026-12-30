@@ -163,6 +163,8 @@ struct RequestSpec {
     std::optional<std::uint64_t> pd_lease_deadline_ns = std::nullopt;
     std::optional<std::uint32_t> thinking_budget{};
     std::vector<TokenId> reasoning_close_tokens{};
+    // Capture per-decode-step post-norm BF16 hidden states (used by native TTS conditioning).
+    bool capture_hidden_states = false;
 };
 
 enum class RequestPhase : std::uint8_t {
@@ -231,6 +233,8 @@ struct RequestDeltaEvent {
     model::RequestId request_id        = 0;
     SmallVector<TokenId, 8> new_tokens{};
     std::vector<model::TokenLogprob> token_logprobs{};
+    // Optional post-final_norm BF16 hidden state for the decode step's input token.
+    std::vector<std::uint16_t> input_hidden_bf16{};
     std::uint32_t cached_prompt_tokens = 0;
     bool finished                      = false;
     FinishReason finish_reason         = FinishReason::None;

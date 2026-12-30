@@ -362,10 +362,14 @@ Qwen35Weights load_weights(const artifact::Reader& reader, const Qwen35Config& c
         }
     }
 
-    // 3. Optional Vision
+    // 3. Optional Vision & Audio
     if (opts.load_vision && cfg.vision.has_value() &&
         out.device_loader.owns("vision/patch_embedding")) {
         out.vision = qwen::vision::bind_vision_weights(reader, out.device_loader, *cfg.vision);
+    }
+    if (opts.load_audio && cfg.audio.has_value() &&
+        out.device_loader.owns("audio/conv1/weight")) {
+        out.audio = qwen::audio::bind_audio_weights(reader, out.device_loader, *cfg.audio);
     }
 
     const auto draft_head = [&](const std::string& prefix) {

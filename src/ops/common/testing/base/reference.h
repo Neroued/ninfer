@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/ops/conv1d.h"
 #include "ninfer/ops/elementwise.h"
 #include "ninfer/ops/normalization.h"
 #include "ninfer/ops/rope.h"
@@ -24,6 +25,17 @@ void reference_sigmoid_mul_f64(std::span<const std::uint16_t> gate, std::span<co
 
 void reference_gelu_f64(std::span<const std::uint16_t> x, GeluMode mode,
                         std::vector<double>& out_f64);
+
+void reference_relu_f64(std::span<const std::uint16_t> x, std::vector<double>& out_f64);
+
+void reference_mean_pool_columns_f64(std::span<const std::uint16_t> source, std::int32_t rows,
+                                     std::int32_t cols, std::int32_t group_size,
+                                     std::vector<double>& out_f64);
+
+void reference_conv1d_f64(std::span<const double> input, std::span<const double> weight,
+                          std::span<const double> bias, std::int32_t c_in, std::int32_t t_in,
+                          std::int32_t k_size, std::int32_t c_out, const Conv1dOptions& opts,
+                          std::vector<double>& out_f64);
 
 void reference_logit_softcap_f64(std::span<const double> x, float softcap,
                                  std::vector<double>& out_f64);

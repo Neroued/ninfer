@@ -1,6 +1,8 @@
 #pragma once
 
 #include "common/dflash/config.h"
+#include "common/qwen/audio/config.h"
+#include "common/qwen/tts/config.h"
 #include "common/qwen/vision/config.h"
 #include "ninfer/artifact/reader.h"
 #include "ninfer/model/registry.h"
@@ -95,6 +97,8 @@ struct MtpConfig {
 struct Qwen35Config {
     TextConfig text;
     std::optional<qwen::vision::VisionConfig> vision;
+    std::optional<qwen::audio::WhisperAudioConfig> audio;
+    std::optional<qwen::tts::MiniCpmTtsConfig> tts;
     qwen::vision::VisionPreprocessorOptions vision_preprocessor;
     MtpConfig mtp;
     DFlashConfig dflash;

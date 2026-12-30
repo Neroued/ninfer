@@ -176,7 +176,7 @@ inline PreparedMediaPrompt prepare_media_prompt(const model::MultimodalExpandInp
     };
     auto encode = [&] {
         auto& prompt = result.prompt;
-        prompt       = expand_vision_prompt(input, pads, result.grids);
+        prompt       = expand_vision_prompt(input, pads, result.grids, &config, &options);
         for (const auto& ph : prompt.units) {
             prompt.markers.insert(prompt.markers.end(), {ph.byte_begin, ph.byte_end});
             prompt.cuts.insert(prompt.cuts.end(), {ph.byte_begin, ph.byte_end});
@@ -193,28 +193,42 @@ inline PreparedMediaPrompt prepare_media_prompt(const model::MultimodalExpandInp
         text_tokens = n - prompt.units.size();
         check();
     };
-    const bool video = std::ranges::any_of(pads, &MediaPlaceholder::is_video);
-    if (!video) encode();
+    const bool video         = std::ranges::any_of(pads, &MediaPlaceholder::is_video);
+    const bool has_audio     = std::ranges::any_of(pads, &MediaPlaceholder::is_audio);
+    const bool inspect_first = video || has_audio || config.kind == VisionKind::MiniCpmV4_7;
+    if (!inspect_first) encode();
+    const auto ratio = static_cast<std::uint32_t>(config.raw_patches_per_token());
     for (const auto& ph : pads) {
         const auto i        = ph.media_index;
-        const auto modality = ph.is_video ? MediaModality::Video : MediaModality::Image;
+        const auto modality = ph.is_audio ? MediaModality::Audio
+                                          : (ph.is_video ? MediaModality::Video : MediaModality::Image);
+        if (modality == MediaModality::Audio && !options.enable_audio) {
+            throw RequestError(RequestErrorKind::InvalidRequest,
+                               "audio input is not enabled for this model artifact");
+        }
         auto& snapshot      = result.snapshots[i];
         snapshot            = read_media_snapshot(input.media[i].uri,
                                        prep ? prep->policy : media::MediaAcquirePolicy{});
         if (prep && !input.count_only) prep->lease->charge(*snapshot);
         result.items[i]  = cache.inspect(*snapshot, modality, config, options, options_hash);
         const auto& item = result.items[i]->layout;
-        const auto unit  = item.feature_count / static_cast<std::uint32_t>(item.grid.temporal);
-        if (max_unit && unit > max_unit)
+        std::uint32_t max_u = 0;
+        for (std::uint32_t u = 0; u < item.vision_unit_count(); ++u) {
+            max_u = std::max(max_u, item.unit_grid(u).patches_per_frame() / ratio);
+        }
+        for (const auto& seg : item.audio_segments) {
+            max_u = std::max(max_u, seg.token_count);
+        }
+        if (max_unit && max_u > max_unit)
             throw RequestError(
                 RequestErrorKind::MediaBudgetExceeded,
-                "vision unit requires " + std::to_string(unit) +
+                "multimodal unit requires " + std::to_string(max_u) +
                     " tokens, exceeding max_vision_unit_tokens=" + std::to_string(max_unit));
         features += item.feature_count;
         check();
         result.grids[i] = item;
     }
-    if (video) encode();
+    if (inspect_first) encode();
     return result;
 }
 

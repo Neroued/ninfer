@@ -54,6 +54,9 @@ void sigmoid_mul(const Tensor& gate, Tensor& x, const ExecutionView& exec);
 // out[i] = GELU(x[i]) (contiguous BF16; out may exact-alias x for in-place execution).
 void gelu(const Tensor& x, Tensor& out, GeluMode mode, const ExecutionView& exec);
 
+// out[i] = max(0, x[i]) (contiguous BF16; out may exact-alias x for in-place execution).
+void relu(const Tensor& x, Tensor& out, const ExecutionView& exec);
+
 // out[i] = softcap * tanh(FP32(x[i]) / softcap) (contiguous BF16 or FP32; out may exact-alias x).
 void logit_softcap(const Tensor& x, float softcap, Tensor& out, const ExecutionView& exec);
 

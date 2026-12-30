@@ -61,7 +61,7 @@ struct BpeMergeEntry {
     int result        = -1;
 };
 
-enum class BpeSplit : std::uint8_t { LetterMarkDigit1, LetterDigit3, O200k, DeepSeek };
+enum class BpeSplit : std::uint8_t { LetterMarkDigit1, LetterDigit1, LetterDigit3, O200k, DeepSeek };
 
 struct BpePipeline {
     bool normalize_nfc = false;

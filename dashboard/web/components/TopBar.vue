@@ -33,13 +33,7 @@ function applyRange() {
 <template>
   <header class="topbar">
     <div class="identity">
-      <div class="brand">
-        <svg width="29" height="26" viewBox="0 0 29 26" fill="none" aria-hidden="true">
-          <path stroke="var(--decode)" stroke-width="3.2" d="M2 22V5l12 16V4M20 4v18M26 4v11" />
-          <path stroke="var(--prefill)" stroke-width="3.2" d="M26 18v4" />
-        </svg>
-        NInfer
-      </div>
+      <div class="brand">NInfer</div>
       <template v-if="d.target">
         <select
           v-if="d.showTargetSwitcher"

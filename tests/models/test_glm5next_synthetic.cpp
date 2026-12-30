@@ -3374,6 +3374,10 @@ struct SharedDispatchProbe final : comm::MoeBackend {
         return backend.plan_additive_output();
     }
 
+    bool accepts_hidden_packet(std::uint32_t local_tokens = 0U) const noexcept override {
+        return backend.accepts_hidden_packet(local_tokens);
+    }
+
     void prepare(const comm::MoeTopologySpec& spec) override { backend.prepare(spec); }
 
     comm::MoeOverflowResult dispatch_and_compute(const comm::MoeDispatchInput& in,

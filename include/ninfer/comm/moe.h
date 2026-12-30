@@ -152,6 +152,13 @@ public:
 
     [[nodiscard]] virtual MoeAdditiveOutputPlan plan_additive_output() const noexcept { return {}; }
 
+    // True when dispatch_and_compute can consume MoeDispatchInput::hidden_packet for local_tokens
+    // (0 means topology-level check without a per-step token count). Callers omit pre-building
+    // hidden_packet whenever false.
+    [[nodiscard]] virtual bool accepts_hidden_packet(std::uint32_t /*local_tokens*/ = 0U) const noexcept {
+        return false;
+    }
+
     virtual MoeOverflowResult dispatch_and_compute(const MoeDispatchInput& input,
                                                    const ExpertBankDeviceView& layer_experts,
                                                    Tensor output, MemorySpan workspace,

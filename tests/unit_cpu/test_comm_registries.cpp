@@ -110,6 +110,80 @@ TEST_CASE("MoeBackendRegistry scales to 144-rank supernode without kEpMaxPeers c
     auto backend = plugin->create(spec);
     backend->prepare(spec);
     CHECK(backend->workspace_bytes(spec) == 64u * 7168u * 2u);
+    CHECK_FALSE(backend->accepts_hidden_packet());
+    CHECK_FALSE(backend->accepts_hidden_packet(64U));
+}
+
+TEST_CASE("MoeBackend::accepts_hidden_packet reflects split and EP shared packet capability") {
+    using namespace ninfer;
+    using namespace ninfer::comm;
+    const auto& reg = MoeBackendRegistry::instance();
+
+    MoeTopologySpec base{};
+    base.num_global_experts       = 64U;
+    base.top_k                    = 6U;
+    base.hidden_size              = 512U;
+    base.intermediate_size        = 256U;
+    base.max_tokens_per_step      = 4096U;
+    base.epilogue                 = ops::MoeEpilogue::Write;
+    base.activation.kind          = ops::MoeActivationKind::SwiGlu;
+    base.shared.kind              = ops::SharedExpertKind::Unscaled;
+    base.shared.ffn.hidden        = 512;
+    base.shared.ffn.intermediate  = 256;
+    base.shared.ffn.gate_up_policy = ops::ActivationPolicy::AllowA8;
+    base.shared.ffn.down_policy    = ops::ActivationPolicy::AllowA8;
+
+    if (auto p = reg.find("local_resident")) {
+        auto sp = base;
+        sp.ep_size = 1U;
+        sp.etp_size = 1U;
+        CHECK(p->create(sp)->accepts_hidden_packet(64U));
+
+        auto sp_etp2 = sp;
+        sp_etp2.etp_size = 2U;
+        CHECK_FALSE(p->create(sp_etp2)->accepts_hidden_packet(64U));
+
+        auto sp_a16 = sp;
+        sp_a16.shared.ffn.gate_up_policy = ops::ActivationPolicy::A16Only;
+        CHECK_FALSE(p->create(sp_a16)->accepts_hidden_packet(64U));
+
+        auto sp_scaled = sp;
+        sp_scaled.shared.kind = ops::SharedExpertKind::Scaled;
+        CHECK_FALSE(p->create(sp_scaled)->accepts_hidden_packet(64U));
+    }
+    if (auto p = reg.find("ep_dense_agrs")) {
+        auto sp = base;
+        sp.ep_size = 8U;
+        auto b8 = p->create(sp);
+        CHECK(b8->accepts_hidden_packet());
+        CHECK(b8->accepts_hidden_packet(64U));
+        CHECK(b8->accepts_hidden_packet(1024U));
+        CHECK_FALSE(b8->accepts_hidden_packet(4096U));
+
+        auto sp2 = base;
+        sp2.ep_size = 2U;
+        CHECK(p->create(sp2)->accepts_hidden_packet(4096U));
+
+        auto sp_mixed = sp;
+        sp_mixed.shared.ffn.down_policy = ops::ActivationPolicy::A16Only;
+        CHECK_FALSE(p->create(sp_mixed)->accepts_hidden_packet(64U));
+
+        auto sp_a16 = sp;
+        sp_a16.shared.ffn.gate_up_policy = ops::ActivationPolicy::A16Only;
+        sp_a16.shared.ffn.down_policy    = ops::ActivationPolicy::A16Only;
+        CHECK_FALSE(p->create(sp_a16)->accepts_hidden_packet(64U));
+    }
+    if (auto p = reg.find("ep_varlen_a2a")) {
+        auto sp = base;
+        sp.ep_size = 8U;
+        CHECK_FALSE(p->create(sp)->accepts_hidden_packet(64U));
+    }
+    if (auto p = reg.find("local_offload")) {
+        auto sp = base;
+        sp.ep_size = 1U;
+        sp.host_offload_enabled = true;
+        CHECK_FALSE(p->create(sp)->accepts_hidden_packet(64U));
+    }
 }
 
 TEST_CASE("TransferPeerKey incarnation epoch and CompletedTransfer quarantine semantics") {

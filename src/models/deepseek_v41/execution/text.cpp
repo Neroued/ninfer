@@ -645,7 +645,9 @@ void DeepSeekV41TextExecutor::run_ragged_layers(
         auto* moe_backend = comm_.main_moe_for(l, in.moe_regime);
         const bool use_split_shared =
             (moe_backend != nullptr && moe_backend->plan_additive_output().shared_width > 0U);
-        const bool want_ffn_packet = (use_split_shared || rank_.ep.size > 1U);
+        const bool want_ffn_packet =
+            (moe_backend != nullptr &&
+             moe_backend->accepts_hidden_packet(static_cast<std::uint32_t>(cur_T)));
         {
             auto ffn_pre_out = block_act.bind(
                 ws, block_in, ffn_coeff,
@@ -977,7 +979,9 @@ void DeepSeekV41TextExecutor::run_batched_layers(
         auto* moe_backend = comm_.main_moe_for(l, in.moe_regime);
         const bool use_split_shared =
             (moe_backend != nullptr && moe_backend->plan_additive_output().shared_width > 0U);
-        const bool want_ffn_packet = (use_split_shared || rank_.ep.size > 1U);
+        const bool want_ffn_packet =
+            (moe_backend != nullptr &&
+             moe_backend->accepts_hidden_packet(static_cast<std::uint32_t>(T)));
         {
             auto ffn_pre_out = block_act.bind(
                 ws, block_in, ffn_coeff,

@@ -33,6 +33,15 @@ constexpr std::uint32_t kDefaultAgRsChunkCap = 1024U;
     return std::max<std::uint32_t>(1U, std::min<std::uint32_t>(max_t, kDefaultAgRsChunkCap));
 }
 
+// Keep mixed activation policies on routed_moe's joint policy resolution path.
+bool use_shared_swiglu(const MoeTopologySpec& spec) noexcept {
+    const auto& ffn = spec.shared.ffn;
+    return spec.shared.kind == ops::SharedExpertKind::Unscaled &&
+           ffn.gate_up_policy == ffn.down_policy &&
+           (spec.activation.kind == ops::MoeActivationKind::SwiGlu ||
+            spec.activation.kind == ops::MoeActivationKind::ClampedSwiGlu);
+}
+
 #if NINFER_HAS_GPU
 [[nodiscard]] ops::MoeTokenPacketPlan plan_ep_packet(const MoeTopologySpec& spec,
                                                      const ops::MoeRoutingSpec& routing,
@@ -45,15 +54,6 @@ constexpr std::uint32_t kDefaultAgRsChunkCap = 1024U;
         consumer.ffn.gate_up_policy = ops::ActivationPolicy::A16Only;
     }
     return ops::plan_moe_token_packet(routing, consumer, min_tokens, max_tokens);
-}
-
-// Keep mixed activation policies on routed_moe's joint policy resolution path.
-bool use_shared_swiglu(const MoeTopologySpec& spec) noexcept {
-    const auto& ffn = spec.shared.ffn;
-    return spec.shared.kind == ops::SharedExpertKind::Unscaled &&
-           ffn.gate_up_policy == ffn.down_policy &&
-           (spec.activation.kind == ops::MoeActivationKind::SwiGlu ||
-            spec.activation.kind == ops::MoeActivationKind::ClampedSwiGlu);
 }
 
 [[nodiscard]] ops::ActivationPacketPlan plan_shared_mid_packet(const MoeTopologySpec& spec,
@@ -124,6 +124,20 @@ public:
                spec_.shared.kind == ops::SharedExpertKind::Unscaled &&
                spec_.epilogue == ops::MoeEpilogue::Write;
         return {split ? spec_.hidden_size : 0U};
+    }
+
+    [[nodiscard]] bool accepts_hidden_packet(std::uint32_t local_tokens = 0U) const noexcept override {
+        if (!use_shared_swiglu(spec_) ||
+            spec_.shared.ffn.gate_up_policy == ops::ActivationPolicy::A16Only) {
+            return false;
+        }
+        if (local_tokens > 0U) {
+            const auto max_t = static_cast<std::uint32_t>(token_range(spec_).second);
+            const std::uint32_t cap =
+                prepared_ ? chunk_cap_ : resolve_agrs_chunk_cap(max_t, spec_.ep_size);
+            if (local_tokens > cap) { return false; }
+        }
+        return true;
     }
 
     [[nodiscard]] std::size_t workspace_bytes(const MoeTopologySpec& spec) const override {

@@ -630,9 +630,12 @@ void DeepSeekV41DsparkExecutor::propose_block(
             }
 
             // Attention -> FFN mhc_post_pre (interleaved pre_mix = &attn_coeff.pre)
+            const bool want_ffn_packet =
+                (dspark_moe != nullptr &&
+                 dspark_moe->accepts_hidden_packet(static_cast<std::uint32_t>(T)));
             const ops::ActivationPacketPlan ffn_plan =
-                (use_split_shared || rank_.ep.size > 1U) ? plan_dspark_ffn_packet(dl, T, T)
-                                                         : ops::ActivationPacketPlan{};
+                want_ffn_packet ? plan_dspark_ffn_packet(dl, T, T)
+                                : ops::ActivationPacketPlan{};
             auto ffn_pre_out = block_act.bind(ws, block_in, ffn_coeff, ffn_plan);
             ops::MhcPostPreOptions mopts{};
             mopts.external_pre_mix = &attn_coeff.pre;

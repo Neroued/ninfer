@@ -24,6 +24,10 @@ public:
         return {can_split(spec_) ? spec_.hidden_size : 0U};
     }
 
+    [[nodiscard]] bool accepts_hidden_packet(std::uint32_t /*local_tokens*/ = 0U) const noexcept override {
+        return can_split(spec_) && spec_.shared.ffn.gate_up_policy != ops::ActivationPolicy::A16Only;
+    }
+
     [[nodiscard]] std::size_t workspace_bytes(const MoeTopologySpec& spec) const override {
 #if NINFER_HAS_GPU
         const auto [min_t, max_t] = token_range(spec);

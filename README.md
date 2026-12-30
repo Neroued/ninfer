@@ -76,6 +76,7 @@ Evaluation covers cold-cache operator microbenchmarks, direct engine sweeps (`ni
 Full index: **[docs/README.md](docs/README.md)**
 
 - [Build, Deployment & Operations](docs/deployment.md)
+- [Web Dashboard](dashboard/README.md)
 - [Configuration Reference](docs/configuration.md)
 - [Weight Conversion](docs/weight-conversion.md) and [Artifact Format](docs/artifact-format.md)
 - [Architecture Overview](docs/architecture/layered-architecture.md)

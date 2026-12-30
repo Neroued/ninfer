@@ -134,6 +134,10 @@ Use the string `instance_id` from `/obs/info` in worker URLs. An unknown worker 
 
 ## 4. Monitoring & Benchmarking Workflows
 
+### Web Dashboard
+
+Run the [Web Dashboard](../dashboard/README.md) as a standalone Node.js service or Docker container, independent of the CMake build. One dashboard can monitor multiple `ninfer-serve` and `ninfer-router` targets, inspect individual workers on demand, and store history in SQLite.
+
 ### Prometheus metrics
 
 Both services expose `ninfer_up`, `ninfer_draining`, active and queued requests, and `ninfer_requests_total` split by terminal `outcome`. Serve also separates HTTP and Mux traffic by `ingress`. The latency histograms `ninfer_request_ttft_seconds`, `ninfer_request_tpot_seconds`, `ninfer_request_e2e_seconds`, `ninfer_request_queue_seconds` and `ninfer_pd_transfer_seconds` use separate bucket boundaries.

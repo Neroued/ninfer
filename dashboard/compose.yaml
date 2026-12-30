@@ -1,0 +1,15 @@
+services:
+  ninfer-dashboard:
+    build: .
+    ports:
+      - "${DASHBOARD_PORT:-8899}:8899"
+    environment:
+      NINFER_DASHBOARD_CONFIG: /config/config.json
+    volumes:
+      - ./config.local.json:/config/config.json:ro
+      - dashboard-data:/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+volumes:
+  dashboard-data:

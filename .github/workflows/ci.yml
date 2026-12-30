@@ -13,6 +13,27 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
+  dashboard:
+    name: Dashboard
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: dashboard
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: dashboard/package-lock.json
+      - run: npm ci --no-audit --no-fund
+      - run: npm run check
+      - run: npm test
+        env:
+          # Keep localhost listeners and fetch on the same address on IPv4-only runners.
+          NODE_OPTIONS: --dns-result-order=ipv4first
+      - run: npm run build
+
   cpu-build-and-test:
     name: CPU Build & Unit Tests
     runs-on: ubuntu-24.04

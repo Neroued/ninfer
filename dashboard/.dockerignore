@@ -1,0 +1,10 @@
+node_modules
+dist
+data
+out
+*.sqlite*
+config.local.json
+.git
+tests
+.env
+.agent-tmp

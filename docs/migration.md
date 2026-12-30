@@ -4,7 +4,7 @@ This guide helps existing open-source users—primarily single-GPU RTX 5090 and 
 
 ## Staying on `archive/v1`
 
-If you rely on any feature removed from the current mainline—**Inkling-2-Mini**, the standalone `apps/ninfer` interactive CLI, `apps/ninfer-perplexity`, the legacy `dashboard/` monitor, or pre-v3 `.ninfer` upgrade tools—pin your checkout to the archive tag:
+The legacy v1 monitor remains on `archive/v1`. Pin your checkout to that tag if you need the original monitor, the standalone `apps/ninfer` interactive CLI, `apps/ninfer-perplexity`, pre-v3 `.ninfer` upgrade tools, or a model marked as removed below.
 
 ```bash
 git fetch --tags
@@ -87,5 +87,5 @@ Removed sections (`[cli]`, `[generation]`, `[generation.sampling]`, `[media]`, `
 
 - **Generation and stored responses.** Use `/v1/chat/completions`, `/v1/completions`, `/v1/responses` or `/v1/messages`. Token counting uses `/v1/responses/input_tokens` and `/v1/messages/count_tokens`. List models at `/v1/models`. Stored Responses and `previous_response_id` remain local to the process that handled the request.
 - **Authentication and CORS.** Configure TLS, authentication and CORS at the edge. The server no longer accepts `[server].api_key` or `[server].cors`.
-- **Monitoring.** Point liveness and readiness probes at `/health` and `/ready`. Scrape `/metrics` for Prometheus. Use `/obs/info` for inventory and `/obs/snapshot` for live counters, memory pressure and engine or cluster details. Both services expose `/obs/requests`, `/obs/events` (SSE) and `/obs/events/recent` (JSON). The router forwards worker queries under `/obs/workers/{id}/`. Update clients to read the build `version` and tolerate additional fields.
+- **Monitoring.** The rebuilt [v2 observability dashboard](../dashboard/README.md) under `dashboard/` supports both `ninfer-serve` and `ninfer-router`. Point liveness and readiness probes at `/health` and `/ready`. Scrape `/metrics` for Prometheus. Use `/obs/info` for inventory and `/obs/snapshot` for live counters, memory pressure and engine or cluster details. Both services expose `/obs/requests`, `/obs/events` (SSE) and `/obs/events/recent` (JSON). The router forwards worker queries under `/obs/workers/{id}/`. Update clients to read the build `version` and tolerate additional fields.
 - **Request metrics.** Send `X-NInfer-Metrics: 1` to either service. Read flat token and scheduling counters from `ninfer_metrics` and durations from `ninfer_metrics.timings_ms`. See the [deployment guide](deployment.md#3-http-api--operational-control-plane) for streaming locations and timing controls.

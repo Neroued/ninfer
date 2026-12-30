@@ -7,6 +7,7 @@ Each document owns one concern so design invariants, configuration rules, and op
 | Document | Scope |
 |---|---|
 | [deployment.md](deployment.md) | Build prerequisites, CMake presets, Docker images, launch topologies, HTTP/admin APIs, metrics, and benchmarking |
+| [../dashboard/README.md](../dashboard/README.md) | Web dashboard setup, monitoring multiple targets, history retention, and themes |
 | [configuration.md](configuration.md) | Precedence, TOML schema and primitives, `--dry-run`, `serve.toml` / `router.toml` / `ninfer-worker`, coupling rules, and environment variables |
 | [migration.md](migration.md) | Upgrading from legacy NInfer (`archive/v1`): artifact compatibility, build/binary changes, RTX 5090 config mapping, and serving changes |
 | [artifact-format.md](artifact-format.md) | Portable `.ninfer v3` binary framing, directory schema, persistent formats and layouts, sharded loading, and load-time preparation |

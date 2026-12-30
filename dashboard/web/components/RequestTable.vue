@@ -25,7 +25,7 @@ const tone = { queue: 'muted', prefill: 'prefill', pd_transfer: 'transfer', deco
           <th v-if="!compact">Model · API</th>
           <th>Ingress / route</th>
           <th>Prompt<small>cached / computed</small></th>
-          <th>Output<small>+ reasoning</small></th>
+          <th>Output<small>incl. reasoning</small></th>
           <th>TTFT <small>ms</small></th>
           <th>TPOT <small>ms</small></th>
           <th>E2E <small>ms</small></th>
@@ -57,7 +57,8 @@ const tone = { queue: 'muted', prefill: 'prefill', pd_transfer: 'transfer', deco
             >
           </td>
           <td>
-            {{ formatInt(r.completion_tokens) }}<small>+ {{ formatInt(r.reasoning_tokens) }}</small>
+            {{ formatInt(r.completion_tokens) }}
+            <small>{{ r.reasoning_tokens ? 'incl. ' + formatInt(r.reasoning_tokens) : '—' }}</small>
           </td>
           <td>{{ number(r.timings_ms.ttft) }}</td>
           <td>{{ number(r.timings_ms.tpot) }}</td>

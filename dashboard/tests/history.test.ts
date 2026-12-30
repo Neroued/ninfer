@@ -5,9 +5,17 @@ import { resolve } from 'node:path';
 import Database from 'better-sqlite3';
 import { History, InvalidCursor } from '../server/history.js';
 import { computeInterval } from '../server/statistics.js';
-import { extractServeFrame } from '../server/ninfer_client.js';
+import { extractRouterFrame, extractServeFrame } from '../server/ninfer_client.js';
 import { parseHistograms } from '../server/prometheus.js';
-import { event, metrics, request, serveInfo, serveSnapshot } from './fixtures.js';
+import {
+  event,
+  metrics,
+  request,
+  routerInfo,
+  routerSnapshot,
+  serveInfo,
+  serveSnapshot,
+} from './fixtures.js';
 
 const HOUR = 3600_000,
   MIN = 60_000;
@@ -58,8 +66,7 @@ test('WAL, target and session isolation, idempotent fine writes, restart-safe ro
   assert.equal(await history.query('b', 'different', start, now, 1), null);
   assert.equal((await history.query('b', 'same', start, now, 1))!.summary.ttft.count, 1);
   for (const [points, resolution] of [
-    [500, 1000],
-    [120, MIN],
+    [500, MIN],
     [2, HOUR],
   ]) {
     const result = (await history.query('a', 'same', start, now, points))!;
@@ -79,7 +86,86 @@ test('WAL, target and session isolation, idempotent fine writes, restart-safe ro
   assert.equal(partial.summary.gauges.decode_tps[2], 10);
   assert.equal(partial.summary.gauges.decode_tps[3], 20);
   const fine = (await history.query('a', 'same', start, start + 500, 10))!;
+  assert.equal(fine.resolutionMs, 1000);
   assert.equal(fine.summary.coveredMs, 500);
+});
+
+test('six-hour router history uses minute rollups, exact edges and compact peak pressure points', async (t) => {
+  const history = new History(':memory:');
+  t.after(() => history.close());
+  const from = now - 6 * HOUR + 1000,
+    to = from + 6 * HOUR;
+  for (const [at, peak] of [
+    [from, 1],
+    [from + 1000, 0.25],
+    [from + MIN + 1000, 0.5],
+    [from + MIN + 2000, 1],
+    [to, 0.75],
+    [to + 1000, 1],
+  ]) {
+    const before = extractRouterFrame(routerSnapshot(0, at - 1000), 's');
+    const after = routerSnapshot(1, at);
+    after.cluster_totals.peak_pressure_ratio = peak;
+    history.saveTick({
+      targetId: 'pool',
+      sessionId: 's',
+      at,
+      info: routerInfo(from),
+      bounds: {},
+      bucket: computeInterval(before, extractRouterFrame(after, 's')),
+    });
+  }
+  const result = (await history.query('pool', 's', from, to, 480))!;
+  assert.equal(result.resolutionMs, MIN);
+  assert.equal(result.buckets, undefined);
+  assert.equal(result.summary.coveredMs, 4000);
+  assert.deepEqual(
+    result.points.map((p) => [p.at, p.peakPressure, p.peakPressureMin, p.peakPressureMax]),
+    [
+      [from + 1000, 0.25, 0.25, 0.25],
+      [from + MIN + 2000, 0.75, 0.5, 1],
+      [to, 0.75, 0.75, 0.75],
+    ],
+  );
+  for (const [span, resolution] of [
+    [HOUR - 1, 1000],
+    [HOUR, MIN],
+    [24 * HOUR, MIN],
+    [48 * HOUR, HOUR],
+    [7 * 24 * HOUR, HOUR],
+    [30 * 24 * HOUR, HOUR],
+  ]) {
+    assert.equal((await history.query('pool', 's', to - span, to, 480))!.resolutionMs, resolution);
+  }
+});
+
+test('session inventory is effective at the requested end and only changes with inventory data', async (t) => {
+  const path = file(t);
+  const history = new History(path);
+  t.after(() => history.close());
+  const save = (at: number, id: string) => {
+    const info = routerInfo(start);
+    info.workers[0].instance_id = id;
+    info.timestamp_unix_ms = at;
+    info.monotonic_ns = (at - start) * 1e6;
+    history.saveTick({ targetId: 'pool', sessionId: 's', at, info, bounds: {}, bucket: null });
+  };
+  save(start, 'A');
+  save(start + 1000, 'A');
+  save(start + 2000, 'B');
+  save(start + 3000, 'B');
+  const workerAt = async (to: number) => {
+    const { info } = (await history.query('pool', 's', to - 1000, to, 480))!;
+    assert.equal(info.service, 'router');
+    return info.workers[0].instance_id;
+  };
+  assert.equal(await workerAt(start - 1), 'A');
+  assert.equal(await workerAt(start + 1999), 'A');
+  assert.equal(await workerAt(start + 2000), 'B');
+  assert.equal(await workerAt(start + 3000), 'B');
+  const db = new Database(path, { readonly: true });
+  t.after(() => db.close());
+  assert.equal(db.prepare('SELECT COUNT(*) FROM session_inventories').pluck().get(), 2);
 });
 
 test('request pagination mixes current active rows with persistent terminals without writing active rows', (t) => {
@@ -213,4 +299,5 @@ test('fine expiration preserves coarse data, bounded time pruning removes old se
   assert.equal(history.prune(later), false);
   assert.equal(history.requestPage('a', 's', all).items.length, 0);
   assert.equal(history.sessions('a').length, 0);
+  assert.equal(db.prepare('SELECT COUNT(*) FROM session_inventories').pluck().get(), 0);
 });

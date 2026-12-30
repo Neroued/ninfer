@@ -1,4 +1,4 @@
-import { setImmediate, setTimeout as sleep } from 'node:timers/promises';
+import timers from 'node:timers/promises';
 import { createParser } from 'eventsource-parser';
 import type {
   Bucket,
@@ -67,7 +67,7 @@ async function periodically(
       backoff = Math.min(30_000, backoff ? backoff * 2 : 1000);
     }
     const wait = Math.max(1, backoff, interval - (performance.now() - start));
-    await sleep(wait, undefined, { signal }).catch(() => {});
+    await timers.setTimeout(wait, undefined, { signal }).catch(() => {});
   }
 }
 
@@ -214,7 +214,8 @@ export class TargetCollector {
       bucket = null;
     } else {
       this.buckets.push(bucket);
-      this.buckets = this.buckets.filter((b) => b.end > frame.at - 10_000);
+      const cutoff = frame.at - Math.max(10_000, samplingIntervalMs * 2);
+      this.buckets = this.buckets.filter((b) => b.end > cutoff);
     }
     Object.assign(this.bounds, frame.bounds);
     this.info = info;
@@ -348,7 +349,8 @@ export class TargetCollector {
         attempt.abort();
         this.eventsConnected = false;
       }
-      if (!stop.aborted) await sleep(retry, undefined, { signal: stop }).catch(() => {});
+      if (!stop.aborted)
+        await timers.setTimeout(retry, undefined, { signal: stop }).catch(() => {});
       retry = Math.min(15_000, retry * 2);
     }
   }
@@ -385,11 +387,12 @@ export class TargetCollector {
 
   live(): TargetLiveState {
     const at = this.snapshot?.timestamp_unix_ms ?? 0;
-    const five = emptyBucket(at),
-      ten = emptyBucket(at);
+    const cutoff = at - Math.max(5000, this.config.samplingIntervalMs);
+    const summary = emptyBucket(at),
+      histogram = emptyBucket(at);
     for (const bucket of this.buckets) {
-      if (bucket.end > at - 5000) mergeBucket(five, bucket);
-      mergeBucket(ten, bucket);
+      if (bucket.end > cutoff) mergeBucket(summary, bucket);
+      mergeBucket(histogram, bucket);
     }
     return {
       ...this.descriptor(),
@@ -398,9 +401,10 @@ export class TargetCollector {
       activeRequests: this.active,
       recentRequests: this.recent,
       events: this.events,
-      summary5s: summarizeBucket(five, this.bounds),
+      summary5s: summarizeBucket(summary, this.bounds),
       window10s: this.snapshot?.window_10s ?? null,
-      histograms: summarizeHistograms(ten, this.bounds),
+      histograms: summarizeHistograms(histogram, this.bounds),
+      histogramCoveredMs: histogram.coveredMs,
       eventsError: this.eventsError,
       requestsError: this.requestsError,
     };
@@ -433,7 +437,7 @@ export class CollectorManager {
       this.shutdown.signal,
       600_000,
       async () => {
-        while (!this.shutdown.signal.aborted && this.history.prune()) await setImmediate();
+        while (!this.shutdown.signal.aborted && this.history.prune()) await timers.setImmediate();
       },
       (error) => console.error('History retention failed', message(error)),
     );

@@ -2,7 +2,7 @@
 import { computed } from 'vue';
 import { useDashboardStore } from '../state/store.js';
 import { features, memoryTier, railGroups } from '../metrics.js';
-import { formatClock, levelTone } from '../format.js';
+import { formatClock, formatWindow, levelTone } from '../format.js';
 import MetricList from './MetricList.vue';
 import LatencyDistribution from './LatencyDistribution.vue';
 import StackedMeter from './StackedMeter.vue';
@@ -12,6 +12,11 @@ const groups = computed(() => railGroups(d));
 const device = computed(() => memoryTier(d, 'device'));
 const host = computed(() => memoryTier(d, 'host'));
 const flags = computed(() => features(d));
+const latencyWindow = computed(() => {
+  if (d.drilledWorkerId) return 'Recent completions';
+  if (d.inHistory) return 'Selected range';
+  return d.histogramCoveredMs ? formatWindow(d.histogramCoveredMs) + ' window' : 'Awaiting samples';
+});
 </script>
 <template>
   <aside class="rail stack" aria-label="Telemetry">
@@ -19,9 +24,7 @@ const flags = computed(() => features(d));
       v-if="d.histograms"
       :data="d.histograms"
       :pd="flags.pd"
-      :window="
-        d.drilledWorkerId ? 'Recent completions' : d.inHistory ? 'Selected range' : '10s window'
-      "
+      :window="latencyWindow"
     />
     <section v-if="d.activeScope === 'serve' && device" class="card">
       <div class="panel-heading">

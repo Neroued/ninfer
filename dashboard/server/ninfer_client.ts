@@ -166,6 +166,7 @@ export function setWorkerStepTiming(
 
 export interface SampleFrame {
   sessionId: string;
+  connectedWorkers?: string[];
   at: number;
   monotonicNs: number;
   counters: Record<string, number>;
@@ -326,6 +327,10 @@ export function extractRouterFrame(
   metrics: Histograms = {},
 ): SampleFrame {
   const frame = baseFrame(s, sessionId, metrics);
+  frame.connectedWorkers = s.workers
+    .filter((w) => w.healthy || w.mux_sessions_alive > 0)
+    .map((w) => w.instance_id)
+    .sort();
   const { counters: c, gauges: g } = frame;
   const {
     computed_prefill_tokens,

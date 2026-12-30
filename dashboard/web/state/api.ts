@@ -65,11 +65,8 @@ export const api = {
   live: (id: string, signal?: AbortSignal) => read<TargetLiveState>(target(id) + '/live', signal),
   sessions: (id: string, signal?: AbortSignal) =>
     read<SessionListEntry[]>(target(id) + '/sessions', signal),
-  history: (
-    id: string,
-    params: WindowQuery & { points: number; include_buckets?: 0 | 1 },
-    signal?: AbortSignal,
-  ) => read<HistoryResult>(target(id) + '/history' + query(params), signal),
+  history: (id: string, params: WindowQuery & { points: number }, signal?: AbortSignal) =>
+    read<HistoryResult>(target(id) + '/history' + query(params), signal),
   requests: (id: string, params: PageQuery<RequestFilters>, signal?: AbortSignal) =>
     read<Page<RequestRecord>>(target(id) + '/requests' + query(params), signal),
   events: (id: string, params: PageQuery<EventFilters>, signal?: AbortSignal) =>

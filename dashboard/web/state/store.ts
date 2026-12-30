@@ -12,6 +12,7 @@ import {
 } from 'vue';
 import type {
   ChartPoint,
+  HistoryResult,
   Info,
   ObsEvent,
   RequestRecord,
@@ -28,7 +29,6 @@ import { levelTone } from '../format.js';
 import { workerLatencies } from '../latency.js';
 import { hydrateThemes } from '../theme.js';
 import { api, errorMessage, type WindowQuery, type TimeRange } from './api.js';
-import { readTimeline, type Timeline } from './timeline.js';
 import { useLedger } from './ledger.js';
 
 export const ranges = {
@@ -94,7 +94,7 @@ function createStore() {
   const inHistory = computed(() => mode.value === 'history');
   const sessions = shallowRef<SessionListEntry[]>([]);
   const history = shallowRef<WindowQuery | null>(null);
-  const timeline = shallowRef<Timeline | null>(null);
+  const timeline = shallowRef<HistoryResult | null>(null);
   const session = computed(() =>
     inHistory.value
       ? (history.value?.session ?? null)
@@ -141,10 +141,10 @@ function createStore() {
         ? timeline.value?.summary
         : live.value?.histograms,
   );
+  const histogramCoveredMs = computed(() => live.value?.histogramCoveredMs);
   const points = computed(() =>
     drilledWorkerId.value ? ring.value : (timeline.value?.points ?? []),
   );
-  const peakPoints = computed(() => timeline.value?.peaks ?? []);
   const active = computed(() =>
     drilledWorkerId.value ? workerActive.value : (live.value?.activeRequests ?? []),
   );
@@ -200,13 +200,7 @@ function createStore() {
     const id = targetId.value;
     lastChartRead = Date.now();
     try {
-      const result = await readTimeline(
-        id,
-        query,
-        activeScope.value === 'router',
-        timeline.value,
-        signal,
-      );
+      const result = await api.history(id, { ...query, points: 480 }, signal);
       if (signal.aborted) return;
       timeline.value = result;
       historyError.value = '';
@@ -338,6 +332,7 @@ function createStore() {
     timingChange.value = null;
   }
   function resetWorker() {
+    ledger.closeRequest();
     workerSnapshot.value = null;
     workerInfo.value = null;
     previous = null;
@@ -561,7 +556,6 @@ function createStore() {
     inHistory,
     drilledWorkerId,
     points,
-    peakPoints,
     info,
     snapshot,
     serveInfo,
@@ -570,6 +564,7 @@ function createStore() {
     router,
     summary,
     histograms,
+    histogramCoveredMs,
     sessions,
     session,
     preset,

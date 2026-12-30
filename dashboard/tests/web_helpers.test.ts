@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { ref, shallowRef } from 'vue';
 import { defaultThemes } from '../shared/default_themes.js';
 import { emptyBucket } from '../shared/timeline.js';
-import { appendPeaks } from '../web/state/timeline.js';
+import { summarizeBucket } from '../server/statistics.js';
 import type { ChartPoint } from '../shared/types.js';
-import { buildUPlotData, pushWorkerRingPoint } from '../web/charts/series.js';
+import { buildUPlotData, panels, pushWorkerRingPoint } from '../web/charts/series.js';
 import {
   formatAge,
   formatBytes,
@@ -19,9 +20,13 @@ import {
   formatRatio,
   formatTokens,
   formatTopology,
+  formatWindow,
 } from '../web/format.js';
 import { workerLatencies } from '../web/latency.js';
-import { filterEvents, filterRequests } from '../web/state/ledger.js';
+import { heroMetrics } from '../web/metrics.js';
+import { api } from '../web/state/api.js';
+import { filterEvents, filterRequests, useLedger } from '../web/state/ledger.js';
+import type { DashboardStore } from '../web/state/store.js';
 import { tabs, coerceTab } from '../web/tabs.js';
 import { resolveTheme } from '../web/theme.js';
 import { event, request, serveInfo, serveSnapshot } from './fixtures.js';
@@ -37,6 +42,8 @@ test('formatters distinguish binary storage, decimal network rates and ratios', 
   assert.equal(formatPct(0.125), '12.5%');
   assert.equal(formatRatio(-0.5678), '-0.568');
   assert.equal(formatDuration(3725), '1h 2m');
+  assert.equal(formatWindow(500), '0.5s');
+  assert.equal(formatWindow(30_001), '30s');
   assert.equal(formatAge(1250, 5000), '3s ago');
   const at = new Date(2026, 5, 21, 9, 8, 7, 9).getTime();
   assert.equal(formatClock(at, true), '09:08:07.009');
@@ -51,12 +58,28 @@ test('formatters distinguish binary storage, decimal network rates and ratios', 
     formatRatio,
     formatInt,
     formatDuration,
+    formatWindow,
     formatAge,
     formatClock,
     formatDateTimeLocal,
   ]) {
     for (const value of [null, undefined, NaN, Infinity]) assert.equal(f(value), '—');
   }
+});
+test('throughput labels distinguish actual sample coverage and the upstream rate window', () => {
+  const snapshot = serveSnapshot(1);
+  const caption = (coveredMs: number) => {
+    const summary = summarizeBucket({ ...emptyBucket(), coveredMs }, {});
+    return heroMetrics({
+      activeScope: 'serve',
+      snapshot,
+      serve: snapshot,
+      summary,
+    } as DashboardStore)[0].caption;
+  };
+  assert.match(caption(0), /^10s average/);
+  assert.match(caption(5000), /^5s average/);
+  assert.match(caption(15_000), /^15s average/);
 });
 test('topology omits unit axes and the derived KV axis', () => {
   const t = serveInfo().topology;
@@ -188,22 +211,47 @@ test('worker distributions count completed requests and preserve the overflow bi
   assert.equal(result.queue.count, 2);
   assert.equal(workerLatencies([]).ttft.p50, null);
 });
-test('router peak pressure retains extrema and gaps across incremental history reads', () => {
-  const points: ChartPoint[] = [],
-    peaks: ChartPoint[] = [];
-  for (const i of [1, 2, 4]) pushWorkerRingPoint(points, serveSnapshot(i - 1), serveSnapshot(i));
-  const buckets = points.map((p, i) => {
-    const b = emptyBucket(p.start);
-    b.end = p.at;
-    b.coveredMs = p.coveredMs;
-    b.gauges.peak_pressure_ratio = [800, 1000, 0.7, i === 1 ? 0.99 : 0.9, 0.8];
-    return b;
+test('peak panel plots cluster peak pressure with its own envelope and gaps', () => {
+  const points: ChartPoint[] = [];
+  for (const i of [1, 3]) pushWorkerRingPoint(points, serveSnapshot(i - 1), serveSnapshot(i));
+  for (const p of points)
+    Object.assign(p, { peakPressure: 0.8, peakPressureMax: 0.99, peakPressureMin: 0.7 });
+  const [, mean, high, low] = buildUPlotData(points, panels.peak.keys);
+  assert.deepEqual(mean, [0.8, null, 0.8]);
+  assert.deepEqual(high, [0.99, null, 0.99]);
+  assert.deepEqual(low, [0.7, null, 0.7]);
+});
+test('an open request follows live phases across filters and rotation, preserving historical rows', async (t) => {
+  t.mock.method(api, 'events', async () => ({ items: [], next: null }));
+  const queued = request(1, 1000, 'queued');
+  const active = shallowRef([queued]),
+    recent = shallowRef([request(2, 2000)]),
+    inHistory = ref(false);
+  const ledger = useLedger({
+    targetId: ref('local'),
+    workerId: ref(null),
+    tab: ref('requests'),
+    session: ref('s'),
+    history: ref(null),
+    inHistory,
+    active,
+    recent,
+    events: shallowRef([]),
   });
-  appendPeaks(peaks, { points: points.slice(0, 1), buckets: buckets.slice(0, 1) }, 5000);
-  appendPeaks(peaks, { points: points.slice(1), buckets: buckets.slice(1) }, 5000);
-  assert.equal(peaks.length, 2);
-  assert.equal(peaks[0].coveredMs, 2000);
-  assert.equal(peaks[0].devicePressure, 0.99);
-  assert.equal(peaks[0].devicePressureMin, 0.7);
-  assert.deepEqual(buildUPlotData(peaks, ['devicePressure'])[1], [0.99, null, 0.9]);
+  ledger.requestFilters.state = 'active';
+  await ledger.openRequest(queued);
+  assert.equal(ledger.selectedRequest.value?.phase, 'queued');
+  active.value = [request(1, 1000, 'decoding')];
+  assert.equal(ledger.selectedRequest.value?.phase, 'decoding');
+  active.value = [];
+  recent.value = [request(2, 2000), request(1, 1000)];
+  assert.equal(ledger.selectedRequest.value?.phase, 'completed');
+  recent.value = [];
+  assert.equal(ledger.selectedRequest.value, queued);
+  ledger.closeRequest();
+  assert.equal(ledger.selectedRequest.value, null);
+  inHistory.value = true;
+  recent.value = [request(1, 1000)];
+  await ledger.openRequest(queued);
+  assert.equal(ledger.selectedRequest.value, queued);
 });

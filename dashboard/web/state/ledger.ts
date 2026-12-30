@@ -159,21 +159,27 @@ export function useLedger(source: LedgerSource) {
         : events.value,
   );
 
-  const selectedRequest = shallowRef<RequestRecord | null>(null);
+  const selection = shallowRef<RequestRecord | null>(null);
+  const selectedRequest = computed(() => {
+    const fallback = selection.value;
+    if (!fallback || inHistory.value) return fallback;
+    const sameId = (row: RequestRecord) => row.request_id === fallback.request_id;
+    return active.value.find(sameId) ?? recent.value.find(sameId) ?? fallback;
+  });
   const related = shallowRef<ObsEvent[]>([]),
     relatedError = ref(''),
     relatedLoading = ref(false);
   let lookup: AbortController | undefined;
   function closeRequest() {
     lookup?.abort();
-    selectedRequest.value = null;
+    selection.value = null;
     related.value = [];
     relatedError.value = '';
     relatedLoading.value = false;
   }
   async function openRequest(r: RequestRecord) {
     closeRequest();
-    selectedRequest.value = r;
+    selection.value = r;
     if (workerId.value) return;
     lookup = new AbortController();
     const { signal } = lookup;

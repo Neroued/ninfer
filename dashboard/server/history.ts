@@ -29,6 +29,11 @@ CREATE TABLE IF NOT EXISTS sessions (
   info_json TEXT NOT NULL, bounds_json TEXT NOT NULL, PRIMARY KEY (target_id,session_id)
 );
 CREATE INDEX IF NOT EXISTS session_time ON sessions(target_id,last_seen);
+CREATE TABLE IF NOT EXISTS session_inventories (
+  target_id TEXT NOT NULL, session_id TEXT NOT NULL, effective_ms INTEGER NOT NULL,
+  info_json TEXT NOT NULL, PRIMARY KEY (target_id,session_id,effective_ms),
+  FOREIGN KEY (target_id,session_id) REFERENCES sessions(target_id,session_id) ON DELETE CASCADE
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS metrics (
   target_id TEXT NOT NULL, session_id TEXT NOT NULL, resolution INTEGER NOT NULL,
   end_ms INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (target_id,session_id,resolution,end_ms)
@@ -136,6 +141,7 @@ export class History {
     if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true });
     const db = (this.db = new Database(path));
     db.pragma('journal_mode = WAL');
+    db.pragma('foreign_keys = ON');
     db.exec(schema);
     db.exec(`UPDATE requests SET terminal=1, phase='interrupted',
       data_json=json_set(data_json,'$.phase','interrupted') WHERE terminal=0`);
@@ -144,6 +150,14 @@ export class History {
       ON CONFLICT(target_id,session_id) DO UPDATE SET last_seen=excluded.last_seen,
       info_json=excluded.info_json, bounds_json=json_patch(sessions.bounds_json,excluded.bounds_json),
       model_label=excluded.model_label, version=excluded.version`);
+    // /obs/info stamps every read. Compare the inventory without its observation
+    // clocks, retaining the original wire values in the first sample of each version.
+    const inventory = db.prepare(`INSERT OR REPLACE INTO session_inventories
+      SELECT @targetId,@sessionId,@at,@infoJson
+      WHERE json_remove(@infoJson,'$.monotonic_ns','$.timestamp_unix_ms') IS NOT (
+        SELECT json_remove(info_json,'$.monotonic_ns','$.timestamp_unix_ms')
+        FROM session_inventories WHERE target_id=@targetId AND session_id=@sessionId
+        ORDER BY effective_ms DESC LIMIT 1)`);
     const fine = db.prepare('INSERT OR IGNORE INTO metrics VALUES (?,?,?,?,?)');
     const rollup = db.prepare('INSERT OR REPLACE INTO metrics VALUES (?,?,?,?,?)');
     const prior = db.prepare<unknown[], MetricRow>(`SELECT end_ms,data FROM metrics
@@ -153,6 +167,7 @@ export class History {
         info.service === 'serve'
           ? info.model.model_id
           : info.configured_model_id || info.models.map((m) => m.id).join(', ');
+      const infoJson = JSON.stringify(info);
       session.run(
         targetId,
         sessionId,
@@ -161,9 +176,10 @@ export class History {
         model,
         at,
         at,
-        JSON.stringify(info),
+        infoJson,
         JSON.stringify(bounds),
       );
+      inventory.run({ targetId, sessionId, at, infoJson });
       if (!bucket) return;
       // Fine keys retain the exact end even for subsecond sampling. Only a
       // newly inserted observation contributes to the two parent buckets.
@@ -255,10 +271,17 @@ export class History {
     includeBuckets = false,
   ): Promise<HistoryResult | null> {
     const session = this.db
-      .prepare<[string, string], SessionData>(
-        'SELECT info_json,bounds_json FROM sessions WHERE target_id=? AND session_id=?',
+      .prepare<[number, string, string], SessionData>(
+        `SELECT COALESCE(
+          (SELECT info_json FROM session_inventories
+           WHERE target_id=s.target_id AND session_id=s.session_id AND effective_ms<=?
+           ORDER BY effective_ms DESC LIMIT 1),
+          (SELECT info_json FROM session_inventories
+           WHERE target_id=s.target_id AND session_id=s.session_id ORDER BY effective_ms LIMIT 1),
+          s.info_json) AS info_json,s.bounds_json
+        FROM sessions s WHERE target_id=? AND session_id=?`,
       )
-      .get(targetId, sessionId);
+      .get(to, targetId, sessionId);
     if (!session) return null;
     // Old partial minutes cannot be split after fine retention expires.
     // Return the effective range, rounded outward only on those edges.
@@ -267,9 +290,9 @@ export class History {
     if (to < fineStart) to = Math.ceil(to / MINUTE) * MINUTE;
     const span = to - from;
     const resolutionMs =
-      span >= HOUR * maxPoints
+      span >= HOUR * maxPoints || span >= 48 * HOUR
         ? HOUR
-        : from < fineStart || span >= MINUTE * maxPoints
+        : from < fineStart || span >= HOUR
           ? MINUTE
           : SECOND;
     const aggregationMs = chartInterval(span, resolutionMs, maxPoints);

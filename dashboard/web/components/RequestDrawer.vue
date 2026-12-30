@@ -99,7 +99,7 @@ const counts = computed<Metric[]>(() => {
         <h3>Tokens & execution</h3>
         <MetricList :rows="counts" />
       </section>
-      <section>
+      <section v-if="d.relatedLoading || d.relatedError || d.relatedEvents.length">
         <h3>Correlated events</h3>
         <p v-if="d.relatedError" class="alert">{{ d.relatedError }}</p>
         <EventStream

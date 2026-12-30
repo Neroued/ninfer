@@ -17,6 +17,8 @@ export const formatInt = (value: Reading) => number(value, 0);
 export const formatRate = (value: Reading) => measure(value, 'tok/s', 1);
 export const formatTokens = (value: Reading) => measure(value, 'tok', 0);
 export const formatMs = (value: Reading) => measure(value, 'ms', 3);
+export const formatWindow = (ms: Reading) =>
+  valid(ms) && ms >= 0 ? number(ms / 1000, 1) + 's' : missing;
 export const formatGbps = (value: Reading) => measure(value, 'Gbit/s', 3);
 export const formatPct = (value: Reading) =>
   valid(value) ? number(value * 100, 1) + '%' : missing;

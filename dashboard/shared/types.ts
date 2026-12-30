@@ -722,6 +722,7 @@ export interface TargetLiveState extends TargetDescriptor {
   summary5s: Summary;
   window10s: WindowRates | null;
   histograms: Distributions;
+  histogramCoveredMs: number;
   requestsError: string | null;
   eventsError: string | null;
 }
@@ -739,6 +740,7 @@ export const chartSeries = {
   prefill: 'prefill_tps',
   stepMs: 'step_cadence_ms',
   devicePressure: 'device_pressure',
+  peakPressure: 'peak_pressure_ratio',
   deviceOccupancy: 'device_occupancy',
   hostPressure: 'host_pressure',
   hostOccupancy: 'host_occupancy',

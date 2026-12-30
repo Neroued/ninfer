@@ -24,9 +24,9 @@ import {
 } from './fixtures.js';
 
 async function until(check: () => boolean, label: string) {
-  const deadline = Date.now() + 7000;
+  const deadline = performance.now() + 7000;
   while (!check()) {
-    if (Date.now() > deadline) assert.fail(`Timed out waiting for ${label}`);
+    if (performance.now() > deadline) assert.fail(`Timed out waiting for ${label}`);
     await sleep(20);
   }
 }
@@ -36,7 +36,9 @@ async function mockService(t: TestContext, service: Service) {
   const state = {
     started: Date.now() - 10_000,
     sample: 0,
+    metricSample: 0,
     offline: false,
+    warmWorker: false,
     timing: true,
     paths: [] as string[],
     resumes: [] as string[],
@@ -82,6 +84,9 @@ async function mockService(t: TestContext, service: Service) {
             delete s.context.shards;
             delete s.steps.decode_by_batch;
           }
+        } else if (state.warmWorker) {
+          s.workers.push({ ...s.workers[0], instance_id: 'warm' });
+          s.cluster_totals.committed_decode_tokens += 50_000;
         }
         return json(s);
       }
@@ -96,9 +101,10 @@ async function mockService(t: TestContext, service: Service) {
         });
       }
       case '/metrics':
+        // The metrics and snapshot requests race on separate connections.
         return res
           .writeHead(200, { 'Content-Type': 'text/plain; version=0.0.4' })
-          .end(metrics(scope, state.sample));
+          .end(metrics(scope, ++state.metricSample));
       case '/obs/events/recent': {
         const since = Number(address.searchParams.get('since_seq') ?? 0);
         state.backfills.push(since);
@@ -327,7 +333,7 @@ test('multi-target HTTP, diagnostics, worker reads, SSE replay, service restarts
   serve.cut();
   serve.state.started = Date.now();
   serve.state.events = [event(1, Date.now())];
-  serve.state.sample = 0;
+  serve.state.sample = serve.state.metricSample = 0;
   await until(
     () => local.descriptor().sessionId !== previous && local.live().events[0]?.seq === 1,
     'restart',
@@ -350,6 +356,45 @@ test('multi-target HTTP, diagnostics, worker reads, SSE replay, service restarts
     'local recovery',
   );
   assert.equal(local.descriptor().error, null);
+});
+
+test('slow samples report actual coverage and a warm router join leaves one clean gap', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'], now: Date.now() });
+  const router = await mockService(t, 'router');
+  const interval = 15_000;
+  const config = parseConfig({ sampling_interval_ms: interval, target_url: router.url });
+  const history = new History(':memory:');
+  const manager = new CollectorManager(config, history);
+  const target = manager.get('local')!;
+  t.after(async () => {
+    await manager.stop();
+    history.close();
+  });
+  const start = Date.now();
+  const advance = async () => {
+    t.mock.timers.tick(interval);
+    await until(() => target.descriptor().lastSampleAt === Date.now(), 'next slow sample');
+    return target.live();
+  };
+  manager.start();
+  await until(() => target.live().eventsConnected, 'router baseline');
+  const first = await advance();
+  assert.equal(first.summary5s.coveredMs, interval);
+  assert.equal(first.histogramCoveredMs, interval);
+  assert.equal(first.histograms.ttft.count, 1);
+  const second = await advance();
+  assert.equal(second.summary5s.coveredMs, interval);
+  assert.equal(second.histogramCoveredMs, 2 * interval);
+  assert.equal(second.histograms.ttft.count, 2);
+  router.state.warmWorker = true;
+  const joined = await advance();
+  assert.equal(joined.summary5s.decodeTps, null);
+  const next = await advance();
+  assert.ok(Math.abs(next.summary5s.decodeTps! - 10 / 15) < 1e-9);
+  const result = (await history.query('local', next.sessionId!, start, Date.now(), 480))!;
+  assert.equal(result.summary.counters.committed_decode, 30);
+  assert.equal(result.points.length, 3);
+  for (const point of result.points) assert.ok(Math.abs(point.decode! - 10 / 15) < 1e-9);
 });
 
 test('terminal-only persistence deduplicates ledger replays and filters errors, slow requests and disabled history', async (t) => {

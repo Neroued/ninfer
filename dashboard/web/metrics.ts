@@ -12,6 +12,7 @@ import {
   formatPct,
   formatRatio,
   formatTokens,
+  formatWindow,
   number,
   onOff,
   pressureTone,
@@ -150,12 +151,13 @@ export function heroMetrics(d: DashboardStore): HeroMetric[] {
   const h = d.summary,
     s = d.snapshot,
     w = h?.coveredMs ? null : s?.window_10s,
+    coveredMs = w ? w.window_seconds * 1000 : h?.coveredMs,
     isRouter = d.activeScope === 'router';
   const span = d.inHistory
     ? 'Selected range'
-    : w
-      ? number(w.window_seconds, 1) + 's average'
-      : '5s average';
+    : coveredMs
+      ? formatWindow(coveredMs) + ' average'
+      : 'Awaiting samples';
   const average = h?.avgDecodeBatch ?? w?.average_decode_batch;
   const prefix = h?.prefixHitRatio ?? w?.prefix_cache_hit_ratio;
   const throughput: HeroMetric[] = [

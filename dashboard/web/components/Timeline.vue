@@ -20,7 +20,7 @@ const d = useDashboardStore();
         v-for="id in ids"
         :key="id"
         :panel="panels[id]"
-        :points="id === 'peak' ? d.peakPoints : d.points"
+        :points="d.points"
         :zoomable="!d.drilledWorkerId"
         :range="d.drilledWorkerId ? null : d.range"
         @zoom="d.zoom"

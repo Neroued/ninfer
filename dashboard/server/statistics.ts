@@ -26,6 +26,11 @@ function bandwidth(c: Bucket['counters']): number | null {
 export function computeInterval(before: SampleFrame, after: SampleFrame): Bucket | null {
   const ms = (after.monotonicNs - before.monotonicNs) / 1e6;
   if (before.sessionId !== after.sessionId || !(ms > 0) || !(after.at > before.at)) return null;
+  // Router totals include a joining worker's lifetime counters on its first rollup.
+  if (after.connectedWorkers) {
+    const prior = new Set(before.connectedWorkers);
+    if (after.connectedWorkers.some((id) => !prior.has(id))) return null;
+  }
   const bucket = emptyBucket(before.at);
   bucket.end = after.at;
   bucket.coveredMs = ms;
@@ -135,5 +140,9 @@ export function toChartPoint(bucket: Bucket): ChartPoint {
     point[`${key}Min`] = gauge?.[2] ?? null;
     point[`${key}Max`] = gauge?.[3] ?? null;
   }
+  // Merged means use the total steps and pull duration. Gauges retain the envelope.
+  const c = bucket.counters;
+  point.stepMs = ratio(c.decode_busy_ns / 1e6, c.decode_steps) ?? point.stepMs;
+  point.pdBandwidthGbps = bandwidth(c) ?? point.pdBandwidthGbps;
   return point;
 }

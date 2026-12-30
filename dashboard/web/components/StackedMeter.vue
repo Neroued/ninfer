@@ -15,14 +15,8 @@ import MetricList from './MetricList.vue';
 const props = defineProps<{ name: string; tier: ContextTierSnapshot; compact?: boolean }>();
 const parts = computed(() => {
   const t = props.tier;
-  // Live already includes pinned, evictable and quarantined payloads.
-  const active = Math.max(
-    0,
-    t.live_bytes - t.pinned_bytes - t.evictable_bytes - t.quarantined_bytes,
-  );
   return [
     { label: 'Pinned', bytes: t.pinned_bytes, tone: props.name === 'Host' ? 'transfer' : 'decode' },
-    { label: 'Active', bytes: active, tone: 'ink' },
     { label: 'Evictable', bytes: t.evictable_bytes, tone: 'ok' },
     { label: 'Retiring', bytes: t.retiring_bytes, tone: 'prefill' },
     { label: 'Quarantined', bytes: t.quarantined_bytes, tone: 'alert' },

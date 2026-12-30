@@ -85,12 +85,64 @@ test('Router routing counters, cluster byte ratios, instantaneous gauges and lin
   assert.equal(s.counters.mux_errors, 2);
   assert.equal(s.gauges['routing.prefix_index_entries'][4], 0);
   const point = toChartPoint(bucket);
+  assert.equal(point.pdBandwidthGbps, 15);
   assert.equal(point.pdBandwidthGbpsMax, 15);
   assert.equal(point.devicePressure, 0.5);
   assert.equal(point.deviceOccupancy, 0.7);
   assert.equal(point.hostPressure, null);
   assert.equal(point.importing, 1);
   assert.equal(point.gpuActiveMs, null);
+});
+
+test('router rebaselines a warm join or reconnect and accepts departures and reordered workers', () => {
+  const frame = (n: number, online: boolean, lifetime: number) => {
+    const s = routerSnapshot(n);
+    s.workers.push({
+      ...s.workers[0],
+      instance_id: 'new',
+      healthy: false,
+      mux_sessions_alive: online ? 1 : 0,
+    });
+    if (n % 2) s.workers.reverse();
+    s.cluster_totals.committed_decode_tokens += lifetime;
+    return extractRouterFrame(s, 'cluster');
+  };
+  const initial = frame(1, false, 0),
+    joined = frame(2, true, 50_000),
+    steady = frame(3, true, 50_000),
+    left = frame(4, false, 50_000);
+  assert.equal(computeInterval(initial, joined), null);
+  const next = toChartPoint(computeInterval(joined, steady)!);
+  assert.equal(next.decode, 10);
+  assert.equal(next.peakPressure, 0.8);
+  assert.equal(toChartPoint(computeInterval(steady, left)!).decode, 10);
+  assert.equal(computeInterval(left, frame(5, true, 100_000)), null);
+});
+
+test('merged cadence and pull bandwidth use total steps and duration, retaining sample extrema', () => {
+  const a = frame(0),
+    b = frame(1),
+    c = frame(2);
+  Object.assign(b.counters, {
+    decode_steps: 100,
+    decode_busy_ns: 1e9,
+    pd_pull_duration_ms_total: 1,
+  });
+  Object.assign(c.counters, {
+    decode_steps: 101,
+    decode_busy_ns: 1.1e9,
+    pd_pull_duration_ms_total: 10,
+  });
+  const merged = emptyBucket();
+  mergeBucket(merged, computeInterval(a, b)!);
+  mergeBucket(merged, computeInterval(b, c)!);
+  const point = toChartPoint(merged);
+  assert.ok(Math.abs(point.stepMs! - 1100 / 101) < 1e-9);
+  assert.deepEqual([point.stepMsMin, point.stepMsMax], [10, 100]);
+  // Two 1 MB pulls took 1 ms and 9 ms respectively.
+  assert.ok(Math.abs(point.pdBandwidthGbps! - 1.6) < 1e-9);
+  assert.ok(Math.abs(point.pdBandwidthGbpsMin! - 8 / 9) < 1e-9);
+  assert.equal(point.pdBandwidthGbpsMax, 8);
 });
 
 test('reject restarts, clock reversals, regressing counters and incompatible histograms', () => {
@@ -136,7 +188,7 @@ test('hierarchical rollups preserve coverage, sparse timing, extrema, histograms
   assert.equal(p.decodeMin, 10 / 1.5);
   assert.equal(p.decodeMax, 40);
   assert.equal(p.prefill, 60);
-  assert.equal(p.stepMs, 5.25);
+  assert.equal(p.stepMs, summary.stepCadenceMs);
   assert.equal(p.stepMsMin, 3);
   assert.equal(p.stepMsMax, 6);
   assert.deepEqual(downsample([first, second], 2000), [hour]);

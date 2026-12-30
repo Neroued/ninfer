@@ -1,0 +1,42 @@
+{
+  "name": "ninfer-dashboard",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.12"
+  },
+  "scripts": {
+    "test": "tsx --test tests/*.test.ts",
+    "check": "npm run check:server && vue-tsc --noEmit -p tsconfig.json",
+    "check:server": "tsc --noEmit -p tsconfig.server.json",
+    "build": "npm run check && npm run build:server && vite build",
+    "build:server": "tsc -p tsconfig.server.json",
+    "start": "node dist/server/main.js",
+    "dev": "vite",
+    "dev:server": "tsx watch server/main.ts",
+    "format": "prettier --write server shared tests \"web/**/*.{ts,vue,css,json}\" config.example.json package.json tsconfig*.json *.ts index.html --no-error-on-unmatched-pattern"
+  },
+  "dependencies": {
+    "@fastify/static": "^11.0.0",
+    "better-sqlite3": "^12.11.1",
+    "eventsource-parser": "^4.1.3",
+    "fastify": "^5.12.10"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/node": "^22.0.0",
+    "@vitejs/plugin-vue": "^6.0.10",
+    "prettier": "^3.0.0",
+    "tsx": "^4.0.0",
+    "typescript": "~5.9.3",
+    "uplot": "^1.6.32",
+    "vite": "^8.4.6",
+    "vue": "^3.5.44",
+    "vue-tsc": "^3.3.14"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true,
+    "better-sqlite3@12.11.1": true
+  }
+}

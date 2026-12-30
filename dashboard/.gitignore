@@ -1,0 +1,7 @@
+node_modules/
+dist/
+data/
+config.local.json
+.env
+*.sqlite*
+.agent-tmp/

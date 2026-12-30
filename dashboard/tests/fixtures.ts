@@ -1,0 +1,595 @@
+import type {
+  ContextTierSnapshot,
+  IngressCounters,
+  ObsEvent,
+  RequestRecord,
+  RouterInfo,
+  RouterSnapshot,
+  ServeInfo,
+  ServeSnapshot,
+  Service,
+  SteadyStepBucket,
+  WorkerLiveSummary,
+} from '../shared/types.js';
+
+export function envelope<S extends Service>(service: S, at: number) {
+  return { service, version: '1.0', timestamp_unix_ms: at, monotonic_ns: at * 1e6 };
+}
+
+const locality = { node_id: 0, domain_id: 0, clique_id: 0, numa_node: 0 };
+const coords = { dp: 0, pp: 0, pcp: 0, tp: 0, dcp: 0, kv_cp: 0, sp: 0, ep: 0, etp: 0, vocab_tp: 0 };
+const topology = {
+  world_size: 1,
+  dp: 1,
+  pp: 1,
+  pcp: 1,
+  tp: 1,
+  dcp: 1,
+  kv_cp: 1,
+  sp: 1,
+  ep: 1,
+  etp: 1,
+  vocab_tp: 1,
+  coupled_ep_domain_id: 0,
+};
+const listener = { listen_host: 'localhost', listen_port: 8000 };
+const peer = {
+  instance_id: 'node:1',
+  role: 'unified',
+  model_id: 'sample',
+  host: 'localhost',
+  port: 8000,
+};
+const identity = { numeric_instance_id: 1, incarnation_epoch: 1, locality, topology };
+
+export function serveInfo(start = 0): ServeInfo {
+  return {
+    ...envelope('serve', start),
+    ...listener,
+    ...identity,
+    binary: 'ninfer-serve',
+    started_unix_ms: start,
+    instance_id: peer.instance_id,
+    role: peer.role,
+    model: {
+      model_id: 'sample',
+      architecture: 'test',
+      frontend_family: 'text',
+      artifact_path: 'sample.ninfer',
+      artifact_bytes: 32,
+      kv_quant: 'none',
+      index_cache_quant: 'none',
+      linear_state_dtype: '',
+      ngram: { placement: 'none', format: 'none', artifact_path: '', table_bytes: 0 },
+      speculative: { mode: 'none', draft_tokens: 0, proposal_head: 'none', adaptive: false },
+      graph: { enabled: true, buckets: [1, 2] },
+      features: {
+        overlap: false,
+        prefix_cache: true,
+        vision: false,
+        offload_moe: false,
+        eplb: false,
+        eplb_extra_slots: 0,
+      },
+      limits: {
+        max_batch_size_per_replica: 8,
+        max_batch_size_total: 8,
+        max_context_tokens: 4096,
+        prefill_chunk_tokens: 32,
+      },
+    },
+    pd: {
+      enabled: true,
+      pool_role: 'unified',
+      handoff_mode: 'full_state',
+      transfer_backends: [],
+      data_bind_host: '',
+      advertised_host: '',
+      staging_ring_mb: 16,
+    },
+    capacity: {
+      kv_tokens_per_replica_peak: 128,
+      kv_tokens_per_replica_at_max_batch: 64,
+      kv_tokens_total_peak: 128,
+      kv_tokens_total_at_max_batch: 64,
+      max_state_slots_per_replica_peak: 8,
+      block_tokens: 16,
+      kv_bytes_per_block: 128,
+      state_slot_bytes: 0,
+    },
+    startup_timings_ms: {
+      fabric_probe: 1,
+      model_load_rank0: 2,
+      warmup_total_rank0: 4,
+      warmup_prefill_rank0: 2,
+      warmup_graphs_rank0: 2,
+      warmup_vision_rank0: 0,
+      total_boot: 7,
+    },
+    ranks: [
+      {
+        rank: 0,
+        local_rank: 0,
+        node_id: 0,
+        hostname: 'node',
+        device_id: 0,
+        device_name: 'device',
+        compute_capability: '',
+        pci_bus_id: '',
+        numa_node: 0,
+        unified_memory: false,
+        rdma_hca_count: 0,
+        comm_backend: '',
+        coords,
+        memory: {
+          device_total_bytes: 2048,
+          device_ceiling_bytes: 1800,
+          device_weights_bytes: 32,
+          device_expert_cache_bytes: 0,
+          device_workspace_bytes: 128,
+          device_aux_bytes: 32,
+          device_vision_pool_bytes: 0,
+          device_comm_retained_bytes: 0,
+          device_arena_bytes: 1024,
+          device_warmup_growth_bytes: 16,
+          device_free_post_boot_bytes: 816,
+          host_total_bytes: 2048,
+          host_arena_bytes: 512,
+          host_pinned_bytes: 0,
+          host_free_post_boot_bytes: 1536,
+        },
+        warmup_graphs_captured: 2,
+        model_load_ms: 2,
+        warmup_total_ms: 4,
+      },
+    ],
+  };
+}
+
+export function routerInfo(start = 0): RouterInfo {
+  return {
+    ...envelope('router', start),
+    ...listener,
+    binary: 'ninfer-router',
+    started_unix_ms: start,
+    ha_role: 'active',
+    configured_model_id: 'sample',
+    models: [{ id: 'sample', max_context_tokens: 4096, frontend_family: 'text' }],
+    config: {
+      frontend_threads: 2,
+      mux_connections_per_peer: 1,
+      max_pending_admissions: 100,
+      admission_queue_timeout_ms: 5000,
+      prefill_timeout_ms: 5000,
+      import_timeout_ms: 5000,
+      inter_token_timeout_ms: 5000,
+    },
+    workers: [
+      {
+        ...peer,
+        ...identity,
+        connected: true,
+        hello_received: true,
+        version: '1.0',
+        architecture: 'test',
+        hardware: { device_name: 'device', device_total_bytes: 2048, unified_memory: false },
+        memory: {
+          device_arena_bytes: 1024,
+          host_arena_bytes: 512,
+          kv_tokens_total_peak: 128,
+          kv_tokens_total_at_max_batch: 64,
+        },
+        features: {
+          kv_quant: 'none',
+          speculative_mode: 'none',
+          draft_tokens: 0,
+          graph_enabled: true,
+          prefix_cache: true,
+          vision: false,
+          eplb: false,
+          pd_enabled: true,
+        },
+      },
+    ],
+  };
+}
+
+const window_10s = {
+  window_seconds: 10,
+  prefill_tokens_per_second: 40,
+  decode_tokens_per_second: 10,
+  average_decode_batch: 2,
+  step_cadence_ms: 3,
+  speculative_acceptance_rate: 0.5,
+  tokens_per_round: 1.5,
+  prefix_cache_hit_ratio: 0.2,
+};
+const tier: ContextTierSnapshot = {
+  total_bytes: 1024,
+  usable_bytes: 1000,
+  shared_free_chunk_bytes: 300,
+  allocated_slab_bytes: 700,
+  slab_free_bytes: 0,
+  live_bytes: 700,
+  pinned_bytes: 500,
+  evictable_bytes: 200,
+  retiring_bytes: 0,
+  quarantined_bytes: 0,
+  avail_bytes: 500,
+  avail_tokens: 16,
+  waterline_gap_bytes: 0,
+  host_direct_avail_bytes: 0,
+  lifetime_max_pressure_ratio: 0.75,
+  bottleneck_replica_id: 0,
+  min_avail_tokens: 16,
+  pressure_ratio: 0.5,
+  occupancy_ratio: 0.7,
+};
+const shardTier = {
+  ...tier,
+  tracks: [
+    {
+      track_id: 0,
+      residency: 'device_resident' as const,
+      live_pages: 7,
+      free_pages: 0,
+      evictable_pages: 2,
+      retiring_pages: 0,
+      quarantined_pages: 0,
+      allocated_slab_bytes: 700,
+    },
+  ],
+  state: {
+    live_slots: 1,
+    free_slots: 3,
+    evictable_slots: 0,
+    retiring_slots: 0,
+    quarantined_slots: 0,
+    allocated_bytes: 16,
+  },
+};
+const counts = (n: number, active = 0): IngressCounters => ({
+  active,
+  total: n + active,
+  completed: n,
+  cancelled: 0,
+  failed: 0,
+  rejected: 0,
+});
+const timing = { mean_ms: 1, p50_ms: 0.8, p95_ms: 1.1 };
+
+export function serveSnapshot(n: number, at = n * 1000): ServeSnapshot {
+  const bucket = {
+    steps: n,
+    rows: 2 * n,
+    prefill_rows: 0,
+    decode_rows: 2 * n,
+    spec_rows: 0,
+    input_tokens: 2 * n,
+    committed_tokens: 2 * n,
+    drafted_tokens: 0,
+    accepted_tokens: 0,
+    busy_cadence_ns: 4e6 * n,
+    total_latency_ns: 5e6 * n,
+    cadence_ms: 4,
+    latency_mean_ms: 5,
+    latency_min_ms: 4,
+    latency_max_ms: 6,
+  };
+  const steady: SteadyStepBucket = {
+    ...bucket,
+    steady_steps: n,
+    steady_tokens: 2 * n,
+    steady_ns: 4e6 * n,
+    steady_cadence_ms: 4,
+    steady_decode_tokens_per_second: 500,
+  };
+  return {
+    ...envelope('serve', at),
+    uptime_seconds: at / 1000,
+    latest_event_seq: 1,
+    window_10s,
+    instance: {
+      id: peer.instance_id,
+      model: 'sample',
+      role: 'unified',
+      pending_role: null,
+      healthy: true,
+      fatal_error: '',
+      draining: false,
+      paused: false,
+      weight_epoch: 0,
+      step_timing_enabled: true,
+    },
+    tokens: {
+      computed_prefill: 40 * n,
+      reused_prompt: 10 * n,
+      committed_decode: 10 * n,
+      generated_total: 11 * n,
+      prefix_cache_hit_ratio: 0.2,
+    },
+    scheduling: {
+      decode_steps: 4 * n,
+      decode_row_rounds: 8 * n,
+      preemptions: n,
+      optimistic_rollbacks: n,
+      hybrid_domain_steps: 0,
+      zero_source_commands: 0,
+      average_decode_batch: 2,
+    },
+    speculative: {
+      drafts_proposed: 4 * n,
+      drafts_accepted: 2 * n,
+      spec_row_rounds: 4 * n,
+      fallback_steps: n,
+      per_position: n
+        ? [{ position: 0, attempted: 4 * n, accepted: 2 * n, acceptance_rate: 0.5 }]
+        : [],
+      acceptance_rate: 0.5,
+      tokens_per_round: 1.5,
+    },
+    graph: { enabled: true, captured: 2, body_hits: n * 3, body_misses: n, hit_rate: 0.75 },
+    host_cache: {
+      demotions_started: n,
+      demotions_completed: n,
+      promotions_started: n,
+      promotions_completed: n,
+      promotions_coalesced: 0,
+      promotions_skipped_cost: 0,
+      pacer: { enabled: true, in_flight_bytes: 1024, yielded: n, throttled: n },
+    },
+    pd: {
+      active_export_leases: 2,
+      expired_export_leases: 0,
+      export_leases_released: n,
+      quarantined_peers: 0,
+      active_imports: 1,
+      imports_started: n + 1,
+      imports_completed: n,
+      imports_failed: 0,
+      release_retry_attempts: 0,
+      release_retry_exhausted: 0,
+      bytes_imported: 1e6 * n,
+      pull_duration_ms_total: 2 * n,
+    },
+    eplb: {
+      enabled: true,
+      steps_observed: n,
+      slow_windows: 0,
+      fast_drifts: 0,
+      plans_proposed: n,
+      plans_committed: n,
+      plans_aborted: 0,
+      slots_transferred: n,
+      primary_swaps: 0,
+      replicas_created: 0,
+      replicas_evicted: 0,
+      calib_cache_hits: 0,
+      calib_cache_misses: 0,
+      last_drift_cosine: 0.97,
+      calibrated_slot_tax_us: 1,
+    },
+    requests: {
+      ...counts(n, 4),
+      queued: 1,
+      promoting: 0,
+      queued_prefill_tokens: 16,
+      prefilling: 1,
+      decoding: 2,
+      by_ingress: {
+        direct: counts(n, 4),
+        mux_prefill: counts(0),
+        mux_decode: counts(0),
+        mux_unified: counts(0),
+      },
+    },
+    steps: {
+      prefill: bucket,
+      decode: { ...steady, steps: n * 2 },
+      speculative_verify: steady,
+      mixed: bucket,
+      decode_by_batch: n ? [{ batch: 2, ...steady }] : [],
+    },
+    step_timing: {
+      enabled: true,
+      window_capacity: 256,
+      samples: 10,
+      gpu_utilization_pct: 80,
+      cadence: timing,
+      gpu_active: timing,
+      gpu_skew: timing,
+      host_bubble: timing,
+      poll_commit: timing,
+      schedule_prep: timing,
+      control_wire: timing,
+      stage_launch: timing,
+    },
+    context: {
+      device: { ...tier },
+      host: { ...tier },
+      shards: [
+        {
+          replica_id: 0,
+          cp_rank: 0,
+          shared_physical_memory: false,
+          device: shardTier,
+          host: shardTier,
+        },
+      ],
+    },
+  };
+}
+
+const worker: WorkerLiveSummary = {
+  ...peer,
+  healthy: true,
+  draining: false,
+  mux_sessions_alive: 1,
+  mux_rtt_us: 1,
+  active_requests: 3,
+  prefilling_requests: 1,
+  decoding_requests: 2,
+  queued_requests: 1,
+  queued_prefill_tokens: 16,
+  importing_count: 1,
+  active_export_leases: 0,
+  pressure_ratio: 0.5,
+  occupancy_ratio: 0.7,
+  device_avail_bytes: 500,
+  device_evictable_bytes: 200,
+  host_avail_bytes: 500,
+  decode_step_ms: 3,
+  prefill_ms_per_token: 1,
+  graph_hit_rate: 0.75,
+  eplb_plans_committed: 2,
+  eplb_last_drift_cosine: 0.94,
+  router_prefill_active: 1,
+  router_decode_active: 2,
+  router_leases: 0,
+};
+
+export function routerSnapshot(n: number, at = n * 1000): RouterSnapshot {
+  return {
+    ...envelope('router', at),
+    uptime_seconds: at / 1000,
+    latest_event_seq: 1,
+    window_10s,
+    instance: { ha_role: 'active', ready: true, draining: false, models: ['sample'] },
+    routing: {
+      direct_unified_total: 2 * n,
+      disaggregated_pd_total: n,
+      rejected_overload_total: n,
+      rejected_capability_total: 0,
+      prefill_retries_total: n,
+      decode_retries_total: n,
+      failovers_total: n,
+      admission_queue_timeouts_total: n,
+      prefix_index_entries: 15,
+      prefix_index_approx_entries: 2,
+      prefix_route_hits_total: n * 3,
+      prefix_route_misses_total: n,
+    },
+    cluster_totals: {
+      computed_prefill_tokens: 40 * n,
+      reused_prompt_tokens: 10 * n,
+      committed_decode_tokens: 10 * n,
+      decode_steps: n * 4,
+      decode_row_rounds: n * 8,
+      decode_busy_ns: n * 12e6,
+      spec_drafts_proposed: n * 4,
+      spec_drafts_accepted: n * 2,
+      spec_row_rounds: n * 4,
+      preemptions: n,
+      device_usable_bytes: 1000,
+      device_live_bytes: 700,
+      device_avail_bytes: 500,
+      peak_pressure_ratio: 0.8,
+    },
+    requests: {
+      ...counts(n, 4),
+      queued: 1,
+      promoting: 0,
+      queued_prefill_tokens: 16,
+      waiting_prefill: 1,
+      waiting_import: 1,
+      streaming_decode: 2,
+      mux_errors: n,
+    },
+    workers: [worker],
+    pd_bandwidth_matrix: [
+      { src_instance_id: 'a', dst_instance_id: 'b', ewma_gbps: 10 },
+      { src_instance_id: 'b', dst_instance_id: 'c', ewma_gbps: 20 },
+    ],
+  };
+}
+
+export function request(id: number, at: number, phase = 'completed'): RequestRecord {
+  return {
+    request_id: id,
+    client_request_id: 'client-' + id,
+    trace_id: 'span-' + id,
+    api: 'text',
+    ingress: 'direct',
+    model: 'sample',
+    stream: true,
+    route_mode: 'local',
+    prefill_instance_id: 'a',
+    decode_instance_id: 'b',
+    replica_id: 0,
+    phase,
+    http_status: 200,
+    finish_reason: 'stop',
+    error_code: '',
+    error_message: '',
+    started_unix_ms: at,
+    elapsed_ms: 100,
+    prompt_tokens: 8,
+    cached_prompt_tokens: 0,
+    computed_prefill_tokens: 8,
+    completion_tokens: 2,
+    reasoning_tokens: 0,
+    committed_decode_tokens: 2,
+    decode_rounds: 2,
+    speculative_rounds: 0,
+    drafted_tokens: 0,
+    accepted_tokens: 0,
+    fallback_steps: 0,
+    preemptions: 0,
+    host_restores: 0,
+    prefill_retries: 0,
+    decode_retries: 0,
+    acceptance_rate: 0,
+    tokens_per_round: 1,
+    timings_ms: {
+      preprocess: 1,
+      queue: 3,
+      prefill: 16,
+      pd_transfer: 0,
+      ttft: 20,
+      decode: 80,
+      e2e: 100,
+      tpot: 40,
+    },
+  };
+}
+
+export function event(seq: number, at: number): ObsEvent {
+  return {
+    seq,
+    timestamp_unix_ms: at,
+    monotonic_ns: at * 1e6,
+    level: 'info',
+    component: 'engine',
+    event: 'step_timing_toggled',
+    message: 'Step timing',
+    fields: { enabled: true },
+    trace_id: 'span-' + seq,
+    request_id: seq,
+  };
+}
+
+// Finite bounds in seconds from the five upstream latency collectors.
+const edges = {
+  request_ttft_seconds: [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60],
+  request_tpot_seconds: [
+    0.0005, 0.001, 0.002, 0.004, 0.006, 0.01, 0.015, 0.025, 0.05, 0.1, 0.25, 0.5,
+  ],
+  request_e2e_seconds: [0.02, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600],
+  request_queue_seconds: [0.001, 0.005, 0.01, 0.05, 0.1, 0.5, 1, 5, 15, 60, 120],
+  pd_transfer_seconds: [0.0005, 0.002, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 5, 15],
+};
+export function metrics(service: Service, n: number) {
+  const lines = [
+    '# TYPE ninfer_build_info gauge',
+    `ninfer_build_info{version="1.0",binary="ninfer-${service}",role="${service === 'serve' ? 'unified' : 'active'}",model="sample"} 1`,
+  ];
+  for (const [name, bounds] of Object.entries(edges)) {
+    const key = 'ninfer_' + name;
+    lines.push(`# TYPE ${key} histogram`);
+    for (const bound of bounds) lines.push(`${key}_bucket{le="${bound}"} ${bound >= 0.01 ? n : 0}`);
+    lines.push(`${key}_bucket{le="+Inf"} ${n}`, `${key}_sum ${n / 100}`, `${key}_count ${n}`);
+  }
+  if (service === 'router') lines.push(`ninfer_router_routes_total{mode="pd"} ${n}`);
+  else lines.push(`ninfer_decode_steps_total ${n * 4}`);
+  return lines.join('\n') + '\n';
+}

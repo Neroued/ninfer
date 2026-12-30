@@ -1,0 +1,27 @@
+{
+  "host": "0.0.0.0",
+  "port": 8899,
+  "database": "./data/monitor.sqlite",
+  "sampling_interval_ms": 1000,
+  "fine_history_hours": 24,
+  "history_days": 30,
+  "default_theme": "paper",
+  "themes_dir": "./themes",
+  "themes": [],
+  "request_history_mode": "all",
+  "slow_request_ms": 2000,
+  "targets": [
+    {
+      "id": "local",
+      "name": "Local Engine",
+      "url": "http://localhost:8000"
+    },
+    {
+      "id": "cluster",
+      "name": "Router",
+      "url": "http://localhost:8100",
+      "sampling_interval_ms": 2000,
+      "request_poll_interval_ms": 5000
+    }
+  ]
+}

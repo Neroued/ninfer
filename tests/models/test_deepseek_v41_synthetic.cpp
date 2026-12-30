@@ -1353,13 +1353,28 @@ TEST_CASE("dsv41 GPU: Prefill Exact vs YoCo Bounded Replay, multi-turn followup,
 
 // ============================================================================
 // Scenario 2: Decode + DSpark 3L 5-Step Markov + Exact Verify (Greedy &
-//             Stochastic), ca_state Odd/Even Rollback, 2-Segment Engram CUDA
+//             Stochastic), ca_state Odd/Even Rollback, Segmented Engram CUDA
 //             Graph vs Eager Parity, Dedicated vs Main Proposal Head
 // ============================================================================
 
-TEST_CASE("dsv41 GPU: DSpark 3L 5-step Markov, Exact Verify, ca_state rollback & 2-seg Graph vs Eager") {
+TEST_CASE("dsv41 GPU: DSpark 3L 5-step Markov, Exact Verify, ca_state rollback & Graph vs Eager") {
     runtime::register_builtin_models();
     SyntheticDsv41GpuArtifact art({.layout = SynthLayout::F4F8}, "dspark_graph");
+
+    // Host Verify spans both unified (10 x 6) and segmented (12 x 6) target captures.
+    if (!DeviceContext(0).properties().memory_profile.shared_physical_memory) {
+        auto opt             = make_base_opts(art);
+        opt.ngram_placement  = model::NgramPlacement::Host;
+        opt.speculative      = model::SpeculativeKind::DSpark;
+        opt.draft_tokens     = 5U;
+        opt.max_batch_size   = 12U;
+        opt.enable_graph     = true;
+        opt.enable_warmup    = true;
+        DeepSeekV41InstanceState st(opt);
+        const auto report = st.warmup({});
+        REQUIRE(report.graphs_captured > 0U);
+        CHECK(report.graphs_captured == common::total_planned_graphs(st.graph_capture_plan.memory));
+    }
 
     auto run_trace = [&](const SyntheticDsv41GpuArtifact& target_art,
                          model::NgramPlacement ngram_place, bool use_graph,
@@ -1422,7 +1437,7 @@ TEST_CASE("dsv41 GPU: DSpark 3L 5-step Markov, Exact Verify, ca_state rollback &
         std::vector<TokenId> hist_all = prompt;
         hist_all.push_back(cur_tok);
 
-        // 2 normal Decode steps (exercises 2-segment Engram CUDA Graph decode path on odd & even pos!)
+        // Exercise Decode on odd and even positions.
         for (int ds = 0; ds < 2; ++ds) {
             model::StepCommand dcmd{};
             dcmd.step_id           = static_cast<model::StepId>(2 + ds);
@@ -1520,7 +1535,7 @@ TEST_CASE("dsv41 GPU: DSpark 3L 5-step Markov, Exact Verify, ca_state rollback &
               hits_main, lps_main);
 
     CHECK(hits_eager == 0U);
-    CHECK(hits_graph >= 4U); // 2 Decode + SpecVerify graph hits!
+    CHECK(hits_graph == 6U); // Two Decode and four Verify steps.
     REQUIRE(lps_eager.size() == lps_graph.size());
     for (std::size_t i = 0; i < lps_eager.size(); ++i) {
         std::size_t shared = 0U;
@@ -1530,25 +1545,24 @@ TEST_CASE("dsv41 GPU: DSpark 3L 5-step Markov, Exact Verify, ca_state rollback &
     }
     REQUIRE(lps_main.size() == lps_eager.size());
 
-    // 2B. DiskIoUringTable Engram (RowPagedG32_4K) -> genuine 2-Segment Engram CUDA Graph
-    //     (Segment 0: L0..13 -> ResidualContinuation -> Segment 1: L14..39) vs Eager parity!
+    // 2B. Disk Engram splits each trunk at L1 and L14.
     SyntheticDsv41GpuArtifact exl3_art(
         {.layout         = target_supports_exl3_moe() ? SynthLayout::SparkExl3 : SynthLayout::F4F8,
          .engram_paged4k = true},
-        "dspark_2seg_graph");
-    std::uint64_t hits_2seg_eager = 0U, hits_2seg_graph = 0U;
-    std::vector<model::TokenLogprob> lps_2seg_eager, lps_2seg_graph;
+        "dspark_disk_graph");
+    std::uint64_t hits_disk_eager = 0U, hits_disk_graph = 0U;
+    std::vector<model::TokenLogprob> lps_disk_eager, lps_disk_graph;
     run_trace(exl3_art, model::NgramPlacement::Disk, false, model::ProposalHeadMode::Dedicated,
-              hits_2seg_eager, lps_2seg_eager);
+              hits_disk_eager, lps_disk_eager);
     run_trace(exl3_art, model::NgramPlacement::Disk, true, model::ProposalHeadMode::Dedicated,
-              hits_2seg_graph, lps_2seg_graph);
+              hits_disk_graph, lps_disk_graph);
 
-    CHECK(hits_2seg_eager == 0U);
-    CHECK(hits_2seg_graph >= 8U); // 2 segments per step across Decode + SpecVerify!
-    REQUIRE(lps_2seg_eager.size() == lps_2seg_graph.size());
-    for (std::size_t i = 0; i < lps_2seg_eager.size(); ++i) {
+    CHECK(hits_disk_eager == 0U);
+    CHECK(hits_disk_graph == 18U); // Three segments on each of six steps.
+    REQUIRE(lps_disk_eager.size() == lps_disk_graph.size());
+    for (std::size_t i = 0; i < lps_disk_eager.size(); ++i) {
         std::size_t shared = 0U;
-        const float d = max_shared_top_logprob_diff(lps_2seg_eager[i], lps_2seg_graph[i], shared);
+        const float d = max_shared_top_logprob_diff(lps_disk_eager[i], lps_disk_graph[i], shared);
         CHECK(shared >= 5U);
         CHECK(d < 0.05F);
     }

@@ -80,15 +80,22 @@ inline constexpr std::uint32_t kInlineHostMaxTokens = 64U;
     return !pipeline && !coupled && owns_lm_head && !device.prefer_eager_light_heads;
 }
 
-// Global capabilities and agreed placement, identical on all pipeline stages.
+// All stages use the same capabilities, placement and maximum segment count for bucket
+// selection. Local memory plans use the segment count of the executing stage.
 struct GraphCapturePolicy {
     bool segmented_offload                = false;
     bool zero_source_vocab_verify         = false;
     bool zero_source_ep_mtp_head          = false;
     bool zero_source_vtp_proposal         = false;
+    bool zero_source_ep_proposal          = false;
     bool inline_spec_decision             = false;
+    bool proposal_requires_head           = false;
+    bool pipeline_unified_decision        = false;
+    // A Host table can supply the entire padded Verify batch to a single target graph.
+    bool inline_host_verify               = false;
     model::NgramPlacement ngram_placement = model::NgramPlacement::Device;
     bool has_ngram_table                  = false;
+    // The stage has one segment if its only table is at the stage entry.
     std::uint32_t ngram_split_segments    = 2U;
 };
 

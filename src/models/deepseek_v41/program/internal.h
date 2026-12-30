@@ -353,25 +353,36 @@ struct DeepSeekV41InstanceState {
                topo.rank(config.rank).pp.size == 1U;
     }
 
+    [[nodiscard]] std::uint32_t engram_segments(model::StageLayerRange stage) const noexcept {
+        std::uint32_t segments = 1U;
+        for (const auto lid : model_cfg.text.engram.layer_ids) {
+            if (stage.begin < lid && lid < stage.end) ++segments;
+        }
+        return segments;
+    }
+
     [[nodiscard]] common::GraphCapturePolicy
     graph_policy(model::NgramPlacement placement) const noexcept {
-        std::uint32_t split_segs = 2U;
-        if (model_cfg.text.engram.present && !model_cfg.text.engram.layer_ids.empty()) {
-            std::uint32_t boundaries = 0U;
-            for (const std::uint32_t lid : model_cfg.text.engram.layer_ids) {
-                if (lid > 0U && lid < model_cfg.text.num_hidden_layers) { ++boundaries; }
-            }
-            split_segs = std::max<std::uint32_t>(2U, 1U + boundaries);
+        // Use the same worst-case split on every rank when selecting the bucket grid.
+        const auto& stages = topo.config.stage_layers;
+        auto split_segs =
+            stages.empty() ? engram_segments({0U, model_cfg.text.num_hidden_layers}) : 1U;
+        for (const auto stage : stages) {
+            split_segs = std::max(split_segs, engram_segments(stage));
         }
         return common::GraphCapturePolicy{
-            .segmented_offload        = false,
-            .zero_source_vocab_verify = true,
-            .zero_source_ep_mtp_head  = false,
-            .zero_source_vtp_proposal = has_full_dspark,
-            .inline_spec_decision     = inline_spec_decision(),
-            .ngram_placement          = placement,
-            .has_ngram_table          = model_cfg.text.engram.present,
-            .ngram_split_segments     = split_segs,
+            .segmented_offload         = false,
+            .zero_source_vocab_verify  = true,
+            .zero_source_ep_mtp_head   = false,
+            .zero_source_vtp_proposal  = has_full_dspark,
+            .zero_source_ep_proposal   = has_full_dspark,
+            .inline_spec_decision      = inline_spec_decision(),
+            .proposal_requires_head    = true,
+            .pipeline_unified_decision = true,
+            .inline_host_verify        = true,
+            .ngram_placement           = placement,
+            .has_ngram_table           = model_cfg.text.engram.present,
+            .ngram_split_segments      = split_segs,
         };
     }
 

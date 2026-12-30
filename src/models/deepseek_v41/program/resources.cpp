@@ -593,9 +593,11 @@ DeepSeekV41InstanceState::DeepSeekV41InstanceState(model::ModelLoadOptions opt)
     graph_suite.set_eager_light_heads(dev_ctx.properties().prefer_eager_light_heads);
     const std::uint32_t local_layers =
         ctx_layout.stage_layer_end - ctx_layout.stage_layer_begin;
-    const auto gpolicy = graph_policy(resolved_engram_placement);
+    auto gpolicy = graph_policy(resolved_engram_placement);
     auto buckets = common::select_graph_buckets(config, topo, local_layers, dev_ctx.properties(),
                                                 gpolicy);
+    gpolicy.ngram_split_segments =
+        engram_segments({ctx_layout.stage_layer_begin, ctx_layout.stage_layer_end});
     graph_capture_plan = common::plan_batched_graphs(
         {config, topo, local_layers, weights->owns_output_head, buckets, dev_ctx.properties(),
          owns_engram_layers},

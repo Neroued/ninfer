@@ -777,6 +777,120 @@ TEST_CASE("Inline and asynchronous embedding graph costs match the execution pat
     }
 }
 
+TEST_CASE("Host Verify uses the padded token count and never fuses the decode head") {
+    using namespace models::common;
+    using enum model::NgramPlacement;
+    model::ModelLoadOptions cfg{};
+    cfg.speculative = model::SpeculativeKind::DSpark;
+    const auto topo = model::build_topology(cfg.parallel);
+
+    struct Case {
+        model::NgramPlacement placement;
+        std::uint32_t batch, width;
+        std::uint32_t heavy, light, depth;
+    };
+
+    // Small Host decode captures a body and a fused body. Verify keeps its own proposal
+    // and decision. Three segments cover one stack when averaging depth for the driver.
+    for (const Case& c :
+         {Case{Host, 16, 4, 3, 2, 40}, Case{Host, 13, 5, 5, 2, 24}, Case{Host, 10, 6, 3, 2, 40},
+          Case{Host, 11, 6, 5, 2, 24}, Case{Host, 65, 6, 6, 3, 14}, Case{Disk, 16, 4, 6, 3, 14},
+          Case{Device, 16, 4, 2, 3, 40}}) {
+        CAPTURE(c.batch);
+        CAPTURE(c.width);
+        CAPTURE(static_cast<int>(c.placement));
+        cfg.max_batch_size = c.batch;
+        cfg.draft_tokens   = c.width - 1U;
+        const std::array buckets{c.batch};
+        const auto plan = plan_batched_graphs({cfg, topo, 40U, true, buckets, {}, true},
+                                              {.inline_host_verify   = true,
+                                               .ngram_placement      = c.placement,
+                                               .has_ngram_table      = true,
+                                               .ngram_split_segments = 3U});
+        CHECK(plan.memory.full_trunk_graphs == c.heavy);
+        CHECK(plan.memory.lightweight_head_graphs == c.light);
+        CHECK(plan.memory.local_layers == c.depth);
+    }
+}
+
+TEST_CASE("Coupled Host Verify fits all 13 buckets under the 104 executable limit") {
+    using namespace models::common;
+    model::ModelLoadOptions cfg{};
+    cfg.speculative      = model::SpeculativeKind::DSpark;
+    cfg.draft_tokens     = 5U;
+    cfg.max_batch_size   = 32U;
+    cfg.parallel.dp_size = cfg.parallel.ep_size = 2U;
+    DeviceProperties device{};
+    device.max_graph_executables      = 104U;
+    device.prefer_eager_light_heads   = true;
+    device.min_graph_executable_bytes = 4 * MiB;
+    const GraphCapturePolicy policy{
+        .zero_source_vocab_verify = true,
+        .zero_source_vtp_proposal = true,
+        .zero_source_ep_proposal  = true,
+        .inline_spec_decision     = true,
+        .inline_host_verify       = true,
+        .ngram_placement          = model::NgramPlacement::Host,
+        .has_ngram_table          = true,
+        .ngram_split_segments     = 3U,
+    };
+    // Both EP and VTP need a zero-source proposal, sharing one key when coupled together.
+    for (const auto vtp : {2U, 1U}) {
+        CAPTURE(vtp);
+        cfg.parallel.vocab_tp_size = vtp;
+        const auto topo            = model::build_topology(cfg.parallel);
+        const auto buckets         = select_graph_buckets(cfg, topo, 40U, device, policy);
+        REQUIRE(buckets ==
+                std::vector<std::uint32_t>{1, 2, 3, 4, 6, 8, 10, 12, 16, 20, 24, 28, 32});
+        const auto plan =
+            plan_batched_graphs({cfg, topo, 40U, true, buckets, device, true}, policy);
+        CHECK(plan.batches.size() == 52U);
+        // Seven unified and six split targets each add just one inline-decision variant.
+        CHECK(plan.memory.full_trunk_graphs == 51U);
+        CHECK(plan.memory.zero_source_trunk_graphs == 26U);
+        CHECK(plan.memory.lightweight_head_graphs == 26U);
+        CHECK(total_planned_graphs(plan.memory) == 103U);
+        CHECK(estimate_graph_driver_reserve(plan.memory) == 103U * 4 * MiB);
+    }
+}
+
+TEST_CASE("Pipeline Verify charges stage-local table segments and a single decision per stage") {
+    using namespace models::common;
+    model::ModelLoadOptions cfg{};
+    cfg.speculative           = model::SpeculativeKind::DSpark;
+    cfg.draft_tokens          = 5U;
+    cfg.max_batch_size        = 12U;
+    cfg.parallel.pp_size      = 2U;
+    cfg.parallel.stage_layers = {{0U, 14U}, {14U, 40U}};
+    const auto topo           = model::build_topology(cfg.parallel);
+    constexpr std::array buckets{12U};
+    GraphCapturePolicy policy{
+        .proposal_requires_head    = true,
+        .pipeline_unified_decision = true,
+        .inline_host_verify        = true,
+        .ngram_placement           = model::NgramPlacement::Host,
+        .has_ngram_table           = true,
+    };
+    // The first stage splits Verify before L1. The second stage starts at L14, so it
+    // needs no prefix for its table. Only the second stage captures the proposal.
+    for (const bool eager : {false, true}) {
+        DeviceProperties device{};
+        device.prefer_eager_light_heads = eager;
+        cfg.rank                        = 0U;
+        policy.ngram_split_segments     = 2U;
+        const auto prefix =
+            plan_batched_graphs({cfg, topo, 14U, false, buckets, device, true}, policy);
+        CHECK(prefix.memory.full_trunk_graphs == 3U);
+        CHECK(prefix.memory.lightweight_head_graphs == (eager ? 0U : 1U));
+        cfg.rank                    = 1U;
+        policy.ngram_split_segments = 1U;
+        const auto head =
+            plan_batched_graphs({cfg, topo, 26U, true, buckets, device, true}, policy);
+        CHECK(head.memory.full_trunk_graphs == 2U);
+        CHECK(head.memory.lightweight_head_graphs == (eager ? 1U : 3U));
+    }
+}
+
 TEST_CASE("Automatic arena calibration uses the worst rank, retains the floor and retries once") {
     using namespace models::common;
     model::ModelLoadOptions cfg{};

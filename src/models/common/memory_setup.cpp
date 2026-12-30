@@ -317,12 +317,13 @@ GraphCapturePlan enumerate_graphs(const GraphCaptureInputs& in, const GraphCaptu
     const std::uint32_t sampling_paths = in.device.prefer_eager_light_heads ? 0U : 1U;
 
     std::uint32_t split_trunks = 0;
-    auto add_batch = [&](std::uint32_t bucket, std::uint32_t width) {
-        const bool verify = width > 1U;
-        const bool inline_ngram =
-            host && in.owns_ngram_table && !verify && bucket <= kInlineHostMaxTokens;
-        const bool fused =
-            inline_ngram && fuse_inline_ngram_head(pipeline, coupled, in.owns_lm_head, in.device);
+    auto add_batch             = [&](std::uint32_t bucket, std::uint32_t width) {
+        const bool verify       = width > 1U;
+        const bool inline_ngram = host && in.owns_ngram_table &&
+                                  (!verify || policy.inline_host_verify) &&
+                                  std::uint64_t{bucket} * width <= kInlineHostMaxTokens;
+        const bool fused = !verify && inline_ngram &&
+                           fuse_inline_ngram_head(pipeline, coupled, in.owns_lm_head, in.device);
         plan.batches.push_back({bucket, width, false});
         if (fused) {
             // The fused decode and the body for deferred decisions share one warmup batch.
@@ -332,18 +333,21 @@ GraphCapturePlan enumerate_graphs(const GraphCaptureInputs& in, const GraphCaptu
         if (offload) {
             if (rank.sp.size == 1U) spec.segmented_layer_graphs += in.local_layers;
         } else {
-            const std::uint32_t segs = std::max<std::uint32_t>(2U, policy.ngram_split_segments);
-            const bool split         = handoff && in.owns_ngram_table && !inline_ngram;
-            spec.full_trunk_graphs += split ? segs : 1U;
-            if (split) { split_trunks += (segs - 1U); }
+            const bool split = handoff && in.owns_ngram_table && !inline_ngram;
+            const auto segs  = split ? policy.ngram_split_segments : 1U;
+            spec.full_trunk_graphs += segs;
+            split_trunks += segs - 1U;
         }
         if (in.owns_lm_head) spec.lightweight_head_graphs += sampling_paths;
         if (verify) {
-            // Inline verification needs one additional target graph per shape.
+            // Only the final segment needs a second key for the inline decision.
             if (policy.inline_spec_decision && in.owns_lm_head) ++spec.full_trunk_graphs;
-            // Proposal also resolves the anchor on non-head stages. Offloaded MTP runs it eagerly.
-            if (!(offload && mtp)) ++spec.lightweight_head_graphs;
-            if (pipeline && !in.device.prefer_eager_light_heads) ++spec.lightweight_head_graphs;
+            // Some proposals also resolve the anchor on non-head stages.
+            if (!(offload && mtp) && (in.owns_lm_head || !policy.proposal_requires_head))
+                ++spec.lightweight_head_graphs;
+            // Every stage commits state. A unified head already includes that work.
+            if (pipeline && (!in.owns_lm_head || !policy.pipeline_unified_decision))
+                spec.lightweight_head_graphs += sampling_paths;
         }
 
         // The decode backend can vary by layer. Only the full (B,W) key is
@@ -352,7 +356,8 @@ GraphCapturePlan enumerate_graphs(const GraphCaptureInputs& in, const GraphCaptu
             plan.batches.push_back({bucket, width, true});
             ++spec.zero_source_trunk_graphs;
             if (!in.owns_lm_head) return;
-            if (verify && (mtp || (domain.coupled_vocab && policy.zero_source_vtp_proposal))) {
+            if (verify && (mtp || (domain.coupled_vocab && policy.zero_source_vtp_proposal) ||
+                           (domain.coupled_ep && policy.zero_source_ep_proposal))) {
                 ++spec.lightweight_head_graphs;
             }
             if (domain.coupled_vocab && (!verify || policy.zero_source_vocab_verify)) {
@@ -370,7 +375,7 @@ GraphCapturePlan enumerate_graphs(const GraphCaptureInputs& in, const GraphCaptu
             add_batch(bucket, width);
         }
     }
-    // Preserve the executable count (including both segment keys and driver base costs).
+    // Preserve the executable count (including all segment keys and driver base costs).
     // The driver estimator uses a common depth per graph. Charge each split body once,
     // rounding the average depth upwards for mixed inline and split buckets.
     if (split_trunks) {
